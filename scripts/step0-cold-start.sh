@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Step 0 cold-start baseline harness. See docs/step0/cold-start-baseline.md.
+# Step 0 cold-start baseline harness. Recorded baseline is archived in local harness evidence.
 # Usage: NEXUS_CHECKOUT=../nexus bash scripts/step0-cold-start.sh
 set -euo pipefail
 
