@@ -104,10 +104,20 @@ impl Discovery {
                 Discovered::Verified(handle.clone())
             } else {
                 let paths = &reported[&command];
+                let transport = entry.transport.clone().expect("transport checked above");
+                let args = transport_arguments(&transport)
+                    .into_iter()
+                    .flat_map(|(_, values)| values.iter().cloned())
+                    .collect::<Vec<_>>();
                 let verified = paths.iter().find_map(|path| {
-                    probe::trusted_file(path, env.uid)
-                        .ok()
-                        .map(|(canonical, file_id)| (canonical, file_id))
+                    let (canonical, _) = probe::trusted_file(path, env.uid).ok()?;
+                    VerifiedRuntime::verify(
+                        entry_id.clone(),
+                        transport.clone(),
+                        &canonical,
+                        args.clone(),
+                    )
+                    .ok()
                 });
                 match verified {
                     None => Discovered::UntrustedFile(format!(
@@ -117,20 +127,8 @@ impl Discovery {
                             .map(|path| path.display().to_string())
                             .unwrap_or_else(|| "file".to_owned())
                     )),
-                    Some((canonical, file_id)) => {
-                        let transport = entry.transport.clone().expect("transport checked above");
-                        let args = transport_arguments(&transport)
-                            .into_iter()
-                            .flat_map(|(_, values)| values.iter().cloned())
-                            .collect();
-                        let handle = registry.issue(VerifiedRuntime {
-                            handle: RuntimeHandle::mint(),
-                            entry_id: entry_id.clone(),
-                            transport,
-                            canonical,
-                            args,
-                            file_id,
-                        });
+                    Some(runtime) => {
+                        let handle = registry.issue(runtime);
                         runtimes.insert(entry_id, handle.clone());
                         Discovered::Verified(handle)
                     }
