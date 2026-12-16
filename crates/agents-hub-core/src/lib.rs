@@ -4,6 +4,7 @@ mod capability;
 mod contracts;
 mod handles;
 mod refusal;
+pub mod supervise;
 
 pub use capability::Capabilities;
 pub use contracts::{
