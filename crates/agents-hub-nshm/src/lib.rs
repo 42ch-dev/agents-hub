@@ -858,7 +858,7 @@ impl Session {
             },
         };
         #[cfg(feature = "fixture")]
-        this.with(|value| value.latency.cancel_finished());
+        this.with(|value| value.latency.cancel_acknowledged());
         outcome
     }
 

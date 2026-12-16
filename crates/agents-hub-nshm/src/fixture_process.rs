@@ -193,12 +193,12 @@ impl Session for LatencySession {
                 stop: StopReason::Cancelled,
                 usage: None,
             });
+            *self.cancel_done.lock().await = Some(Ok(()));
             drop(stdio.stdin);
             if cancel_delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(cancel_delay_ms)).await;
             }
             reclaim(self).await;
-            *self.cancel_done.lock().await = Some(Ok(()));
             return outcome;
         }
 
@@ -352,6 +352,10 @@ mod tests {
         )
         .expect_err("rejected helper");
         assert_eq!(error.code, Refusal::UntrustedFile);
-        assert!(!error.to_string().contains(directory.path().to_string_lossy().as_ref()));
+        assert!(
+            !error
+                .to_string()
+                .contains(directory.path().to_string_lossy().as_ref())
+        );
     }
 }

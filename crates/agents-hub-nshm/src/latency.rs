@@ -134,23 +134,32 @@ impl LatencyState {
         }
     }
 
-    pub fn cancel_finished(&self) {
+    pub fn cancel_acknowledged(&self) {
+        self.cancel_acknowledged_at(Instant::now());
+    }
+
+    fn cancel_acknowledged_at(&self, acknowledged: Instant) {
         if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
-            if let Some(started) = active.cancel_started {
-                let elapsed = Some(elapsed_ns(started, Instant::now()));
-                if active.cancel_ack_ns.is_none() {
-                    active.cancel_ack_ns = elapsed;
-                } else {
-                    active.cancel_ns = elapsed;
-                }
+            if active.cancel_ack_ns.is_none() {
+                active.cancel_ack_ns = active
+                    .cancel_started
+                    .map(|started| elapsed_ns(started, acknowledged));
             }
         }
     }
 
     pub fn finish(&self) {
-        self.cancel_finished();
+        self.finish_at(Instant::now());
+    }
+
+    fn finish_at(&self, finished: Instant) {
         if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
-            active.finished.get_or_insert_with(Instant::now);
+            let finished = active.finished.get_or_insert(finished);
+            if active.cancel_ns.is_none() {
+                active.cancel_ns = active
+                    .cancel_started
+                    .map(|started| elapsed_ns(started, *finished));
+            }
         }
     }
 
@@ -202,21 +211,39 @@ mod tests {
     }
 
     #[test]
-    fn cancel_interval_ends_at_turn_completion_not_ack() {
-        let state = LatencyState::default();
-        state.begin().expect("begin");
-        let measurement = state.frame_state().expect("frame state");
-        measurement.produce();
-        state.cancel_started();
-        tokio::task::block_in_place(|| {
-            std::thread::sleep(std::time::Duration::from_millis(20))
-        });
-        state.cancel_finished();
-        tokio::task::block_in_place(|| {
-            std::thread::sleep(std::time::Duration::from_millis(20))
-        });
-        state.finish();
-        let report = state.take().expect("report");
-        assert!(report.cancel_ns.expect("cancel completion") >= 40_000_000);
+    fn cancel_interval_ends_at_turn_completion_in_either_callback_order() {
+        for ack_first in [true, false] {
+            let state = LatencyState::default();
+            state.begin().expect("begin");
+            state.frame_state().expect("frame state").produce();
+            let started = Instant::now();
+            state
+                .active
+                .lock()
+                .expect("latency state poisoned")
+                .as_mut()
+                .expect("active turn")
+                .cancel_started = Some(started);
+            let acknowledged = started + std::time::Duration::from_millis(10);
+            let finished = started + std::time::Duration::from_millis(30);
+            if ack_first {
+                state.cancel_acknowledged_at(acknowledged);
+                state.finish_at(finished);
+            } else {
+                state.finish_at(finished);
+                state.cancel_acknowledged_at(acknowledged);
+            }
+            {
+                let active = state.active.lock().expect("latency state poisoned");
+                let active = active.as_ref().expect("active turn");
+                assert_eq!(active.cancel_ns, Some(30_000_000), "ack_first={ack_first}");
+                assert_eq!(
+                    active.cancel_ack_ns,
+                    Some(10_000_000),
+                    "ack_first={ack_first}"
+                );
+            }
+            assert_eq!(state.take().expect("report").cancel_ns, Some(30_000_000));
+        }
     }
 }
