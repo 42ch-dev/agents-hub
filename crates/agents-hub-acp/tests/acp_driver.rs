@@ -255,6 +255,11 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
         report.runtime.as_str(),
         report.handshake
     );
+    assert!(
+        read_pids(&harness.pid_file)
+            .iter()
+            .any(|(key, value)| key == "initialize_version" && *value == 1)
+    );
     assert_eq!(report.driver, DriverId::Acp);
     assert_eq!(report.runtime, harness.runtime);
     assert_eq!(report.negotiated, declared());
@@ -328,6 +333,41 @@ async fn echo_turn_streams_frames_in_order_and_ends() {
         })
         .collect::<Vec<_>>();
     assert_eq!(deltas, vec!["f0:xxx", "f1:xxx", "f2:xxx", "f3:xxx"]);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn v1_stream_preserves_message_and_thought_notification_order() {
+    let harness = Harness::new("stream").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open stream session");
+    let sink = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "stream".to_owned(),
+            },
+            &sink,
+        )
+        .await
+        .expect("stream turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let frames = sink.take();
+    assert!(matches!(
+        frames.as_slice(),
+        [
+            TurnFrame::Text { delta: first },
+            TurnFrame::Thought { delta: thought },
+            TurnFrame::Text { delta: second },
+        ] if first == "first" && thought == "thought" && second == "second"
+    ));
     session.close().await.expect("close");
 }
 
@@ -838,8 +878,7 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     let env_out = root.path().join("child-env.txt");
     let fixture_path = PathBuf::from(env!("CARGO_BIN_EXE_acp-peer-fixture"));
     let wrapper = root.path().join("env-wrapper");
-    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n")
-        .expect("wrapper script");
+    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
     set_mode(&wrapper, 0o755);
     let secret = "AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET";
     // SAFETY: the fixture lock serializes env mutation across this test binary.

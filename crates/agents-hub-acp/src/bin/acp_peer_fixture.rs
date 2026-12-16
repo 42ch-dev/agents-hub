@@ -20,6 +20,7 @@ use agent_client_protocol::{Agent, Client, Result, Stdio};
 #[derive(Clone, Copy, Debug)]
 enum Plan {
     Echo { frames: usize, bytes: usize },
+    Stream,
     Permission,
     Hang { ignore_cancel: bool },
     Child { seconds: u64 },
@@ -50,6 +51,7 @@ fn parse_plan() -> std::result::Result<(Plan, bool), String> {
                     .and_then(|value| value.parse().ok())
                     .unwrap_or(8),
             },
+            "stream" => Plan::Stream,
             "permission" => Plan::Permission,
             "silent" => Plan::Silent,
             "hang" => Plan::Hang {
@@ -144,6 +146,23 @@ fn handle_prompt(
             responder.respond(PromptResponse::new(StopReason::EndTurn))?;
             Ok(())
         }
+        Plan::Stream => {
+            for update in [
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("first".to_owned()),
+                ))),
+                SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("thought".to_owned()),
+                ))),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new("second".to_owned()),
+                ))),
+            ] {
+                cx.send_notification(SessionNotification::new(session_id.clone(), update))?;
+            }
+            responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+            Ok(())
+        }
         Plan::Permission => {
             cx.clone().spawn(async move {
                 let mut fields = ToolCallUpdateFields::default();
@@ -231,6 +250,12 @@ async fn run() -> Result<()> {
         .name("agents-hub-acp-fixture")
         .on_receive_request(
             async move |initialize: InitializeRequest, responder, _cx| {
+                if let Some(path) = std::env::var_os("FIXTURE_PID_FILE") {
+                    record_line(
+                        &PathBuf::from(path),
+                        &format!("initialize_version={}", initialize.protocol_version),
+                    );
+                }
                 responder.respond(
                     InitializeResponse::new(initialize.protocol_version)
                         .agent_capabilities(AgentCapabilities::new()),
