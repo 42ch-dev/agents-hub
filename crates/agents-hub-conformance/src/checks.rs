@@ -1798,18 +1798,97 @@ fn mcp_unsupported_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
 }
 
 #[cfg(feature = "dsh")]
+enum RefusalProbe {
+    Returned(Result<TurnOutcome, Refusal>),
+    OuterExpired,
+}
+
+#[cfg(feature = "dsh")]
+async fn probe_refusal_turn<F>(outer_bound: Duration, turn: F) -> RefusalProbe
+where
+    F: Future<Output = Result<TurnOutcome, Refused>>,
+{
+    match timeout(outer_bound, turn).await {
+        Ok(Ok(outcome)) => RefusalProbe::Returned(Ok(outcome)),
+        Ok(Err(error)) => RefusalProbe::Returned(Err(error.code)),
+        Err(_) => RefusalProbe::OuterExpired,
+    }
+}
+
+#[cfg(feature = "dsh")]
+fn admission_watchdog_bound(admission: Duration, request: Duration) -> Duration {
+    admission
+        .saturating_add(request)
+        .saturating_add(Duration::from_secs(2))
+}
+
+#[cfg(feature = "dsh")]
+fn judge_mcp_case(
+    scenario: &str,
+    expected_refusal: Option<Refusal>,
+    probe: &RefusalProbe,
+    prompts: usize,
+    frames_empty: bool,
+    close: Result<(), Refusal>,
+) -> Result<String, (Refusal, Vec<String>)> {
+    let close_label = match &close {
+        Ok(()) => "reclaimed".to_owned(),
+        Err(code) => code.as_str().to_owned(),
+    };
+    if matches!(probe, RefusalProbe::OuterExpired) {
+        return Err((
+            Refusal::ProtocolError,
+            vec![format!(
+                "case={scenario}:driver_refusal=none:outer_watchdog=expired:prompt_writes={prompts}:frames_empty={frames_empty}:close={close_label}"
+            )],
+        ));
+    }
+    let returned = match probe {
+        RefusalProbe::Returned(result) => result,
+        RefusalProbe::OuterExpired => unreachable!(),
+    };
+    match (expected_refusal, returned) {
+        (None, Ok(outcome))
+            if outcome.stop == StopReason::EndTurn && prompts == 1 && close.is_ok() =>
+        {
+            Ok(format!("case={scenario}:admitted=true:prompt_writes={prompts}"))
+        }
+        (Some(expected), Err(code))
+            if *code == expected && prompts == 0 && frames_empty && close.is_ok() =>
+        {
+            Ok(format!(
+                "case={scenario}:refusal={}:prompt_writes={prompts}",
+                expected.as_str()
+            ))
+        }
+        _ => {
+            let observed = match returned {
+                Ok(outcome) => format!("outcome={:?}", outcome.stop),
+                Err(code) => format!("refusal={}", code.as_str()),
+            };
+            Err((
+                Refusal::ProtocolError,
+                vec![format!(
+                    "case={scenario}:{observed}:prompt_writes={prompts}:frames_empty={frames_empty}:close={close_label}"
+                )],
+            ))
+        }
+    }
+}
+
+#[cfg(feature = "dsh")]
 async fn dsh_mcp_injection(
     suite: &Suite,
 ) -> Result<(Vec<String>, Option<ReclaimProof>), (Refusal, Vec<String>, Option<ReclaimProof>)> {
     let deadline = suite.config.deadline;
+    let admission = deadline.max(Duration::from_secs(1));
+    let request = Duration::from_secs(10);
+    let watchdog = admission_watchdog_bound(admission, request);
     let dsh_suite = sub_suite(
         suite,
         FixtureKind::Dsh,
         ActiveDriver::Dsh(agents_hub_native::DshDriver::with_timeouts(
-            agents_hub_native::DshTimeouts {
-                admission: deadline.max(Duration::from_secs(1)),
-                request: Duration::from_secs(10),
-            },
+            agents_hub_native::DshTimeouts { admission, request },
         )),
         deadline,
     );
@@ -1859,51 +1938,27 @@ async fn dsh_mcp_injection(
             }
         };
         let sink = RecordingSink::collector();
-        let result = timeout(
-            close_bound(&suite.config),
-            session.turn(request, sink.as_ref()),
-        )
-        .await;
-        let turn_result = match result {
-            Err(_) => Err(Refusal::Timeout),
-            Ok(Ok(outcome)) => Ok(outcome),
-            Ok(Err(error)) => Err(error.code),
-        };
+        let probe = probe_refusal_turn(watchdog, session.turn(request, sink.as_ref())).await;
         let prompts = prompt_count(&temp);
         let frames_empty = sink.frames().is_empty();
         let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
-        let proof_ok = close.is_ok();
+        let case_line = judge_mcp_case(
+            scenario,
+            expected_refusal,
+            &probe,
+            prompts,
+            frames_empty,
+            close.as_ref().map(|_| ()).map_err(|code| *code),
+        );
         if let Ok(proof) = close {
             if scenario == "dual-receipts" {
                 matching_proof = Some(proof.clone());
             }
             last_proof = Some(proof);
         }
-        let case_line = match (expected_refusal, &turn_result) {
-            (None, Ok(outcome)) if outcome.stop == StopReason::EndTurn && prompts == 1 && proof_ok => {
-                format!("case={scenario}:admitted=true:prompt_writes={prompts}")
-            }
-            (Some(expected), Err(code))
-                if *code == expected && prompts == 0 && frames_empty && proof_ok =>
-            {
-                format!(
-                    "case={scenario}:refusal={}:prompt_writes={prompts}",
-                    expected.as_str()
-                )
-            }
-            _ => {
-                let observed = match &turn_result {
-                    Ok(outcome) => format!("outcome={:?}", outcome.stop),
-                    Err(code) => format!("refusal={}", code.as_str()),
-                };
-                return Err((
-                    Refusal::ProtocolError,
-                    vec![format!(
-                        "case={scenario}:{observed}:prompt_writes={prompts}:frames_empty={frames_empty}"
-                    )],
-                    last_proof,
-                ));
-            }
+        let case_line = match case_line {
+            Ok(line) => line,
+            Err((code, evidence)) => return Err((code, evidence, last_proof)),
         };
         evidence.push(case_line);
     }
@@ -1975,6 +2030,85 @@ mod tests {
         let premature = judge_timeout(deadline, TimeoutProbe::TimedOut(Duration::from_millis(1)), 1)
             .expect_err("premature timeout refusal must fail");
         assert_eq!(premature.0, Refusal::ProtocolError);
+    }
+
+    #[cfg(feature = "dsh")]
+    #[test]
+    fn admission_watchdog_stays_outside_admission_deadline() {
+        for admission in [
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+        ] {
+            assert!(
+                admission_watchdog_bound(admission, Duration::from_secs(10)) > admission,
+                "watchdog must remain outside the admission deadline for {admission:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "dsh")]
+    #[tokio::test]
+    async fn dsh_mcp_refusal_requires_returned_driver_timeout_and_fails_pending_admission() {
+        let returned = probe_refusal_turn(Duration::from_millis(500), async {
+            Err::<TurnOutcome, Refused>(Refused::from(Refusal::Timeout))
+        })
+        .await;
+        let line = judge_mcp_case(
+            "missing-receipts",
+            Some(Refusal::Timeout),
+            &returned,
+            0,
+            true,
+            Ok(()),
+        )
+        .expect("returned driver TIMEOUT with zero writes and successful close must pass");
+        assert_eq!(line, "case=missing-receipts:refusal=TIMEOUT:prompt_writes=0");
+
+        let pending_probe = probe_refusal_turn(
+            Duration::from_millis(30),
+            pending::<Result<TurnOutcome, Refused>>(),
+        )
+        .await;
+        assert!(matches!(pending_probe, RefusalProbe::OuterExpired));
+        let failure = judge_mcp_case(
+            "missing-receipts",
+            Some(Refusal::Timeout),
+            &pending_probe,
+            0,
+            true,
+            Ok(()),
+        )
+        .expect_err("pending admission must fail even with zero writes and successful close");
+        assert_eq!(failure.0, Refusal::ProtocolError);
+        assert!(
+            failure
+                .1
+                .iter()
+                .any(|line| line.contains("driver_refusal=none"))
+        );
+        assert!(
+            failure
+                .1
+                .iter()
+                .any(|line| line.contains("outer_watchdog=expired"))
+        );
+        assert!(failure.1.iter().any(|line| line.contains("close=reclaimed")));
+        assert!(failure.1.iter().any(|line| line.contains("prompt_writes=0")));
+
+        let wrong_refusal = RefusalProbe::Returned(Err(Refusal::CapabilityUnproven));
+        assert!(
+            judge_mcp_case(
+                "missing-receipts",
+                Some(Refusal::Timeout),
+                &wrong_refusal,
+                0,
+                true,
+                Ok(()),
+            )
+            .is_err(),
+            "only the expected returned driver refusal may pass"
+        );
     }
 
     #[tokio::test]
