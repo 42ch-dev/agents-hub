@@ -90,13 +90,13 @@ impl ProbeShell {
     }
 }
 
-struct Frame {
-    begin: String,
+pub(super) struct Frame {
+    pub(super) begin: String,
     end: String,
 }
 
 impl Frame {
-    fn random() -> Result<Self, ProbeFailure> {
+    pub(super) fn random() -> Result<Self, ProbeFailure> {
         let mut bytes = [0_u8; 16];
         getrandom::fill(&mut bytes).map_err(|error| ProbeFailure {
             shell: ProbeShell::Sh,
@@ -379,6 +379,7 @@ fn resolve_shell(shell: ProbeShell) -> Option<PathBuf> {
         ProbeShell::Sh => "sh",
     };
     let path = PathBuf::from(format!("/usr/bin/{name}"));
+
     if path.exists() {
         return Some(path);
     }

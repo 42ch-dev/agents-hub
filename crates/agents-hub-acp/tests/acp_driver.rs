@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agents_hub_acp::AcpDriver;
 use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
@@ -15,15 +15,17 @@ use agents_hub_core::supervise::{
 };
 use agents_hub_core::{
     Capabilities, DenyAll, Driver, DriverId, FrameSink, PermissionDecision, PermissionPolicy,
-    PermissionRequest, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason,
-    Transport, TurnFrame, TurnRequest, Refusal, Refused,
+    PermissionRequest, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
+    StopReason, Transport, TurnFrame, TurnRequest,
 };
 use tempfile::TempDir;
 
 static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
 fn fixture_lock() -> MutexGuard<'static, ()> {
-    FIXTURE_LOCK.lock().unwrap_or_else(|error| error.into_inner())
+    FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 unsafe extern "C" {
@@ -260,6 +262,38 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
 }
 
 #[tokio::test]
+async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
+    let harness = Harness::new("silent").await;
+    let started = Instant::now();
+    let refusal = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect_err("silent probe must time out");
+    assert_eq!(refusal.code, Refusal::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "probe was not bounded"
+    );
+
+    let refusal = harness
+        .driver
+        .open_session(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .err()
+        .expect("silent session must time out");
+    assert_eq!(refusal.code, Refusal::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "session was not bounded"
+    );
+}
+
+#[tokio::test]
 async fn echo_turn_streams_frames_in_order_and_ends() {
     let harness = Harness::new("echo 4 6").await;
     let session = harness
@@ -349,10 +383,7 @@ async fn permission_request_reaches_injected_policy_and_decides_turn() {
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_eq!(
         *seen.lock().expect("seen lock"),
-        vec![(
-            "fixture.tool".to_owned(),
-            "Run the fixture tool".to_owned()
-        )]
+        vec![("fixture.tool".to_owned(), "Run the fixture tool".to_owned())]
     );
     let _ = session
         .reclaim(reclaim_request(
@@ -385,7 +416,8 @@ async fn permission_request_reaches_injected_policy_and_decides_turn() {
             ReclaimReason::Shutdown,
             AbortObservation::NotRequested,
         ))
-        .await;
+        .await
+        .expect("reclaim proof");
     assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
 }
 
@@ -436,7 +468,8 @@ async fn deadline_then_cancel_settles_cancelled() {
             ReclaimReason::Cancelled,
             AbortObservation::Observed,
         ))
-        .await;
+        .await
+        .expect("reclaim proof");
     assert_eq!(proof.class(), ReclaimClass::Cancelled);
     assert_eq!(proof.abort, AbortObservation::Observed);
     assert_eq!(
@@ -488,7 +521,8 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
             ReclaimReason::Timeout,
             AbortObservation::Requested,
         ))
-        .await;
+        .await
+        .expect("reclaim proof");
     assert_eq!(proof.class(), ReclaimClass::Timeout);
     assert_eq!(proof.reason, ReclaimReason::Timeout);
     assert_eq!(proof.abort, AbortObservation::Requested);
@@ -527,7 +561,8 @@ async fn ignore_term_escalates_to_sigkill() {
             ReclaimReason::Shutdown,
             AbortObservation::NotRequested,
         ))
-        .await;
+        .await
+        .expect("reclaim proof");
     assert_eq!(proof.leader_exit, LeaderExit::Exited);
     assert_eq!(
         proof.cleanup,
@@ -539,6 +574,34 @@ async fn ignore_term_escalates_to_sigkill() {
         proof.tree_exit,
         TreeExit::Gone | TreeExit::ZombiesOnly
     ));
+}
+
+#[tokio::test]
+async fn repeated_close_returns_the_first_reclaim_proof() {
+    let harness = Harness::new("ignore-term").await;
+    let session = harness
+        .driver
+        .open_session(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open ignore-term session");
+    let first = session.close().await.expect("first close");
+    let second = session.close().await.expect("second close");
+    assert_eq!(
+        second, first,
+        "repeat close fabricated or replaced survivor evidence"
+    );
+    let reclaimed = session
+        .reclaim(reclaim_request(
+            ReclaimReason::Timeout,
+            AbortObservation::Requested,
+        ))
+        .await
+        .expect("repeated reclaim");
+    assert_eq!(reclaimed, first, "repeat reclaim replaced the first proof");
 }
 
 #[tokio::test]
@@ -581,10 +644,14 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
             ReclaimReason::Cancelled,
             AbortObservation::Observed,
         ))
-        .await;
+        .await
+        .expect("reclaim proof");
     assert_eq!(proof.pgid, Some(leader));
     assert_eq!(proof.class(), ReclaimClass::Cancelled);
-    assert!(matches!(proof.leader_exit, LeaderExit::Exited | LeaderExit::Gone));
+    assert!(matches!(
+        proof.leader_exit,
+        LeaderExit::Exited | LeaderExit::Gone
+    ));
     assert_eq!(
         proof.cleanup,
         Cleanup::Done {
@@ -595,7 +662,10 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
         proof.tree_exit,
         TreeExit::Gone | TreeExit::ZombiesOnly
     ));
-    assert!(!pid_is_live(child), "child must be reclaimed with the leader");
+    assert!(
+        !pid_is_live(child),
+        "child must be reclaimed with the leader"
+    );
     let mut pgids = HashSet::new();
     pgids.insert(leader);
     let live = live_fixture_members(&pgids);
@@ -645,7 +715,8 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         ReclaimReason::Shutdown,
                         AbortObservation::NotRequested,
                     ))
-                    .await;
+                    .await
+                    .expect("reclaim proof");
                 assert_eq!(
                     proof.cleanup,
                     Cleanup::Done {
@@ -696,7 +767,8 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         ReclaimReason::Cancelled,
                         AbortObservation::Observed,
                     ))
-                    .await;
+                    .await
+                    .expect("reclaim proof");
                 assert_eq!(
                     proof.cleanup,
                     Cleanup::Done {
@@ -741,7 +813,8 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         ReclaimReason::Timeout,
                         AbortObservation::Requested,
                     ))
-                    .await;
+                    .await
+                    .expect("reclaim proof");
                 assert_eq!(
                     proof.cleanup,
                     Cleanup::Done {

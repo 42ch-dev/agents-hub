@@ -56,9 +56,7 @@ impl Fixture {
         let entries = commands
             .iter()
             .map(|command| {
-                format!(
-                    "{{\"id\":\"{command}\",\"command\":\"{command}\",\"transport\":{{\"acp\":{{\"args\":[]}}}}}}"
-                )
+                format!("{{\"id\":\"{command}\",\"command\":\"{command}\",\"transport\":{{\"acp\":{{\"args\":[]}}}}}}")
             })
             .collect::<Vec<_>>()
             .join(",");
@@ -130,6 +128,72 @@ async fn alias_false_positive_and_missing_candidate_are_not_installed() {
             .iter()
             .all(|(_, verdict)| *verdict != Discovered::ProbeFailed("".to_owned()))
     );
+}
+
+#[tokio::test]
+async fn discovery_does_not_write_to_caller_home() {
+    let fixture = Fixture::new();
+    let empty_home = fixture._root.path().join("empty-home");
+    fs::create_dir(&empty_home).expect("empty caller home");
+    let mut env = fixture.env("/bin/zsh");
+    env.home = empty_home.clone();
+    let report = Discovery::run(
+        &fixture.manifest(&["ke-missing-after-isolation"]),
+        &env,
+        &Supervisor::new(),
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    assert_eq!(
+        answer(&report, "ke-missing-after-isolation"),
+        &Discovered::NotInstalled
+    );
+    assert_eq!(
+        snapshot(&empty_home),
+        vec![(PathBuf::new(), None)],
+        "caller HOME was modified"
+    );
+}
+
+#[tokio::test]
+async fn detection_only_commands_are_not_discovery_candidates() {
+    let fixture = Fixture::new();
+    fixture.executable("ke-detected", "exit 0");
+    let manifest = Manifest::parse(
+        r#"{"version":1,"entries":[{"id":"detected","command":"ke-detected"},{"id":"missing","command":"ke-absent-detection"},{"id":"headless","command":"ke-absent-headless","transport":{"acp":{"args":[]}}}]}"#,
+    )
+    .expect("manifest");
+    let report = Discovery::run(
+        &manifest,
+        &fixture.env("/bin/zsh"),
+        &Supervisor::new(),
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    assert_eq!(report.candidates.len(), 1, "{report:#?}");
+    assert_eq!(report.candidates[0].0, "ke-absent-headless");
+    assert_eq!(report.candidates[0].1, Discovered::NotInstalled);
+}
+
+fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    fn visit(root: &Path, path: &Path, entries: &mut Vec<(PathBuf, Option<Vec<u8>>)>) {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return;
+        };
+        let relative = path.strip_prefix(root).expect("fixture path").to_path_buf();
+        if metadata.is_dir() {
+            entries.push((relative, None));
+            for entry in fs::read_dir(path).expect("read fixture dir") {
+                visit(root, &entry.expect("fixture entry").path(), entries);
+            }
+        } else {
+            entries.push((relative, Some(fs::read(path).expect("read fixture file"))));
+        }
+    }
+    let mut entries = Vec::new();
+    visit(root, root, &mut entries);
+    entries.sort();
+    entries
 }
 
 #[tokio::test]
@@ -222,41 +286,6 @@ async fn missing_fish_records_gap_and_uses_fallback() {
             agents_hub_core::discovery::ShellAnswer::Clean(batch) if batch.fallback
         )));
     }
-}
-
-#[tokio::test]
-async fn failed_login_shell_batch_is_probe_failed_with_clean_fallback() {
-    let fixture = Fixture::new();
-    fixture.executable("ke-missing-after-failure", "exit 0");
-    fs::write(
-        fixture.home.join(".zshrc"),
-        "export PATH=\"$HOME/bin:/usr/bin:/bin\"\nprintf '__AGENTS_HUB_FAKE_BEGIN__\\n'\nexit 1\n",
-    )
-    .expect("failing zshrc");
-    fs::write(
-        fixture.home.join(".profile"),
-        "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
-    )
-    .expect("fallback profile");
-    let report = Discovery::run(
-        &fixture.manifest(&["ke-missing-after-failure"]),
-        &fixture.env("/bin/zsh"),
-        &Supervisor::new(),
-        &RuntimeRegistry::new(),
-    )
-    .await;
-    assert_eq!(
-        answer(&report, "ke-missing-after-failure"),
-        &Discovered::NotInstalled,
-        "{report:#?}"
-    );
-    assert!(report.answers.iter().any(|answer| matches!(
-        answer,
-        agents_hub_core::discovery::ShellAnswer::Failed(agents_hub_core::discovery::ProbeFailure {
-            shell: agents_hub_core::discovery::ProbeShell::Zsh,
-            ..
-        })
-    )));
 }
 
 #[test]

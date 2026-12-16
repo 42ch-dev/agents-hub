@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -18,18 +18,20 @@ use agent_client_protocol::{
     on_receive_request,
 };
 use agents_hub_core::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimProof, ReclaimRequest, SpawnSpec,
-    StdioMode, Supervisor, TreeExit, TreeStdio,
+    AbortObservation, ProcessTree, ReclaimProof, ReclaimRequest, SpawnSpec, StdioMode, Supervisor,
+    TreeStdio,
 };
 use agents_hub_core::{
-    Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, ProbeReport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason,
-    Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::agentic::permission_response;
+
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 
 /// Capabilities this driver can prove before a session is opened.
 fn declared_capabilities() -> Capabilities {
@@ -123,10 +125,7 @@ fn map_update(update: &SessionUpdate) -> Option<TurnFrame> {
         }
         SessionUpdate::ToolCall(call) => Some(TurnFrame::ToolCall {
             id: call.tool_call_id.0.to_string(),
-            name: call
-                .name
-                .clone()
-                .unwrap_or_else(|| call.title.clone()),
+            name: call.name.clone().unwrap_or_else(|| call.title.clone()),
             input: call.raw_input.clone().unwrap_or_default(),
         }),
         SessionUpdate::ToolCallUpdate(update) => Some(TurnFrame::ToolCallUpdate {
@@ -157,7 +156,10 @@ struct SessionShared {
     active: watch::Sender<bool>,
 }
 
-fn map_notification(notification: &SessionNotification, shared: &SessionShared) -> Option<TurnFrame> {
+fn map_notification(
+    notification: &SessionNotification,
+    shared: &SessionShared,
+) -> Option<TurnFrame> {
     let expected = shared.session.lock().ok()?.clone()?;
     if notification.session_id != expected {
         return None;
@@ -182,7 +184,10 @@ async fn spawn_acp(
     registry.revalidate(runtime)?;
     let verified = registry.resolve(runtime)?;
     let Transport::Acp { args } = &verified.transport else {
-        return Err(refused(Refusal::Unsupported, "runtime transport is not ACP"));
+        return Err(refused(
+            Refusal::Unsupported,
+            "runtime transport is not ACP",
+        ));
     };
     let program = verified.canonical.clone();
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
@@ -233,7 +238,7 @@ impl AcpDriver {
         let declared = declared_capabilities();
         let (tree, stdio, runtime_handle) =
             spawn_acp(&self.supervisor, runtime, registry, &options.cwd).await?;
-        let pgid = tree.id().pgid;
+
         let active = watch::channel(false).0;
         let shared = Arc::new(SessionShared {
             session: Mutex::new(None),
@@ -271,49 +276,42 @@ impl AcpDriver {
         let transport = ByteStreams::new(stdio.stdin.compat_write(), stdio.stdout.compat());
         let join = tokio::spawn(async move {
             let result = builder
-                .connect_with(
-                    transport,
-                    |connection: ConnectionTo<Agent>| async move {
-                        let init = match connection
-                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                            .block_task()
-                            .await
-                        {
-                            Ok(response) => response,
-                            Err(error) => {
-                                let _ = ready_tx.send(Err(map_acp_error(error)));
-                                return Ok(());
-                            }
-                        };
-                        let negotiated =
-                            declared.narrow(observed_from_agent(&init.agent_capabilities));
-                        let new_session = match connection
-                            .send_request(NewSessionRequest::new(cwd))
-                            .block_task()
-                            .await
-                        {
-                            Ok(response) => response,
-                            Err(error) => {
-                                let _ = ready_tx.send(Err(map_acp_error(error)));
-                                return Ok(());
-                            }
-                        };
-                        *init_shared.session.lock().expect("session slot lock") =
-                            Some(new_session.session_id.clone());
-                        let _ = ready_tx.send(Ok((
-                            connection.clone(),
-                            new_session.session_id,
-                            negotiated,
-                        )));
-                        connection.incoming_closed().await;
-                        Ok(())
-                    },
-                )
+                .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+                    let init = match connection
+                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                        .block_task()
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(map_acp_error(error)));
+                            return Ok(());
+                        }
+                    };
+                    let negotiated = declared.narrow(observed_from_agent(&init.agent_capabilities));
+                    let new_session = match connection
+                        .send_request(NewSessionRequest::new(cwd))
+                        .block_task()
+                        .await
+                    {
+                        Ok(response) => response,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(map_acp_error(error)));
+                            return Ok(());
+                        }
+                    };
+                    *init_shared.session.lock().expect("session slot lock") =
+                        Some(new_session.session_id.clone());
+                    let _ =
+                        ready_tx.send(Ok((connection.clone(), new_session.session_id, negotiated)));
+                    connection.incoming_closed().await;
+                    Ok(())
+                })
                 .await;
             let _ = result;
         });
-        match ready_rx.await {
-            Ok(Ok((connection, session_id, negotiated))) => Ok(AcpSession {
+        match tokio::time::timeout(HANDSHAKE_BUDGET, ready_rx).await {
+            Ok(Ok(Ok((connection, session_id, negotiated)))) => Ok(AcpSession {
                 id: SessionHandle::mint(),
                 negotiated,
                 connection,
@@ -321,22 +319,28 @@ impl AcpDriver {
                 shared,
                 process: Mutex::new(Some(tree)),
                 connection_task: Mutex::new(Some(join)),
-                pgid: Some(pgid),
+
                 runtime: runtime_handle,
                 closed: AtomicBool::new(false),
+                close_proof: Mutex::new(None),
             }),
-            Ok(Err(refusal)) => {
+            Ok(Ok(Err(refusal))) => {
                 join.abort();
                 let _ = tree.reclaim(shutdown_request()).await;
                 Err(refusal)
             }
-            Err(_) => {
+            Ok(Err(_)) => {
                 join.abort();
                 let _ = tree.reclaim(shutdown_request()).await;
                 Err(refused(
                     Refusal::ProtocolError,
                     "ACP connection ended during handshake",
                 ))
+            }
+            Err(_) => {
+                join.abort();
+                let _ = tree.reclaim(shutdown_request()).await;
+                Err(refused(Refusal::Timeout, "ACP handshake exceeded deadline"))
             }
         }
     }
@@ -380,24 +384,25 @@ impl Driver for AcpDriver {
                 on_receive_request!(),
             );
         let transport = ByteStreams::new(stdio.stdin.compat_write(), stdio.stdout.compat());
-        let result = builder
-            .connect_with(
-                transport,
-                |connection: ConnectionTo<Agent>| async move {
-                    let started = Instant::now();
-                    let init = connection
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await?;
-                    let handshake = started.elapsed();
-                    Ok::<_, AcpError>((
-                        handshake,
-                        declared.narrow(observed_from_agent(&init.agent_capabilities)),
-                    ))
-                },
-            )
-            .await;
+        let result = tokio::time::timeout(
+            HANDSHAKE_BUDGET,
+            builder.connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+                let started = Instant::now();
+                let init = connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let handshake = started.elapsed();
+                Ok::<_, AcpError>((
+                    handshake,
+                    declared.narrow(observed_from_agent(&init.agent_capabilities)),
+                ))
+            }),
+        )
+        .await;
         let _ = tree.reclaim(shutdown_request()).await;
+        let result =
+            result.map_err(|_| refused(Refusal::Timeout, "ACP handshake exceeded deadline"))?;
         match result {
             Ok((handshake, negotiated)) => Ok(ProbeReport {
                 runtime: runtime_handle,
@@ -415,7 +420,9 @@ impl Driver for AcpDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        Ok(Box::new(self.open_session(runtime, registry, options).await?))
+        Ok(Box::new(
+            self.open_session(runtime, registry, options).await?,
+        ))
     }
 }
 
@@ -428,9 +435,10 @@ pub struct AcpSession {
     shared: Arc<SessionShared>,
     process: Mutex<Option<ProcessTree>>,
     connection_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pgid: Option<u32>,
+
     runtime: RuntimeHandle,
     closed: AtomicBool,
+    close_proof: Mutex<Option<ReclaimProof>>,
 }
 
 impl AcpSession {
@@ -441,23 +449,20 @@ impl AcpSession {
     }
 
     /// Reclaims the process tree and returns the supervisor's proof.
-    pub async fn reclaim(&self, request: ReclaimRequest) -> ReclaimProof {
+    pub async fn reclaim(&self, request: ReclaimRequest) -> Result<ReclaimProof, Refused> {
+        if let Some(proof) = self.close_proof.lock().expect("close proof lock").as_ref() {
+            return Ok(proof.clone());
+        }
         let tree = self.process.lock().expect("process lock").take();
         let proof = match tree {
             Some(tree) => tree.reclaim(request).await,
-            None => ReclaimProof {
-                pgid: self.pgid,
-                reason: request.reason,
-                leader_exit: LeaderExit::Gone,
-                tree_exit: TreeExit::Gone,
-                abort: request.abort,
-                cleanup: Cleanup::Skipped,
-            },
+            None => return Err(Refusal::HandleClosed.into()),
         };
+        *self.close_proof.lock().expect("close proof lock") = Some(proof.clone());
         if let Some(handle) = self.connection_task.lock().expect("task lock").take() {
             handle.abort();
         }
-        proof
+        Ok(proof)
     }
 }
 
@@ -493,7 +498,10 @@ impl Session for AcpSession {
         {
             let mut slot = self.shared.turn.lock().expect("turn slot lock");
             if slot.is_some() {
-                return Err(refused(Refusal::InvalidInput, "a turn is already in progress"));
+                return Err(refused(
+                    Refusal::InvalidInput,
+                    "a turn is already in progress",
+                ));
             }
             *slot = Some((turn_id, tx.clone()));
         }
@@ -553,6 +561,6 @@ impl Session for AcpSession {
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         self.closed.store(true, Ordering::SeqCst);
-        Ok(self.reclaim(shutdown_request()).await)
+        self.reclaim(shutdown_request()).await
     }
 }

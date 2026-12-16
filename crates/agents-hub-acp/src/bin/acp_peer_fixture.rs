@@ -5,6 +5,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio as ProcStdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
@@ -22,6 +23,7 @@ enum Plan {
     Permission,
     Hang { ignore_cancel: bool },
     Child { seconds: u64 },
+    Silent,
 }
 
 fn parse_plan() -> std::result::Result<(Plan, bool), String> {
@@ -39,10 +41,17 @@ fn parse_plan() -> std::result::Result<(Plan, bool), String> {
     } else {
         match tokens[0] {
             "echo" => Plan::Echo {
-                frames: tokens.get(1).and_then(|value| value.parse().ok()).unwrap_or(3),
-                bytes: tokens.get(2).and_then(|value| value.parse().ok()).unwrap_or(8),
+                frames: tokens
+                    .get(1)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(3),
+                bytes: tokens
+                    .get(2)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(8),
             },
             "permission" => Plan::Permission,
+            "silent" => Plan::Silent,
             "hang" => Plan::Hang {
                 ignore_cancel: false,
             },
@@ -114,9 +123,9 @@ fn echo_text(index: usize, bytes: usize) -> String {
 fn send_text(cx: &ConnectionTo<Client>, session_id: &SessionId, text: String) -> Result<()> {
     cx.send_notification(SessionNotification::new(
         session_id.clone(),
-        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-            TextContent::new(text),
-        ))),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            text,
+        )))),
     ))
 }
 
@@ -173,6 +182,7 @@ fn handle_prompt(
             *state.pending.lock().expect("pending lock") = Some(responder);
             Ok(())
         }
+        Plan::Silent => Ok(()),
         Plan::Child { seconds } => {
             if let Ok(child) = Command::new("/bin/sh")
                 .arg("-c")
@@ -203,6 +213,10 @@ async fn run() -> Result<()> {
     };
     if ignore_term {
         ignore_sigterm();
+    }
+    if matches!(plan, Plan::Silent) {
+        init_pid_file();
+        std::thread::sleep(Duration::from_secs(60));
     }
     let pid_file = init_pid_file();
     let state = Arc::new(State {

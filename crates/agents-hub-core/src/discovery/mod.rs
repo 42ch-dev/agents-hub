@@ -49,6 +49,9 @@ impl Discovery {
     }
 
     /// Runs a manifest through PATH enrichment, shell batches and file checks.
+    ///
+    /// Shell startup files and the probe working directory use an isolated temporary
+    /// staging area. `env.home` is only read for PATH enrichment and is never modified.
     pub async fn run(
         manifest: &Manifest,
         env: &ProbeEnv,
@@ -62,14 +65,19 @@ impl Discovery {
             .map(|dir| dir.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(":");
-        write_startup_files(&env.home, &startup);
+        let staging = StagingDir::new();
+        write_startup_files(staging.path(), &startup);
+        let probe_env = ProbeEnv {
+            home: staging.path().to_path_buf(),
+            ..env.clone()
+        };
 
         let commands: Vec<String> = manifest
             .probe_commands()
             .into_iter()
             .map(|(_, command)| command)
             .collect();
-        let answers = probe::probe(&commands, env, supervisor).await;
+        let answers = probe::probe(&commands, &probe_env, supervisor).await;
         let clean: Vec<&BatchProbe> = answers
             .iter()
             .filter_map(|answer| match answer {
@@ -96,14 +104,15 @@ impl Discovery {
         let mut candidates = Vec::new();
         for (entry_id, command) in manifest.probe_commands() {
             let entry = entries[entry_id.as_str()];
+            if entry.transport.is_none() {
+                continue;
+            }
             let verdict = if clean.is_empty() {
                 Discovered::ProbeFailed("all shell batches failed".to_owned())
             } else if reported.get(&command).is_none_or(BTreeSet::is_empty) {
                 Discovered::NotInstalled
             } else if let Some(handle) = runtimes.get(&entry_id) {
                 Discovered::Verified(handle.clone())
-            } else if entry.transport.is_none() {
-                Discovered::NotInstalled
             } else {
                 let paths = &reported[&command];
                 let transport = entry.transport.clone().expect("transport checked above");
@@ -150,6 +159,27 @@ fn transport_arguments(transport: &crate::Transport) -> Vec<(&'static str, &[Str
         crate::Transport::Acp { args } => vec![("acp", args)],
         crate::Transport::NativeSdk { args, .. } => vec![("native_sdk", args)],
         crate::Transport::Rpc { args, .. } => vec![("rpc", args)],
+    }
+}
+
+struct StagingDir(std::path::PathBuf);
+
+impl StagingDir {
+    fn new() -> Self {
+        let nonce = probe::Frame::random().expect("staging nonce").begin;
+        let path = std::env::temp_dir().join(format!("agents-hub-discovery-{nonce}"));
+        std::fs::create_dir(&path).expect("discovery staging directory");
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

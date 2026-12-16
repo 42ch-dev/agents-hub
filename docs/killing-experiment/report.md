@@ -17,7 +17,7 @@ All three Kill/Pivot criteria met their stated thresholds in the scoped measurem
 |---|---|---|---|
 | (a) NSHM stream/cancel latency | p95 ≤ 20 ms/frame | stream p95 `0.104959 ms`; cancel p95 `0.011 ms` (scripted fixture across the real NSHM boundary) | **PASS** with caveats |
 | (b) Shared driver logic ratio | ≥ 30 % | `85.86%` = shared `929` / total `1082` lines | **PASS** |
-| (c) Local CLIs with stable headless protocol | ≥ 6 of 30+ | 38 candidates; 22 declared headless (3 `native_sdk` + 19 `acp`); 4 locally live-verified (`codex`, `kimi`, `opencode`, `agy`) | **PASS on declared roster; local live-verified count is 4 < 6, gap disclosed** |
+| (c) Local CLIs with stable headless protocol | ≥ 6 of 30+ | 38 candidates; 22 declared headless (3 `native_sdk` + 19 `acp`); 4 locally live-verified (`codex`, `kimi`, `opencode`, `agy`) | **PASS (declared 22/38) · FAIL-live (4 < 6) · owner decision** |
 | Consumer glue LOC (AC-5) | ≤ 500 per prototype | mind-viewer `30/500`; mstar-factory `29/500` | **PASS** |
 | Driver-logic testability | all shared/role code in role dirs | `FN_CHECK PASS` | **PASS** |
 
@@ -53,7 +53,7 @@ Both real drivers honestly declare `zero_tool_seal = false` and `destination_att
 
 ### (a) NSHM stream and cancel latency over `nsh-core` 0.9
 
-**Threshold:** every round's stream p95 and cancel p95 ≤ 20 ms/frame. **Verdict: PASS** on the scripted fixture across the real NSHM boundary.
+**Threshold:** every measured round's stream p95 and cancel p95 ≤ 20 ms/frame. **Verdict: PASS** on the scripted fixture across the real NSHM boundary. The plan called for five stream rounds; the recorded run used one stream round and five cancel rounds, so this is single-round stream evidence, not a five-round stream result.
 
 Command (from `fixtures/agents-hub-consumer`):
 
@@ -71,7 +71,7 @@ LATENCY {"done":true,"cancel":{"samples":200,"p50":0.0052499999999999995,"p95":0
 ✓ 2 tests: 2 passed, 0 failed (6.7s)
 ```
 
-Summarized samples (milliseconds, 5 rounds; 900 post-warmup stream samples and 200 cancel samples):
+Summarized samples (milliseconds; stream = one 1000-frame turn with 100 warm-up frames removed, leaving 900 acknowledgement samples; cancel = 5 rounds × 40 = 200 samples):
 
 | Path | samples | p50 | p95 | p99 | max | Threshold |
 |---|---:|---:|---:|---:|---:|---|
@@ -81,8 +81,9 @@ Summarized samples (milliseconds, 5 rounds; 900 post-warmup stream samples and 2
 Boundary and scope notes:
 
 - The stream measurement crosses the real boundary: driver session → `FrameSink` → `Callback::post` → QuickJS turn → JS `onFrame` → synchronous `AgentsHub.ack(seq)`; 1000 frames of 256-byte text at 2 ms interval, first 100 warm-up dropped.
-- The cancel measurement is the Rust interval from `cancel()` request to settled `Cancelled`, 200 hanging turns over 5 rounds, 50 ms after start.
+- The cancel measurement is the Rust interval from `cancel()` request to settled `Cancelled`, 200 hanging turns over 5 rounds × 40 turns, 50 ms after start.
 - **Limitation:** the measured session is the in-process scripted fixture, not a real process driver. Real-driver JS callback-policy execution is `UNSUPPORTED` because `nsh-core` 0.9 exposes no public engine-thread scheduler for non-Send callbacks; real drivers use `DenyAll` and refuse injected JS callbacks deterministically. Process-boundary latency with a real driver remains **unverified** and is a `002-full-extraction` input.
+- **Text-only frame surface:** NSHM forwards only `Text` frames. `Thought`, `ToolCall`, `ToolCallUpdate` and `Status` frames are dropped so real agentic turns continue; their contents and sequencing are not exposed to JavaScript.
 
 ### (b) Shared driver logic ratio
 
@@ -115,7 +116,7 @@ Counting method: physical lines without blank lines and without `//` comment lin
 
 ### (c) Local CLIs with stable headless protocols
 
-**Threshold:** ≥ 6 of 30+ local CLIs with a stable headless protocol. **Verdict: declared candidate roster PASS (22 declared headless of 38 ≥ 6 of 30+); local live-verified count is 4 < 6 — gap disclosed.**
+**Threshold:** ≥ 6 of 30+ local CLIs with a stable headless protocol. **Verdict: PASS (declared 22/38) · FAIL-live (4 < 6) · owner decision.**
 
 Source inventory: [`docs/step0/candidate-inventory.md`](../step0/candidate-inventory.md) and [`docs/step0/fusion-discovery-baseline.md`](../step0/fusion-discovery-baseline.md).
 
