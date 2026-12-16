@@ -146,7 +146,12 @@ interrupted_watchdog_probe() {
     done
     probe_pid=$(<"$probe_pid_file")
     kill -INT "$watchdog_pid"
-    wait "$watchdog_pid" || true
+    local watchdog_rc=0
+    wait "$watchdog_pid" || watchdog_rc=$?
+    if ((watchdog_rc != 130)); then
+        printf 'watchdog interruption returned %s instead of 130\n' "$watchdog_rc" >&2
+        return 1
+    fi
     if kill -0 "$probe_pid" 2>/dev/null; then
         printf 'watchdog interruption left probe %s alive\n' "$probe_pid" >&2
         return 1
