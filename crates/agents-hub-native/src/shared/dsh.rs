@@ -999,7 +999,7 @@ impl Session for DshSession {
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         if let Some(proof) = self.close_proof.lock().await.clone() {
-            return Ok(proof);
+            return ensure_reclaimed(&proof).map(|()| proof);
         }
         self.closed.store(true, Ordering::Release);
         self.closed_tx.send_replace(true);
@@ -1007,7 +1007,7 @@ impl Session for DshSession {
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
         if let Some(proof) = self.close_proof.lock().await.clone() {
-            return Ok(proof);
+            return ensure_reclaimed(&proof).map(|()| proof);
         }
         let tree = self.tree.lock().await.take();
         let Some(tree) = tree else {
@@ -1076,11 +1076,11 @@ mod tests {
             cancel_complete: AsyncMutex::new(None),
         };
 
-        let proof = session.close().await.expect("cached proof returned");
-        assert_eq!(proof, failed);
-        assert_eq!(session.reclaim_proof().await, Some(failed));
-        let retry = session.close().await.expect("cached proof on retry");
-        assert_eq!(retry, proof);
+        for _ in 0..2 {
+            let error = session.close().await.expect_err("failed cached proof must refuse");
+            assert_eq!(error.code, Refusal::ReclaimUnverified);
+            assert_eq!(session.reclaim_proof().await, Some(failed.clone()));
+        }
         let _ = client_child;
     }
 }
