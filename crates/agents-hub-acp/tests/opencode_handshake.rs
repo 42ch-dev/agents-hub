@@ -299,9 +299,165 @@ async fn malformed_json_and_immediate_eof_are_protocol_errors() {
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
-// Live diagnosis probe (no prompt, no credentials). Run explicitly:
-// cargo test -p agents-hub-acp --features fixture --test opencode_handshake \
-//   live_opencode_and_kimi_diagnosis -- --ignored --nocapture
+// Diagnosis uses the same discovery trust boundary as the driver.
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "TMPDIR",
+    "SHELL",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "FIXTURE_PLAN",
+    "FIXTURE_PID_FILE",
+];
+
+fn child_env() -> Vec<(String, std::ffi::OsString)> {
+    std::env::vars_os()
+        .filter(|(key, _)| key.to_str().is_some_and(|key| ENV_ALLOWLIST.contains(&key)))
+        .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
+        .collect()
+}
+
+fn bounded_text(bytes: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == ' ')
+        .take(256)
+        .collect::<String>();
+    if let Some((_, value)) = text.split_once('=') {
+        text.truncate(text.len() - value.len());
+        text.push_str("[redacted]");
+    }
+    if text.is_empty() {
+        "empty".to_owned()
+    } else {
+        text
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiagnosisFailure {
+    NotInstalled,
+    UntrustedFile,
+    ProbeFailed,
+}
+
+impl DiagnosisFailure {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotInstalled => "NOT_INSTALLED",
+            Self::UntrustedFile => "UNTRUSTED_FILE",
+            Self::ProbeFailed => "PROBE_FAILED",
+        }
+    }
+}
+
+struct DiagnosisTarget {
+    registry: RuntimeRegistry,
+    runtime: RuntimeHandle,
+}
+
+async fn discover_diagnosis_target(tool: &str) -> Result<DiagnosisTarget, DiagnosisFailure> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+    let env = ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home,
+        uid: current_uid(),
+        deadline: Duration::from_secs(5),
+        env: HashMap::new(),
+    };
+    let registry = RuntimeRegistry::new();
+    let manifest = Manifest::parse(&format!(
+        r#"{{"version":1,"entries":[{{"id":"{tool}","command":"{tool}","transport":{{"acp":{{"args":["acp"]}}}}}}]}}"#
+    )).expect("diagnosis manifest");
+    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let verdict = report
+        .candidates
+        .into_iter()
+        .find_map(|(candidate, verdict)| (candidate == tool).then_some(verdict));
+    match verdict {
+        Some(Discovered::Verified(runtime)) => Ok(DiagnosisTarget { registry, runtime }),
+        Some(Discovered::NotInstalled) | None => Err(DiagnosisFailure::NotInstalled),
+        Some(Discovered::UntrustedFile(_)) => Err(DiagnosisFailure::UntrustedFile),
+        Some(Discovered::ProbeFailed(_)) => Err(DiagnosisFailure::ProbeFailed),
+    }
+}
+
+async fn version_probe(program: &Path, args: &[std::ffi::OsString]) -> (String, Duration, String) {
+    let started = Instant::now();
+    let env = child_env();
+    let cwd = std::env::temp_dir();
+    let mut version_args = vec![std::ffi::OsString::from("--version")];
+    version_args.extend_from_slice(args);
+    let spec = agents_hub_core::supervise::SpawnSpec {
+        program,
+        args: &version_args,
+        cwd: &cwd,
+        env: &env,
+        stdin: agents_hub_core::supervise::StdioMode::Piped,
+        stdout: agents_hub_core::supervise::StdioMode::Piped,
+        stderr: agents_hub_core::supervise::StdioMode::Null,
+    };
+    let spawned = Supervisor::new().spawn(spec).await;
+    let (version, reclaim) = match spawned {
+        Ok(spawned) => {
+            let (mut tree, mut stdio) = spawned.into_parts();
+            let read = async {
+                use tokio::io::AsyncReadExt as _;
+                let mut bytes = Vec::new();
+                let mut chunk = [0u8; 512];
+                while bytes.len() < 1024 {
+                    match stdio.stdout.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+                        Err(_) => break,
+                    }
+                }
+                bounded_text(&bytes)
+            };
+            let output = tokio::time::timeout(Duration::from_secs(2), read).await;
+            let version = match output {
+                Ok(text) => text,
+                Err(_) => {
+                    if let agents_hub_core::supervise::LeaderState::Exited(status) = tree.leader() {
+                        if !status.success() {
+                            "PROBE_FAILED".to_owned()
+                        } else {
+                            "TIMEOUT".to_owned()
+                        }
+                    } else {
+                        "TIMEOUT".to_owned()
+                    }
+                }
+            };
+            let proof = tree
+                .reclaim(ReclaimRequest {
+                    reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
+                    abort: AbortObservation::NotRequested,
+                    budget: agents_hub_core::supervise::ReclaimBudget::default(),
+                })
+                .await;
+            (version, format!("{:?}", proof.class()))
+        }
+        Err(error) => (
+            format!("SPAWN_FAILED:{:?}", error.code),
+            "not_spawned".to_owned(),
+        ),
+    };
+    (version, started.elapsed(), reclaim)
+}
+
+struct DirectTrace {
+    result: Mutex<DirectResult>,
+    started: Instant,
+    first_byte_timed_out: Mutex<bool>,
+}
+
 #[derive(Default)]
 struct DirectResult {
     first_byte_ms: Option<u128>,
@@ -324,9 +480,14 @@ impl AsyncRead for TimedFirstByte {
     ) -> Poll<std::io::Result<()>> {
         if let Some(startup) = self.startup.as_mut() {
             if startup.as_mut().poll(cx).is_ready() {
+                *self
+                    .trace
+                    .first_byte_timed_out
+                    .lock()
+                    .expect("timeout flag") = true;
                 return Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    "first byte exceeded startup bound",
+                    "startup bound",
                 )));
             }
         }
@@ -347,7 +508,12 @@ impl AsyncRead for TimedFirstByte {
     }
 }
 
-fn lookup_on_path(name: &str) -> (Option<PathBuf>, Duration) {
+async fn direct_probe(
+    program: &Path,
+    args: &[std::ffi::OsString],
+    tool: &str,
+    run: &str,
+) -> String {
     let started = Instant::now();
     let startup_deadline = started + Duration::from_secs(2);
     let total_deadline = started + Duration::from_secs(10);
@@ -377,8 +543,8 @@ fn lookup_on_path(name: &str) -> (Option<PathBuf>, Duration) {
         Err(error) => {
             let classification = format!("SPAWN_FAILED:{:?}", error.code);
             println!(
-                "LIVE tool={tool} mode=direct run={run} result=SPAWN_FAILED detail={}",
-                error.kind()
+                "LIVE tool={tool} mode=direct run={run} total_ms={} result={classification}",
+                started.elapsed().as_millis()
             );
             return classification;
         }
@@ -401,18 +567,18 @@ fn lookup_on_path(name: &str) -> (Option<PathBuf>, Duration) {
     let mut task = tokio::spawn(async move {
         let outcome = builder
             .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
-                let started = Instant::now();
-                let init = tokio::time::timeout(
-                    Duration::from_secs(5),
+                let initialize = tokio::time::timeout(
+                    Duration::from_secs(5)
+                        .min(total_deadline.saturating_duration_since(Instant::now())),
                     connection
                         .send_request(InitializeRequest::new(ProtocolVersion::V1))
                         .block_task(),
                 )
                 .await;
-                let init = match init {
+                let init = match initialize {
                     Ok(Ok(init)) => {
-                        let mut result = task_result.lock().expect("probe result lock");
-                        result.initialize_ms = Some(started.elapsed().as_millis());
+                        let mut result = task_trace.result.lock().expect("probe result");
+                        result.initialize_ms = Some(task_trace.started.elapsed().as_millis());
                         if init.protocol_version != ProtocolVersion::V1 {
                             result.classification = format!(
                                 "PROTOCOL_ERROR:version={}",
@@ -420,20 +586,29 @@ fn lookup_on_path(name: &str) -> (Option<PathBuf>, Duration) {
                             );
                             return Ok(());
                         }
+                        drop(result);
                         init
                     }
-                    Ok(Err(error)) => {
-                        let mut result = task_result.lock().expect("probe result lock");
-                        result.classification = if result.first_byte_ms.is_none() {
+                    Ok(Err(_)) => {
+                        let mut result = task_trace.result.lock().expect("probe result");
+                        result.classification = if *task_trace
+                            .first_byte_timed_out
+                            .lock()
+                            .expect("timeout flag")
+                        {
                             "TIMEOUT:startup".to_owned()
                         } else {
-                            format!("PROTOCOL_ERROR:{}", error.message)
+                            "PROTOCOL_ERROR:initialize".to_owned()
                         };
                         return Ok(());
                     }
                     Err(_) => {
-                        let mut result = task_result.lock().expect("probe result lock");
-                        result.classification = if result.first_byte_ms.is_none() {
+                        let mut result = task_trace.result.lock().expect("probe result");
+                        result.classification = if *task_trace
+                            .first_byte_timed_out
+                            .lock()
+                            .expect("timeout flag")
+                        {
                             "TIMEOUT:startup".to_owned()
                         } else {
                             "TIMEOUT:initialize".to_owned()
@@ -444,21 +619,20 @@ fn lookup_on_path(name: &str) -> (Option<PathBuf>, Duration) {
                 };
                 let _ = init;
                 let new_session = tokio::time::timeout(
-                    Duration::from_secs(5),
+                    Duration::from_secs(5)
+                        .min(total_deadline.saturating_duration_since(Instant::now())),
                     connection
                         .send_request(NewSessionRequest::new(std::env::temp_dir()))
                         .block_task(),
                 )
                 .await;
-                let mut result = task_result.lock().expect("probe result lock");
+                let mut result = task_trace.result.lock().expect("probe result");
                 match new_session {
                     Ok(Ok(_)) => {
-                        result.session_new_ms = Some(started.elapsed().as_millis());
+                        result.session_new_ms = Some(task_trace.started.elapsed().as_millis());
                         result.classification = "OK".to_owned();
                     }
-                    Ok(Err(error)) => {
-                        result.classification = format!("PROTOCOL_ERROR:{}", error.message);
-                    }
+                    Ok(Err(_)) => result.classification = "PROTOCOL_ERROR:session/new".to_owned(),
                     Err(_) => result.classification = "TIMEOUT:session/new".to_owned(),
                 }
                 Ok(())
@@ -466,25 +640,74 @@ fn lookup_on_path(name: &str) -> (Option<PathBuf>, Duration) {
             .await;
         drop(outcome);
     });
-    let bounded = tokio::time::timeout(Duration::from_secs(10), done_rx).await;
-    let timed_out = bounded.is_err();
-    let total_ms = total_started.elapsed().as_millis();
-    task.abort();
-    let shutdown_started = Instant::now();
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-    let shutdown_ms = shutdown_started.elapsed().as_millis();
-    let result = result.lock().expect("probe result lock");
-    let classification = if timed_out {
+    let timer_trace = trace.clone();
+
+    let total_timed_out = tokio::time::timeout_at(total_deadline.into(), async move {
+        tokio::select! {
+            _ = &mut task => {}
+            _ = tokio::time::sleep_until(startup_deadline.into()), if timer_trace.result.lock().expect("probe result").first_byte_ms.is_none() => {
+                *timer_trace.first_byte_timed_out.lock().expect("timeout flag") = true;
+            }
+        }
+    })
+    .await
+    .is_err();
+
+    let result = trace.result.lock().expect("probe result");
+    let classification = if total_timed_out {
         "TIMEOUT:total".to_owned()
+    } else if *trace.first_byte_timed_out.lock().expect("timeout flag")
+        && result.first_byte_ms.is_none()
+    {
+        "TIMEOUT:startup".to_owned()
+    } else if let agents_hub_core::supervise::LeaderState::Exited(status) = tree.leader() {
+        if !status.success() {
+            "PROBE_FAILED:nonzero-exit".to_owned()
+        } else if result.first_byte_ms.is_none() {
+            "PROTOCOL_ERROR:clean-eof".to_owned()
+        } else {
+            result.classification.clone()
+        }
     } else if result.classification.is_empty() {
         "PROTOCOL_ERROR:clean-eof".to_owned()
     } else {
         result.classification.clone()
     };
+    drop(result);
+    let shutdown_started = Instant::now();
+    let remaining = total_deadline.saturating_duration_since(Instant::now());
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: agents_hub_core::supervise::ReclaimBudget {
+                term_grace: remaining * 4 / 5,
+                kill_grace: remaining - remaining * 4 / 5,
+                poll: Duration::from_millis(20),
+            },
+        })
+        .await;
+
+    use agents_hub_core::supervise::{Cleanup, TreeExit};
+    let reclaim_failed = !matches!(proof.cleanup, Cleanup::Done { .. })
+        || !matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly);
+    let reclaim_timed_out = reclaim_failed && Instant::now() >= total_deadline;
+    let classification = if reclaim_timed_out {
+        format!("TIMEOUT:shutdown; primary={classification}")
+    } else if reclaim_failed {
+        format!("{classification}; reclaim={:?}", proof.class())
+    } else {
+        classification
+    };
+    let total_ms = started.elapsed().as_millis();
+    let shutdown_ms = shutdown_started.elapsed().as_millis();
+    let report = trace.result.lock().expect("probe result");
     println!(
-        "LIVE tool={tool} mode=direct run={run} spawn_ms={spawn_ms} first_byte_ms={:?} initialize_ms={:?} session_new_ms={:?} shutdown_ms={shutdown_ms} total_ms={total_ms} result={classification}",
-        result.first_byte_ms, result.initialize_ms, result.session_new_ms
+        "LIVE tool={tool} mode=direct run={run} spawn_ms={spawn_ms} first_byte_ms={:?} initialize_ms={:?} session_new_ms={:?} shutdown_ms={shutdown_ms} total_ms={total_ms} reclaim={:?} result={classification}",
+        report.first_byte_ms,
+        report.initialize_ms,
+        report.session_new_ms,
+        proof.class()
     );
     classification
 }
@@ -492,36 +715,314 @@ fn lookup_on_path(name: &str) -> (Option<PathBuf>, Duration) {
 async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> String {
     let driver = AcpDriver::new();
     let started = Instant::now();
-    match driver
+    let result = driver
         .open_session(
-            &runtime,
-            &registry,
+            &target.runtime,
+            &target.registry,
             SessionOptions {
                 policy: DenyAll::policy(),
-                cwd,
+                cwd: std::env::temp_dir(),
             },
         )
-        .await
-    {
+        .await;
+    let handshake_ms = started.elapsed().as_millis();
+    match result {
         Ok(session) => {
             let shutdown_started = Instant::now();
             let close = session.close().await;
             let shutdown_ms = shutdown_started.elapsed().as_millis();
+            let classification = match close {
+                Ok(proof)
+                    if matches!(
+                        proof.cleanup,
+                        agents_hub_core::supervise::Cleanup::Done { .. }
+                    ) && matches!(
+                        proof.tree_exit,
+                        agents_hub_core::supervise::TreeExit::Gone
+                            | agents_hub_core::supervise::TreeExit::ZombiesOnly
+                    ) =>
+                {
+                    "OK".to_owned()
+                }
+                Ok(proof) => format!("RECLAIM:{:?}", proof.class()),
+                Err(refusal) => format!("RECLAIM:{}", refusal.code.as_str()),
+            };
             println!(
-                "LIVE tool={tool} mode=supervised run={run} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result=OK close={:?}",
-                close.map(|proof| proof.class())
+                "LIVE tool={tool} mode=supervised run={run} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={classification}"
             );
             classification
         }
         Err(refusal) => {
             println!(
-                "LIVE tool={tool} mode=supervised run={run} discovery_ms={discovery_ms} handshake_ms={handshake_ms} result={} detail={}",
+                "LIVE tool={tool} mode=supervised run={run} handshake_ms={handshake_ms} result={} detail={}",
                 refusal.code.as_str(),
                 refusal.message
             );
             refusal.code.as_str().to_owned()
         }
     }
+}
+
+fn write_executable(path: &Path, body: &str, mode: u32) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write executable");
+    set_mode(path, mode);
+}
+
+async fn fixture_target(
+    root: &Path,
+    name: &str,
+    body: &str,
+    mode: u32,
+) -> (PathBuf, RuntimeRegistry, RuntimeHandle) {
+    let home = root.join("home");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("fixture bin");
+    write_rc(&home);
+    let program = bin.join(name);
+    write_executable(&program, body, mode);
+    let manifest = Manifest::parse(&format!(r#"{{"version":1,"entries":[{{"id":"fixture","command":"{name}","transport":{{"acp":{{"args":[]}}}}}}]}}"#)).expect("fixture manifest");
+    let env = ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home,
+        uid: current_uid(),
+        deadline: Duration::from_secs(5),
+        env: HashMap::new(),
+    };
+    let registry = RuntimeRegistry::new();
+    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let runtime = report
+        .candidates
+        .iter()
+        .find_map(|(_, verdict)| match verdict {
+            Discovered::Verified(handle) => Some(handle.clone()),
+            _ => None,
+        })
+        .expect("trusted fixture");
+    (program, registry, runtime)
+}
+
+fn live_group_members(pgid: u32) -> Vec<u32> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pgid=,stat=,pid="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let group = fields.next()?.parse::<u32>().ok()?;
+            let stat = fields.next()?;
+            let pid = fields.next()?.parse::<u32>().ok()?;
+            (group == pgid && !stat.starts_with('Z')).then_some(pid)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn diagnosis_rejects_untrusted_candidate_and_isolates_version_environment() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let marker = root.path().join("launched");
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+    write_executable(
+        &bin.join("diagnosis-peer"),
+        &format!("echo launched > '{}'", marker.display()),
+        0o777,
+    );
+    let manifest = Manifest::parse(r#"{"version":1,"entries":[{"id":"diagnosis-peer","command":"diagnosis-peer","transport":{"acp":{"args":[]}}}]}"#).expect("manifest");
+    let env = ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home,
+        uid: current_uid(),
+        deadline: Duration::from_secs(5),
+        env: HashMap::new(),
+    };
+    let registry = RuntimeRegistry::new();
+    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    assert!(matches!(
+        report.candidates[0].1,
+        Discovered::UntrustedFile(_)
+    ));
+    assert!(!marker.exists(), "untrusted PATH file must never execute");
+
+    let sentinel = "TRUSTED_VERSION_SENTINEL";
+    let captured = root.path().join("version-env");
+    // SAFETY: FIXTURE_LOCK serializes this fixture's environment mutation.
+    unsafe {
+        std::env::set_var("ACP_DIAGNOSIS_SECRET", "do-not-inherit");
+    }
+    let _ = fixture_target(
+        root.path(),
+        "trusted-version",
+        &format!("printf '%s\\n' '{sentinel}'"),
+        0o755,
+    )
+    .await;
+    let home = root.path().join("home");
+    write_executable(
+        &home.join("bin/trusted-version"),
+        &format!(
+            "printf '%s\\n' '{sentinel}'\nif [ -n \"$ACP_DIAGNOSIS_SECRET\" ]; then echo inherited >> '{}'; fi",
+            captured.display()
+        ),
+        0o755,
+    );
+    let (version, _, reclaim) = version_probe(
+        &home.join("bin/trusted-version"),
+        &[std::ffi::OsString::from("--version")],
+    )
+    .await;
+    assert_eq!(version, sentinel);
+    assert_eq!(reclaim, "Reclaimed");
+    assert!(
+        !captured.exists(),
+        "version child must not inherit credentials"
+    );
+    unsafe {
+        std::env::remove_var("ACP_DIAGNOSIS_SECRET");
+    }
+}
+
+#[tokio::test]
+async fn diagnosis_classifies_failed_and_absent_discovery_without_launch() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let marker = root.path().join("launched");
+    let home = root.path().join("home");
+    fs::create_dir_all(home.join("bin")).expect("bin");
+    write_executable(
+        &home.join("bin/failing-discovery"),
+        &format!("echo launched > '{}'", marker.display()),
+        0o755,
+    );
+    let manifest = Manifest::parse(r#"{"version":1,"entries":[{"id":"failing-discovery","command":"failing-discovery","transport":{"acp":{"args":[]}}}]}"#).expect("manifest");
+    let env = ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home,
+        uid: current_uid(),
+        deadline: Duration::ZERO,
+        env: HashMap::new(),
+    };
+    let registry = RuntimeRegistry::new();
+    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    assert!(
+        matches!(report.candidates[0].1, Discovered::ProbeFailed(_)),
+        "{report:#?}"
+    );
+    assert!(!marker.exists());
+}
+
+async fn diagnosis_probe_outcome(program: &Path, run: &str) -> String {
+    let classification = direct_probe(program, &[], "fixture", run).await;
+    println!("CLASSIFICATION run={run} value={classification}");
+    classification
+}
+
+#[tokio::test]
+async fn diagnosis_distinguishes_nonzero_exit_clean_eof_and_startup_timer() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let nonzero = root.path().join("nonzero");
+    write_executable(&nonzero, "exit 7", 0o755);
+    let classification = diagnosis_probe_outcome(&nonzero, "nonzero").await;
+    assert!(
+        classification.starts_with("PROBE_FAILED:nonzero-exit"),
+        "unexpected classification: {classification}"
+    );
+
+    let clean = root.path().join("clean");
+    write_executable(&clean, "exit 0", 0o755);
+    let classification = diagnosis_probe_outcome(&clean, "clean").await;
+    assert!(
+        classification.starts_with("PROTOCOL_ERROR:clean-eof"),
+        "unexpected classification: {classification}"
+    );
+
+    let silent = root.path().join("silent");
+    write_executable(&silent, "exec /bin/sleep 30", 0o755);
+    let classification = diagnosis_probe_outcome(&silent, "silent").await;
+    assert!(
+        classification.starts_with("TIMEOUT:startup"),
+        "unexpected classification: {classification}"
+    );
+}
+
+#[tokio::test]
+async fn diagnosis_reclaims_delayed_descendant_and_proves_group_quiescence() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let pid_file = root.path().join("pids");
+    let descendant_file = root.path().join("descendant-pid");
+    unsafe {
+        std::env::set_var("FIXTURE_PLAN", "echo 1 4");
+        std::env::set_var("FIXTURE_PID_FILE", &pid_file);
+    }
+    let wrapper = root.path().join("descendant");
+    let fixture = env!("CARGO_BIN_EXE_acp-peer-fixture");
+    write_executable(
+        &wrapper,
+        &format!(
+            "/bin/sh -c 'trap \"\" TERM; exec /bin/sleep 30' &\necho child=$! > '{}'\necho leader=$$ >> '{}'\nexec '{}'",
+            descendant_file.display(),
+            pid_file.display(),
+            fixture
+        ),
+        0o755,
+    );
+    let result = direct_probe(&wrapper, &[], "fixture", "descendant").await;
+    unsafe {
+        std::env::remove_var("FIXTURE_PLAN");
+        std::env::remove_var("FIXTURE_PID_FILE");
+    }
+    assert_eq!(result, "OK", "diagnostic must retain handshake outcome");
+    let text = fs::read_to_string(&descendant_file).expect("descendant pid file");
+    let child = text
+        .trim()
+        .strip_prefix("child=")
+        .expect("child pid key")
+        .parse::<u32>()
+        .expect("child pid");
+    assert!(
+        live_group_members(child).is_empty(),
+        "descendant group must be quiescent"
+    );
+}
+
+#[tokio::test]
+async fn diagnosis_total_bound_includes_slow_shutdown() {
+    let _guard = fixture_lock();
+    let _root = tempfile::tempdir().expect("temp root");
+    unsafe {
+        std::env::set_var("FIXTURE_PLAN", "delay-new 15000 ignore-term");
+    };
+    let started = Instant::now();
+    let result = direct_probe(
+        Path::new(env!("CARGO_BIN_EXE_acp-peer-fixture")),
+        &[],
+        "fixture",
+        "slow-shutdown",
+    )
+    .await;
+    let elapsed = started.elapsed();
+    unsafe {
+        std::env::remove_var("FIXTURE_PLAN");
+    }
+    assert!(
+        result.contains("TIMEOUT:shutdown")
+            || (result.contains("PROTOCOL_ERROR:clean-eof")
+                && elapsed >= Duration::from_millis(8000)),
+        "unexpected result: {result}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(8000),
+        "shutdown budget not exercised: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "cleanup exceeded its remaining budget: {elapsed:?}"
+    );
 }
 
 #[tokio::test]
@@ -535,18 +1036,33 @@ async fn live_opencode_and_kimi_diagnosis() {
                 continue;
             }
         };
-        let canonical = fs::canonicalize(&program).unwrap_or(program);
-        let (version, version_ms) = version_probe(&canonical).await;
+        target
+            .registry
+            .revalidate(&target.runtime)
+            .expect("runtime trust revalidation");
+        let verified = target
+            .registry
+            .resolve(&target.runtime)
+            .expect("verified runtime");
+        let args: Vec<std::ffi::OsString> =
+            verified.args.iter().map(std::ffi::OsString::from).collect();
+        let (version, version_ms, reclaim) = version_probe(&verified.canonical, &args).await;
         println!(
-            "LIVE tool={tool} resolved={} lookup_ms={} version={:?} version_ms={}",
-            canonical.display(),
-            lookup.as_millis(),
-            version,
+            "LIVE tool={tool} version={version:?} version_ms={} reclaim={reclaim}",
             version_ms.as_millis()
         );
         for run in ["cold", "warm", "warm"] {
-            direct_probe(&canonical, tool, run).await;
-            supervised_probe(tool, run).await;
+            target
+                .registry
+                .revalidate(&target.runtime)
+                .expect("runtime trust revalidation");
+            let direct = direct_probe(&verified.canonical, &args, tool, run).await;
+            let supervised = supervised_probe(&target, tool, run).await;
+            assert_eq!(
+                direct == "OK",
+                supervised == "OK",
+                "modes disagree for {tool}/{run}"
+            );
         }
     }
 }

@@ -139,15 +139,16 @@ async fn failed_probe_is_distinct_from_not_installed_and_untrusted() {
     let manifest = fixture.manifest(&["ke-bucket-missing", "ke-bucket-untrusted"]);
     let env = fixture.env("/bin/zsh");
 
-    let missing = Discovery::run(
-        &manifest,
-        &env,
-        &Supervisor::new(),
-        &RuntimeRegistry::new(),
-    )
-    .await;
-    assert_eq!(answer(&missing, "ke-bucket-missing"), &Discovered::NotInstalled);
-    assert!(matches!(answer(&missing, "ke-bucket-untrusted"), Discovered::UntrustedFile(_)));
+    let missing =
+        Discovery::run(&manifest, &env, &Supervisor::new(), &RuntimeRegistry::new()).await;
+    assert_eq!(
+        answer(&missing, "ke-bucket-missing"),
+        &Discovered::NotInstalled
+    );
+    assert!(matches!(
+        answer(&missing, "ke-bucket-untrusted"),
+        Discovered::UntrustedFile(_)
+    ));
 
     let mut failed_env = env;
     failed_env.deadline = Duration::ZERO;
@@ -164,7 +165,10 @@ async fn failed_probe_is_distinct_from_not_installed_and_untrusted() {
             "expected ProbeFailed for {expected}: {failed:#?}"
         );
     }
-    assert!(!failed.candidates.iter().any(|(_, verdict)| matches!(verdict, Discovered::NotInstalled | Discovered::UntrustedFile(_))));
+    assert!(!failed.candidates.iter().any(|(_, verdict)| matches!(
+        verdict,
+        Discovered::NotInstalled | Discovered::UntrustedFile(_)
+    )));
 }
 
 #[tokio::test]
@@ -183,7 +187,14 @@ async fn same_name_in_another_path_does_not_verify_the_requested_command() {
     )
     .await;
     assert_eq!(answer(&report, "ke-same-name"), &Discovered::NotInstalled);
-    assert_eq!(report.candidates.iter().filter(|(_, verdict)| matches!(verdict, Discovered::Verified(_))).count(), 0);
+    assert_eq!(
+        report
+            .candidates
+            .iter()
+            .filter(|(_, verdict)| matches!(verdict, Discovered::Verified(_)))
+            .count(),
+        0
+    );
 }
 
 #[tokio::test]
@@ -295,7 +306,11 @@ async fn untrusted_and_non_executable_files_are_rejected() {
     let wrapper = fixture.executable("ke-non-executable-wrapper", "exit 0");
     fs::write(&wrapper, "#!/not/an/interpreter\nexit 0\n").expect("invalid shebang");
     let report = Discovery::run(
-        &fixture.manifest(&["ke-world-writable", "ke-non-executable-wrapper", "ke-not-executable"]),
+        &fixture.manifest(&[
+            "ke-world-writable",
+            "ke-non-executable-wrapper",
+            "ke-not-executable",
+        ]),
         &fixture.env("/bin/zsh"),
         &Supervisor::new(),
         &RuntimeRegistry::new(),
@@ -308,8 +323,16 @@ async fn untrusted_and_non_executable_files_are_rejected() {
         ),
         "{report:#?}"
     );
-    assert_eq!(answer(&report, "ke-not-executable"), &Discovered::NotInstalled);
-    assert!(!report.candidates.iter().any(|(_, verdict)| matches!(verdict, Discovered::ProbeFailed(_))));
+    assert_eq!(
+        answer(&report, "ke-not-executable"),
+        &Discovered::NotInstalled
+    );
+    assert!(
+        !report
+            .candidates
+            .iter()
+            .any(|(_, verdict)| matches!(verdict, Discovered::ProbeFailed(_)))
+    );
     assert!(
         matches!(
             answer(&report, "ke-non-executable-wrapper"),
@@ -386,17 +409,14 @@ async fn discovery_finds_tools_under_env_override_directories() {
     }
     let mut env = fixture.env("/bin/zsh");
     env.env = HashMap::from([
-        ("VOLTA_HOME".to_owned(), volta.to_string_lossy().into_owned()),
+        (
+            "VOLTA_HOME".to_owned(),
+            volta.to_string_lossy().into_owned(),
+        ),
         ("NVM_DIR".to_owned(), nvm.to_string_lossy().into_owned()),
     ]);
     let manifest = fixture.manifest(&["ke-volta-tool", "ke-nvm-tool"]);
-    let report = Discovery::run(
-        &manifest,
-        &env,
-        &Supervisor::new(),
-        &RuntimeRegistry::new(),
-    )
-    .await;
+    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &RuntimeRegistry::new()).await;
     for name in ["ke-volta-tool", "ke-nvm-tool"] {
         assert!(
             matches!(answer(&report, name), Discovered::Verified(_)),

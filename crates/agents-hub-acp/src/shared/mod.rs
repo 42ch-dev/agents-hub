@@ -41,6 +41,70 @@ const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const SESSION_BUDGET: Duration = Duration::from_secs(5);
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy)]
+struct Deadlines {
+    started: Instant,
+    startup: Instant,
+    total: Instant,
+}
+
+impl Deadlines {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            startup: now + STARTUP_BUDGET,
+            total: now + HANDSHAKE_BUDGET,
+        }
+    }
+
+    fn remaining(&self, stage: HandshakeStage, bound: Duration) -> Duration {
+        let deadline = match stage {
+            HandshakeStage::Startup => self.startup,
+            HandshakeStage::Initialize | HandshakeStage::SessionNew => self.total,
+        };
+        bound.min(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn shutdown_request(&self) -> ReclaimRequest {
+        let remaining = self.total.saturating_duration_since(Instant::now());
+        ReclaimRequest {
+            reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: agents_hub_core::supervise::ReclaimBudget {
+                term_grace: remaining * 4 / 5,
+                kill_grace: remaining - remaining * 4 / 5,
+                poll: Duration::from_millis(20),
+            },
+        }
+    }
+
+    fn cleanup_error(&self, mut primary: Refused, proof: &ReclaimProof) -> Refused {
+        use agents_hub_core::supervise::{Cleanup, TreeExit};
+        let reclaimed = matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly)
+            && matches!(proof.cleanup, Cleanup::Done { .. });
+        if reclaimed {
+            return primary;
+        }
+        let timed_out = Instant::now() >= self.total;
+        let mut message = if timed_out {
+            format!("{}; TIMEOUT:shutdown", primary.message)
+        } else {
+            format!("{}; reclaim={:?}", primary.message, proof.class())
+        };
+        if timed_out {
+            message.push_str("; reclaim not verified");
+        }
+        primary.code = if timed_out {
+            Refusal::Timeout
+        } else {
+            primary.code
+        };
+        primary.message = message;
+        primary
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandshakeStage {
     Startup,
@@ -527,7 +591,20 @@ impl AcpDriver {
                 closed: AtomicBool::new(false),
                 close_proof: Mutex::new(None),
             }),
-            Err(refusal) => {
+            Err(mut refusal) => {
+                if let agents_hub_core::supervise::LeaderState::Exited(status) = tree.leader() {
+                    if !status.success() {
+                        refusal =
+                            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
+                    } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out()
+                    {
+                        refusal = refused(
+                            Refusal::ProtocolError,
+                            "ACP process closed before handshake completed",
+                        );
+                    }
+                }
+
                 join.abort();
                 let proof = tree.reclaim(deadlines.shutdown_request()).await;
                 Err(deadlines.cleanup_error(refusal, &proof))
@@ -607,9 +684,44 @@ impl Driver for AcpDriver {
                 .await;
             let _ = result;
         });
-        let handshake = wait_handshake(&mut ready_rx, &trace).await;
+        let mut handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
+        if let Err(refusal) = &mut handshake {
+            if let agents_hub_core::supervise::LeaderState::Exited(status) = tree.leader() {
+                if !status.success() {
+                    *refusal = refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
+                } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out() {
+                    *refusal = refused(
+                        Refusal::ProtocolError,
+                        "ACP process closed before handshake completed",
+                    );
+                }
+            }
+        }
         join.abort();
-        let _ = tree.reclaim(shutdown_request()).await;
+        let proof = tree.reclaim(deadlines.shutdown_request()).await;
+        let handshake = match handshake {
+            Ok(value) => {
+                if !matches!(
+                    proof.cleanup,
+                    agents_hub_core::supervise::Cleanup::Done { .. }
+                ) || !matches!(
+                    proof.tree_exit,
+                    agents_hub_core::supervise::TreeExit::Gone
+                        | agents_hub_core::supervise::TreeExit::ZombiesOnly
+                ) {
+                    Err(deadlines.cleanup_error(
+                        refused(
+                            Refusal::DescendantsAlive,
+                            format!("ACP probe reclaim={:?}", proof.class()),
+                        ),
+                        &proof,
+                    ))
+                } else {
+                    Ok(value)
+                }
+            }
+            Err(refusal) => Err(deadlines.cleanup_error(refusal, &proof)),
+        };
         let (handshake, negotiated) = handshake?;
         Ok(ProbeReport {
             runtime: runtime_handle,

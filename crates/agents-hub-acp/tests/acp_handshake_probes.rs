@@ -48,7 +48,6 @@ fn current_uid() -> u32 {
     unsafe { geteuid() }
 }
 
-
 fn manifest_for(tool: &str, command: &str, args: &[&str]) -> Manifest {
     let args_json = args
         .iter()
@@ -100,7 +99,18 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
                         println!(
                             "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} lookup_ms={} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={} close={:?}",
                             lookup_ms.as_millis(),
-                            close.map(|proof| proof.class())
+                            match &close {
+                                Ok(proof)
+                                    if matches!(proof.cleanup, Cleanup::Done { .. })
+                                        && matches!(
+                                            proof.tree_exit,
+                                            TreeExit::Gone | TreeExit::ZombiesOnly
+                                        ) =>
+                                    "HANDSHAKE_RECLAIMED",
+                                Ok(_) => "RECLAIM_FAILED",
+                                Err(refusal) => return Outcome::ReclaimFailed(refusal.code),
+                            },
+                            close.as_ref().ok().map(|proof| proof.class())
                         );
                         Outcome::HandshakeReclaimed
                     }
@@ -175,6 +185,62 @@ async fn absent_binary_is_not_installed_and_recorded() {
         started.elapsed() < TOOL_BUDGET,
         "absent probe exceeded its bound: {:?}",
         started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn refused_handshake_returns_failure_classification() {
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let root = TempDir::new().expect("probe root");
+    let command = "agents-hub-acp-refusal-fixture-4f3c";
+    let home = root.path().join("home");
+    fs::create_dir_all(home.join("bin")).expect("probe bin");
+    for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
+        fs::write(home.join(name), "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n").expect("rc file");
+    }
+    fs::create_dir_all(home.join(".config/fish")).expect("fish config dir");
+    fs::write(
+        home.join(".config/fish/config.fish"),
+        "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
+    )
+    .expect("fish config");
+    let program = home.join("bin").join(command);
+    fs::write(&program, "#!/bin/sh\nread -r line\nexit 0\n").expect("refusal wrapper");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("executable");
+    let old_home = std::env::var_os("HOME");
+    let old_path = std::env::var_os("PATH");
+    let probe_path = std::env::join_paths([
+        home.join("bin"),
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .expect("fixture PATH");
+    // SAFETY: this file's serial guard covers the fixture environment.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("PATH", probe_path);
+        std::env::set_var("FIXTURE_PLAN", "version 2");
+    }
+    let outcome = probe_tool("refusal-fixture", command, &[]).await;
+    unsafe {
+        std::env::remove_var("FIXTURE_PLAN");
+        if let Some(value) = old_home {
+            std::env::set_var("HOME", value);
+        }
+        if let Some(value) = old_path {
+            std::env::set_var("PATH", value);
+        }
+    }
+    assert!(
+        matches!(
+            outcome,
+            Outcome::HandshakeFailed(Refusal::ProtocolError)
+                | Outcome::HandshakeFailed(Refusal::Timeout)
+        ),
+        "unexpected outcome: {outcome:?}"
     );
 }
 

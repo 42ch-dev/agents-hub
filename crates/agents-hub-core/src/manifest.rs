@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
 use serde::de::Error as _;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::Transport;
@@ -147,11 +147,17 @@ impl Manifest {
         self.entries
             .iter()
             .find(|entry| {
-                entry.command.as_deref().is_some_and(|command| normalize_name(command) == name)
+                entry
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| normalize_name(command) == name)
             })
             .or_else(|| {
                 self.entries.iter().find(|entry| {
-                    entry.aliases.iter().any(|alias| normalize_name(alias) == name)
+                    entry
+                        .aliases
+                        .iter()
+                        .any(|alias| normalize_name(alias) == name)
                 })
             })
     }
@@ -193,10 +199,7 @@ impl Entry {
                 .display_name
                 .clone()
                 .or_else(|| self.display_name.clone()),
-            command: override_
-                .command
-                .clone()
-                .or_else(|| self.command.clone()),
+            command: override_.command.clone().or_else(|| self.command.clone()),
             aliases: if override_.aliases.is_empty() {
                 self.aliases.clone()
             } else {

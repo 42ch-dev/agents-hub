@@ -1,9 +1,9 @@
 //! Public manifest schema, normalization and override tests.
 
-use agents_hub_core::manifest::{
-    resolve, Entry, Manifest, ManifestError, Overrides, Probe, ProbeShell,
-};
 use agents_hub_core::discovery::Discovery;
+use agents_hub_core::manifest::{
+    Entry, Manifest, ManifestError, Overrides, Probe, ProbeShell, resolve,
+};
 use agents_hub_core::{Sdk, Transport};
 use serde_json::json;
 
@@ -44,21 +44,21 @@ fn three_entry_manifest_round_trips_through_json() {
 
 #[test]
 fn normalize_trims_and_lowercases() {
-    let manifest = Manifest::parse(
-        r#"{"entries": [{"id": "command-owner", "command": "  SHARED  "}]}"#,
-    )
-    .expect("parse command");
+    let manifest =
+        Manifest::parse(r#"{"entries": [{"id": "command-owner", "command": "  SHARED  "}]}"#)
+            .expect("parse command");
     assert_eq!(
-        manifest.normalize(" shared ").map(|entry| entry.id.as_str()),
+        manifest
+            .normalize(" shared ")
+            .map(|entry| entry.id.as_str()),
         Some("command-owner")
     );
 }
 
 #[test]
 fn duplicate_ids_and_ambiguous_aliases_are_refused() {
-    let duplicate =
-        Manifest::parse(r#"{"entries": [{"id": "same"}, {"id": "same"}]}"#)
-            .expect_err("duplicate id must fail");
+    let duplicate = Manifest::parse(r#"{"entries": [{"id": "same"}, {"id": "same"}]}"#)
+        .expect_err("duplicate id must fail");
     assert!(matches!(duplicate, ManifestError::DuplicateId(id) if id == "same"));
 
     let ambiguous = Manifest::parse(
@@ -126,37 +126,118 @@ fn run_pty_and_tui_transport_recipes_are_refused() {
 fn builtin_executable_anchors_match_pinned_recipes() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
     let entries = [
-        ("claude", "claude", &["claude-code"][..], "native_sdk", "claude", &[][..]),
+        (
+            "claude",
+            "claude",
+            &["claude-code"][..],
+            "native_sdk",
+            "claude",
+            &[][..],
+        ),
         ("codex", "codex", &[][..], "native_sdk", "codex", &[][..]),
         ("dsh", "dsh", &[][..], "native_sdk", "dsh", &[][..]),
         ("omp", "omp", &["oh-my-pi"][..], "rpc", "omp-rpc", &[][..]),
         ("hermes", "hermes", &[][..], "acp", "acp", &["acp"][..]),
-        ("kimi", "kimi", &["kimi-code", "kimicodecli"][..], "acp", "acp", &["acp"][..]),
-        ("opencode", "opencode", &["opencode-v2"][..], "acp", "acp", &["acp"][..]),
-        ("agy", "agy", &["antigravity"][..], "acp", "acp", &["acp", "--process-per-session"][..]),
-        ("cursor-agent", "cursor-agent", &["agent", "cursor"][..], "acp", "acp", &["acp"][..]),
-        ("qodercli", "qodercli", &["qoder"][..], "acp", "acp", &["--acp"][..]),
+        (
+            "kimi",
+            "kimi",
+            &["kimi-code", "kimicodecli"][..],
+            "acp",
+            "acp",
+            &["acp"][..],
+        ),
+        (
+            "opencode",
+            "opencode",
+            &["opencode-v2"][..],
+            "acp",
+            "acp",
+            &["acp"][..],
+        ),
+        (
+            "agy",
+            "agy",
+            &["antigravity"][..],
+            "acp",
+            "acp",
+            &["acp", "--process-per-session"][..],
+        ),
+        (
+            "cursor-agent",
+            "cursor-agent",
+            &["agent", "cursor"][..],
+            "acp",
+            "acp",
+            &["acp"][..],
+        ),
+        (
+            "qodercli",
+            "qodercli",
+            &["qoder"][..],
+            "acp",
+            "acp",
+            &["--acp"][..],
+        ),
     ];
     let mut canonical = std::collections::BTreeSet::new();
     let mut aliases = std::collections::BTreeSet::<String>::new();
     for (id, command, expected_aliases, transport, recipe, args) in entries {
-        let entry = manifest.entries.iter().find(|entry| entry.id == id).unwrap_or_else(|| panic!("missing anchor {id}"));
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap_or_else(|| panic!("missing anchor {id}"));
         assert_eq!(entry.command.as_deref(), Some(command), "{id}");
         assert_eq!(entry.aliases, expected_aliases, "{id}");
-        assert!(canonical.insert(command.to_owned()), "duplicate command {command}");
-        assert_eq!(entry.transport, Some(expected_transport(transport, recipe, args)), "{id}");
+        assert!(
+            canonical.insert(command.to_owned()),
+            "duplicate command {command}"
+        );
+        assert_eq!(
+            entry.transport,
+            Some(expected_transport(transport, recipe, args)),
+            "{id}"
+        );
         for alias in expected_aliases {
             assert!(aliases.insert(alias.to_string()), "duplicate alias {alias}");
             for spelling in [alias.to_string(), format!("  {}  ", alias.to_uppercase())] {
-                assert_eq!(manifest.normalize(&spelling).map(|entry| entry.id.as_str()), Some(id), "{spelling}");
+                assert_eq!(
+                    manifest.normalize(&spelling).map(|entry| entry.id.as_str()),
+                    Some(id),
+                    "{spelling}"
+                );
             }
         }
-        assert_eq!(manifest.normalize(&format!("  {}  ", command.to_uppercase())).map(|entry| entry.id.as_str()), Some(id), "{command}");
-        assert_eq!(manifest.probe_commands().iter().filter(|(entry_id, _)| entry_id == id).count(), 1 + expected_aliases.len(), "{id}");
+        assert_eq!(
+            manifest
+                .normalize(&format!("  {}  ", command.to_uppercase()))
+                .map(|entry| entry.id.as_str()),
+            Some(id),
+            "{command}"
+        );
+        assert_eq!(
+            manifest
+                .probe_commands()
+                .iter()
+                .filter(|(entry_id, _)| entry_id == id)
+                .count(),
+            1 + expected_aliases.len(),
+            "{id}"
+        );
     }
-    assert!(canonical.is_disjoint(&aliases), "alias shadows a canonical command");
-    let executable = manifest.entries.iter().filter(|entry| entry.transport.is_some()).count();
-    assert!(executable >= 10, "only {executable} executable declarations");
+    assert!(
+        canonical.is_disjoint(&aliases),
+        "alias shadows a canonical command"
+    );
+    let executable = manifest
+        .entries
+        .iter()
+        .filter(|entry| entry.transport.is_some())
+        .count();
+    assert!(
+        executable >= 10,
+        "only {executable} executable declarations"
+    );
     assert!(manifest.normalize("not-an-installed-alias").is_none());
 }
 
@@ -164,10 +245,22 @@ fn expected_transport(kind: &str, recipe: &str, args: &[&str]) -> Transport {
     let args = args.iter().map(|arg| (*arg).to_owned()).collect();
     match (kind, recipe) {
         ("acp", "acp") => Transport::Acp { args },
-        ("native_sdk", "claude") => Transport::NativeSdk { sdk: Sdk::Claude, args },
-        ("native_sdk", "codex") => Transport::NativeSdk { sdk: Sdk::Codex, args },
-        ("native_sdk", "dsh") => Transport::NativeSdk { sdk: Sdk::Dsh, args },
-        ("rpc", "omp-rpc") => Transport::Rpc { protocol: recipe.to_owned(), args },
+        ("native_sdk", "claude") => Transport::NativeSdk {
+            sdk: Sdk::Claude,
+            args,
+        },
+        ("native_sdk", "codex") => Transport::NativeSdk {
+            sdk: Sdk::Codex,
+            args,
+        },
+        ("native_sdk", "dsh") => Transport::NativeSdk {
+            sdk: Sdk::Dsh,
+            args,
+        },
+        ("rpc", "omp-rpc") => Transport::Rpc {
+            protocol: recipe.to_owned(),
+            args,
+        },
         _ => panic!("unexpected test recipe {kind}/{recipe}"),
     }
 }
@@ -177,7 +270,10 @@ fn native_sdk_schema_accepts_claude_and_dsh() {
     for sdk in ["claude", "dsh", "codex"] {
         let manifest = json!({"entries": [{"id": sdk, "transport": {"native_sdk": {"sdk": sdk}}}]});
         let parsed = Manifest::parse(&manifest.to_string()).expect("native SDK schema");
-        assert_eq!(parsed.entries[0].transport, Some(expected_transport("native_sdk", sdk, &[])));
+        assert_eq!(
+            parsed.entries[0].transport,
+            Some(expected_transport("native_sdk", sdk, &[]))
+        );
     }
 }
 
@@ -191,7 +287,13 @@ fn builtin_transport_fields_reject_unknown_and_pty_arguments() {
         json!({"acp": {"args": [], "unknown": true}}),
     ] {
         let manifest = json!({"entries": [{"id": "invalid", "transport": transport}]});
-        assert!(matches!(Manifest::parse(&manifest.to_string()), Err(ManifestError::Parse(_))), "{manifest}");
+        assert!(
+            matches!(
+                Manifest::parse(&manifest.to_string()),
+                Err(ManifestError::Parse(_))
+            ),
+            "{manifest}"
+        );
     }
 }
 
@@ -224,7 +326,10 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
         transport: None,
         probe: None,
     };
-    assert_eq!(builtin.over(&empty).expect("empty override inherits"), builtin);
+    assert_eq!(
+        builtin.over(&empty).expect("empty override inherits"),
+        builtin
+    );
 }
 
 #[test]
@@ -278,7 +383,9 @@ fn resolve_layers_app_then_user_over_builtin_field_by_field() {
         },
     )
     .expect("resolve overrides");
-    let entry = resolved.normalize("user-cursor").expect("overridden command");
+    let entry = resolved
+        .normalize("user-cursor")
+        .expect("overridden command");
     assert_eq!(entry.display_name.as_deref(), Some("App Cursor"));
     assert_eq!(entry.command.as_deref(), Some("user-cursor"));
     assert_eq!(entry.aliases, vec!["user-agent"]);
@@ -295,10 +402,8 @@ fn resolve_layers_app_then_user_over_builtin_field_by_field() {
 #[test]
 fn resolve_keeps_builtin_order_and_appends_new_ids() {
     let builtin = three_entries();
-    let user = Manifest::parse(
-        r#"{"entries": [{"id": "user-only", "command": "user-only"}]}"#,
-    )
-    .expect("user entry");
+    let user = Manifest::parse(r#"{"entries": [{"id": "user-only", "command": "user-only"}]}"#)
+        .expect("user entry");
     let app = Manifest::parse(r#"{"entries": [{"id": "app-only", "aliases": ["app"]}]}"#)
         .expect("app entry");
     let resolved = resolve(
