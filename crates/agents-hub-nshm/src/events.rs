@@ -222,9 +222,9 @@ impl EventMapper {
                 None => failed(seq),
             },
             TurnFrame::ToolCall { id, name, input } => {
-                if id.len() > MAX_STRING_BYTES {
+                let Some(id) = sanitize_string(id) else {
                     return failed(seq);
-                }
+                };
                 let name = sanitize_tool_name(&name);
                 match sanitize_input(input) {
                     Some(input) => {
@@ -240,6 +240,9 @@ impl EventMapper {
                 }
             }
             TurnFrame::ToolCallUpdate { id, output } => {
+                let Some(id) = sanitize_string(id) else {
+                    return failed(seq);
+                };
                 if !self.tool_calls.contains(&id) {
                     return FrameView::Status {
                         seq,
@@ -508,6 +511,17 @@ mod tests {
         assert!(unsafe_text("sk-abcdefghijklmnopqrst"));
         assert!(unsafe_text("pid=4242"));
         assert!(!unsafe_text("sk-short"));
+        assert!(matches!(
+            mapper.map(TurnFrame::ToolCall {
+                id: "/Users/canary/id".to_owned(),
+                name: "read".to_owned(),
+                input: Value::Null,
+            }),
+            FrameView::Status {
+                message: StatusMessage::Failed,
+                ..
+            }
+        ));
     }
 
     #[test]
