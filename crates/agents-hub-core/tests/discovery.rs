@@ -70,6 +70,7 @@ impl Fixture {
             home: self.home.clone(),
             uid: current_uid(),
             deadline: Duration::from_secs(5),
+            env: HashMap::new(),
         }
     }
 }
@@ -310,6 +311,41 @@ fn path_enrichment_keeps_only_existing_directories_and_preserves_order() {
             .iter()
             .any(|entry| entry == &PathBuf::from("/caller/bin"))
     );
+}
+
+#[tokio::test]
+async fn discovery_finds_tools_under_env_override_directories() {
+    let fixture = Fixture::new();
+    let root = fixture._root.path();
+    let volta = root.join("volta");
+    let volta_bin = volta.join("bin");
+    let nvm = root.join("nvm");
+    let nvm_bin = nvm.join("versions/node/v22.0.0/bin");
+    for (dir, name) in [(&volta_bin, "ke-volta-tool"), (&nvm_bin, "ke-nvm-tool")] {
+        fs::create_dir_all(dir).expect("override bin directory");
+        let path = dir.join(name);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").expect("override tool");
+        set_mode(&path, 0o755);
+    }
+    let mut env = fixture.env("/bin/zsh");
+    env.env = HashMap::from([
+        ("VOLTA_HOME".to_owned(), volta.to_string_lossy().into_owned()),
+        ("NVM_DIR".to_owned(), nvm.to_string_lossy().into_owned()),
+    ]);
+    let manifest = fixture.manifest(&["ke-volta-tool", "ke-nvm-tool"]);
+    let report = Discovery::run(
+        &manifest,
+        &env,
+        &Supervisor::new(),
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    for name in ["ke-volta-tool", "ke-nvm-tool"] {
+        assert!(
+            matches!(answer(&report, name), Discovered::Verified(_)),
+            "{report:#?}"
+        );
+    }
 }
 
 #[test]

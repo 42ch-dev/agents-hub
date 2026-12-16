@@ -168,4 +168,21 @@ mod tests {
             .expect("second alias");
         assert_eq!(nvm_node_bin(&nvm), target.join("bin"));
     }
+
+    #[test]
+    fn detect_honors_volta_and_nvm_env_overrides() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let volta = temp.path().join("volta");
+        fs::create_dir_all(volta.join("bin")).expect("volta bin");
+        let nvm = temp.path().join("nvm");
+        let node_bin = nvm.join("versions/node/v20.0.0/bin");
+        fs::create_dir_all(&node_bin).expect("nvm node bin");
+        let env = HashMap::from([
+            ("VOLTA_HOME".to_owned(), volta.to_string_lossy().into_owned()),
+            ("NVM_DIR".to_owned(), nvm.to_string_lossy().into_owned()),
+        ]);
+        let detected = PathEnrichment::detect(&temp.path().join("home"), &env);
+        assert!(detected.dirs.contains(&volta.join("bin")));
+        assert!(detected.dirs.contains(&node_bin));
+    }
 }

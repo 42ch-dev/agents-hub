@@ -4,7 +4,6 @@
 
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -66,6 +65,7 @@ async fn run() {
         }
     });
     let mut thread_id = String::new();
+    let mut turn_count = 0_u64;
     let mut active: Option<(String, String, mpsc::UnboundedSender<serde_json::Value>)> = None;
     let children = Arc::new(tokio::sync::Mutex::new(Vec::<Child>::new()));
     while let Some(line) = input_rx.recv().await {
@@ -127,7 +127,9 @@ async fn run() {
                 let _params: TurnStartParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("turn/start params");
-                let turn_id = format!("turn-{}", std::process::id());
+                let turn_index = turn_count;
+                turn_count += 1;
+                let turn_id = format!("turn-{}-{turn_index}", std::process::id());
                 if let Some(path) = &plan_file {
                     std::fs::write(path, "started").expect("write turn readiness");
                 }
@@ -174,6 +176,7 @@ async fn run() {
                         &turn_id,
                         pid_file.as_deref(),
                         plan_file.as_deref(),
+                        turn_index,
                         &mut reply_rx,
                         &children,
                     )
@@ -181,29 +184,13 @@ async fn run() {
                 });
             }
             methods::TURN_INTERRUPT => {
-                let params: TurnInterruptParams =
+                let _params: TurnInterruptParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("turn/interrupt params");
-                if plan == "hang-ignore-cancel" {
-                    respond(&writer, &request.id, &TurnInterruptResponse::default()).await;
-                    if let Some((_, _, replies)) = active.take() {
-                        let _ = replies.send(serde_json::Value::Null);
-                    }
-                } else {
-                    if let Some((_, _, replies)) = active.take() {
-                        let _ = replies.send(serde_json::Value::Null);
-                    }
-                    complete(
-                        &writer,
-                        &params.thread_id,
-                        &params.turn_id,
-                        TurnStatus::Interrupted,
-                    )
-                    .await;
-                    respond(&writer, &request.id, &TurnInterruptResponse::default()).await;
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    std::process::exit(0);
+                if let Some((_, _, replies)) = active.take() {
+                    let _ = replies.send(serde_json::Value::Null);
                 }
+                respond(&writer, &request.id, &TurnInterruptResponse::default()).await;
             }
             _ => error_response(&writer, &request.id, -32601, "method not supported").await,
         }
@@ -219,12 +206,32 @@ async fn run_plan(
     turn_id: &str,
     pid_file: Option<&str>,
     plan_file: Option<&str>,
+    turn_index: u64,
     replies: &mut mpsc::UnboundedReceiver<serde_json::Value>,
     children: &Arc<tokio::sync::Mutex<Vec<Child>>>,
 ) {
     let mut parts = plan.split_whitespace();
     let name = parts.next().unwrap_or("echo");
     match name {
+        "cancel-then-echo" => {
+            if turn_index == 0 {
+                let _ = replies.recv().await;
+                complete(writer, thread_id, turn_id, TurnStatus::Interrupted).await;
+            } else {
+                notify(
+                    writer,
+                    methods::AGENT_MESSAGE_DELTA,
+                    &AgentMessageDeltaNotification {
+                        delta: "second-turn".to_owned(),
+                        item_id: "item-second".to_owned(),
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    },
+                )
+                .await;
+                complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+            }
+        }
         "echo" => {
             let frames = parts
                 .next()

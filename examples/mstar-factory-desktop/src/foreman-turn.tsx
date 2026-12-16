@@ -20,7 +20,13 @@ export async function runForemanTurn(
 ): Promise<{ probe: ProbeView; outcome: TurnOutcomeView; proof: ReclaimProofView }> {
   const probe = await hub.probe(runtime);
   const session = await hub.openSession(runtime, { profile: "agentic", policy });
-  const outcome = await session.turn({ profile: "agentic", prompt }, onFrame);
+  let outcome: TurnOutcomeView;
+  try {
+    outcome = await session.turn({ profile: "agentic", prompt }, onFrame);
+  } catch (error) {
+    await session.close().catch(() => {});
+    throw error;
+  }
   const proof = await session.close();
   return { probe, outcome, proof };
 }

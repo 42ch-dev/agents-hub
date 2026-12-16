@@ -58,7 +58,7 @@ impl Discovery {
         supervisor: &Supervisor,
         registry: &RuntimeRegistry,
     ) -> DiscoveryReport {
-        let path = PathEnrichment::detect(&env.home, &std::collections::HashMap::new());
+        let path = PathEnrichment::detect(&env.home, &env.env);
         let startup = path
             .dirs
             .iter()

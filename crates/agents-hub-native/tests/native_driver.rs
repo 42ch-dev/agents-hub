@@ -73,6 +73,7 @@ impl Fixture {
             home: self.home.clone(),
             uid: current_uid(),
             deadline: Duration::from_secs(5),
+            env: std::collections::HashMap::new(),
         }
     }
 
@@ -343,6 +344,80 @@ async fn cancel_settles_interrupted_turn() {
     session.cancel().await.expect("cancel");
     let outcome = turn.await.expect("join").expect("turn result");
     assert_eq!(outcome.stop, StopReason::Cancelled);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn closed_session_refuses_turn_and_cancel() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture.open(&registry, &runtime, None).await;
+    session.close().await.expect("close");
+    let recorder = Recorder::default();
+    let turn = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect_err("closed turn");
+    assert_eq!(turn.code, Refusal::HandleClosed);
+    let cancel = session.cancel().await.expect_err("closed cancel");
+    assert_eq!(cancel.code, Refusal::HandleClosed);
+}
+
+#[tokio::test]
+async fn cancel_aligns_stream_for_next_resident_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("cancel-then-echo");
+    let _env = FixtureEnv::set(&fixture, "cancel-then-echo");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = Arc::new(fixture.open(&registry, &runtime, None).await);
+    let first = Recorder::default();
+    let turn_session = session.clone();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "first".to_owned(),
+                },
+                &first,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    loop {
+        match session.cancel().await {
+            Ok(()) => break,
+            Err(error) if error.code == Refusal::InvalidInput => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("cancel failed: {error:?}"),
+        }
+    }
+    let first_outcome = turn.await.expect("join").expect("first turn");
+    assert_eq!(first_outcome.stop, StopReason::Cancelled);
+    let second = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "second".to_owned(),
+            },
+            &second,
+        )
+        .await
+        .expect("second turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let frames = second.0.lock().unwrap();
+    assert_eq!(frames.len(), 1, "second turn frames: {frames:?}");
+    assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "second-turn"));
+    drop(frames);
     session.close().await.expect("close");
 }
 

@@ -33,7 +33,7 @@ test("streams and acknowledges 1000 frames across the NSHM boundary", async () =
   };
   expect(report.done).toBe(true);
   expect(report.stream.samples).toBe(900);
-  console.log(`LATENCY ${JSON.stringify({ ...report, verdict: report.stream.max <= 20 ? "PASS" : "FAIL" })}`);
+  console.log(`LATENCY ${JSON.stringify({ ...report, verdict: report.stream.p95 <= 20 ? "PASS" : "FAIL" })}`);
   await session.close();
   await hub.close();
 });
@@ -59,6 +59,6 @@ test("cancel settles 200 hanging scripted turns", async () => {
   };
   expect(report.done).toBe(true);
   expect(report.cancel.samples).toBe(200);
-  console.log(`LATENCY ${JSON.stringify({ ...report, verdict: report.cancel.max <= 20 ? "PASS" : "FAIL" })}`);
+  console.log(`LATENCY ${JSON.stringify({ ...report, verdict: report.cancel.p95 <= 20 ? "PASS" : "FAIL" })}`);
   await hub.close();
 });

@@ -191,9 +191,27 @@ async fn spawn_acp(
     };
     let program = verified.canonical.clone();
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let env: Vec<(String, OsString)> = ["FIXTURE_PLAN", "FIXTURE_PID_FILE"]
-        .into_iter()
-        .filter_map(|key| std::env::var_os(key).map(|value| (key.to_owned(), value)))
+    const ENV_ALLOWLIST: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TMPDIR",
+        "SHELL",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "FIXTURE_PLAN",
+        "FIXTURE_PID_FILE",
+    ];
+    let env: Vec<(String, OsString)> = std::env::vars_os()
+        .filter(|(key, _)| {
+            key.to_str()
+                .is_some_and(|key| ENV_ALLOWLIST.contains(&key))
+        })
+        .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
         .collect();
     let spec = SpawnSpec {
         program: &program,

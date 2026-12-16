@@ -1,5 +1,6 @@
 //! Nonce-framed, single-batch shell discovery and executable trust checks.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,8 @@ pub struct ProbeEnv {
     pub uid: u32,
     /// Maximum duration of the shell batch.
     pub deadline: Duration,
+    /// Caller environment overrides used for PATH enrichment.
+    pub env: HashMap<String, String>,
 }
 
 /// One shell attempt, including the `/bin/sh` fallback.

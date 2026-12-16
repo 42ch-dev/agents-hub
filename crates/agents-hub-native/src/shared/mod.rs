@@ -26,6 +26,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use crate::agentic::respond_request;
 
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
+const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -269,6 +270,9 @@ impl Session for CodexSession {
             return Err(Refusal::HandleClosed.into());
         }
         let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
         let (prompt, schema) = match request {
             TurnRequest::Agentic { prompt } => (prompt, None),
             TurnRequest::PureReasoning(_) => {
@@ -293,28 +297,61 @@ impl Session for CodexSession {
             })
             .await
             .map_err(sdk_error)?;
-        *self.active_turn.lock().await = Some((self.thread_id.clone(), response.turn.id));
-        let result = tokio::select! {
-            result = stream_turn(&mut client, &self.policy, sink) => result,
-            () = self.close_notify.notified() => Ok(cancelled_outcome()),
-            () = self.cancel_notify.notified() => Ok(cancelled_outcome()),
+        let turn_id = response.turn.id;
+        *self.active_turn.lock().await = Some((self.thread_id.clone(), turn_id.clone()));
+        let result = {
+            enum Phase {
+                Done(Result<TurnOutcome, Refused>),
+                Cancel,
+                Close,
+            }
+            let phase = tokio::select! {
+                result = stream_turn(&mut client, &self.policy, sink) => Phase::Done(result),
+                () = self.close_notify.notified() => Phase::Close,
+                () = self.cancel_notify.notified() => Phase::Cancel,
+            };
+            match phase {
+                Phase::Done(result) => result,
+                Phase::Close => Ok(cancelled_outcome()),
+                Phase::Cancel => {
+                    if self.closed.load(Ordering::Acquire) {
+                        Ok(cancelled_outcome())
+                    } else {
+                        let interrupt = async {
+                            client
+                                .turn_interrupt(&TurnInterruptParams {
+                                    thread_id: self.thread_id.clone(),
+                                    turn_id: turn_id.clone(),
+                                })
+                                .await
+                                .map_err(sdk_error)?;
+                            stream_turn(&mut client, &self.policy, sink).await
+                        };
+                        tokio::select! {
+                            result = tokio::time::timeout(CANCEL_DRAIN_BUDGET, interrupt) => {
+                                match result {
+                                    Ok(result) => result,
+                                    Err(_) => Ok(cancelled_outcome()),
+                                }
+                            }
+                            () = self.close_notify.notified() => Ok(cancelled_outcome()),
+                        }
+                    }
+                }
+            }
         };
         *self.active_turn.lock().await = None;
         result
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
-        let active = self.active_turn.lock().await.clone();
-        let Some((thread_id, turn_id)) = active else {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        if self.active_turn.lock().await.is_none() {
             return Err(Refusal::InvalidInput.into());
-        };
+        }
         self.cancel_notify.notify_one();
-        self.client
-            .lock()
-            .await
-            .turn_interrupt(&TurnInterruptParams { thread_id, turn_id })
-            .await
-            .map_err(sdk_error)?;
         Ok(())
     }
 
@@ -322,11 +359,14 @@ impl Session for CodexSession {
         if let Some(proof) = self.close_proof.lock().await.clone() {
             return Ok(proof);
         }
+        self.closed.store(true, Ordering::Release);
         self.close_notify.notify_waiters();
+        self.close_notify.notify_one();
         let _turning = tokio::time::timeout(Duration::from_secs(2), self.turning.lock())
             .await
             .map_err(|_| Refusal::Timeout)?;
         self.close_notify.notify_waiters();
+        self.close_notify.notify_one();
         drop(self.client.lock().await);
         let tree = self.tree.lock().await.take().ok_or(Refusal::HandleClosed)?;
         let proof = tokio::time::timeout(

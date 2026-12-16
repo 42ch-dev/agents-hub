@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { AgentsHub } from "agents-hub";
+import type { RuntimeView } from "agents-hub";
 import { allowOnce, denyAll, injectMcp, openForemanHub, runForemanTurn } from "./src/foreman-turn";
 
 async function scripted(app: App) {
@@ -39,6 +40,31 @@ test("scripted policy callbacks decide the turn and close returns proof", async 
   } finally {
     await hub.close();
   }
+});
+
+test("rejected turn closes the opened session before rethrowing", async () => {
+  let closes = 0;
+  const runtime = { handle: "rt_0000000000000000000000", entry: "fixture-scripted" } as unknown as RuntimeView;
+  const hub = {
+    probe: async () => ({ runtime, driver: "acp", negotiated: {}, handshakeMs: 0 }),
+    openSession: async () => ({
+      turn: async () => {
+        throw new Error("turn refused");
+      },
+      close: async () => {
+        closes += 1;
+        return { class: "reclaimed" };
+      },
+    }),
+  } as unknown as AgentsHub;
+  let message = "";
+  try {
+    await runForemanTurn(hub, runtime, allowOnce, "fail", () => {});
+  } catch (error) {
+    message = error instanceof Error ? error.message : String(error);
+  }
+  expect(message).toBe("turn refused");
+  expect(closes).toBe(1);
 });
 
 test("discovered real drivers keep MCP false and refuse unsupported contracts", async () => {

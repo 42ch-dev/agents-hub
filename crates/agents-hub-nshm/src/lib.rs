@@ -664,14 +664,16 @@ impl Session {
         loop {
             tokio::select! {
                 result = &mut turn => {
-                    let outcome = result.map(TurnOutcomeView::from).map_err(refusal_to_js_error)?;
+                    let mapped = result
+                        .map(TurnOutcomeView::from)
+                        .map_err(refusal_to_js_error);
                     while let Ok(TurnFrame::Text { delta }) = receiver.try_recv() {
                         on_frame.post(FrameView {
                             seq: sink.sequence.fetch_add(1, Ordering::Relaxed),
                             delta,
                         });
                     }
-                    return Ok(outcome);
+                    return mapped;
                 }
                 permission = async {
                     #[cfg(feature = "fixture")]
@@ -865,13 +867,18 @@ impl AgentsHub {
             .map_err(refusal_to_js_error)?;
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
         let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
-        let env = ProbeEnv {
+        let probe_env = ProbeEnv {
             shell: PathBuf::from(shell),
             home,
             uid: current_uid(),
             deadline: Duration::from_secs(5),
+            env: ["VOLTA_HOME", "NVM_DIR"]
+                .into_iter()
+                .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+                .collect(),
         };
-        let report = Discovery::run(&manifest, &env, &Supervisor::new(), &backend.registry).await;
+        let report =
+            Discovery::run(&manifest, &probe_env, &Supervisor::new(), &backend.registry).await;
         let mut view = DiscoveryView {
             runtimes: Vec::new(),
             not_installed: Vec::new(),
@@ -1143,6 +1150,9 @@ mod fixture {
         Hang,
         Permission,
         Attest(AttestField),
+        FramesThenFail {
+            frames: usize,
+        },
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -1228,6 +1238,10 @@ mod fixture {
                             "upstream" => AttestField::Upstream,
                             _ => AttestField::Ok,
                         }),
+                        ["frames-then-fail"] => Plan::FramesThenFail { frames: 4 },
+                        ["frames-then-fail", frames] => Plan::FramesThenFail {
+                            frames: frames.parse().map_err(|_| "invalid frame count")?,
+                        },
                         _ => return Err("unknown script".to_owned()),
                     };
                     *STATE.plan.lock().expect("fixture plan") = Some(plan);
@@ -1478,6 +1492,14 @@ mod fixture {
                     stop: StopReason::Cancelled,
                     usage: None,
                 });
+            }
+            if let Plan::FramesThenFail { frames } = &plan {
+                for index in 0..*frames {
+                    sink.push(TurnFrame::Text {
+                        delta: format!("frame-{index}"),
+                    })?;
+                }
+                return Err(Refusal::Internal.into());
             }
             let TurnRequest::PureReasoning(pure) = request else {
                 let permissions = fixture::permission_sender(sink).ok_or(Refusal::Unsupported)?;

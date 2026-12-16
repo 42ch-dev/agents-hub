@@ -92,6 +92,7 @@ impl Harness {
             home,
             uid: current_uid(),
             deadline: Duration::from_secs(5),
+            env: std::collections::HashMap::new(),
         };
         let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
         let runtime = report
@@ -828,4 +829,63 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
     }
     let live = live_fixture_members(&pgids);
     assert!(live.is_empty(), "live members remained: {live:?}");
+}
+
+#[tokio::test]
+async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let env_out = root.path().join("child-env.txt");
+    let fixture_path = PathBuf::from(env!("CARGO_BIN_EXE_acp-peer-fixture"));
+    let wrapper = root.path().join("env-wrapper");
+    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n")
+        .expect("wrapper script");
+    set_mode(&wrapper, 0o755);
+    let secret = "AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET";
+    // SAFETY: the fixture lock serializes env mutation across this test binary.
+    unsafe {
+        std::env::set_var("FIXTURE_PLAN", "echo 1 1");
+        std::env::set_var(secret, "must-not-leak");
+    }
+    let registry = RuntimeRegistry::new();
+    let transport = Transport::Acp {
+        args: vec![
+            env_out.to_string_lossy().into_owned(),
+            fixture_path.to_string_lossy().into_owned(),
+        ],
+    };
+    let verified = agents_hub_core::VerifiedRuntime::verify(
+        "env-check".to_owned(),
+        transport,
+        &wrapper,
+        Vec::new(),
+    )
+    .expect("verify env wrapper");
+    let runtime = registry.issue(verified);
+    let result = AcpDriver::new().probe(&runtime, &registry).await;
+    // SAFETY: the fixture lock serializes env mutation across this test binary.
+    unsafe {
+        std::env::remove_var(secret);
+        std::env::remove_var("FIXTURE_PLAN");
+    }
+    result.expect("probe through env wrapper");
+    let env_text = fs::read_to_string(&env_out).expect("child environment");
+    let child: std::collections::HashMap<&str, &str> = env_text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    for key in ["PATH", "HOME"] {
+        if let Ok(expected) = std::env::var(key) {
+            assert_eq!(
+                child.get(key).copied(),
+                Some(expected.as_str()),
+                "allowed env {key} was not forwarded"
+            );
+        }
+    }
+    assert_eq!(child.get("FIXTURE_PLAN").copied(), Some("echo 1 1"));
+    assert!(
+        !child.contains_key(secret),
+        "unrelated secret env was forwarded"
+    );
 }
