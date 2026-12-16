@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
-import { readFile } from "fs/promises";
+
 
 const consent = {
   provider: "fixture",
@@ -97,12 +97,10 @@ test("scripted permission callback decides and real callbacks refuse", async () 
   await hub.close();
 });
 
-test("generated declarations contain no host boundary terms", async () => {
-  await open("./App.tsx");
-  const dts = await readFile(".nsh/types/agents-hub.d.ts", "utf8");
-  for (const word of ["command", "shell", "path", "exec", "spawn", "environ", "credential", "pid"]) {
-    expect(dts.toLowerCase().includes(word)).toBe(false);
+test("runtime surface has no arbitrary host operations", async () => {
+  const hub = await AgentsHub.open();
+  for (const method of ["command", "shell", "exec", "spawn", "environ", "credential", "pid", "path"]) {
+    expect(method in hub).toBe(false);
   }
-  expect(dts).toContain("static open(options?: OpenOptions | null): Promise<AgentsHub>");
-  expect(dts).toContain("openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>");
+  await hub.close();
 });

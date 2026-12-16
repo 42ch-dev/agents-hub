@@ -85,6 +85,8 @@ static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLoc
     backend.add_driver(Arc::new(agents_hub_acp::AcpDriver::new()));
     #[cfg(feature = "codex")]
     backend.add_driver(Arc::new(agents_hub_native::CodexDriver));
+    #[cfg(feature = "fixture")]
+    backend.add_driver(Arc::new(fixture::ScriptedDriver));
     Mutex::new(Some(backend))
 });
 
@@ -1029,7 +1031,7 @@ mod fixture {
         json!({"samples": sorted.len(), "p50": percentile(0.5), "p95": percentile(0.95), "p99": percentile(0.99), "max": sorted.last().copied().unwrap_or(0.0)})
     }
 
-    struct ScriptedDriver;
+    pub(super) struct ScriptedDriver;
 
     #[async_trait]
     impl Driver for ScriptedDriver {

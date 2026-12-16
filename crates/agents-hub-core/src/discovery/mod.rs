@@ -102,6 +102,8 @@ impl Discovery {
                 Discovered::NotInstalled
             } else if let Some(handle) = runtimes.get(&entry_id) {
                 Discovered::Verified(handle.clone())
+            } else if entry.transport.is_none() {
+                Discovered::NotInstalled
             } else {
                 let paths = &reported[&command];
                 let transport = entry.transport.clone().expect("transport checked above");
