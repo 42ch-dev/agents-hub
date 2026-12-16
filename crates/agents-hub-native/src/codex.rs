@@ -321,15 +321,30 @@ impl Session for CodexSession {
             return Ok(());
         }
         self.close_notify.notify_waiters();
-        let _turning = self.turning.lock().await;
+        let _turning = tokio::time::timeout(Duration::from_secs(2), self.turning.lock()).await
+            .map_err(|_| Refusal::Timeout)?;
+        self.close_notify.notify_waiters();
+        drop(self.client.lock().await);
         let tree = self.tree.lock().await.take().ok_or(Refusal::HandleClosed)?;
-        let proof = tree
-            .reclaim(ReclaimRequest {
+        let proof = tokio::time::timeout(
+            Duration::from_secs(2),
+            tree.reclaim(ReclaimRequest {
                 reason: ReclaimReason::Shutdown,
                 abort: AbortObservation::NotRequested,
                 budget: RECLAIM_BUDGET,
-            })
-            .await;
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| ReclaimProof {
+            pgid: None,
+            reason: ReclaimReason::Shutdown,
+            leader_exit: agents_hub_core::supervise::LeaderExit::NotObserved,
+            tree_exit: agents_hub_core::supervise::TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: agents_hub_core::supervise::Cleanup::Failed {
+                detail: "reclaim deadline elapsed".to_owned(),
+            },
+        });
         *self.close_proof.lock().await = Some(proof.clone());
         ensure_reclaimed(proof)
     }

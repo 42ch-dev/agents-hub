@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
@@ -145,7 +145,7 @@ impl FrameSink for Recorder {
 
 fn group_members(pgid: u32) -> Vec<u32> {
     let output = Command::new("/bin/ps")
-        .args(["-axo", "pgid=,pid="])
+        .args(["-axo", "pgid=,stat=,pid="])
         .output()
         .expect("ps");
     String::from_utf8_lossy(&output.stdout)
@@ -153,8 +153,9 @@ fn group_members(pgid: u32) -> Vec<u32> {
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
             let group: u32 = fields.next()?.parse().ok()?;
+            let stat = fields.next()?;
             let pid: u32 = fields.next()?.parse().ok()?;
-            (group == pgid).then_some(pid)
+            (group == pgid && !stat.starts_with('Z')).then_some(pid)
         })
         .collect()
 }
@@ -188,7 +189,7 @@ async fn wait_pids(path: &Path, count: usize) -> Vec<u32> {
 
 #[tokio::test]
 async fn probe_and_session_capabilities_are_honest() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = lock_env();
     let fixture = Fixture::new("echo 1 1");
     let _env = FixtureEnv::set(&fixture, "echo 1 1");
     let registry = RuntimeRegistry::new();
@@ -227,7 +228,7 @@ async fn probe_and_session_capabilities_are_honest() {
 
 #[tokio::test]
 async fn echo_streams_text_thoughts_tools_and_usage() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = lock_env();
     let fixture = Fixture::new("echo 4 3");
     let _env = FixtureEnv::set(&fixture, "echo 4 3");
     let registry = RuntimeRegistry::new();
@@ -277,7 +278,7 @@ async fn echo_streams_text_thoughts_tools_and_usage() {
 
 #[tokio::test]
 async fn permission_policy_controls_approval_answer() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = lock_env();
     for (decision, expected) in [
         (PermissionDecision::AllowOnce, "approved"),
         (PermissionDecision::Deny, "declined"),
@@ -314,7 +315,7 @@ async fn permission_policy_controls_approval_answer() {
 
 #[tokio::test]
 async fn cancel_settles_interrupted_turn() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = lock_env();
     let fixture = Fixture::new("hang");
     let _env = FixtureEnv::set(&fixture, "hang");
     let registry = RuntimeRegistry::new();
@@ -341,7 +342,7 @@ async fn cancel_settles_interrupted_turn() {
 
 #[tokio::test]
 async fn ignored_cancel_is_ended_by_reclaim_ladder() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = lock_env();
     let fixture = Fixture::new("hang-ignore-cancel");
     let _env = FixtureEnv::set(&fixture, "hang-ignore-cancel");
     let registry = RuntimeRegistry::new();
@@ -369,7 +370,7 @@ async fn ignored_cancel_is_ended_by_reclaim_ladder() {
 
 #[tokio::test]
 async fn child_plan_reclaims_descendants_without_orphans() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = lock_env();
     let fixture = Fixture::new("child 30");
     let _env = FixtureEnv::set(&fixture, "child 30");
     let registry = RuntimeRegistry::new();
@@ -400,7 +401,8 @@ async fn child_plan_reclaims_descendants_without_orphans() {
 
 #[tokio::test]
 async fn one_hundred_cancel_reclaim_cycles_leave_no_group_members() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = lock_env();
+    let mut observed_pgids = Vec::new();
     for _ in 0..100 {
         let fixture = Fixture::new("hang-ignore-cancel");
         let _env = FixtureEnv::set(&fixture, "hang-ignore-cancel");
@@ -420,24 +422,34 @@ async fn one_hundred_cancel_reclaim_cycles_leave_no_group_members() {
                 .await
         });
         wait_turn_started(&fixture).await;
-        let _ = session.cancel().await;
-        session.close().await.expect("close cycle");
+        let cancel = tokio::time::timeout(Duration::from_secs(2), session.cancel()).await;
+
+        assert!(cancel.is_ok(), "cancel timed out");
+        let close = tokio::time::timeout(Duration::from_secs(3), session.close()).await;
+
+        assert!(close.is_ok(), "close timed out");
+        let outcome = tokio::time::timeout(Duration::from_secs(2), turn).await;
+
+        assert!(outcome.is_ok(), "turn join timed out");
         assert_eq!(
             turn.await.expect("join").expect("cancelled turn").stop,
             StopReason::Cancelled
         );
         let pids = wait_pids(&fixture.home.join("pids"), 1).await;
         assert_eq!(pids.len(), 1);
+        observed_pgids.push(pids[0]);
+        let members = group_members(pids[0]);
         assert!(
-            group_members(pids[0]).is_empty(),
-            "fixture process group remains after cycle"
+            members.is_empty(),
+            "fixture process group remains after cycle: pid={} members={members:?}",
+            pids[0]
         );
     }
 }
 
 #[tokio::test]
 async fn pure_reasoning_is_refused_before_prompt() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = lock_env();
     let fixture = Fixture::new("echo 1 1");
     let _env = FixtureEnv::set(&fixture, "echo 1 1");
     let registry = RuntimeRegistry::new();

@@ -2,10 +2,11 @@
 
 #![cfg(feature = "fixture")]
 
-use std::io::{BufWriter, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 
-use tokio::io::AsyncBufReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 use codex_codes::protocol::methods;
 use codex_codes::{
@@ -33,27 +34,50 @@ async fn run() {
     if let Some(path) = &pid_file {
         std::fs::write(path, format!("{}\n", std::process::id())).expect("write fixture pid");
     }
-    let stdout = std::io::stdout();
-    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
-    let mut writer = BufWriter::new(stdout.lock());
-    let mut child: Option<Child> = None;
-    let mut thread_id = String::new();
-    let mut turn_id;
-    let mut line = String::new();
-    loop {
-        line.clear();
-
-        if reader
-            .read_line(&mut line)
-            .await
-            .expect("read fixture stdin")
-            == 0
-        {
-            break;
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<String>();
+    let (output_tx, mut output_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let writer = Arc::new(tokio::sync::Mutex::new(output_tx));
+    let input = tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    if input_tx.send(line.trim_end().to_owned()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
         }
-        let message: JsonRpcMessage = serde_json::from_str(line.trim()).expect("fixture JSON-RPC");
-        let JsonRpcMessage::Request(request) = message else {
-            continue;
+    });
+    let output = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(bytes) = output_rx.recv().await {
+            if stdout.write_all(&bytes).await.is_err() {
+                break;
+            }
+            if stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut thread_id = String::new();
+    let mut active: Option<(String, String, mpsc::UnboundedSender<serde_json::Value>)> = None;
+    let children = Arc::new(tokio::sync::Mutex::new(Vec::<Child>::new()));
+    while let Some(line) = input_rx.recv().await {
+        let message: JsonRpcMessage = serde_json::from_str(&line).expect("fixture JSON-RPC");
+        let request = match message {
+            JsonRpcMessage::Request(request) => request,
+            JsonRpcMessage::Response(response) => {
+                if let Some((_, _, replies)) = &active {
+                    let _ = replies.send(response.result);
+                }
+                continue;
+            }
+            _ => continue,
         };
         match request.method.as_str() {
             methods::INITIALIZE => {
@@ -95,13 +119,13 @@ async fn run() {
                     reasoning_effort: None,
                     service_tier: None,
                 };
-                respond(&mut writer, &request.id, &response);
+                respond(&writer, &request.id, &response).await;
             }
             methods::TURN_START => {
                 let _params: TurnStartParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("turn/start params");
-                turn_id = format!("turn-{}", std::process::id());
+                let turn_id = format!("turn-{}", std::process::id());
                 if let Some(path) = &plan_file {
                     std::fs::write(path, "started").expect("write turn readiness");
                 }
@@ -126,15 +150,6 @@ async fn run() {
                         thread_id: thread_id.clone(),
                         turn,
                     },
-                );
-                run_plan(
-                    &plan,
-                    &mut writer,
-                    &thread_id,
-                    &turn_id,
-                    &mut child,
-                    pid_file.as_deref(),
-                    &mut reader,
                 )
                 .await;
             }
@@ -142,8 +157,15 @@ async fn run() {
                 let params: TurnInterruptParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("turn/interrupt params");
-                respond(&mut writer, &request.id, &TurnInterruptResponse::default());
-                if plan != "hang-ignore-cancel" {
+                if plan == "hang-ignore-cancel" {
+                    respond(&writer, &request.id, &TurnInterruptResponse::default()).await;
+                    if let Some((_, _, replies)) = active.take() {
+                        let _ = replies.send(serde_json::Value::Null);
+                    }
+                } else {
+                    if let Some((_, _, replies)) = active.take() {
+                        let _ = replies.send(serde_json::Value::Null);
+                    }
                     complete(
                         &mut writer,
                         &params.thread_id,
@@ -151,27 +173,23 @@ async fn run() {
                         TurnStatus::Interrupted,
                     );
                 }
-                std::process::exit(0);
             }
-            _ => {
-                error_response(&mut writer, &request.id, -32601, "method not supported");
-            }
+            _ => error_response(&writer, &request.id, -32601, "method not supported").await,
         }
     }
-    if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    input.abort();
+    output.abort();
 }
 
-async fn run_plan<W: Write>(
+async fn run_plan(
     plan: &str,
-    writer: &mut W,
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
     thread_id: &str,
     turn_id: &str,
-    child: &mut Option<Child>,
     pid_file: Option<&str>,
-    reader: &mut (impl AsyncBufReadExt + Unpin),
+    plan_file: Option<&str>,
+    replies: &mut mpsc::UnboundedReceiver<serde_json::Value>,
+    children: &Arc<tokio::sync::Mutex<Vec<Child>>>,
 ) {
     let mut parts = plan.split_whitespace();
     let name = parts.next().unwrap_or("echo");
@@ -185,7 +203,7 @@ async fn run_plan<W: Write>(
                 .next()
                 .and_then(|value| value.parse::<usize>().ok())
                 .unwrap_or(1);
-            emit_items(writer, thread_id, turn_id);
+            emit_items(writer, thread_id, turn_id).await;
             for index in 0..frames {
                 if index % 2 == 0 {
                     notify(
@@ -275,7 +293,7 @@ async fn run_plan<W: Write>(
                     .expect("approval params"),
                 ),
             };
-            let response = match read(writer, request, reader).await {
+            let response = match read(writer, request, replies).await {
                 Some(value) => {
                     serde_json::from_value::<CommandExecutionRequestApprovalResponse>(value)
                         .expect("approval response")
@@ -314,64 +332,49 @@ async fn run_plan<W: Write>(
             );
             complete(writer, thread_id, turn_id, TurnStatus::Completed);
         }
-        "hang" | "hang-ignore-cancel" => std::future::pending::<()>().await,
+        "hang" | "hang-ignore-cancel" => {
+            let _ = replies.recv().await;
+            if plan == "hang" {
+                complete(writer, thread_id, turn_id, TurnStatus::Interrupted).await;
+            }
+        }
         "child" => {
             let seconds = parts.next().unwrap_or("30");
-            *child = Some(
-                Command::new("/bin/sleep")
-                    .arg(seconds)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .expect("fixture child"),
-            );
+            let child = Command::new("/bin/sleep")
+                .arg(seconds)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("fixture child");
             if let Some(path) = pid_file {
-                let _ = std::fs::write(
-                    path,
-                    format!(
-                        "{}\n{}\n",
-                        std::process::id(),
-                        child.as_ref().expect("child").id()
-                    ),
-                );
+                let _ = std::fs::write(path, format!("{}\n{}\n", std::process::id(), child.id()));
             }
-            complete(writer, thread_id, turn_id, TurnStatus::Completed);
+            children.lock().await.push(child);
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+            if let Some(path) = plan_file {
+                let _ = std::fs::write(path, "survivor-ready");
+            }
             std::future::pending::<()>().await;
         }
-        "ignore-term" => {
-            // The parent test installs the signal disposition before exec via the fixture launcher.
-            std::future::pending::<()>().await;
-        }
+        "ignore-term" => std::future::pending::<()>().await,
         "protocol-error" => {
-            let _ = writer.write_all(b"{not-json}\n");
-            let _ = writer.flush();
+            send_bytes(writer, b"{not-json}\n".to_vec()).await;
             std::future::pending::<()>().await;
         }
         _ => panic!("unknown FIXTURE_PLAN: {plan}"),
     }
 }
 
-async fn read<W: Write>(
-    writer: &mut W,
+async fn read(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
     request: JsonRpcRequest,
-    reader: &mut (impl AsyncBufReadExt + Unpin),
+    replies: &mut mpsc::UnboundedReceiver<serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    serde_json::to_writer(&mut *writer, &request).expect("write approval request");
-    writer.write_all(b"\n").expect("write newline");
-    writer.flush().expect("flush approval request");
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .await
-        .expect("read approval response");
-    let response: JsonRpcMessage =
-        serde_json::from_str(line.trim()).expect("approval response JSON");
-    match response {
-        JsonRpcMessage::Response(response) => Some(response.result),
-        JsonRpcMessage::Error(_) => None,
-        _ => None,
-    }
+    let mut bytes = serde_json::to_vec(&request).expect("serialize approval request");
+    bytes.push(b'\n');
+    send_bytes(writer, bytes).await;
+    replies.recv().await
 }
 
 fn emit_items<W: Write>(writer: &mut W, thread_id: &str, turn_id: &str) {
