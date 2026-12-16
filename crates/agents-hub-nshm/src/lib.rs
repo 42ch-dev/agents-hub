@@ -1942,34 +1942,33 @@ mod tests {
                     .await
                     .expect_err("cancel deadline");
                 assert_eq!(error.code(), Some("TIMEOUT"));
+                let close_instance = instance.clone();
+                let mut close = Box::pin(Session::close(close_instance));
+                let waker = std::task::Waker::noop();
+                let mut context = std::task::Context::from_waker(waker);
+                assert!(
+                    close.as_mut().poll(&mut context).is_pending(),
+                    "close must wait while both readiness gates are held"
+                );
+                assert!(state.close_ready.load(Ordering::SeqCst));
+                assert!(!state.cancel_completed.load(Ordering::SeqCst));
+
+                // Complete cancellation while the same close future is parked on its
+                // proof gate, then make the close proof ready before resuming close.
                 release.wait().await;
                 tokio::time::timeout(Duration::from_secs(1), async {
                     while !state.cancel_completed.load(Ordering::SeqCst) {
                         tokio::task::yield_now().await;
                     }
-                    // Let the spawned cancel task publish its completed result while the
-                    // public five-second wait has already stopped consuming it.
                     tokio::task::yield_now().await;
                     tokio::task::yield_now().await;
                 })
                 .await
-                .expect("cancel completed without a result consumer");
-                let close_instance = instance.clone();
-                let close = tokio::task::spawn_local(async move {
-                    Session::close(close_instance).await
-                });
-                tokio::time::timeout(Duration::from_secs(1), async {
-                    while !state.close_ready.load(Ordering::SeqCst) {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("close reached its ready point");
+                .expect("cancel completed while close was waiting");
                 release_close.wait().await;
                 let error = tokio::time::timeout(Duration::from_secs(2), close)
                     .await
                     .expect("first close deadline")
-                    .expect("close task")
                     .expect_err("unread cancellation refusal");
                 assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
                 let proof = tokio::time::timeout(Duration::from_secs(2), Session::close(instance))
