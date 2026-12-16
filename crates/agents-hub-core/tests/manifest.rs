@@ -3,6 +3,7 @@
 use agents_hub_core::manifest::{
     resolve, Entry, Manifest, ManifestError, Overrides, Probe, ProbeShell,
 };
+use agents_hub_core::discovery::Discovery;
 use agents_hub_core::{Sdk, Transport};
 use serde_json::json;
 
@@ -68,6 +69,21 @@ fn duplicate_ids_and_ambiguous_aliases_are_refused() {
 }
 
 #[test]
+fn alias_shadowing_canonical_command_is_rejected_and_canonical_wins() {
+    let collision = Manifest::parse(
+        r#"{"entries": [{"id": "owner", "command": "shared"}, {"id": "other", "aliases": [" SHARED "]}]}"#,
+    )
+    .expect_err("alias shadowing command must fail");
+    assert!(matches!(collision, ManifestError::AmbiguousAlias(alias) if alias == "shared"));
+
+    let duplicate_alias = Manifest::parse(
+        r#"{"entries": [{"id": "one", "aliases": ["Shared"]}, {"id": "two", "aliases": [" shared "]}]}"#,
+    )
+    .expect_err("duplicate normalized alias must fail");
+    assert!(matches!(duplicate_alias, ManifestError::AmbiguousAlias(alias) if alias == "shared"));
+}
+
+#[test]
 fn error_message_collisions_stay_parse_errors() {
     for value in ["duplicate entry id", "belongs to more than one entry"] {
         let json = json!({"version": value, "entries": []}).to_string();
@@ -97,11 +113,85 @@ fn run_pty_and_tui_transport_recipes_are_refused() {
         json!({"run": ["codex"]}),
         json!({"pty": true}),
         json!({"tui": true}),
+        json!({"osc": true}),
     ] {
         let manifest = json!({"entries": [{"id": "interactive", "transport": transport}]});
         let error =
             Manifest::parse(&manifest.to_string()).expect_err("interactive transport must fail");
         assert!(matches!(error, ManifestError::Parse(_)));
+    }
+}
+
+#[test]
+fn builtin_executable_anchors_match_pinned_recipes() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    let entries = [
+        ("claude", "claude", &["claude-code"][..], "native_sdk", "claude", &[][..]),
+        ("codex", "codex", &[][..], "native_sdk", "codex", &[][..]),
+        ("dsh", "dsh", &[][..], "native_sdk", "dsh", &[][..]),
+        ("omp", "omp", &["oh-my-pi"][..], "rpc", "omp-rpc", &[][..]),
+        ("hermes", "hermes", &[][..], "acp", "acp", &["acp"][..]),
+        ("kimi", "kimi", &["kimi-code", "kimicodecli"][..], "acp", "acp", &["acp"][..]),
+        ("opencode", "opencode", &["opencode-v2"][..], "acp", "acp", &["acp"][..]),
+        ("agy", "agy", &["antigravity"][..], "acp", "acp", &["acp", "--process-per-session"][..]),
+        ("cursor-agent", "cursor-agent", &["agent", "cursor"][..], "acp", "acp", &["acp"][..]),
+        ("qodercli", "qodercli", &["qoder"][..], "acp", "acp", &["--acp"][..]),
+    ];
+    let mut canonical = std::collections::BTreeSet::new();
+    let mut aliases = std::collections::BTreeSet::<String>::new();
+    for (id, command, expected_aliases, transport, recipe, args) in entries {
+        let entry = manifest.entries.iter().find(|entry| entry.id == id).unwrap_or_else(|| panic!("missing anchor {id}"));
+        assert_eq!(entry.command.as_deref(), Some(command), "{id}");
+        assert_eq!(entry.aliases, expected_aliases, "{id}");
+        assert!(canonical.insert(command.to_owned()), "duplicate command {command}");
+        assert_eq!(entry.transport, Some(expected_transport(transport, recipe, args)), "{id}");
+        for alias in expected_aliases {
+            assert!(aliases.insert(alias.to_string()), "duplicate alias {alias}");
+            for spelling in [alias.to_string(), format!("  {}  ", alias.to_uppercase())] {
+                assert_eq!(manifest.normalize(&spelling).map(|entry| entry.id.as_str()), Some(id), "{spelling}");
+            }
+        }
+        assert_eq!(manifest.normalize(&format!("  {}  ", command.to_uppercase())).map(|entry| entry.id.as_str()), Some(id), "{command}");
+        assert_eq!(manifest.probe_commands().iter().filter(|(entry_id, _)| entry_id == id).count(), 1 + expected_aliases.len(), "{id}");
+    }
+    assert!(canonical.is_disjoint(&aliases), "alias shadows a canonical command");
+    let executable = manifest.entries.iter().filter(|entry| entry.transport.is_some()).count();
+    assert!(executable >= 10, "only {executable} executable declarations");
+    assert!(manifest.normalize("not-an-installed-alias").is_none());
+}
+
+fn expected_transport(kind: &str, recipe: &str, args: &[&str]) -> Transport {
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect();
+    match (kind, recipe) {
+        ("acp", "acp") => Transport::Acp { args },
+        ("native_sdk", "claude") => Transport::NativeSdk { sdk: Sdk::Claude, args },
+        ("native_sdk", "codex") => Transport::NativeSdk { sdk: Sdk::Codex, args },
+        ("native_sdk", "dsh") => Transport::NativeSdk { sdk: Sdk::Dsh, args },
+        ("rpc", "omp-rpc") => Transport::Rpc { protocol: recipe.to_owned(), args },
+        _ => panic!("unexpected test recipe {kind}/{recipe}"),
+    }
+}
+
+#[test]
+fn native_sdk_schema_accepts_claude_and_dsh() {
+    for sdk in ["claude", "dsh", "codex"] {
+        let manifest = json!({"entries": [{"id": sdk, "transport": {"native_sdk": {"sdk": sdk}}}]});
+        let parsed = Manifest::parse(&manifest.to_string()).expect("native SDK schema");
+        assert_eq!(parsed.entries[0].transport, Some(expected_transport("native_sdk", sdk, &[])));
+    }
+}
+
+#[test]
+fn builtin_transport_fields_reject_unknown_and_pty_arguments() {
+    for transport in [
+        json!({"acp": {"args": [], "pty": true}}),
+        json!({"native_sdk": {"sdk": "claude", "pty": true}}),
+        json!({"rpc": {"protocol": "omp-rpc", "tui": true}}),
+        json!({"rpc": {"protocol": "omp-rpc", "osc": true}}),
+        json!({"acp": {"args": [], "unknown": true}}),
+    ] {
+        let manifest = json!({"entries": [{"id": "invalid", "transport": transport}]});
+        assert!(matches!(Manifest::parse(&manifest.to_string()), Err(ManifestError::Parse(_))), "{manifest}");
     }
 }
 
