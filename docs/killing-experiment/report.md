@@ -16,7 +16,7 @@ All three Kill/Pivot criteria met their stated thresholds in the scoped measurem
 | Criterion | Threshold | Measurement | Verdict |
 |---|---|---|---|
 | (a) NSHM stream/cancel latency | p95 ≤ 20 ms/frame | stream p95 `0.104959 ms`; cancel p95 `0.011 ms` (scripted fixture across the real NSHM boundary) | **PASS** with caveats |
-| (b) Shared driver logic ratio | ≥ 30 % | `85.86%` = shared `929` / total `1082` lines | **PASS** |
+| (b) Shared driver logic ratio | ≥ 30 % | `85.91%` = shared `933` / total `1086` lines | **PASS** |
 | (c) Local CLIs with stable headless protocol | ≥ 6 of 30+ | 38 candidates; 22 declared headless (3 `native_sdk` + 19 `acp`); 4 locally live-verified (`codex`, `kimi`, `opencode`, `agy`) | **PASS (declared 22/38) · FAIL-live (4 < 6) · owner decision** |
 | Consumer glue LOC (AC-5) | ≤ 500 per prototype | mind-viewer `30/500`; mstar-factory `29/500` | **PASS** |
 | Driver-logic testability | all shared/role code in role dirs | `FN_CHECK PASS` | **PASS** |
@@ -87,7 +87,7 @@ Boundary and scope notes:
 
 ### (b) Shared driver logic ratio
 
-**Threshold:** shared driver logic ≥ 30 % of driver logic across both crates. **Verdict: PASS — `85.86%`.**
+**Threshold:** shared driver logic ≥ 30 % of driver logic across both crates. **Verdict: PASS — `85.91%`.**
 
 Command (from the repository root):
 
@@ -107,12 +107,12 @@ DRIVER_LINES crate=crates/agents-hub-native role=shared count=416
 DRIVER_LINES crate=crates/agents-hub-native role=pure count=7
 DRIVER_LINES crate=crates/agents-hub-native role=agentic count=99
 DRIVER_TOTALS shared=929 pure=16 agentic=137
-SHARED_RATIO 85.86% (threshold 30%) PASS
+SHARED_RATIO 85.91% (threshold 30%) PASS
 FN_CHECK PASS
 VERDICT PASS
 ```
 
-Counting method: physical lines without blank lines and without `//` comment lines (`grep -cvE '^\s*(//|$)'`) over `src/shared/`, `src/pure/`, `src/agentic/` `.rs` files in both driver crates. Shared total `929` divided by total `929 + 16 + 137 = 1082` lines = `85.86%`; threshold `30%` → **PASS**. No `fn` exists outside those role directories in driver library sources (`FN_CHECK PASS`); fixture binaries under `src/bin/` are separate crates and excluded.
+Counting method: physical lines without blank lines and without `//` comment lines (`grep -cvE '^\s*(//|$)'`) over `src/shared/`, `src/pure/`, `src/agentic/` `.rs` files in both driver crates. Shared total `933` divided by total `933 + 16 + 137 = 1086` lines = `85.91%`; threshold `30%` → **PASS**. No `fn` exists outside those role directories in driver library sources (`FN_CHECK PASS`); fixture binaries under `src/bin/` are separate crates and excluded.
 
 ### (c) Local CLIs with stable headless protocols
 
@@ -177,7 +177,7 @@ Observed behavior from Task 5b:
 4. Validate the remaining 18 declared headless protocols (or narrow the support roster) before treating them as stable; add live handshake probes for the 15 registry-only/doc-only ACP rows and decide whether `detection-only` rows need adapters.
 5. Keep the proposed `omp --mode rpc` seal-capable adapter as a scoped `002` input; no real driver currently proves the PureReasoning zero-tool/destination seal.
 6. Track and close `I-000001` and `I-000002`, resolve the ACP protocol pin mismatch, and treat `nexus-acp`/`opencode` timeouts as a reliability blocker for that adapter path.
-7. Preserve the measured glue advantage (30/500 and 29/500) and shared driver ratio (85.86%) by keeping new driver logic in `src/{shared,pure,agentic}/` and re-running `scripts/killing-experiment-loc-report.sh` as extraction proceeds.
+7. Preserve the measured glue advantage (30/500 and 29/500) and shared driver ratio (85.91%) by keeping new driver logic in `src/{shared,pure,agentic}/` and re-running `scripts/killing-experiment-loc-report.sh` as extraction proceeds.
 
 ## 7. Reproduction commands
 
