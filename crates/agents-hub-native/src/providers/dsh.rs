@@ -1,0 +1,811 @@
+//! Supervised DeepSeek Harness driver with attempt-scoped MCP carrier admission.
+//!
+//! The SDK supplies protocol types and line framing only. The kernel owns the
+//! child, environment, deadlines, and process-group reclaim proof.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use agents_hub_core::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
+    ProcessTree, ReclaimRequest, Supervisor, TreeExit,
+};
+use agents_hub_core::{
+    Attestation, Capabilities, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, StopReason,
+    Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+};
+use async_trait::async_trait;
+use deepseek_harness_sdk::{
+    ClientTimeouts, ContentBlock, Error as DshError, IncomingFrame, InitializeParams,
+    InitializeResult, JsonRpcId, JsonRpcLineTransport, JsonRpcResponse, LaunchSpec,
+    SessionPromptParams, SessionPromptResult,
+};
+use serde_json::{Value, json};
+use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::pure::dsh;
+use crate::lifecycle::ensure_reclaimed;
+
+const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
+const REQUEST_BUDGET: Duration = Duration::from_secs(30);
+const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
+const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
+const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
+    term_grace: Duration::from_millis(500),
+    kill_grace: Duration::from_millis(500),
+    poll: Duration::from_millis(10),
+};
+const SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
+const SERVER_IDENTITY: &str = "deepseek-harness-sdk-runtime";
+
+fn refused(code: Refusal, message: impl Into<String>) -> Refused {
+    Refused {
+        code,
+        message: message.into(),
+        source: None,
+    }
+}
+
+fn protocol_error(message: impl Into<String>) -> Refused {
+    refused(Refusal::ProtocolError, message)
+}
+
+fn sdk_error(error: DshError) -> Refused {
+    let code = match &error {
+        DshError::RequestTimeout { .. } => Refusal::Timeout,
+        DshError::RuntimeNotFound(_) => Refusal::NotInstalled,
+        DshError::Config(_) => Refusal::InvalidInput,
+        DshError::SdkProtocol { .. } | DshError::Json(_) => Refusal::ProtocolError,
+        DshError::TransportClosed(_) | DshError::JsonRpc { .. } | DshError::Io(_) => Refusal::ProtocolError,
+    };
+    Refused {
+        code,
+        message: format!("DSH SDK error: {error}"),
+        source: Some(Box::new(error)),
+    }
+}
+
+fn client_timeouts() -> ClientTimeouts {
+    ClientTimeouts {
+        initialize_timeout: Some(INITIALIZE_BUDGET),
+        request_timeout: Some(REQUEST_BUDGET),
+        shutdown_timeout: Duration::from_secs(1),
+        eof_grace: Duration::from_secs(1),
+        term_grace: Duration::from_millis(500),
+    }
+}
+
+/// Fixture-only admission deadline shortening.
+#[cfg(feature = "fixture")]
+#[derive(Debug, Clone, Copy)]
+pub struct DshTimeouts {
+    /// Launch-relative carrier admission budget.
+    pub admission: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Timeouts {
+    admission: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            admission: dsh::ADMISSION_BOUND,
+        }
+    }
+}
+
+/// Driver for the supervised DeepSeek Harness SDK protocol.
+#[derive(Debug, Clone, Copy)]
+pub struct DshDriver {
+    timeouts: Timeouts,
+}
+
+impl Default for DshDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DshDriver {
+    /// Creates a driver with the finite kernel deadlines.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            timeouts: Timeouts::default(),
+        }
+    }
+
+    /// Creates a fixture-configured driver with a shortened admission budget.
+    #[cfg(feature = "fixture")]
+    #[must_use]
+    pub fn with_timeouts(timeouts: DshTimeouts) -> Self {
+        Self {
+            timeouts: Timeouts {
+                admission: timeouts.admission,
+            },
+        }
+    }
+}
+
+fn declared_capabilities() -> Capabilities {
+    Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: false,
+        destination_attestation: false,
+        permission_policy: false,
+        mcp_injection: false,
+        resume: false,
+    }
+}
+
+fn validate_transport(transport: &Transport) -> Result<(), Refused> {
+    if matches!(transport, Transport::NativeSdk { sdk: Sdk::Dsh, .. }) {
+        Ok(())
+    } else {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+enum Incoming {
+    Frame(Value),
+    Closed,
+    Failed(Refused),
+}
+
+struct Client {
+    writer: JsonRpcLineTransport<tokio::io::Empty, ChildStdin>,
+    incoming: mpsc::UnboundedReceiver<Incoming>,
+    reader: JoinHandle<()>,
+    timeouts: ClientTimeouts,
+    next_id: u64,
+}
+
+impl Client {
+    fn new(stdout: ChildStdout, stdin: ChildStdin, timeouts: ClientTimeouts) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let reader = tokio::spawn(async move {
+            let mut transport = JsonRpcLineTransport::new(stdout, tokio::io::sink());
+            loop {
+                match transport.read_frame().await {
+                    Ok(Some(frame)) => {
+                        if tx.send(Incoming::Frame(frame)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(Incoming::Closed);
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Incoming::Failed(sdk_error(error)));
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            writer: JsonRpcLineTransport::new(tokio::io::empty(), stdin),
+            incoming: rx,
+            reader,
+            timeouts,
+            next_id: 0,
+        }
+    }
+
+    async fn write(&mut self, method: &str, params: Value) -> Result<JsonRpcId, Refused> {
+        self.next_id += 1;
+        let id = JsonRpcId::Number(i64::try_from(self.next_id).map_err(|_| protocol_error("request id overflow"))?);
+        self.writer
+            .write_frame(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+            .await
+            .map_err(sdk_error)?;
+        Ok(id)
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, Refused> {
+        let id = self.write(method, params).await?;
+        let timeout = if method == "initialize" {
+            self.timeouts.initialize_timeout.unwrap_or(REQUEST_BUDGET)
+        } else {
+            self.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET)
+        };
+        tokio::time::timeout(timeout, self.await_response(id))
+            .await
+            .map_err(|_| refused(Refusal::Timeout, "DSH request deadline elapsed"))?
+    }
+
+    async fn await_response(&mut self, id: JsonRpcId) -> Result<Value, Refused> {
+        async {
+            loop {
+                match self.incoming.recv().await {
+                    Some(Incoming::Frame(frame)) => {
+                        if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                            return Err(protocol_error("invalid JSON-RPC version"));
+                        }
+                        let incoming: IncomingFrame = serde_json::from_value(frame)
+                            .map_err(|_| protocol_error("invalid JSON-RPC frame shape"))?;
+                        match incoming {
+                            IncomingFrame::Response(response) if response.id == id => {
+                                return response_value(response);
+                            }
+                            IncomingFrame::Response(_) => {}
+                            IncomingFrame::Request(request) => {
+                                let response = json!({"jsonrpc": "2.0", "id": request.id,
+                                    "error": {"code": -32601, "message": "client requests unsupported"}});
+                                self.writer.write_frame(&response).await.map_err(sdk_error)?;
+                                return Err(protocol_error("runtime sent an unsupported client request"));
+                            }
+                            IncomingFrame::Notification(_) => {}
+                        }
+                    }
+                    Some(Incoming::Closed) | None => return Err(protocol_error("DSH transport closed")),
+                    Some(Incoming::Failed(error)) => return Err(error),
+                }
+            }
+        }
+        .await
+    }
+
+    async fn initialize(&mut self, cwd: &Path) -> Result<InitializeResult, Refused> {
+        let params = InitializeParams {
+            cwd: cwd.to_string_lossy().into_owned(),
+            provider: "deepseek-official".to_owned(),
+            model: "deepseek-v4-flash".to_owned(),
+            reasoning_effort: None,
+            max_tokens: None,
+        };
+        let value = self.request("initialize", serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?).await?;
+        let result: InitializeResult = serde_json::from_value(value)
+            .map_err(|_| protocol_error("initialize result shape is invalid"))?;
+        if result.server_info.name.as_deref() != Some(SERVER_IDENTITY)
+            || result.server_info.version.as_deref().is_none()
+        {
+            return Err(protocol_error("initialize server identity is invalid"));
+        }
+        Ok(result)
+    }
+
+    async fn next_event(&mut self) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
+        loop {
+            match self.incoming.recv().await {
+                Some(Incoming::Frame(frame)) => {
+                    if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                        return Err(protocol_error("invalid JSON-RPC version"));
+                    }
+                    match serde_json::from_value::<IncomingFrame>(frame)
+                        .map_err(|_| protocol_error("invalid JSON-RPC frame shape"))?
+                    {
+                        IncomingFrame::Notification(notification) => return Ok(Some(notification)),
+                        IncomingFrame::Response(response) if response.id == JsonRpcId::Number(self.next_id as i64) => {
+                            return Err(protocol_error("duplicate or late response"));
+                        }
+                        IncomingFrame::Response(_) => {}
+                        IncomingFrame::Request(_) => return Err(protocol_error("unexpected client request")),
+                    }
+                }
+                Some(Incoming::Closed) | None => return Ok(None),
+                Some(Incoming::Failed(error)) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
+    match response.outcome {
+        deepseek_harness_sdk::JsonRpcResponseOutcome::Success { result } => Ok(result),
+        deepseek_harness_sdk::JsonRpcResponseOutcome::Error { error } => {
+            Err(refused(Refusal::ProtocolError, format!("DSH JSON-RPC error {:?}: {}", error.code, error.message)))
+        }
+    }
+}
+
+struct Connected {
+    client: Client,
+    tree: ProcessTree,
+    attempt_dir: PathBuf,
+    attempt_id: String,
+    launch: Instant,
+    anchor: SystemTime,
+}
+
+async fn spawn_connected(
+    verified: &VerifiedRuntime,
+    cwd: &Path,
+    attempt_id: &str,
+    timeouts: ClientTimeouts,
+) -> Result<Connected, Refused> {
+    let attempt_dir = cwd.join(format!(".dsh-attempt-{attempt_id}"));
+    std::fs::create_dir_all(&attempt_dir).map_err(|_| refused(Refusal::InvalidInput, "cannot create DSH attempt directory"))?;
+    let spec = LaunchSpec {
+        program: verified.canonical.clone(),
+        args: vec![OsString::from("--profile"), OsString::from("sdk")],
+        envs: [
+            ("DSH_ATTEMPT_DIR".to_owned(), attempt_dir.to_string_lossy().into_owned()),
+            ("DSH_ATTEMPT_ID".to_owned(), attempt_id.to_owned()),
+            ("DSH_HOME".to_owned(), attempt_dir.to_string_lossy().into_owned()),
+            ("PATH".to_owned(), std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")).to_string_lossy().into_owned()),
+            ("HOME".to_owned(), attempt_dir.to_string_lossy().into_owned()),
+            ("TMPDIR".to_owned(), std::env::temp_dir().to_string_lossy().into_owned()),
+        ]
+        .into_iter()
+        .collect(),
+        cwd: Some(cwd.to_owned()),
+    };
+    let mut command = Command::new(spec.program);
+    command
+        .args(spec.args)
+        .env_clear()
+        .envs(spec.envs)
+        .current_dir(spec.cwd.expect("launch cwd"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let anchor = SystemTime::now();
+    let launch = Instant::now();
+    let spawned = Supervisor::new().spawn_command(command).await?;
+    let (tree, pipes) = spawned.into_parts();
+    Ok(Connected {
+        client: Client::new(pipes.stdout, pipes.stdin, timeouts),
+        tree,
+        attempt_dir,
+        attempt_id: attempt_id.to_owned(),
+        launch,
+        anchor,
+    })
+}
+
+async fn reclaim_tree(tree: ProcessTree, reason: ReclaimReason) -> ReclaimProof {
+    match tokio::time::timeout(
+        RECLAIM_DEADLINE,
+        tree.reclaim(ReclaimRequest {
+            reason,
+            abort: AbortObservation::NotRequested,
+            budget: RECLAIM_BUDGET,
+        }),
+    )
+    .await
+    {
+        Ok(proof) => proof,
+        Err(_) => ReclaimProof {
+            pgid: None,
+            reason,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "reclaim deadline elapsed".to_owned(),
+            },
+        },
+    }
+}
+
+fn reclaim_reason(error: &Refused) -> ReclaimReason {
+    match error.code {
+        Refusal::Timeout => ReclaimReason::Timeout,
+        Refusal::Cancelled => ReclaimReason::Cancelled,
+        _ => ReclaimReason::Shutdown,
+    }
+}
+
+#[async_trait]
+impl Driver for DshDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Dsh
+    }
+
+    fn transport(&self) -> Transport {
+        Transport::NativeSdk {
+            sdk: Sdk::Dsh,
+            args: vec!["--profile".to_owned(), "sdk".to_owned()],
+        }
+    }
+
+    fn declared(&self) -> Capabilities {
+        declared_capabilities()
+    }
+
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        let started = Instant::now();
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        validate_transport(&verified.transport)?;
+        let cwd = std::env::temp_dir();
+        let attempt_id = SessionHandle::mint();
+        let mut connected = spawn_connected(&verified, &cwd, attempt_id.as_str(), client_timeouts()).await?;
+        let result = connected.client.initialize(&cwd).await;
+        let proof = reclaim_tree(connected.tree, ReclaimReason::Shutdown).await;
+        drop(connected.client);
+        ensure_reclaimed(&proof)?;
+        result?;
+        Ok(ProbeReport {
+            runtime: runtime.clone(),
+            driver: self.id(),
+            negotiated: self.declared(),
+            handshake: started.elapsed(),
+        })
+    }
+
+    async fn open(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        validate_transport(&verified.transport)?;
+        let cwd = std::fs::canonicalize(&options.cwd)
+            .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
+        if !cwd.is_dir() {
+            return Err(refused(Refusal::InvalidInput, "DSH working directory is not a directory"));
+        }
+        self.open_session(runtime, registry, options).await.map(|session| Box::new(session) as Box<dyn Session>)
+    }
+}
+
+impl DshDriver {
+    async fn open_session(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<DshSession, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        validate_transport(&verified.transport)?;
+        let cwd = std::fs::canonicalize(&options.cwd)
+            .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
+        if !cwd.is_dir() {
+            return Err(refused(Refusal::InvalidInput, "DSH working directory is not a directory"));
+        }
+        let handle = SessionHandle::mint();
+        let connected = spawn_connected(&verified, &cwd, handle.as_str(), client_timeouts()).await?;
+        let (closed_tx, closed_rx) = watch::channel(false);
+        Ok(DshSession {
+            client: AsyncMutex::new(connected.client),
+            tree: AsyncMutex::new(Some(connected.tree)),
+            attempt_dir: connected.attempt_dir,
+            attempt_id: connected.attempt_id,
+            cwd,
+            initialized: AtomicBool::new(false),
+            launch: connected.launch,
+            anchor: connected.anchor,
+            admission: self.timeouts.admission,
+            handle,
+            capabilities: declared_capabilities(),
+            closed: AtomicBool::new(false),
+            turning: AsyncMutex::new(()),
+            closed_tx,
+            closed_rx,
+            cancel_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+            turn_started: Arc::new(Notify::new()),
+        })
+    }
+}
+
+#[cfg(feature = "fixture")]
+impl DshDriver {
+    /// Opens a concrete fixture session for lifecycle evidence.
+    ///
+    /// # Errors
+    /// Returns the same refusals as [`Driver::open`].
+    pub async fn open_concrete(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<DshSession>, Refused> {
+        Ok(Box::new(self.open_session(runtime, registry, options).await?))
+    }
+}
+
+fn map_event(event: &Value, sink: &dyn FrameSink) -> Result<Option<TurnOutcome>, Refused> {
+    let Some(kind) = event.get("type").and_then(Value::as_str) else {
+        return Err(protocol_error("session event type is missing or invalid"));
+    };
+    if !event.get("data").is_some_and(Value::is_object) {
+        return Err(protocol_error("session event data is missing or invalid"));
+    }
+    match kind {
+        "assistant/message" => {
+            let content = event.pointer("/data/message/content").and_then(Value::as_array)
+                .ok_or_else(|| protocol_error("assistant message content is missing"))?;
+            for block in content {
+                let Some(block) = block.as_object() else {
+                    return Err(protocol_error("assistant content block is invalid"));
+                };
+                let frame = match block.get("type").and_then(Value::as_str) {
+                    Some("text") => block.get("text").and_then(Value::as_str).map(|text| TurnFrame::Text { delta: text.to_owned() }),
+                    Some("reasoning") => block.get("text").and_then(Value::as_str).map(|text| TurnFrame::Thought { delta: text.to_owned() }),
+                    Some("tool-call") => Some(TurnFrame::ToolCall {
+                        id: block.get("id").and_then(Value::as_str).ok_or_else(|| protocol_error("tool call id missing"))?.to_owned(),
+                        name: block.get("name").and_then(Value::as_str).ok_or_else(|| protocol_error("tool call name missing"))?.to_owned(),
+                        input: serde_json::from_str(block.get("arguments").and_then(Value::as_str).unwrap_or("{}"))
+                            .unwrap_or(Value::Null),
+                    }),
+                    Some("tool-result") => {
+                        let id = block.get("toolCallId").and_then(Value::as_str)
+                            .ok_or_else(|| protocol_error("tool result id missing"))?;
+                        let output = block.get("content").and_then(Value::as_array)
+                            .ok_or_else(|| protocol_error("tool result content is missing"))?
+                            .iter()
+                            .filter_map(|item| item.get("text").and_then(Value::as_str))
+                            .collect::<String>();
+                        Some(TurnFrame::ToolCallUpdate { id: id.to_owned(), output })
+                    }
+                    _ => None,
+                };
+                if let Some(frame) = frame {
+                    sink.push(frame)?;
+                }
+            }
+        }
+        "turn/end" => {
+            let reason = event.pointer("/data/reason/kind").and_then(Value::as_str)
+                .ok_or_else(|| protocol_error("turn end reason is missing"))?;
+            let stop = match reason {
+                "completed" => StopReason::EndTurn,
+                "cancelled" => StopReason::Cancelled,
+                _ => StopReason::Refused(Refusal::ProtocolError),
+            };
+            return Ok(Some(TurnOutcome { stop, usage: None }));
+        }
+        _ => {}
+    }
+    Ok(None)
+}
+
+async fn run_turn(
+    client: &mut Client,
+    prompt: &str,
+    sink: &dyn FrameSink,
+) -> Result<TurnOutcome, Refused> {
+    let params = SessionPromptParams {
+        session_id: SESSION_ID.to_owned(),
+        content_blocks: vec![ContentBlock::Text { text: prompt.to_owned() }],
+    };
+    let value = client.request("session/prompt", serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?).await?;
+    let receipt: SessionPromptResult = serde_json::from_value(value)
+        .map_err(|_| protocol_error("session prompt receipt is invalid"))?;
+    if receipt.message_id.is_empty() {
+        return Err(protocol_error("session prompt message id is empty"));
+    }
+    loop {
+        let Some(notification) = client.next_event().await? else {
+            return Err(protocol_error("DSH transport closed before turn completion"));
+        };
+        match notification.method.as_str() {
+            "session.event" => {
+                let event: deepseek_harness_sdk::SessionEventNotification = notification.session_event()
+                    .ok_or_else(|| protocol_error("invalid session event method"))?
+                    .map_err(|_| protocol_error("session event shape is invalid"))?;
+                if event.session_id != SESSION_ID {
+                    continue;
+                }
+                if let Some(outcome) = map_event(&event.event, sink)? {
+                    return Ok(outcome);
+                }
+            }
+            "session.status" => {
+                let status: deepseek_harness_sdk::SessionStatusNotification = notification.session_status()
+                    .ok_or_else(|| protocol_error("invalid session status method"))?
+                    .map_err(|_| protocol_error("session status shape is invalid"))?;
+                if status.session_id == SESSION_ID && status.status == "idle" {
+                    return Ok(TurnOutcome { stop: StopReason::EndTurn, usage: None });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A resident supervised DeepSeek Harness session.
+pub struct DshSession {
+    client: AsyncMutex<Client>,
+    tree: AsyncMutex<Option<ProcessTree>>,
+    attempt_dir: PathBuf,
+    attempt_id: String,
+    cwd: PathBuf,
+    initialized: AtomicBool,
+    launch: Instant,
+    anchor: SystemTime,
+    admission: Duration,
+    handle: SessionHandle,
+    capabilities: Capabilities,
+    closed: AtomicBool,
+    turning: AsyncMutex<()>,
+    closed_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
+    cancel_notify: Arc<Notify>,
+    close_proof: AsyncMutex<Option<ReclaimProof>>,
+    turn_started: Arc<Notify>,
+}
+
+impl DshSession {
+    /// Returns the final reclaim proof after cancellation, a failed turn, or close.
+    pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
+        self.close_proof.lock().await.clone()
+    }
+
+    async fn run_turn_locked(
+        &self,
+        client: &mut Client,
+        prompt: &str,
+        sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        let mut cancelled = self.closed_rx.clone();
+        if *cancelled.borrow_and_update() {
+            return Err(refused(Refusal::Cancelled, "DSH turn cancelled"));
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled.changed() => Err(refused(Refusal::Cancelled, "DSH turn cancelled")),
+            result = async {
+                self.admission_wait().await?;
+                if !self.initialized.load(Ordering::Acquire) {
+                    client.initialize(&self.cwd).await?;
+                    self.initialized.store(true, Ordering::Release);
+                }
+                if dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.anchor, self.admission)?.is_none() {
+                    return Err(refused(Refusal::CapabilityUnproven, "carrier proofs disappeared before prompt"));
+                }
+                run_turn(client, prompt, sink).await
+            } => result,
+        }
+    }
+
+    async fn admission_wait(&self) -> Result<(), Refused> {
+        let mut closed = self.closed_rx.clone();
+        if *closed.borrow_and_update() {
+            return Err(refused(Refusal::Cancelled, "carrier admission cancelled"));
+        }
+        let admission = tokio::time::timeout(self.admission, async {
+            loop {
+                if let Some(_) = dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.anchor, self.admission)? {
+                    return Ok(());
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(dsh::POLL_INTERVAL) => {}
+                    _ = closed.changed() => return Err(refused(Refusal::Cancelled, "carrier admission cancelled")),
+                }
+            }
+        })
+        .await;
+        match admission {
+            Ok(result) => result,
+            Err(_) => match dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.anchor, self.admission) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err(refused(Refusal::Timeout, "carrier admission deadline elapsed")),
+                Err(error) => Err(error),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl Session for DshSession {
+    fn id(&self) -> SessionHandle {
+        self.handle.clone()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        request: TurnRequest,
+        sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        let prompt = match request {
+            TurnRequest::Agentic { prompt } => prompt,
+            TurnRequest::OneShot(task) => task.prompt,
+            TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
+        };
+        let mut client = self.client.lock().await;
+        self.turn_started.notify_one();
+        let result = self.run_turn_locked(&mut client, &prompt, sink).await;
+        drop(client);
+        match result {
+            Ok(TurnOutcome { stop: StopReason::Cancelled, usage }) => {
+                self.closed.store(true, Ordering::Release);
+                self.closed_tx.send_replace(true);
+                if let Some(tree) = self.tree.lock().await.take() {
+                    let proof = reclaim_tree(tree, ReclaimReason::Cancelled).await;
+                    *self.close_proof.lock().await = Some(proof.clone());
+                    ensure_reclaimed(&proof)?;
+                }
+                Ok(TurnOutcome { stop: StopReason::Cancelled, usage })
+            }
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                self.closed.store(true, Ordering::Release);
+                self.closed_tx.send_replace(true);
+                let reason = reclaim_reason(&error);
+                if let Some(tree) = self.tree.lock().await.take() {
+                    let proof = reclaim_tree(tree, reason).await;
+                    *self.close_proof.lock().await = Some(proof.clone());
+                    ensure_reclaimed(&proof)?;
+                }
+                if error.code == Refusal::Cancelled {
+                    Ok(TurnOutcome { stop: StopReason::Cancelled, usage: None })
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        let started = self.turn_started.notified();
+        self.closed_tx.send_replace(true);
+        self.cancel_notify.notify_one();
+        tokio::time::timeout(CLOSE_LOCK_BUDGET, started)
+            .await
+            .map_err(|_| Refused::from(Refusal::Timeout))?;
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
+        self.closed.store(true, Ordering::Release);
+        self.closed_tx.send_replace(true);
+        self.cancel_notify.notify_one();
+        let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
+            .await
+            .map_err(|_| Refused::from(Refusal::Timeout))?;
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
+        let tree = self.tree.lock().await.take();
+        let proof = if let Some(tree) = tree {
+            let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+            ensure_reclaimed(&proof)?;
+            proof
+        } else {
+            return Err(Refusal::ReclaimUnverified.into());
+        };
+        *self.close_proof.lock().await = Some(proof.clone());
+        Ok(proof)
+    }
+}

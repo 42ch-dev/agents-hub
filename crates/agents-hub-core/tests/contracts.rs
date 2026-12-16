@@ -552,4 +552,12 @@ fn one_shot_and_wire_contracts_keep_their_shapes() {
         Sdk::Codex,
         serde_json::from_value(json!("codex")).expect("sdk")
     );
+    assert_eq!(
+        DriverId::Dsh,
+        serde_json::from_value(json!("dsh")).expect("driver id")
+    );
+    assert_eq!(
+        Sdk::Dsh,
+        serde_json::from_value(json!("dsh")).expect("sdk")
+    );
 }

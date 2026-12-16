@@ -466,6 +466,8 @@ pub enum DriverId {
     Claude,
     /// Native Codex SDK driver.
     Codex,
+    /// Native DeepSeek Harness SDK driver.
+    Dsh,
     /// oh-my-pi RPC PureReasoning driver.
     OmpRpc,
 }
@@ -478,6 +480,8 @@ pub enum Sdk {
     Claude,
     /// Codex native SDK.
     Codex,
+    /// DeepSeek Harness native SDK.
+    Dsh,
     /// oh-my-pi RPC transport.
     OmpRpc,
 }

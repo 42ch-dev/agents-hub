@@ -1,20 +1,27 @@
 //! Feature-gated native SDK and RPC drivers.
 
 #![cfg_attr(
-    not(any(feature = "claude", feature = "codex", feature = "omp-rpc")),
+    not(any(feature = "claude", feature = "codex", feature = "dsh", feature = "omp-rpc")),
     allow(dead_code)
 )]
 
 #[cfg(feature = "codex")]
 mod agentic;
-#[cfg(any(feature = "claude", feature = "omp-rpc"))]
+#[cfg(any(feature = "claude", feature = "dsh", feature = "omp-rpc"))]
 mod providers;
-#[cfg(any(feature = "codex", feature = "omp-rpc"))]
+#[cfg(any(feature = "codex", feature = "dsh", feature = "omp-rpc"))]
 mod pure;
 #[cfg(feature = "claude")]
 pub use providers::claude::{ClaudeDriver, ClaudeSession};
+#[cfg(all(feature = "dsh", feature = "fixture"))]
+pub use providers::dsh::DshTimeouts;
+#[cfg(feature = "dsh")]
+pub use providers::dsh::{DshDriver, DshSession};
 #[cfg(feature = "codex")]
 mod shared;
+#[cfg(any(feature = "claude", feature = "dsh", feature = "omp-rpc"))]
+#[path = "shared/lifecycle.rs"]
+mod lifecycle;
 
 #[cfg(all(feature = "omp-rpc", feature = "fixture"))]
 pub use providers::omp_rpc::OmpRpcTimeouts;

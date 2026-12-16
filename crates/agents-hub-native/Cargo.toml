@@ -26,12 +26,18 @@ default-features = false
 features = ["async-client"]
 optional = true
 
+[dependencies.deepseek-harness-sdk]
+version = "=0.2.4"
+default-features = false
+optional = true
+
 [features]
 default = []
 claude = ["dep:claude-codes", "dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
 codex = ["dep:codex-codes", "dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
+dsh = ["dep:deepseek-harness-sdk", "dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
 omp-rpc = ["dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
-fixture = ["claude", "codex", "omp-rpc"]
+fixture = ["claude", "codex", "dsh", "omp-rpc"]
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -51,3 +57,8 @@ required-features = ["fixture"]
 name = "omp-rpc-fixture"
 path = "src/bin/omp_rpc_fixture.rs"
 required-features = ["fixture"]
+
+[[bin]]
+name = "dsh-fixture"
+path = "src/bin/dsh_fixture.rs"
+required-features = ["dsh", "fixture"]

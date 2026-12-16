@@ -1,6 +1,8 @@
 #[cfg(feature = "codex")]
 use agents_hub_core::{Attestation, Refusal, Refused};
 
+#[cfg(feature = "dsh")]
+pub(crate) mod dsh;
 #[cfg(feature = "omp-rpc")]
 pub(crate) mod omp_rpc;
 
