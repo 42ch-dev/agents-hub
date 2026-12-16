@@ -580,7 +580,6 @@ impl AcpDriver {
                 connection_task: Mutex::new(Some(join)),
 
                 runtime: runtime_handle,
-                handshake_deadlines: deadlines,
                 closed: AtomicBool::new(false),
                 close_proof: Mutex::new(None),
             }),
@@ -747,7 +746,6 @@ pub struct AcpSession {
     connection_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 
     runtime: RuntimeHandle,
-    handshake_deadlines: Deadlines,
     closed: AtomicBool,
     close_proof: Mutex<Option<ReclaimProof>>,
 }
@@ -873,12 +871,11 @@ impl Session for AcpSession {
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         self.closed.store(true, Ordering::SeqCst);
-        let proof = self
-            .reclaim(self.handshake_deadlines.shutdown_request())
-            .await?;
-        if Instant::now() >= self.handshake_deadlines.total {
-            return Err(refused(Refusal::Timeout, "TIMEOUT:shutdown"));
-        }
-        Ok(proof)
+        self.reclaim(ReclaimRequest {
+            reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: agents_hub_core::supervise::ReclaimBudget::default(),
+        })
+        .await
     }
 }

@@ -745,7 +745,7 @@ async fn direct_probe_observed(
             abort: AbortObservation::NotRequested,
             budget: agents_hub_core::supervise::ReclaimBudget {
                 term_grace: remaining.saturating_sub(Duration::from_millis(100)),
-                kill_grace: Duration::from_millis(100),
+                kill_grace: remaining.min(Duration::from_millis(100)),
                 poll: Duration::from_millis(20),
             },
         })
@@ -778,6 +778,7 @@ async fn direct_probe_observed(
 async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> String {
     let driver = AcpDriver::new();
     let started = Instant::now();
+    let total_deadline = started + Duration::from_secs(10);
     let result = driver
         .open_session(
             &target.runtime,
@@ -792,8 +793,25 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
     match result {
         Ok(session) => {
             let shutdown_started = Instant::now();
-            let close = session.close().await;
+            let remaining = total_deadline.saturating_duration_since(Instant::now());
+            let close = session
+                .reclaim(ReclaimRequest {
+                    reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
+                    abort: AbortObservation::NotRequested,
+                    budget: agents_hub_core::supervise::ReclaimBudget {
+                        term_grace: remaining * 4 / 5,
+                        kill_grace: remaining - remaining * 4 / 5,
+                        poll: Duration::from_millis(20),
+                    },
+                })
+                .await;
             let shutdown_ms = shutdown_started.elapsed().as_millis();
+            if Instant::now() >= total_deadline {
+                println!(
+                    "LIVE tool={tool} mode=supervised run={run} shutdown_ms={shutdown_ms} proof={close:?} result=TIMEOUT:shutdown"
+                );
+                return "TIMEOUT:shutdown".to_owned();
+            }
             let classification = match close {
                 Ok(proof)
                     if matches!(

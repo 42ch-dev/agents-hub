@@ -618,6 +618,31 @@ async fn ignore_term_escalates_to_sigkill() {
 }
 
 #[tokio::test]
+async fn close_after_handshake_deadline_keeps_independent_budget_and_cached_proof() {
+    let harness = Harness::new("ignore-term").await;
+    let session = harness
+        .driver
+        .open_session(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open session");
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let first = session
+        .close()
+        .await
+        .expect("ordinary close after handshake deadline");
+    assert_eq!(first.class(), ReclaimClass::Reclaimed);
+    let second = session
+        .close()
+        .await
+        .expect("repeat close after handshake deadline");
+    assert_eq!(second, first, "repeat close must return the cached proof");
+}
+
+#[tokio::test]
 async fn repeated_close_returns_the_first_reclaim_proof() {
     let harness = Harness::new("ignore-term").await;
     let session = harness
