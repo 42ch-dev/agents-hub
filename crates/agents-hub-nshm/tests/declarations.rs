@@ -9,11 +9,30 @@ fn declarations() -> SetDescription {
 fn opaque_declaration_surface_has_only_the_two_classes() {
     let set = declarations();
     assert_eq!(set.specifier, "agents-hub");
-    assert!(set.undocumented.is_empty(), "undocumented: {:?}", set.undocumented);
-    assert_eq!(set.exports_of(ExportKind::Class).collect::<Vec<_>>(), ["AgentsHub", "Session"]);
+    assert!(
+        set.undocumented.is_empty(),
+        "undocumented: {:?}",
+        set.undocumented
+    );
+    assert_eq!(
+        set.exports_of(ExportKind::Class).collect::<Vec<_>>(),
+        ["AgentsHub", "Session"]
+    );
     let dts = set.declarations;
-    for word in ["command", "shell", "path", "exec", "spawn", "environ", "credential", "pid"] {
-        assert!(!dts.contains(word), "declaration exposes forbidden term {word}:\n{dts}");
+    for word in [
+        "command",
+        "shell",
+        "path",
+        "exec",
+        "spawn",
+        "environ",
+        "credential",
+        "pid",
+    ] {
+        assert!(
+            !dts.contains(word),
+            "declaration exposes forbidden term {word}:\n{dts}"
+        );
     }
     for signature in [
         "static open(options?: OpenOptions | null): Promise<AgentsHub>",
@@ -27,10 +46,20 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "cancel(): Promise<void>",
         "close(): Promise<ReclaimProofView>",
     ] {
-        assert!(dts.contains(signature), "missing signature {signature}:\n{dts}");
+        assert!(
+            dts.contains(signature),
+            "missing signature {signature}:\n{dts}"
+        );
     }
-    assert_eq!(dts.matches("private constructor();").count(), 2, "constructors must be private:\n{dts}");
-    assert!(dts.contains("permissionPolicy: boolean"), "missing capability field:\n{dts}");
+    assert_eq!(
+        dts.matches("private constructor();").count(),
+        2,
+        "constructors must be private:\n{dts}"
+    );
+    assert!(
+        dts.contains("permissionPolicy: boolean"),
+        "missing capability field:\n{dts}"
+    );
     assert!(
         dts.contains("policy?: (value: PermissionRequestView) => PermissionDecisionView | null;"),
         "missing input-only permission callback declaration:\n{dts}"
@@ -89,7 +118,10 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
 #[test]
 fn refusal_codes_match_the_kernel_contract() {
     let codes = agents_hub_nshm::AgentsHub::refusal_codes();
-    let kernel: Vec<&str> = Refusal::ALL.iter().map(|refusal| refusal.as_str()).collect();
+    let kernel: Vec<&str> = Refusal::ALL
+        .iter()
+        .map(|refusal| refusal.as_str())
+        .collect();
     let exposed: Vec<&str> = codes.iter().map(|code| code.as_str()).collect();
     assert_eq!(exposed, kernel);
 }

@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 mod callback;
 mod events;
+use events::{EVENT_QUEUE_CAPACITY, EventMapper};
 pub use events::{FrameView, StatusMessage};
 
 /// The native set imported as `agents-hub`.
@@ -582,7 +583,10 @@ struct CancelState {
 }
 
 async fn take_finished_cancel(slot: &mut Option<CancelState>) -> Option<Result<(), Refused>> {
-    if !slot.as_ref().is_some_and(|state| state.handle.is_finished()) {
+    if !slot
+        .as_ref()
+        .is_some_and(|state| state.handle.is_finished())
+    {
         return None;
     }
     slot.take().expect("finished cancel").handle.await.ok()
@@ -778,7 +782,10 @@ impl Session {
         let session = this.with(|value| value.session.clone());
         let cancel = this.with(|value| value.cancel.clone());
         let mut slot = cancel.lock().await;
-        if slot.as_ref().is_some_and(|state| !state.handle.is_finished()) {
+        if slot
+            .as_ref()
+            .is_some_and(|state| !state.handle.is_finished())
+        {
             return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
         }
         if let Some(Err(error)) = take_finished_cancel(&mut slot).await {
@@ -882,7 +889,9 @@ impl Session {
                 }
             });
         }
-        let proof = proof.map(ReclaimProofView::from).map_err(refusal_to_js_error)?;
+        let proof = proof
+            .map(ReclaimProofView::from)
+            .map_err(refusal_to_js_error)?;
         if let Some(error) = cancel_error.or(stored_cancel_error) {
             return Err(refusal_to_js_error(error));
         }
@@ -1881,15 +1890,23 @@ mod tests {
         });
         let instance = test_session(state.clone());
         let cancel_instance = instance.clone();
-        tokio::task::LocalSet::new().run_until(async {
-            let cancel = tokio::task::spawn_local(async move { Session::cancel(cancel_instance).await });
-            tokio::task::yield_now().await;
-            release.wait().await;
-            cancel.await.expect("cancel task").expect("observed cancellation");
-        }).await;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cancel =
+                    tokio::task::spawn_local(async move { Session::cancel(cancel_instance).await });
+                tokio::task::yield_now().await;
+                release.wait().await;
+                cancel
+                    .await
+                    .expect("cancel task")
+                    .expect("observed cancellation");
+            })
+            .await;
         assert_eq!(state.calls.load(Ordering::SeqCst), 1);
         assert!(state.finished.load(Ordering::SeqCst));
-        let proof = Session::close(instance).await.expect("close after consumed cancel");
+        let proof = Session::close(instance)
+            .await
+            .expect("close after consumed cancel");
         assert_eq!(proof.tree_exit, "gone");
     }
 
@@ -1907,7 +1924,9 @@ mod tests {
             cancel_completed: AtomicBool::new(false),
         });
         let instance = test_session(state.clone());
-        let error = Session::cancel(instance.clone()).await.expect_err("cancel deadline");
+        let error = Session::cancel(instance.clone())
+            .await
+            .expect_err("cancel deadline");
         assert_eq!(error.code(), Some("TIMEOUT"));
         assert!(!state.cancel_completed.load(Ordering::SeqCst));
         release.wait().await;
@@ -1915,9 +1934,13 @@ mod tests {
             while !state.cancel_completed.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
-        }).await.expect("retained cancel completed");
+        })
+        .await
+        .expect("retained cancel completed");
         state.finished.store(true, Ordering::SeqCst);
-        let proof = Session::close(instance).await.expect("close reconciles completed cancel");
+        let proof = Session::close(instance)
+            .await
+            .expect("close reconciles completed cancel");
         assert_eq!(proof.tree_exit, "gone");
     }
 
@@ -1935,15 +1958,21 @@ mod tests {
             cancel_completed: AtomicBool::new(false),
         });
         let instance = test_session(state.clone());
-        let error = Session::cancel(instance.clone()).await.expect_err("cancel deadline");
+        let error = Session::cancel(instance.clone())
+            .await
+            .expect_err("cancel deadline");
         assert_eq!(error.code(), Some("TIMEOUT"));
         release.wait().await;
         tokio::time::timeout(Duration::from_secs(1), async {
             while !state.cancel_completed.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
-        }).await.expect("retained cancel completed");
-        let error = Session::close(instance).await.expect_err("late cancel refusal");
+        })
+        .await
+        .expect("retained cancel completed");
+        let error = Session::close(instance)
+            .await
+            .expect_err("late cancel refusal");
         assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
     }
 
@@ -1971,7 +2000,10 @@ mod tests {
                 let close =
                     tokio::task::spawn_local(async move { Session::close(close_instance).await });
                 tokio::task::yield_now().await;
-                assert!(close.is_finished(), "close must win before late cancel release");
+                assert!(
+                    close.is_finished(),
+                    "close must win before late cancel release"
+                );
                 release.wait().await;
                 close.await.expect("close task").expect("initial close");
                 tokio::time::timeout(Duration::from_secs(1), async {
@@ -2055,7 +2087,10 @@ mod tests {
         let driver = agents_hub_native::ClaudeDriver;
         let backend = backend().expect("backend");
         assert_eq!(
-            backend.driver(&driver.transport()).expect("claude driver").id(),
+            backend
+                .driver(&driver.transport())
+                .expect("claude driver")
+                .id(),
             DriverId::Claude
         );
     }
@@ -2066,7 +2101,10 @@ mod tests {
         let driver = agents_hub_native::DshDriver::default();
         let backend = backend().expect("backend");
         assert_eq!(
-            backend.driver(&driver.transport()).expect("dsh driver").id(),
+            backend
+                .driver(&driver.transport())
+                .expect("dsh driver")
+                .id(),
             DriverId::Dsh
         );
     }
@@ -2077,7 +2115,10 @@ mod tests {
         let driver = agents_hub_native::OmpRpcDriver::new();
         let backend = backend().expect("backend");
         assert_eq!(
-            backend.driver(&driver.transport()).expect("omp rpc driver").id(),
+            backend
+                .driver(&driver.transport())
+                .expect("omp rpc driver")
+                .id(),
             DriverId::OmpRpc
         );
     }
@@ -2096,7 +2137,10 @@ mod tests {
         assert_eq!(transport, driver.transport());
         let backend = backend().expect("backend");
         assert_eq!(
-            backend.driver(&transport).expect("registered omp rpc driver").id(),
+            backend
+                .driver(&transport)
+                .expect("registered omp rpc driver")
+                .id(),
             DriverId::OmpRpc
         );
     }
@@ -2119,7 +2163,10 @@ mod tests {
                 args: Vec::new(),
             },
         ] {
-            assert!(backend.driver(&transport).is_err(), "unexpected driver: {transport:?}");
+            assert!(
+                backend.driver(&transport).is_err(),
+                "unexpected driver: {transport:?}"
+            );
         }
     }
 
@@ -2271,28 +2318,48 @@ mod tests {
         fn bytes(&self, _v: nsh_core::element::JsRaw) -> Option<Vec<u8>> {
             unimplemented!()
         }
-        fn len(&self, _v: nsh_core::element::JsRaw) -> Result<Option<usize>, nsh_core::element::PropError> {
+        fn len(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Result<Option<usize>, nsh_core::element::PropError> {
             unimplemented!()
         }
-        fn index(&self, _v: nsh_core::element::JsRaw, _i: usize) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        fn index(
+            &self,
+            _v: nsh_core::element::JsRaw,
+            _i: usize,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
             unimplemented!()
         }
-        fn field(&self, _v: nsh_core::element::JsRaw, _key: &str) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        fn field(
+            &self,
+            _v: nsh_core::element::JsRaw,
+            _key: &str,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
             unimplemented!()
         }
-        fn keys(&self, _v: nsh_core::element::JsRaw) -> Result<Vec<String>, nsh_core::element::PropError> {
+        fn keys(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Result<Vec<String>, nsh_core::element::PropError> {
             unimplemented!()
         }
         fn date(&self, _v: nsh_core::element::JsRaw) -> Option<f64> {
             unimplemented!()
         }
-        fn to_json(&self, _v: nsh_core::element::JsRaw) -> Result<nsh_core::JsonValue, nsh_core::element::PropError> {
+        fn to_json(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Result<nsh_core::JsonValue, nsh_core::element::PropError> {
             unimplemented!()
         }
         fn describe(&self, _v: nsh_core::element::JsRaw) -> String {
             unimplemented!()
         }
-        fn style(&self, _v: nsh_core::element::JsRaw) -> Result<nsh_core::StylePatch, nsh_core::element::PropError> {
+        fn style(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Result<nsh_core::StylePatch, nsh_core::element::PropError> {
             unimplemented!()
         }
         fn node(&self, _v: nsh_core::element::JsRaw) -> Option<nsh_core::NodeId> {
@@ -2301,10 +2368,16 @@ mod tests {
         fn node_value(&self, _id: nsh_core::NodeId) -> nsh_core::element::JsRaw {
             unimplemented!()
         }
-        fn instance(&self, _v: nsh_core::element::JsRaw) -> Option<Rc<dyn nsh_core::element::ClassInstance>> {
+        fn instance(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Option<Rc<dyn nsh_core::element::ClassInstance>> {
             unimplemented!()
         }
-        fn callback(&self, _v: nsh_core::element::JsRaw) -> Option<Rc<dyn nsh_core::element::CallbackHandle>> {
+        fn callback(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Option<Rc<dyn nsh_core::element::CallbackHandle>> {
             Some(self.handle.clone())
         }
         fn free(&self, _v: nsh_core::element::JsRaw) {}
@@ -2320,28 +2393,51 @@ mod tests {
         fn new_number(&self, _n: f64) -> nsh_core::element::JsRaw {
             unimplemented!()
         }
-        fn new_string(&self, _s: &str) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        fn new_string(
+            &self,
+            _s: &str,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
             unimplemented!()
         }
-        fn new_bytes(&self, _bytes: &[u8]) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        fn new_bytes(
+            &self,
+            _bytes: &[u8],
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
             unimplemented!()
         }
-        fn new_date(&self, _millis: f64) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        fn new_date(
+            &self,
+            _millis: f64,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
             unimplemented!()
         }
-        fn new_array(&self, _items: Vec<nsh_core::element::JsRaw>) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        fn new_array(
+            &self,
+            _items: Vec<nsh_core::element::JsRaw>,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
             unimplemented!()
         }
         fn new_object(&self) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
             unimplemented!()
         }
-        fn set_field(&self, _obj: nsh_core::element::JsRaw, _key: &str, _value: nsh_core::element::JsRaw) -> Result<(), nsh_core::element::PropError> {
+        fn set_field(
+            &self,
+            _obj: nsh_core::element::JsRaw,
+            _key: &str,
+            _value: nsh_core::element::JsRaw,
+        ) -> Result<(), nsh_core::element::PropError> {
             unimplemented!()
         }
-        fn json(&self, _v: &nsh_core::JsonValue) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        fn json(
+            &self,
+            _v: &nsh_core::JsonValue,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
             unimplemented!()
         }
-        fn wrap(&self, _instance: Rc<dyn nsh_core::element::ClassInstance>) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        fn wrap(
+            &self,
+            _instance: Rc<dyn nsh_core::element::ClassInstance>,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
             unimplemented!()
         }
         fn arg(&self, _i: usize) -> nsh_core::element::JsRaw {
@@ -2350,7 +2446,10 @@ mod tests {
         fn this(&self) -> nsh_core::element::JsRaw {
             unimplemented!()
         }
-        fn construct(&self, _instance: Rc<dyn nsh_core::element::ClassInstance>) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        fn construct(
+            &self,
+            _instance: Rc<dyn nsh_core::element::ClassInstance>,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
             unimplemented!()
         }
     }
@@ -2652,8 +2751,9 @@ done
             protocol: "omp-rpc".to_owned(),
             args: Vec::new(),
         };
-        let verified = VerifiedRuntime::verify("omp".to_owned(), transport.clone(), &script, Vec::new())
-            .expect("verified fixture");
+        let verified =
+            VerifiedRuntime::verify("omp".to_owned(), transport.clone(), &script, Vec::new())
+                .expect("verified fixture");
         let handle = backend.registry.issue(verified);
         backend.register(handle.as_str().to_owned(), transport);
         let caller = root.join("caller");
@@ -2703,14 +2803,8 @@ done
     async fn consented_omp_first_turn_writes_one_prompt_through_nshm_session() {
         let temp = tempfile::tempdir().expect("tempdir");
         let prompt_log = temp.path().join("prompts.log");
-        let (session, driver_session) = open_omp_session(
-            temp.path(),
-            &prompt_log,
-            "[]",
-            MODEL,
-            MODEL,
-        )
-        .await;
+        let (session, driver_session) =
+            open_omp_session(temp.path(), &prompt_log, "[]", MODEL, MODEL).await;
         let request = Session::prepare_turn(&driver_session, turn_request(Some(consent())))
             .await
             .expect("prepare consented first turn");
@@ -2768,7 +2862,10 @@ done
             assert_eq!(error.code.as_str(), expected, "case {name}");
             let logged = fs::read_to_string(&prompt_log).unwrap_or_default();
             assert_eq!(
-                logged.lines().filter(|line| !line.trim().is_empty()).count(),
+                logged
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count(),
                 0,
                 "case {name} wrote a prompt"
             );
