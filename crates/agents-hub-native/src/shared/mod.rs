@@ -237,6 +237,14 @@ impl TestClient {
     async fn thread_start(&mut self, params: &ThreadStartParams) -> Result<codex_codes::ThreadStartResponse, codex_codes::Error> {
         self.inner.as_mut().expect("live client").thread_start(params).await
     }
+
+    async fn request<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, codex_codes::Error> {
+        self.inner.as_mut().expect("live client").request(method, params).await
+    }
 }
 
 #[cfg(feature = "fixture")]

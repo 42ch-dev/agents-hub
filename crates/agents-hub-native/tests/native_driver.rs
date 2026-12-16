@@ -139,8 +139,8 @@ impl Drop for FixtureEnv {
             "FIXTURE_PLAN_FILE",
             "FIXTURE_PID_FILE",
             "FIXTURE_REQUESTS_FILE",
+            "FIXTURE_RECLAIM_FILE",
         ] {
-        for name in ["FIXTURE_PLAN", "FIXTURE_PLAN_FILE", "FIXTURE_PID_FILE", "FIXTURE_RECLAIM_FILE"] {
             unsafe {
                 std::env::remove_var(name);
             }
@@ -249,7 +249,10 @@ async fn delayed_model_list_and_thread_start_complete_handshake() {
         assert_eq!(requests.matches("model/list").count(), 1, "plan {plan}");
         assert_eq!(requests.matches("thread/start").count(), 1, "plan {plan}");
         session.close().await.expect("close");
-        assert_no_group_members(fixture_pid(&fixture)).await;
+       assert_no_group_members(fixture_pid(&fixture)).await;
+    }
+}
+
 async fn probe_failure_peer(
     fixture: &Fixture,
     script: &str,
@@ -369,6 +372,9 @@ async fn malformed_thread_start_is_protocol_error() {
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert_eq!(requests.matches("thread/start").count(), 1);
     assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
 async fn probe_handshake_error_reclaims_before_client_drop_without_orphans() {
     let _lock = lock_env();
     let fixture = Fixture::new("hang");

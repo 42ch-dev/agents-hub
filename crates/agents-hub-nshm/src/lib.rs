@@ -96,6 +96,12 @@ static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLoc
     backend.add_driver(Arc::new(agents_hub_acp::AcpDriver::new()));
     #[cfg(feature = "codex")]
     backend.add_driver(Arc::new(agents_hub_native::CodexDriver));
+    #[cfg(feature = "claude")]
+    backend.add_driver(Arc::new(agents_hub_native::ClaudeDriver));
+    #[cfg(feature = "dsh")]
+    backend.add_driver(Arc::new(agents_hub_native::DshDriver::default()));
+    #[cfg(feature = "omp-rpc")]
+    backend.add_driver(Arc::new(agents_hub_native::OmpRpcDriver::new()));
     #[cfg(feature = "fixture")]
     backend.add_driver(Arc::new(fixture::ScriptedDriver));
     Mutex::new(Some(backend))
@@ -1978,6 +1984,61 @@ mod tests {
                 assert_eq!(proof.tree_exit, "gone");
             })
             .await;
+    }
+
+    #[cfg(feature = "claude")]
+    #[test]
+    fn claude_feature_registers_claude_driver() {
+        let driver = agents_hub_native::ClaudeDriver;
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend.driver(&driver.transport()).expect("claude driver").id(),
+            DriverId::Claude
+        );
+    }
+
+    #[cfg(feature = "dsh")]
+    #[test]
+    fn dsh_feature_registers_dsh_driver() {
+        let driver = agents_hub_native::DshDriver::default();
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend.driver(&driver.transport()).expect("dsh driver").id(),
+            DriverId::Dsh
+        );
+    }
+
+    #[cfg(feature = "omp-rpc")]
+    #[test]
+    fn omp_rpc_feature_registers_omp_rpc_driver() {
+        let driver = agents_hub_native::OmpRpcDriver::new();
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend.driver(&driver.transport()).expect("omp rpc driver").id(),
+            DriverId::OmpRpc
+        );
+    }
+
+    #[cfg(not(any(feature = "claude", feature = "dsh", feature = "omp-rpc")))]
+    #[test]
+    fn native_drivers_are_absent_without_their_features() {
+        let backend = backend().expect("backend");
+        for transport in [
+            Transport::NativeSdk {
+                sdk: agents_hub_core::Sdk::Claude,
+                args: Vec::new(),
+            },
+            Transport::NativeSdk {
+                sdk: agents_hub_core::Sdk::Dsh,
+                args: Vec::new(),
+            },
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+        ] {
+            assert!(backend.driver(&transport).is_err(), "unexpected driver: {transport:?}");
+        }
     }
 
     #[test]
