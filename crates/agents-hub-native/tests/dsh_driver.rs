@@ -5,16 +5,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub_core::manifest::Manifest;
-use agents_hub_core::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
+use agents_hub_core::supervise::{Cleanup, ReclaimProof, ReclaimReason, Supervisor, TreeExit};
 use agents_hub_core::{
     Capabilities, DenyAll, Driver, DriverId, FrameSink, Refusal, Refused, RuntimeHandle,
     RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
 };
-use agents_hub_native::{DshDriver, DshTimeouts};
+use agents_hub_native::{DshDriver, DshTimeouts, dsh_monotonic_ns};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -150,7 +150,10 @@ async fn wait_for_pids(dir: &Path) -> Vec<u32> {
 }
 
 fn short_driver(admission: Duration) -> DshDriver {
-    DshDriver::with_timeouts(DshTimeouts { admission })
+    DshDriver::with_timeouts(DshTimeouts {
+        admission,
+        request: Duration::from_secs(30),
+    })
 }
 
 #[tokio::test]
@@ -175,14 +178,33 @@ async fn positive_and_delayed_turns_stream_mapped_frames_with_clean_env() {
         let fixture = Fixture::new();
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
+        let before_launch = dsh_monotonic_ns();
         let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
+        let after_launch = dsh_monotonic_ns();
         let recorder = Recorder::default();
         let outcome = session.turn(TurnRequest::Agentic { prompt: "hello".into() }, &recorder).await.unwrap_or_else(|error| panic!("turn failed: {error:?}; dir={dir:?}"));
         assert_eq!(outcome.stop, StopReason::EndTurn);
         assert_eq!(recorder.frames().len(), 5, "mapped text, thought, tool and tool update frames");
         assert_eq!(prompt_lines(&dir).len(), 1);
         let env: Value = serde_json::from_str(&fs::read_to_string(dir.join("fixture-env.json")).expect("env")).expect("json");
-        assert_eq!(env.as_object().expect("env object").keys().collect::<Vec<_>>(), vec!["DSH_ATTEMPT_DIR", "DSH_ATTEMPT_ID", "DSH_HOME", "HOME", "PATH", "TMPDIR"]);
+        let env_keys: Vec<&str> = env
+            .as_object()
+            .expect("env object")
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !key.starts_with("__CF_"))
+            .collect();
+        assert_eq!(env_keys, vec!["DSH_ATTEMPT_DIR", "DSH_ATTEMPT_ID", "DSH_HOME", "DSH_LAUNCH_MONO_NS", "HOME", "PATH", "TMPDIR"]);
+        let launch_ns: i128 = env["DSH_LAUNCH_MONO_NS"]
+            .as_str()
+            .expect("launch clock")
+            .parse()
+            .expect("launch ns");
+        assert!(launch_ns > 0, "host monotonic clock must produce a non-zero receipt");
+        assert!(
+            before_launch <= launch_ns && launch_ns <= after_launch,
+            "carrier launch must use the host monotonic clock: {before_launch} <= {launch_ns} <= {after_launch}"
+        );
         assert!(!env.to_string().contains("DEEPSEEK_API_KEY"));
         let pids = wait_for_pids(&dir).await;
         assert_eq!(pids.len(), 1);
@@ -297,6 +319,336 @@ async fn stalled_read_can_be_cancelled_and_reclaims_tree() {
     assert_eq!(outcome.stop, StopReason::Cancelled);
     assert_clean_proof(&session.close().await.expect("close"));
     assert_no_group_members(fixture_pids(&dir)[0]).await;
+}
+
+#[tokio::test]
+async fn late_carrier_observation_and_later_turns_still_admit_timely_proofs() {
+    let _lock = lock_env();
+    for scenario in ["ready-before-poll", "delayed-ready"] {
+        let fixture = Fixture::new();
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let dir = fixture.run_dir(scenario);
+        let session = short_driver(Duration::from_millis(400))
+            .open_concrete(
+                &runtime,
+                &registry,
+                SessionOptions {
+                    policy: DenyAll::policy(),
+                    cwd: dir.clone(),
+                },
+            )
+            .await
+            .expect("open");
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        for turn_index in 0..2 {
+            let recorder = Recorder::default();
+            let outcome = session
+                .turn(TurnRequest::Agentic { prompt: "late observation".into() }, &recorder)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("scenario {scenario} turn {turn_index} failed: {error}")
+                });
+            assert_eq!(outcome.stop, StopReason::EndTurn, "scenario {scenario}");
+            assert_eq!(recorder.frames().len(), 5, "scenario {scenario}");
+        }
+        assert_clean_proof(&session.close().await.expect("close"));
+    }
+}
+
+#[tokio::test]
+async fn late_first_poll_without_proofs_does_not_wait_a_fresh_admission_bound() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("server-only");
+    let session = short_driver(Duration::from_millis(300))
+        .open_concrete(
+            &runtime,
+            &registry,
+            SessionOptions {
+                policy: DenyAll::policy(),
+                cwd: dir.clone(),
+            },
+        )
+        .await
+        .expect("open");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let recorder = Recorder::default();
+    let started = Instant::now();
+    let error = session
+        .turn(TurnRequest::Agentic { prompt: "must not be sent".into() }, &recorder)
+        .await
+        .expect_err("absent proofs must time out at the launch-relative deadline");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "fresh admission bound was granted: elapsed {:?}",
+        started.elapsed()
+    );
+    assert!(prompt_lines(&dir).is_empty());
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn non_reading_peer_bounds_write_and_reclaims_tree() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("stalled-write");
+    let session = DshDriver::with_timeouts(DshTimeouts {
+        admission: Duration::from_secs(2),
+        request: Duration::from_millis(250),
+    })
+    .open_concrete(
+        &runtime,
+        &registry,
+        SessionOptions {
+            policy: DenyAll::policy(),
+            cwd: dir.clone(),
+        },
+    )
+    .await
+    .expect("open");
+    let session = Arc::new(session);
+    let recorder = Recorder::default();
+    let prompt = format!("{{\"blob\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
+    let turn_session = session.clone();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(TurnRequest::Agentic { prompt }, &recorder)
+            .await
+    });
+    wait_for_file(&dir.join("fixture-initialized")).await;
+    let pids = wait_for_pids(&dir).await;
+    let started = Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(3), turn)
+        .await
+        .expect("turn stayed bounded")
+        .expect("join turn")
+        .expect_err("non-reading peer must hit the write deadline");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "write deadline was unbounded: {:?}",
+        started.elapsed()
+    );
+    let proof = session.reclaim_proof().await.expect("retained proof");
+    assert_eq!(proof.reason, ReclaimReason::Timeout);
+    assert_clean_proof(&proof);
+    assert_clean_proof(&session.close().await.expect("close"));
+    assert_no_group_members(pids[0]).await;
+}
+
+#[tokio::test]
+async fn stalled_write_can_be_cancelled_and_reclaims_tree() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("stalled-write");
+    let session = short_driver(Duration::from_secs(2))
+        .open_concrete(
+            &runtime,
+            &registry,
+            SessionOptions {
+                policy: DenyAll::policy(),
+                cwd: dir.clone(),
+            },
+        )
+    .await
+    .expect("open");
+    let session = Arc::new(session);
+    let recorder = Recorder::default();
+    let turn_session = session.clone();
+    let prompt = format!("{{\"blob\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(TurnRequest::Agentic { prompt }, &recorder)
+            .await
+    });
+    wait_for_file(&dir.join("fixture-initialized")).await;
+    let pids = wait_for_pids(&dir).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    session.cancel().await.expect("cancel stalled write");
+    let outcome = turn.await.expect("join").expect("cancelled outcome");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    let proof = session.reclaim_proof().await.expect("reclaim proof before cancel returns");
+    assert_clean_proof(&proof);
+    assert_clean_proof(&session.close().await.expect("close"));
+    assert_no_group_members(pids[0]).await;
+}
+
+#[tokio::test]
+async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
+    let _lock = lock_env();
+    {
+        let fixture = Fixture::new();
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let dir = fixture.run_dir("silent-after-receipt");
+        let session = DshDriver::with_timeouts(DshTimeouts {
+            admission: Duration::from_secs(2),
+            request: Duration::from_millis(250),
+        })
+        .open_concrete(
+            &runtime,
+            &registry,
+            SessionOptions {
+                policy: DenyAll::policy(),
+                cwd: dir.clone(),
+            },
+        )
+        .await
+        .expect("open");
+        let recorder = Recorder::default();
+        let started = Instant::now();
+        let error = session
+            .turn(TurnRequest::Agentic { prompt: "silent".into() }, &recorder)
+            .await
+            .expect_err("silent terminal wait must time out");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let pids = fixture_pids(&dir);
+        assert_eq!(prompt_lines(&dir).len(), 1);
+        let proof = session.reclaim_proof().await.expect("retained proof");
+        assert_eq!(proof.reason, ReclaimReason::Timeout);
+        assert_clean_proof(&proof);
+        assert_clean_proof(&session.close().await.expect("close"));
+        assert_no_group_members(pids[0]).await;
+    }
+    {
+        let fixture = Fixture::new();
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let dir = fixture.run_dir("silent-after-receipt");
+        let session = short_driver(Duration::from_secs(2))
+            .open_concrete(
+                &runtime,
+                &registry,
+                SessionOptions {
+                    policy: DenyAll::policy(),
+                    cwd: dir.clone(),
+                },
+            )
+            .await
+            .expect("open");
+        let session = Arc::new(session);
+        let recorder = Recorder::default();
+        let turn_session = session.clone();
+        let turn = tokio::spawn(async move {
+            turn_session
+                .turn(TurnRequest::Agentic { prompt: "silent".into() }, &recorder)
+                .await
+        });
+        wait_for_file(&dir.join("fixture-prompt-ack")).await;
+        let pids = fixture_pids(&dir);
+        session.cancel().await.expect("cancel silent peer");
+        let outcome = turn.await.expect("join").expect("cancelled outcome");
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+        let proof = session.reclaim_proof().await.expect("reclaim before cancel returns");
+        assert_clean_proof(&proof);
+        assert_clean_proof(&session.close().await.expect("close"));
+        assert_no_group_members(pids[0]).await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_between_turns_is_invalid_input() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("ready-before-poll");
+    let session = DshDriver::default()
+        .open_concrete(
+            &runtime,
+            &registry,
+            SessionOptions {
+                policy: DenyAll::policy(),
+                cwd: dir.clone(),
+            },
+        )
+        .await
+        .expect("open");
+    assert_eq!(
+        session.cancel().await.expect_err("idle cancel").code,
+        Refusal::InvalidInput
+    );
+    let recorder = Recorder::default();
+    session
+        .turn(TurnRequest::Agentic { prompt: "hello".into() }, &recorder)
+        .await
+        .expect("turn");
+    assert_eq!(
+        session.cancel().await.expect_err("between turns").code,
+        Refusal::InvalidInput
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn early_notifications_are_delivered_in_order_after_receipt() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "early-events").await;
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(TurnRequest::Agentic { prompt: "early".into() }, &recorder)
+        .await
+        .expect("early events turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        recorder.frames(),
+        vec![TurnFrame::Text { delta: "early".to_owned() }]
+    );
+    assert_eq!(prompt_lines(&dir).len(), 1);
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn mismatched_response_ids_are_protocol_errors() {
+    let _lock = lock_env();
+    for scenario in ["wrong-response-id", "late-response-id"] {
+        let fixture = Fixture::new();
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let (session, _dir) = fixture.open(&registry, &runtime, scenario).await;
+        let recorder = Recorder::default();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            session.turn(TurnRequest::Agentic { prompt: "trigger".into() }, &recorder),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("scenario {scenario} exceeded deadline"))
+        .expect_err("mismatched response id");
+        assert_eq!(error.code, Refusal::ProtocolError, "scenario {scenario}");
+        assert_clean_proof(&session.close().await.expect("close"));
+    }
+}
+
+#[tokio::test]
+async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "sentinel-error").await;
+    let recorder = Recorder::default();
+    let error = session
+        .turn(TurnRequest::Agentic { prompt: "trigger".into() }, &recorder)
+        .await
+        .expect_err("peer error");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_eq!(error.message, "DSH protocol request failed");
+    assert!(!error.message.contains("sentinel-secret-token"));
+    assert!(!format!("{error}").contains("sentinel-secret-token"));
+    assert!(prompt_lines(&dir).is_empty());
+    assert_clean_proof(&session.close().await.expect("close"));
 }
 
 #[tokio::test]

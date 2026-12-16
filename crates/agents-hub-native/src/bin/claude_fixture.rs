@@ -16,7 +16,16 @@ const SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
 fn main() {
     let cwd = std::env::current_dir().expect("fixture cwd");
     let Ok(scenario) = fs::read_to_string(cwd.join("fixture-scenario")) else {
-        // Probe mode has no scenario directory; wait for termination.
+        let mut out = io::stdout().lock();
+        send_line(
+            &mut out,
+            &json!({
+                "type": "system",
+                "subtype": "init",
+                "cwd": cwd,
+                "session_id": SESSION_ID
+            }),
+        );
         wait_on_stdin();
         return;
     };
@@ -79,12 +88,21 @@ fn main() {
                 append_line(&cwd.join("fixture-prompts.log"), &line);
                 match scenario.as_str() {
                     "positive" => positive_turn(&mut out),
-                    "cancel" if !cancel_interrupted => {
+                    "cancel" | "cancel-held" if !cancel_interrupted => {
                         send_line(&mut out, &assistant_text("partial"));
                         wait_for_interrupt(&mut lines, &mut out, &cwd);
                         cancel_interrupted = true;
                     }
-                    "cancel" => send_text_result(&mut out, "after-cancel"),
+                    "cancel" | "cancel-held" => send_text_result(&mut out, "after-cancel"),
+                    "cancel-silent" => {
+                        send_line(&mut out, &assistant_text("partial"));
+                        hang();
+                    }
+                    "sentinel-malformed" => {
+                        let _ = out.write_all(b"sentinel-secret-token /private/host\n");
+                        let _ = out.flush();
+                        hang();
+                    }
                     "error-result" => send_line(
                         &mut out,
                         &json!({
@@ -178,6 +196,11 @@ fn wait_for_interrupt(
                 "response": {"subtype": "success", "request_id": request_id}
             }),
         );
+        if cwd.join("hold-result").exists() {
+            while !cwd.join("release-result").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         send_result(out);
         return;
     }

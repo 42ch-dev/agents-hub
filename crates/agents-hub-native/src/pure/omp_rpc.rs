@@ -32,8 +32,43 @@ fn readable_base_url(value: &str) -> bool {
         return false;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    !host.is_empty()
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|ch| ch.is_ascii_hexdigit() || matches!(ch, ':' | '.'))
+        {
+            return false;
+        }
+        if suffix.is_empty() {
+            return true;
+        }
+        return suffix
+            .strip_prefix(':')
+            .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.contains(':')
+        || host
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '[' | ']'))
+    {
+        return false;
+    }
+    match port {
+        Some(port) => port.parse::<u16>().is_ok_and(|port| port > 0),
+        None => true,
+    }
 }
 
 /// Parses one omp state model object, requiring every consent field readable.
@@ -78,18 +113,19 @@ fn parse_session(state: &Value) -> Option<SessionSeal> {
     })
 }
 
-fn parse_model_list(available_models: &Value) -> (Option<Vec<Destination>>, Option<Vec<Value>>) {
+fn parse_model_list(available_models: &Value) -> (Option<Vec<Destination>>, Option<Vec<Value>>, bool) {
     let Some(list) = object(available_models)
         .and_then(|response| response.get("models"))
         .and_then(Value::as_array)
     else {
-        return (None, None);
+        return (None, None, false);
     };
     if list.len() != 1 {
-        return (Some(Vec::new()), Some(list.clone()));
+        return (Some(Vec::new()), Some(list.clone()), false);
     }
     let parsed = readable_destination(&list[0]).map(|model| vec![model]);
-    (parsed, Some(list.clone()))
+    let unreadable = parsed.is_none();
+    (parsed, Some(list.clone()), unreadable)
 }
 
 /// Maps one `get_state` snapshot and one `get_available_models` response to
@@ -109,7 +145,7 @@ pub(crate) fn check_prelude(
     consent: &Destination,
 ) -> Result<Attestation, Refused> {
     let session = parse_session(state);
-    let (models, raw_list) = parse_model_list(available_models);
+    let (models, raw_list, unreadable) = parse_model_list(available_models);
     let attestation = Attestation { session, models };
     let sole_differs_or_unreadable = raw_list.as_ref().is_some_and(|list| list.len() == 1);
     match attestation.check_prelude(consent) {
@@ -117,7 +153,11 @@ pub(crate) fn check_prelude(
         Err(error)
             if error.code == Refusal::PreludeModelListNotPinned && sole_differs_or_unreadable =>
         {
-            Err(Refusal::ProtocolError.into())
+            if unreadable {
+                Err(Refusal::PreludeModelUnreadable.into())
+            } else {
+                Err(Refusal::ProtocolError.into())
+            }
         }
         Err(error) => Err(error),
     }
@@ -188,7 +228,7 @@ pub(crate) fn encode_prompt(pure: &PureReasoning) -> Result<String, Refused> {
 mod tests {
     use agents_hub_core::{PureReasoning, Refusal};
 
-    use super::{check_prelude, encode_prompt};
+    use super::{check_prelude, encode_prompt, readable_base_url};
     use serde_json::json;
 
     fn consent() -> agents_hub_core::Destination {
@@ -243,6 +283,115 @@ mod tests {
                 .code,
             Refusal::ProtocolError
         );
+    }
+
+    #[test]
+    fn prelude_rejects_unreadable_models_and_malformed_urls_before_admission() {
+        for base_url in [
+            "https://:443",
+            "https://user@host:443",
+            "https://host:0",
+            "https://host:65536",
+            "https://host:abc",
+            "https://",
+            "http://",
+            "ftp:/host",
+        ] {
+            assert!(!readable_base_url(base_url), "accepted malformed {base_url}");
+        }
+        for base_url in [
+            "http://127.0.0.1:43117/v1",
+            "https://host",
+            "https://host:443/path",
+            "https://[::1]:8443/v1",
+        ] {
+            assert!(readable_base_url(base_url), "rejected valid {base_url}");
+        }
+        let mut state_invalid = state();
+        state_invalid["model"]["baseUrl"] = json!("https://:443");
+        assert_eq!(
+            check_prelude(&state_invalid, &models(), &consent())
+                .unwrap_err()
+                .code,
+            Refusal::PreludeModelUnreadable
+        );
+        let sole_missing_api = json!({"models": [{
+            "provider": "loopback",
+            "id": "synthetic-model",
+            "baseUrl": "http://127.0.0.1:43117/v1"
+        }]});
+        assert_eq!(
+            check_prelude(&state(), &sole_missing_api, &consent())
+                .unwrap_err()
+                .code,
+            Refusal::PreludeModelUnreadable
+        );
+        let sole_invalid_url =
+            json!({"models": [model_with_url("https://:443")]});
+        assert_eq!(
+            check_prelude(&state(), &sole_invalid_url, &consent())
+                .unwrap_err()
+                .code,
+            Refusal::PreludeModelUnreadable
+        );
+    }
+
+    #[test]
+    fn prelude_preserves_first_failure_order_for_unreadable_and_unequal_models() {
+        let mut state_with_seal = state();
+        state_with_seal["systemPrompt"] = json!([{"type": "text", "text": "ambient"}]);
+        state_with_seal["model"]["baseUrl"] = json!("https://:443");
+        assert_eq!(
+            check_prelude(&state_with_seal, &models(), &consent())
+                .unwrap_err()
+                .code,
+            Refusal::SealSystemPromptNotEmpty
+        );
+        let mut unreadable_list = models();
+        unreadable_list["models"][0].as_object_mut().expect("model object").remove("api");
+        let mut changed_consent = consent();
+        changed_consent.provider = "other-provider".into();
+        assert_eq!(
+            check_prelude(&state(), &unreadable_list, &changed_consent)
+                .unwrap_err()
+                .code,
+            Refusal::PreludeModelUnreadable
+        );
+        assert_eq!(
+            check_prelude(
+                &state(),
+                &json!({"models": [model_with_url("https://:443")]}),
+                &consent()
+            )
+            .unwrap_err()
+            .code,
+            Refusal::PreludeModelUnreadable
+        );
+        let equal_valid = json!({"models": [model("synthetic-model")]});
+        let mut changed_model = model("synthetic-model");
+        changed_model["id"] = json!("other-model");
+        let mut state_changed = state();
+        state_changed["model"] = changed_model;
+        let different_valid = json!({"models": [model("other-model")]});
+        assert_eq!(
+            check_prelude(&state_changed, &different_valid, &consent())
+                .unwrap_err()
+                .code,
+            Refusal::DestinationChanged
+        );
+        assert_eq!(
+            check_prelude(&state(), &equal_valid, &consent()).expect("matching prelude").models.as_ref().map(Vec::len),
+            Some(1)
+        );
+    }
+
+    fn model_with_url(base_url: &str) -> serde_json::Value {
+        json!({
+            "provider": "loopback",
+            "id": "synthetic-model",
+            "api": "openai-completions",
+            "baseUrl": base_url
+        })
     }
 
     #[test]

@@ -77,7 +77,14 @@ async fn spawn_connected(
     // Keep the child isolated from the caller's credentials and environment.
     command.env_clear();
 
-    let spawned = Supervisor::new().spawn_command(command).await?;
+    let spawned = Supervisor::new()
+        .spawn_command(command)
+        .await
+        .map_err(|error| Refused {
+            code: error.code,
+            message: "claude runtime failed to start".to_owned(),
+            source: Some(Box::new(error)),
+        })?;
     let (child, tree) = spawned.hand_over();
     let client = match AsyncClient::new(child) {
         Ok(client) => client,
@@ -116,14 +123,24 @@ impl Driver for ClaudeDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
-        let connected = spawn_connected(&verified, &std::env::temp_dir()).await?;
+        let mut connected = spawn_connected(&verified, &std::env::temp_dir()).await?;
+        let evidence = tokio::time::timeout(
+            Duration::from_secs(2),
+            probe_protocol_evidence(&mut connected.client),
+        )
+        .await;
         let proof = reclaim_tree(connected.tree, ReclaimReason::Shutdown).await;
         drop(connected.client);
         ensure_reclaimed(proof)?;
+        let negotiated = match evidence {
+            Ok(Ok(())) => self.declared(),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(Refused::from(Refusal::CapabilityUnproven)),
+        };
         Ok(ProbeReport {
             runtime: runtime.clone(),
             driver: self.id(),
-            negotiated: self.declared(),
+            negotiated,
             handshake: started.elapsed(),
         })
     }
@@ -151,6 +168,7 @@ impl Driver for ClaudeDriver {
             closed: AtomicBool::new(false),
             active_turn: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             cancel_notify: Arc::new(Notify::new()),
             close_notify: Arc::new(Notify::new()),
@@ -348,6 +366,19 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
     }
 }
 
+async fn probe_protocol_evidence(client: &mut AsyncClient) -> Result<(), Refused> {
+    loop {
+        match client.receive().await {
+            Ok(ClaudeOutput::System(message)) if message.is_init() => return Ok(()),
+            Ok(_) => {}
+            Err(ClaudeError::ConnectionClosed) => {
+                return Err(Refused::from(Refusal::CapabilityUnproven));
+            }
+            Err(error) => return Err(sdk_error(error)),
+        }
+    }
+}
+
 pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
     let code = match &error {
         ClaudeError::BinaryNotFound { .. } => Refusal::NotInstalled,
@@ -356,7 +387,11 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
     };
     Refused {
         code,
-        message: format!("Claude SDK error: {error}"),
+        message: match code {
+            Refusal::NotInstalled => "claude runtime is not installed".to_owned(),
+            Refusal::Timeout => "claude protocol deadline elapsed".to_owned(),
+            _ => "claude protocol failed".to_owned(),
+        },
         source: Some(Box::new(error)),
     }
 }
@@ -370,6 +405,7 @@ pub struct ClaudeSession {
     closed: AtomicBool,
     active_turn: AtomicBool,
     cancel_requested: AtomicBool,
+    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
     turning: AsyncMutex<()>,
     cancel_notify: Arc<Notify>,
     close_notify: Arc<Notify>,
@@ -406,11 +442,18 @@ impl ClaudeSession {
                 if self.closed.load(Ordering::Acquire) {
                     return Ok(cancelled_outcome());
                 }
-                client.interrupt().await.map_err(sdk_error)?;
-                match tokio::time::timeout(CANCEL_DRAIN_BUDGET, drain_until_result(&mut client))
-                    .await
-                {
-                    Ok(Ok(())) | Err(_) => Ok(cancelled_outcome()),
+                let interrupted = tokio::time::timeout(CANCEL_DRAIN_BUDGET, async {
+                    client.interrupt().await.map_err(sdk_error)?;
+                    drain_until_result(&mut client).await
+                })
+                .await;
+                match interrupted {
+                    Ok(Ok(())) => Ok(cancelled_outcome()),
+                    Err(_) => {
+                        self.closed.store(true, Ordering::Release);
+                        self.close_notify.notify_one();
+                        Err(Refused::from(Refusal::Timeout))
+                    }
                     Ok(Err(error)) => Err(error),
                 }
             }
@@ -453,24 +496,50 @@ impl Session for ClaudeSession {
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
         self.cancel_requested.store(false, Ordering::Release);
+        *self.cancel_complete.lock().await = None;
         self.active_turn.store(true, Ordering::Release);
         let result = self.run_turn(&prompt, sink).await;
-        self.active_turn.store(false, Ordering::Release);
-        self.cancel_requested.store(false, Ordering::Release);
-        let error = match result {
-            Ok(outcome) => return Ok(outcome),
-            Err(error) => error,
-        };
-        self.closed.store(true, Ordering::Release);
-        self.close_notify.notify_one();
-        let tree = self.tree.lock().await.take();
-        let proof = match tree {
-            Some(tree) => reclaim_tree(tree, reclaim_reason_for(&error)).await,
-            None => return Err(error),
-        };
-        *self.close_proof.lock().await = Some(proof.clone());
-        ensure_reclaimed(proof)?;
-        Err(error)
+        let was_cancelled = self.cancel_requested.load(Ordering::Acquire);
+        match result {
+            Ok(outcome) => {
+                let cancel_result = if was_cancelled
+                    && outcome.stop != StopReason::Cancelled
+                {
+                    Err(Refusal::InvalidInput)
+                } else {
+                    Ok(())
+                };
+                *self.cancel_complete.lock().await = Some(cancel_result);
+                self.active_turn.store(false, Ordering::Release);
+                self.cancel_requested.store(false, Ordering::Release);
+                Ok(outcome)
+            }
+            Err(error) => {
+                self.closed.store(true, Ordering::Release);
+                self.close_notify.notify_one();
+                let tree = self.tree.lock().await.take();
+                let proof = match tree {
+                    Some(tree) => reclaim_tree(tree, reclaim_reason_for(&error)).await,
+                    None => {
+                        *self.cancel_complete.lock().await = Some(Err(error.code));
+                        self.active_turn.store(false, Ordering::Release);
+                        self.cancel_requested.store(false, Ordering::Release);
+                        return Err(error);
+                    }
+                };
+                *self.close_proof.lock().await = Some(proof.clone());
+                let result = ensure_reclaimed(proof);
+                let cancel_result = match &result {
+                    Ok(()) => Err(error.code),
+                    Err(reclaim) => Err(reclaim.code),
+                };
+                *self.cancel_complete.lock().await = Some(cancel_result);
+                self.active_turn.store(false, Ordering::Release);
+                self.cancel_requested.store(false, Ordering::Release);
+                result?;
+                Err(error)
+            }
+        }
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
@@ -484,7 +553,20 @@ impl Session for ClaudeSession {
             return Err(Refusal::InvalidInput.into());
         }
         self.cancel_notify.notify_one();
-        Ok(())
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = self.cancel_complete.lock().await.clone() {
+                return result.map_err(Refused::from);
+            }
+            if !self.active_turn.load(Ordering::Acquire) {
+                return Err(Refusal::HandleClosed.into());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Refusal::Timeout.into());
+            }
+            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+        }
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {

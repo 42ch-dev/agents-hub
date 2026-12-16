@@ -616,20 +616,14 @@ impl Session {
         }
     }
 
-    /// Streams one turn, posting each frame before resolving the outcome.
-    ///
-    /// Only text frames are exposed; non-text driver frames are dropped.
+    /// Converts one turn request and enforces the pre-turn seal check.
     ///
     /// # Errors
-    /// Returns a deterministic refusal or a disposal type error.
-    pub async fn turn(
-        this: Instance<Self>,
+    /// Returns a deterministic refusal or an invalid request error.
+    async fn prepare_turn(
+        session: &Arc<dyn DriverSession>,
         request: TurnRequestView,
-        #[args(on_frame)] on_frame: Callback<FrameView, ()>,
-    ) -> Result<TurnOutcomeView, JsError> {
-        if this.is_disposed() {
-            return Err(JsError::Type("Session is disposed".to_owned()));
-        }
+    ) -> Result<TurnRequest, JsError> {
         let request = match request.profile.as_str() {
             "agentic" if request.consent.is_none() && request.output_schema.is_none() => {
                 TurnRequest::Agentic {
@@ -656,6 +650,36 @@ impl Session {
             }
             _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
         };
+        if let TurnRequest::PureReasoning(pure) = &request {
+            let capabilities = session.capabilities();
+            if !(capabilities.zero_tool_seal && capabilities.destination_attestation) {
+                session
+                    .attest()
+                    .await
+                    .map_err(refusal_to_js_error)?
+                    .check_prelude(&pure.destination)
+                    .map_err(refusal_to_js_error)?;
+            }
+        }
+        Ok(request)
+    }
+
+    /// Streams one turn, posting each frame before resolving the outcome.
+    ///
+    /// Only text frames are exposed; non-text driver frames are dropped.
+    ///
+    /// # Errors
+    /// Returns a deterministic refusal or a disposal type error.
+    pub async fn turn(
+        this: Instance<Self>,
+        request: TurnRequestView,
+        #[args(on_frame)] on_frame: Callback<FrameView, ()>,
+    ) -> Result<TurnOutcomeView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("Session is disposed".to_owned()));
+        }
+        let session = this.with(|value| value.session.clone());
+        let request = Self::prepare_turn(&session, request).await?;
         #[cfg(feature = "fixture")]
         let mut permissions = this
             .with(|value| value.scripted.clone())
@@ -664,15 +688,6 @@ impl Session {
                 let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 (sender, receiver)
             });
-        let session = this.with(|value| value.session.clone());
-        if let TurnRequest::PureReasoning(pure) = &request {
-            session
-                .attest()
-                .await
-                .map_err(refusal_to_js_error)?
-                .check_prelude(&pure.destination)
-                .map_err(refusal_to_js_error)?;
-        }
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         #[cfg(feature = "fixture")]
         let sink = JsFrameSink {
@@ -2083,5 +2098,221 @@ mod tests {
             receiver.try_recv().is_err(),
             "non-text frame crossed the opaque boundary"
         );
+    }
+}
+
+#[cfg(all(test, unix, feature = "omp-rpc"))]
+mod omp_nshm_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use agents_hub_core::VerifiedRuntime;
+
+    const MODEL: &str = r#"{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}"#;
+    const OTHER_MODEL: &str = r#"{"provider":"loopback","id":"other-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}"#;
+
+    const OMP_SCRIPT: &str = r#"#!/bin/sh
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"negotiate_protocol"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+      ;;
+    *'"type":"set_fast_mode"'*|*'"type":"set_auto_compaction"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"enabled":false}}\n' "$id"
+      ;;
+    *'"type":"clear_context"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+      ;;
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"systemPrompt":__SYSTEM_PROMPT__,"dumpTools":[],"messageCount":0,"model":__STATE_MODEL__}}\n' "$id"
+      ;;
+    *'"type":"get_available_models"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"models":[__LIST_MODEL__]}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' "$line" >> '__PROMPT_LOG__'
+      printf '{"type":"response","id":"%s","success":true,"data":{"agentInvoked":true}}\n' "$id"
+      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","provider":"loopback","model":"synthetic-model"}}'
+      printf '{"type":"prompt_result","id":"%s","status":"completed","sessionSettled":true}\n' "$id"
+      ;;
+    *'"type":"get_last_assistant_text"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"text":"assistant-ok"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<TurnFrame>>);
+
+    impl FrameSink for RecordingSink {
+        fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+            self.0.lock().expect("sink lock").push(frame);
+            Ok(())
+        }
+    }
+
+    async fn open_omp_session(
+        root: &Path,
+        prompt_log: &Path,
+        system_prompt: &str,
+        state_model: &str,
+        list_model: &str,
+    ) -> (Instance<Session>, Arc<dyn DriverSession>) {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).expect("fixture bin");
+        let script = bin.join("omp");
+        let rendered = OMP_SCRIPT
+            .replace("__SYSTEM_PROMPT__", system_prompt)
+            .replace("__STATE_MODEL__", state_model)
+            .replace("__LIST_MODEL__", list_model)
+            .replace("__PROMPT_LOG__", &prompt_log.to_string_lossy());
+        fs::write(&script, rendered).expect("fixture script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("script mode");
+        let backend = backend().expect("backend");
+        let transport = Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        };
+        let verified = VerifiedRuntime::verify("omp".to_owned(), transport.clone(), &script, Vec::new())
+            .expect("verified fixture");
+        let handle = backend.registry.issue(verified);
+        backend.register(handle.as_str().to_owned(), transport);
+        let caller = root.join("caller");
+        fs::create_dir_all(&caller).expect("caller cwd");
+        let hub = AgentsHub::open(Some(OpenOptions {
+            cwd: Some(caller.to_string_lossy().into_owned()),
+        }))
+        .await
+        .expect("hub");
+        let session = AgentsHub::open_session(
+            Instance::new(hub),
+            RuntimeView {
+                handle: handle.as_str().to_owned(),
+                entry: "omp".to_owned(),
+            },
+            ContractView {
+                profile: "pure_reasoning".to_owned(),
+                policy: None,
+            },
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let driver_session = session.with(|value| value.session.clone());
+        (session, driver_session)
+    }
+
+    fn turn_request(consent: Option<DestinationView>) -> TurnRequestView {
+        TurnRequestView {
+            profile: "pure_reasoning".to_owned(),
+            consent,
+            prompt: r#"{"hello":"world"}"#.to_owned(),
+            output_schema: Some(json!({"type": "object"})),
+        }
+    }
+
+    fn consent() -> DestinationView {
+        DestinationView {
+            provider: "loopback".to_owned(),
+            model_id: "synthetic-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "http://127.0.0.1:43117/v1".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn consented_omp_first_turn_writes_one_prompt_through_nshm_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let prompt_log = temp.path().join("prompts.log");
+        let (session, driver_session) = open_omp_session(
+            temp.path(),
+            &prompt_log,
+            "[]",
+            MODEL,
+            MODEL,
+        )
+        .await;
+        let request = Session::prepare_turn(&driver_session, turn_request(Some(consent())))
+            .await
+            .expect("prepare consented first turn");
+        let sink = RecordingSink::default();
+        let outcome = driver_session.turn(request, &sink).await.expect("turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        assert_eq!(
+            sink.0.lock().expect("sink").as_slice(),
+            &[TurnFrame::Text {
+                delta: "assistant-ok".to_owned()
+            }]
+        );
+        let prompt_lines = fs::read_to_string(&prompt_log).expect("prompt log");
+        assert_eq!(
+            prompt_lines
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count(),
+            1
+        );
+        let proof = Session::close(session).await.expect("close");
+        assert_eq!(proof.class, "reclaimed");
+    }
+
+    #[tokio::test]
+    async fn omp_mismatch_seal_and_missing_consent_write_zero_prompts() {
+        for (name, system_prompt, state_model, list_model, expected) in [
+            ("mismatch", "[]", MODEL, OTHER_MODEL, "PROTOCOL_ERROR"),
+            (
+                "seal",
+                r#"[{"type":"text","text":"ambient"}]"#,
+                MODEL,
+                MODEL,
+                "SEAL_SYSTEM_PROMPT_NOT_EMPTY",
+            ),
+        ] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let prompt_log = temp.path().join("prompts.log");
+            let (session, driver_session) = open_omp_session(
+                temp.path(),
+                &prompt_log,
+                system_prompt,
+                state_model,
+                list_model,
+            )
+            .await;
+            let request = Session::prepare_turn(&driver_session, turn_request(Some(consent())))
+                .await
+                .unwrap_or_else(|error| panic!("{name}: prepare failed: {error:?}"));
+            let sink = RecordingSink::default();
+            let error = driver_session
+                .turn(request, &sink)
+                .await
+                .expect_err("refused prelude");
+            assert_eq!(error.code.as_str(), expected, "case {name}");
+            let logged = fs::read_to_string(&prompt_log).unwrap_or_default();
+            assert_eq!(
+                logged.lines().filter(|line| !line.trim().is_empty()).count(),
+                0,
+                "case {name} wrote a prompt"
+            );
+            let proof = Session::close(session).await.expect("close after refusal");
+            assert_eq!(proof.class, "reclaimed", "case {name}");
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let prompt_log = temp.path().join("prompts.log");
+        let (session, driver_session) =
+            open_omp_session(temp.path(), &prompt_log, "[]", MODEL, MODEL).await;
+        let error = Session::prepare_turn(&driver_session, turn_request(None))
+            .await
+            .expect_err("missing consent");
+        assert_eq!(error.code(), Some("CONSENT_MISSING"));
+        let logged = fs::read_to_string(&prompt_log).unwrap_or_default();
+        assert!(logged.trim().is_empty());
+        let proof = Session::close(session).await.expect("close without spawn");
+        assert_eq!(proof.tree_exit, "gone");
     }
 }

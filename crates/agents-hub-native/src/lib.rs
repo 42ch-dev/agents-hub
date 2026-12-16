@@ -17,6 +17,11 @@ pub use providers::claude::{ClaudeDriver, ClaudeSession};
 pub use providers::dsh::DshTimeouts;
 #[cfg(feature = "dsh")]
 pub use providers::dsh::{DshDriver, DshSession};
+#[cfg(all(feature = "dsh", feature = "fixture"))]
+#[doc(hidden)]
+pub fn dsh_monotonic_ns() -> i128 {
+    crate::drivers::dsh::monotonic_ns()
+}
 #[cfg(feature = "codex")]
 #[path = "shared/codex.rs"]
 mod shared;

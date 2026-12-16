@@ -9,7 +9,6 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -100,7 +99,8 @@ fn main() {
         "late-receipt" => {
             let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
             publish_receipt(&path, &attempt_id);
-            mutate_receipt(&path, &json!({"landedNs": (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as i128 + 16_000_000_000i128).to_string()}));
+            let landed = receipt_after(&attempt_id, 16_000_000_000);
+            mutate_receipt(&path, &json!({"landedNs": landed["landedNs"].clone()}));
             write_json(&std::path::Path::new(&attempt_dir).join("dsh-ready.json"), &receipt(&attempt_id));
         }
         "closed-after-ready" => {
@@ -135,8 +135,20 @@ fn main() {
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         match method {
             "initialize" => {
+                if scenario == "sentinel-error" {
+                    send_line(&mut out, &json!({
+                        "jsonrpc": "2.0",
+                        "id": request.get("id"),
+                        "error": {"code": -32603, "message": "sentinel-secret-token /private/host"}
+                    }));
+                    hang();
+                }
                 let identity = if scenario == "wrong-identity" { json!({"name": "other", "version": "1"}) } else { json!({"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}) };
                 respond(&mut out, &request, json!({"serverInfo": identity}));
+                if scenario == "stalled-write" {
+                    write_json(&cwd.join("fixture-initialized"), &json!({}));
+                    hang();
+                }
             }
             "session/prompt" => {
                 append_line(&cwd.join("fixture-prompts.log"), &line);
@@ -145,7 +157,23 @@ fn main() {
                     write_json(&cwd.join("prompt-received"), &json!({}));
                     wait_on_stdin();
                 }
+                if scenario == "wrong-response-id" {
+                    send_line(&mut out, &json!({"jsonrpc": "2.0", "id": "wrong-id", "result": {"messageId": "msg-1"}}));
+                    hang();
+                }
+                if scenario == "early-events" {
+                    notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "early"}]}}})}));
+                    notify(&mut out, "session.status", json!({"sessionId": SESSION_ID, "status": "idle"}));
+                }
                 respond(&mut out, &request, json!({"messageId": "msg-1"}));
+                if scenario == "late-response-id" {
+                    send_line(&mut out, &json!({"jsonrpc": "2.0", "id": 999, "result": {}}));
+                    hang();
+                }
+                if scenario == "silent-after-receipt" {
+                    write_json(&cwd.join("fixture-prompt-ack"), &json!({}));
+                    hang();
+                }
                 match scenario.as_str() {
                     "eof" => {
                         unsafe extern "C" { fn close(fd: i32) -> i32; }
@@ -180,8 +208,17 @@ fn main() {
 }
 
 fn receipt(attempt_id: &str) -> Value {
+    receipt_after(attempt_id, 0)
+}
+
+fn receipt_after(attempt_id: &str, extra_ns: i128) -> Value {
+    let now = agents_hub_native::dsh_monotonic_ns();
+    let launch = std::env::var("DSH_LAUNCH_MONO_NS")
+        .ok()
+        .and_then(|value| value.parse::<i128>().ok())
+        .unwrap_or(now);
     json!({"attemptId": attempt_id, "serverName": "factory", "protocolVersion": "2025-11-25",
-        "tools": ["escalate_to_human"], "landedNs": SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_nanos().to_string()})
+        "tools": ["escalate_to_human"], "landedNs": ((now - launch).max(0) + extra_ns).to_string()})
 }
 
 fn publish_receipts(dir: &str, attempt_id: &str) {

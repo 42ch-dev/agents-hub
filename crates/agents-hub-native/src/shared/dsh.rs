@@ -6,9 +6,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use agents_hub_core::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
@@ -27,7 +26,7 @@ use deepseek_harness_sdk::{
 };
 use serde_json::{Value, json};
 use tokio::process::{ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::pure::dsh;
@@ -44,6 +43,42 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
 };
 const SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
 const SERVER_IDENTITY: &str = "deepseek-harness-sdk-runtime";
+const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
+
+#[cfg(all(unix, target_pointer_width = "64", any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn monotonic_ns() -> i128 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    #[cfg(target_os = "macos")]
+    const CLOCK_MONOTONIC: i32 = 6;
+    #[cfg(target_os = "linux")]
+    const CLOCK_MONOTONIC: i32 = 1;
+    unsafe extern "C" {
+        fn clock_gettime(clock_id: i32, tp: *mut Timespec) -> i32;
+    }
+    let mut timespec = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `timespec` is a valid writable host timespec for the duration of the call.
+    let status = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut timespec) };
+    if status == 0 {
+        i128::from(timespec.tv_sec) * 1_000_000_000 + i128::from(timespec.tv_nsec)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(all(unix, target_pointer_width = "64", any(target_os = "macos", target_os = "linux"))))]
+pub(crate) fn monotonic_ns() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as i128)
+        .unwrap_or(0)
+}
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
@@ -67,15 +102,20 @@ fn sdk_error(error: DshError) -> Refused {
     };
     Refused {
         code,
-        message: format!("DSH SDK error: {error}"),
+        message: match code {
+            Refusal::NotInstalled => "DSH runtime is not installed".to_owned(),
+            Refusal::Timeout => "DSH protocol deadline elapsed".to_owned(),
+            Refusal::InvalidInput => "DSH runtime configuration is invalid".to_owned(),
+            _ => "DSH protocol failed".to_owned(),
+        },
         source: Some(Box::new(error)),
     }
 }
 
-fn client_timeouts() -> ClientTimeouts {
+fn client_timeouts(timeouts: Timeouts) -> ClientTimeouts {
     ClientTimeouts {
         initialize_timeout: Some(INITIALIZE_BUDGET),
-        request_timeout: Some(REQUEST_BUDGET),
+        request_timeout: Some(timeouts.request),
         shutdown_timeout: Duration::from_secs(1),
         eof_grace: Duration::from_secs(1),
         term_grace: Duration::from_millis(500),
@@ -88,17 +128,21 @@ fn client_timeouts() -> ClientTimeouts {
 pub struct DshTimeouts {
     /// Launch-relative carrier admission budget.
     pub admission: Duration,
+    /// Bound for one SDK request and the terminal event wait.
+    pub request: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Timeouts {
     admission: Duration,
+    request: Duration,
 }
 
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
             admission: dsh::ADMISSION_BOUND,
+            request: REQUEST_BUDGET,
         }
     }
 }
@@ -131,6 +175,7 @@ impl DshDriver {
         Self {
             timeouts: Timeouts {
                 admission: timeouts.admission,
+                request: timeouts.request,
             },
         }
     }
@@ -168,6 +213,7 @@ struct Client {
     reader: JoinHandle<()>,
     timeouts: ClientTimeouts,
     next_id: u64,
+    notifications: std::collections::VecDeque<deepseek_harness_sdk::Notification>,
 }
 
 impl Client {
@@ -199,27 +245,32 @@ impl Client {
             reader,
             timeouts,
             next_id: 0,
+            notifications: std::collections::VecDeque::new(),
         }
     }
 
-    async fn write(&mut self, method: &str, params: Value) -> Result<JsonRpcId, Refused> {
+    async fn write(&mut self, method: &str, params: Value, deadline: Instant) -> Result<JsonRpcId, Refused> {
         self.next_id += 1;
         let id = JsonRpcId::Number(i64::try_from(self.next_id).map_err(|_| protocol_error("request id overflow"))?);
-        self.writer
-            .write_frame(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await
-            .map_err(sdk_error)?;
+        tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            self.writer.write_frame(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})),
+        )
+        .await
+        .map_err(|_| refused(Refusal::Timeout, "DSH write deadline elapsed"))?
+        .map_err(sdk_error)?;
         Ok(id)
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Result<Value, Refused> {
-        let id = self.write(method, params).await?;
         let timeout = if method == "initialize" {
             self.timeouts.initialize_timeout.unwrap_or(REQUEST_BUDGET)
         } else {
             self.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET)
         };
-        tokio::time::timeout(timeout, self.await_response(id))
+        let deadline = Instant::now() + timeout;
+        let id = self.write(method, params, deadline).await?;
+        tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), self.await_response(id))
             .await
             .map_err(|_| refused(Refusal::Timeout, "DSH request deadline elapsed"))?
     }
@@ -238,14 +289,20 @@ impl Client {
                             IncomingFrame::Response(response) if response.id == id => {
                                 return response_value(response);
                             }
-                            IncomingFrame::Response(_) => {}
+                            IncomingFrame::Response(_) => return Err(protocol_error("unexpected DSH response id")),
                             IncomingFrame::Request(request) => {
                                 let response = json!({"jsonrpc": "2.0", "id": request.id,
                                     "error": {"code": -32601, "message": "client requests unsupported"}});
-                                self.writer.write_frame(&response).await.map_err(sdk_error)?;
+                                let timeout = self.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET);
+                                tokio::time::timeout(timeout, self.writer.write_frame(&response))
+                                    .await
+                                    .map_err(|_| refused(Refusal::Timeout, "DSH write deadline elapsed"))?
+                                    .map_err(sdk_error)?;
                                 return Err(protocol_error("runtime sent an unsupported client request"));
                             }
-                            IncomingFrame::Notification(_) => {}
+                            IncomingFrame::Notification(notification) => {
+                                self.notifications.push_back(notification);
+                            }
                         }
                     }
                     Some(Incoming::Closed) | None => return Err(protocol_error("DSH transport closed")),
@@ -275,9 +332,14 @@ impl Client {
         Ok(result)
     }
 
-    async fn next_event(&mut self) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
+    async fn next_event(&mut self, deadline: Instant) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
         loop {
-            match self.incoming.recv().await {
+            if let Some(notification) = self.notifications.pop_front() {
+                return Ok(Some(notification));
+            }
+            let incoming = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), self.incoming.recv())
+                .await.map_err(|_| refused(Refusal::Timeout, "DSH terminal event deadline elapsed"))?;
+            match incoming {
                 Some(Incoming::Frame(frame)) => {
                     if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
                         return Err(protocol_error("invalid JSON-RPC version"));
@@ -289,7 +351,7 @@ impl Client {
                         IncomingFrame::Response(response) if response.id == JsonRpcId::Number(self.next_id as i64) => {
                             return Err(protocol_error("duplicate or late response"));
                         }
-                        IncomingFrame::Response(_) => {}
+                        IncomingFrame::Response(_) => return Err(protocol_error("unexpected DSH response id")),
                         IncomingFrame::Request(_) => return Err(protocol_error("unexpected client request")),
                     }
                 }
@@ -309,8 +371,8 @@ impl Drop for Client {
 fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
     match response.outcome {
         deepseek_harness_sdk::JsonRpcResponseOutcome::Success { result } => Ok(result),
-        deepseek_harness_sdk::JsonRpcResponseOutcome::Error { error } => {
-            Err(refused(Refusal::ProtocolError, format!("DSH JSON-RPC error {:?}: {}", error.code, error.message)))
+        deepseek_harness_sdk::JsonRpcResponseOutcome::Error { error: _ } => {
+            Err(refused(Refusal::ProtocolError, "DSH protocol request failed"))
         }
     }
 }
@@ -321,7 +383,6 @@ struct Connected {
     attempt_dir: PathBuf,
     attempt_id: String,
     launch: Instant,
-    anchor: SystemTime,
 }
 
 async fn spawn_connected(
@@ -332,12 +393,15 @@ async fn spawn_connected(
 ) -> Result<Connected, Refused> {
     let attempt_dir = cwd.join(format!(".dsh-attempt-{attempt_id}"));
     std::fs::create_dir_all(&attempt_dir).map_err(|_| refused(Refusal::InvalidInput, "cannot create DSH attempt directory"))?;
+    let launch_ns = monotonic_ns();
+    let launch = Instant::now();
     let spec = LaunchSpec {
         program: verified.canonical.clone(),
         args: vec![OsString::from("--profile"), OsString::from("sdk")],
         envs: [
             ("DSH_ATTEMPT_DIR".to_owned(), attempt_dir.to_string_lossy().into_owned()),
             ("DSH_ATTEMPT_ID".to_owned(), attempt_id.to_owned()),
+            ("DSH_LAUNCH_MONO_NS".to_owned(), launch_ns.to_string()),
             ("DSH_HOME".to_owned(), attempt_dir.to_string_lossy().into_owned()),
             ("PATH".to_owned(), std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")).to_string_lossy().into_owned()),
             ("HOME".to_owned(), attempt_dir.to_string_lossy().into_owned()),
@@ -356,9 +420,14 @@ async fn spawn_connected(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let anchor = SystemTime::now();
-    let launch = Instant::now();
-    let spawned = Supervisor::new().spawn_command(command).await?;
+    let spawned = Supervisor::new()
+        .spawn_command(command)
+        .await
+        .map_err(|error| Refused {
+            code: error.code,
+            message: "DSH runtime failed to start".to_owned(),
+            source: Some(Box::new(error)),
+        })?;
     let (tree, pipes) = spawned.into_parts();
     Ok(Connected {
         client: Client::new(pipes.stdout, pipes.stdin, timeouts),
@@ -366,7 +435,6 @@ async fn spawn_connected(
         attempt_dir,
         attempt_id: attempt_id.to_owned(),
         launch,
-        anchor,
     })
 }
 
@@ -431,7 +499,13 @@ impl Driver for DshDriver {
         validate_transport(&verified.transport)?;
         let cwd = std::env::temp_dir();
         let attempt_id = SessionHandle::mint();
-        let mut connected = spawn_connected(&verified, &cwd, attempt_id.as_str(), client_timeouts()).await?;
+        let mut connected = spawn_connected(
+            &verified,
+            &cwd,
+            attempt_id.as_str(),
+            client_timeouts(self.timeouts),
+        )
+        .await?;
         let result = connected.client.initialize(&cwd).await;
         let proof = reclaim_tree(connected.tree, ReclaimReason::Shutdown).await;
         drop(connected.client);
@@ -479,7 +553,13 @@ impl DshDriver {
             return Err(refused(Refusal::InvalidInput, "DSH working directory is not a directory"));
         }
         let handle = SessionHandle::mint();
-        let connected = spawn_connected(&verified, &cwd, handle.as_str(), client_timeouts()).await?;
+        let connected = spawn_connected(
+            &verified,
+            &cwd,
+            handle.as_str(),
+            client_timeouts(self.timeouts),
+        )
+        .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
         Ok(DshSession {
             client: AsyncMutex::new(connected.client),
@@ -489,7 +569,6 @@ impl DshDriver {
             cwd,
             initialized: AtomicBool::new(false),
             launch: connected.launch,
-            anchor: connected.anchor,
             admission: self.timeouts.admission,
             handle,
             capabilities: declared_capabilities(),
@@ -497,9 +576,10 @@ impl DshDriver {
             turning: AsyncMutex::new(()),
             closed_tx,
             closed_rx,
-            cancel_notify: Arc::new(Notify::new()),
             close_proof: AsyncMutex::new(None),
-            turn_started: Arc::new(Notify::new()),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
         })
     }
 }
@@ -591,8 +671,10 @@ async fn run_turn(
     if receipt.message_id.is_empty() {
         return Err(protocol_error("session prompt message id is empty"));
     }
+    let terminal_budget = client.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET);
+    let terminal_deadline = Instant::now() + terminal_budget;
     loop {
-        let Some(notification) = client.next_event().await? else {
+        let Some(notification) = client.next_event(terminal_deadline).await? else {
             return Err(protocol_error("DSH transport closed before turn completion"));
         };
         match notification.method.as_str() {
@@ -629,7 +711,6 @@ pub struct DshSession {
     cwd: PathBuf,
     initialized: AtomicBool,
     launch: Instant,
-    anchor: SystemTime,
     admission: Duration,
     handle: SessionHandle,
     capabilities: Capabilities,
@@ -637,9 +718,10 @@ pub struct DshSession {
     turning: AsyncMutex<()>,
     closed_tx: watch::Sender<bool>,
     closed_rx: watch::Receiver<bool>,
-    cancel_notify: Arc<Notify>,
     close_proof: AsyncMutex<Option<ReclaimProof>>,
-    turn_started: Arc<Notify>,
+    active_turn: AtomicBool,
+    cancel_requested: AtomicBool,
+    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
 }
 
 impl DshSession {
@@ -667,7 +749,7 @@ impl DshSession {
                     client.initialize(&self.cwd).await?;
                     self.initialized.store(true, Ordering::Release);
                 }
-                if dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.anchor, self.admission)?.is_none() {
+                if dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.admission)?.is_none() {
                     return Err(refused(Refusal::CapabilityUnproven, "carrier proofs disappeared before prompt"));
                 }
                 run_turn(client, prompt, sink).await
@@ -680,9 +762,16 @@ impl DshSession {
         if *closed.borrow_and_update() {
             return Err(refused(Refusal::Cancelled, "carrier admission cancelled"));
         }
-        let admission = tokio::time::timeout(self.admission, async {
+        let deadline = self.launch + self.admission;
+        if Instant::now() >= deadline {
+            return match dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.admission)? {
+                Some(_) => Ok(()),
+                None => Err(refused(Refusal::Timeout, "carrier admission deadline elapsed")),
+            };
+        }
+        let admission = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
             loop {
-                if let Some(_) = dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.anchor, self.admission)? {
+                if dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.admission)?.is_some() {
                     return Ok(());
                 }
                 tokio::select! {
@@ -694,7 +783,7 @@ impl DshSession {
         .await;
         match admission {
             Ok(result) => result,
-            Err(_) => match dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.anchor, self.admission) {
+            Err(_) => match dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.admission) {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => Err(refused(Refusal::Timeout, "carrier admission deadline elapsed")),
                 Err(error) => Err(error),
@@ -738,50 +827,82 @@ impl Session for DshSession {
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
         let mut client = self.client.lock().await;
-        self.turn_started.notify_one();
+        self.cancel_requested.store(false, Ordering::Release);
+        *self.cancel_complete.lock().await = None;
+        self.active_turn.store(true, Ordering::Release);
         let result = self.run_turn_locked(&mut client, &prompt, sink).await;
         drop(client);
-        match result {
-            Ok(TurnOutcome { stop: StopReason::Cancelled, usage }) => {
-                self.closed.store(true, Ordering::Release);
-                self.closed_tx.send_replace(true);
-                if let Some(tree) = self.tree.lock().await.take() {
-                    let proof = reclaim_tree(tree, ReclaimReason::Cancelled).await;
-                    *self.close_proof.lock().await = Some(proof.clone());
-                    ensure_reclaimed(&proof)?;
+        let cancelled_requested = self.cancel_requested.load(Ordering::Acquire);
+        let closed_requested = self.closed.load(Ordering::Acquire);
+        let mut turn_result = result;
+        let close_reason = match &turn_result {
+            Ok(outcome) if outcome.stop == StopReason::Cancelled => Some(ReclaimReason::Cancelled),
+            Err(error) => Some(reclaim_reason(error)),
+            Ok(_) if cancelled_requested && !closed_requested => Some(ReclaimReason::Cancelled),
+            _ => None,
+        };
+        if let Some(reason) = close_reason {
+            self.closed.store(true, Ordering::Release);
+            self.closed_tx.send_replace(true);
+            if let Some(tree) = self.tree.lock().await.take() {
+                let proof = reclaim_tree(tree, reason).await;
+                *self.close_proof.lock().await = Some(proof.clone());
+                if let Err(error) = ensure_reclaimed(&proof) {
+                    turn_result = Err(error);
                 }
-                Ok(TurnOutcome { stop: StopReason::Cancelled, usage })
             }
-            Ok(outcome) => Ok(outcome),
-            Err(error) => {
-                self.closed.store(true, Ordering::Release);
-                self.closed_tx.send_replace(true);
-                let reason = reclaim_reason(&error);
-                if let Some(tree) = self.tree.lock().await.take() {
-                    let proof = reclaim_tree(tree, reason).await;
-                    *self.close_proof.lock().await = Some(proof.clone());
-                    ensure_reclaimed(&proof)?;
-                }
+            if let Err(error) = &turn_result {
                 if error.code == Refusal::Cancelled {
-                    Ok(TurnOutcome { stop: StopReason::Cancelled, usage: None })
-                } else {
-                    Err(error)
+                    turn_result = Ok(TurnOutcome {
+                        stop: StopReason::Cancelled,
+                        usage: None,
+                    });
                 }
             }
+            let cancel_result = match &turn_result {
+                Ok(outcome) if outcome.stop == StopReason::Cancelled => Ok(()),
+                Ok(_) => Err(Refusal::InvalidInput),
+                Err(error) => Err(error.code),
+            };
+            *self.cancel_complete.lock().await = Some(cancel_result);
+        } else {
+            *self.cancel_complete.lock().await = Some(Ok(()));
         }
+        self.active_turn.store(false, Ordering::Release);
+        self.cancel_requested.store(false, Ordering::Release);
+        turn_result
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        let started = self.turn_started.notified();
+        if !self.active_turn.load(Ordering::Acquire) {
+            return Err(Refusal::InvalidInput.into());
+        }
+        if self.cancel_requested.swap(true, Ordering::AcqRel) {
+            return Err(Refusal::InvalidInput.into());
+        }
         self.closed_tx.send_replace(true);
-        self.cancel_notify.notify_one();
-        tokio::time::timeout(CLOSE_LOCK_BUDGET, started)
-            .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?;
-        Ok(())
+        let deadline = tokio::time::Instant::now() + CANCEL_WAIT_BUDGET;
+        loop {
+            if let Some(result) = self.cancel_complete.lock().await.clone() {
+                return result.map_err(Refused::from);
+            }
+            if !self.active_turn.load(Ordering::Acquire) {
+                return Err(if self.closed.load(Ordering::Acquire) {
+                    Refusal::HandleClosed
+                } else {
+                    Refusal::Timeout
+                }
+                .into());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Refusal::Timeout.into());
+            }
+            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+        }
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
@@ -790,7 +911,6 @@ impl Session for DshSession {
         }
         self.closed.store(true, Ordering::Release);
         self.closed_tx.send_replace(true);
-        self.cancel_notify.notify_one();
         let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;

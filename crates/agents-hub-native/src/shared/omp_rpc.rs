@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use agents_hub_core::supervise::{
@@ -19,7 +19,7 @@ use agents_hub_core::supervise::{
 use agents_hub_core::{
     Attestation, Capabilities, Destination, Driver, DriverId, FrameSink, ProbeReport,
     PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -205,6 +205,7 @@ impl Driver for OmpRpcDriver {
             cwd,
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
             cancel_requested: AtomicBool::new(false),
             cancel_notify: Arc::new(Notify::new()),
             turning: AsyncMutex::new(()),
@@ -234,6 +235,7 @@ struct FrameAssembler {
     max_pending_chunks: usize,
     pending: BTreeMap<String, PendingChunk>,
     pending_bytes: usize,
+    pending_parts: usize,
 }
 
 impl Default for FrameAssembler {
@@ -244,6 +246,7 @@ impl Default for FrameAssembler {
             max_pending_chunks: MAX_PENDING_CHUNKS,
             pending: BTreeMap::new(),
             pending_bytes: 0,
+            pending_parts: 0,
         }
     }
 }
@@ -279,6 +282,9 @@ impl FrameAssembler {
             .and_then(Value::as_u64)
             .filter(|length| *length > 0)
             .ok_or_else(|| protocol_error("omp RPC chunk byteLength is invalid"))?;
+        if count > self.max_pending_chunks as u64 || count > byte_length {
+            return Err(protocol_error("omp RPC chunk count is invalid"));
+        }
         if byte_length > self.max_reassembled_bytes as u64 {
             return Err(protocol_error(
                 "omp RPC reassembled frame exceeds the 64 MiB limit",
@@ -289,7 +295,11 @@ impl FrameAssembler {
             .and_then(Value::as_str)
             .ok_or_else(|| protocol_error("omp RPC chunk has no data"))?;
         let bytes =
-            decode_base64(data).map_err(|()| protocol_error("omp RPC chunk data is not base64"))?;
+            decode_base64(data).map_err(|_| protocol_error("omp RPC chunk data is not base64"))?;
+        if bytes.is_empty() {
+            return Err(protocol_error("omp RPC chunk makes no progress"));
+        }
+        let bytes_len = bytes.len();
 
         if let Some(chunk) = self.pending.get_mut(&chunk_id) {
             if chunk.count != count || chunk.byte_length != byte_length {
@@ -302,24 +312,22 @@ impl FrameAssembler {
                     "omp RPC chunk indices are missing or out of order",
                 ));
             }
-            let bytes_len = bytes.len();
-            chunk.data.push(bytes);
-            chunk.total += bytes_len;
-            chunk.next_index += 1;
-            self.pending_bytes += bytes_len;
-            let complete = chunk.next_index == chunk.count;
-            let overflow = chunk.total > self.max_reassembled_bytes
-                || chunk.total as u64 > byte_length
-                || self.pending_bytes > self.max_reassembled_bytes;
-            let total = chunk.total;
-            if overflow {
-                self.pending.remove(&chunk_id);
-                self.pending_bytes -= total;
+            let new_total = chunk.total + bytes_len;
+            if new_total > self.max_reassembled_bytes
+                || new_total as u64 > byte_length
+                || self.pending_bytes + bytes_len > self.max_reassembled_bytes
+                || self.pending_parts + 1 > self.max_pending_chunks
+            {
                 return Err(protocol_error(
-                    "omp RPC reassembled frame exceeds the byte limit",
+                    "omp RPC reassembled frame exceeds the pending bounds",
                 ));
             }
-            if !complete {
+            chunk.data.push(bytes);
+            chunk.total = new_total;
+            chunk.next_index += 1;
+            self.pending_bytes += bytes_len;
+            self.pending_parts += 1;
+            if chunk.next_index != chunk.count {
                 return Ok(Vec::new());
             }
             let chunk = self
@@ -327,6 +335,7 @@ impl FrameAssembler {
                 .remove(&chunk_id)
                 .expect("completed pending chunk exists");
             self.pending_bytes -= chunk.total;
+            self.pending_parts -= chunk.data.len();
             if chunk.total as u64 != chunk.byte_length {
                 return Err(protocol_error(
                     "omp RPC reassembled frame has the wrong byte length",
@@ -345,13 +354,13 @@ impl FrameAssembler {
         if self.pending.len() >= self.max_pending_chunks {
             return Err(protocol_error("too many pending omp RPC frames"));
         }
-        let bytes_len = bytes.len();
         if bytes_len > self.max_reassembled_bytes
             || self.pending_bytes + bytes_len > self.max_reassembled_bytes
             || bytes_len as u64 > byte_length
+            || self.pending_parts + 1 > self.max_pending_chunks
         {
             return Err(protocol_error(
-                "omp RPC reassembled frame exceeds the byte limit",
+                "omp RPC reassembled frame exceeds the pending bounds",
             ));
         }
         if count == 1 {
@@ -363,6 +372,7 @@ impl FrameAssembler {
             return Ok(vec![finalize_frame(bytes)?]);
         }
         self.pending_bytes += bytes_len;
+        self.pending_parts += 1;
         self.pending.insert(
             chunk_id,
             PendingChunk {
@@ -514,6 +524,7 @@ async fn read_frames(stdout: ChildStdout, sender: mpsc::Sender<FrameEvent>) {
 }
 
 struct Process {
+    run_dir: Option<PathBuf>,
     stdin: Option<ChildStdin>,
     tree: Option<ProcessTree>,
     frames: mpsc::Receiver<FrameEvent>,
@@ -635,22 +646,54 @@ impl Process {
     }
 }
 
-async fn write_line(stdin: &mut Option<ChildStdin>, line: &str) -> Result<(), Refused> {
+async fn write_line(
+    stdin: &mut Option<ChildStdin>,
+    line: &str,
+    deadline: Instant,
+    cancel_requested: &AtomicBool,
+    cancel_notify: &Notify,
+) -> Result<(), Refused> {
     let Some(stdin) = stdin.as_mut() else {
         return Err(protocol_error("omp RPC stdin is closed"));
     };
-    stdin
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|_| protocol_error("omp RPC write failed"))?;
-    stdin
-        .write_all(b"\n")
-        .await
-        .map_err(|_| protocol_error("omp RPC write failed"))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|_| protocol_error("omp RPC write failed"))?;
+    let mut bytes = line.as_bytes();
+    let sleep = tokio::time::sleep(deadline.saturating_duration_since(Instant::now()));
+    tokio::pin!(sleep);
+    while !bytes.is_empty() {
+        tokio::select! {
+            biased;
+            _ = cancel_notify.notified() => {
+                if cancel_requested.load(Ordering::Acquire) {
+                    return Err(Refused::from(Refusal::Cancelled));
+                }
+            }
+            _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
+            result = stdin.write_all(bytes) => {
+                result.map_err(|_| protocol_error("omp RPC write failed"))?;
+                bytes = &[];
+            }
+        }
+    }
+    tokio::select! {
+        biased;
+        _ = cancel_notify.notified() => {
+            if cancel_requested.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::Cancelled));
+            }
+        }
+        _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
+        result = stdin.write_all(b"\n") => result.map_err(|_| protocol_error("omp RPC write failed"))?,
+    }
+    tokio::select! {
+        biased;
+        _ = cancel_notify.notified() => {
+            if cancel_requested.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::Cancelled));
+            }
+        }
+        _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
+        result = stdin.flush() => result.map_err(|_| protocol_error("omp RPC write failed"))?,
+    }
     Ok(())
 }
 
@@ -673,10 +716,18 @@ async fn request(
     }
     let line = serde_json::to_string(&Value::Object(fields))
         .map_err(|_| protocol_error("omp RPC request cannot be serialized"))?;
-    write_line(&mut process.stdin, &line).await?;
+    let deadline = Instant::now() + budget;
+    write_line(
+        &mut process.stdin,
+        &line,
+        deadline,
+        cancel_requested,
+        cancel_notify,
+    )
+    .await?;
     let frame = process
         .next_frame(
-            Instant::now() + budget,
+            deadline,
             cancel_requested,
             cancel_notify,
             consent,
@@ -836,10 +887,18 @@ async fn send_prompt(
     if line.contains('@') {
         return Err(Refused::from(Refusal::InvalidInput));
     }
-    write_line(&mut process.stdin, &line).await?;
+    let deadline = Instant::now() + timeouts.command;
+    write_line(
+        &mut process.stdin,
+        &line,
+        deadline,
+        cancel_requested,
+        cancel_notify,
+    )
+    .await?;
     let response = process
         .next_frame(
-            Instant::now() + timeouts.command,
+            deadline,
             cancel_requested,
             cancel_notify,
             consent,
@@ -959,8 +1018,16 @@ async fn reclaim_process(
 ) -> ReclaimProof {
     drop(process.stdin.take());
     process.reader.abort();
-    let Some(tree) = process.tree.take() else {
-        return ReclaimProof {
+    let proof = match process.tree.take() {
+        Some(tree) => {
+            tree.reclaim(ReclaimRequest {
+                reason,
+                abort,
+                budget: RECLAIM_BUDGET,
+            })
+            .await
+        }
+        None => ReclaimProof {
             pgid: None,
             reason,
             leader_exit: LeaderExit::NotObserved,
@@ -969,14 +1036,12 @@ async fn reclaim_process(
             cleanup: Cleanup::Failed {
                 detail: "omp process tree was already released".to_owned(),
             },
-        };
+        },
     };
-    tree.reclaim(ReclaimRequest {
-        reason,
-        abort,
-        budget: RECLAIM_BUDGET,
-    })
-    .await
+    if let Some(run_dir) = process.run_dir.take() {
+        let _ = fs::remove_dir_all(run_dir);
+    }
+    proof
 }
 
 fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
@@ -985,6 +1050,24 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
         Refusal::Timeout => ReclaimReason::Timeout,
         _ => ReclaimReason::Shutdown,
     }
+}
+
+fn create_run_dir(caller_cwd: &Path) -> Result<PathBuf, Refused> {
+    use std::os::unix::fs::DirBuilderExt;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..100 {
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let run_dir = caller_cwd.join(format!(
+            ".omp-run-{}-{nonce}",
+            std::process::id()
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&run_dir) {
+            Ok(()) => return Ok(run_dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    Err(refused(Refusal::SpawnFailed, "omp RPC private run directory cannot be created"))
 }
 
 /// A live supervised `omp --mode rpc` session.
@@ -997,6 +1080,7 @@ pub struct OmpRpcSession {
     cwd: PathBuf,
     closed: AtomicBool,
     active: AtomicBool,
+    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
     cancel_requested: AtomicBool,
     cancel_notify: Arc<Notify>,
     turning: AsyncMutex<()>,
@@ -1013,8 +1097,28 @@ impl OmpRpcSession {
     async fn create_process(&self, consent: &Destination) -> Result<Process, Refused> {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
-        let env_file = self.cwd.join(".env");
-        let overlay_file = self.cwd.join("overlay.yml");
+        let run_dir = create_run_dir(&self.cwd)?;
+        let result = self.create_process_in(&verified, &run_dir, consent).await;
+        match result {
+            Ok(mut process) => {
+                process.run_dir = Some(run_dir);
+                Ok(process)
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(&run_dir);
+                Err(error)
+            }
+        }
+    }
+
+    async fn create_process_in(
+        &self,
+        verified: &VerifiedRuntime,
+        cwd: &Path,
+        consent: &Destination,
+    ) -> Result<Process, Refused> {
+        let env_file = cwd.join(".env");
+        let overlay_file = cwd.join("overlay.yml");
         fs::write(&env_file, "NULL_PROMPT=true\n").map_err(|_| {
             refused(
                 Refusal::SpawnFailed,
@@ -1026,6 +1130,12 @@ impl OmpRpcSession {
             .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC overlay cannot be written"))?;
         let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
         let pinned_model = format!("{}/{}", consent.provider, consent.model_id);
+        let fixture_scenario = self.cwd.join("fixture-scenario");
+        if let Ok(scenario) = fs::read_to_string(&fixture_scenario) {
+            fs::write(cwd.join("fixture-scenario"), scenario).map_err(|_| {
+                refused(Refusal::SpawnFailed, "omp RPC fixture cannot be prepared")
+            })?;
+        }
         let overlay_arg = overlay_path.to_string_lossy().into_owned();
         let raw_args = [
             "--mode",
@@ -1062,13 +1172,13 @@ impl OmpRpcSession {
                 env.push(((*name).to_owned(), value));
             }
         }
-        env.push(("HOME".to_owned(), self.cwd.as_os_str().to_owned()));
+        env.push(("HOME".to_owned(), cwd.as_os_str().to_owned()));
 
         let spawned = Supervisor::new()
             .spawn(SpawnSpec {
                 program: verified.canonical.as_path(),
                 args: &args,
-                cwd: &self.cwd,
+                cwd,
                 env: &env,
                 stdin: StdioMode::Piped,
                 stdout: StdioMode::Piped,
@@ -1084,6 +1194,7 @@ impl OmpRpcSession {
         let (sender, frames) = mpsc::channel(64);
         let reader = tokio::spawn(read_frames(stdio.stdout, sender));
         Ok(Process {
+            run_dir: None,
             stdin: Some(stdio.stdin),
             tree: Some(tree),
             frames,
@@ -1212,16 +1323,23 @@ impl Session for OmpRpcSession {
             return Err(Refused::from(Refusal::ConsentMissing));
         }
         self.cancel_requested.store(false, Ordering::Release);
+        *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
         let result = self.run_turn(pure, sink).await;
-        self.active.store(false, Ordering::Release);
-        self.cancel_requested.store(false, Ordering::Release);
         let error = match result {
-            Ok(outcome) => return Ok(outcome),
+            Ok(outcome) => {
+                *self.cancel_complete.lock().await = Some(Ok(()));
+                self.active.store(false, Ordering::Release);
+                self.cancel_requested.store(false, Ordering::Release);
+                return Ok(outcome);
+            }
             Err(error) => error,
         };
         let process = self.process.lock().await.take();
         let Some(process) = process else {
+            *self.cancel_complete.lock().await = Some(Err(error.code));
+            self.active.store(false, Ordering::Release);
+            self.cancel_requested.store(false, Ordering::Release);
             return Err(error);
         };
         let closed = self.closed.load(Ordering::Acquire);
@@ -1238,7 +1356,17 @@ impl Session for OmpRpcSession {
         let proof = reclaim_process(process, reason, abort).await;
         *self.close_proof.lock().await = Some(proof.clone());
         self.closed.store(true, Ordering::Release);
-        ensure_reclaimed(proof)?;
+        let cancelled = error.code == Refusal::Cancelled;
+        let reclaim = ensure_reclaimed(proof);
+        let cancel_result = match &reclaim {
+            Err(reclaim) => Err(reclaim.code),
+            Ok(()) if cancelled => Ok(()),
+            Ok(()) => Err(error.code),
+        };
+        *self.cancel_complete.lock().await = Some(cancel_result);
+        self.active.store(false, Ordering::Release);
+        self.cancel_requested.store(false, Ordering::Release);
+        reclaim?;
         Err(error)
     }
 
@@ -1247,11 +1375,30 @@ impl Session for OmpRpcSession {
             return Err(Refused::from(Refusal::HandleClosed));
         }
         if !self.active.load(Ordering::Acquire) {
-            return Ok(());
+            return Err(Refused::from(Refusal::InvalidInput));
         }
-        self.cancel_requested.store(true, Ordering::Release);
+        if self.cancel_requested.swap(true, Ordering::AcqRel) {
+            return Err(Refused::from(Refusal::InvalidInput));
+        }
         self.cancel_notify.notify_one();
-        Ok(())
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = self.cancel_complete.lock().await.clone() {
+                return result.map_err(Refused::from);
+            }
+            if !self.active.load(Ordering::Acquire) {
+                return if self.closed.load(Ordering::Acquire) {
+                    Err(Refused::from(Refusal::HandleClosed))
+                } else {
+                    Err(Refused::from(Refusal::Timeout))
+                };
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Refused::from(Refusal::Timeout));
+            }
+            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+        }
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
@@ -1300,9 +1447,8 @@ impl Session for OmpRpcSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        FrameAssembler, MAX_LINE_BYTES, MAX_PENDING_CHUNKS, MAX_REASSEMBLED_BYTES, decode_base64,
-    };
+    use super::{FrameAssembler, MAX_PENDING_CHUNKS, MAX_REASSEMBLED_BYTES, decode_base64};
+    use agents_hub_core::Refusal;
     use serde_json::json;
 
     fn encode_base64(bytes: &[u8]) -> String {
@@ -1342,10 +1488,102 @@ mod tests {
     }
 
     #[test]
-    fn framing_bounds_are_the_pinned_limits() {
-        assert_eq!(MAX_LINE_BYTES, 1024 * 1024);
-        assert_eq!(MAX_REASSEMBLED_BYTES, 64 * 1024 * 1024);
-        assert_eq!(MAX_PENDING_CHUNKS, 64);
+    fn one_frame_enforces_the_pending_chunk_boundary() {
+        let payload = format!("{{\"p\":\"{}\"}}", "a".repeat(MAX_PENDING_CHUNKS - 8));
+        assert_eq!(payload.len(), MAX_PENDING_CHUNKS);
+        let mut assembler = FrameAssembler::default();
+        for index in 0..MAX_PENDING_CHUNKS - 1 {
+            let frames = assembler
+                .push_line(&chunk(
+                    "one",
+                    index,
+                    MAX_PENDING_CHUNKS,
+                    MAX_PENDING_CHUNKS,
+                    &payload[index..index + 1],
+                ))
+                .expect("part within the accepted boundary");
+            assert!(frames.is_empty());
+        }
+        assert_eq!(assembler.pending_parts, MAX_PENDING_CHUNKS - 1);
+        let frames = assembler
+            .push_line(&chunk(
+                "one",
+                MAX_PENDING_CHUNKS - 1,
+                MAX_PENDING_CHUNKS,
+                MAX_PENDING_CHUNKS,
+                &payload[MAX_PENDING_CHUNKS - 1..],
+            ))
+            .expect("frame at the accepted boundary");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["p"].as_str().map(str::len), Some(MAX_PENDING_CHUNKS - 8));
+        assert_eq!(assembler.pending_parts, 0);
+        assert_eq!(assembler.pending_bytes, 0);
+
+        let mut overflow = FrameAssembler::default();
+        let error = overflow
+            .push_line(&chunk(
+                "one",
+                0,
+                MAX_PENDING_CHUNKS + 1,
+                MAX_PENDING_CHUNKS + 1,
+                "x",
+            ))
+            .expect_err("one overflowing part");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(overflow.pending.is_empty());
+        assert_eq!(overflow.pending_parts, 0);
+    }
+
+    #[test]
+    fn pending_parts_and_bytes_are_bounded_per_connection() {
+        let mut assembler = FrameAssembler::default();
+        assert!(
+            assembler
+                .push_line(&chunk("hold", 0, 2, 2, "{"))
+                .expect("first pending part")
+                .is_empty()
+        );
+        assert_eq!(assembler.pending_parts, 1);
+        for index in 0..MAX_PENDING_CHUNKS - 1 {
+            assert!(
+                assembler
+                    .push_line(&chunk("other", index, MAX_PENDING_CHUNKS, MAX_PENDING_CHUNKS, "x"))
+                    .is_ok(),
+                "part {index} below the per-connection bound"
+            );
+        }
+        assert_eq!(assembler.pending_parts, MAX_PENDING_CHUNKS);
+        let error = assembler
+            .push_line(&chunk(
+                "other",
+                MAX_PENDING_CHUNKS - 1,
+                MAX_PENDING_CHUNKS,
+                MAX_PENDING_CHUNKS,
+                "x",
+            ))
+            .expect_err("one overflowing part past the per-connection bound");
+        assert_eq!(error.code, Refusal::ProtocolError);
+
+        let mut empty = FrameAssembler::default();
+        let error = empty
+            .push_line(&chunk("empty", 0, MAX_PENDING_CHUNKS, MAX_PENDING_CHUNKS, ""))
+            .expect_err("empty chunk cannot retain progress");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(empty.pending.is_empty());
+        assert_eq!(empty.pending_bytes, 0);
+        assert_eq!(empty.pending_parts, 0);
+
+        let mut too_many_parts = FrameAssembler::default();
+        let error = too_many_parts
+            .push_line(&chunk("count", 0, MAX_PENDING_CHUNKS, MAX_PENDING_CHUNKS - 1, "x"))
+            .expect_err("count cannot exceed byteLength");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        let mut oversized = FrameAssembler::default();
+        let error = oversized
+            .push_line(&chunk("bytes", 0, 1, MAX_REASSEMBLED_BYTES + 1, "x"))
+            .expect_err("reassembled frame cannot exceed 64 MiB");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(oversized.pending.is_empty());
     }
 
     #[test]
@@ -1386,6 +1624,7 @@ mod tests {
             max_pending_chunks: 1,
             pending: Default::default(),
             pending_bytes: 0,
+            pending_parts: 0,
         };
         assert!(small.push_line("12345").is_err());
 
@@ -1395,6 +1634,7 @@ mod tests {
             max_pending_chunks: 64,
             pending: Default::default(),
             pending_bytes: 0,
+            pending_parts: 0,
         };
         assert!(
             reassembly
@@ -1405,9 +1645,10 @@ mod tests {
         let mut pending = FrameAssembler {
             max_line_bytes: 1024,
             max_reassembled_bytes: 64,
-            max_pending_chunks: 1,
+            max_pending_chunks: 2,
             pending: Default::default(),
             pending_bytes: 0,
+            pending_parts: 0,
         };
         assert!(
             pending
@@ -1415,7 +1656,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(pending.push_line(&chunk("b", 0, 2, 2, "{")).is_err());
+        assert!(pending.push_line(&chunk("too-many", 0, 3, 3, "x")).is_err());
         let frames = pending
             .push_line(&chunk("a", 1, 2, 2, "}"))
             .expect("completes");

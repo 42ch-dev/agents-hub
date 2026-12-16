@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub_core::manifest::Manifest;
@@ -13,7 +13,7 @@ use agents_hub_core::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
 use agents_hub_core::{
     Capabilities, DenyAll, Destination, Driver, DriverId, FrameSink, PureReasoning, Refusal,
     Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport,
-    TurnFrame, TurnRequest, Usage,
+    TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
 use agents_hub_native::ClaudeDriver;
 use serde_json::{Value, json};
@@ -535,4 +535,212 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             .code,
         Refusal::UntrustedFile
     );
+}
+
+#[tokio::test]
+async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "cancel-held").await;
+    fs::write(dir.join("hold-result"), "held").expect("hold result");
+    let session: Arc<dyn Session> = Arc::from(session);
+    let first = Recorder::default();
+    let turn_session = session.clone();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "held cancel".to_owned(),
+                },
+                &first,
+            )
+            .await
+    });
+    wait_for_prompt(&dir).await;
+    let cancel_session = session.clone();
+    let mut cancel = tokio::spawn(async move { cancel_session.cancel().await });
+    wait_for_file(&dir.join("fixture-interrupts.log")).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut cancel)
+            .await
+            .is_err(),
+        "cancel acknowledged before the terminal result settled"
+    );
+    fs::write(dir.join("release-result"), "release").expect("release result");
+    cancel.await.expect("join cancel").expect("confirmed cancel");
+    let outcome = turn.await.expect("join turn").expect("cancelled outcome");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+
+    let second = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "second".to_owned(),
+            },
+            &second,
+        )
+        .await
+        .expect("next turn after confirmed cancel");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        second.frames(),
+        vec![TurnFrame::Text {
+            delta: "after-cancel".to_owned()
+        }]
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn unconfirmed_interrupt_times_out_and_retires_stream() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "cancel-silent").await;
+    let session: Arc<dyn Session> = Arc::from(session);
+    let recorder = Recorder::default();
+    let turn_session = session.clone();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "unacknowledged".to_owned(),
+                },
+                &recorder,
+            )
+            .await
+    });
+    wait_for_prompt(&dir).await;
+    wait_for_file(&dir.join("fixture-pids")).await;
+    let pids = fixture_pids(&dir);
+    let started = Instant::now();
+    let error = session
+        .cancel()
+        .await
+        .expect_err("unconfirmed interrupt must time out");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        started.elapsed() >= Duration::from_millis(900)
+            && started.elapsed() < Duration::from_secs(4),
+        "unexpected cancel timing: {:?}",
+        started.elapsed()
+    );
+    let error = turn
+        .await
+        .expect("join turn")
+        .expect_err("turn must report interrupt timeout");
+    assert_eq!(error.code, Refusal::Timeout);
+    let next = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "reuse".to_owned(),
+            },
+            &next,
+        )
+        .await
+        .expect_err("unconfirmed interrupt retires the stream");
+    assert_eq!(error.code, Refusal::HandleClosed);
+    assert_clean_proof(&session.close().await.expect("close"));
+    assert_no_group_members(pids[0]).await;
+}
+
+#[tokio::test]
+async fn between_turns_cancel_is_invalid_input() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "positive").await;
+    assert_eq!(
+        session.cancel().await.expect_err("idle cancel").code,
+        Refusal::InvalidInput
+    );
+    let recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("positive turn");
+    assert_eq!(
+        session.cancel().await.expect_err("between turns").code,
+        Refusal::InvalidInput
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn probe_requires_protocol_evidence_for_silent_executable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let script = fixture.home.join("bin/silent-claude");
+    let pid_file = fixture.home.join("silent-pid");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .expect("silent script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("script mode");
+    let runtime = VerifiedRuntime::verify(
+        "claude".to_owned(),
+        Transport::NativeSdk {
+            sdk: Sdk::Claude,
+            args: Vec::new(),
+        },
+        &script,
+        Vec::new(),
+    )
+    .expect("verified script runtime");
+    let handle = registry.issue(runtime);
+    let started = Instant::now();
+    let error = ClaudeDriver
+        .probe(&handle, &registry)
+        .await
+        .expect_err("silent executable has no protocol evidence");
+    assert_eq!(error.code, Refusal::CapabilityUnproven);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    wait_for_file(&pid_file).await;
+    let pid: u32 = fs::read_to_string(&pid_file)
+        .expect("pid file")
+        .trim()
+        .parse()
+        .expect("pid");
+    assert_no_group_members(pid).await;
+}
+
+#[tokio::test]
+async fn sentinel_malformed_peer_error_exposes_only_safe_message() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "sentinel-malformed").await;
+    let recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "trigger".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect_err("malformed peer line");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_eq!(error.message, "claude protocol failed");
+    assert!(!error.message.contains("sentinel-secret-token"));
+    assert!(!format!("{error}").contains("sentinel-secret-token"));
+    assert_clean_proof(&session.close().await.expect("close"));
 }

@@ -210,9 +210,16 @@ fn run() {
                     "data": models_for(&scenario, &consent)
                 });
                 send_frame(&mut out, &scenario, &response);
+                if scenario == "stalled-write" {
+                    write_json(&cwd.join("fixture-prelude-done"), &json!({}));
+                    hang();
+                }
             }
             "prompt" => {
                 append_line(&cwd.join("fixture-prompts.log"), &line);
+                // Keep the run dir observable briefly so zero/one-write tests can
+                // inspect it before failure reclaim removes the directory.
+                std::thread::sleep(Duration::from_millis(25));
                 match scenario.as_str() {
                     "cancel" => hang(),
                     "timeout-result" => {
@@ -458,6 +465,12 @@ fn state_for(scenario: &str, consent: &Consent) -> Value {
                 }),
             );
         }
+        "model-invalid-url" => {
+            object.insert(
+                "model".to_owned(),
+                model_with(consent, None, None, Some("https://:443")),
+            );
+        }
         "destination-changed" => {
             object.insert(
                 "model".to_owned(),
@@ -480,6 +493,14 @@ fn models_for(scenario: &str, consent: &Consent) -> Value {
         "models-missing" => json!({}),
         "models-empty" => json!({"models": []}),
         "models-two" => json!({"models": [model_json(consent), model_json(consent)]}),
+        "models-unreadable" => json!({"models": [{
+            "provider": consent.provider,
+            "id": consent.model_id,
+            "baseUrl": consent.base_url
+        }]}),
+        "models-invalid-url" => {
+            json!({"models": [model_with(consent, None, None, Some("https://:443"))]})
+        }
         "model-list-differs" | "destination-changed" => {
             json!({"models": [model_with(consent, Some("other-model"), None, None)]})
         }
