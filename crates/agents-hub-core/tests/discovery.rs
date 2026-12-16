@@ -157,11 +157,12 @@ async fn discovery_does_not_write_to_caller_home() {
 }
 
 #[tokio::test]
-async fn detection_only_commands_are_not_discovery_candidates() {
+async fn detection_only_commands_have_an_explicit_detected_verdict() {
     let fixture = Fixture::new();
     fixture.executable("ke-detected", "exit 0");
+    fixture.executable("ke-detected-alias", "exit 0");
     let manifest = Manifest::parse(
-        r#"{"version":1,"entries":[{"id":"detected","command":"ke-detected"},{"id":"missing","command":"ke-absent-detection"},{"id":"headless","command":"ke-absent-headless","transport":{"acp":{"args":[]}}}]}"#,
+        r#"{"version":1,"entries":[{"id":"detected","command":"ke-detected","aliases":["ke-detected-alias"]},{"id":"missing","command":"ke-absent-detection"},{"id":"headless","command":"ke-absent-headless","transport":{"acp":{"args":[]}}}]}"#,
     )
     .expect("manifest");
     let report = Discovery::run(
@@ -171,9 +172,11 @@ async fn detection_only_commands_are_not_discovery_candidates() {
         &RuntimeRegistry::new(),
     )
     .await;
-    assert_eq!(report.candidates.len(), 1, "{report:#?}");
-    assert_eq!(report.candidates[0].0, "ke-absent-headless");
-    assert_eq!(report.candidates[0].1, Discovered::NotInstalled);
+    assert_eq!(report.candidates.len(), 4, "{report:#?}");
+    assert_eq!(answer(&report, "ke-detected"), &Discovered::Detected);
+    assert_eq!(answer(&report, "ke-detected-alias"), &Discovered::Detected);
+    assert_eq!(answer(&report, "ke-absent-detection"), &Discovered::NotInstalled);
+    assert_eq!(answer(&report, "ke-absent-headless"), &Discovered::NotInstalled);
 }
 
 fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {

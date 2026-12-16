@@ -13,9 +13,9 @@ fn exposes_only_the_documented_agents_hub_class() {
     assert!(set.undocumented.is_empty(), "{:?}", set.undocumented);
     assert_eq!(
         set.exports_of(ExportKind::Class).collect::<Vec<_>>(),
-        ["AgentsHub"]
+        ["AgentsHub", "Session"]
     );
-    assert_eq!(set.exports.len(), 1);
+    assert_eq!(set.exports.len(), 2);
 }
 
 #[test]
@@ -46,11 +46,39 @@ fn declarations_are_opaque_and_forbid_host_control() {
     assert!(AgentsHub::capability_names().len() == 7);
 }
 
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn probe_reports_the_verified_registry_entry_id() {
+    use agents_hub_nshm::{AgentsHub, OpenOptions};
+    use nsh_core::prelude::Instance;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions { cwd: Some(root.path().display().to_string()) }))
+        .await
+        .expect("open hub");
+    let instance = Instance::new(hub);
+    let view = AgentsHub::discover(instance.clone()).await.expect("discover");
+    let fixture = view.runtimes.into_iter().find(|runtime| runtime.entry == "fixture-scripted")
+        .expect("scripted runtime");
+    let probed = AgentsHub::probe(instance.clone(), fixture.clone()).await.expect("probe");
+    assert_eq!(probed.runtime.handle, fixture.handle);
+    assert_eq!(probed.runtime.entry, "fixture-scripted");
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[test]
+fn discovery_view_documents_detection_only_spellings() {
+    let declarations = declarations().declarations;
+    for field in ["detected: (string)[]", "notInstalled: (string)[]", "probeFailed: (string)[]", "untrusted: (string)[]"] {
+        assert!(declarations.contains(field), "missing discovery field {field}:\n{declarations}");
+    }
+}
+
 #[test]
 fn runtime_tokens_are_opaque_and_shape_checked() {
     for token in [
-        "rt_0000000000000000000000",
-        "rt_0123456789abcdef012345",
+        "rt_00000000000000000000000000000000",
+        "rt_0123456789abcdef0123456789abcdef",
     ] {
         let view = AgentsHub::parse_runtime(token.to_owned()).expect("runtime shape");
         assert_eq!(view.handle, token);
@@ -58,12 +86,12 @@ fn runtime_tokens_are_opaque_and_shape_checked() {
     for token in [
         "",
         "rt_",
-        "rt_0123456789abcdef01234",
-        "rt_0123456789abcdef0123456",
-        "rt_0123456789abcdef01234g",
-        "rt_0123456789ABCDEF012345",
-        "ses_0123456789abcdef012345",
-        "/tmp/rt_0123456789abcdef012345",
+        "rt_0123456789abcdef0123456789abcde",
+        "rt_0123456789abcdef0123456789abcdef0",
+        "rt_0123456789abcdef0123456789abcdeg",
+        "rt_0123456789ABCDEF0123456789ABCDEF",
+        "ses_0123456789abcdef0123456789abcdef",
+        "/tmp/rt_0123456789abcdef0123456789abcdef",
     ] {
         assert!(
             AgentsHub::parse_runtime(token.to_owned()).is_none(),

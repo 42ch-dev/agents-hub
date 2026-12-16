@@ -461,7 +461,11 @@ fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     if metadata.mode() & 0o022 != 0 {
         return Err("group or other writable".to_owned());
     }
-    if metadata.uid() != 0 && metadata.uid() != uid {
+    validate_owner(metadata.uid(), uid)
+}
+
+fn validate_owner(owner: u32, caller: u32) -> Result<(), String> {
+    if owner != 0 && owner != caller {
         return Err("foreign owner".to_owned());
     }
     Ok(())
@@ -490,6 +494,7 @@ fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
 
     use super::*;
@@ -503,6 +508,102 @@ mod tests {
 
     fn commands() -> Vec<String> {
         vec!["ke-shell".to_owned()]
+    }
+
+    #[test]
+    fn trusted_file_rejects_non_regular_non_executable_and_writable_files() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path();
+        assert!(trusted_file(root, current_uid()).expect_err("directory").contains("not a regular file"));
+
+        let executable = root.join("executable");
+        fs::write(&executable, b"#!/bin/sh\nexit 0\n").expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).expect("set mode");
+        assert!(trusted_file(&executable, current_uid()).expect_err("non-executable").contains("not executable"));
+        for mode in [0o755, 0o775, 0o757] {
+            fs::set_permissions(&executable, fs::Permissions::from_mode(mode)).expect("set mode");
+            let result = trusted_file(&executable, current_uid());
+            if mode == 0o755 {
+                assert!(result.is_ok(), "{result:?}");
+                if current_uid() != 0 {
+                    assert!(trusted_file(&executable, current_uid() + 1)
+                        .expect_err("wrong owner")
+                        .contains("foreign owner"));
+                }
+            } else {
+                assert!(result.expect_err("writable file").contains("group or other writable"));
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_predicate_accepts_root_and_rejects_foreign_nonroot() {
+        assert!(validate_owner(0, 1001).is_ok(), "root owner is trusted");
+        assert!(validate_owner(1001, 1001).is_ok(), "equal nonroot owner is trusted");
+        assert!(validate_owner(1001, 1002).expect_err("unequal nonroot owner").contains("foreign owner"));
+    }
+
+    #[test]
+    fn trusted_file_ownership_is_independent_of_the_runner() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().expect("temporary directory");
+        let executable = root.path().join("executable");
+        fs::write(&executable, b"exit 0\n").expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("set mode");
+        let owner = fs::metadata(&executable).expect("metadata").uid();
+        assert!(trusted_file(&executable, owner).is_ok(), "same owner is trusted");
+        let other = if owner == 0 { 1 } else { owner + 1 };
+        if owner == 0 {
+            assert!(trusted_file(&executable, other).is_ok(), "root-owned executable is trusted");
+        } else {
+            assert!(trusted_file(&executable, other)
+                .expect_err("unequal nonroot owner")
+                .contains("foreign owner"));
+        }
+    }
+
+    #[test]
+    fn trusted_file_rejects_shebang_chains_longer_than_four_files() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path();
+        for index in 0..5 {
+            let path = root.join(format!("interpreter-{index}"));
+            let body = if index == 4 {
+                "#!/bin/sh\nexit 0\n".to_owned()
+            } else {
+                format!("#!{}\n", root.join(format!("interpreter-{}", index + 1)).display())
+            };
+            fs::write(&path, body).expect("write interpreter");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("set mode");
+        }
+        let error = trusted_file(&root.join("interpreter-0"), current_uid())
+            .expect_err("five-file shebang chain");
+        assert!(error.contains("chain exceeds four files"), "{error}");
+    }
+
+    #[test]
+    fn trusted_file_uses_the_retargeted_canonical_file() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        for path in [&first, &second] {
+            fs::write(path, b"exit 0\n").expect("write executable");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("set mode");
+        }
+        let link = temp.path().join("runtime");
+        symlink(&first, &link).expect("runtime symlink");
+        assert_eq!(trusted_file(&link, current_uid()).expect("first target").0, fs::canonicalize(first).expect("canonical first"));
+        fs::remove_file(&link).expect("remove symlink");
+        symlink(&second, &link).expect("retarget symlink");
+        assert_eq!(trusted_file(&link, current_uid()).expect("second target").0, fs::canonicalize(second).expect("canonical second"));
+    }
+
+    fn current_uid() -> u32 {
+        use rustix::process::geteuid;
+        geteuid().as_raw()
     }
 
     #[test]

@@ -68,33 +68,113 @@ printf 'record\tround\trequested\tshell\tfallback\tstatus\texit\telapsed_ms\tcle
 # The parent owns a timeout; the child calls setsid before exec, so /dev/tty
 # cannot accidentally attach to the invoking terminal. Kill the whole group.
 run_watchdog() {
-    "$PYTHON" "$TMP/watchdog.py" "$WATCHDOG_SECONDS" "$@"
+    "$PYTHON" -S "$TMP/watchdog.py" "$WATCHDOG_SECONDS" "$@"
 }
 cat > "$TMP/watchdog.py" <<'PY'
 import os
 import signal
-import subprocess
 import sys
-import time
 
 seconds = float(sys.argv[1])
-child = subprocess.Popen(sys.argv[2:], start_new_session=True)
-deadline = time.monotonic() + seconds
+argv = sys.argv[2:]
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    try:
+        os.execvp(argv[0], argv)
+    except BaseException:
+        os._exit(127)
+
+def terminate_group():
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        return os.waitpid(pid, 0)[1]
+    except ChildProcessError:
+        return None
+
+def on_term(signum, frame):
+    terminate_group()
+    sys.exit(128 + signum)
+
+def on_alarm(signum, frame):
+    terminate_group()
+    sys.exit(124)
+
+signal.signal(signal.SIGALRM, on_alarm)
+signal.signal(signal.SIGINT, on_term)
+signal.signal(signal.SIGTERM, on_term)
+signal.setitimer(signal.ITIMER_REAL, seconds)
 try:
-    while child.poll() is None:
-        if time.monotonic() >= deadline:
-            os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
-            sys.exit(124)
-        time.sleep(0.001)
-    status = child.returncode
-    sys.exit(status if status >= 0 else 128 - status)
-except BaseException:
-    if child.poll() is None:
-        os.killpg(child.pid, signal.SIGKILL)
-        child.wait()
-    raise
+    wait_status = None
+    while wait_status is None:
+        try:
+            _, wait_status = os.waitpid(pid, 0)
+        except InterruptedError:
+            continue
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    if wait_status is None:
+        wait_status = terminate_group()
+if wait_status is None:
+    sys.exit(1)
+if os.WIFEXITED(wait_status):
+    status = os.WEXITSTATUS(wait_status)
+else:
+    status = 128 + os.WTERMSIG(wait_status)
+sys.exit(status)
 PY
+
+# Interrupting the watchdog parent must reclaim its detached probe group.
+interrupted_watchdog_probe() {
+    local probe_pid_file="$TMP/interrupted-probe.pid"
+    local output="$TMP/interrupted-watchdog.out"
+    local probe_pid
+    "$PYTHON" "$TMP/watchdog.py" "$WATCHDOG_SECONDS" "$TMP/interrupted-probe.sh" > "$output" 2>&1 &
+    local watchdog_pid=$!
+    for ((attempt = 0; attempt < 500; attempt++)); do
+        if [[ -s "$probe_pid_file" ]]; then
+            break
+        fi
+        sleep 0.01
+    done
+    probe_pid=$(<"$probe_pid_file")
+    kill -INT "$watchdog_pid"
+    local watchdog_rc=0
+    wait "$watchdog_pid" || watchdog_rc=$?
+    if ((watchdog_rc != 130)); then
+        printf 'watchdog interruption returned %s instead of 130\n' "$watchdog_rc" >&2
+        return 1
+    fi
+    if kill -0 "$probe_pid" 2>/dev/null; then
+        printf 'watchdog interruption left probe %s alive\n' "$probe_pid" >&2
+        return 1
+    fi
+}
+
+cat > "$TMP/interrupted-probe.sh" <<EOF
+#!/bin/sh
+printf '%s\\n' "\$\$" > '$TMP/interrupted-probe.pid'
+exec /bin/sleep 30
+EOF
+chmod 755 "$TMP/interrupted-probe.sh"
+interrupted_watchdog_probe
+
+# The ordinary deadline still reports the watchdog's stable timeout status.
+set +e
+"$PYTHON" "$TMP/watchdog.py" 0.1 /bin/sleep 30
+watchdog_rc=$?
+set -e
+if ((watchdog_rc != 124)); then
+    printf 'watchdog timeout returned %s instead of 124\n' "$watchdog_rc" >&2
+    exit 1
+fi
 
 quote_posix() {
     local value=$1
@@ -102,13 +182,14 @@ quote_posix() {
 }
 
 make_posix_script() {
-    local file=$1 nonce=$2 candidate
+    local file=$1 nonce=$2 candidate quoted_path
     shift 2
+    quoted_path=$(quote_posix "$TMP/cmdpath")
     {
         printf 'printf "%%s\\n" %s\n' "$(quote_posix "__AGENTS_HUB_${nonce}_BEGIN__")"
         for candidate in "$@"; do
-            printf 'unalias -- %s 2>/dev/null; p=$(command -v %s 2>/dev/null); rc=$?; if [ "$rc" -eq 0 ]; then case "$p" in /*) printf "%%s\\t%%s\\n" %s "$p";; esac; fi\n' \
-                "$(quote_posix "$candidate")" "$(quote_posix "$candidate")" "$(quote_posix "$candidate")"
+            printf 'unalias -- %s 2>/dev/null; if command -v %s > %s 2>/dev/null; then p=; IFS= read -r p < %s || p=; case "$p" in /*) printf "%%s\\t%%s\\n" %s "$p";; esac; fi\n' \
+                "$(quote_posix "$candidate")" "$(quote_posix "$candidate")" "$quoted_path" "$quoted_path" "$(quote_posix "$candidate")"
         done
         printf 'printf "%%s\\n" %s\n' "$(quote_posix "__AGENTS_HUB_${nonce}_END__")"
     } > "$file"
@@ -159,11 +240,7 @@ p95_ms() {
 
 select_shell() {
     local requested=$1 resolved path
-    case "$requested" in
-        zsh|bash|fish|nu|tcsh)
-            path=$(PATH=/usr/bin:/bin command -v "$requested" 2>/dev/null || true)
-            ;;
-    esac
+    path=$(PATH=/usr/bin:/bin command -v "$requested" 2>/dev/null || true)
     if [[ -z "$path" ]]; then
         printf 'GAP\t%s\t%s\t/bin/sh\t0\tunavailable\n' "$requested" "/bin/sh" >> "$RAW_FILE"
         printf 'ENV_GAP\t%s\tunavailable; using /bin/sh fallback\n' "$requested" >&2
