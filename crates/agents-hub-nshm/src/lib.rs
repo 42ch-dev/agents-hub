@@ -21,6 +21,7 @@ use nsh_core::element::{
 };
 use nsh_core::fake::Fake;
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 mod callback;
 
 /// The native set imported as `agents-hub`.
@@ -558,10 +559,15 @@ pub fn parse_runtime(token: String) -> Option<RuntimeView> {
     })
 }
 
+struct CancelState {
+    handle: tokio::task::JoinHandle<Result<(), Refused>>,
+}
+
 /// Opaque live session with streaming and cancellation.
 #[class]
 pub struct Session {
     session: Arc<dyn DriverSession>,
+    cancel: Arc<AsyncMutex<Option<CancelState>>>,
     #[cfg(feature = "fixture")]
     scripted: Option<Arc<ScriptedTurn>>,
 }
@@ -576,6 +582,7 @@ impl Session {
     fn new(session: Box<dyn DriverSession>) -> Self {
         Self {
             session: Arc::from(session),
+            cancel: Arc::new(AsyncMutex::new(None)),
             #[cfg(feature = "fixture")]
             scripted: None,
         }
@@ -588,6 +595,7 @@ impl Session {
     ) -> Self {
         Self {
             session: Arc::from(session),
+            cancel: Arc::new(AsyncMutex::new(None)),
             scripted: Some(Arc::new(ScriptedTurn { policy })),
         }
     }
@@ -732,8 +740,22 @@ impl Session {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
         let session = this.with(|value| value.session.clone());
-        match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
-            Ok(result) => result.map_err(refusal_to_js_error),
+        let cancel = this.with(|value| value.cancel.clone());
+        let mut slot = cancel.lock().await;
+        if slot.as_ref().is_some_and(|state| !state.handle.is_finished()) {
+            return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
+        }
+        let driver = session.clone();
+        let operation = tokio::spawn(async move { driver.cancel().await });
+        *slot = Some(CancelState { handle: operation });
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            &mut slot.as_mut().expect("cancel operation").handle,
+        )
+        .await
+        {
+            Ok(Ok(result)) => result.map_err(refusal_to_js_error),
+            Ok(Err(_)) => Err(refusal_to_js_error(Refused::from(Refusal::Internal))),
             Err(_) => Err(refusal_to_js_error(Refused::from(Refusal::Timeout))),
         }
     }
@@ -747,11 +769,48 @@ impl Session {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
         let session = this.with(|value| value.session.clone());
-        session
-            .close()
-            .await
-            .map(ReclaimProofView::from)
-            .map_err(refusal_to_js_error)
+        let cancel = this.with(|value| value.cancel.clone());
+        let pending = cancel.lock().await.take();
+        let close = session.close();
+        tokio::pin!(close);
+        let mut proof = None;
+        let mut cancel_error = None;
+        if let Some(mut state) = pending {
+            if state.handle.is_finished() {
+                cancel_error = match (&mut state.handle).await {
+                    Ok(result) => result.err(),
+                    Err(_) => Some(Refused::from(Refusal::Internal)),
+                };
+            } else {
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! {
+                            result = &mut state.handle => {
+                                cancel_error = match result {
+                                    Ok(result) => result.err(),
+                                    Err(_) => Some(Refused::from(Refusal::Internal)),
+                                };
+                                break;
+                            }
+                            result = &mut close => {
+                                proof = Some(result);
+                                break;
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
+        }
+        let proof = match proof {
+            Some(proof) => proof,
+            None => close.await,
+        };
+        let proof = proof.map(ReclaimProofView::from).map_err(refusal_to_js_error)?;
+        if let Some(error) = cancel_error {
+            return Err(refusal_to_js_error(error));
+        }
+        Ok(proof)
     }
 }
 
@@ -1558,6 +1617,7 @@ mod tests {
     use agents_hub_core::Attestation;
     use std::future::pending;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use tokio::sync::Notify;
 
     struct StubSession {
         state: Arc<CancelState>,
@@ -1567,6 +1627,10 @@ mod tests {
         calls: AtomicUsize,
         finished: AtomicBool,
         survivors: bool,
+        cancel_error: Option<Refusal>,
+        release_cancel: Option<Arc<Notify>>,
+        cancel_completed: AtomicBool,
+        cancel_result: Mutex<Option<tokio::sync::oneshot::Sender<Result<(), Refused>>>>,
     }
 
     #[async_trait]
@@ -1593,11 +1657,34 @@ mod tests {
 
         async fn cancel(&self) -> Result<(), Refused> {
             self.state.calls.fetch_add(1, Ordering::SeqCst);
-            if self.state.finished.load(Ordering::SeqCst) {
+            if let Some(release) = &self.state.release_cancel {
+                release.notified().await;
+            }
+            self.state.cancel_completed.store(true, Ordering::SeqCst);
+            if self.state.cancel_error.is_none() && !self.state.finished.load(Ordering::SeqCst) {
+                if let Some(sender) = self.state.cancel_result.lock().expect("cancel result lock").take() {
+                    let _ = sender.send(Ok(()));
+                }
+                let _ = pending::<Result<(), Refused>>().await;
+            }
+            let result: Result<(), Refused> = if let Some(code) = self.state.cancel_error {
+                Err(code.into())
+            } else if self.state.finished.load(Ordering::SeqCst) {
                 Ok(())
             } else {
                 pending().await
+            };
+            if let Some(sender) = self.state.cancel_result.lock().expect("cancel result lock").take() {
+                let _ = sender.send(match &result {
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                    }),
+                });
             }
+            result
         }
 
         async fn close(&self) -> Result<ReclaimProof, Refused> {
@@ -1644,6 +1731,10 @@ mod tests {
             calls: AtomicUsize::new(0),
             finished: AtomicBool::new(false),
             survivors: true,
+            cancel_error: None,
+            release_cancel: None,
+            cancel_completed: AtomicBool::new(false),
+            cancel_result: Mutex::new(None),
         });
         let instance = test_session(state.clone());
         let started = Instant::now();
@@ -1674,6 +1765,10 @@ mod tests {
             calls: AtomicUsize::new(0),
             finished: AtomicBool::new(true),
             survivors: false,
+            cancel_error: None,
+            release_cancel: None,
+            cancel_completed: AtomicBool::new(false),
+            cancel_result: Mutex::new(None),
         });
         let instance = test_session(state.clone());
         Session::cancel(instance)
@@ -1681,6 +1776,66 @@ mod tests {
             .expect("observed cancellation");
         assert_eq!(state.calls.load(Ordering::SeqCst), 1);
         assert!(state.finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn cancel_released_after_timeout_completes_before_close() {
+        let release = Arc::new(Notify::new());
+        let state = Arc::new(CancelState {
+            calls: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            survivors: false,
+            cancel_error: None,
+            release_cancel: Some(release.clone()),
+            cancel_completed: AtomicBool::new(false),
+            cancel_result: Mutex::new(None),
+        });
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        state.cancel_result.lock().expect("cancel result lock").replace(sender);
+        let instance = test_session(state.clone());
+        let error = Session::cancel(instance.clone()).await.expect_err("cancel deadline");
+        assert_eq!(error.code(), Some("TIMEOUT"));
+        assert!(!state.cancel_completed.load(Ordering::SeqCst));
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !state.cancel_completed.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("retained cancel completed");
+        let result = tokio::time::timeout(Duration::from_secs(1), receiver).await.expect("cancel completion deadline").expect("cancel result");
+        assert_eq!(result.expect("completed cancel"), ());
+        state.finished.store(true, Ordering::SeqCst);
+        let proof = Session::close(instance).await.expect("close reconciles completed cancel");
+        assert_eq!(proof.tree_exit, "gone");
+    }
+
+    #[tokio::test]
+    async fn cancel_late_refusal_is_returned_by_close() {
+        let release = Arc::new(Notify::new());
+        let state = Arc::new(CancelState {
+            calls: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            survivors: false,
+            cancel_error: Some(Refusal::DescendantsAlive),
+            release_cancel: Some(release.clone()),
+            cancel_completed: AtomicBool::new(false),
+            cancel_result: Mutex::new(None),
+        });
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        state.cancel_result.lock().expect("cancel result lock").replace(sender);
+        let instance = test_session(state.clone());
+        let error = Session::cancel(instance.clone()).await.expect_err("cancel deadline");
+        assert_eq!(error.code(), Some("TIMEOUT"));
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !state.cancel_completed.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("retained cancel completed");
+        let result = tokio::time::timeout(Duration::from_secs(1), receiver).await.expect("cancel completion deadline").expect("cancel result");
+        assert_eq!(result.expect_err("late cancel failure").code, Refusal::DescendantsAlive);
+        let error = Session::close(instance).await.expect_err("late cancel refusal");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
     }
 
     #[test]

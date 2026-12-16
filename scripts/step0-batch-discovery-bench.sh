@@ -85,7 +85,7 @@ if pid == 0:
     except BaseException:
         os._exit(127)
 
-def on_alarm(signum, frame):
+def terminate_group():
     try:
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -95,21 +95,81 @@ def on_alarm(signum, frame):
     except ProcessLookupError:
         pass
     try:
-        os.waitpid(pid, 0)
+        return os.waitpid(pid, 0)[1]
     except ChildProcessError:
-        pass
-    os._exit(124)
+        return None
+
+def on_term(signum, frame):
+    terminate_group()
+    sys.exit(128 + signum)
+
+def on_alarm(signum, frame):
+    terminate_group()
+    sys.exit(124)
 
 signal.signal(signal.SIGALRM, on_alarm)
+signal.signal(signal.SIGINT, on_term)
+signal.signal(signal.SIGTERM, on_term)
 signal.setitimer(signal.ITIMER_REAL, seconds)
-_, wait_status = os.waitpid(pid, 0)
-signal.setitimer(signal.ITIMER_REAL, 0)
+try:
+    wait_status = None
+    while wait_status is None:
+        try:
+            _, wait_status = os.waitpid(pid, 0)
+        except InterruptedError:
+            continue
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    if wait_status is None:
+        wait_status = terminate_group()
+if wait_status is None:
+    sys.exit(1)
 if os.WIFEXITED(wait_status):
     status = os.WEXITSTATUS(wait_status)
 else:
     status = 128 + os.WTERMSIG(wait_status)
 sys.exit(status)
 PY
+
+# Interrupting the watchdog parent must reclaim its detached probe group.
+interrupted_watchdog_probe() {
+    local probe_pid_file="$TMP/interrupted-probe.pid"
+    local output="$TMP/interrupted-watchdog.out"
+    local probe_pid
+    "$PYTHON" "$TMP/watchdog.py" "$WATCHDOG_SECONDS" "$TMP/interrupted-probe.sh" > "$output" 2>&1 &
+    local watchdog_pid=$!
+    for ((attempt = 0; attempt < 500; attempt++)); do
+        if [[ -s "$probe_pid_file" ]]; then
+            break
+        fi
+        sleep 0.01
+    done
+    probe_pid=$(<"$probe_pid_file")
+    kill -INT "$watchdog_pid"
+    wait "$watchdog_pid" || true
+    if kill -0 "$probe_pid" 2>/dev/null; then
+        printf 'watchdog interruption left probe %s alive\n' "$probe_pid" >&2
+        return 1
+    fi
+}
+
+cat > "$TMP/interrupted-probe.sh" <<EOF
+#!/bin/sh
+printf '%s\\n' "\$\$" > '$TMP/interrupted-probe.pid'
+exec /bin/sleep 30
+EOF
+chmod 755 "$TMP/interrupted-probe.sh"
+interrupted_watchdog_probe
+
+# The ordinary deadline still reports the watchdog's stable timeout status.
+set +e
+"$PYTHON" "$TMP/watchdog.py" 0.1 /bin/sleep 30
+watchdog_rc=$?
+set -e
+if ((watchdog_rc != 124)); then
+    printf 'watchdog timeout returned %s instead of 124\n' "$watchdog_rc" >&2
+    exit 1
+fi
 
 quote_posix() {
     local value=$1

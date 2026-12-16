@@ -461,7 +461,11 @@ fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     if metadata.mode() & 0o022 != 0 {
         return Err("group or other writable".to_owned());
     }
-    if metadata.uid() != 0 && metadata.uid() != uid {
+    validate_owner(metadata.uid(), uid)
+}
+
+fn validate_owner(owner: u32, caller: u32) -> Result<(), String> {
+    if owner != 0 && owner != caller {
         return Err("foreign owner".to_owned());
     }
     Ok(())
@@ -521,12 +525,40 @@ mod tests {
             let result = trusted_file(&executable, current_uid());
             if mode == 0o755 {
                 assert!(result.is_ok(), "{result:?}");
-                assert!(trusted_file(&executable, current_uid() + 1)
-                    .expect_err("wrong owner")
-                    .contains("foreign owner"));
+                if current_uid() != 0 {
+                    assert!(trusted_file(&executable, current_uid() + 1)
+                        .expect_err("wrong owner")
+                        .contains("foreign owner"));
+                }
             } else {
                 assert!(result.expect_err("writable file").contains("group or other writable"));
             }
+        }
+    }
+
+    #[test]
+    fn ownership_predicate_accepts_root_and_rejects_foreign_nonroot() {
+        assert!(validate_owner(0, 1001).is_ok(), "root owner is trusted");
+        assert!(validate_owner(1001, 1001).is_ok(), "equal nonroot owner is trusted");
+        assert!(validate_owner(1001, 1002).expect_err("unequal nonroot owner").contains("foreign owner"));
+    }
+
+    #[test]
+    fn trusted_file_ownership_is_independent_of_the_runner() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().expect("temporary directory");
+        let executable = root.path().join("executable");
+        fs::write(&executable, b"exit 0\n").expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("set mode");
+        let owner = fs::metadata(&executable).expect("metadata").uid();
+        assert!(trusted_file(&executable, owner).is_ok(), "same owner is trusted");
+        if owner == 0 {
+            assert!(trusted_file(&executable, 1001).is_ok(), "root-owned executable is trusted");
+        } else {
+            assert!(trusted_file(&executable, 1001)
+                .expect_err("unequal nonroot owner")
+                .contains("foreign owner"));
         }
     }
 
