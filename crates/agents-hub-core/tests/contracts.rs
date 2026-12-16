@@ -396,14 +396,14 @@ fn pure_reasoning_validates_consent_and_single_object_prompt() {
     );
 }
 
-#[test]
-fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
+#[tokio::test]
+async fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
     let policy = DenyAll::policy();
     let request = PermissionRequest {
-        tool: "fixture",
-        summary: "fixture request",
+        tool: "fixture".to_owned(),
+        summary: "fixture request".to_owned(),
     };
-    assert_eq!(policy(&request), PermissionDecision::Deny);
+    assert_eq!(policy(request.clone()).wait().await, PermissionDecision::Deny);
     let session = AgenticSession::new(policy.clone(), Vec::new()).expect("empty MCP list");
     assert_eq!(
         *session.bounds(),
@@ -414,7 +414,7 @@ fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
         }
     );
     assert!(session.mcp_servers().is_empty());
-    assert_eq!(session.policy()(&request), PermissionDecision::Deny);
+    assert_eq!(session.policy()(request).wait().await, PermissionDecision::Deny);
     assert_eq!(
         AgenticSession::required_capabilities(),
         Capabilities {

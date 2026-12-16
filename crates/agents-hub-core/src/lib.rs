@@ -11,7 +11,7 @@ pub mod supervise;
 pub use capability::Capabilities;
 pub use contracts::{
     AgenticSession, Attestation, DenyAll, Destination, Driver, DriverId, FrameSink, McpServer,
-    McpTransport, OneShotTask, PermissionDecision, PermissionPolicy, PermissionRequest,
+    McpTransport, OneShotTask, PermissionDecision, PermissionPolicy, PermissionPolicyCall, PermissionRequest,
     ProbeReport, PureReasoning, Sdk, Session, SessionBounds, SessionOptions, SessionSeal,
     StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
 };

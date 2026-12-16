@@ -293,9 +293,9 @@ async fn permission_policy_controls_approval_answer() {
         let _env = FixtureEnv::set(&fixture, "permission");
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
-        let policy = Arc::new(move |request: &PermissionRequest<'_>| {
+        let policy = Arc::new(move |request: PermissionRequest| {
             assert_eq!(request.tool, "commandExecution");
-            decision
+            agents_hub_core::PermissionPolicyCall::resolved(decision)
         });
         let session = fixture.open(&registry, &runtime, Some(policy)).await;
         let recorder = Recorder::default();

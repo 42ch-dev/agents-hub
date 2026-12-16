@@ -145,7 +145,7 @@ fn map_update(update: &SessionUpdate) -> Option<TurnFrame> {
     }
 }
 
-fn permission_response(
+async fn permission_response(
     request: &RequestPermissionRequest,
     policy: &PermissionPolicy,
 ) -> RequestPermissionResponse {
@@ -157,7 +157,7 @@ fn permission_response(
         .or(request.tool_call.fields.title.as_deref())
         .unwrap_or("");
     let summary = request.tool_call.fields.title.as_deref().unwrap_or("");
-    let decision = policy(&PermissionRequest { tool, summary });
+    let decision = policy(PermissionRequest { tool: tool.to_owned(), summary: summary.to_owned() }).wait().await;
     match decision {
         PermissionDecision::AllowOnce => {
             let option = request
@@ -298,7 +298,7 @@ impl AcpDriver {
             )
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _cx| {
-                    responder.respond(permission_response(&request, &policy))
+                    responder.respond(permission_response(&request, &policy).await)
                 },
                 on_receive_request!(),
             );
@@ -409,7 +409,7 @@ impl Driver for AcpDriver {
             )
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _cx| {
-                    responder.respond(permission_response(&request, &policy))
+                    responder.respond(permission_response(&request, &policy).await)
                 },
                 on_receive_request!(),
             );
@@ -589,15 +589,8 @@ impl Session for AcpSession {
         Ok(())
     }
 
-    async fn close(&self) -> Result<(), Refused> {
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
         self.closed.store(true, Ordering::SeqCst);
-        let tree = self.process.lock().expect("process lock").take();
-        if let Some(tree) = tree {
-            let _ = tree.reclaim(shutdown_request()).await;
-        }
-        if let Some(handle) = self.connection_task.lock().expect("task lock").take() {
-            handle.abort();
-        }
-        Ok(())
+        Ok(self.reclaim(shutdown_request()).await)
     }
 }

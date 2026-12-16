@@ -316,9 +316,9 @@ impl Session for CodexSession {
         Ok(())
     }
 
-    async fn close(&self) -> Result<(), Refused> {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return Ok(());
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
         }
         self.close_notify.notify_waiters();
         let _turning = tokio::time::timeout(Duration::from_secs(2), self.turning.lock())
@@ -347,7 +347,8 @@ impl Session for CodexSession {
             },
         });
         *self.close_proof.lock().await = Some(proof.clone());
-        ensure_reclaimed(proof)
+        ensure_reclaimed(proof.clone())?;
+        Ok(proof)
     }
 }
 
@@ -364,7 +365,7 @@ async fn respond_request(
     request: ServerRequest,
     policy: &PermissionPolicy,
 ) -> Result<(), Refused> {
-    let decision = permission_decision(&request, policy);
+    let decision = permission_decision(&request, policy).await;
     match request {
         ServerRequest::CmdExecApproval(_) => {
             let response = if decision == PermissionDecision::AllowOnce {
@@ -438,7 +439,7 @@ async fn respond_request(
     }
 }
 
-fn permission_decision(request: &ServerRequest, policy: &PermissionPolicy) -> PermissionDecision {
+async fn permission_decision(request: &ServerRequest, policy: &PermissionPolicy) -> PermissionDecision {
     let exec_summary;
     let (tool, summary) = match request {
         ServerRequest::CmdExecApproval(params) => (
@@ -453,7 +454,7 @@ fn permission_decision(request: &ServerRequest, policy: &PermissionPolicy) -> Pe
         }
         _ => return PermissionDecision::Deny,
     };
-    policy(&PermissionRequest { tool, summary })
+    policy(PermissionRequest { tool: tool.to_owned(), summary: summary.to_owned() }).wait().await
 }
 
 async fn stream_turn(

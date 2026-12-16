@@ -1,12 +1,304 @@
 //! Opaque runtime, capability and refusal values for Native Shell.
 
-use agents_hub_core::{Capabilities, Refusal};
-use nsh_core::element::{JsError, JsObject, PropEnum, Registry, class, native_module};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agents_hub_core::discovery::{Discovery, Discovered, ProbeEnv};
+use agents_hub_core::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, Supervisor, TreeExit,
+};
+use agents_hub_core::{
+    Capabilities, Destination, Driver, DriverId, FrameSink, PermissionDecision, PermissionPolicy,
+    PermissionRequest, ProbeReport, PureReasoning, Refusal, Refused, RuntimeRegistry,
+    Session as DriverSession, SessionHandle, SessionOptions, StopReason, Transport, TurnFrame,
+    TurnOutcome, TurnRequest,
+};
+use async_trait::async_trait;
+use nsh_core::element::{
+    Callback, Instance, JsError, JsObject, PropEnum, Registry, class, native_module,
+};
+use nsh_core::fake::Fake;
+use serde_json::{Value, json};
+mod callback;
 
 /// The native set imported as `agents-hub`.
 #[native_module("agents-hub")]
 fn native(registry: &mut Registry) {
     registry.class::<AgentsHub>();
+    registry.class::<Session>();
+    #[cfg(feature = "fixture")]
+    registry.fake("agents-hub", Arc::new(fixture::HubFake));
+}
+
+#[derive(Clone)]
+struct Backend {
+    registry: RuntimeRegistry,
+    runtimes: Arc<Mutex<BTreeMap<String, Transport>>>,
+    drivers: Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>,
+}
+
+impl Backend {
+    fn new() -> Self {
+        Self {
+            registry: RuntimeRegistry::new(),
+            runtimes: Arc::new(Mutex::new(BTreeMap::new())),
+            drivers: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn driver(&self, transport: &Transport) -> Result<Arc<dyn Driver>, Refused> {
+        let drivers = self.drivers.lock().expect("driver registry poisoned");
+        drivers.iter().find(|(candidate, _)| candidate == transport).map(|(_, driver)| driver.clone()).ok_or(Refusal::Unsupported.into())
+    }
+
+    fn add_driver(&self, driver: Arc<dyn Driver>) {
+        self.drivers.lock().expect("driver registry poisoned").push((driver.transport(), driver));
+    }
+
+    fn runtime_handle(&self, token: &str) -> Result<agents_hub_core::RuntimeHandle, Refused> {
+        self.registry.list().into_iter().find(|handle| handle.as_str() == token).ok_or(Refusal::UnknownRuntime.into())
+    }
+
+    fn runtime_transport(&self, token: &str) -> Result<Transport, Refused> {
+        self.runtimes
+            .lock()
+            .expect("runtime registry poisoned")
+            .get(token)
+            .cloned()
+            .ok_or(Refusal::UnknownRuntime.into())
+    }
+
+    fn register(&self, token: String, transport: Transport) {
+        self.runtimes
+            .lock()
+            .expect("runtime registry poisoned")
+            .insert(token, transport);
+    }
+}
+
+static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLock::new(|| {
+    let backend = Backend::new();
+    #[cfg(feature = "acp")]
+    backend.add_driver(Arc::new(agents_hub_acp::AcpDriver::new()));
+    #[cfg(feature = "codex")]
+    backend.add_driver(Arc::new(agents_hub_native::CodexDriver));
+    Mutex::new(Some(backend))
+});
+
+fn backend() -> Result<Backend, Refused> {
+    BACKEND
+        .lock()
+        .expect("backend registry poisoned")
+        .clone()
+        .ok_or(Refusal::HandleClosed.into())
+}
+
+/// Options accepted by the asynchronous factory.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct OpenOptions {
+    /// Isolated working location for harness sessions.
+    pub cwd: Option<String>,
+}
+
+/// Opaque discovery facts; host runtime details stay in the kernel.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct DiscoveryView {
+    /// Verified runtime handles.
+    pub runtimes: Vec<RuntimeView>,
+    /// Entry identifiers that were not installed.
+    pub not_installed: Vec<String>,
+    /// Entry identifiers whose runtime probe failed.
+    pub probe_failed: Vec<String>,
+    /// Entry identifiers whose runtime failed trust checks.
+    pub untrusted: Vec<String>,
+}
+
+/// Negotiated handshake facts without host runtime details.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct ProbeView {
+    /// Runtime that completed the handshake.
+    pub runtime: RuntimeView,
+    /// Driver identifier.
+    pub driver: String,
+    /// Declared capabilities intersected with observations.
+    pub negotiated: CapabilityView,
+    /// Handshake duration in milliseconds.
+    pub handshake_ms: f64,
+}
+
+/// Consent-bound destination supplied by the consumer.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct DestinationView {
+    /// Provider identifier.
+    pub provider: String,
+    /// Pinned model identifier.
+    pub model_id: String,
+    /// API protocol identifier.
+    pub api: String,
+    /// Upstream base URL.
+    pub base_url: String,
+}
+
+/// Tool permission details; tool inputs contain no host details.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct PermissionRequestView {
+    /// Tool name.
+    pub tool: String,
+    /// Human-readable request summary.
+    pub summary: String,
+}
+
+/// The consumer's answer to one tool permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct PermissionDecisionView {
+    /// Whether this request is allowed.
+    pub allow: bool,
+}
+
+impl From<PermissionDecisionView> for PermissionDecision {
+    fn from(decision: PermissionDecisionView) -> Self {
+        if decision.allow { Self::AllowOnce } else { Self::Deny }
+    }
+}
+
+/// Exact session contract selector.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct ContractView {
+    /// Requested profile.
+    pub profile: String,
+    /// Optional tool permission policy for agentic sessions.
+    pub policy: Option<callback::PolicyCallback<PermissionRequestView, PermissionDecisionView>>,
+}
+
+/// Exact turn request union.
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct TurnRequestView {
+    /// Requested profile.
+    pub profile: String,
+    /// Consent destination for a sealed turn.
+    pub consent: Option<DestinationView>,
+    /// Prompt sent to the harness.
+    pub prompt: String,
+    /// Consumer output schema for a sealed turn.
+    pub output_schema: Option<Value>,
+}
+
+/// One streamed text frame with its acknowledgement sequence.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct FrameView {
+    /// Monotonic per-turn sequence number.
+    pub seq: u64,
+    /// Incremental text.
+    pub delta: String,
+}
+
+/// Stable final stop information.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct StopView {
+    /// Stop reason variant name.
+    pub reason: String,
+    /// Refusal code when the turn stopped on a refusal.
+    pub code: Option<RefusalCode>,
+}
+
+/// Exactly one final turn outcome.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct TurnOutcomeView {
+    /// Stable stop information.
+    pub stop: StopView,
+}
+
+impl From<TurnOutcome> for TurnOutcomeView {
+    fn from(outcome: TurnOutcome) -> Self {
+        let (reason, code) = match outcome.stop {
+            StopReason::EndTurn => ("end_turn", None),
+            StopReason::MaxTurns => ("max_turns", None),
+            StopReason::Cancelled => ("cancelled", None),
+            StopReason::Refused(refusal) => ("refused", RefusalCode::from_refusal(refusal)),
+        };
+        Self { stop: StopView { reason: reason.to_owned(), code } }
+    }
+}
+
+/// Reclaim facts without process names or identities.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct ReclaimProofView {
+    /// Why reclaim was requested.
+    pub reason: String,
+    /// Separate leader-exit observation.
+    pub leader_exit: String,
+    /// Separate tree-exit observation.
+    pub tree_exit: String,
+    /// Number of surviving descendants.
+    pub survivors: usize,
+    /// Abort observation.
+    pub abort: String,
+    /// Cleanup observation.
+    pub cleanup: String,
+    /// Whether reclaim escalated to SIGKILL.
+    pub escalated_to_kill: bool,
+    /// Evidence class.
+    pub class: String,
+}
+
+impl From<ReclaimProof> for ReclaimProofView {
+    fn from(proof: ReclaimProof) -> Self {
+        let class = match proof.class() {
+            agents_hub_core::supervise::ReclaimClass::Reclaimed => "reclaimed",
+            agents_hub_core::supervise::ReclaimClass::Cancelled => "cancelled",
+            agents_hub_core::supervise::ReclaimClass::Timeout => "timeout",
+            agents_hub_core::supervise::ReclaimClass::DescendantsAlive => "descendants_alive",
+            agents_hub_core::supervise::ReclaimClass::Unverified => "unverified",
+        };
+        let (tree_exit, survivors) = match &proof.tree_exit {
+            TreeExit::Gone => ("gone", 0),
+            TreeExit::ZombiesOnly => ("zombies_only", 0),
+            TreeExit::Alive { survivors } => ("alive", survivors.len()),
+            TreeExit::Unverified => ("unverified", 0),
+        };
+        let (cleanup, escalated_to_kill) = match proof.cleanup {
+            Cleanup::Done { escalated_to_kill } => ("done", escalated_to_kill),
+            Cleanup::Failed { .. } => ("failed", false),
+            Cleanup::Skipped => ("skipped", false),
+        };
+        Self {
+            reason: match proof.reason {
+                ReclaimReason::Shutdown => "shutdown",
+                ReclaimReason::Cancelled => "cancelled",
+                ReclaimReason::Timeout => "timeout",
+            }.to_owned(),
+            leader_exit: match proof.leader_exit {
+                LeaderExit::NotObserved => "not_observed",
+                LeaderExit::Exited => "exited",
+                LeaderExit::Gone => "gone",
+            }.to_owned(),
+            tree_exit: tree_exit.to_owned(),
+            survivors,
+            abort: match proof.abort {
+                AbortObservation::NotRequested => "not_requested",
+                AbortObservation::Requested => "requested",
+                AbortObservation::Observed => "observed",
+            }.to_owned(),
+            cleanup: cleanup.to_owned(),
+            escalated_to_kill,
+            class: class.to_owned(),
+        }
+    }
 }
 
 /// A stable refusal code exposed as a string literal.
@@ -18,7 +310,7 @@ pub enum RefusalCode {
     /// Runtime probing failed.
     #[prop(rename = "PROBE_FAILED")]
     ProbeFailed,
-    /// The executable is not trusted.
+    /// The runtime file is not trusted.
     #[prop(rename = "UNTRUSTED_FILE")]
     UntrustedFile,
     /// The runtime handle is unknown.
@@ -187,6 +479,8 @@ impl From<Capabilities> for CapabilityView {
 pub struct RuntimeView {
     /// The opaque runtime token.
     pub handle: String,
+    /// Opaque manifest entry identifier.
+    pub entry: String,
 }
 
 /// A stable refusal code with caller-facing detail.
@@ -232,15 +526,171 @@ pub fn parse_runtime(token: String) -> Option<RuntimeView> {
         && hex
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-        .then(|| RuntimeView { handle: token })
+        .then(|| RuntimeView { handle: token, entry: String::new() })
+}
+
+/// Opaque live session with streaming and cancellation.
+#[class]
+pub struct Session {
+    session: Arc<dyn DriverSession>,
+    #[cfg(feature = "fixture")]
+    scripted: Option<Arc<ScriptedTurn>>,
+}
+
+#[cfg(feature = "fixture")]
+struct ScriptedTurn {
+    policy: Option<Callback<PermissionRequestView, PermissionDecisionView>>,
+}
+
+#[class]
+impl Session {
+    fn new(session: Box<dyn DriverSession>) -> Self {
+        Self { session: Arc::from(session), #[cfg(feature = "fixture")] scripted: None }
+    }
+
+    #[cfg(feature = "fixture")]
+    fn scripted(session: Box<dyn DriverSession>, policy: Option<Callback<PermissionRequestView, PermissionDecisionView>>) -> Self {
+        Self { session: Arc::from(session), scripted: Some(Arc::new(ScriptedTurn { policy })) }
+    }
+
+    /// Streams one turn, posting each frame before resolving the outcome.
+    ///
+    /// # Errors
+    /// Returns a deterministic refusal or a disposal type error.
+    pub async fn turn(
+        this: Instance<Self>,
+        request: TurnRequestView,
+        #[args(on_frame)] on_frame: Callback<FrameView, ()>,
+    ) -> Result<TurnOutcomeView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("Session is disposed".to_owned()));
+        }
+        let request = match request.profile.as_str() {
+            "agentic" if request.consent.is_none() && request.output_schema.is_none() => {
+                TurnRequest::Agentic { prompt: request.prompt }
+            }
+            "pure_reasoning" => {
+                let consent = request.consent.ok_or_else(|| {
+                    refusal_to_js_error(Refused::from(Refusal::ConsentMissing))
+                })?;
+                TurnRequest::PureReasoning(
+                    PureReasoning::new(
+                        Destination {
+                            provider: consent.provider,
+                            model_id: consent.model_id,
+                            api: consent.api,
+                            base_url: consent.base_url,
+                        },
+                        request.prompt,
+                        request.output_schema.unwrap_or(Value::Null),
+                    )
+                    .map_err(refusal_to_js_error)?,
+                )
+            }
+            _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
+        };
+        #[cfg(feature = "fixture")]
+        if let Some(scripted) = this.with(|value| value.scripted.clone()).filter(|_| matches!(request, TurnRequest::Agentic { .. })) {
+            let reason = if let Some(policy) = &scripted.policy {
+                let decision = policy.call_async(PermissionRequestView {
+                    tool: "fixture".to_owned(),
+                    summary: "fixture permission".to_owned(),
+                }).await.map_err(|message| refusal_to_js_error(Refused {
+                    code: Refusal::Internal,
+                    message,
+                    source: None,
+                }))?;
+                if decision.allow { "end_turn" } else { "cancelled" }
+            } else {
+                "cancelled"
+            };
+            return Ok(TurnOutcomeView { stop: StopView { reason: reason.to_owned(), code: None } });
+        }
+        let session = this.with(|value| value.session.clone());
+        if let TurnRequest::PureReasoning(pure) = &request {
+            session.attest().await.map_err(refusal_to_js_error)?
+                .check_prelude(&pure.destination).map_err(refusal_to_js_error)?;
+        }
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let sink = JsFrameSink { sender, sequence: AtomicU64::new(0) };
+        let turn = session.turn(request, &sink);
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                result = &mut turn => return result.map(TurnOutcomeView::from).map_err(refusal_to_js_error),
+                frame = receiver.recv() => {
+                    let Some(TurnFrame::Text { delta }) = frame else {
+                        return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
+                    };
+                    on_frame.post(FrameView {
+                        seq: sink.sequence.fetch_add(1, Ordering::Relaxed),
+                        delta,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Requests cancellation and waits for the active turn to settle.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic cancellation refusal.
+    pub async fn cancel(this: Instance<Self>) -> Result<(), JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("Session is disposed".to_owned()));
+        }
+        this.with(|value| value.session.clone()).cancel().await.map_err(refusal_to_js_error)
+    }
+
+    /// Reclaims the session and returns the driver's real proof.
+    ///
+    /// # Errors
+    /// Returns a deterministic refusal when reclaim cannot be proven.
+    pub async fn close(this: Instance<Self>) -> Result<ReclaimProofView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("Session is disposed".to_owned()));
+        }
+        let session = this.with(|value| value.session.clone());
+        session.close().await.map(ReclaimProofView::from).map_err(refusal_to_js_error)
+    }
+}
+
+struct JsFrameSink {
+    sender: tokio::sync::mpsc::UnboundedSender<TurnFrame>,
+    sequence: AtomicU64,
+}
+
+impl FrameSink for JsFrameSink {
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        let TurnFrame::Text { .. } = frame else {
+            return Err(Refusal::Unsupported.into());
+        };
+        self.sender.send(frame).map_err(|_| Refusal::Cancelled.into())
+    }
 }
 
 /// The static boundary for opaque kernel values.
 #[class]
-pub struct AgentsHub;
+pub struct AgentsHub {
+    backend: Backend,
+    cwd: PathBuf,
+    acked: Mutex<BTreeMap<u64, Instant>>,
+}
 
 #[class]
 impl AgentsHub {
+    /// Opens the asynchronous hub boundary.
+    ///
+    /// # Errors
+    /// Returns a refusal when the backend registry is closed.
+    pub async fn open(options: Option<OpenOptions>) -> Result<Self, JsError> {
+        let cwd = options.and_then(|options| options.cwd).map_or_else(std::env::temp_dir, PathBuf::from);
+        Ok(Self {
+            backend: backend().map_err(refusal_to_js_error)?,
+            cwd,
+            acked: Mutex::new(BTreeMap::new()),
+        })
+    }
     /// Returns every stable refusal code in wire order.
     #[must_use]
     pub fn refusal_codes() -> Vec<RefusalCode> {
@@ -271,5 +721,414 @@ impl AgentsHub {
     #[overload(fn(error: serde_json::Value) -> Option<RefusalView>)]
     pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
         crate::parse_refusal(error)
+    }
+
+    /// Discovers verified runtime handles without exposing host details.
+    ///
+    /// # Errors
+    /// Returns a refusal when the built-in manifest cannot be read.
+    pub async fn discover(this: Instance<Self>) -> Result<DiscoveryView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let backend = this.with(|value| value.backend.clone());
+        let manifest = Discovery::builtin_manifest().map_err(|error| Refused {
+            code: Refusal::Internal,
+            message: error.to_string(),
+            source: None,
+        }).map_err(refusal_to_js_error)?;
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+        let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
+        let env = ProbeEnv { shell: PathBuf::from(shell), home, uid: current_uid(), deadline: Duration::from_secs(5) };
+        let report = Discovery::run(&manifest, &env, &Supervisor::new(), &backend.registry).await;
+        let mut view = DiscoveryView { runtimes: Vec::new(), not_installed: Vec::new(), probe_failed: Vec::new(), untrusted: Vec::new() };
+        let entries: BTreeMap<String, Option<Transport>> = manifest.entries.iter().map(|entry| (entry.id.clone(), entry.transport.clone())).collect();
+        for (entry_id, discovered) in report.candidates {
+            match discovered {
+                Discovered::Verified(handle) => {
+                    let transport = entries.get(&entry_id).cloned().flatten().ok_or_else(|| {
+                        refusal_to_js_error(Refused::from(Refusal::Unsupported))
+                    })?;
+                    let token = handle.as_str().to_owned();
+                    backend.register(token.clone(), transport);
+                    view.runtimes.push(RuntimeView { handle: token, entry: entry_id });
+                }
+                Discovered::NotInstalled => view.not_installed.push(entry_id),
+                Discovered::ProbeFailed(_) => view.probe_failed.push(entry_id),
+                Discovered::UntrustedFile(_) => view.untrusted.push(entry_id),
+            }
+        }
+        #[cfg(feature = "fixture")]
+        {
+            let executable = std::env::current_exe().map_err(|error| Refused { code: Refusal::Internal, message: error.to_string(), source: None }).map_err(refusal_to_js_error)?;
+            let transport = Transport::Rpc { protocol: "agents-hub-fixture".to_owned(), args: Vec::new() };
+            let verified = agents_hub_core::VerifiedRuntime::verify(
+                "fixture-scripted".to_owned(),
+                transport.clone(),
+                &executable,
+                Vec::new(),
+            ).map_err(refusal_to_js_error)?;
+            let handle = backend.registry.issue(verified);
+            let token = handle.as_str().to_owned();
+            backend.register(token.clone(), transport);
+            view.runtimes.push(RuntimeView { handle: token, entry: "fixture-scripted".to_owned() });
+        }
+        Ok(view)
+    }
+
+    /// Returns a runtime driver's declared capabilities.
+    ///
+    /// # Errors
+    /// Returns a refusal for an unknown runtime or unavailable driver.
+    pub fn capabilities(this: Instance<Self>, runtime: RuntimeView) -> Result<CapabilityView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let backend = this.with(|value| value.backend.clone());
+        let transport = backend.runtime_transport(&runtime.handle).map_err(refusal_to_js_error)?;
+        Ok(backend.driver(&transport).map_err(refusal_to_js_error)?.declared().into())
+    }
+
+    /// Performs a handshake without sending a model prompt.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic probe refusal.
+    pub async fn probe(this: Instance<Self>, runtime: RuntimeView) -> Result<ProbeView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let backend = this.with(|value| value.backend.clone());
+        let transport = backend.runtime_transport(&runtime.handle).map_err(refusal_to_js_error)?;
+        let driver = backend.driver(&transport).map_err(refusal_to_js_error)?;
+        let handle = backend.runtime_handle(&runtime.handle).map_err(refusal_to_js_error)?;
+        let report = driver.probe(&handle, &backend.registry).await.map_err(refusal_to_js_error)?;
+        Ok(ProbeView {
+            runtime: RuntimeView { handle: report.runtime.as_str().to_owned(), entry: String::new() },
+            driver: format!("{:?}", report.driver).to_ascii_lowercase(),
+            negotiated: report.negotiated.into(),
+            handshake_ms: report.handshake.as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Opens an opaque session after checking the exact contract.
+    ///
+    /// # Errors
+    /// Returns `UNSUPPORTED` when declared capabilities do not cover the contract.
+    pub async fn open_session(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+        contract: ContractView,
+    ) -> Result<Session, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let (backend, cwd) = this.with(|value| (value.backend.clone(), value.cwd.clone()));
+        let runtime = backend.runtime_handle(&runtime.handle).map_err(refusal_to_js_error)?;
+        let transport = backend.runtime_transport(runtime.as_str()).map_err(refusal_to_js_error)?;
+        let driver = backend.driver(&transport).map_err(refusal_to_js_error)?;
+        let required = match contract.profile.as_str() {
+            "pure_reasoning" if contract.policy.is_none() => PureReasoning::required_capabilities(),
+            "agentic" => agents_hub_core::AgenticSession::required_capabilities(),
+            _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
+        };
+        let declared = driver.declared();
+        let missing = [
+            (required.streaming, declared.streaming, "streaming"),
+            (required.cancel, declared.cancel, "cancel"),
+            (required.zero_tool_seal, declared.zero_tool_seal, "zero_tool_seal"),
+            (required.destination_attestation, declared.destination_attestation, "destination_attestation"),
+            (required.permission_policy, declared.permission_policy, "permission_policy"),
+        ];
+        if let Some((_, _, name)) = missing.into_iter().find(|(required, actual, _)| *required && !actual) {
+            return Err(refusal_to_js_error(Refused {
+                code: Refusal::Unsupported,
+                message: format!("driver does not support {name}"),
+                source: None,
+            }));
+        }
+        #[cfg(feature = "fixture")]
+        let scripted = matches!(&transport, Transport::Rpc { protocol, .. } if protocol == "agents-hub-fixture");
+        #[cfg(not(feature = "fixture"))]
+        let scripted = false;
+        if contract.policy.is_some() && !scripted {
+            return Err(refusal_to_js_error(Refused {
+                code: Refusal::Unsupported,
+                message: "nsh-core 0.9 lacks a public engine-thread scheduler for non-Send callbacks".to_owned(),
+                source: None,
+            }));
+        }
+        let session = driver.open(&runtime, &backend.registry, SessionOptions {
+            policy: agents_hub_core::DenyAll::policy(),
+            cwd,
+        }).await.map_err(refusal_to_js_error)?;
+        #[cfg(feature = "fixture")]
+        if scripted {
+            return Ok(Session::scripted(session, contract.policy.map(|policy| policy.into_callback())));
+        }
+        Ok(Session::new(session))
+    }
+
+    /// Synchronously records the JavaScript acknowledgement clock reading.
+    pub fn ack(this: Instance<Self>, seq: u64) {
+        if this.is_disposed() { return; }
+        this.with(|value| {
+            value.acked.lock().expect("ack clock poisoned").insert(seq, Instant::now());
+        });
+        #[cfg(feature = "fixture")]
+        fixture::acknowledge(seq);
+    }
+
+    /// Releases this hub boundary.
+    ///
+    /// # Errors
+    /// Returns a disposal type error on reuse.
+    pub async fn close(this: Instance<Self>) -> Result<(), JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        this.dispose();
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    // SAFETY: getuid takes no arguments and has no memory-safety preconditions.
+    unsafe { unsafe extern "C" { fn getuid() -> u32; } getuid() }
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> u32 { 0 }
+
+#[cfg(feature = "fixture")]
+mod fixture {
+    use super::*;
+    use agents_hub_core::{Attestation, SessionSeal};
+    use tokio::sync::Notify;
+
+    #[derive(Debug, Clone)]
+    enum Plan {
+        Stream { frames: usize, bytes: usize, interval: Duration },
+        Hang,
+        Permission,
+        Attest(AttestField),
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum AttestField { Ok, State, SystemPrompt, Tools, History, Model, List, Destination, Upstream }
+
+    struct State {
+        plan: Mutex<Option<Plan>>,
+        prompt_count: AtomicU64,
+        cancel_count: AtomicU64,
+        stream_samples: Mutex<Vec<(Instant, u64)>>,
+        acked: Mutex<BTreeMap<u64, Instant>>,
+        cancel_latency: Mutex<Vec<f64>>,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            Self {
+                plan: Mutex::new(None),
+                prompt_count: AtomicU64::new(0),
+                cancel_count: AtomicU64::new(0),
+                stream_samples: Mutex::new(Vec::new()),
+                acked: Mutex::new(BTreeMap::new()),
+                cancel_latency: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    static STATE: std::sync::LazyLock<Arc<State>> = std::sync::LazyLock::new(|| Arc::new(State::default()));
+
+    pub(super) struct HubFake;
+
+    impl Fake for HubFake {
+        fn install(&self) {
+            STATE.plan.lock().expect("fixture plan").take();
+            STATE.prompt_count.store(0, Ordering::SeqCst);
+            STATE.cancel_count.store(0, Ordering::SeqCst);
+            STATE.stream_samples.lock().expect("samples").clear();
+            STATE.acked.lock().expect("acks").clear();
+            STATE.cancel_latency.lock().expect("cancel samples").clear();
+            backend().expect("fixture backend").add_driver(Arc::new(ScriptedDriver));
+        }
+
+        fn call(&self, method: &str, args: &[Value]) -> Result<Value, String> {
+            match method {
+                "script" => {
+                    let words: Vec<&str> = args.first().and_then(Value::as_str).ok_or("script plan required")?.split_whitespace().collect();
+                    let plan = match words.as_slice() {
+                        ["stream", frames, bytes, interval] => Plan::Stream {
+                            frames: frames.parse().map_err(|_| "invalid frame count")?,
+                            bytes: bytes.parse().map_err(|_| "invalid byte count")?,
+                            interval: Duration::from_millis(interval.parse().map_err(|_| "invalid interval")?),
+                        },
+                        ["hang"] => Plan::Hang,
+                        ["permission"] => Plan::Permission,
+                        ["attest", field] => Plan::Attest(match *field {
+                            "state" => AttestField::State,
+                            "system_prompt" => AttestField::SystemPrompt,
+                            "tools" => AttestField::Tools,
+                            "history" => AttestField::History,
+                            "model" => AttestField::Model,
+                            "list" => AttestField::List,
+                            "destination" => AttestField::Destination,
+                            "upstream" => AttestField::Upstream,
+                            _ => AttestField::Ok,
+                        }),
+                        _ => return Err("unknown script".to_owned()),
+                    };
+                    *STATE.plan.lock().expect("fixture plan") = Some(plan);
+                    STATE.prompt_count.store(0, Ordering::SeqCst);
+                    STATE.stream_samples.lock().expect("samples").clear();
+                    STATE.acked.lock().expect("acks").clear();
+                    Ok(Value::Null)
+                }
+                "prompt_count" => Ok(json!(STATE.prompt_count.load(Ordering::SeqCst))),
+                "cancel_count" => Ok(json!(STATE.cancel_count.load(Ordering::SeqCst))),
+                "ack" => {
+                    let seq = args.first().and_then(Value::as_u64).ok_or("ack requires seq")?;
+                    STATE.acked.lock().expect("acks").insert(seq, Instant::now());
+                    Ok(Value::Null)
+                }
+                "round" => {
+                    let samples = STATE.stream_samples.lock().expect("samples").clone();
+                    let acks = STATE.acked.lock().expect("acks");
+                    let latencies: Vec<f64> = samples.iter().skip(100).filter_map(|(emitted, seq)| {
+                        acks.get(seq).map(|acked| acked.duration_since(*emitted).as_secs_f64() * 1000.0)
+                    }).collect();
+                    Ok(json!({"done": latencies.len() >= 900, "stream": summarize(&latencies)}))
+                }
+                "latency_report" => {
+                    let samples = STATE.stream_samples.lock().expect("samples");
+                    let acks = STATE.acked.lock().expect("acks");
+                    let latencies: Vec<f64> = samples.iter().skip(100).filter_map(|(emitted, seq)| {
+                        acks.get(seq).map(|acked| acked.duration_since(*emitted).as_secs_f64() * 1000.0)
+                    }).collect();
+                    let cancel = STATE.cancel_latency.lock().expect("cancel samples");
+                    Ok(json!({
+                        "done": latencies.len() >= 900 && cancel.len() >= 200,
+                        "stream": summarize(&latencies),
+                        "cancel": summarize(&cancel),
+                    }))
+                }
+                _ => Err(format!("unknown fake method {method}")),
+            }
+        }
+    }
+
+    pub(super) fn acknowledge(seq: u64) {
+        STATE.acked.lock().expect("acks").insert(seq, Instant::now());
+    }
+
+    fn summarize(samples: &[f64]) -> Value {
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let percentile = |p: f64| sorted.get(((sorted.len() as f64 * p).ceil() as usize).saturating_sub(1)).copied().unwrap_or(0.0);
+        json!({"samples": sorted.len(), "p50": percentile(0.5), "p95": percentile(0.95), "p99": percentile(0.99), "max": sorted.last().copied().unwrap_or(0.0)})
+    }
+
+    struct ScriptedDriver;
+
+    #[async_trait]
+    impl Driver for ScriptedDriver {
+        fn id(&self) -> DriverId { DriverId::Acp }
+        fn transport(&self) -> Transport { Transport::Rpc { protocol: "agents-hub-fixture".to_owned(), args: Vec::new() } }
+        fn declared(&self) -> Capabilities {
+            Capabilities { streaming: true, cancel: true, zero_tool_seal: true, destination_attestation: true, permission_policy: true, ..Capabilities::default() }
+        }
+        async fn probe(&self, runtime: &agents_hub_core::RuntimeHandle, _registry: &RuntimeRegistry) -> Result<ProbeReport, Refused> {
+            Ok(ProbeReport { runtime: runtime.clone(), driver: DriverId::Acp, negotiated: self.declared(), handshake: Duration::ZERO })
+        }
+        async fn open(&self, _runtime: &agents_hub_core::RuntimeHandle, _registry: &RuntimeRegistry, options: SessionOptions) -> Result<Box<dyn DriverSession>, Refused> {
+            Ok(Box::new(ScriptedSession { handle: SessionHandle::mint(), policy: options.policy, cancel: Arc::new(Notify::new()) }))
+        }
+    }
+
+    struct ScriptedSession {
+        handle: SessionHandle,
+        policy: PermissionPolicy,
+        cancel: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl DriverSession for ScriptedSession {
+        fn id(&self) -> SessionHandle { self.handle.clone() }
+        fn capabilities(&self) -> Capabilities { ScriptedDriver.declared() }
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            let field = match STATE.plan.lock().expect("fixture plan").clone() {
+                Some(Plan::Attest(field)) => field,
+                _ => AttestField::Ok,
+            };
+            let consent = Destination { provider: "fixture".to_owned(), model_id: "fixture-model".to_owned(), api: "fixture".to_owned(), base_url: "https://fixture.invalid".to_owned() };
+            let mut attestation = Attestation {
+                session: Some(SessionSeal { system_prompt_len: Some(0), tools_len: Some(0), message_count: Some(0), model: Some(consent.clone()) }),
+                models: Some(vec![consent]),
+            };
+            match field {
+                AttestField::State => attestation.session = None,
+                AttestField::SystemPrompt => attestation.session.as_mut().expect("session").system_prompt_len = None,
+                AttestField::Tools => attestation.session.as_mut().expect("session").tools_len = Some(1),
+                AttestField::History => attestation.session.as_mut().expect("session").message_count = Some(2),
+                AttestField::Model => attestation.session.as_mut().expect("session").model = None,
+                AttestField::List => attestation.models = Some(Vec::new()),
+                AttestField::Destination => {
+                    attestation.session.as_mut().expect("session").model.as_mut().expect("model").model_id = "other".to_owned();
+                    attestation.models.as_mut().expect("models")[0].model_id = "other".to_owned();
+                }
+                AttestField::Upstream => {
+                    attestation.session.as_mut().expect("session").model.as_mut().expect("model").base_url = "https://other.invalid".to_owned();
+                    attestation.models.as_mut().expect("models")[0].base_url = "https://other.invalid".to_owned();
+                }
+                AttestField::Ok => {}
+            }
+            Ok(attestation)
+        }
+        async fn turn(&self, request: TurnRequest, sink: &dyn FrameSink) -> Result<TurnOutcome, Refused> {
+            let plan = STATE.plan.lock().expect("fixture plan").clone().ok_or(Refusal::Internal)?;
+            if matches!(plan, Plan::Hang) {
+                               self.cancel.notified().await;
+                return Ok(TurnOutcome { stop: StopReason::Cancelled, usage: None });
+            }
+            let TurnRequest::PureReasoning(pure) = request else {
+                if matches!(plan, Plan::Permission) {
+                    let decision = (self.policy)(PermissionRequest { tool: "fixture".to_owned(), summary: "fixture permission".to_owned() }).wait().await;
+                    return Ok(TurnOutcome { stop: if decision == PermissionDecision::AllowOnce { StopReason::EndTurn } else { StopReason::Cancelled }, usage: None });
+                }
+                return Err(Refusal::InvalidInput.into());
+            };
+            self.attest().await?.check_prelude(&pure.destination)?;
+            STATE.prompt_count.fetch_add(1, Ordering::SeqCst);
+            if matches!(plan, Plan::Attest(_)) {
+                sink.push(TurnFrame::Text { delta: pure.prompt })?;
+                return Ok(TurnOutcome { stop: StopReason::EndTurn, usage: None });
+            }
+            let Plan::Stream { frames, bytes, interval } = plan else { return Err(Refusal::InvalidInput.into()) };
+            for seq in 0..frames {
+                tokio::time::sleep(interval).await;
+                let emitted = Instant::now();
+                sink.push(TurnFrame::Text { delta: "x".repeat(bytes) })?;
+                STATE.stream_samples.lock().expect("samples").push((emitted, seq as u64));
+            }
+            Ok(TurnOutcome { stop: StopReason::EndTurn, usage: None })
+        }
+        async fn cancel(&self) -> Result<(), Refused> {
+            let started = Instant::now();
+            self.cancel.notify_one();
+            STATE.cancel_count.fetch_add(1, Ordering::SeqCst);
+            STATE.cancel_latency.lock().expect("cancel samples").push(started.elapsed().as_secs_f64() * 1000.0);
+            Ok(())
+        }
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            Ok(ReclaimProof {
+                pgid: None,
+                reason: ReclaimReason::Shutdown,
+                leader_exit: LeaderExit::Gone,
+                tree_exit: TreeExit::Gone,
+                abort: AbortObservation::NotRequested,
+                cleanup: Cleanup::Skipped,
+            })
+        }
     }
 }

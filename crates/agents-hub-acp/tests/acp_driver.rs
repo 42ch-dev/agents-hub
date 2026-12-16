@@ -325,12 +325,12 @@ async fn permission_request_reaches_injected_policy_and_decides_turn() {
     let harness = Harness::new("permission").await;
     let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let seen_by_policy = seen.clone();
-    let policy: PermissionPolicy = Arc::new(move |request: &PermissionRequest<'_>| {
+    let policy: PermissionPolicy = Arc::new(move |request: PermissionRequest| {
         seen_by_policy
             .lock()
             .expect("seen lock")
-            .push((request.tool.to_owned(), request.summary.to_owned()));
-        PermissionDecision::AllowOnce
+            .push((request.tool, request.summary));
+        agents_hub_core::PermissionPolicyCall::resolved(PermissionDecision::AllowOnce)
     });
     let session = harness
         .driver

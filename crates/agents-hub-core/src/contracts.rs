@@ -175,16 +175,46 @@ pub enum PermissionDecision {
 }
 
 /// The tool details presented to the caller's permission policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PermissionRequest<'a> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
     /// Tool identifier supplied by the session.
-    pub tool: &'a str,
+    pub tool: String,
     /// Human-readable summary of the requested tool call.
-    pub summary: &'a str,
+    pub summary: String,
 }
 
 /// A caller-owned policy invoked for every tool permission request.
-pub type PermissionPolicy = Arc<dyn Fn(&PermissionRequest<'_>) -> PermissionDecision + Send + Sync>;
+pub type PermissionPolicy = Arc<dyn Fn(PermissionRequest) -> PermissionPolicyCall + Send + Sync>;
+
+/// A posted permission request whose decision is awaited by a driver.
+#[must_use = "a permission call does nothing unless awaited"]
+pub struct PermissionPolicyCall {
+    immediate: Option<PermissionDecision>,
+    receiver: Option<tokio::sync::oneshot::Receiver<PermissionDecision>>,
+}
+
+impl PermissionPolicyCall {
+    /// Creates an already answered permission call.
+    #[must_use]
+    pub fn resolved(decision: PermissionDecision) -> Self {
+        Self { immediate: Some(decision), receiver: None }
+    }
+
+    /// Returns the sender for an asynchronously answered permission call.
+    #[must_use]
+    pub fn channel() -> (tokio::sync::oneshot::Sender<PermissionDecision>, Self) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        (sender, Self { immediate: None, receiver: Some(receiver) })
+    }
+
+    /// Waits for the decision without blocking either thread.
+    pub async fn wait(self) -> PermissionDecision {
+        if let Some(decision) = self.immediate {
+            return decision;
+        }
+        self.receiver.expect("permission receiver").await.unwrap_or(PermissionDecision::Deny)
+    }
+}
 
 /// The default policy, which denies every permission request.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +224,7 @@ impl DenyAll {
     /// Returns a policy that always denies.
     #[must_use]
     pub fn policy() -> PermissionPolicy {
-        Arc::new(|_| PermissionDecision::Deny)
+        Arc::new(|_| PermissionPolicyCall::resolved(PermissionDecision::Deny))
     }
 }
 
@@ -567,5 +597,5 @@ pub trait Session: Send + Sync {
     /// # Errors
     ///
     /// Returns a deterministic refusal when protocol shutdown fails.
-    async fn close(&self) -> Result<(), Refused>;
+    async fn close(&self) -> Result<super::supervise::ReclaimProof, Refused>;
 }
