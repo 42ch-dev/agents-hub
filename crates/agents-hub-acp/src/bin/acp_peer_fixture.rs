@@ -31,6 +31,7 @@ enum Plan {
     Version { version: u16 },
     Malformed,
     Eof,
+    LoadSession,
 }
 
 fn parse_plan() -> std::result::Result<(Plan, bool), String> {
@@ -81,6 +82,7 @@ fn parse_plan() -> std::result::Result<(Plan, bool), String> {
             },
             "malformed" => Plan::Malformed,
             "eof" => Plan::Eof,
+            "load-session" => Plan::LoadSession,
             "hang" => Plan::Hang {
                 ignore_cancel: false,
             },
@@ -234,7 +236,8 @@ fn handle_prompt(
         | Plan::StallInit
         | Plan::Version { .. }
         | Plan::Malformed
-        | Plan::Eof => {
+        | Plan::Eof
+        | Plan::LoadSession => {
             responder.respond(PromptResponse::new(StopReason::EndTurn))?;
             Ok(())
         }
@@ -348,9 +351,13 @@ async fn run() -> Result<()> {
                         &format!("initialize_version={}", initialize.protocol_version),
                     );
                 }
+                let capabilities = match init_plan {
+                    Plan::LoadSession => AgentCapabilities::new().load_session(true),
+                    _ => AgentCapabilities::new(),
+                };
                 responder.respond(
                     InitializeResponse::new(initialize.protocol_version)
-                        .agent_capabilities(AgentCapabilities::new()),
+                        .agent_capabilities(capabilities),
                 )
             },
             agent_client_protocol::on_receive_request!(),

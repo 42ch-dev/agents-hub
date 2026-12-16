@@ -872,6 +872,29 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
 }
 
 #[tokio::test]
+async fn advertised_load_session_does_not_grant_undeclared_resume() {
+    let harness = Harness::new("load-session").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open load-session session");
+    let capabilities = session.capabilities();
+    assert!(capabilities.streaming);
+    assert!(capabilities.cancel);
+    assert!(capabilities.permission_policy);
+    assert!(!capabilities.zero_tool_seal);
+    assert!(!capabilities.destination_attestation);
+    assert!(!capabilities.mcp_injection);
+    assert!(!capabilities.resume);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     let _guard = fixture_lock();
     let root = tempfile::tempdir().expect("temp root");
