@@ -9,23 +9,31 @@ use agents_hub_core::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
     TreeGuard,
 };
+#[cfg(feature = "codex")]
 use agents_hub_core::{
     Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, OneShotTask,
     PermissionPolicy, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
     SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
     Usage,
 };
+#[cfg(feature = "codex")]
 use async_trait::async_trait;
+#[cfg(feature = "codex")]
 use codex_codes::{
-    AppServerBuilder, AsyncClient, ClientInfo, InitializeParams, Notification, ServerMessage,
-    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStatus, UserInput,
+    AppServerBuilder, AsyncClient, ClientInfo, InitializeParams, ModelListParams, ModelListResponse,
+    Notification, ServerMessage, ThreadStartParams, TurnInterruptParams, TurnStartParams,
+    TurnStatus, UserInput,
 };
+#[cfg(feature = "codex")]
 use serde_json::json;
+#[cfg(feature = "codex")]
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
+#[cfg(feature = "codex")]
 use crate::agentic::respond_request;
 
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
+const HANDSHAKE_REQUEST_BUDGET: Duration = Duration::from_secs(5);
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
@@ -159,24 +167,51 @@ pub(crate) async fn spawn_connected(
 
     let policy = policy.unwrap_or_else(DenyAll::policy);
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
-        client
-            .initialize(&InitializeParams {
+        tokio::time::timeout(
+            HANDSHAKE_REQUEST_BUDGET,
+            client.initialize(&InitializeParams {
                 client_info: ClientInfo {
                     name: "agents-hub".to_owned(),
                     version: env!("CARGO_PKG_VERSION").to_owned(),
                     title: None,
                 },
                 capabilities: None,
-            })
-            .await.map_err(sdk_error)?;
+            }),
+        )
+        .await
+        .map_err(|_| Refused::from(Refusal::Timeout))?
+        .map_err(sdk_error)?;
 
-        let thread = client
-            .thread_start(&ThreadStartParams {
+        tokio::time::timeout(
+            HANDSHAKE_REQUEST_BUDGET,
+            client.request::<_, ModelListResponse>(
+                codex_codes::protocol::methods::MODEL_LIST,
+                &ModelListParams::default(),
+            ),
+        )
+        .await
+        .map_err(|_| Refused::from(Refusal::Timeout))?
+        .map_err(sdk_error)?;
+
+        // A timed-out start may already have created a thread, so never retry it.
+        let thread = tokio::time::timeout(
+            HANDSHAKE_REQUEST_BUDGET,
+            client.thread_start(&ThreadStartParams {
                 cwd: Some(cwd.to_string_lossy().into_owned()),
                 approval_policy: Some(codex_codes::AskForApproval::OnRequest),
                 ..Default::default()
-            })
-            .await.map_err(sdk_error)?;
+            }),
+        )
+        .await
+        .map_err(|_| Refused::from(Refusal::Timeout))?
+        .map_err(sdk_error)?;
+        if thread.thread.id.trim().is_empty() {
+            return Err(Refused {
+                code: Refusal::ProtocolError,
+                message: "Codex thread/start returned an empty thread id".to_owned(),
+                source: None,
+            });
+        }
 
         Ok::<_, Refused>(thread.thread.id)
     })
@@ -207,6 +242,14 @@ impl TestClient {
 
     async fn thread_start(&mut self, params: &ThreadStartParams) -> Result<codex_codes::ThreadStartResponse, codex_codes::Error> {
         self.inner.as_mut().expect("live client").thread_start(params).await
+    }
+
+    async fn request<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, codex_codes::Error> {
+        self.inner.as_mut().expect("live client").request(method, params).await
     }
 }
 
@@ -273,7 +316,12 @@ impl IntoInner for AsyncClient {
 }
 
 fn apply_fixture_environment(command: &mut tokio::process::Command) {
-    for name in ["FIXTURE_PLAN", "FIXTURE_PLAN_FILE", "FIXTURE_PID_FILE"] {
+    for name in [
+        "FIXTURE_PLAN",
+        "FIXTURE_PLAN_FILE",
+        "FIXTURE_PID_FILE",
+        "FIXTURE_REQUESTS_FILE",
+    ] {
         if let Ok(value) = std::env::var(name) {
             command.env(name, value);
         }

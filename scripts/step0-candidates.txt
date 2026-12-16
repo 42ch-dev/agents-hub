@@ -2,7 +2,7 @@
 claude	claude	claude-code	native_sdk	../nexus/crates/nexus-agent-host/src/providers/native_cli/claude.rs
 codex	codex	-	native_sdk	../nexus/crates/nexus-agent-host/src/providers/native_cli/codex.rs
 dsh	dsh	-	native_sdk	../nexus/crates/nexus-agent-host/src/providers/native_cli/dsh.rs
-omp	omp	oh-my-pi	acp	https://omp.sh/docs/acp
+omp	omp	oh-my-pi	rpc	crates/agents-hub-native/src/shared/omp_rpc.rs
 hermes	hermes	-	acp	https://hermes-agent.nousresearch.com/docs/user-guide/features/acp
 vela	vela	-	detection-only	../nexus/crates/nexus-agent-host/src/discovery/path_scan.rs
 devin	devin	-	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json

@@ -656,7 +656,15 @@ fn one_shot_and_wire_contracts_keep_their_shapes() {
         Sdk::Codex,
         serde_json::from_value(json!("codex")).expect("sdk")
     );
-    for sdk in [Sdk::Claude, Sdk::Codex, Sdk::Dsh] {
+    assert_eq!(
+        DriverId::Dsh,
+        serde_json::from_value(json!("dsh")).expect("driver id")
+    );
+    assert_eq!(
+        Sdk::Dsh,
+        serde_json::from_value(json!("dsh")).expect("sdk")
+    );
+    for sdk in [Sdk::Claude, Sdk::Codex, Sdk::Dsh, Sdk::OmpRpc] {
         let transport = Transport::NativeSdk { sdk, args: Vec::new() };
         let encoded = serde_json::to_value(&transport).expect("serialize SDK transport");
         assert_eq!(serde_json::from_value::<Transport>(encoded).expect("deserialize SDK transport"), transport);
