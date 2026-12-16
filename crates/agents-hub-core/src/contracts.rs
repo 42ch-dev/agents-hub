@@ -445,6 +445,9 @@ pub struct TurnOutcome {
 
 /// Destination for frames produced by one turn.
 pub trait FrameSink: Send + Sync {
+    /// Returns this sink as a type-erased value when the implementation supports it.
+    fn as_any(&self) -> &dyn std::any::Any { &() }
+
     /// Delivers one frame, preserving its order relative to other frames.
     ///
     /// # Errors

@@ -11,8 +11,8 @@ use agents_hub_core::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub_core::{
-    Capabilities, Destination, Driver, DriverId, FrameSink, PermissionDecision, PermissionPolicy,
-    PermissionRequest, ProbeReport, PureReasoning, Refusal, Refused, RuntimeRegistry,
+    Capabilities, Destination, Driver, DriverId, FrameSink, PermissionDecision, PermissionRequest,
+    ProbeReport, PureReasoning, Refusal, Refused, RuntimeRegistry,
     Session as DriverSession, SessionHandle, SessionOptions, StopReason, Transport, TurnFrame,
     TurnOutcome, TurnRequest,
 };
@@ -592,34 +592,70 @@ impl Session {
             _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
         };
         #[cfg(feature = "fixture")]
-        if let Some(scripted) = this.with(|value| value.scripted.clone()).filter(|_| matches!(request, TurnRequest::Agentic { .. })) {
-            let reason = if let Some(policy) = &scripted.policy {
-                let decision = policy.call_async(PermissionRequestView {
-                    tool: "fixture".to_owned(),
-                    summary: "fixture permission".to_owned(),
-                }).await.map_err(|message| refusal_to_js_error(Refused {
-                    code: Refusal::Internal,
-                    message,
-                    source: None,
-                }))?;
-                if decision.allow { "end_turn" } else { "cancelled" }
-            } else {
-                "cancelled"
-            };
-            return Ok(TurnOutcomeView { stop: StopView { reason: reason.to_owned(), code: None } });
-        }
+        let mut permissions = this.with(|value| value.scripted.clone()).filter(|_| matches!(request, TurnRequest::Agentic { .. })).map(|_| {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            (sender, receiver)
+        });
         let session = this.with(|value| value.session.clone());
         if let TurnRequest::PureReasoning(pure) = &request {
             session.attest().await.map_err(refusal_to_js_error)?
                 .check_prelude(&pure.destination).map_err(refusal_to_js_error)?;
         }
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        #[cfg(feature = "fixture")]
+        let sink = JsFrameSink {
+            sender,
+            sequence: AtomicU64::new(0),
+            permissions: permissions.as_ref().map(|(sender, _)| sender.clone()),
+        };
+        #[cfg(not(feature = "fixture"))]
         let sink = JsFrameSink { sender, sequence: AtomicU64::new(0) };
         let turn = session.turn(request, &sink);
         tokio::pin!(turn);
         loop {
             tokio::select! {
-                result = &mut turn => return result.map(TurnOutcomeView::from).map_err(refusal_to_js_error),
+                result = &mut turn => {
+                    let outcome = result.map(TurnOutcomeView::from).map_err(refusal_to_js_error)?;
+                    while let Ok(TurnFrame::Text { delta }) = receiver.try_recv() {
+                        on_frame.post(FrameView {
+                            seq: sink.sequence.fetch_add(1, Ordering::Relaxed),
+                            delta,
+                        });
+                    }
+                    return Ok(outcome);
+                }
+                permission = async {
+                    #[cfg(feature = "fixture")]
+                    match permissions.as_mut() {
+                        Some((_, receiver)) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                    #[cfg(not(feature = "fixture"))]
+                    std::future::pending::<Option<(PermissionRequest, tokio::sync::oneshot::Sender<PermissionDecision>)>>().await
+                } => {
+                    let Some((request, answer)) = permission else { continue; };
+                    #[cfg(not(feature = "fixture"))]
+                    let _ = request;
+                    #[cfg(feature = "fixture")]
+                    let scripted = this.with(|value| value.scripted.as_ref().cloned());
+                    #[cfg(feature = "fixture")]
+                    let decision = if let Some(policy) = scripted.as_ref().and_then(|scripted| scripted.policy.as_ref()) {
+                        let decision = policy.call_async(PermissionRequestView {
+                            tool: request.tool,
+                            summary: request.summary,
+                        }).await.map_err(|message| refusal_to_js_error(Refused {
+                            code: Refusal::Internal,
+                            message,
+                            source: None,
+                        }))?;
+                        if decision.allow { PermissionDecision::AllowOnce } else { PermissionDecision::Deny }
+                    } else {
+                        PermissionDecision::Deny
+                    };
+                    #[cfg(not(feature = "fixture"))]
+                    let decision = PermissionDecision::Deny;
+                    let _ = answer.send(decision);
+                }
                 frame = receiver.recv() => {
                     let Some(TurnFrame::Text { delta }) = frame else {
                         return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
@@ -660,9 +696,21 @@ impl Session {
 struct JsFrameSink {
     sender: tokio::sync::mpsc::UnboundedSender<TurnFrame>,
     sequence: AtomicU64,
+    #[cfg(feature = "fixture")]
+    permissions: Option<tokio::sync::mpsc::UnboundedSender<(PermissionRequest, tokio::sync::oneshot::Sender<PermissionDecision>)>>,
+}
+
+#[cfg(feature = "fixture")]
+impl JsFrameSink {
+    fn permission_sender(&self) -> Option<&tokio::sync::mpsc::UnboundedSender<(PermissionRequest, tokio::sync::oneshot::Sender<PermissionDecision>)>> {
+        self.permissions.as_ref()
+    }
 }
 
 impl FrameSink for JsFrameSink {
+    #[cfg(feature = "fixture")]
+    fn as_any(&self) -> &dyn std::any::Any { self }
+
     fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
         let TurnFrame::Text { .. } = frame else {
             return Err(Refusal::Unsupported.into());
@@ -744,20 +792,25 @@ impl AgentsHub {
         let env = ProbeEnv { shell: PathBuf::from(shell), home, uid: current_uid(), deadline: Duration::from_secs(5) };
         let report = Discovery::run(&manifest, &env, &Supervisor::new(), &backend.registry).await;
         let mut view = DiscoveryView { runtimes: Vec::new(), not_installed: Vec::new(), probe_failed: Vec::new(), untrusted: Vec::new() };
-        let entries: BTreeMap<String, Option<Transport>> = manifest.entries.iter().map(|entry| (entry.id.clone(), entry.transport.clone())).collect();
-        for (entry_id, discovered) in report.candidates {
+        let mut handles = std::collections::BTreeSet::new();
+        for (command, discovered) in report.candidates {
             match discovered {
                 Discovered::Verified(handle) => {
-                    let transport = entries.get(&entry_id).cloned().flatten().ok_or_else(|| {
+                    let entry = manifest.normalize(&command).ok_or_else(|| {
+                        refusal_to_js_error(Refused::from(Refusal::Unsupported))
+                    })?;
+                    let transport = entry.transport.clone().ok_or_else(|| {
                         refusal_to_js_error(Refused::from(Refusal::Unsupported))
                     })?;
                     let token = handle.as_str().to_owned();
                     backend.register(token.clone(), transport);
-                    view.runtimes.push(RuntimeView { handle: token, entry: entry_id });
+                    if handles.insert(token.clone()) {
+                        view.runtimes.push(RuntimeView { handle: token, entry: entry.id.clone() });
+                    }
                 }
-                Discovered::NotInstalled => view.not_installed.push(entry_id),
-                Discovered::ProbeFailed(_) => view.probe_failed.push(entry_id),
-                Discovered::UntrustedFile(_) => view.untrusted.push(entry_id),
+                Discovered::NotInstalled => view.not_installed.push(command),
+                Discovered::ProbeFailed(_) => view.probe_failed.push(command),
+                Discovered::UntrustedFile(_) => view.untrusted.push(command),
             }
         }
         #[cfg(feature = "fixture")]
@@ -985,6 +1038,7 @@ mod fixture {
                     STATE.prompt_count.store(0, Ordering::SeqCst);
                     STATE.stream_samples.lock().expect("samples").clear();
                     STATE.acked.lock().expect("acks").clear();
+                    STATE.cancel_latency.lock().expect("cancel samples").clear();
                     Ok(Value::Null)
                 }
                 "prompt_count" => Ok(json!(STATE.prompt_count.load(Ordering::SeqCst))),
@@ -1001,6 +1055,13 @@ mod fixture {
                         acks.get(seq).map(|acked| acked.duration_since(*emitted).as_secs_f64() * 1000.0)
                     }).collect();
                     Ok(json!({"done": latencies.len() >= 900, "stream": summarize(&latencies)}))
+                }
+                "cancel_report" => {
+                    let cancel = STATE.cancel_latency.lock().expect("cancel samples");
+                    Ok(json!({
+                        "done": cancel.len() >= 200,
+                        "cancel": summarize(&cancel),
+                    }))
                 }
                 "latency_report" => {
                     let samples = STATE.stream_samples.lock().expect("samples");
@@ -1031,6 +1092,10 @@ mod fixture {
         json!({"samples": sorted.len(), "p50": percentile(0.5), "p95": percentile(0.95), "p99": percentile(0.99), "max": sorted.last().copied().unwrap_or(0.0)})
     }
 
+    pub(super) fn permission_sender(sink: &dyn FrameSink) -> Option<&tokio::sync::mpsc::UnboundedSender<(PermissionRequest, tokio::sync::oneshot::Sender<PermissionDecision>)>> {
+        sink.as_any().downcast_ref::<JsFrameSink>().and_then(JsFrameSink::permission_sender)
+    }
+
     pub(super) struct ScriptedDriver;
 
     #[async_trait]
@@ -1043,15 +1108,19 @@ mod fixture {
         async fn probe(&self, runtime: &agents_hub_core::RuntimeHandle, _registry: &RuntimeRegistry) -> Result<ProbeReport, Refused> {
             Ok(ProbeReport { runtime: runtime.clone(), driver: DriverId::Acp, negotiated: self.declared(), handshake: Duration::ZERO })
         }
-        async fn open(&self, _runtime: &agents_hub_core::RuntimeHandle, _registry: &RuntimeRegistry, options: SessionOptions) -> Result<Box<dyn DriverSession>, Refused> {
-            Ok(Box::new(ScriptedSession { handle: SessionHandle::mint(), policy: options.policy, cancel: Arc::new(Notify::new()) }))
+        async fn open(&self, _runtime: &agents_hub_core::RuntimeHandle, _registry: &RuntimeRegistry, _options: SessionOptions) -> Result<Box<dyn DriverSession>, Refused> {
+            Ok(Box::new(ScriptedSession {
+                handle: SessionHandle::mint(),
+                cancel: Arc::new(Notify::new()),
+                cancel_started: Mutex::new(None),
+            }))
         }
     }
 
     struct ScriptedSession {
         handle: SessionHandle,
-        policy: PermissionPolicy,
         cancel: Arc<Notify>,
+        cancel_started: Mutex<Option<Instant>>,
     }
 
     #[async_trait]
@@ -1090,15 +1159,19 @@ mod fixture {
         async fn turn(&self, request: TurnRequest, sink: &dyn FrameSink) -> Result<TurnOutcome, Refused> {
             let plan = STATE.plan.lock().expect("fixture plan").clone().ok_or(Refusal::Internal)?;
             if matches!(plan, Plan::Hang) {
-                               self.cancel.notified().await;
+                self.cancel.notified().await;
+                if let Some(started) = self.cancel_started.lock().expect("cancel clock").take() {
+                    STATE.cancel_latency.lock().expect("cancel samples").push(started.elapsed().as_secs_f64() * 1000.0);
+                }
                 return Ok(TurnOutcome { stop: StopReason::Cancelled, usage: None });
             }
             let TurnRequest::PureReasoning(pure) = request else {
-                if matches!(plan, Plan::Permission) {
-                    let decision = (self.policy)(PermissionRequest { tool: "fixture".to_owned(), summary: "fixture permission".to_owned() }).wait().await;
-                    return Ok(TurnOutcome { stop: if decision == PermissionDecision::AllowOnce { StopReason::EndTurn } else { StopReason::Cancelled }, usage: None });
-                }
-                return Err(Refusal::InvalidInput.into());
+                let permissions = fixture::permission_sender(sink).ok_or(Refusal::Unsupported)?;
+                let (answer, receiver) = tokio::sync::oneshot::channel();
+                let request = PermissionRequest { tool: "fixture".to_owned(), summary: "fixture permission".to_owned() };
+                permissions.send((request, answer)).map_err(|_| Refusal::Cancelled)?;
+                let decision = receiver.await.unwrap_or(PermissionDecision::Deny);
+                return Ok(TurnOutcome { stop: if decision == PermissionDecision::AllowOnce { StopReason::EndTurn } else { StopReason::Cancelled }, usage: None });
             };
             self.attest().await?.check_prelude(&pure.destination)?;
             STATE.prompt_count.fetch_add(1, Ordering::SeqCst);
@@ -1116,10 +1189,9 @@ mod fixture {
             Ok(TurnOutcome { stop: StopReason::EndTurn, usage: None })
         }
         async fn cancel(&self) -> Result<(), Refused> {
-            let started = Instant::now();
+            *self.cancel_started.lock().expect("cancel clock") = Some(Instant::now());
             self.cancel.notify_one();
             STATE.cancel_count.fetch_add(1, Ordering::SeqCst);
-            STATE.cancel_latency.lock().expect("cancel samples").push(started.elapsed().as_secs_f64() * 1000.0);
             Ok(())
         }
         async fn close(&self) -> Result<ReclaimProof, Refused> {

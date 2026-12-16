@@ -27,27 +27,38 @@ test("streams and acknowledges 1000 frames across the NSHM boundary", async () =
   });
   expect(frames).toBe(1000);
   expect(outcome.stop.reason).toBe("end_turn");
-  const report = await app.fake("agents-hub", "latency_report") as {
+  const report = await app.fake("agents-hub", "round") as {
     done: boolean;
     stream: { samples: number; p50: number; p95: number; p99: number; max: number };
-    cancel: { samples: number; p50: number; p95: number; p99: number; max: number };
   };
   expect(report.done).toBe(true);
   expect(report.stream.samples).toBe(900);
-  console.log(`LATENCY ${JSON.stringify(report)}`);
+  console.log(`LATENCY ${JSON.stringify({ ...report, verdict: report.stream.max <= 20 ? "PASS" : "FAIL" })}`);
   await session.close();
   await hub.close();
 });
 
-test("cancel settles a hanging scripted turn", async () => {
+test("cancel settles 200 hanging scripted turns", async () => {
   const { app, hub, fixture } = await setup();
   await app.fake("agents-hub", "script", ["hang"]);
-  const session = await hub.openSession(fixture, { profile: "agentic" });
-  const turn = session.turn({ profile: "agentic", prompt: "hang" }, () => {});
-  await app.wait(50);
-  await session.cancel();
-  const outcome = await turn;
-  expect(outcome.stop.reason).toBe("cancelled");
-  await session.close();
+  for (let round = 0; round < 5; round += 1) {
+    for (let index = 0; index < 40; index += 1) {
+      const session = await hub.openSession(fixture, { profile: "agentic" });
+      const turn = session.turn({ profile: "agentic", prompt: "hang" }, () => {});
+      await app.wait(2);
+      await session.cancel();
+      const outcome = await turn;
+      expect(outcome.stop.reason).toBe("cancelled");
+      await session.close();
+    }
+  }
+  expect(await app.fake("agents-hub", "cancel_count")).toBe(200);
+  const report = await app.fake("agents-hub", "cancel_report") as {
+    done: boolean;
+    cancel: { samples: number; p50: number; p95: number; p99: number; max: number };
+  };
+  expect(report.done).toBe(true);
+  expect(report.cancel.samples).toBe(200);
+  console.log(`LATENCY ${JSON.stringify({ ...report, verdict: report.cancel.max <= 20 ? "PASS" : "FAIL" })}`);
   await hub.close();
 });
