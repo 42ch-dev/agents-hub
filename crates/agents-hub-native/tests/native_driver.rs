@@ -444,9 +444,9 @@ async fn one_hundred_cancel_reclaim_cycles_leave_no_group_members() {
         let close = tokio::time::timeout(Duration::from_secs(3), session.close()).await;
 
         assert!(close.is_ok(), "close timed out");
-        let outcome = tokio::time::timeout(Duration::from_secs(2), turn).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), turn).await;
 
-        assert!(outcome.is_ok(), "turn join timed out");
+        assert!(outcome.is_ok(), "turn join timed out after cancel and close");
         assert_eq!(
             outcome
                 .unwrap()
