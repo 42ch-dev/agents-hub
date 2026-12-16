@@ -25,6 +25,12 @@ enum Plan {
     Hang { ignore_cancel: bool },
     Child { seconds: u64 },
     Silent,
+    DelayInit { millis: u64 },
+    DelayNew { millis: u64 },
+    StallInit,
+    Version { version: u16 },
+    Malformed,
+    Eof,
 }
 
 fn parse_plan() -> std::result::Result<(Plan, bool), String> {
@@ -54,6 +60,27 @@ fn parse_plan() -> std::result::Result<(Plan, bool), String> {
             "stream" => Plan::Stream,
             "permission" => Plan::Permission,
             "silent" => Plan::Silent,
+            "delay-init" => Plan::DelayInit {
+                millis: tokens
+                    .get(1)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1000),
+            },
+            "delay-new" => Plan::DelayNew {
+                millis: tokens
+                    .get(1)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(1000),
+            },
+            "stall-init" => Plan::StallInit,
+            "version" => Plan::Version {
+                version: tokens
+                    .get(1)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(2),
+            },
+            "malformed" => Plan::Malformed,
+            "eof" => Plan::Eof,
             "hang" => Plan::Hang {
                 ignore_cancel: false,
             },
@@ -202,6 +229,15 @@ fn handle_prompt(
             Ok(())
         }
         Plan::Silent => Ok(()),
+        Plan::DelayInit { .. }
+        | Plan::DelayNew { .. }
+        | Plan::StallInit
+        | Plan::Version { .. }
+        | Plan::Malformed
+        | Plan::Eof => {
+            responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+            Ok(())
+        }
         Plan::Child { seconds } => {
             if let Ok(child) = Command::new("/bin/sh")
                 .arg("-c")
@@ -237,6 +273,57 @@ async fn run() -> Result<()> {
         init_pid_file();
         std::thread::sleep(Duration::from_secs(60));
     }
+    if matches!(plan, Plan::Eof) {
+        init_pid_file();
+        return Ok(());
+    }
+    if matches!(plan, Plan::Malformed) {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(b"not-json\n");
+        let _ = out.flush();
+        std::thread::sleep(Duration::from_millis(200));
+        return Ok(());
+    }
+    if matches!(plan, Plan::StallInit) {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(b"{\"jsonrpc\":\"2.0\"");
+        let _ = out.flush();
+        std::thread::sleep(Duration::from_secs(60));
+        return Ok(());
+    }
+    if let Plan::Version { version } = plan {
+        use std::io::{BufRead as _, Write as _};
+        let mut line = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut line);
+        let id = line
+            .find("\"id\":")
+            .map(|index| {
+                let rest = line[index + 5..].trim_start();
+                if let Some(stripped) = rest.strip_prefix('"') {
+                    stripped
+                        .split_once('"')
+                        .map(|(value, _)| format!("\"{value}\""))
+                        .unwrap_or_else(|| "null".to_owned())
+                } else {
+                    rest.split([',', '}'])
+                        .next()
+                        .unwrap_or("null")
+                        .trim()
+                        .to_owned()
+                }
+            })
+            .unwrap_or_else(|| "null".to_owned());
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(
+            out,
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":{version},\"agentCapabilities\":{{}}}}}}"
+        );
+        let _ = out.flush();
+        std::thread::sleep(Duration::from_secs(5));
+        return Ok(());
+    }
     let pid_file = init_pid_file();
     let state = Arc::new(State {
         plan,
@@ -245,11 +332,16 @@ async fn run() -> Result<()> {
     });
     let prompt_state = state.clone();
     let cancel_state = state.clone();
+    let init_plan = plan;
+    let new_plan = plan;
     Agent
         .v1()
         .name("agents-hub-acp-fixture")
         .on_receive_request(
             async move |initialize: InitializeRequest, responder, _cx| {
+                if let Plan::DelayInit { millis } = init_plan {
+                    tokio::time::sleep(Duration::from_millis(millis)).await;
+                }
                 if let Some(path) = std::env::var_os("FIXTURE_PID_FILE") {
                     record_line(
                         &PathBuf::from(path),
@@ -265,6 +357,9 @@ async fn run() -> Result<()> {
         )
         .on_receive_request(
             async move |_new_session: NewSessionRequest, responder, _cx| {
+                if let Plan::DelayNew { millis } = new_plan {
+                    tokio::time::sleep(Duration::from_millis(millis)).await;
+                }
                 responder.respond(NewSessionResponse::new(SessionId::new("fixture-session")))
             },
             agent_client_protocol::on_receive_request!(),

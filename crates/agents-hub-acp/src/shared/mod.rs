@@ -2,9 +2,14 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::process::ChildStdout;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -31,7 +36,160 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::agentic::permission_response;
 
+const STARTUP_BUDGET: Duration = Duration::from_secs(2);
+const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
+const SESSION_BUDGET: Duration = Duration::from_secs(5);
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandshakeStage {
+    Startup,
+    Initialize,
+    SessionNew,
+}
+
+impl HandshakeStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Initialize => "initialize",
+            Self::SessionNew => "session/new",
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Startup => 0,
+            Self::Initialize => 1,
+            Self::SessionNew => 2,
+        }
+    }
+
+    const fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Initialize,
+            2 => Self::SessionNew,
+            _ => Self::Startup,
+        }
+    }
+}
+
+struct HandshakeTrace {
+    stage: AtomicU8,
+    first_byte: AtomicBool,
+    startup_timed_out: AtomicBool,
+}
+
+impl HandshakeTrace {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stage: AtomicU8::new(HandshakeStage::Startup.code()),
+            first_byte: AtomicBool::new(false),
+            startup_timed_out: AtomicBool::new(false),
+        })
+    }
+
+    fn stage(&self) -> HandshakeStage {
+        HandshakeStage::from_code(self.stage.load(Ordering::SeqCst))
+    }
+
+    fn set_stage(&self, stage: HandshakeStage) {
+        self.stage.store(stage.code(), Ordering::SeqCst);
+    }
+
+    fn mark_first_byte(&self) {
+        if !self.first_byte.swap(true, Ordering::SeqCst) && self.stage() == HandshakeStage::Startup
+        {
+            self.set_stage(HandshakeStage::Initialize);
+        }
+    }
+
+    fn mark_startup_timeout(&self) {
+        self.startup_timed_out.store(true, Ordering::SeqCst);
+    }
+
+    fn startup_timed_out(&self) -> bool {
+        self.startup_timed_out.load(Ordering::SeqCst)
+    }
+
+    fn classify_error(&self, error: AcpError) -> Refused {
+        if self.startup_timed_out() {
+            stage_timeout(HandshakeStage::Startup)
+        } else {
+            map_acp_error(error)
+        }
+    }
+}
+
+struct FirstByteReader {
+    inner: ChildStdout,
+    trace: Arc<HandshakeTrace>,
+    startup: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl FirstByteReader {
+    fn new(inner: ChildStdout, trace: Arc<HandshakeTrace>) -> Self {
+        Self {
+            inner,
+            trace,
+            startup: Some(Box::pin(tokio::time::sleep(STARTUP_BUDGET))),
+        }
+    }
+}
+
+impl AsyncRead for FirstByteReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Some(startup) = self.startup.as_mut() {
+            if startup.as_mut().poll(cx).is_ready() {
+                self.trace.mark_startup_timeout();
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "ACP first byte exceeded startup bound",
+                )));
+            }
+        }
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &poll {
+            if buf.filled().len() > before {
+                self.trace.mark_first_byte();
+                self.startup = None;
+            }
+        }
+        poll
+    }
+}
+
+fn stage_timeout(stage: HandshakeStage) -> Refused {
+    refused(
+        Refusal::Timeout,
+        format!("ACP handshake timed out during {}", stage.as_str()),
+    )
+}
+
+async fn wait_handshake<T>(
+    ready_rx: &mut oneshot::Receiver<Result<T, Refused>>,
+    trace: &HandshakeTrace,
+) -> Result<T, Refused> {
+    match tokio::time::timeout(HANDSHAKE_BUDGET, ready_rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => {
+            if trace.startup_timed_out() {
+                Err(stage_timeout(HandshakeStage::Startup))
+            } else {
+                Err(refused(
+                    Refusal::ProtocolError,
+                    "ACP connection ended during handshake",
+                ))
+            }
+        }
+        Err(_) => Err(stage_timeout(trace.stage())),
+    }
+}
 
 /// Capabilities this driver can prove before a session is opened.
 fn declared_capabilities() -> Capabilities {
@@ -207,10 +365,7 @@ async fn spawn_acp(
         "FIXTURE_PID_FILE",
     ];
     let env: Vec<(String, OsString)> = std::env::vars_os()
-        .filter(|(key, _)| {
-            key.to_str()
-                .is_some_and(|key| ENV_ALLOWLIST.contains(&key))
-        })
+        .filter(|(key, _)| key.to_str().is_some_and(|key| ENV_ALLOWLIST.contains(&key)))
         .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
         .collect();
     let spec = SpawnSpec {
@@ -264,12 +419,14 @@ impl AcpDriver {
             next_turn: AtomicU64::new(0),
             active: active.clone(),
         });
-        let (ready_tx, ready_rx) =
+        let trace = HandshakeTrace::new();
+        let (ready_tx, mut ready_rx) =
             oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
         let policy = options.policy.clone();
         let cwd = options.cwd.clone();
         let notify_shared = shared.clone();
         let init_shared = shared.clone();
+        let task_trace = trace.clone();
         let builder = Client
             .v1()
             .name("agents-hub")
@@ -291,30 +448,48 @@ impl AcpDriver {
                 },
                 on_receive_request!(),
             );
-        let transport = ByteStreams::new(stdio.stdin.compat_write(), stdio.stdout.compat());
+        let transport = ByteStreams::new(
+            stdio.stdin.compat_write(),
+            FirstByteReader::new(stdio.stdout, trace.clone()).compat(),
+        );
         let join = tokio::spawn(async move {
             let result = builder
                 .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
-                    let init = match connection
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await
+                    let init = match tokio::time::timeout(
+                        INITIALIZE_BUDGET,
+                        connection
+                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .block_task(),
+                    )
+                    .await
                     {
-                        Ok(response) => response,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(map_acp_error(error)));
+                        Ok(Ok(response)) => response,
+                        Ok(Err(error)) => {
+                            let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            let _ = ready_tx.send(Err(stage_timeout(HandshakeStage::Initialize)));
                             return Ok(());
                         }
                     };
                     let negotiated = declared.narrow(observed_from_agent(&init.agent_capabilities));
-                    let new_session = match connection
-                        .send_request(NewSessionRequest::new(cwd))
-                        .block_task()
-                        .await
+                    task_trace.set_stage(HandshakeStage::SessionNew);
+                    let new_session = match tokio::time::timeout(
+                        SESSION_BUDGET,
+                        connection
+                            .send_request(NewSessionRequest::new(cwd))
+                            .block_task(),
+                    )
+                    .await
                     {
-                        Ok(response) => response,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(map_acp_error(error)));
+                        Ok(Ok(response)) => response,
+                        Ok(Err(error)) => {
+                            let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            let _ = ready_tx.send(Err(stage_timeout(HandshakeStage::SessionNew)));
                             return Ok(());
                         }
                     };
@@ -328,8 +503,8 @@ impl AcpDriver {
                 .await;
             let _ = result;
         });
-        match tokio::time::timeout(HANDSHAKE_BUDGET, ready_rx).await {
-            Ok(Ok(Ok((connection, session_id, negotiated)))) => Ok(AcpSession {
+        match wait_handshake(&mut ready_rx, &trace).await {
+            Ok((connection, session_id, negotiated)) => Ok(AcpSession {
                 id: SessionHandle::mint(),
                 negotiated,
                 connection,
@@ -342,23 +517,10 @@ impl AcpDriver {
                 closed: AtomicBool::new(false),
                 close_proof: Mutex::new(None),
             }),
-            Ok(Ok(Err(refusal))) => {
+            Err(refusal) => {
                 join.abort();
                 let _ = tree.reclaim(shutdown_request()).await;
                 Err(refusal)
-            }
-            Ok(Err(_)) => {
-                join.abort();
-                let _ = tree.reclaim(shutdown_request()).await;
-                Err(refused(
-                    Refusal::ProtocolError,
-                    "ACP connection ended during handshake",
-                ))
-            }
-            Err(_) => {
-                join.abort();
-                let _ = tree.reclaim(shutdown_request()).await;
-                Err(refused(Refusal::Timeout, "ACP handshake exceeded deadline"))
             }
         }
     }
@@ -388,6 +550,9 @@ impl Driver for AcpDriver {
         let (tree, stdio, runtime_handle) =
             spawn_acp(&self.supervisor, runtime, registry, &cwd).await?;
         let policy = DenyAll::policy();
+        let trace = HandshakeTrace::new();
+        let (ready_tx, mut ready_rx) =
+            oneshot::channel::<Result<(Duration, Capabilities), Refused>>();
         let builder = Client
             .v1()
             .name("agents-hub")
@@ -401,35 +566,46 @@ impl Driver for AcpDriver {
                 },
                 on_receive_request!(),
             );
-        let transport = ByteStreams::new(stdio.stdin.compat_write(), stdio.stdout.compat());
-        let result = tokio::time::timeout(
-            HANDSHAKE_BUDGET,
-            builder.connect_with(transport, |connection: ConnectionTo<Agent>| async move {
-                let started = Instant::now();
-                let init = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let handshake = started.elapsed();
-                Ok::<_, AcpError>((
-                    handshake,
-                    declared.narrow(observed_from_agent(&init.agent_capabilities)),
-                ))
-            }),
-        )
-        .await;
+        let transport = ByteStreams::new(
+            stdio.stdin.compat_write(),
+            FirstByteReader::new(stdio.stdout, trace.clone()).compat(),
+        );
+        let task_trace = trace.clone();
+        let join = tokio::spawn(async move {
+            let result = builder
+                .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+                    let started = Instant::now();
+                    let outcome = match tokio::time::timeout(
+                        INITIALIZE_BUDGET,
+                        connection
+                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .block_task(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(init)) => Ok((
+                            started.elapsed(),
+                            declared.narrow(observed_from_agent(&init.agent_capabilities)),
+                        )),
+                        Ok(Err(error)) => Err(task_trace.classify_error(error)),
+                        Err(_) => Err(stage_timeout(HandshakeStage::Initialize)),
+                    };
+                    let _ = ready_tx.send(outcome);
+                    Ok(())
+                })
+                .await;
+            let _ = result;
+        });
+        let handshake = wait_handshake(&mut ready_rx, &trace).await;
+        join.abort();
         let _ = tree.reclaim(shutdown_request()).await;
-        let result =
-            result.map_err(|_| refused(Refusal::Timeout, "ACP handshake exceeded deadline"))?;
-        match result {
-            Ok((handshake, negotiated)) => Ok(ProbeReport {
-                runtime: runtime_handle,
-                driver: DriverId::Acp,
-                negotiated,
-                handshake,
-            }),
-            Err(error) => Err(map_acp_error(error)),
-        }
+        let (handshake, negotiated) = handshake?;
+        Ok(ProbeReport {
+            runtime: runtime_handle,
+            driver: DriverId::Acp,
+            negotiated,
+            handshake,
+        })
     }
 
     async fn open(
