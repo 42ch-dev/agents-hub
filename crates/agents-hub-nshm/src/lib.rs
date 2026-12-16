@@ -115,6 +115,26 @@ fn backend() -> Result<Backend, Refused> {
         .ok_or(Refusal::HandleClosed.into())
 }
 
+fn scripted_transport(transport: &Transport) -> bool {
+    #[cfg(feature = "fixture")]
+    {
+        matches!(transport, Transport::Rpc { protocol, .. } if protocol == "agents-hub-fixture")
+    }
+    #[cfg(not(feature = "fixture"))]
+    {
+        let _ = transport;
+        false
+    }
+}
+
+/// Keeps the NSHM capability claim honest for real-driver callback routing.
+fn nshm_capabilities(mut capabilities: Capabilities, scripted: bool) -> Capabilities {
+    if !scripted {
+        capabilities.permission_policy = false;
+    }
+    capabilities
+}
+
 /// Options accepted by the asynchronous factory.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
@@ -201,7 +221,7 @@ impl From<PermissionDecisionView> for PermissionDecision {
 pub struct ContractView {
     /// Requested profile.
     pub profile: String,
-    /// Optional tool permission policy for agentic sessions.
+    /// Optional tool permission policy for agentic sessions; real-driver callbacks fail closed.
     pub policy: Option<callback::PolicyCallback<PermissionRequestView, PermissionDecisionView>>,
 }
 
@@ -485,7 +505,7 @@ pub struct CapabilityView {
     pub zero_tool_seal: bool,
     /// The session attests its destination.
     pub destination_attestation: bool,
-    /// Permission requests can be routed.
+    /// Permission callbacks can be routed; false for real-driver NSHM sessions.
     pub permission_policy: bool,
     /// MCP servers can be injected.
     pub mcp_injection: bool,
@@ -1092,11 +1112,12 @@ impl AgentsHub {
         let transport = backend
             .runtime_transport(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        Ok(backend
+        let scripted = scripted_transport(&transport);
+        let declared = backend
             .driver(&transport)
             .map_err(refusal_to_js_error)?
-            .declared()
-            .into())
+            .declared();
+        Ok(nshm_capabilities(declared, scripted).into())
     }
 
     /// Performs a handshake without sending a model prompt.
@@ -1123,13 +1144,14 @@ impl AgentsHub {
             .registry
             .resolve(&report.runtime)
             .map_err(refusal_to_js_error)?;
+        let negotiated = nshm_capabilities(report.negotiated, scripted_transport(&transport));
         Ok(ProbeView {
             runtime: RuntimeView {
                 handle: report.runtime.as_str().to_owned(),
                 entry: verified.entry_id.clone(),
             },
             driver: format!("{:?}", report.driver).to_ascii_lowercase(),
-            negotiated: report.negotiated.into(),
+            negotiated: negotiated.into(),
             handshake_ms: report.handshake.as_secs_f64() * 1000.0,
         })
     }
@@ -1137,7 +1159,7 @@ impl AgentsHub {
     /// Opens an opaque session after checking the exact contract.
     ///
     /// # Errors
-    /// Returns `UNSUPPORTED` when declared capabilities do not cover the contract.
+    /// Returns `UNSUPPORTED` for real-driver JS policies or uncovered contracts.
     pub async fn open_session(
         this: Instance<Self>,
         runtime: RuntimeView,
@@ -1159,14 +1181,7 @@ impl AgentsHub {
             "agentic" => agents_hub_core::AgenticSession::required_capabilities(),
             _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
         };
-        let declared = driver.declared();
-        if !declared.covers(required) {
-            return Err(refusal_to_js_error(Refused::from(Refusal::Unsupported)));
-        }
-        #[cfg(feature = "fixture")]
-        let scripted = matches!(&transport, Transport::Rpc { protocol, .. } if protocol == "agents-hub-fixture");
-        #[cfg(not(feature = "fixture"))]
-        let scripted = false;
+        let scripted = scripted_transport(&transport);
         if contract.policy.is_some() && !scripted {
             return Err(refusal_to_js_error(Refused {
                 code: Refusal::Unsupported,
@@ -1175,6 +1190,10 @@ impl AgentsHub {
                         .to_owned(),
                 source: None,
             }));
+        }
+        let declared = driver.declared();
+        if !declared.covers(required) {
+            return Err(refusal_to_js_error(Refused::from(Refusal::Unsupported)));
         }
         let session = driver
             .open(
@@ -1686,6 +1705,7 @@ mod fixture {
 mod tests {
     use super::*;
     use agents_hub_core::Attestation;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     struct StubSession {
@@ -2117,6 +2137,362 @@ mod tests {
             receiver.try_recv().is_err(),
             "non-text frame crossed the opaque boundary"
         );
+    }
+
+    macro_rules! assert_not_send {
+        ($ty:ty) => {
+            const _: fn() = || {
+                trait AmbiguousIfSend<A> {
+                    fn some_item() {}
+                }
+                impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+                impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+                let _ = <$ty as AmbiguousIfSend<_>>::some_item;
+            };
+        };
+    }
+
+    #[test]
+    fn nsh_core_callback_and_answer_are_not_send_and_policy_contracts_stay_on_engine_thread() {
+        assert_not_send!(nsh_core::element::Callback<(), ()>);
+        assert_not_send!(nsh_core::element::Answer<()>);
+        assert_not_send!(crate::ContractView);
+    }
+
+    struct UninvokedCallback {
+        invocations: Arc<AtomicUsize>,
+    }
+
+    impl nsh_core::element::CallbackHandle for UninvokedCallback {
+        fn call_now(&self, _call: nsh_core::element::JsCall) {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+        }
+        fn post(&self, _call: nsh_core::element::JsCall) {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct TestJsHost {
+        handle: Rc<dyn nsh_core::element::CallbackHandle>,
+    }
+
+    impl nsh_core::element::JsHost for TestJsHost {
+        fn kind(&self, _v: nsh_core::element::JsRaw) -> nsh_core::element::JsKind {
+            unimplemented!()
+        }
+        fn bool(&self, _v: nsh_core::element::JsRaw) -> Option<bool> {
+            unimplemented!()
+        }
+        fn number(&self, _v: nsh_core::element::JsRaw) -> Option<f64> {
+            unimplemented!()
+        }
+        fn string(&self, _v: nsh_core::element::JsRaw) -> Option<String> {
+            unimplemented!()
+        }
+        fn bytes(&self, _v: nsh_core::element::JsRaw) -> Option<Vec<u8>> {
+            unimplemented!()
+        }
+        fn len(&self, _v: nsh_core::element::JsRaw) -> Result<Option<usize>, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn index(&self, _v: nsh_core::element::JsRaw, _i: usize) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn field(&self, _v: nsh_core::element::JsRaw, _key: &str) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn keys(&self, _v: nsh_core::element::JsRaw) -> Result<Vec<String>, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn date(&self, _v: nsh_core::element::JsRaw) -> Option<f64> {
+            unimplemented!()
+        }
+        fn to_json(&self, _v: nsh_core::element::JsRaw) -> Result<nsh_core::JsonValue, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn describe(&self, _v: nsh_core::element::JsRaw) -> String {
+            unimplemented!()
+        }
+        fn style(&self, _v: nsh_core::element::JsRaw) -> Result<nsh_core::StylePatch, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn node(&self, _v: nsh_core::element::JsRaw) -> Option<nsh_core::NodeId> {
+            unimplemented!()
+        }
+        fn node_value(&self, _id: nsh_core::NodeId) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn instance(&self, _v: nsh_core::element::JsRaw) -> Option<Rc<dyn nsh_core::element::ClassInstance>> {
+            unimplemented!()
+        }
+        fn callback(&self, _v: nsh_core::element::JsRaw) -> Option<Rc<dyn nsh_core::element::CallbackHandle>> {
+            Some(self.handle.clone())
+        }
+        fn free(&self, _v: nsh_core::element::JsRaw) {}
+        fn undefined(&self) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn null(&self) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn new_bool(&self, _b: bool) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn new_number(&self, _n: f64) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn new_string(&self, _s: &str) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn new_bytes(&self, _bytes: &[u8]) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn new_date(&self, _millis: f64) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn new_array(&self, _items: Vec<nsh_core::element::JsRaw>) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn new_object(&self) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn set_field(&self, _obj: nsh_core::element::JsRaw, _key: &str, _value: nsh_core::element::JsRaw) -> Result<(), nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn json(&self, _v: &nsh_core::JsonValue) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn wrap(&self, _instance: Rc<dyn nsh_core::element::ClassInstance>) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn arg(&self, _i: usize) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn this(&self) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn construct(&self, _instance: Rc<dyn nsh_core::element::ClassInstance>) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+    }
+
+    fn uninvoked_policy(
+        invocations: Arc<AtomicUsize>,
+    ) -> callback::PolicyCallback<PermissionRequestView, PermissionDecisionView> {
+        let host = TestJsHost {
+            handle: Rc::new(UninvokedCallback { invocations }),
+        };
+        <callback::PolicyCallback<PermissionRequestView, PermissionDecisionView> as nsh_core::element::JsValue>::from_js(
+            nsh_core::element::JsIn::new(&host, nsh_core::element::JsRaw([0; 2])),
+        )
+        .expect("test policy callback")
+    }
+
+    struct BoundaryState {
+        opened: AtomicUsize,
+        policy_denied: AtomicBool,
+        closes: AtomicUsize,
+    }
+
+    struct BoundaryDriver {
+        transport: Transport,
+        state: Arc<BoundaryState>,
+    }
+
+    #[async_trait]
+    impl Driver for BoundaryDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+        fn transport(&self) -> Transport {
+            self.transport.clone()
+        }
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+        async fn probe(
+            &self,
+            runtime: &agents_hub_core::RuntimeHandle,
+            _registry: &RuntimeRegistry,
+        ) -> Result<ProbeReport, Refused> {
+            Ok(ProbeReport {
+                runtime: runtime.clone(),
+                driver: DriverId::Acp,
+                negotiated: self.declared(),
+                handshake: Duration::ZERO,
+            })
+        }
+        async fn open(
+            &self,
+            _runtime: &agents_hub_core::RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            options: SessionOptions,
+        ) -> Result<Box<dyn DriverSession>, Refused> {
+            self.state.opened.fetch_add(1, Ordering::SeqCst);
+            let decision = (options.policy)(PermissionRequest {
+                tool: "fixture".to_owned(),
+                summary: "fixture request".to_owned(),
+            })
+            .wait()
+            .await;
+            self.state
+                .policy_denied
+                .store(decision == PermissionDecision::Deny, Ordering::SeqCst);
+            Ok(Box::new(BoundarySession {
+                state: self.state.clone(),
+            }))
+        }
+    }
+
+    struct BoundarySession {
+        state: Arc<BoundaryState>,
+    }
+
+    #[async_trait]
+    impl DriverSession for BoundarySession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+        async fn attest(&self) -> Result<agents_hub_core::Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            self.state.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(ReclaimProof {
+                pgid: None,
+                reason: ReclaimReason::Shutdown,
+                leader_exit: LeaderExit::Gone,
+                tree_exit: TreeExit::Gone,
+                abort: AbortObservation::NotRequested,
+                cleanup: Cleanup::Skipped,
+            })
+        }
+    }
+
+    fn register_boundary_driver(
+        protocol: &str,
+    ) -> (RuntimeView, Arc<BoundaryState>, tempfile::TempDir) {
+        let state = Arc::new(BoundaryState {
+            opened: AtomicUsize::new(0),
+            policy_denied: AtomicBool::new(false),
+            closes: AtomicUsize::new(0),
+        });
+        let backend = backend().expect("backend");
+        let transport = Transport::Rpc {
+            protocol: protocol.to_owned(),
+            args: Vec::new(),
+        };
+        backend.add_driver(Arc::new(BoundaryDriver {
+            transport: transport.clone(),
+            state: state.clone(),
+        }));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("boundary-runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("script mode");
+        }
+        let verified = agents_hub_core::VerifiedRuntime::verify(
+            "boundary".to_owned(),
+            transport.clone(),
+            &script,
+            Vec::new(),
+        )
+        .expect("verified runtime");
+        let handle = backend.registry.issue(verified);
+        backend.register(handle.as_str().to_owned(), transport);
+        (
+            RuntimeView {
+                handle: handle.as_str().to_owned(),
+                entry: "boundary".to_owned(),
+            },
+            state,
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn real_driver_js_policy_refuses_before_open_with_zero_callbacks() {
+        let (runtime, state, _dir) = register_boundary_driver("callback-boundary-refusal");
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let error = match AgentsHub::open_session(
+            Instance::new(hub),
+            runtime,
+            ContractView {
+                profile: "agentic".to_owned(),
+                policy: Some(uninvoked_policy(invocations.clone())),
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("real-driver JS policy must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some("UNSUPPORTED"));
+        assert!(
+            error.message().contains("nsh-core 0.9")
+                && error.message().contains("engine-thread")
+                && error.message().contains("non-Send"),
+            "unexpected boundary refusal message: {}",
+            error.message()
+        );
+        assert_eq!(state.opened.load(Ordering::SeqCst), 0);
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn no_policy_session_uses_deny_all_and_real_capabilities_are_honest() {
+        let (runtime, state, _dir) = register_boundary_driver("callback-boundary-deny-all");
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let instance = Instance::new(hub);
+        let capabilities =
+            AgentsHub::capabilities(instance.clone(), runtime.clone()).expect("capabilities");
+        assert!(!capabilities.permission_policy);
+        let probed = AgentsHub::probe(instance.clone(), runtime.clone())
+            .await
+            .expect("probe");
+        assert!(!probed.negotiated.permission_policy);
+        let session = AgentsHub::open_session(
+            instance,
+            runtime,
+            ContractView {
+                profile: "agentic".to_owned(),
+                policy: None,
+            },
+        )
+        .await
+        .expect("no-policy session");
+        assert_eq!(state.opened.load(Ordering::SeqCst), 1);
+        assert!(state.policy_denied.load(Ordering::SeqCst));
+        Session::close(Instance::new(session)).await.expect("close");
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
     }
 }
 

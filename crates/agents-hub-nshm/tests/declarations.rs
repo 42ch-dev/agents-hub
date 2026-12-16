@@ -30,6 +30,11 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         assert!(dts.contains(signature), "missing signature {signature}:\n{dts}");
     }
     assert_eq!(dts.matches("private constructor();").count(), 2, "constructors must be private:\n{dts}");
+    assert!(dts.contains("permissionPolicy: boolean"), "missing capability field:\n{dts}");
+    assert!(
+        dts.contains("policy?: (value: PermissionRequestView) => PermissionDecisionView | null;"),
+        "missing input-only permission callback declaration:\n{dts}"
+    );
 }
 
 #[test]

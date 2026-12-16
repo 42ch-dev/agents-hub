@@ -101,6 +101,7 @@ test("scripted permission callback decides and real callbacks refuse", async () 
   const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
   const real = discovery.runtimes.find((runtime) => runtime.entry !== "fixture-scripted");
   await app.fake("agents-hub", "script", ["permission"]);
+  expect(hub.capabilities(fixture).permissionPolicy).toBe(true);
   const allow = await hub.openSession(fixture, { profile: "agentic", policy: () => ({ allow: true }) });
   const allowed = await allow.turn({ profile: "agentic", prompt: "run" }, () => {});
   const deny = await hub.openSession(fixture, { profile: "agentic", policy: () => ({ allow: false }) });
@@ -110,13 +111,15 @@ test("scripted permission callback decides and real callbacks refuse", async () 
   await allow.close();
   await deny.close();
   if (real) {
-    let realCode = null;
+    expect(hub.capabilities(real).permissionPolicy).toBe(false);
+    let realRefusal = null;
     try {
       await hub.openSession(real, { profile: "agentic", policy: () => ({ allow: true }) });
     } catch (error) {
-      realCode = AgentsHub.parseRefusal(error)?.code;
+      realRefusal = AgentsHub.parseRefusal(error);
     }
-    expect(realCode).toBe("UNSUPPORTED");
+    expect(realRefusal?.code).toBe("UNSUPPORTED");
+    expect(realRefusal?.message).toContain("nsh-core 0.9");
   } else {
     console.log("PERMISSION_REAL_SKIPPED reason=no-real-runtime-discovered");
   }
