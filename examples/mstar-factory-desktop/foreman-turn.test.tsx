@@ -133,13 +133,16 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
       }
       expect(mcpCode).toBe("UNSUPPORTED");
       let pureCode = null;
+      let opened = null;
       try {
-        await hub.openSession(runtime, { profile: "pure_reasoning" });
+        opened = await hub.openSession(runtime, { profile: "pure_reasoning" });
       } catch (error) {
         pureCode = AgentsHub.parseRefusal(error)?.code;
       }
       if (runtime.entry === "omp") {
-        expect(pureCode).toBe(null);
+        if (opened === null) throw new Error(`omp session refused: ${pureCode}`);
+        const proof = await opened.close();
+        expect(proof.class).toBe("reclaimed");
       } else {
         expect(pureCode).toBe("UNSUPPORTED");
       }

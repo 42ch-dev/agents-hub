@@ -43,11 +43,22 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
         let report = run(config(fixture, driver, frames)).await;
         let names: Vec<CheckName> = report.results.iter().map(|result| result.name).collect();
         assert_eq!(names, CheckName::ALL);
+        let timeout_applicable = matches!(fixture, FixtureKind::Dsh | FixtureKind::OmpRpc);
         for result in &report.results {
-            assert!(
-                matches!(result.status, CheckStatus::Pass),
-                "{fixture:?} check failed: {result:?}"
-            );
+            if result.name == CheckName::Timeout && !timeout_applicable {
+                assert!(
+                    matches!(
+                        &result.status,
+                        CheckStatus::Skip { reason } if reason == "driver has no configurable timeout"
+                    ),
+                    "{fixture:?} timeout should skip: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result.status, CheckStatus::Pass),
+                    "{fixture:?} check failed: {result:?}"
+                );
+            }
             assert!(!result.evidence.is_empty());
         }
         let result = |name| {
@@ -57,17 +68,19 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
                 .find(|result| result.name == name)
                 .expect("named check")
         };
-        let timeout_evidence = &result(CheckName::Timeout).evidence;
-        assert!(
-            timeout_evidence.iter().any(|line| line == "timeout_code=TIMEOUT"),
-            "{fixture:?} timeout evidence: {timeout_evidence:?}"
-        );
-        assert!(timeout_evidence.iter().any(|line| line == "prompt_writes=1"));
-        assert!(
-            timeout_evidence
-                .iter()
-                .any(|line| line == "outer_watchdog=not_expired")
-        );
+        if timeout_applicable {
+            let timeout_evidence = &result(CheckName::Timeout).evidence;
+            assert!(
+                timeout_evidence.iter().any(|line| line == "timeout_code=TIMEOUT"),
+                "{fixture:?} timeout evidence: {timeout_evidence:?}"
+            );
+            assert!(timeout_evidence.iter().any(|line| line == "prompt_writes=1"));
+            assert!(
+                timeout_evidence
+                    .iter()
+                    .any(|line| line == "outer_watchdog=not_expired")
+            );
+        }
         let force_kill_evidence = &result(CheckName::ForceKillZeroOrphan).evidence;
         assert!(
             force_kill_evidence
@@ -158,9 +171,10 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
 
 #[tokio::test]
 async fn disabled_feature_skips_and_invalid_mismatch_fails() {
-    let skipped = run(config(FixtureKind::Claude, DriverId::Acp, 4)).await;
-    assert_eq!(skipped.results.len(), 8);
-    for result in &skipped.results {
+    let claude_results = run(config(FixtureKind::Claude, DriverId::Acp, 4)).await;
+    assert_eq!(claude_results.results.len(), 8);
+    #[cfg(not(feature = "claude"))]
+    for result in &claude_results.results {
         match &result.status {
             CheckStatus::Skip { reason } => {
                 assert!(reason.contains("feature disabled: claude"), "{reason}");
@@ -168,7 +182,16 @@ async fn disabled_feature_skips_and_invalid_mismatch_fails() {
             other => panic!("expected skip, got {other:?}"),
         }
     }
-    assert_eq!(skipped.reclaim.class, ReclaimClass::Unverified);
+    #[cfg(feature = "claude")]
+    for result in &claude_results.results {
+        assert_eq!(
+            result.status,
+            CheckStatus::Fail {
+                code: agents_hub_core::Refusal::Unsupported
+            }
+        );
+    }
+    assert_eq!(claude_results.reclaim.class, ReclaimClass::Unverified);
 
     for (fixture, driver) in [
         (FixtureKind::Acp, DriverId::Codex),
@@ -218,17 +241,26 @@ fn binary_prints_one_json_report_and_exits_nonzero_on_failure() {
     assert_eq!(results[0]["status"], "fail");
     assert_eq!(results[0]["code"], "INVALID_INPUT");
 
-    let skipped = Command::new(binary)
+    let claude = Command::new(binary)
         .args(["--fixture", "claude", "--driver", "acp"])
         .output()
-        .expect("run skipped binary");
-    assert!(skipped.status.success());
-    let stdout = String::from_utf8(skipped.stdout).expect("utf8 stdout");
+        .expect("run claude binary");
+    let stdout = String::from_utf8(claude.stdout).expect("utf8 stdout");
     assert_eq!(stdout.trim().lines().count(), 1);
     let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json report");
     let results = value["results"].as_array().expect("results array");
     assert_eq!(results.len(), 8);
     for result in results {
+        #[cfg(not(feature = "claude"))]
         assert_eq!(result["status"], "skip");
+        #[cfg(feature = "claude")]
+        {
+            assert_eq!(result["status"], "fail");
+            assert_eq!(result["code"], "UNSUPPORTED");
+        }
     }
+    #[cfg(not(feature = "claude"))]
+    assert!(claude.status.success());
+    #[cfg(feature = "claude")]
+    assert!(!claude.status.success());
 }

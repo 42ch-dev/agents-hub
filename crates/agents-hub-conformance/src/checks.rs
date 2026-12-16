@@ -993,13 +993,13 @@ fn judge_timeout(
     }
 }
 
-fn timeout_target(suite: &Suite) -> Option<Suite> {
+fn timeout_target(suite: &Suite) -> Result<Suite, &'static str> {
     let deadline = suite.config.deadline;
     match suite.config.fixture {
         FixtureKind::Dsh => {
             #[cfg(feature = "dsh")]
             {
-                return Some(sub_suite(
+                Ok(sub_suite(
                     suite,
                     FixtureKind::Dsh,
                     ActiveDriver::Dsh(agents_hub_native::DshDriver::with_timeouts(
@@ -1009,17 +1009,17 @@ fn timeout_target(suite: &Suite) -> Option<Suite> {
                         },
                     )),
                     deadline,
-                ));
+                ))
             }
             #[cfg(not(feature = "dsh"))]
             {
-                return None;
+                Err("driver feature disabled: dsh")
             }
         }
-        _ => {
+        FixtureKind::OmpRpc => {
             #[cfg(feature = "omp-rpc")]
             {
-                return Some(sub_suite(
+                Ok(sub_suite(
                     suite,
                     FixtureKind::OmpRpc,
                     ActiveDriver::OmpRpc(agents_hub_native::OmpRpcDriver::with_timeouts(
@@ -1030,12 +1030,15 @@ fn timeout_target(suite: &Suite) -> Option<Suite> {
                         },
                     )),
                     deadline,
-                ));
+                ))
             }
             #[cfg(not(feature = "omp-rpc"))]
             {
-                return None;
+                Err("driver feature disabled: omp-rpc")
             }
+        }
+        FixtureKind::Acp | FixtureKind::Codex | FixtureKind::Claude => {
+            Err("driver has no configurable timeout")
         }
     }
 }
@@ -1050,8 +1053,9 @@ async fn check_timeout(suite: &Suite) -> CheckOutcome {
             vec!["deadline_zero".to_owned()],
         );
     }
-    let Some(target) = timeout_target(suite) else {
-        return CheckOutcome::skip(name, "driver feature disabled: omp-rpc");
+    let target = match timeout_target(suite) {
+        Ok(target) => target,
+        Err(reason) => return CheckOutcome::skip(name, reason),
     };
     let temp = match tempfile::tempdir() {
         Ok(temp) => temp,

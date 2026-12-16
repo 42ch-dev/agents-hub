@@ -135,11 +135,9 @@ test("structured events preserve order, sequence and sensitive-data refusal", as
   const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
   const session = await hub.openSession(fixture, { profile: "pure_reasoning" });
   const frames: FrameView[] = [];
-  const acked: number[] = [];
   const outcome = await session.turn(pureRequest, (frame) => {
     frames.push(frame);
     hub.ack(frame.seq);
-    acked.push(frame.seq);
   });
   expect(outcome.stop.reason).toBe("end_turn");
   expect(frames.map((frame) => frame.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
@@ -156,7 +154,6 @@ test("structured events preserve order, sequence and sensitive-data refusal", as
   for (const frame of frames.slice(5)) {
     expect(frame).toEqual({ seq: frame.seq, kind: "status", message: "failed" });
   }
-  expect(acked).toEqual(frames.map((frame) => frame.seq));
   const serialized = JSON.stringify(frames);
   for (const canary of ["canary-password", "canary-key", "/Users/", "arbitrary driver status"]) {
     expect(serialized.includes(canary)).toBe(false);

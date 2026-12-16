@@ -28,7 +28,7 @@ mod events;
 mod fixture_process;
 #[cfg(feature = "fixture")]
 mod latency;
-use events::{EVENT_QUEUE_CAPACITY, EventMapper};
+use events::EventMapper;
 #[cfg(feature = "fixture")]
 use latency::LatencyTurnView;
 pub use events::{FrameView, StatusMessage};
@@ -734,7 +734,7 @@ impl Session {
                 let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 (sender, receiver)
             });
-        let (sender, mut receiver) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         #[cfg(feature = "fixture")]
         let sink = JsFrameSink {
             sender,
@@ -982,7 +982,7 @@ impl Session {
 }
 
 struct JsFrameSink {
-    sender: mpsc::Sender<FrameView>,
+    sender: mpsc::UnboundedSender<FrameView>,
     mapper: Mutex<EventMapper>,
     #[cfg(feature = "fixture")]
     latency: Option<Arc<latency::FrameMeasurement>>,
@@ -1022,10 +1022,9 @@ impl FrameSink for JsFrameSink {
         if let Some(latency) = &self.latency {
             latency.boundary(frame.seq());
         }
-        self.sender.try_send(frame).map_err(|error| match error {
-            tokio::sync::mpsc::error::TrySendError::Closed(_) => Refusal::Cancelled.into(),
-            tokio::sync::mpsc::error::TrySendError::Full(_) => Refusal::Timeout.into(),
-        })
+        self.sender
+            .send(frame)
+            .map_err(|_| Refusal::Cancelled.into())
     }
 }
 
@@ -2268,7 +2267,7 @@ mod tests {
 
     #[test]
     fn sink_maps_every_frame_without_dropping_events() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -2333,7 +2332,7 @@ mod tests {
 
     #[test]
     fn concurrent_producers_publish_in_sequence_order() {
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(512);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink = Arc::new(JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -2369,8 +2368,8 @@ mod tests {
     }
 
     #[test]
-    fn sink_applies_backpressure_and_closure_refusals() {
-        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    fn sink_delivers_burst_and_closure_refusal() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
@@ -2379,22 +2378,21 @@ mod tests {
             #[cfg(feature = "fixture")]
             permissions: None,
         };
-        sink.push(TurnFrame::Text {
-            delta: "first".to_owned(),
-        })
-        .expect("queued");
-        assert_eq!(
+        for _ in 0..128 {
             sink.push(TurnFrame::Text {
-                delta: "second".to_owned()
+                delta: "burst".to_owned(),
             })
-            .expect_err("full")
-            .code,
-            Refusal::Timeout
-        );
+            .expect("burst frame");
+        }
+        let mut sequences = Vec::new();
+        while let Ok(frame) = receiver.try_recv() {
+            sequences.push(frame.seq());
+        }
+        assert_eq!(sequences, (1..=128).collect::<Vec<_>>());
         drop(receiver);
         assert_eq!(
             sink.push(TurnFrame::Text {
-                delta: "third".to_owned()
+                delta: "closed".to_owned()
             })
             .expect_err("closed")
             .code,

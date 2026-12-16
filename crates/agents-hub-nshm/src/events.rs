@@ -10,7 +10,6 @@ use serde_json::{Map, Value};
 
 pub(crate) const MAX_STRING_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_TOOL_INPUT_BYTES: usize = 256 * 1024;
-pub(crate) const EVENT_QUEUE_CAPACITY: usize = 64;
 
 /// One ordered, allowlisted event delivered for a turn.
 #[derive(Debug, Clone, PartialEq)]

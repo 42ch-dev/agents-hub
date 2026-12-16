@@ -124,15 +124,11 @@ test("installed omp RPC refuses an unreadable destination before writing a promp
     const writes = session.rpcWrites();
     expect(writes).not.toBeNull();
     expect(writes!.prompts).toBe(0);
-    let closeCode = null;
-    try {
-      const proof = await session.close();
-      closeCode = `${proof.cleanup}/${proof.treeExit}`;
-    } catch (error) {
-      closeCode = pureRefusal(error).code;
-    }
-    console.log(`OMP_REAL_RUNTIME entry=omp launch=sealed promptWrites=${writes!.prompts} rpcWrites=${writes!.writes} observedFrames=${frames.length} frameKinds=${frames.map((frame) => frame.kind).join(",")} refusal=${refusal?.code} close=${closeCode} positiveTurn=false`);
-    expect(closeCode).not.toBeNull();
+    const proof = await session.close();
+    expect(proof.cleanup).toBe("done");
+    expect(proof.treeExit).toBe("gone");
+    expect(proof.class).toBe("reclaimed");
+    console.log(`OMP_REAL_RUNTIME entry=omp launch=sealed promptWrites=${writes!.prompts} rpcWrites=${writes!.writes} observedFrames=${frames.length} frameKinds=${frames.map((frame) => frame.kind).join(",")} refusal=${refusal?.code} close=${proof.cleanup}/${proof.treeExit} positiveTurn=false`);
   } finally {
     await hubWithCwd.close();
     await hub.close();
