@@ -44,30 +44,46 @@ const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 #[derive(Clone, Copy)]
 struct Deadlines {
     started: Instant,
-    startup: Instant,
-    total: Instant,
+    latency_started: Instant,
 }
 
 impl Deadlines {
     fn new() -> Self {
-        let now = Instant::now();
+        let started = Instant::now();
         Self {
-            started: now,
-            startup: now + STARTUP_BUDGET,
-            total: now + HANDSHAKE_BUDGET,
+            started,
+            latency_started: started,
         }
+    }
+
+    fn startup_deadline(&self) -> Instant {
+        self.started + STARTUP_BUDGET
+    }
+
+    fn total_deadline(&self) -> Instant {
+        self.started + HANDSHAKE_BUDGET
+    }
+
+    fn mark_handshake_start(&mut self) {
+        self.latency_started = Instant::now();
+    }
+
+    fn handshake_latency(&self) -> Duration {
+        self.latency_started.elapsed()
     }
 
     fn remaining(&self, stage: HandshakeStage, bound: Duration) -> Duration {
         let deadline = match stage {
-            HandshakeStage::Startup => self.startup,
-            HandshakeStage::Initialize | HandshakeStage::SessionNew => self.total,
+            HandshakeStage::Startup => self.startup_deadline(),
+            HandshakeStage::Initialize | HandshakeStage::SessionNew => self.total_deadline(),
         };
         bound.min(deadline.saturating_duration_since(Instant::now()))
     }
 
     fn shutdown_request(&self) -> ReclaimRequest {
-        let remaining = self.total.saturating_duration_since(Instant::now());
+        let remaining = self
+            .total_deadline()
+            .saturating_duration_since(Instant::now());
         ReclaimRequest {
             reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
             abort: AbortObservation::NotRequested,
@@ -86,7 +102,7 @@ impl Deadlines {
         if reclaimed {
             return primary;
         }
-        let timed_out = Instant::now() >= self.total;
+        let timed_out = Instant::now() >= self.total_deadline();
         let mut message = if timed_out {
             format!("{}; TIMEOUT:shutdown", primary.message)
         } else {
@@ -244,7 +260,7 @@ async fn wait_handshake<T>(
     trace: &HandshakeTrace,
     deadlines: &Deadlines,
 ) -> Result<T, Refused> {
-    match tokio::time::timeout_at(deadlines.total.into(), ready_rx).await {
+    match tokio::time::timeout_at(deadlines.total_deadline().into(), ready_rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => {
             if trace.startup_timed_out() {
@@ -514,7 +530,12 @@ impl AcpDriver {
             );
         let transport = ByteStreams::new(
             stdio.stdin.compat_write(),
-            FirstByteReader::with_startup(stdio.stdout, trace.clone(), deadlines.startup).compat(),
+            FirstByteReader::with_startup(
+                stdio.stdout,
+                trace.clone(),
+                deadlines.startup_deadline(),
+            )
+            .compat(),
         );
         let join = tokio::spawn(async move {
             let result = builder
@@ -625,7 +646,7 @@ impl Driver for AcpDriver {
         registry: &RuntimeRegistry,
     ) -> Result<ProbeReport, Refused> {
         let declared = declared_capabilities();
-        let deadlines = Deadlines::new();
+        let mut deadlines = Deadlines::new();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let (mut tree, stdio, runtime_handle) =
             spawn_acp(&self.supervisor, runtime, registry, &cwd).await?;
@@ -649,8 +670,14 @@ impl Driver for AcpDriver {
             );
         let transport = ByteStreams::new(
             stdio.stdin.compat_write(),
-            FirstByteReader::with_startup(stdio.stdout, trace.clone(), deadlines.startup).compat(),
+            FirstByteReader::with_startup(
+                stdio.stdout,
+                trace.clone(),
+                deadlines.startup_deadline(),
+            )
+            .compat(),
         );
+        deadlines.mark_handshake_start();
         let task_trace = trace.clone();
         let join = tokio::spawn(async move {
             let result = builder
@@ -664,7 +691,7 @@ impl Driver for AcpDriver {
                     .await
                     {
                         Ok(Ok(init)) => Ok((
-                            deadlines.started.elapsed(),
+                            deadlines.handshake_latency(),
                             declared.narrow(observed_from_agent(&init.agent_capabilities)),
                         )),
                         Ok(Err(error)) => Err(task_trace.classify_error(error)),
@@ -877,5 +904,27 @@ impl Session for AcpSession {
             budget: agents_hub_core::supervise::ReclaimBudget::default(),
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_latency_excludes_pre_connect_spawn_window() {
+        let now = Instant::now();
+        let mut deadlines = Deadlines::new();
+        deadlines.started = now
+            .checked_sub(Duration::from_secs(4))
+            .expect("past instant");
+        deadlines.latency_started = deadlines.started;
+        deadlines.mark_handshake_start();
+        assert!(deadlines.handshake_latency() < Duration::from_secs(1));
+        assert_eq!(
+            deadlines.total_deadline(),
+            deadlines.started + HANDSHAKE_BUDGET
+        );
+        assert!(deadlines.total_deadline() < now + HANDSHAKE_BUDGET);
     }
 }
