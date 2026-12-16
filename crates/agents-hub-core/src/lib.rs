@@ -5,6 +5,7 @@ mod contracts;
 mod handles;
 pub mod manifest;
 mod refusal;
+pub mod supervise;
 
 pub use capability::Capabilities;
 pub use contracts::{
