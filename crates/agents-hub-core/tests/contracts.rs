@@ -406,13 +406,15 @@ fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
     assert_eq!(policy(&request), PermissionDecision::Deny);
     let session = AgenticSession::new(policy.clone(), Vec::new()).expect("empty MCP list");
     assert_eq!(
-        session.bounds,
+        *session.bounds(),
         SessionBounds {
             max_turns: 16,
             idle: Duration::from_secs(300),
             working_set: 8
         }
     );
+    assert!(session.mcp_servers().is_empty());
+    assert_eq!(session.policy()(&request), PermissionDecision::Deny);
     assert_eq!(
         AgenticSession::required_capabilities(),
         Capabilities {

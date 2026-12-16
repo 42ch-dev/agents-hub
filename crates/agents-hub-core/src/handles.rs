@@ -99,7 +99,11 @@ impl FileId {
     }
 }
 
-/// A verified executable whose canonical path remains inside the kernel.
+/// A verified executable with metadata readable by the Rust driver boundary.
+///
+/// The canonical path is never exposed over the NSHM/JS boundary, where only
+/// opaque handles cross; Rust drivers read verified metadata from the registry.
+/// External crates cannot construct this type: verification is the only source.
 pub struct VerifiedRuntime {
     /// The opaque token issued to callers.
     pub handle: RuntimeHandle,
@@ -107,12 +111,14 @@ pub struct VerifiedRuntime {
     pub entry_id: String,
     /// The transport used to communicate with the executable.
     pub transport: Transport,
-    /// The verified canonical path, never exposed to callers.
+    /// The verified canonical path, readable only within the Rust driver boundary.
     pub canonical: PathBuf,
     /// Arguments belonging to the verified runtime recipe.
     pub args: Vec<String>,
     /// The executable identity observed during verification.
     pub file_id: FileId,
+    /// Prevents construction outside this module; verification is the sole source.
+    _seal: (),
 }
 
 impl fmt::Debug for VerifiedRuntime {
@@ -132,7 +138,8 @@ struct RegistryState {
     runtimes: BTreeMap<String, Arc<VerifiedRuntime>>,
 }
 
-/// Issues and resolves runtime handles without exposing executable paths.
+/// Issues and resolves runtime handles; handles are opaque across the NSHM/JS
+/// boundary, while Rust drivers resolve verified metadata from this registry.
 #[derive(Default, Clone)]
 pub struct RuntimeRegistry(Arc<Mutex<RegistryState>>);
 
@@ -233,6 +240,7 @@ mod tests {
             canonical: canonical.clone(),
             args: vec![],
             file_id,
+            _seal: (),
         });
         assert_eq!(registry.list(), vec![handle.clone()]);
         assert!(std::ptr::eq(
