@@ -2,6 +2,7 @@
 
 mod capability;
 mod contracts;
+pub mod discovery;
 mod handles;
 pub mod manifest;
 mod refusal;

@@ -1,0 +1,462 @@
+//! Nonce-framed, single-batch shell discovery and executable trust checks.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncReadExt;
+
+use crate::FileId;
+use crate::supervise::{
+    AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, Supervisor,
+};
+
+/// A shell dialect with a supported batch-probe script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeShell {
+    /// Zsh.
+    Zsh,
+    /// Bash.
+    Bash,
+    /// Fish.
+    Fish,
+    /// POSIX system shell.
+    Sh,
+}
+
+/// Caller-owned identity and timing for a discovery batch.
+#[derive(Debug, Clone)]
+pub struct ProbeEnv {
+    /// Absolute login-shell executable.
+    pub shell: PathBuf,
+    /// Isolated HOME used for shell startup files.
+    pub home: PathBuf,
+    /// Current user id used by the file trust rules.
+    pub uid: u32,
+    /// Maximum duration of the shell batch.
+    pub deadline: Duration,
+}
+
+/// One shell attempt, including the `/bin/sh` fallback.
+#[derive(Debug, Clone)]
+pub enum ShellAnswer {
+    /// A clean, nonce-framed batch.
+    Clean(BatchProbe),
+    /// A failed shell attempt and its diagnostic.
+    Failed(ProbeFailure),
+}
+
+/// Verified framing from one batch.
+#[derive(Debug, Clone)]
+pub struct BatchProbe {
+    /// Shell that actually ran.
+    pub shell: ProbeShell,
+    /// Whether this was the `/bin/sh -c` fallback.
+    pub fallback: bool,
+    /// Wall time including shell cleanup.
+    pub elapsed: Duration,
+    /// Command names paired with absolute paths reported by the shell.
+    pub found: Vec<(String, PathBuf)>,
+}
+
+/// A diagnostic that prevents treating absence as `NOT_INSTALLED`.
+#[derive(Debug, Clone)]
+pub struct ProbeFailure {
+    /// Requested shell dialect.
+    pub shell: ProbeShell,
+    /// Human-readable failure detail.
+    pub detail: String,
+}
+
+impl ProbeShell {
+    fn from_path(path: &Path) -> Option<Self> {
+        match path.file_name()?.to_str()? {
+            "zsh" => Some(Self::Zsh),
+            "bash" => Some(Self::Bash),
+            "fish" => Some(Self::Fish),
+            "sh" => Some(Self::Sh),
+            _ => None,
+        }
+    }
+
+    const ALL: [Self; 3] = [Self::Zsh, Self::Bash, Self::Fish];
+}
+
+impl ProbeShell {
+    fn login_args(script: &str) -> Vec<OsString> {
+        vec!["-lic".into(), script.into()]
+    }
+}
+
+struct Frame {
+    begin: String,
+    end: String,
+}
+
+impl Frame {
+    fn random() -> Result<Self, ProbeFailure> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).map_err(|error| ProbeFailure {
+            shell: ProbeShell::Sh,
+            detail: format!("nonce generation failed: {error}"),
+        })?;
+        let mut nonce = String::with_capacity(32);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            write!(&mut nonce, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        Ok(Self {
+            begin: format!("__AGENTS_HUB_{nonce}_BEGIN__"),
+            end: format!("__AGENTS_HUB_{nonce}_END__"),
+        })
+    }
+}
+
+/// Runs one login-shell batch and, when needed, a POSIX fallback batch.
+pub(crate) async fn probe(
+    commands: &[String],
+    env: &ProbeEnv,
+    supervisor: &Supervisor,
+) -> Vec<ShellAnswer> {
+    let requested = ProbeShell::from_path(&env.shell);
+    let mut answers = Vec::new();
+    for shell in ProbeShell::ALL {
+        let resolved = resolve_shell(shell);
+        let Some(program) = resolved else {
+            answers.push(ShellAnswer::Failed(ProbeFailure {
+                shell,
+                detail: "shell unavailable; using /bin/sh fallback".to_owned(),
+            }));
+            continue;
+        };
+        match trusted_file(&program, env.uid) {
+            Ok(_) => {
+                answers.push(run_batch(shell, false, &program, commands, env, supervisor).await)
+            }
+            Err(detail) => answers.push(ShellAnswer::Failed(ProbeFailure {
+                shell,
+                detail: format!(
+                    "shell is not a trusted executable: {detail}; using /bin/sh fallback"
+                ),
+            })),
+        }
+    }
+    if requested.is_none() {
+        answers.push(ShellAnswer::Failed(ProbeFailure {
+            shell: ProbeShell::Sh,
+            detail: "login shell is not a supported probe dialect; using /bin/sh fallback"
+                .to_owned(),
+        }));
+    }
+
+    let needs_fallback = answers
+        .iter()
+        .any(|answer| matches!(answer, ShellAnswer::Failed(_)));
+    if needs_fallback {
+        answers.push(
+            run_batch(
+                ProbeShell::Sh,
+                true,
+                Path::new("/bin/sh"),
+                commands,
+                env,
+                supervisor,
+            )
+            .await,
+        );
+    }
+    answers
+}
+
+async fn run_batch(
+    shell: ProbeShell,
+    fallback: bool,
+    program: &Path,
+    commands: &[String],
+    env: &ProbeEnv,
+    supervisor: &Supervisor,
+) -> ShellAnswer {
+    let started = Instant::now();
+    let frame = match Frame::random() {
+        Ok(frame) => frame,
+        Err(failure) => return ShellAnswer::Failed(failure),
+    };
+    let script = script_for(shell, commands, &frame);
+    let args: Vec<OsString> = if fallback {
+        vec!["-c".into(), script.into()]
+    } else {
+        ProbeShell::login_args(&script)
+    };
+    let home = env.home.to_string_lossy().into_owned();
+    let environment = [
+        ("HOME".to_owned(), OsString::from(home)),
+        ("PATH".to_owned(), OsString::from("/usr/bin:/bin")),
+        ("TERM".to_owned(), OsString::from("dumb")),
+        ("LANG".to_owned(), OsString::from("en_US.UTF-8")),
+    ];
+    let tree = match supervisor
+        .spawn(crate::supervise::SpawnSpec {
+            program,
+            args: &args,
+            cwd: &env.home,
+            env: &environment,
+            stdin: crate::supervise::StdioMode::Piped,
+            stdout: crate::supervise::StdioMode::Piped,
+            stderr: crate::supervise::StdioMode::Null,
+        })
+        .await
+    {
+        Ok(tree) => tree,
+        Err(error) => {
+            return ShellAnswer::Failed(ProbeFailure {
+                shell,
+                detail: error.to_string(),
+            });
+        }
+    };
+    let (mut process, mut pipes) = tree.into_parts();
+    drop(pipes.stdin);
+    let mut output = Vec::new();
+    let mut read = Box::pin(pipes.stdout.read_to_end(&mut output));
+    let read_result = tokio::time::timeout(env.deadline, &mut read).await;
+    if read_result.is_err() {
+        process
+            .reclaim(ReclaimRequest {
+                reason: ReclaimReason::Timeout,
+                abort: AbortObservation::NotRequested,
+                budget: ReclaimBudget::default(),
+            })
+            .await;
+        return ShellAnswer::Failed(ProbeFailure {
+            shell,
+            detail: format!("probe exceeded deadline {:?}", env.deadline),
+        });
+    }
+    let status = loop {
+        match process.leader() {
+            LeaderState::Exited(status) => break status,
+            LeaderState::Alive => tokio::time::sleep(Duration::from_millis(5)).await,
+            LeaderState::AlreadyReaped => {
+                return ShellAnswer::Failed(ProbeFailure {
+                    shell,
+                    detail: "probe leader could not be observed".to_owned(),
+                });
+            }
+        }
+    };
+    let proof = process
+        .reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: ReclaimBudget::default(),
+        })
+        .await;
+    if !status.success() {
+        return ShellAnswer::Failed(ProbeFailure {
+            shell,
+            detail: format!("probe exited with {status}"),
+        });
+    }
+    if let Err(error) = read_result.expect("deadline handled above") {
+        return ShellAnswer::Failed(ProbeFailure {
+            shell,
+            detail: format!("probe output failed: {error}"),
+        });
+    }
+    if proof.class() != crate::supervise::ReclaimClass::Reclaimed {
+        return ShellAnswer::Failed(ProbeFailure {
+            shell,
+            detail: format!("probe cleanup failed: {proof:?}"),
+        });
+    }
+    match parse_frame(&output, &frame, commands) {
+        Ok(found) => ShellAnswer::Clean(BatchProbe {
+            shell,
+            fallback,
+            elapsed: started.elapsed(),
+            found,
+        }),
+        Err(detail) => ShellAnswer::Failed(ProbeFailure { shell, detail }),
+    }
+}
+
+fn script_for(shell: ProbeShell, commands: &[String], frame: &Frame) -> String {
+    let mut script = String::new();
+    push_line(
+        &mut script,
+        &format!("printf '%s\\n' {}", quote(&frame.begin)),
+    );
+    if shell == ProbeShell::Fish {
+        push_line(
+            &mut script,
+            &format!(
+                "for c in {}",
+                commands
+                    .iter()
+                    .map(|command| quote(command))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        );
+    }
+    for command in commands {
+        let quoted = quote(command);
+        match shell {
+            ProbeShell::Fish => {
+                push_line(&mut script, "set -l p (command -v $c 2>/dev/null)");
+                push_line(
+                    &mut script,
+                    "string match -q '/*' -- $p; and printf '%s\\t%s\\n' $c $p",
+                );
+            }
+            ProbeShell::Zsh | ProbeShell::Bash | ProbeShell::Sh => {
+                push_line(
+                    &mut script,
+                    &format!("unalias -- {quoted} 2>/dev/null; command -v {quoted} 2>/dev/null"),
+                );
+                push_line(
+                    &mut script,
+                    &format!(
+                        "p=$(command -v {quoted} 2>/dev/null); rc=$?; if [ \"$rc\" -eq 0 ]; then case \"$p\" in /*) printf '%s\\t%s\\n' {quoted} \"$p\";; esac; fi"
+                    ),
+                );
+            }
+        }
+    }
+    if shell == ProbeShell::Fish {
+        push_line(&mut script, "end");
+    }
+    push_line(
+        &mut script,
+        &format!("printf '%s\\n' {}", quote(&frame.end)),
+    );
+    script
+}
+
+fn push_line(script: &mut String, line: &str) {
+    script.push_str(line);
+    script.push('\n');
+}
+
+fn parse_frame(
+    output: &[u8],
+    frame: &Frame,
+    commands: &[String],
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let output =
+        std::str::from_utf8(output).map_err(|error| format!("non-UTF-8 output: {error}"))?;
+    let begin = output.lines().filter(|line| *line == frame.begin).count();
+    let end = output.lines().filter(|line| *line == frame.end).count();
+    if begin != 1 || end != 1 {
+        return Err(format!(
+            "invalid sentinel framing: begin={begin}, end={end}"
+        ));
+    }
+    let body = output
+        .split_once(frame.begin.as_str())
+        .and_then(|(_, rest)| rest.split_once(frame.end.as_str()))
+        .map(|(body, _)| body)
+        .ok_or("invalid sentinel order")?;
+    let mut found = Vec::new();
+    for line in body.lines() {
+        let Some((command, path)) = line.split_once('\t') else {
+            continue;
+        };
+        if commands.iter().any(|expected| expected == command) && Path::new(path).is_absolute() {
+            found.push((command.to_owned(), PathBuf::from(path)));
+        }
+    }
+    Ok(found)
+}
+
+fn resolve_shell(shell: ProbeShell) -> Option<PathBuf> {
+    let name = match shell {
+        ProbeShell::Zsh => "zsh",
+        ProbeShell::Bash => "bash",
+        ProbeShell::Fish => "fish",
+        ProbeShell::Sh => "sh",
+    };
+    let path = PathBuf::from(format!("/usr/bin/{name}"));
+    if path.exists() {
+        return Some(path);
+    }
+    if name == "zsh" {
+        return Some(PathBuf::from("/bin/zsh"));
+    }
+    None
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Applies the runtime-probe file rules and bounded shebang chain validation.
+pub(crate) fn trusted_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
+    let mut current = path.to_path_buf();
+    for depth in 0..4 {
+        let metadata = fs::metadata(&current).map_err(|error| error.to_string())?;
+        validate_mode(&metadata, uid)?;
+        let canonical = fs::canonicalize(&current).map_err(|error| error.to_string())?;
+        if !canonical.is_file() {
+            return Err("not a regular file".to_owned());
+        }
+        use std::os::unix::fs::MetadataExt;
+        let identity = FileId {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.size(),
+            mtime_secs: metadata.mtime(),
+            mtime_nanos: u32::try_from(metadata.mtime_nsec())
+                .map_err(|_| "invalid mtime".to_owned())?,
+        };
+        let interpreter = shebang_interpreter(&canonical)?;
+        let Some(interpreter) = interpreter else {
+            return Ok((canonical, identity));
+        };
+        if depth == 3 {
+            return Err("shebang interpreter chain exceeds four files".to_owned());
+        }
+        current = interpreter;
+    }
+    Err("shebang interpreter chain exceeds four files".to_owned())
+}
+
+fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    if metadata.mode() & 0o111 == 0 {
+        return Err("not executable".to_owned());
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err("group or other writable".to_owned());
+    }
+    if metadata.uid() != 0 && metadata.uid() != uid {
+        return Err("foreign owner".to_owned());
+    }
+    Ok(())
+}
+
+fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut prefix = [0_u8; 2];
+    if file.read_exact(&mut prefix).is_err() {
+        return Ok(None);
+    }
+    if prefix != *b"#!" {
+        return Ok(None);
+    }
+    let mut line = String::new();
+    file.take(4096)
+        .read_to_string(&mut line)
+        .map_err(|error| error.to_string())?;
+    let interpreter = line.split_whitespace().next().ok_or("empty shebang")?;
+    if !Path::new(interpreter).is_absolute() {
+        return Err("shebang interpreter is not absolute".to_owned());
+    }
+    Ok(Some(PathBuf::from(interpreter)))
+}
