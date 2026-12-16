@@ -1,0 +1,16 @@
+{
+  "name": "mstar-factory-desktop",
+  "id": "com.example.mstarfactorydesktop",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "agents-hub-nshm": {
+      "path": "../../crates/agents-hub-nshm",
+      "features": [
+        "acp",
+        "codex",
+        "fixture"
+      ]
+    }
+  }
+}
