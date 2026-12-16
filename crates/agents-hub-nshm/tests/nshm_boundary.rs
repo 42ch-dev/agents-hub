@@ -49,8 +49,8 @@ fn declarations_are_opaque_and_forbid_host_control() {
 #[test]
 fn runtime_tokens_are_opaque_and_shape_checked() {
     for token in [
-        "rt_0000000000000000000000",
-        "rt_0123456789abcdef012345",
+        "rt_00000000000000000000000000000000",
+        "rt_0123456789abcdef0123456789abcdef",
     ] {
         let view = AgentsHub::parse_runtime(token.to_owned()).expect("runtime shape");
         assert_eq!(view.handle, token);
@@ -58,12 +58,12 @@ fn runtime_tokens_are_opaque_and_shape_checked() {
     for token in [
         "",
         "rt_",
-        "rt_0123456789abcdef01234",
-        "rt_0123456789abcdef0123456",
-        "rt_0123456789abcdef01234g",
-        "rt_0123456789ABCDEF012345",
-        "ses_0123456789abcdef012345",
-        "/tmp/rt_0123456789abcdef012345",
+        "rt_0123456789abcdef0123456789abcde",
+        "rt_0123456789abcdef0123456789abcdef0",
+        "rt_0123456789abcdef0123456789abcdeg",
+        "rt_0123456789ABCDEF0123456789ABCDEF",
+        "ses_0123456789abcdef0123456789abcdef",
+        "/tmp/rt_0123456789abcdef0123456789abcdef",
     ] {
         assert!(
             AgentsHub::parse_runtime(token.to_owned()).is_none(),

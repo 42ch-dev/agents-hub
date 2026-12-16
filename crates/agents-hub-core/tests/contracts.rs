@@ -6,7 +6,8 @@ use std::time::Duration;
 use agents_hub_core::{
     AgenticSession, Attestation, Capabilities, DenyAll, Destination, DriverId, McpServer,
     McpTransport, OneShotTask, PermissionDecision, PermissionRequest, PureReasoning, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionBounds, SessionSeal, Transport, TurnFrame,
+    Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionBounds, SessionHandle, SessionSeal,
+    Transport, TurnFrame, TurnHandle,
 };
 use serde_json::json;
 
@@ -493,8 +494,9 @@ fn verified_runtime_constructor_registers_through_public_ingress() {
 
 #[test]
 fn registry_refuses_handles_that_were_never_issued() {
-    let unknown: RuntimeHandle = serde_json::from_value(json!("rt_0000000000000000000000"))
-        .expect("deserialize opaque handle");
+    let unknown: RuntimeHandle =
+        serde_json::from_value(json!("rt_00000000000000000000000000000000"))
+            .expect("deserialize opaque handle");
     let registry = RuntimeRegistry::new();
     assert_eq!(
         registry.resolve(&unknown).unwrap_err().code,
@@ -505,6 +507,31 @@ fn registry_refuses_handles_that_were_never_issued() {
         Refusal::UnknownRuntime
     );
     assert!(registry.list().is_empty());
+}
+
+#[test]
+fn minted_handles_are_128_bit_lowercase_hex_and_unique() {
+    use std::collections::BTreeSet;
+
+    let minters: [(&str, fn() -> String); 3] = [
+        ("rt_", || RuntimeHandle::mint().as_str().to_owned()),
+        ("ses_", || SessionHandle::mint().as_str().to_owned()),
+        ("turn_", || TurnHandle::mint().as_str().to_owned()),
+    ];
+    for (prefix, mint) in minters {
+        let mut seen = BTreeSet::new();
+        for _ in 0..8 {
+            let token = mint();
+            assert!(token.starts_with(prefix));
+            let hex = &token[prefix.len()..];
+            assert_eq!(hex.len(), 32);
+            assert!(
+                hex.bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            );
+            assert!(seen.insert(token), "duplicate token minted for {prefix}");
+        }
+    }
 }
 
 #[test]

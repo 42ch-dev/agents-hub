@@ -542,11 +542,11 @@ pub fn refusal_to_js_error(refused: agents_hub_core::Refused) -> JsError {
 }
 
 /// Validates and returns an opaque runtime token without resolving it.
-/// Only the lowercase 22-hex shape minted by the kernel is accepted.
+/// Only the lowercase 32-hex shape minted by the kernel is accepted.
 #[must_use]
 pub fn parse_runtime(token: String) -> Option<RuntimeView> {
     let hex = token.strip_prefix("rt_")?;
-    (hex.len() == 22
+    (hex.len() == 32
         && hex
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
