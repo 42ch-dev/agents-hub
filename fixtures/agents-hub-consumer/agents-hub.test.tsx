@@ -1,0 +1,152 @@
+import { expect, open, test } from "nsh/test";
+import { AgentsHub } from "agents-hub";
+
+
+const consent = {
+  provider: "fixture",
+  modelId: "fixture-model",
+  api: "fixture",
+  baseUrl: "https://fixture.invalid",
+};
+
+const pureRequest = {
+  profile: "pure_reasoning" as const,
+  consent,
+  prompt: '{"ok":true}',
+  outputSchema: { type: "object" },
+};
+
+test("opaque discovery and real-driver PureReasoning refusal", async () => {
+  const app = await open("./App.tsx");
+  const hub = await AgentsHub.open();
+  const discovery = await hub.discover();
+  const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted").slice(0, 2);
+  const refusals = [];
+  expect(Object.keys(discovery).sort()).toEqual(["notInstalled", "probeFailed", "runtimes", "untrusted"]);
+  for (const runtime of discovery.runtimes) {
+    expect(Object.keys(runtime).sort()).toEqual(["entry", "handle"]);
+  }
+  if (real.length > 0) {
+    for (const runtime of real) {
+      try {
+        await hub.openSession(runtime, { profile: "pure_reasoning" });
+      } catch (error) {
+        refusals.push(AgentsHub.parseRefusal(error));
+      }
+    }
+    expect(refusals.length).toBe(real.length);
+    for (const refusal of refusals) {
+      expect(Object.keys(refusal ?? {}).sort()).toEqual(["code", "message"]);
+      expect(refusal?.code).toBe("UNSUPPORTED");
+    }
+  } else {
+    console.log("REAL_RUNTIME_SKIPPED reason=no-real-runtime-discovered");
+  }
+  const forbiddenKeys = ["command", "shell", "exec", "spawn", "environ", "environment", "credential", "pid", "path"];
+  const checkOpaque = (value: unknown) => {
+    if (typeof value === "string") {
+      expect(/(?:\/Users\/|\/home\/|\/tmp\/|\/var\/folders\/)/.test(value)).toBe(false);
+    } else if (Array.isArray(value)) {
+      value.forEach(checkOpaque);
+    } else if (value !== null && typeof value === "object") {
+      for (const [key, nested] of Object.entries(value)) {
+        expect(forbiddenKeys.includes(key.toLowerCase())).toBe(false);
+        checkOpaque(nested);
+      }
+    }
+  };
+  checkOpaque({ discovery, refusals });
+  await hub.close();
+});
+
+test("scripted attestation refusal preserves zero prompt count", async () => {
+  const app = await open("./App.tsx");
+  await app.fake("agents-hub", "script", ["attest state"]);
+  const hub = await AgentsHub.open();
+  const discovery = await hub.discover();
+  const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
+  const session = await hub.openSession(fixture, { profile: "pure_reasoning" });
+  for (const [field, code] of [
+    ["state", "PRELUDE_STATE_MISSING"],
+    ["system_prompt", "SEAL_SYSTEM_PROMPT_NOT_EMPTY"],
+    ["tools", "SEAL_TOOLS_NOT_EMPTY"],
+    ["history", "SEAL_HISTORY_NOT_EMPTY"],
+    ["model", "PRELUDE_MODEL_UNREADABLE"],
+    ["list", "PRELUDE_MODEL_LIST_NOT_PINNED"],
+    ["destination", "DESTINATION_CHANGED"],
+    ["upstream", "UPSTREAM_CHANGED"],
+  ]) {
+    await app.fake("agents-hub", "script", [`attest ${field}`]);
+    let parsed = null;
+    try {
+      await session.turn(pureRequest, () => {});
+    } catch (error) {
+      parsed = AgentsHub.parseRefusal(error);
+    }
+    expect(parsed?.code).toBe(code);
+    expect(await app.fake("agents-hub", "prompt_count")).toBe(0);
+  }
+  await app.fake("agents-hub", "script", ["attest ok"]);
+  const outcome = await session.turn(pureRequest, () => {});
+  expect(outcome.stop.reason).toBe("end_turn");
+  expect(await app.fake("agents-hub", "prompt_count")).toBe(1);
+  expect((await session.close()).cleanup).toBe("skipped");
+  await hub.close();
+});
+
+test("scripted permission callback decides and real callbacks refuse", async () => {
+  const app = await open("./App.tsx");
+  const hub = await AgentsHub.open();
+  const discovery = await hub.discover();
+  const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
+  const real = discovery.runtimes.find((runtime) => runtime.entry !== "fixture-scripted");
+  await app.fake("agents-hub", "script", ["permission"]);
+  const allow = await hub.openSession(fixture, { profile: "agentic", policy: () => ({ allow: true }) });
+  const allowed = await allow.turn({ profile: "agentic", prompt: "run" }, () => {});
+  const deny = await hub.openSession(fixture, { profile: "agentic", policy: () => ({ allow: false }) });
+  const denied = await deny.turn({ profile: "agentic", prompt: "run" }, () => {});
+  expect(allowed.stop.reason).toBe("end_turn");
+  expect(denied.stop.reason).toBe("cancelled");
+  await allow.close();
+  await deny.close();
+  if (real) {
+    let realCode = null;
+    try {
+      await hub.openSession(real, { profile: "agentic", policy: () => ({ allow: true }) });
+    } catch (error) {
+      realCode = AgentsHub.parseRefusal(error)?.code;
+    }
+    expect(realCode).toBe("UNSUPPORTED");
+  } else {
+    console.log("PERMISSION_REAL_SKIPPED reason=no-real-runtime-discovered");
+  }
+  await hub.close();
+});
+
+test("turn error drains frames posted before the refusal", async () => {
+  const app = await open("./App.tsx");
+  await app.fake("agents-hub", "script", ["frames-then-fail 3"]);
+  const hub = await AgentsHub.open();
+  const discovery = await hub.discover();
+  const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
+  const session = await hub.openSession(fixture, { profile: "pure_reasoning" });
+  const frames: string[] = [];
+  let refusal = null;
+  try {
+    await session.turn(pureRequest, (frame) => frames.push(frame.delta));
+  } catch (error) {
+    refusal = AgentsHub.parseRefusal(error);
+  }
+  expect(refusal?.code).toBe("INTERNAL");
+  expect(frames).toEqual(["frame-0", "frame-1", "frame-2"]);
+  await session.close();
+  await hub.close();
+});
+
+test("runtime surface has no arbitrary host operations", async () => {
+  const hub = await AgentsHub.open();
+  for (const method of ["command", "shell", "exec", "spawn", "environ", "credential", "pid", "path"]) {
+    expect(method in hub).toBe(false);
+  }
+  await hub.close();
+});

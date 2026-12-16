@@ -8,11 +8,20 @@ keywords = ["nshm"]
 
 [features]
 default = []
+acp = ["dep:agents-hub-acp"]
+codex = ["dep:agents-hub-native", "agents-hub-native/codex"]
+fixture = []
 
 [dependencies]
 agents-hub-core = { path = "../agents-hub-core" }
+agents-hub-acp = { path = "../agents-hub-acp", optional = true, default-features = false }
+agents-hub-native = { path = "../agents-hub-native", optional = true, default-features = false }
+async-trait.workspace = true
 nsh-core = "0.9"
 serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 nsh-core = { version = "0.9", features = ["declarations"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
