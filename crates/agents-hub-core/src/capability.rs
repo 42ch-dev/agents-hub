@@ -34,6 +34,18 @@ impl Capabilities {
         "resume",
     ];
 
+    /// Returns whether every capability required by `required` is present.
+    #[must_use]
+    pub const fn covers(self, required: Self) -> bool {
+        (!required.streaming || self.streaming)
+            && (!required.cancel || self.cancel)
+            && (!required.zero_tool_seal || self.zero_tool_seal)
+            && (!required.destination_attestation || self.destination_attestation)
+            && (!required.permission_policy || self.permission_policy)
+            && (!required.mcp_injection || self.mcp_injection)
+            && (!required.resume || self.resume)
+    }
+
     /// Returns the intersection of declared and observed capabilities.
     #[must_use]
     pub const fn narrow(self, observed: Self) -> Self {

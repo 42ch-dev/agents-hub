@@ -126,6 +126,7 @@ impl FixtureEnv {
             std::env::set_var("FIXTURE_PLAN_FILE", fixture.home.join("turn-started"));
             std::env::set_var("FIXTURE_PID_FILE", fixture.home.join("pids"));
             std::env::set_var("FIXTURE_REQUESTS_FILE", fixture.home.join("requests"));
+            std::env::set_var("FIXTURE_RECLAIM_FILE", fixture.home.join("reclaimed"));
         }
         Self
     }
@@ -139,6 +140,7 @@ impl Drop for FixtureEnv {
             "FIXTURE_PID_FILE",
             "FIXTURE_REQUESTS_FILE",
         ] {
+        for name in ["FIXTURE_PLAN", "FIXTURE_PLAN_FILE", "FIXTURE_PID_FILE", "FIXTURE_RECLAIM_FILE"] {
             unsafe {
                 std::env::remove_var(name);
             }
@@ -248,6 +250,65 @@ async fn delayed_model_list_and_thread_start_complete_handshake() {
         assert_eq!(requests.matches("thread/start").count(), 1, "plan {plan}");
         session.close().await.expect("close");
         assert_no_group_members(fixture_pid(&fixture)).await;
+async fn probe_failure_peer(
+    fixture: &Fixture,
+    script: &str,
+    name: &str,
+) -> (RuntimeRegistry, agents_hub_core::RuntimeHandle, PathBuf) {
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let verified = registry.resolve(&runtime).expect("verified runtime");
+    let peer_path = fixture.home.join("bin").join(name);
+    let peer_pid_file = fixture.home.join(format!("{name}.pid"));
+    fs::write(
+        &peer_path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\n/bin/sleep 30 &\n{script}\nwhile :; do /bin/sleep 1; done\n",
+            peer_pid_file.display()
+        ),
+    )
+    .expect("install failure peer");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&peer_path, fs::Permissions::from_mode(0o755))
+        .expect("failure peer mode");
+    let runtime = registry.issue(
+        agents_hub_core::VerifiedRuntime::verify(
+            "codex".to_owned(),
+            verified.transport.clone(),
+            &peer_path,
+            Vec::new(),
+        )
+        .expect("failure peer"),
+    );
+    (registry, runtime, peer_pid_file)
+}
+
+async fn assert_probe_failure_reclaims(
+    fixture: &Fixture,
+    script: &str,
+    name: &str,
+    expected: Refusal,
+    probe_budget: Duration,
+) {
+    let (registry, runtime, peer_pid_file) = probe_failure_peer(fixture, script, name).await;
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(probe_budget, CodexDriver.probe(&runtime, &registry))
+        .await
+        .expect("probe deadline");
+    let peer = fs::read_to_string(peer_pid_file)
+        .expect("peer pid file")
+        .trim()
+        .parse::<u32>()
+        .expect("peer pid");
+    let members = group_members(peer);
+    assert!(members.is_empty(), "probe survivors: {members:?}");
+    let drop_witness = fixture.home.join("reclaimed.drop");
+    assert_eq!(fs::read_to_string(&drop_witness).expect("client drop witness"), "after-reclaim");
+    assert!(started.elapsed() < probe_budget, "probe exceeded its deadline");
+    let error = result.expect_err("probe must fail");
+    assert_eq!(error.code, expected);
+    if expected == Refusal::DescendantsAlive || expected == Refusal::ReclaimUnverified {
+        assert!(error.source.is_some(), "original handshake cause was discarded");
     }
 }
 
@@ -308,6 +369,33 @@ async fn malformed_thread_start_is_protocol_error() {
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert_eq!(requests.matches("thread/start").count(), 1);
     assert_no_group_members(fixture_pid(&fixture)).await;
+async fn probe_handshake_error_reclaims_before_client_drop_without_orphans() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("hang");
+    let _env = FixtureEnv::set(&fixture, "hang");
+    assert_probe_failure_reclaims(
+        &fixture,
+        "IFS= read -r request\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"fixture initialize failure\"}}'",
+        "rejecting-peer",
+        Refusal::ProtocolError,
+        Duration::from_secs(5),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn probe_failure_reclaims_before_client_drop_without_orphans() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("hang");
+    let _env = FixtureEnv::set(&fixture, "hang");
+    assert_probe_failure_reclaims(
+        &fixture,
+        "trap '' TERM",
+        "stalled-codex",
+        Refusal::Timeout,
+        Duration::from_secs(13),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -457,7 +545,37 @@ async fn cancel_settles_interrupted_turn() {
             .await
     });
     wait_turn_started(&fixture).await;
-    session.cancel().await.expect("cancel");
+    let started = std::time::Instant::now();
+    session.cancel().await.expect("observed interrupt settles");
+    assert!(started.elapsed() < Duration::from_secs(1), "observed cancel missed its settlement budget");
+    let outcome = turn.await.expect("join").expect("turn result");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn silent_peer_cancel_returns_timeout() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("silent-interrupt");
+    let _env = FixtureEnv::set(&fixture, "silent-interrupt");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = Arc::new(fixture.open(&registry, &runtime, None).await);
+    let recorder = Recorder::default();
+    let turn_session = session.clone();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hang".to_owned(),
+                },
+                &recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    let result = session.cancel().await.expect_err("silent interrupt");
+    assert_eq!(result.code, Refusal::Timeout);
     let outcome = turn.await.expect("join").expect("turn result");
     assert_eq!(outcome.stop, StopReason::Cancelled);
     session.close().await.expect("close");
@@ -565,6 +683,7 @@ async fn double_cancel_during_drain_does_not_cancel_next_turn() {
                 Err(error) if error.code == Refusal::InvalidInput => {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
+                Err(error) if error.code == Refusal::Timeout && plan == "cancel-drain-timeout" => break,
                 Err(error) => panic!("first cancel failed for {plan}: {error:?}"),
             }
         }

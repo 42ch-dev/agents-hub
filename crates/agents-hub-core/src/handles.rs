@@ -25,13 +25,12 @@ macro_rules! opaque_handle {
             }
 
             pub fn mint() -> Self {
-                // shortcut: the pinned 22-hex token carries 88 bits, upgrade the format before requiring 128-bit entropy.
                 let mut bytes = [0_u8; 16];
                 getrandom::fill(&mut bytes)
                     .expect("operating system randomness is required for opaque handles");
-                let mut token = String::with_capacity($prefix.len() + 22);
+                let mut token = String::with_capacity($prefix.len() + 32);
                 token.push_str($prefix);
-                for byte in &bytes[..11] {
+                for byte in bytes {
                     use std::fmt::Write as _;
                     write!(token, "{byte:02x}").expect("writing to a string cannot fail");
                 }
@@ -449,7 +448,7 @@ mod tests {
             ("turn_", TurnHandle::mint().as_str().to_owned()),
         ] {
             assert!(token.starts_with(prefix));
-            assert_eq!(token.len(), prefix.len() + 22);
+            assert_eq!(token.len(), prefix.len() + 32);
             assert!(
                 token[prefix.len()..]
                     .bytes()

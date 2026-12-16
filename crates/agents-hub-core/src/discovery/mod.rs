@@ -18,6 +18,8 @@ use crate::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
 pub enum Discovered {
     /// A verified executable registered in the kernel.
     Verified(RuntimeHandle),
+    /// The manifest entry is detection-only and has no verified transport.
+    Detected,
     /// The batch was clean but did not report this name.
     NotInstalled,
     /// No clean probe could be obtained.
@@ -104,10 +106,15 @@ impl Discovery {
         let mut candidates = Vec::new();
         for (entry_id, command) in manifest.probe_commands() {
             let entry = entries[entry_id.as_str()];
-            if entry.transport.is_none() {
-                continue;
-            }
-            let verdict = if clean.is_empty() {
+            let verdict = if entry.transport.is_none() {
+                if clean.is_empty() {
+                    Discovered::ProbeFailed("all shell batches failed".to_owned())
+                } else if reported.get(&command).is_some_and(|paths| !paths.is_empty()) {
+                    Discovered::Detected
+                } else {
+                    Discovered::NotInstalled
+                }
+            } else if clean.is_empty() {
                 Discovered::ProbeFailed("all shell batches failed".to_owned())
             } else if reported.get(&command).is_none_or(BTreeSet::is_empty) {
                 Discovered::NotInstalled

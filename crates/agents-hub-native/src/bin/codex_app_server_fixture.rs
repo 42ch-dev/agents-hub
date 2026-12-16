@@ -215,6 +215,9 @@ async fn run() {
                 if let Some((_, _, replies)) = active.take() {
                     let _ = replies.send(serde_json::Value::Null);
                 }
+                if plan == "silent-interrupt" {
+                    std::future::pending::<()>().await;
+                }
                 respond(&writer, &request.id, &TurnInterruptResponse::default()).await;
             }
             _ => error_response(&writer, &request.id, -32601, "method not supported").await,
