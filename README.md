@@ -18,7 +18,8 @@ decision is recorded in the
 - `crates/agents-hub-core` — core contracts, manifest/discovery runtime and supervision
 - `crates/agents-hub-nshm` — opaque Native Shell module boundary for streaming, cancel and reclaim
 - `crates/agents-hub-acp` — official ACP driver (feature-gated)
-- `crates/agents-hub-native` — native SDK (`codex-codes`) driver (feature-gated)
+- `crates/agents-hub-native` — feature-gated native SDK (`claude-codes`, `codex-codes`, `deepseek-harness-sdk`) and `omp --mode rpc` drivers
+- `crates/agents-hub-conformance` — black-box conformance suite with eight checks
 
 Consumer examples and fixtures:
 
