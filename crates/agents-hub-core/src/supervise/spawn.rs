@@ -1,0 +1,74 @@
+//! Cross-platform detached command construction.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::Command;
+
+/// How a child's standard streams are wired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdioMode {
+    /// Create a pipe the parent owns.
+    Piped,
+    /// Connect to the null device.
+    Null,
+}
+
+/// The complete description of a child tree spawn. `env` is an allowlist; the host
+/// environment is cleared before the allowlisted entries are applied.
+pub struct SpawnSpec<'a> {
+    /// Absolute, already verified executable path.
+    pub program: &'a Path,
+    /// Command arguments.
+    pub args: &'a [OsString],
+    /// Working directory for the child.
+    pub cwd: &'a Path,
+    /// The only environment entries the child sees.
+    pub env: &'a [(String, OsString)],
+    /// Standard input wiring.
+    pub stdin: StdioMode,
+    /// Standard output wiring.
+    pub stdout: StdioMode,
+    /// Standard error wiring.
+    pub stderr: StdioMode,
+}
+
+/// Windows creation flag that keeps a child from opening a console window.
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Builds a command isolated from the caller's terminal and process group.
+///
+/// Unix: `setsid()` in `pre_exec`, so the tree has no controlling terminal and its
+/// process group id equals the leader pid. The driver must keep the leader unreaped
+/// until reclaim finishes so that id cannot be recycled while group signals are sent.
+/// Windows: `CREATE_NO_WINDOW`. Other targets: the command is returned unchanged.
+#[cfg(unix)]
+pub fn detached_command(program: &Path) -> Command {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new(program);
+    // SAFETY: `setsid` is async-signal-safe and only invokes one syscall in the child.
+    unsafe {
+        command.pre_exec(|| {
+            rustix::process::setsid()
+                .map(|_| ())
+                .map_err(std::io::Error::from)
+        });
+    }
+    command
+}
+
+/// Builds a command isolated from the caller's terminal and process group.
+#[cfg(windows)]
+pub fn detached_command(program: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = Command::new(program);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+/// Builds a command isolated from the caller's terminal and process group.
+#[cfg(not(any(unix, windows)))]
+pub fn detached_command(program: &Path) -> Command {
+    Command::new(program)
+}

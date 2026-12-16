@@ -1,0 +1,18 @@
+[package]
+name = "agents-hub-nshm"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+publish = false
+keywords = ["nshm"]
+
+[features]
+default = []
+
+[dependencies]
+agents-hub-core = { path = "../agents-hub-core" }
+nsh-core = "0.9"
+serde_json.workspace = true
+
+[dev-dependencies]
+nsh-core = { version = "0.9", features = ["declarations"] }
