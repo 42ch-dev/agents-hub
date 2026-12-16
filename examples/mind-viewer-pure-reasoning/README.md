@@ -21,6 +21,6 @@ The tests cover:
 - discovered ACP and native runtimes refusing PureReasoning with `UNSUPPORTED`, with observed entries logged;
 - the eight scripted prelude refusals preserving zero prompt count and emitting no frames;
 - a matching scripted turn writing exactly one prompt;
-- the installed `omp --mode rpc` driver through real discovery and NSHM session launch, without a provider call. The sealed synthetic model is intentionally unavailable: the test observes the real launch/refusal and retained reclaim failure rather than treating a scripted fixture as real-runtime success. Missing `omp` logs `SKIPPED_NO_RUNTIME`.
+- the installed `omp --mode rpc` driver through real discovery, sealed launch, the consent-bound `models.yml` catalog, RPC protocol-2 negotiation and prelude attestation, without writing a prompt. The test submits an unreadable consent base URL so the installed runtime reports state and the kernel refuses `PRELUDE_MODEL_UNREADABLE` with no frames and zero prompt writes, then records the reclaim proof on close. Missing `omp` logs `SKIPPED_NO_RUNTIME`.
 
-No live provider, credential or model call is made. A real omp positive turn requires a locally available consent-bound model and is not claimed by the synthetic refusal path.
+No live provider, credential or model call is made. With a readable synthetic destination the installed sealed runtime has an empty system prompt (`NULL_PROMPT=true` in the private `.env`) and the prelude accepts, so this test does not claim a positive real turn or a non-empty-system-prompt refusal. Early-exit reclaim residual I-000010 remains disclosed and is not hidden by the close proof observed here.

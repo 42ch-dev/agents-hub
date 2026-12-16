@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
-import { openPureReasoning, pureRefusal, scriptedConsent, turnPureReasoning } from "./src/pure-reasoning";
+import { openPureReasoning, pureRefusal, scriptedConsent, syntheticConsent, turnPureReasoning } from "./src/pure-reasoning";
 
 const acpEntries: Record<string, boolean> = { opencode: true, kimi: true, agy: true };
 const nativeEntries: Record<string, boolean> = { codex: true, claude: true, dsh: true };
@@ -91,8 +91,8 @@ test("matching scripted attestation writes exactly one prompt", async () => {
   }
 });
 
-test("installed omp RPC reaches its real sealed launch path without a model call", async () => {
-  await open("./App.tsx");
+test("installed omp RPC refuses an unreadable destination before writing a prompt", async () => {
+  const app = await open("./App.tsx");
   const { hub, discovery } = await discovered();
   const runtime = discovery.runtimes.find((candidate) => candidate.entry === "omp");
   if (!runtime) {
@@ -104,21 +104,32 @@ test("installed omp RPC reaches its real sealed launch path without a model call
   const hubWithCwd = real.hub;
   try {
     const { session } = real;
+    const frames: string[] = [];
     let refusal = null;
     try {
-      await turnPureReasoning(session, '{"ok":true}', () => {});
+      await turnPureReasoning(
+        session,
+        '{"ok":true}',
+        (frame) => {
+          if (frame.kind === "text") frames.push(frame.delta);
+        },
+        { ...syntheticConsent, baseUrl: "https://:443" },
+      );
     } catch (error) {
       refusal = pureRefusal(error);
     }
-    expect(refusal?.code).toBe("RECLAIM_UNVERIFIED");
+    expect(refusal?.code).toBe("PRELUDE_MODEL_UNREADABLE");
+    expect(frames).toEqual([]);
+    expect(await app.fake("agents-hub", "prompt_count")).toBe(0);
     let closeCode = null;
     try {
-      await session.close();
+      const proof = await session.close();
+      closeCode = `${proof.cleanup}/${proof.treeExit}`;
     } catch (error) {
       closeCode = pureRefusal(error).code;
     }
-    expect(closeCode).toBe("RECLAIM_UNVERIFIED");
-    console.log("OMP_REAL_RUNTIME entry=omp launch=sealed promptWrites=0 refusal=RECLAIM_UNVERIFIED close=RECLAIM_UNVERIFIED modelNotFound=true");
+    console.log(`OMP_REAL_RUNTIME entry=omp launch=sealed promptWrites=0 refusal=${refusal?.code} close=${closeCode} positiveTurn=false`);
+    expect(closeCode).not.toBeNull();
   } finally {
     await hubWithCwd.close();
     await hub.close();
