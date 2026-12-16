@@ -253,33 +253,56 @@ async fn run_batch(
             budget: ReclaimBudget::default(),
         })
         .await;
-    if !status.success() {
-        return ShellAnswer::Failed(ProbeFailure {
-            shell,
-            detail: format!("probe exited with {status}"),
-        });
-    }
-    if let Err(error) = read_result.expect("deadline handled above") {
-        return ShellAnswer::Failed(ProbeFailure {
-            shell,
-            detail: format!("probe output failed: {error}"),
-        });
-    }
-    if proof.class() != crate::supervise::ReclaimClass::Reclaimed {
-        return ShellAnswer::Failed(ProbeFailure {
-            shell,
-            detail: format!("probe cleanup failed: {proof:?}"),
-        });
-    }
-    match parse_frame(&output, &frame, commands) {
+    let read_error = read_result
+        .expect("deadline handled above")
+        .err()
+        .map(|error| error.to_string());
+    let cleanup_error = (proof.class() != crate::supervise::ReclaimClass::Reclaimed)
+        .then(|| format!("probe cleanup failed: {proof:?}"));
+    match finish_batch(
+        shell,
+        &status,
+        read_error,
+        cleanup_error,
+        &output,
+        &frame,
+        commands,
+    ) {
         Ok(found) => ShellAnswer::Clean(BatchProbe {
             shell,
             fallback,
             elapsed: started.elapsed(),
             found,
         }),
-        Err(detail) => ShellAnswer::Failed(ProbeFailure { shell, detail }),
+        Err(failure) => ShellAnswer::Failed(failure),
     }
+}
+
+fn finish_batch(
+    shell: ProbeShell,
+    status: &std::process::ExitStatus,
+    read_error: Option<String>,
+    cleanup_error: Option<String>,
+    output: &[u8],
+    frame: &Frame,
+    commands: &[String],
+) -> Result<Vec<(String, PathBuf)>, ProbeFailure> {
+    if !status.success() {
+        return Err(ProbeFailure {
+            shell,
+            detail: format!("probe exited with {status}"),
+        });
+    }
+    if let Some(error) = read_error {
+        return Err(ProbeFailure {
+            shell,
+            detail: format!("probe output failed: {error}"),
+        });
+    }
+    if let Some(detail) = cleanup_error {
+        return Err(ProbeFailure { shell, detail });
+    }
+    parse_frame(output, frame, commands).map_err(|detail| ProbeFailure { shell, detail })
 }
 
 fn script_for(shell: ProbeShell, commands: &[String], frame: &Frame) -> String {
@@ -460,4 +483,81 @@ fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
         return Err("shebang interpreter is not absolute".to_owned());
     }
     Ok(Some(PathBuf::from(interpreter)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::*;
+
+    fn frame() -> Frame {
+        Frame {
+            begin: "__AGENTS_HUB_TEST_BEGIN__".to_owned(),
+            end: "__AGENTS_HUB_TEST_END__".to_owned(),
+        }
+    }
+
+    fn commands() -> Vec<String> {
+        vec!["ke-shell".to_owned()]
+    }
+
+    #[test]
+    fn finish_batch_accepts_cleanly_framed_output() {
+        let frame = frame();
+        let output = format!("{}\nke-shell\t/usr/bin/ke-shell\n{}\n", frame.begin, frame.end);
+        let found = finish_batch(
+            ProbeShell::Bash,
+            &std::process::ExitStatus::from_raw(0),
+            None,
+            None,
+            output.as_bytes(),
+            &frame,
+            &commands(),
+        )
+        .expect("clean batch");
+        assert_eq!(
+            found,
+            vec![("ke-shell".to_owned(), PathBuf::from("/usr/bin/ke-shell"))]
+        );
+    }
+
+    #[test]
+    fn finish_batch_fails_when_shell_exits_nonzero_after_begin() {
+        let frame = frame();
+        let output = format!("{}\n", frame.begin);
+        let failure = finish_batch(
+            ProbeShell::Bash,
+            &std::process::ExitStatus::from_raw(1 << 8),
+            None,
+            None,
+            output.as_bytes(),
+            &frame,
+            &commands(),
+        )
+        .expect_err("non-zero exit after BEGIN must fail the probe");
+        assert_eq!(failure.shell, ProbeShell::Bash);
+        assert!(failure.detail.contains("probe exited"), "{failure:?}");
+    }
+
+    #[test]
+    fn finish_batch_fails_when_end_sentinel_is_missing() {
+        let frame = frame();
+        let output = format!("{}\nke-shell\t/usr/bin/ke-shell\n", frame.begin);
+        let failure = finish_batch(
+            ProbeShell::Zsh,
+            &std::process::ExitStatus::from_raw(0),
+            None,
+            None,
+            output.as_bytes(),
+            &frame,
+            &commands(),
+        )
+        .expect_err("missing END sentinel must fail the probe");
+        assert_eq!(failure.shell, ProbeShell::Zsh);
+        assert!(
+            failure.detail.contains("invalid sentinel framing"),
+            "{failure:?}"
+        );
+    }
 }
