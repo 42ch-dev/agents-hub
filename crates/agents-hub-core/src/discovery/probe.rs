@@ -553,10 +553,11 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("set mode");
         let owner = fs::metadata(&executable).expect("metadata").uid();
         assert!(trusted_file(&executable, owner).is_ok(), "same owner is trusted");
+        let other = if owner == 0 { 1 } else { owner + 1 };
         if owner == 0 {
-            assert!(trusted_file(&executable, 1001).is_ok(), "root-owned executable is trusted");
+            assert!(trusted_file(&executable, other).is_ok(), "root-owned executable is trusted");
         } else {
-            assert!(trusted_file(&executable, 1001)
+            assert!(trusted_file(&executable, other)
                 .expect_err("unequal nonroot owner")
                 .contains("foreign owner"));
         }

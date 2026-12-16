@@ -227,6 +227,7 @@ async fn reclaim_handshake_failure(
     cause: Refused,
     before_drop: impl FnOnce(),
 ) -> Refused {
+    #[cfg(feature = "fixture")]
     let reclaimed = std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from);
     let proof = tree
         .reclaim(ReclaimRequest {
@@ -235,6 +236,7 @@ async fn reclaim_handshake_failure(
             budget: RECLAIM_BUDGET,
         })
         .await;
+    #[cfg(feature = "fixture")]
     if let Some(path) = reclaimed {
         let _ = std::fs::write(path, b"reclaimed");
     }
