@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 agents-hub-core = { path = "../agents-hub-core" }
-agent-client-protocol = { version = "5.9", default-features = false }
+agent-client-protocol = { version = "=5.9.0", default-features = false }
 async-trait.workspace = true
 tokio.workspace = true
 tokio-util = { version = "0.7", features = ["compat"] }
@@ -19,7 +19,7 @@ default = []
 fixture = ["agent-client-protocol/stdio"]
 
 [dev-dependencies]
-agent-client-protocol = { version = "5.9", features = ["stdio"] }
+agent-client-protocol = { version = "=5.9.0", default-features = false, features = ["stdio"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
