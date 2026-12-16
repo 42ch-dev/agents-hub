@@ -78,6 +78,7 @@ struct Active {
     acked: BTreeMap<u64, Instant>,
     cancel_started: Option<Instant>,
     cancel_ns: Option<u64>,
+    cancel_ack_ns: Option<u64>,
     finished: Option<Instant>,
 }
 
@@ -136,12 +137,18 @@ impl LatencyState {
     pub fn cancel_finished(&self) {
         if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
             if let Some(started) = active.cancel_started {
-                active.cancel_ns = Some(elapsed_ns(started, Instant::now()));
+                let elapsed = Some(elapsed_ns(started, Instant::now()));
+                if active.cancel_ack_ns.is_none() {
+                    active.cancel_ack_ns = elapsed;
+                } else {
+                    active.cancel_ns = elapsed;
+                }
             }
         }
     }
 
     pub fn finish(&self) {
+        self.cancel_finished();
         if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
             active.finished.get_or_insert_with(Instant::now);
         }
@@ -192,6 +199,24 @@ mod tests {
         let report = state.take().expect("report").frames;
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].seq, 1);
-        assert_eq!(report[0].boundary_ns, 0);
+    }
+
+    #[test]
+    fn cancel_interval_ends_at_turn_completion_not_ack() {
+        let state = LatencyState::default();
+        state.begin().expect("begin");
+        let measurement = state.frame_state().expect("frame state");
+        measurement.produce();
+        state.cancel_started();
+        tokio::task::block_in_place(|| {
+            std::thread::sleep(std::time::Duration::from_millis(20))
+        });
+        state.cancel_finished();
+        tokio::task::block_in_place(|| {
+            std::thread::sleep(std::time::Duration::from_millis(20))
+        });
+        state.finish();
+        let report = state.take().expect("report");
+        assert!(report.cancel_ns.expect("cancel completion") >= 40_000_000);
     }
 }

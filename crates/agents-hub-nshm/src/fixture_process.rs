@@ -1,7 +1,7 @@
 //! Fixture-only supervised JSON-lines process driver for NSHM latency measurements.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -120,6 +120,10 @@ impl Session for LatencySession {
             .unwrap_or(0)
             .min(1000);
         let hang = plan.get("hang").and_then(Value::as_bool).unwrap_or(false);
+        let cancel_delay_ms = plan
+            .get("cancel_delay_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let verified = current_fixture()?;
         let supervisor = Supervisor::new();
         let spawned = supervisor
@@ -128,6 +132,7 @@ impl Session for LatencySession {
                 args: &[
                     OsString::from(frames.to_string()),
                     OsString::from(if hang { "hang" } else { "stream" }),
+                    OsString::from(cancel_delay_ms.to_string()),
                 ],
                 cwd: Path::new("/"),
                 env: &[],
@@ -188,9 +193,12 @@ impl Session for LatencySession {
                 stop: StopReason::Cancelled,
                 usage: None,
             });
-            *self.cancel_done.lock().await = Some(Ok(()));
             drop(stdio.stdin);
+            if cancel_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(cancel_delay_ms)).await;
+            }
             reclaim(self).await;
+            *self.cancel_done.lock().await = Some(Ok(()));
             return outcome;
         }
 
@@ -235,14 +243,14 @@ impl Session for LatencySession {
                 }
             }
         };
+        drop(stdio.stdin);
+        reclaim(self).await;
         *self.cancel_done.lock().await = Some(
             result
                 .as_ref()
                 .map(|_| ())
                 .map_err(|error| Refused::from(error.code)),
         );
-        drop(stdio.stdin);
-        reclaim(self).await;
         result
     }
 
@@ -293,21 +301,23 @@ async fn reclaim(session: &LatencySession) -> ReclaimProof {
     .await
 }
 
-fn current_fixture() -> Result<Arc<VerifiedRuntime>, Refused> {
+fn current_fixture() -> Result<VerifiedRuntime, Refused> {
     let executable = std::env::current_exe().map_err(|_| Refusal::UntrustedFile)?;
-    let sibling = executable
-        .parent()
-        .ok_or(Refusal::UntrustedFile)?
-        .join(format!(
-            "nshm-latency-fixture{}",
-            std::env::consts::EXE_SUFFIX
-        ));
-    Ok(Arc::new(VerifiedRuntime::verify(
+    optional_fixture(&executable).ok_or(Refusal::UntrustedFile.into())
+}
+
+pub(crate) fn optional_fixture(executable: &Path) -> Option<VerifiedRuntime> {
+    let sibling = executable.parent()?.join(format!(
+        "nshm-latency-fixture{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    VerifiedRuntime::verify(
         "fixture-latency-process".to_owned(),
         LatencyDriver.transport(),
         &sibling,
         Vec::new(),
-    )?))
+    )
+    .ok()
 }
 
 pub fn fixture_transport() -> Transport {
@@ -317,13 +327,31 @@ pub fn fixture_transport() -> Transport {
     }
 }
 
-pub fn fixture_path() -> PathBuf {
-    std::env::current_exe()
-        .expect("current executable")
-        .parent()
-        .expect("executable directory")
-        .join(format!(
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_omits_missing_and_rejected_optional_helper() {
+        let directory = tempfile::tempdir().expect("temporary executable directory");
+        let executable = directory.path().join("nshm-host");
+        std::fs::write(&executable, b"host").expect("host executable");
+        assert!(optional_fixture(&executable).is_none());
+
+        let helper = directory.path().join(format!(
             "nshm-latency-fixture{}",
             std::env::consts::EXE_SUFFIX
-        ))
+        ));
+        std::fs::write(&helper, b"not executable").expect("rejected helper");
+        assert!(optional_fixture(&executable).is_none());
+        let error = VerifiedRuntime::verify(
+            "fixture-latency-process".to_owned(),
+            LatencyDriver.transport(),
+            &helper,
+            Vec::new(),
+        )
+        .expect_err("rejected helper");
+        assert_eq!(error.code, Refusal::UntrustedFile);
+        assert!(!error.to_string().contains(directory.path().to_string_lossy().as_ref()));
+    }
 }

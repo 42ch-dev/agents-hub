@@ -618,6 +618,17 @@ struct ScriptedTurn {
     policy: Option<Callback<PermissionRequestView, PermissionDecisionView>>,
 }
 
+/// Fixture-only counts of flushed RPC writes and their prompt subset.
+#[cfg(feature = "fixture")]
+#[derive(Debug, Clone, Copy, JsObject)]
+#[prop(exact)]
+pub struct RpcWriteView {
+    /// Total RPC lines flushed to the child process.
+    pub writes: u64,
+    /// RPC lines that carry a consumer prompt.
+    pub prompts: u64,
+}
+
 #[class]
 impl Session {
     fn new(session: Box<dyn DriverSession>) -> Self {
@@ -869,6 +880,23 @@ impl Session {
         this.with(|value| value.latency.take())
     }
 
+    /// Returns fixture-only transport write counts for an omp RPC session.
+    #[cfg(feature = "fixture")]
+    pub fn rpc_writes(this: Instance<Self>) -> Option<RpcWriteView> {
+        this.with(|value| {
+            let _session = value.session.as_ref();
+            #[cfg(feature = "omp-rpc")]
+            if let Some(driver) = _session.as_any().downcast_ref::<agents_hub_native::OmpRpcSession>() {
+                let observation = driver.rpc_writes();
+                return Some(RpcWriteView {
+                    writes: observation.writes(),
+                    prompts: observation.prompts(),
+                });
+            }
+            None
+        })
+    }
+
     /// Reclaims the session and returns the driver's real proof.
     ///
     /// # Errors
@@ -988,11 +1016,8 @@ impl FrameSink for JsFrameSink {
     }
 
     fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
-        let frame = self
-            .mapper
-            .lock()
-            .expect("event mapper poisoned")
-            .map(frame);
+        let mut mapper = self.mapper.lock().expect("event mapper poisoned");
+        let frame = mapper.map(frame);
         #[cfg(feature = "fixture")]
         if let Some(latency) = &self.latency {
             latency.boundary(frame.seq());
@@ -1126,11 +1151,7 @@ impl AgentsHub {
         #[cfg(feature = "fixture")]
         {
             let executable = std::env::current_exe()
-                .map_err(|error| Refused {
-                    code: Refusal::Internal,
-                    message: error.to_string(),
-                    source: None,
-                })
+                .map_err(|_| Refused::from(Refusal::UntrustedFile))
                 .map_err(refusal_to_js_error)?;
             let transport = Transport::Rpc {
                 protocol: "agents-hub-fixture".to_owned(),
@@ -1150,26 +1171,15 @@ impl AgentsHub {
                 handle: token,
                 entry: "fixture-scripted".to_owned(),
             });
-            let fixture_path = fixture_process::fixture_path();
-            let verified = agents_hub_core::VerifiedRuntime::verify(
-                "fixture-latency-process".to_owned(),
-                fixture_process::fixture_transport(),
-                &fixture_path,
-                Vec::new(),
-            )
-            .map_err(|error| Refused {
-                code: error.code,
-                message: format!("latency fixture {}: {}", fixture_path.display(), error.message),
-                source: None,
-            })
-            .map_err(refusal_to_js_error)?;
-            let handle = backend.registry.issue(verified);
-            let token = handle.as_str().to_owned();
-            backend.register(token.clone(), fixture_process::fixture_transport());
-            view.runtimes.push(RuntimeView {
-                handle: token,
-                entry: "fixture-latency-process".to_owned(),
-            });
+            if let Some(verified) = fixture_process::optional_fixture(&executable) {
+                let handle = backend.registry.issue(verified);
+                let token = handle.as_str().to_owned();
+                backend.register(token.clone(), fixture_process::fixture_transport());
+                view.runtimes.push(RuntimeView {
+                    handle: token,
+                    entry: "fixture-latency-process".to_owned(),
+                });
+            }
         }
         Ok(view)
     }
@@ -2319,6 +2329,43 @@ mod tests {
                 delta: "visible".to_owned()
             }
         );
+    }
+
+    #[test]
+    fn concurrent_producers_publish_in_sequence_order() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(512);
+        let sink = Arc::new(JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            #[cfg(feature = "fixture")]
+            latency: None,
+            #[cfg(feature = "fixture")]
+            permissions: None,
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(9));
+        let mut threads = Vec::new();
+        for producer in 0..8 {
+            let sink = sink.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..16 {
+                    sink.push(TurnFrame::Text {
+                        delta: format!("producer-{producer}"),
+                    })
+                    .expect("queued");
+                }
+            }));
+        }
+        barrier.wait();
+        for thread in threads {
+            thread.join().expect("producer");
+        }
+        let mut sequences = Vec::new();
+        while let Ok(frame) = receiver.try_recv() {
+            sequences.push(frame.seq());
+        }
+        assert_eq!(sequences, (1..=128).collect::<Vec<_>>());
     }
 
     #[test]

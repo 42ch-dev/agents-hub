@@ -96,11 +96,11 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         .split("export type FrameView =")
         .nth(1)
         .expect("FrameView declaration");
-    assert_eq!(frame.matches("seq: number;").count(), 5);
     let union = frame
-        .split("/** Options accepted")
+        .split("export interface LatencyFrameView")
         .next()
         .expect("event union only");
+    assert_eq!(union.matches("seq: number;").count(), 5);
     for forbidden in [
         "delta?:",
         "input_preview",

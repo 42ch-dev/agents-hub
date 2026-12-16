@@ -5,6 +5,7 @@ import type { FrameView, Session, TurnOutcomeView } from "agents-hub";
 const SAMPLES = 30;
 const FRAMES = 20;
 const GUARDRAIL_NS = 20_000_000;
+const RUN_ID = crypto.randomUUID();
 
 type LatencyReport = {
   frames: { seq: number; boundaryNs: number; jsAckNs: number }[];
@@ -13,6 +14,7 @@ type LatencyReport = {
 };
 
 type Sample = { ns: number[] };
+type LatencyKind = "stream" | "boundary" | "js_ack" | "cancel";
 
 function percentile(sorted: number[], p: number): number {
   return sorted[Math.ceil(sorted.length * p) - 1];
@@ -29,9 +31,9 @@ function summary(samples: Sample[]) {
   };
 }
 
-function emit(kind: "stream" | "cancel", index: number, frames: number, elapsed: number[], all: Sample[]) {
-  const stats = summary(all);
-  console.log(`LATENCY ${kind} ${index} ${frames} ${elapsed.join(",")} ${stats.p50} ${stats.p95} ${stats.p99} ${stats.max}`);
+function emit(kind: LatencyKind, index: number, frames: number, elapsed: number[]) {
+  const stats = summary(elapsed.map((ns) => ({ ns: [ns] })));
+  console.log(`LATENCY run=${RUN_ID} ${kind} ${index} ${frames} ${elapsed.join(",")} ${stats.p50} ${stats.p95} ${stats.p99} ${stats.max}`);
 }
 
 async function measuredTurn(session: Session, prompt: string, hang: boolean): Promise<{ outcome: TurnOutcomeView; report: LatencyReport }> {
@@ -62,6 +64,7 @@ test("real process driver stream/cancel latency", async () => {
   const discovery = await hub.discover();
   const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-latency-process");
   expect(runtime).toBeDefined();
+  console.log(`LATENCY_RUN_ID ${RUN_ID}`);
   console.log(`LATENCY_ENV os=${process.platform} arch=${process.arch} warmup=1 stream_samples=${SAMPLES} cancel_samples=${SAMPLES} frames=${FRAMES} producer_interval_ms=5 clock=rust-instant`);
   const session = await hub.openSession(runtime!, { profile: "latency" });
 
@@ -70,6 +73,8 @@ test("real process driver stream/cancel latency", async () => {
   expect(warmup.report.frames.length).toBe(FRAMES);
 
   const stream: Sample[] = [];
+  const boundarySamples: Sample[] = [];
+  const jsAckSamples: Sample[] = [];
   for (let index = 1; index <= SAMPLES; index += 1) {
     const { outcome, report } = await measuredTurn(session, JSON.stringify({ frames: FRAMES }), false);
     expect(outcome.stop.reason).toBe("end_turn");
@@ -78,9 +83,11 @@ test("real process driver stream/cancel latency", async () => {
     const boundary = report.frames.map((frame) => frame.boundaryNs);
     const jsAck = report.frames.map((frame) => frame.jsAckNs);
     stream.push({ ns: elapsed });
-    emit("stream", index, FRAMES, elapsed, stream);
-    emit("boundary", index, FRAMES, boundary, stream);
-    emit("js_ack", index, FRAMES, jsAck, stream);
+    boundarySamples.push({ ns: boundary });
+    jsAckSamples.push({ ns: jsAck });
+    emit("stream", index, FRAMES, elapsed);
+    emit("boundary", index, FRAMES, boundary);
+    emit("js_ack", index, FRAMES, jsAck);
   }
 
   const cancel: Sample[] = [];
@@ -89,16 +96,24 @@ test("real process driver stream/cancel latency", async () => {
     const { outcome, report } = await measuredTurn(session, JSON.stringify({ hang: true }), true);
     expect(outcome.stop.reason).toBe("cancelled");
     expect(report.cancelNs).not.toBeNull();
+    const delayed = await measuredTurn(session, JSON.stringify({ hang: true, cancel_delay_ms: 50 }), true);
+    expect(delayed.outcome.stop.reason).toBe("cancelled");
+    expect(delayed.report.cancelNs).not.toBeNull();
+    expect(delayed.report.cancelNs!).toBeGreaterThanOrEqual(50_000_000);
     cancel.push({ ns: [report.cancelNs!] });
-    emit("cancel", index, 0, [report.cancelNs!], cancel);
+    emit("cancel", index, 0, [report.cancelNs!]);
 
   }
 
   const streamStats = summary(stream);
+  const boundaryStats = summary(boundarySamples);
+  const jsAckStats = summary(jsAckSamples);
   const cancelStats = summary(cancel);
 
-  console.log(`LATENCY_STREAM samples=${streamStats.samples} p50_ns=${streamStats.p50} p95_ns=${streamStats.p95} p99_ns=${streamStats.p99} max_ns=${streamStats.max} verdict=${streamStats.p95 <= GUARDRAIL_NS ? "PASS" : "FAIL"}`);
-  console.log(`LATENCY_CANCEL samples=${cancelStats.samples} p50_ns=${cancelStats.p50} p95_ns=${cancelStats.p95} p99_ns=${cancelStats.p99} max_ns=${cancelStats.max} verdict=${cancelStats.p95 <= GUARDRAIL_NS ? "PASS" : "FAIL"}`);
+  console.log(`LATENCY_STREAM run=${RUN_ID} samples=${streamStats.samples} p50_ns=${streamStats.p50} p95_ns=${streamStats.p95} p99_ns=${streamStats.p99} max_ns=${streamStats.max} verdict=${streamStats.p95 <= GUARDRAIL_NS ? "PASS" : "FAIL"}`);
+  console.log(`LATENCY_BOUNDARY run=${RUN_ID} samples=${boundaryStats.samples} p50_ns=${boundaryStats.p50} p95_ns=${boundaryStats.p95} p99_ns=${boundaryStats.p99} max_ns=${boundaryStats.max}`);
+  console.log(`LATENCY_JS_ACK run=${RUN_ID} samples=${jsAckStats.samples} p50_ns=${jsAckStats.p50} p95_ns=${jsAckStats.p95} p99_ns=${jsAckStats.p99} max_ns=${jsAckStats.max}`);
+  console.log(`LATENCY_CANCEL run=${RUN_ID} samples=${cancelStats.samples} p50_ns=${cancelStats.p50} p95_ns=${cancelStats.p95} p99_ns=${cancelStats.p99} max_ns=${cancelStats.max} verdict=${cancelStats.p95 <= GUARDRAIL_NS ? "PASS" : "FAIL"}`);
 
   expect(streamStats.p95).toBeLessThanOrEqual(GUARDRAIL_NS);
   expect(cancelStats.p95).toBeLessThanOrEqual(GUARDRAIL_NS);

@@ -580,6 +580,11 @@ pub trait Driver: Send + Sync {
 /// A live headless session owned by one driver.
 #[async_trait]
 pub trait Session: Send + Sync {
+    /// Returns this session as a type-erased value for opt-in observation seams.
+    fn as_any(&self) -> &dyn std::any::Any {
+        &()
+    }
+
     /// Returns this session's opaque handle.
     fn id(&self) -> SessionHandle;
     /// Returns declared capabilities intersected with observed capabilities.
