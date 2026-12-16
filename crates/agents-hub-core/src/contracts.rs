@@ -264,6 +264,13 @@ impl AgenticSession {
         })
     }
 
+    /// Replaces the resource bounds applied to the session.
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: SessionBounds) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
     /// Returns the caller policy used for every permission request.
     #[must_use]
     pub fn policy(&self) -> &PermissionPolicy {
