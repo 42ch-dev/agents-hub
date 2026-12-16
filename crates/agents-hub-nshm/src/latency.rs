@@ -31,7 +31,10 @@ pub struct FrameMeasurement {
 
 impl FrameMeasurement {
     pub fn produce(&self) {
-        self.produced.lock().expect("production clock poisoned").push(Instant::now());
+        self.produced
+            .lock()
+            .expect("production clock poisoned")
+            .push(Instant::now());
     }
 
     pub fn boundary(&self, seq: u64) {
@@ -45,14 +48,19 @@ impl FrameMeasurement {
     pub fn frames(&self, acked: &BTreeMap<u64, Instant>) -> Vec<LatencyFrameView> {
         let produced = self.produced.lock().expect("production clock poisoned");
         let boundary = self.boundary.lock().expect("boundary clock poisoned");
-        produced.iter().zip(boundary.iter()).enumerate().filter_map(|(index, (&produced, &boundary))| {
-            let acked = acked.get(&((index + 1) as u64))?;
-            Some(LatencyFrameView {
-                seq: (index + 1) as u64,
-                boundary_ns: elapsed_ns(produced, boundary),
-                js_ack_ns: elapsed_ns(boundary, *acked),
+        produced
+            .iter()
+            .zip(boundary.iter())
+            .enumerate()
+            .filter_map(|(index, (&produced, &boundary))| {
+                let acked = acked.get(&((index + 1) as u64))?;
+                Some(LatencyFrameView {
+                    seq: (index + 1) as u64,
+                    boundary_ns: elapsed_ns(produced, boundary),
+                    js_ack_ns: elapsed_ns(boundary, *acked),
+                })
             })
-        }).collect()
+            .collect()
     }
 }
 
@@ -80,7 +88,11 @@ pub struct LatencyState {
 
 impl LatencyState {
     pub fn frame_state(&self) -> Option<Arc<FrameMeasurement>> {
-        self.active.lock().expect("latency state poisoned").as_ref().map(|active| active.measurement.clone())
+        self.active
+            .lock()
+            .expect("latency state poisoned")
+            .as_ref()
+            .map(|active| active.measurement.clone())
     }
 
     pub fn begin(&self) -> Result<u64, Refused> {
@@ -90,7 +102,10 @@ impl LatencyState {
         }
         *active = Some(Active::default());
 
-        MEASUREMENT.with(|measurement| *measurement.borrow_mut() = active.as_ref().map(|active| active.measurement.clone()));
+        MEASUREMENT.with(|measurement| {
+            *measurement.borrow_mut() = active.as_ref().map(|active| active.measurement.clone())
+        });
+
         Ok(0)
     }
 
@@ -102,16 +117,24 @@ impl LatencyState {
 
     pub fn cancel_started(&self) {
         if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
-
-            if active.finished.is_none() && !active.measurement.produced.lock().expect("production clock poisoned").is_empty() {
-                active.cancel_started.get_or_insert_with(Instant::now);
+            if active.finished.is_none()
+                && !active
+                    .measurement
+                    .produced
+                    .lock()
+                    .expect("production clock poisoned")
+                    .is_empty()
+            {
+                if active.cancel_started.is_none() {
+                    let now = Instant::now();
+                    active.cancel_started = Some(now);
+                }
             }
         }
     }
 
     pub fn cancel_finished(&self) {
         if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
-
             if let Some(started) = active.cancel_started {
                 active.cancel_ns = Some(elapsed_ns(started, Instant::now()));
             }
@@ -120,7 +143,6 @@ impl LatencyState {
 
     pub fn finish(&self) {
         if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
-
             active.finished.get_or_insert_with(Instant::now);
         }
     }
@@ -129,17 +151,26 @@ impl LatencyState {
         let active = self.active.lock().expect("latency state poisoned").take()?;
 
         if active.finished.is_none() {
-            self.active.lock().expect("latency state poisoned").replace(active);
+            self.active
+                .lock()
+                .expect("latency state poisoned")
+                .replace(active);
             return None;
         }
         let frames = active.measurement.frames(&active.acked);
         MEASUREMENT.with(|measurement| *measurement.borrow_mut() = None);
-        Some(LatencyTurnView { frames, cancel_ns: active.cancel_ns })
+        Some(LatencyTurnView {
+            frames,
+            cancel_ns: active.cancel_ns,
+        })
     }
 }
 
 fn elapsed_ns(start: Instant, end: Instant) -> u64 {
-    end.duration_since(start).as_nanos().try_into().unwrap_or(u64::MAX)
+    end.duration_since(start)
+        .as_nanos()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]

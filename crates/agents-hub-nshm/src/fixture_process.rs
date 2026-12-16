@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agents_hub_core::supervise::{
-    AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest, ReclaimReason,
+    AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
     SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub_core::{
@@ -125,7 +125,10 @@ impl Session for LatencySession {
         let spawned = supervisor
             .spawn(SpawnSpec {
                 program: &verified.canonical,
-                args: &[OsString::from(frames.to_string())],
+                args: &[
+                    OsString::from(frames.to_string()),
+                    OsString::from(if hang { "hang" } else { "stream" }),
+                ],
                 cwd: Path::new("/"),
                 env: &[],
                 stdin: StdioMode::Piped,
@@ -136,23 +139,37 @@ impl Session for LatencySession {
         let (tree, mut stdio) = spawned.into_parts();
 
         *self.process.lock().await = Some(tree);
-        let start = if hang { b"hang\n".to_vec() } else { b"stream\n".to_vec() };
-        stdio.stdin.write_all(&start).await.map_err(|_| Refusal::ProtocolError)?;
-        stdio.stdin.flush().await.map_err(|_| Refusal::ProtocolError)?;
+        let start = if hang {
+            b"hang\n".to_vec()
+        } else {
+            b"stream\n".to_vec()
+        };
+        stdio
+            .stdin
+            .write_all(&start)
+            .await
+            .map_err(|_| Refusal::ProtocolError)?;
+        stdio
+            .stdin
+            .flush()
+            .await
+            .map_err(|_| Refusal::ProtocolError)?;
         let mut lines = tokio::io::BufReader::new(stdio.stdout).lines();
         let measurement = crate::latency::current_measurement();
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_done.lock().await = None;
 
         if hang {
-
             while let Ok(Some(line)) = lines.next_line().await {
-
                 let Ok(value) = serde_json::from_str::<Value>(&line) else {
                     return Err(Refusal::ProtocolError.into());
                 };
                 if value.get("type").and_then(Value::as_str) == Some("frame") {
-                    let delta = value.get("delta").and_then(Value::as_str).unwrap_or_default().to_owned();
+                    let delta = value
+                        .get("delta")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
                     if let Some(measurement) = &measurement {
                         measurement.produce();
                     }
@@ -167,31 +184,23 @@ impl Session for LatencySession {
                     _ = tokio::time::sleep(Duration::from_millis(1)) => {}
                 }
             }
-
-
-            let outcome = Ok(TurnOutcome { stop: StopReason::Cancelled, usage: None });
-            *self.cancel_done.lock().await = Some(Ok(()));
-            tokio::task::yield_now().await;
-            let stdin = stdio.stdin;
-            let process = self.process.clone();
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                drop(stdin);
-                if let Some(tree) = process.lock().await.take() {
-                    tree.reclaim(ReclaimRequest {
-                        reason: ReclaimReason::Shutdown,
-                        abort: AbortObservation::Requested,
-                        budget: ReclaimBudget::default(),
-                    }).await;
-                }
+            let outcome = Ok(TurnOutcome {
+                stop: StopReason::Cancelled,
+                usage: None,
             });
+            *self.cancel_done.lock().await = Some(Ok(()));
+            drop(stdio.stdin);
+            reclaim(self).await;
             return outcome;
         }
 
         let mut emitted = 0_u64;
         let result = loop {
             if self.cancel_requested.load(Ordering::Acquire) {
-                break Ok(TurnOutcome { stop: StopReason::Cancelled, usage: None });
+                break Ok(TurnOutcome {
+                    stop: StopReason::Cancelled,
+                    usage: None,
+                });
             }
             tokio::select! {
                 biased;
@@ -226,14 +235,18 @@ impl Session for LatencySession {
                 }
             }
         };
-        *self.cancel_done.lock().await = Some(result.as_ref().map(|_| ()).map_err(|error| Refused::from(error.code)));
+        *self.cancel_done.lock().await = Some(
+            result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| Refused::from(error.code)),
+        );
         drop(stdio.stdin);
         reclaim(self).await;
         result
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
-
         self.cancel_requested.store(true, Ordering::Release);
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -285,7 +298,10 @@ fn current_fixture() -> Result<Arc<VerifiedRuntime>, Refused> {
     let sibling = executable
         .parent()
         .ok_or(Refusal::UntrustedFile)?
-        .join(format!("nshm-latency-fixture{}", std::env::consts::EXE_SUFFIX));
+        .join(format!(
+            "nshm-latency-fixture{}",
+            std::env::consts::EXE_SUFFIX
+        ));
     Ok(Arc::new(VerifiedRuntime::verify(
         "fixture-latency-process".to_owned(),
         LatencyDriver.transport(),
@@ -306,5 +322,8 @@ pub fn fixture_path() -> PathBuf {
         .expect("current executable")
         .parent()
         .expect("executable directory")
-        .join(format!("nshm-latency-fixture{}", std::env::consts::EXE_SUFFIX))
+        .join(format!(
+            "nshm-latency-fixture{}",
+            std::env::consts::EXE_SUFFIX
+        ))
 }

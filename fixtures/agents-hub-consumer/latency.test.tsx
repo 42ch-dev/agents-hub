@@ -9,6 +9,7 @@ const GUARDRAIL_NS = 20_000_000;
 type LatencyReport = {
   frames: { seq: number; boundaryNs: number; jsAckNs: number }[];
   cancelNs: number | null;
+
 };
 
 type Sample = { ns: number[] };
@@ -74,23 +75,31 @@ test("real process driver stream/cancel latency", async () => {
     expect(outcome.stop.reason).toBe("end_turn");
     expect(report.frames.length).toBe(FRAMES);
     const elapsed = report.frames.map((frame) => frame.boundaryNs + frame.jsAckNs);
+    const boundary = report.frames.map((frame) => frame.boundaryNs);
+    const jsAck = report.frames.map((frame) => frame.jsAckNs);
     stream.push({ ns: elapsed });
     emit("stream", index, FRAMES, elapsed, stream);
+    emit("boundary", index, FRAMES, boundary, stream);
+    emit("js_ack", index, FRAMES, jsAck, stream);
   }
 
   const cancel: Sample[] = [];
+
   for (let index = 1; index <= SAMPLES; index += 1) {
     const { outcome, report } = await measuredTurn(session, JSON.stringify({ hang: true }), true);
     expect(outcome.stop.reason).toBe("cancelled");
     expect(report.cancelNs).not.toBeNull();
     cancel.push({ ns: [report.cancelNs!] });
     emit("cancel", index, 0, [report.cancelNs!], cancel);
+
   }
 
   const streamStats = summary(stream);
   const cancelStats = summary(cancel);
+
   console.log(`LATENCY_STREAM samples=${streamStats.samples} p50_ns=${streamStats.p50} p95_ns=${streamStats.p95} p99_ns=${streamStats.p99} max_ns=${streamStats.max} verdict=${streamStats.p95 <= GUARDRAIL_NS ? "PASS" : "FAIL"}`);
   console.log(`LATENCY_CANCEL samples=${cancelStats.samples} p50_ns=${cancelStats.p50} p95_ns=${cancelStats.p95} p99_ns=${cancelStats.p99} max_ns=${cancelStats.max} verdict=${cancelStats.p95 <= GUARDRAIL_NS ? "PASS" : "FAIL"}`);
+
   expect(streamStats.p95).toBeLessThanOrEqual(GUARDRAIL_NS);
   expect(cancelStats.p95).toBeLessThanOrEqual(GUARDRAIL_NS);
   const proof = await session.close();
