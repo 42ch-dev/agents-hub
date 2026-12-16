@@ -182,7 +182,6 @@ pub(crate) async fn spawn_connected(
             policy,
         }),
         Ok(Err(error)) => {
-            drop(client);
             let proof = tree
                 .reclaim(ReclaimRequest {
                     reason: ReclaimReason::Shutdown,
@@ -194,7 +193,6 @@ pub(crate) async fn spawn_connected(
             Err(error)
         }
         Err(_) => {
-            drop(client);
             let proof = tree
                 .reclaim(ReclaimRequest {
                     reason: ReclaimReason::Shutdown,

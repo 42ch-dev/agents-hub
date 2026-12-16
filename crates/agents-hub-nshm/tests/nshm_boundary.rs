@@ -13,9 +13,9 @@ fn exposes_only_the_documented_agents_hub_class() {
     assert!(set.undocumented.is_empty(), "{:?}", set.undocumented);
     assert_eq!(
         set.exports_of(ExportKind::Class).collect::<Vec<_>>(),
-        ["AgentsHub"]
+        ["AgentsHub", "Session"]
     );
-    assert_eq!(set.exports.len(), 1);
+    assert_eq!(set.exports.len(), 2);
 }
 
 #[test]

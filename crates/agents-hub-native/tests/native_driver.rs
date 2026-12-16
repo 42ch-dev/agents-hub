@@ -194,6 +194,94 @@ async fn wait_pids(path: &Path, count: usize) -> Vec<u32> {
     panic!("fixture pid file incomplete");
 }
 
+async fn probe_failure_peer(
+    fixture: &Fixture,
+    script: &str,
+    name: &str,
+) -> (RuntimeRegistry, agents_hub_core::RuntimeHandle, PathBuf) {
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let verified = registry.resolve(&runtime).expect("verified runtime");
+    let peer_path = fixture.home.join("bin").join(name);
+    let peer_pid_file = fixture.home.join(format!("{name}.pid"));
+    fs::write(
+        &peer_path,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$$\" > '{}'\n/bin/sleep 30 &\n{script}\nwhile :; do /bin/sleep 1; done\n",
+            peer_pid_file.display()
+        ),
+    )
+    .expect("install failure peer");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&peer_path, fs::Permissions::from_mode(0o755))
+        .expect("failure peer mode");
+    let runtime = registry.issue(
+        agents_hub_core::VerifiedRuntime::verify(
+            "codex".to_owned(),
+            verified.transport.clone(),
+            &peer_path,
+            Vec::new(),
+        )
+        .expect("failure peer"),
+    );
+    (registry, runtime, peer_pid_file)
+}
+
+async fn assert_probe_failure_reclaims(
+    fixture: &Fixture,
+    script: &str,
+    name: &str,
+    expected: Refusal,
+    probe_budget: Duration,
+) {
+    let (registry, runtime, peer_pid_file) = probe_failure_peer(fixture, script, name).await;
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(probe_budget, CodexDriver.probe(&runtime, &registry))
+        .await
+        .expect("probe deadline")
+        .expect_err("peer failure");
+    assert_eq!(error.code, expected);
+    let peer = fs::read_to_string(peer_pid_file)
+        .expect("peer pid file")
+        .trim()
+        .parse::<u32>()
+        .expect("peer pid");
+    let members = group_members(peer);
+    assert!(members.is_empty(), "probe survivors: {members:?}");
+    assert!(
+        started.elapsed() < probe_budget,
+        "probe exceeded its deadline"
+    );
+}
+
+#[tokio::test]
+async fn probe_handshake_error_reclaims_before_client_drop_without_orphans() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("hang");
+    assert_probe_failure_reclaims(
+        &fixture,
+        "IFS= read -r request\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"fixture initialize failure\"}}'",
+        "rejecting-peer",
+        Refusal::ProtocolError,
+        Duration::from_secs(5),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn probe_failure_reclaims_before_client_drop_without_orphans() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("hang");
+    assert_probe_failure_reclaims(
+        &fixture,
+        "trap '' TERM",
+        "stalled-codex",
+        Refusal::Timeout,
+        Duration::from_secs(13),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn probe_and_session_capabilities_are_honest() {
     let _lock = lock_env();

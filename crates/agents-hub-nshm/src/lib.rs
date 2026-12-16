@@ -723,15 +723,17 @@ impl Session {
     /// Requests cancellation and waits for the active turn to settle.
     ///
     /// # Errors
-    /// Returns the driver's deterministic cancellation refusal.
+    /// Returns the driver's deterministic cancellation refusal, or `TIMEOUT` when
+    /// the five-second cancellation deadline elapses.
     pub async fn cancel(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
-        this.with(|value| value.session.clone())
-            .cancel()
-            .await
-            .map_err(refusal_to_js_error)
+        let session = this.with(|value| value.session.clone());
+        match tokio::time::timeout(Duration::from_secs(5), session.cancel()).await {
+            Ok(result) => result.map_err(refusal_to_js_error),
+            Err(_) => Err(refusal_to_js_error(Refused::from(Refusal::Timeout))),
+        }
     }
 
     /// Reclaims the session and returns the driver's real proof.
@@ -1577,6 +1579,133 @@ mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agents_hub_core::Attestation;
+    use std::future::pending;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct StubSession {
+        state: Arc<CancelState>,
+    }
+
+    struct CancelState {
+        calls: AtomicUsize,
+        finished: AtomicBool,
+        survivors: bool,
+    }
+
+    #[async_trait]
+    impl DriverSession for StubSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            self.state.calls.fetch_add(1, Ordering::SeqCst);
+            if self.state.finished.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                pending().await
+            }
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            self.state.finished.store(true, Ordering::SeqCst);
+            let (tree_exit, cleanup) = if self.state.survivors {
+                (
+                    TreeExit::Alive {
+                        survivors: vec![agents_hub_core::supervise::Survivor {
+                            pid: 4242,
+                            ppid: 1,
+                            comm: "fixture".to_owned(),
+                        }],
+                    },
+                    Cleanup::Failed {
+                        detail: "fixture survivor".to_owned(),
+                    },
+                )
+            } else {
+                (
+                    TreeExit::Gone,
+                    Cleanup::Done {
+                        escalated_to_kill: false,
+                    },
+                )
+            };
+            Ok(ReclaimProof {
+                pgid: None,
+                reason: ReclaimReason::Shutdown,
+                leader_exit: LeaderExit::Gone,
+                tree_exit,
+                abort: AbortObservation::NotRequested,
+                cleanup,
+            })
+        }
+    }
+
+    fn test_session(state: Arc<CancelState>) -> Instance<Session> {
+        Instance::new(Session::new(Box::new(StubSession { state })))
+    }
+
+    #[tokio::test]
+    async fn cancel_maps_nonresponsive_driver_to_timeout_and_keeps_driver_alive() {
+        let state = Arc::new(CancelState {
+            calls: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            survivors: true,
+        });
+        let instance = test_session(state.clone());
+        let started = Instant::now();
+        let error = Session::cancel(instance.clone())
+            .await
+            .expect_err("cancel deadline");
+        assert_eq!(error.code(), Some("TIMEOUT"));
+        assert!(
+            started.elapsed() >= Duration::from_secs(5)
+                && started.elapsed() < Duration::from_secs(7)
+        );
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        assert!(!state.finished.load(Ordering::SeqCst));
+
+        let proof = Session::close(instance)
+            .await
+            .expect("driver remains closable");
+        assert!(state.finished.load(Ordering::SeqCst));
+        assert_eq!(proof.tree_exit, "alive");
+        assert_eq!(proof.survivors, 1);
+        assert_eq!(proof.cleanup, "failed");
+        assert_eq!(proof.class, "descendants_alive");
+    }
+
+    #[tokio::test]
+    async fn cancel_observed_before_deadline_wins_over_timeout() {
+        let state = Arc::new(CancelState {
+            calls: AtomicUsize::new(0),
+            finished: AtomicBool::new(true),
+            survivors: false,
+        });
+        let instance = test_session(state.clone());
+        Session::cancel(instance)
+            .await
+            .expect("observed cancellation");
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        assert!(state.finished.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn text_only_sink_drops_non_text_frames_without_failing_the_turn() {
