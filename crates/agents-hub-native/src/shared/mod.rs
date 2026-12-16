@@ -11,17 +11,19 @@ use agents_hub_core::supervise::{
 };
 use agents_hub_core::{
     Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, OneShotTask,
-    PermissionDecision, PermissionPolicy, PermissionRequest, ProbeReport, PureReasoning, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason,
-    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
+    PermissionPolicy, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Usage,
 };
 use async_trait::async_trait;
 use codex_codes::{
     AppServerBuilder, AsyncClient, ClientInfo, InitializeParams, Notification, ServerMessage,
-    ServerRequest, ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStatus, UserInput,
+    ThreadStartParams, TurnInterruptParams, TurnStartParams, TurnStatus, UserInput,
 };
 use serde_json::json;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+use crate::agentic::respond_request;
 
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
@@ -255,7 +257,7 @@ impl Session for CodexSession {
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {
-        Err(Refusal::Unsupported.into())
+        crate::pure::attest().await
     }
 
     async fn turn(
@@ -269,8 +271,8 @@ impl Session for CodexSession {
         let _turning = self.turning.lock().await;
         let (prompt, schema) = match request {
             TurnRequest::Agentic { prompt } => (prompt, None),
-            TurnRequest::PureReasoning(PureReasoning { .. }) => {
-                return Err(Refusal::Unsupported.into());
+            TurnRequest::PureReasoning(_) => {
+                return Err(crate::pure::unsupported_turn());
             }
             TurnRequest::OneShot(OneShotTask {
                 prompt,
@@ -359,104 +361,6 @@ fn cancelled_outcome() -> TurnOutcome {
     }
 }
 
-async fn respond_request(
-    client: &mut AsyncClient,
-    id: codex_codes::RequestId,
-    request: ServerRequest,
-    policy: &PermissionPolicy,
-) -> Result<(), Refused> {
-    let decision = permission_decision(&request, policy).await;
-    match request {
-        ServerRequest::CmdExecApproval(_) => {
-            let response = if decision == PermissionDecision::AllowOnce {
-                codex_codes::CommandExecutionRequestApprovalResponse::accept()
-            } else {
-                codex_codes::CommandExecutionRequestApprovalResponse::decline()
-            };
-            client.respond(id, &response).await.map_err(sdk_error)
-        }
-        ServerRequest::FileChangeApproval(_) => {
-            let response = if decision == PermissionDecision::AllowOnce {
-                codex_codes::FileChangeRequestApprovalResponse::accept()
-            } else {
-                codex_codes::FileChangeRequestApprovalResponse::decline()
-            };
-            client.respond(id, &response).await.map_err(sdk_error)
-        }
-        ServerRequest::ApplyPatchApproval(_) => {
-            let response = if decision == PermissionDecision::AllowOnce {
-                codex_codes::ApplyPatchApprovalResponse::approved()
-            } else {
-                codex_codes::ApplyPatchApprovalResponse::denied("denied by permission policy")
-            };
-            client.respond(id, &response).await.map_err(sdk_error)
-        }
-        ServerRequest::ExecCommandApproval(_) => {
-            let response = if decision == PermissionDecision::AllowOnce {
-                codex_codes::ExecCommandApprovalResponse::approved()
-            } else {
-                codex_codes::ExecCommandApprovalResponse::denied("denied by permission policy")
-            };
-            client.respond(id, &response).await.map_err(sdk_error)
-        }
-        ServerRequest::PermissionsRequestApproval(_) => client
-            .respond(
-                id,
-                &codex_codes::PermissionsRequestApprovalResponse {
-                    permissions: codex_codes::GrantedPermissionProfile::default(),
-                    scope: None,
-                    strict_auto_review: None,
-                },
-            )
-            .await
-            .map_err(sdk_error),
-        ServerRequest::ToolRequestUserInput(_) => client
-            .respond(id, &codex_codes::ToolRequestUserInputResponse::default())
-            .await
-            .map_err(sdk_error),
-        ServerRequest::ItemToolCall(_) => client
-            .respond(
-                id,
-                &codex_codes::DynamicToolCallResponse {
-                    success: false,
-                    ..Default::default()
-                },
-            )
-            .await
-            .map_err(sdk_error),
-        ServerRequest::ChatgptAuthTokensRefresh(_) => client
-            .respond_error(id, -32000, "credentials are owned by the harness")
-            .await
-            .map_err(sdk_error),
-        ServerRequest::AttestationGenerate(_) => client
-            .respond_error(id, -32001, "destination attestation is unsupported")
-            .await
-            .map_err(sdk_error),
-        _ => client
-            .respond_error(id, -32601, "method not supported")
-            .await
-            .map_err(sdk_error),
-    }
-}
-
-async fn permission_decision(request: &ServerRequest, policy: &PermissionPolicy) -> PermissionDecision {
-    let exec_summary;
-    let (tool, summary) = match request {
-        ServerRequest::CmdExecApproval(params) => (
-            "commandExecution",
-            params.command.as_deref().unwrap_or("command approval"),
-        ),
-        ServerRequest::FileChangeApproval(_) => ("fileChange", "file change approval"),
-        ServerRequest::ApplyPatchApproval(_) => ("applyPatch", "patch approval"),
-        ServerRequest::ExecCommandApproval(params) => {
-            exec_summary = params.command.join(" ");
-            ("execCommand", exec_summary.as_str())
-        }
-        _ => return PermissionDecision::Deny,
-    };
-    policy(PermissionRequest { tool: tool.to_owned(), summary: summary.to_owned() }).wait().await
-}
-
 async fn stream_turn(
     client: &mut AsyncClient,
     policy: &PermissionPolicy,
@@ -540,7 +444,7 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
     }
 }
 
-fn sdk_error(error: codex_codes::Error) -> Refused {
+pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
     let code = match error {
         codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
         _ => Refusal::ProtocolError,

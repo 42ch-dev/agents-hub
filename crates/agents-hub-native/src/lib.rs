@@ -3,7 +3,11 @@
 #![cfg_attr(not(feature = "codex"), allow(dead_code))]
 
 #[cfg(feature = "codex")]
-mod codex;
+mod agentic;
+#[cfg(feature = "codex")]
+mod pure;
+#[cfg(feature = "codex")]
+mod shared;
 
 #[cfg(feature = "codex")]
-pub use codex::{CodexDriver, CodexSession};
+pub use shared::{CodexDriver, CodexSession};
