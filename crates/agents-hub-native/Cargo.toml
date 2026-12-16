@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 agents-hub-core = { path = "../agents-hub-core", optional = true }
 async-trait = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["macros"] }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
@@ -23,7 +23,8 @@ optional = true
 [features]
 default = []
 codex = ["dep:codex-codes", "dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
-fixture = ["codex"]
+omp-rpc = ["dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
+fixture = ["codex", "omp-rpc"]
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -32,4 +33,9 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 [[bin]]
 name = "codex-app-server-fixture"
 path = "src/bin/codex_app_server_fixture.rs"
+required-features = ["fixture"]
+
+[[bin]]
+name = "omp-rpc-fixture"
+path = "src/bin/omp_rpc_fixture.rs"
 required-features = ["fixture"]

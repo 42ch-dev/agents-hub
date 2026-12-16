@@ -464,6 +464,8 @@ pub enum DriverId {
     Acp,
     /// Native Codex SDK driver.
     Codex,
+    /// oh-my-pi RPC PureReasoning driver.
+    OmpRpc,
 }
 
 /// Native SDK implementations supported by the kernel.
@@ -472,6 +474,8 @@ pub enum DriverId {
 pub enum Sdk {
     /// Codex native SDK.
     Codex,
+    /// oh-my-pi RPC transport.
+    OmpRpc,
 }
 
 /// A closed list of headless transports, with no PTY or TUI recipe.
