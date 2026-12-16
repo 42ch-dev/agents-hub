@@ -3,6 +3,7 @@
 mod capability;
 mod contracts;
 mod handles;
+pub mod manifest;
 mod refusal;
 
 pub use capability::Capabilities;
