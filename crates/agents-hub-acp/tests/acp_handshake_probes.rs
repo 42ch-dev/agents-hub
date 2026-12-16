@@ -11,7 +11,7 @@ use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub_core::manifest::Manifest;
 use agents_hub_core::supervise::Supervisor;
 use agents_hub_core::supervise::{Cleanup, TreeExit};
-use agents_hub_core::{DenyAll, Refusal, RuntimeRegistry, Session, SessionOptions};
+use agents_hub_core::{DenyAll, Refusal, Refused, RuntimeRegistry, Session, SessionOptions};
 use tempfile::TempDir;
 
 static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
@@ -60,9 +60,33 @@ fn manifest_for(tool: &str, command: &str, args: &[&str]) -> Manifest {
     .expect("probe manifest")
 }
 
+fn wire(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::HandshakeReclaimed => "HANDSHAKE_RECLAIMED",
+        Outcome::NotInstalled => "NOT_INSTALLED",
+        Outcome::UntrustedFile(_) => "UNTRUSTED_FILE",
+        Outcome::ProbeFailed(_) => "PROBE_FAILED",
+        Outcome::Timeout => "TIMEOUT",
+        Outcome::ReclaimFailed(_) => "RECLAIM_FAILED",
+        Outcome::HandshakeFailed(_) => "HANDSHAKE_FAILED",
+    }
+}
+
+fn close_outcome(close: Result<agents_hub_core::supervise::ReclaimProof, Refused>) -> Outcome {
+    use agents_hub_core::supervise::{Cleanup, TreeExit};
+    match close {
+        Ok(proof)
+            if matches!(proof.cleanup, Cleanup::Done { .. })
+                && matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly) =>
+        {
+            Outcome::HandshakeReclaimed
+        }
+        Ok(_) => Outcome::ReclaimFailed(Refusal::DescendantsAlive),
+        Err(refusal) => Outcome::ReclaimFailed(refusal.code),
+    }
+}
+
 async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
-    let lookup_ms = Duration::ZERO;
-    let lookup_text = "discovery-verified".to_owned();
     let manifest = manifest_for(tool, command, args);
     let registry = RuntimeRegistry::new();
     let env = ProbeEnv {
@@ -82,6 +106,11 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
             .candidates
             .into_iter()
             .find_map(|(candidate, verdict)| (candidate == command).then_some(verdict));
+        let lookup_text = if matches!(verdict, Some(Discovered::Verified(_))) {
+            "discovery-verified"
+        } else {
+            "not-observed"
+        };
         match verdict {
             Some(Discovered::Verified(runtime)) => {
                 let driver = AcpDriver::new();
@@ -96,29 +125,17 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
                         let close_started = Instant::now();
                         let close = session.close().await;
                         let shutdown_ms = close_started.elapsed().as_millis();
+                        let outcome = close_outcome(close);
                         println!(
-                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} lookup_ms={} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={} close={:?}",
-                            lookup_ms.as_millis(),
-                            match &close {
-                                Ok(proof)
-                                    if matches!(proof.cleanup, Cleanup::Done { .. })
-                                        && matches!(
-                                            proof.tree_exit,
-                                            TreeExit::Gone | TreeExit::ZombiesOnly
-                                        ) =>
-                                    "HANDSHAKE_RECLAIMED",
-                                Ok(_) => "RECLAIM_FAILED",
-                                Err(refusal) => return Outcome::ReclaimFailed(refusal.code),
-                            },
-                            close.as_ref().ok().map(|proof| proof.class())
+                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={}",
+                            wire(&outcome)
                         );
-                        Outcome::HandshakeReclaimed
+                        outcome
                     }
                     Err(refusal) => {
                         let handshake_ms = handshake_started.elapsed().as_millis();
                         println!(
-                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} lookup_ms={} discovery_ms={discovery_ms} handshake_ms={handshake_ms} result={} detail={}",
-                            lookup_ms.as_millis(),
+                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} handshake_ms={handshake_ms} result=HANDSHAKE_FAILED code={} detail={}",
                             refusal.code.as_str(),
                             refusal.message
                         );
@@ -128,30 +145,26 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
             }
             Some(Discovered::NotInstalled) => {
                 println!(
-                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} lookup_ms={} discovery_ms={discovery_ms} result=NOT_INSTALLED skipped=not_installed",
-                    lookup_ms.as_millis()
+                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} result=NOT_INSTALLED skipped=not_installed"
                 );
                 Outcome::NotInstalled
             }
             Some(Discovered::UntrustedFile(detail)) => {
                 println!(
-                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} lookup_ms={} discovery_ms={discovery_ms} result=UNTRUSTED_FILE detail={detail}",
-                    lookup_ms.as_millis()
+                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} result=UNTRUSTED_FILE detail={detail}"
                 );
                 Outcome::UntrustedFile(detail)
             }
             Some(Discovered::ProbeFailed(detail)) => {
                 println!(
-                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} lookup_ms={} discovery_ms={discovery_ms} result=PROBE_FAILED detail={detail}",
-                    lookup_ms.as_millis()
+                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} result=PROBE_FAILED detail={detail}"
                 );
                 Outcome::ProbeFailed(detail)
             }
             None => {
                 let detail = "discovery reported no candidate record".to_owned();
                 println!(
-                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} lookup_ms={} discovery_ms={discovery_ms} result=PROBE_FAILED detail={detail}",
-                    lookup_ms.as_millis()
+                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} result=PROBE_FAILED detail={detail}"
                 );
                 Outcome::ProbeFailed(detail)
             }
@@ -161,8 +174,7 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
         Ok(outcome) => outcome,
         Err(_) => {
             println!(
-                "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} lookup_ms={} elapsed_ms={} result=TIMEOUT budget_ms={}",
-                lookup_ms.as_millis(),
+                "HANDSHAKE tool={tool} command={command} args={args:?} lookup=not-observed elapsed_ms={} result=TIMEOUT budget_ms={}",
                 started.elapsed().as_millis(),
                 TOOL_BUDGET.as_millis()
             );
@@ -186,6 +198,23 @@ async fn absent_binary_is_not_installed_and_recorded() {
         "absent probe exceeded its bound: {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn non_reclaimed_proof_returns_failure() {
+    let proof = agents_hub_core::supervise::ReclaimProof {
+        pgid: Some(42),
+        reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
+        leader_exit: agents_hub_core::supervise::LeaderExit::NotObserved,
+        tree_exit: TreeExit::Alive { survivors: vec![] },
+        abort: agents_hub_core::supervise::AbortObservation::NotRequested,
+        cleanup: Cleanup::Done {
+            escalated_to_kill: true,
+        },
+    };
+    let outcome = close_outcome(Ok(proof));
+    assert_eq!(outcome, Outcome::ReclaimFailed(Refusal::DescendantsAlive));
+    assert_eq!(wire(&outcome), "RECLAIM_FAILED");
 }
 
 #[tokio::test]

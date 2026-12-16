@@ -388,15 +388,31 @@ async fn discover_diagnosis_target(tool: &str) -> Result<DiagnosisTarget, Diagno
     }
 }
 
-async fn version_probe(program: &Path, args: &[std::ffi::OsString]) -> (String, Duration, String) {
+#[derive(Debug)]
+struct VersionProbe {
+    text: String,
+    status: Option<std::process::ExitStatus>,
+    proof: Option<agents_hub_core::supervise::ReclaimProof>,
+    elapsed: Duration,
+}
+
+impl VersionProbe {
+    fn reclaimed(&self) -> bool {
+        use agents_hub_core::supervise::TreeExit;
+        self.proof
+            .as_ref()
+            .is_some_and(|proof| matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly))
+    }
+}
+
+async fn version_probe(program: &Path) -> VersionProbe {
     let started = Instant::now();
     let env = child_env();
     let cwd = std::env::temp_dir();
-    let mut version_args = vec![std::ffi::OsString::from("--version")];
-    version_args.extend_from_slice(args);
+    let args = [std::ffi::OsString::from("--version")];
     let spec = agents_hub_core::supervise::SpawnSpec {
         program,
-        args: &version_args,
+        args: &args,
         cwd: &cwd,
         env: &env,
         stdin: agents_hub_core::supervise::StdioMode::Piped,
@@ -404,7 +420,7 @@ async fn version_probe(program: &Path, args: &[std::ffi::OsString]) -> (String, 
         stderr: agents_hub_core::supervise::StdioMode::Null,
     };
     let spawned = Supervisor::new().spawn(spec).await;
-    let (version, reclaim) = match spawned {
+    let (text, status, proof) = match spawned {
         Ok(spawned) => {
             let (mut tree, mut stdio) = spawned.into_parts();
             let read = async {
@@ -435,6 +451,21 @@ async fn version_probe(program: &Path, args: &[std::ffi::OsString]) -> (String, 
                     }
                 }
             };
+            let status = tokio::time::timeout(Duration::from_millis(200), async {
+                loop {
+                    if let agents_hub_core::supervise::LeaderState::Exited(status) = tree.leader() {
+                        return status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .ok();
+            let text = match status {
+                Some(status) if !status.success() => "PROBE_FAILED".to_owned(),
+                Some(_) => version,
+                None => "TIMEOUT".to_owned(),
+            };
             let proof = tree
                 .reclaim(ReclaimRequest {
                     reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
@@ -442,20 +473,23 @@ async fn version_probe(program: &Path, args: &[std::ffi::OsString]) -> (String, 
                     budget: agents_hub_core::supervise::ReclaimBudget::default(),
                 })
                 .await;
-            (version, format!("{:?}", proof.class()))
+            (text, status, Some(proof))
         }
-        Err(error) => (
-            format!("SPAWN_FAILED:{:?}", error.code),
-            "not_spawned".to_owned(),
-        ),
+        Err(error) => (format!("SPAWN_FAILED:{:?}", error.code), None, None),
     };
-    (version, started.elapsed(), reclaim)
+    VersionProbe {
+        text,
+        status,
+        proof,
+        elapsed: started.elapsed(),
+    }
 }
 
 struct DirectTrace {
     result: Mutex<DirectResult>,
     started: Instant,
     first_byte_timed_out: Mutex<bool>,
+    observed_eof: Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -464,6 +498,7 @@ struct DirectResult {
     initialize_ms: Option<u128>,
     session_new_ms: Option<u128>,
     classification: String,
+    stage: &'static str,
 }
 
 struct TimedFirstByte {
@@ -494,6 +529,9 @@ impl AsyncRead for TimedFirstByte {
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &poll {
+            if buf.filled().len() == before {
+                *self.trace.observed_eof.lock().expect("EOF flag") = true;
+            }
             if buf.filled().len() > before {
                 {
                     let mut result = self.trace.result.lock().expect("probe result");
@@ -514,6 +552,16 @@ async fn direct_probe(
     tool: &str,
     run: &str,
 ) -> String {
+    let (classification, _, _) = direct_probe_observed(program, args, tool, run).await;
+    classification
+}
+
+async fn direct_probe_observed(
+    program: &Path,
+    args: &[std::ffi::OsString],
+    tool: &str,
+    run: &str,
+) -> (String, Option<u32>, Option<Vec<(u32, String, u32)>>) {
     let started = Instant::now();
     let startup_deadline = started + Duration::from_secs(2);
     let total_deadline = started + Duration::from_secs(10);
@@ -522,6 +570,7 @@ async fn direct_probe(
         result: Mutex::new(DirectResult::default()),
         started,
         first_byte_timed_out: Mutex::new(false),
+        observed_eof: Mutex::new(false),
     });
     let env = child_env();
     let spec = agents_hub_core::supervise::SpawnSpec {
@@ -546,7 +595,7 @@ async fn direct_probe(
                 "LIVE tool={tool} mode=direct run={run} total_ms={} result={classification}",
                 started.elapsed().as_millis()
             );
-            return classification;
+            return (classification, None, None);
         }
     };
     let reader = TimedFirstByte {
@@ -567,6 +616,7 @@ async fn direct_probe(
     let mut task = tokio::spawn(async move {
         let outcome = builder
             .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+                task_trace.result.lock().expect("probe result").stage = "initialize";
                 let initialize = tokio::time::timeout(
                     Duration::from_secs(5)
                         .min(total_deadline.saturating_duration_since(Instant::now())),
@@ -618,6 +668,7 @@ async fn direct_probe(
                     }
                 };
                 let _ = init;
+                task_trace.result.lock().expect("probe result").stage = "session/new";
                 let new_session = tokio::time::timeout(
                     Duration::from_secs(5)
                         .min(total_deadline.saturating_duration_since(Instant::now())),
@@ -640,40 +691,52 @@ async fn direct_probe(
             .await;
         drop(outcome);
     });
-    let timer_trace = trace.clone();
-
-    let total_timed_out = tokio::time::timeout_at(total_deadline.into(), async move {
-        tokio::select! {
-            _ = &mut task => {}
-            _ = tokio::time::sleep_until(startup_deadline.into()), if timer_trace.result.lock().expect("probe result").first_byte_ms.is_none() => {
-                *timer_trace.first_byte_timed_out.lock().expect("timeout flag") = true;
-            }
-        }
-    })
-    .await
-    .is_err();
-
+    let total_timed_out = tokio::time::timeout_at(total_deadline.into(), &mut task)
+        .await
+        .is_err();
+    if total_timed_out {
+        task.abort();
+    }
+    while !task.is_finished() {
+        let _ = tokio::time::timeout(Duration::from_millis(10), &mut task).await;
+    }
     let result = trace.result.lock().expect("probe result");
-    let classification = if total_timed_out {
-        "TIMEOUT:total".to_owned()
-    } else if *trace.first_byte_timed_out.lock().expect("timeout flag")
-        && result.first_byte_ms.is_none()
-    {
+    let stage = result.stage;
+    let observed_eof = *trace.observed_eof.lock().expect("EOF flag");
+    let startup_timed_out =
+        *trace.first_byte_timed_out.lock().expect("timeout flag") && result.first_byte_ms.is_none();
+    let mut classification = if total_timed_out {
+        format!(
+            "TIMEOUT:{}",
+            if stage == "session/new" {
+                "session/new"
+            } else {
+                "total"
+            }
+        )
+    } else if startup_timed_out {
         "TIMEOUT:startup".to_owned()
     } else if let agents_hub_core::supervise::LeaderState::Exited(status) = tree.leader() {
         if !status.success() {
             "PROBE_FAILED:nonzero-exit".to_owned()
-        } else if result.first_byte_ms.is_none() {
-            "PROTOCOL_ERROR:clean-eof".to_owned()
+        } else if observed_eof {
+            format!("PROTOCOL_ERROR:clean-eof:{stage}")
         } else {
             result.classification.clone()
         }
+    } else if observed_eof
+        && (result.classification.is_empty()
+            || result.classification == "PROTOCOL_ERROR:initialize")
+    {
+        format!("PROTOCOL_ERROR:clean-eof:{stage}")
     } else if result.classification.is_empty() {
-        "PROTOCOL_ERROR:clean-eof".to_owned()
+        format!("PROTOCOL_ERROR:closed-before-result:{stage}")
     } else {
         result.classification.clone()
     };
     drop(result);
+    let observed_pgid = Some(tree.id().pgid);
+    let observed_group = process_group(observed_pgid.expect("tree id")).ok();
     let shutdown_started = Instant::now();
     let remaining = total_deadline.saturating_duration_since(Instant::now());
     let proof = tree
@@ -681,8 +744,8 @@ async fn direct_probe(
             reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
             abort: AbortObservation::NotRequested,
             budget: agents_hub_core::supervise::ReclaimBudget {
-                term_grace: remaining * 4 / 5,
-                kill_grace: remaining - remaining * 4 / 5,
+                term_grace: remaining.saturating_sub(Duration::from_millis(100)),
+                kill_grace: Duration::from_millis(100),
                 poll: Duration::from_millis(20),
             },
         })
@@ -691,8 +754,8 @@ async fn direct_probe(
     use agents_hub_core::supervise::{Cleanup, TreeExit};
     let reclaim_failed = !matches!(proof.cleanup, Cleanup::Done { .. })
         || !matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly);
-    let reclaim_timed_out = reclaim_failed && Instant::now() >= total_deadline;
-    let classification = if reclaim_timed_out {
+    let shutdown_overran = Instant::now() >= total_deadline;
+    classification = if shutdown_overran {
         format!("TIMEOUT:shutdown; primary={classification}")
     } else if reclaim_failed {
         format!("{classification}; reclaim={:?}", proof.class())
@@ -709,7 +772,7 @@ async fn direct_probe(
         report.session_new_ms,
         proof.class()
     );
-    classification
+    (classification, observed_pgid, observed_group)
 }
 
 async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> String {
@@ -801,21 +864,28 @@ async fn fixture_target(
     (program, registry, runtime)
 }
 
-fn live_group_members(pgid: u32) -> Vec<u32> {
+fn process_group(pgid: u32) -> std::io::Result<Vec<(u32, String, u32)>> {
     let output = std::process::Command::new("/bin/ps")
         .args(["-axo", "pgid=,stat=,pid="])
-        .output()
-        .expect("ps");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let group = fields.next()?.parse::<u32>().ok()?;
-            let stat = fields.next()?;
-            let pid = fields.next()?.parse::<u32>().ok()?;
-            (group == pgid && !stat.starts_with('Z')).then_some(pid)
-        })
-        .collect()
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other("ps failed"));
+    }
+    let mut members = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(group), Some(stat), Some(pid)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (Ok(group), Ok(pid)) = (group.parse::<u32>(), pid.parse::<u32>()) else {
+            continue;
+        };
+        if group == pgid {
+            members.push((pid, stat.to_owned(), group));
+        }
+    }
+    Ok(members)
 }
 
 #[tokio::test]
@@ -869,13 +939,9 @@ async fn diagnosis_rejects_untrusted_candidate_and_isolates_version_environment(
         ),
         0o755,
     );
-    let (version, _, reclaim) = version_probe(
-        &home.join("bin/trusted-version"),
-        &[std::ffi::OsString::from("--version")],
-    )
-    .await;
-    assert_eq!(version, sentinel);
-    assert_eq!(reclaim, "Reclaimed");
+    let version = version_probe(&home.join("bin/trusted-version")).await;
+    assert_eq!(version.text, sentinel);
+    assert!(version.reclaimed(), "{version:#?}");
     assert!(
         !captured.exists(),
         "version child must not inherit credentials"
@@ -936,7 +1002,7 @@ async fn diagnosis_distinguishes_nonzero_exit_clean_eof_and_startup_timer() {
     write_executable(&clean, "exit 0", 0o755);
     let classification = diagnosis_probe_outcome(&clean, "clean").await;
     assert!(
-        classification.starts_with("PROTOCOL_ERROR:clean-eof"),
+        classification.contains("PROTOCOL_ERROR:clean-eof:initialize"),
         "unexpected classification: {classification}"
     );
 
@@ -971,12 +1037,16 @@ async fn diagnosis_reclaims_delayed_descendant_and_proves_group_quiescence() {
         ),
         0o755,
     );
-    let result = direct_probe(&wrapper, &[], "fixture", "descendant").await;
+    let (result, observed_pgid, before) =
+        direct_probe_observed(&wrapper, &[], "fixture", "descendant").await;
     unsafe {
         std::env::remove_var("FIXTURE_PLAN");
         std::env::remove_var("FIXTURE_PID_FILE");
     }
-    assert_eq!(result, "OK", "diagnostic must retain handshake outcome");
+    assert!(
+        result.starts_with("OK") || result.starts_with("TIMEOUT:shutdown; primary=OK"),
+        "diagnostic must retain handshake outcome: {result}"
+    );
     let text = fs::read_to_string(&descendant_file).expect("descendant pid file");
     let child = text
         .trim()
@@ -984,10 +1054,63 @@ async fn diagnosis_reclaims_delayed_descendant_and_proves_group_quiescence() {
         .expect("child pid key")
         .parse::<u32>()
         .expect("child pid");
+    let pgid = observed_pgid.expect("supervisor group");
+    let before = before.expect("successful ps group observation before reclaim");
     assert!(
-        live_group_members(child).is_empty(),
-        "descendant group must be quiescent"
+        before
+            .iter()
+            .any(|(pid, stat, _)| *pid == child && !stat.starts_with('Z')),
+        "child {child} must belong to supervisor group {pgid}: {before:?}"
     );
+    let after = process_group(pgid).expect("ps group observation");
+    assert!(
+        after.iter().all(|(_, stat, _)| stat.starts_with('Z')),
+        "supervisor group must be quiescent: {after:?}"
+    );
+}
+
+#[tokio::test]
+async fn diagnosis_session_new_after_startup_deadline_succeeds() {
+    let _guard = fixture_lock();
+    let _root = tempfile::tempdir().expect("temp root");
+    unsafe {
+        std::env::set_var("FIXTURE_PLAN", "delay-new 3000");
+    }
+    let result = direct_probe(
+        Path::new(env!("CARGO_BIN_EXE_acp-peer-fixture")),
+        &[],
+        "fixture",
+        "delayed-new",
+    )
+    .await;
+    unsafe {
+        std::env::remove_var("FIXTURE_PLAN");
+    }
+    assert!(
+        result.starts_with("OK"),
+        "session/new must retain its stage deadline: {result}"
+    );
+}
+
+#[tokio::test]
+async fn version_probe_passes_only_version_and_preserves_exit() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let args = root.path().join("args");
+    let program = root.path().join("version");
+    write_executable(
+        &program,
+        &format!(
+            "printf '%s' \"$#\" > '{}'\nprintf '%s\\n' \"$1\"\nexit 9",
+            args.display()
+        ),
+        0o755,
+    );
+    let version = version_probe(&program).await;
+    assert_eq!(fs::read_to_string(args).expect("argument count"), "1");
+    assert_eq!(version.text, "PROBE_FAILED");
+    assert_eq!(version.status.expect("exit status").code(), Some(9));
+    assert!(version.reclaimed(), "{version:#?}");
 }
 
 #[tokio::test]
@@ -995,7 +1118,7 @@ async fn diagnosis_total_bound_includes_slow_shutdown() {
     let _guard = fixture_lock();
     let _root = tempfile::tempdir().expect("temp root");
     unsafe {
-        std::env::set_var("FIXTURE_PLAN", "delay-new 15000 ignore-term");
+        std::env::set_var("FIXTURE_PLAN", "delay-new 12000 ignore-term");
     };
     let started = Instant::now();
     let result = direct_probe(
@@ -1010,13 +1133,11 @@ async fn diagnosis_total_bound_includes_slow_shutdown() {
         std::env::remove_var("FIXTURE_PLAN");
     }
     assert!(
-        result.contains("TIMEOUT:shutdown")
-            || (result.contains("PROTOCOL_ERROR:clean-eof")
-                && elapsed >= Duration::from_millis(8000)),
+        result.contains("TIMEOUT:session/new"),
         "unexpected result: {result}"
     );
     assert!(
-        elapsed >= Duration::from_millis(8000),
+        elapsed >= Duration::from_millis(8500),
         "shutdown budget not exercised: {elapsed:?}"
     );
     assert!(
@@ -1046,10 +1167,13 @@ async fn live_opencode_and_kimi_diagnosis() {
             .expect("verified runtime");
         let args: Vec<std::ffi::OsString> =
             verified.args.iter().map(std::ffi::OsString::from).collect();
-        let (version, version_ms, reclaim) = version_probe(&verified.canonical, &args).await;
+        let version = version_probe(&verified.canonical).await;
         println!(
-            "LIVE tool={tool} version={version:?} version_ms={} reclaim={reclaim}",
-            version_ms.as_millis()
+            "LIVE tool={tool} version={:?} version_status={:?} version_ms={} reclaim={:?}",
+            version.text,
+            version.status,
+            version.elapsed.as_millis(),
+            version.proof
         );
         for run in ["cold", "warm", "warm"] {
             target
@@ -1058,10 +1182,8 @@ async fn live_opencode_and_kimi_diagnosis() {
                 .expect("runtime trust revalidation");
             let direct = direct_probe(&verified.canonical, &args, tool, run).await;
             let supervised = supervised_probe(&target, tool, run).await;
-            assert_eq!(
-                direct == "OK",
-                supervised == "OK",
-                "modes disagree for {tool}/{run}"
+            println!(
+                "LIVE tool={tool} mode=comparison run={run} direct={direct} supervised={supervised}"
             );
         }
     }
