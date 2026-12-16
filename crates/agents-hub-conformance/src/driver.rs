@@ -1,18 +1,38 @@
-#[cfg(any(feature = "acp", feature = "codex"))]
+#[cfg(any(
+    feature = "acp",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc"
+))]
 use agents_hub_core::Driver;
-#[cfg(not(any(feature = "acp", feature = "codex")))]
+#[cfg(not(any(
+    feature = "acp",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc"
+)))]
 use agents_hub_core::Refusal;
 use agents_hub_core::{
     Capabilities, ProbeReport, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
 };
 
 /// Driver selected for a conformance run.
+#[derive(Clone, Copy)]
 pub(crate) enum ActiveDriver {
     #[cfg(feature = "acp")]
     Acp(agents_hub_acp::AcpDriver),
     #[cfg(feature = "codex")]
     Codex(agents_hub_native::CodexDriver),
-    #[cfg(not(any(feature = "acp", feature = "codex")))]
+    #[cfg(feature = "dsh")]
+    Dsh(agents_hub_native::DshDriver),
+    #[cfg(feature = "omp-rpc")]
+    OmpRpc(agents_hub_native::OmpRpcDriver),
+    #[cfg(not(any(
+        feature = "acp",
+        feature = "codex",
+        feature = "dsh",
+        feature = "omp-rpc"
+    )))]
     Unavailable,
 }
 
@@ -23,7 +43,16 @@ impl ActiveDriver {
             Self::Acp(driver) => driver.declared(),
             #[cfg(feature = "codex")]
             Self::Codex(driver) => driver.declared(),
-            #[cfg(not(any(feature = "acp", feature = "codex")))]
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.declared(),
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.declared(),
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc"
+            )))]
             Self::Unavailable => Capabilities::default(),
         }
     }
@@ -38,7 +67,16 @@ impl ActiveDriver {
             Self::Acp(driver) => driver.probe(_runtime, _registry).await,
             #[cfg(feature = "codex")]
             Self::Codex(driver) => driver.probe(_runtime, _registry).await,
-            #[cfg(not(any(feature = "acp", feature = "codex")))]
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.probe(_runtime, _registry).await,
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.probe(_runtime, _registry).await,
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc"
+            )))]
             Self::Unavailable => Err(Refusal::Unsupported.into()),
         }
     }
@@ -54,7 +92,16 @@ impl ActiveDriver {
             Self::Acp(driver) => driver.open(_runtime, _registry, _options).await,
             #[cfg(feature = "codex")]
             Self::Codex(driver) => driver.open(_runtime, _registry, _options).await,
-            #[cfg(not(any(feature = "acp", feature = "codex")))]
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.open(_runtime, _registry, _options).await,
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.open(_runtime, _registry, _options).await,
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc"
+            )))]
             Self::Unavailable => Err(Refusal::Unsupported.into()),
         }
     }

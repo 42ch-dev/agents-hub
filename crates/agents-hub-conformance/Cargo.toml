@@ -17,13 +17,13 @@ tokio.workspace = true
 tempfile.workspace = true
 
 [features]
-default = ["acp", "codex"]
+default = ["acp", "codex", "dsh", "omp-rpc"]
 acp = ["dep:agents-hub-acp"]
 codex = ["dep:agents-hub-native", "agents-hub-native/codex"]
-# Reserved driver fixtures stay disabled until their feature-gated driver crates land.
+# Reserved driver fixture stays disabled until its feature-gated driver crate lands.
 claude = []
-dsh = []
-omp-rpc = []
+dsh = ["dep:agents-hub-native", "agents-hub-native/dsh", "agents-hub-native/fixture"]
+omp-rpc = ["dep:agents-hub-native", "agents-hub-native/omp-rpc", "agents-hub-native/fixture"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

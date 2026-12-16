@@ -32,11 +32,13 @@ fn config(fixture: FixtureKind, driver: DriverId, stream_frames: u32) -> Conform
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn acp_and_codex_suites_pass_all_eight_checks_with_redacted_reports() {
+async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
     use_built_binary();
     for (fixture, driver, frames) in [
         (FixtureKind::Acp, DriverId::Acp, 5),
         (FixtureKind::Codex, DriverId::Codex, 4),
+        (FixtureKind::Dsh, DriverId::Dsh, 5),
+        (FixtureKind::OmpRpc, DriverId::OmpRpc, 4),
     ] {
         let report = run(config(fixture, driver, frames)).await;
         let names: Vec<CheckName> = report.results.iter().map(|result| result.name).collect();
@@ -48,6 +50,71 @@ async fn acp_and_codex_suites_pass_all_eight_checks_with_redacted_reports() {
             );
             assert!(!result.evidence.is_empty());
         }
+        let result = |name| {
+            report
+                .results
+                .iter()
+                .find(|result| result.name == name)
+                .expect("named check")
+        };
+        let timeout_evidence = &result(CheckName::Timeout).evidence;
+        assert!(
+            timeout_evidence.iter().any(|line| line == "timeout_code=TIMEOUT"),
+            "{fixture:?} timeout evidence: {timeout_evidence:?}"
+        );
+        assert!(timeout_evidence.iter().any(|line| line == "prompt_writes=1"));
+        assert!(
+            timeout_evidence
+                .iter()
+                .any(|line| line == "outer_watchdog=not_expired")
+        );
+        let force_kill_evidence = &result(CheckName::ForceKillZeroOrphan).evidence;
+        assert!(
+            force_kill_evidence
+                .iter()
+                .any(|line| line == "escalated_to_kill_cycles=100")
+        );
+        assert!(
+            force_kill_evidence
+                .iter()
+                .any(|line| line == "live_orphans=0")
+        );
+        let seal_evidence = &result(CheckName::ZeroToolSeal).evidence;
+        assert!(seal_evidence.iter().any(|line| line == "fixture=omp-rpc"));
+        assert!(seal_evidence.iter().any(|line| line == "prelude_refusals=18"));
+        let seal_cases: Vec<&String> = seal_evidence
+            .iter()
+            .filter(|line| line.starts_with("case="))
+            .collect();
+        assert_eq!(seal_cases.len(), 18);
+        assert!(
+            seal_cases
+                .iter()
+                .all(|line| line.ends_with("prompt_writes=0"))
+        );
+        assert!(
+            seal_evidence
+                .iter()
+                .any(|line| line.contains("matching_prompt_writes=1"))
+        );
+        let mcp_evidence = &result(CheckName::McpInjection).evidence;
+        assert!(mcp_evidence.iter().any(|line| line == "fixture=dsh"));
+        assert!(
+            mcp_evidence
+                .iter()
+                .any(|line| line == "case=dual-receipts:admitted=true:prompt_writes=1")
+        );
+        let refused_cases: Vec<&String> = mcp_evidence
+            .iter()
+            .filter(|line| line.starts_with("case=") && *line != "case=dual-receipts:admitted=true:prompt_writes=1")
+            .collect();
+        assert_eq!(refused_cases.len(), 4);
+        assert!(
+            refused_cases
+                .iter()
+                .all(|line| line.ends_with("prompt_writes=0"))
+        );
+        assert!(mcp_evidence.iter().any(|line| line == "refused_prompt_writes=0"));
         assert!(matches!(
             report.reclaim.tree_exit,
             TreeExitReport::Gone | TreeExitReport::ZombiesOnly
@@ -103,14 +170,20 @@ async fn disabled_feature_skips_and_invalid_mismatch_fails() {
     }
     assert_eq!(skipped.reclaim.class, ReclaimClass::Unverified);
 
-    let invalid = run(config(FixtureKind::Acp, DriverId::Codex, 4)).await;
-    for result in &invalid.results {
-        assert_eq!(
-            result.status,
-            CheckStatus::Fail {
-                code: agents_hub_core::Refusal::InvalidInput
-            }
-        );
+    for (fixture, driver) in [
+        (FixtureKind::Acp, DriverId::Codex),
+        (FixtureKind::Dsh, DriverId::Acp),
+        (FixtureKind::OmpRpc, DriverId::Dsh),
+    ] {
+        let invalid = run(config(fixture, driver, 4)).await;
+        for result in &invalid.results {
+            assert_eq!(
+                result.status,
+                CheckStatus::Fail {
+                    code: agents_hub_core::Refusal::InvalidInput
+                }
+            );
+        }
     }
 }
 
@@ -132,6 +205,18 @@ fn binary_prints_one_json_report_and_exits_nonzero_on_failure() {
         assert_eq!(result["status"], "fail");
         assert_eq!(result["code"], "INVALID_INPUT");
     }
+
+    let mismatch = Command::new(binary)
+        .args(["--fixture", "dsh", "--driver", "omp-rpc"])
+        .output()
+        .expect("run mismatch binary");
+    assert!(!mismatch.status.success());
+    let stdout = String::from_utf8(mismatch.stdout).expect("utf8 stdout");
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json report");
+    let results = value["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 8);
+    assert_eq!(results[0]["status"], "fail");
+    assert_eq!(results[0]["code"], "INVALID_INPUT");
 
     let skipped = Command::new(binary)
         .args(["--fixture", "claude", "--driver", "acp"])
