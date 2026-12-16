@@ -24,7 +24,11 @@ export async function runForemanTurn(
   try {
     outcome = await session.turn({ profile: "agentic", prompt }, onFrame);
   } catch (error) {
-    await session.close().catch(() => {});
+    try {
+      await session.close();
+    } catch (closeError) {
+      (error as Error & { closeError?: unknown }).closeError = closeError;
+    }
     throw error;
   }
   const proof = await session.close();

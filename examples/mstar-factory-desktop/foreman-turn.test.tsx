@@ -67,6 +67,35 @@ test("rejected turn closes the opened session before rethrowing", async () => {
   expect(closes).toBe(1);
 });
 
+test("rejected turn keeps close failure observable on the turn error", async () => {
+  let closes = 0;
+  const turnError = new Error("turn refused");
+  const closeError = new Error("reclaim failed");
+  const runtime = { handle: "rt_0000000000000000000000", entry: "fixture-scripted" } as unknown as RuntimeView;
+  const hub = {
+    probe: async () => ({ runtime, driver: "acp", negotiated: {}, handshakeMs: 0 }),
+    openSession: async () => ({
+      turn: async () => {
+        throw turnError;
+      },
+      close: async () => {
+        closes += 1;
+        throw closeError;
+      },
+    }),
+  } as unknown as AgentsHub;
+  let caught: unknown;
+  try {
+    await runForemanTurn(hub, runtime, allowOnce, "fail", () => {});
+  } catch (error) {
+    caught = error;
+  }
+  expect(closes).toBe(1);
+  expect(caught).toBe(turnError);
+  expect((caught as Error).message).toBe("turn refused");
+  expect((caught as Error & { closeError?: unknown }).closeError).toBe(closeError);
+});
+
 test("discovered real drivers keep MCP false and refuse unsupported contracts", async () => {
   const app = await open("./App.tsx");
   const { hub, discovery } = await scripted(app);

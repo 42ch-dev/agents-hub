@@ -95,6 +95,7 @@ impl Driver for CodexDriver {
             handle: SessionHandle::mint(),
             capabilities: self.declared(),
             closed: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
             active_turn: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             close_notify: Arc::new(Notify::new()),
@@ -233,6 +234,7 @@ pub struct CodexSession {
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
+    cancel_requested: AtomicBool,
     active_turn: AsyncMutex<Option<(String, String)>>,
     turning: AsyncMutex<()>,
     close_notify: Arc<Notify>,
@@ -298,6 +300,7 @@ impl Session for CodexSession {
             .await
             .map_err(sdk_error)?;
         let turn_id = response.turn.id;
+        self.cancel_requested.store(false, Ordering::Release);
         *self.active_turn.lock().await = Some((self.thread_id.clone(), turn_id.clone()));
         let result = {
             enum Phase {
@@ -308,12 +311,20 @@ impl Session for CodexSession {
             let phase = tokio::select! {
                 result = stream_turn(&mut client, &self.policy, sink) => Phase::Done(result),
                 () = self.close_notify.notified() => Phase::Close,
-                () = self.cancel_notify.notified() => Phase::Cancel,
+                () = async {
+                    loop {
+                        self.cancel_notify.notified().await;
+                        if self.cancel_requested.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                } => Phase::Cancel,
             };
             match phase {
                 Phase::Done(result) => result,
                 Phase::Close => Ok(cancelled_outcome()),
                 Phase::Cancel => {
+                    *self.active_turn.lock().await = None;
                     if self.closed.load(Ordering::Acquire) {
                         Ok(cancelled_outcome())
                     } else {
@@ -348,9 +359,14 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        if self.active_turn.lock().await.is_none() {
+        let active = self.active_turn.lock().await;
+        if active.is_none() {
             return Err(Refusal::InvalidInput.into());
         }
+        if self.cancel_requested.swap(true, Ordering::AcqRel) {
+            return Err(Refusal::InvalidInput.into());
+        }
+        drop(active);
         self.cancel_notify.notify_one();
         Ok(())
     }

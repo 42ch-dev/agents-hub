@@ -4,6 +4,7 @@
 
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -230,6 +231,37 @@ async fn run_plan(
                 )
                 .await;
                 complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+            }
+        }
+        "cancel-double" | "cancel-drain-timeout" => {
+            if turn_index == 0 {
+                let _ = replies.recv().await;
+                if name == "cancel-double" {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    complete(writer, thread_id, turn_id, TurnStatus::Interrupted).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } else {
+                notify(
+                    writer,
+                    methods::AGENT_MESSAGE_DELTA,
+                    &AgentMessageDeltaNotification {
+                        delta: "second-turn".to_owned(),
+                        item_id: "item-second".to_owned(),
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    },
+                )
+                .await;
+                match tokio::time::timeout(Duration::from_millis(300), replies.recv()).await {
+                    Ok(_) => {
+                        complete(writer, thread_id, turn_id, TurnStatus::Interrupted).await;
+                    }
+                    Err(_) => {
+                        complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+                    }
+                }
             }
         }
         "echo" => {

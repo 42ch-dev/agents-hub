@@ -422,6 +422,66 @@ async fn cancel_aligns_stream_for_next_resident_turn() {
 }
 
 #[tokio::test]
+async fn double_cancel_during_drain_does_not_cancel_next_turn() {
+    let _lock = lock_env();
+    for plan in ["cancel-double", "cancel-drain-timeout"] {
+        let fixture = Fixture::new(plan);
+        let _env = FixtureEnv::set(&fixture, plan);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let session = Arc::new(fixture.open(&registry, &runtime, None).await);
+        let first = Recorder::default();
+        let turn_session = session.clone();
+        let turn = tokio::spawn(async move {
+            turn_session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "first".to_owned(),
+                    },
+                    &first,
+                )
+                .await
+        });
+        wait_turn_started(&fixture).await;
+        loop {
+            match session.cancel().await {
+                Ok(()) => break,
+                Err(error) if error.code == Refusal::InvalidInput => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(error) => panic!("first cancel failed for {plan}: {error:?}"),
+            }
+        }
+        let second = session
+            .cancel()
+            .await
+            .expect_err("second cancel during drain");
+        assert_eq!(second.code, Refusal::InvalidInput, "plan {plan}");
+        let first_outcome = turn.await.expect("join").expect("first turn");
+        assert_eq!(first_outcome.stop, StopReason::Cancelled, "plan {plan}");
+        let recorder = Recorder::default();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.turn(
+                TurnRequest::Agentic {
+                    prompt: "second".to_owned(),
+                },
+                &recorder,
+            ),
+        )
+        .await
+        .expect("second turn timeout")
+        .expect("second turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn, "plan {plan}");
+        let frames = recorder.0.lock().unwrap();
+        assert_eq!(frames.len(), 1, "plan {plan} frames: {frames:?}");
+        assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "second-turn"));
+        drop(frames);
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
 async fn ignored_cancel_is_ended_by_reclaim_ladder() {
     let _lock = lock_env();
     let fixture = Fixture::new("hang-ignore-cancel");
