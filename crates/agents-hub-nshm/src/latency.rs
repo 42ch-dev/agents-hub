@@ -1,0 +1,166 @@
+//! Fixture-only Rust monotonic clock for real-process latency measurements.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use agents_hub_core::{Refusal, Refused};
+use nsh_core::element::JsObject;
+
+#[derive(Debug, Clone, Copy, JsObject)]
+#[prop(exact)]
+pub struct LatencyFrameView {
+    pub seq: u64,
+    pub boundary_ns: u64,
+    pub js_ack_ns: u64,
+}
+
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
+pub struct LatencyTurnView {
+    pub frames: Vec<LatencyFrameView>,
+    pub cancel_ns: Option<u64>,
+}
+
+#[derive(Default)]
+pub struct FrameMeasurement {
+    produced: Mutex<Vec<Instant>>,
+    boundary: Mutex<Vec<Instant>>,
+}
+
+impl FrameMeasurement {
+    pub fn produce(&self) {
+        self.produced.lock().expect("production clock poisoned").push(Instant::now());
+    }
+
+    pub fn boundary(&self, seq: u64) {
+        let index = usize::try_from(seq.saturating_sub(1)).unwrap_or(usize::MAX);
+        let mut boundary = self.boundary.lock().expect("boundary clock poisoned");
+        if boundary.len() == index {
+            boundary.push(Instant::now());
+        }
+    }
+
+    pub fn frames(&self, acked: &BTreeMap<u64, Instant>) -> Vec<LatencyFrameView> {
+        let produced = self.produced.lock().expect("production clock poisoned");
+        let boundary = self.boundary.lock().expect("boundary clock poisoned");
+        produced.iter().zip(boundary.iter()).enumerate().filter_map(|(index, (&produced, &boundary))| {
+            let acked = acked.get(&((index + 1) as u64))?;
+            Some(LatencyFrameView {
+                seq: (index + 1) as u64,
+                boundary_ns: elapsed_ns(produced, boundary),
+                js_ack_ns: elapsed_ns(boundary, *acked),
+            })
+        }).collect()
+    }
+}
+
+thread_local! {
+    static MEASUREMENT: RefCell<Option<Arc<FrameMeasurement>>> = const { RefCell::new(None) };
+}
+
+pub fn current_measurement() -> Option<Arc<FrameMeasurement>> {
+    MEASUREMENT.with(|measurement| measurement.borrow().clone())
+}
+
+#[derive(Default)]
+struct Active {
+    measurement: Arc<FrameMeasurement>,
+    acked: BTreeMap<u64, Instant>,
+    cancel_started: Option<Instant>,
+    cancel_ns: Option<u64>,
+    finished: Option<Instant>,
+}
+
+#[derive(Default)]
+pub struct LatencyState {
+    active: Mutex<Option<Active>>,
+}
+
+impl LatencyState {
+    pub fn frame_state(&self) -> Option<Arc<FrameMeasurement>> {
+        self.active.lock().expect("latency state poisoned").as_ref().map(|active| active.measurement.clone())
+    }
+
+    pub fn begin(&self) -> Result<u64, Refused> {
+        let mut active = self.active.lock().expect("latency state poisoned");
+        if active.is_some() {
+            return Err(Refusal::InvalidInput.into());
+        }
+        *active = Some(Active::default());
+
+        MEASUREMENT.with(|measurement| *measurement.borrow_mut() = active.as_ref().map(|active| active.measurement.clone()));
+        Ok(0)
+    }
+
+    pub fn ack(&self, seq: u64) {
+        if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
+            active.acked.entry(seq).or_insert_with(Instant::now);
+        }
+    }
+
+    pub fn cancel_started(&self) {
+        if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
+
+            if active.finished.is_none() && !active.measurement.produced.lock().expect("production clock poisoned").is_empty() {
+                active.cancel_started.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    pub fn cancel_finished(&self) {
+        if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
+
+            if let Some(started) = active.cancel_started {
+                active.cancel_ns = Some(elapsed_ns(started, Instant::now()));
+            }
+        }
+    }
+
+    pub fn finish(&self) {
+        if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
+
+            active.finished.get_or_insert_with(Instant::now);
+        }
+    }
+
+    pub fn take(&self) -> Option<LatencyTurnView> {
+        let active = self.active.lock().expect("latency state poisoned").take()?;
+
+        if active.finished.is_none() {
+            self.active.lock().expect("latency state poisoned").replace(active);
+            return None;
+        }
+        let frames = active.measurement.frames(&active.acked);
+        MEASUREMENT.with(|measurement| *measurement.borrow_mut() = None);
+        Some(LatencyTurnView { frames, cancel_ns: active.cancel_ns })
+    }
+}
+
+fn elapsed_ns(start: Instant, end: Instant) -> u64 {
+    end.duration_since(start).as_nanos().try_into().unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn report_waits_for_turn_completion_and_preserves_missing_acks() {
+        let state = LatencyState::default();
+        state.begin().expect("begin");
+        let measurement = state.frame_state().expect("frame state");
+        measurement.produce();
+        measurement.produce();
+        measurement.boundary(1);
+        measurement.boundary(2);
+        state.ack(1);
+        assert!(state.take().is_none());
+        state.finish();
+        let report = state.take().expect("report").frames;
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].seq, 1);
+        assert_eq!(report[0].boundary_ns, 0);
+    }
+}

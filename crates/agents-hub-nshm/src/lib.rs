@@ -24,7 +24,13 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 mod callback;
 mod events;
+#[cfg(feature = "fixture")]
+mod fixture_process;
+#[cfg(feature = "fixture")]
+mod latency;
 use events::{EVENT_QUEUE_CAPACITY, EventMapper};
+#[cfg(feature = "fixture")]
+use latency::LatencyTurnView;
 pub use events::{FrameView, StatusMessage};
 
 /// The native set imported as `agents-hub`.
@@ -33,7 +39,10 @@ fn native(registry: &mut Registry) {
     registry.class::<AgentsHub>();
     registry.class::<Session>();
     #[cfg(feature = "fixture")]
-    registry.fake("agents-hub", Arc::new(fixture::HubFake));
+    {
+        registry.fake("agents-hub", Arc::new(fixture::HubFake));
+        backend().expect("fixture backend").add_driver(Arc::new(fixture_process::LatencyDriver));
+    }
 }
 
 #[derive(Clone)]
@@ -600,6 +609,8 @@ pub struct Session {
     late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
     #[cfg(feature = "fixture")]
     scripted: Option<Arc<ScriptedTurn>>,
+    #[cfg(feature = "fixture")]
+    latency: Arc<latency::LatencyState>,
 }
 
 #[cfg(feature = "fixture")]
@@ -616,6 +627,8 @@ impl Session {
             late_cancel_error: Arc::new(AsyncMutex::new(None)),
             #[cfg(feature = "fixture")]
             scripted: None,
+            #[cfg(feature = "fixture")]
+            latency: Arc::new(latency::LatencyState::default()),
         }
     }
 
@@ -629,6 +642,8 @@ impl Session {
             cancel: Arc::new(AsyncMutex::new(None)),
             late_cancel_error: Arc::new(AsyncMutex::new(None)),
             scripted: Some(Arc::new(ScriptedTurn { policy })),
+            #[cfg(feature = "fixture")]
+            latency: Arc::new(latency::LatencyState::default()),
         }
     }
 
@@ -641,6 +656,12 @@ impl Session {
         request: TurnRequestView,
     ) -> Result<TurnRequest, JsError> {
         let request = match request.profile.as_str() {
+            #[cfg(feature = "fixture")]
+            "latency" if request.consent.is_none() && request.output_schema.is_none() => {
+                TurnRequest::Agentic {
+                    prompt: request.prompt,
+                }
+            }
             "agentic" if request.consent.is_none() && request.output_schema.is_none() => {
                 TurnRequest::Agentic {
                     prompt: request.prompt,
@@ -707,21 +728,29 @@ impl Session {
         let sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
+            #[cfg(feature = "fixture")]
+            latency: this.with(|value| value.latency.frame_state()),
             permissions: permissions.as_ref().map(|(sender, _)| sender.clone()),
         };
         #[cfg(not(feature = "fixture"))]
         let sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
+            #[cfg(feature = "fixture")]
+            latency: this.with(|value| value.latency.frame_state()),
         };
         let turn = session.turn(request, &sink);
         tokio::pin!(turn);
+
         loop {
             tokio::select! {
                 result = &mut turn => {
+
                     let mapped = result
                         .map(TurnOutcomeView::from)
                         .map_err(refusal_to_js_error);
+                    #[cfg(feature = "fixture")]
+                    this.with(|value| value.latency.finish());
                     receiver.close();
                     while let Ok(frame) = receiver.try_recv() {
                         on_frame.post(frame);
@@ -762,6 +791,8 @@ impl Session {
                 }
                 frame = receiver.recv() => {
                     let Some(frame) = frame else {
+                        #[cfg(feature = "fixture")]
+                        this.with(|value| value.latency.finish());
                         return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
                     };
                     on_frame.post(frame);
@@ -780,6 +811,8 @@ impl Session {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
         let session = this.with(|value| value.session.clone());
+        #[cfg(feature = "fixture")]
+        this.with(|value| value.latency.cancel_started());
         let cancel = this.with(|value| value.cancel.clone());
         let mut slot = cancel.lock().await;
         if slot
@@ -794,7 +827,7 @@ impl Session {
         let driver = session.clone();
         let operation = tokio::spawn(async move { driver.cancel().await });
         *slot = Some(CancelState { handle: operation });
-        match tokio::time::timeout(
+        let outcome = match tokio::time::timeout(
             Duration::from_secs(5),
             &mut slot.as_mut().expect("cancel operation").handle,
         )
@@ -812,7 +845,28 @@ impl Session {
                 Some(Err(error)) => Err(refusal_to_js_error(error)),
                 Some(Ok(())) | None => Err(refusal_to_js_error(Refused::from(Refusal::Timeout))),
             },
-        }
+        };
+        #[cfg(feature = "fixture")]
+        this.with(|value| value.latency.cancel_finished());
+        outcome
+    }
+
+    /// Starts a fixture-only Rust monotonic clock for the next measured turn.
+    #[cfg(feature = "fixture")]
+    pub fn begin_latency_turn(this: Instance<Self>) -> Result<u64, JsError> {
+        this.with(|value| value.latency.begin()).map_err(refusal_to_js_error)
+    }
+
+    /// Records a JavaScript acknowledgement on the active Rust clock.
+    #[cfg(feature = "fixture")]
+    pub fn ack_latency_frame(this: Instance<Self>, seq: u64) {
+        this.with(|value| value.latency.ack(seq));
+    }
+
+    /// Takes the completed fixture-only latency report.
+    #[cfg(feature = "fixture")]
+    pub fn take_latency_report(this: Instance<Self>) -> Option<LatencyTurnView> {
+        this.with(|value| value.latency.take())
     }
 
     /// Reclaims the session and returns the driver's real proof.
@@ -903,6 +957,8 @@ struct JsFrameSink {
     sender: mpsc::Sender<FrameView>,
     mapper: Mutex<EventMapper>,
     #[cfg(feature = "fixture")]
+    latency: Option<Arc<latency::FrameMeasurement>>,
+    #[cfg(feature = "fixture")]
     permissions: Option<
         tokio::sync::mpsc::UnboundedSender<(
             PermissionRequest,
@@ -937,6 +993,10 @@ impl FrameSink for JsFrameSink {
             .lock()
             .expect("event mapper poisoned")
             .map(frame);
+        #[cfg(feature = "fixture")]
+        if let Some(latency) = &self.latency {
+            latency.boundary(frame.seq());
+        }
         self.sender.try_send(frame).map_err(|error| match error {
             tokio::sync::mpsc::error::TrySendError::Closed(_) => Refusal::Cancelled.into(),
             tokio::sync::mpsc::error::TrySendError::Full(_) => Refusal::Timeout.into(),
@@ -1090,6 +1150,26 @@ impl AgentsHub {
                 handle: token,
                 entry: "fixture-scripted".to_owned(),
             });
+            let fixture_path = fixture_process::fixture_path();
+            let verified = agents_hub_core::VerifiedRuntime::verify(
+                "fixture-latency-process".to_owned(),
+                fixture_process::fixture_transport(),
+                &fixture_path,
+                Vec::new(),
+            )
+            .map_err(|error| Refused {
+                code: error.code,
+                message: format!("latency fixture {}: {}", fixture_path.display(), error.message),
+                source: None,
+            })
+            .map_err(refusal_to_js_error)?;
+            let handle = backend.registry.issue(verified);
+            let token = handle.as_str().to_owned();
+            backend.register(token.clone(), fixture_process::fixture_transport());
+            view.runtimes.push(RuntimeView {
+                handle: token,
+                entry: "fixture-latency-process".to_owned(),
+            });
         }
         Ok(view)
     }
@@ -1176,6 +1256,12 @@ impl AgentsHub {
         let required = match contract.profile.as_str() {
             "pure_reasoning" if contract.policy.is_none() => PureReasoning::required_capabilities(),
             "agentic" => agents_hub_core::AgenticSession::required_capabilities(),
+            #[cfg(feature = "fixture")]
+            "latency" if contract.policy.is_none() => Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            },
             _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
         };
         let scripted = scripted_transport(&transport);
@@ -2177,6 +2263,8 @@ mod tests {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             #[cfg(feature = "fixture")]
+            latency: None,
+            #[cfg(feature = "fixture")]
             permissions: None,
         };
         sink.push(TurnFrame::Thought {
@@ -2239,6 +2327,8 @@ mod tests {
         let sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
+            #[cfg(feature = "fixture")]
+            latency: None,
             #[cfg(feature = "fixture")]
             permissions: None,
         };
