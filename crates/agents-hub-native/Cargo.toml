@@ -14,6 +14,12 @@ tokio = { workspace = true, optional = true, features = ["macros"] }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 
+[dependencies.claude-codes]
+version = "=2.1.349"
+default-features = false
+features = ["async-client"]
+optional = true
+
 [dependencies.codex-codes]
 version = "0.169"
 default-features = false
@@ -22,13 +28,19 @@ optional = true
 
 [features]
 default = []
+claude = ["dep:claude-codes", "dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
 codex = ["dep:codex-codes", "dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
 omp-rpc = ["dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
-fixture = ["codex", "omp-rpc"]
+fixture = ["claude", "codex", "omp-rpc"]
 
 [dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[[bin]]
+name = "claude-fixture"
+path = "src/bin/claude_fixture.rs"
+required-features = ["fixture"]
 
 [[bin]]
 name = "codex-app-server-fixture"

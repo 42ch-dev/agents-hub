@@ -462,6 +462,8 @@ pub trait FrameSink: Send + Sync {
 pub enum DriverId {
     /// Agent Client Protocol driver.
     Acp,
+    /// Native Claude Code SDK driver.
+    Claude,
     /// Native Codex SDK driver.
     Codex,
     /// oh-my-pi RPC PureReasoning driver.
@@ -472,6 +474,8 @@ pub enum DriverId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sdk {
+    /// Claude Code native SDK.
+    Claude,
     /// Codex native SDK.
     Codex,
     /// oh-my-pi RPC transport.

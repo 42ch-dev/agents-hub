@@ -1,0 +1,538 @@
+#![cfg(all(feature = "claude", feature = "fixture", unix))]
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
+use agents_hub_core::manifest::Manifest;
+use agents_hub_core::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
+use agents_hub_core::{
+    Capabilities, DenyAll, Destination, Driver, DriverId, FrameSink, PureReasoning, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport,
+    TurnFrame, TurnRequest, Usage,
+};
+use agents_hub_native::ClaudeDriver;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_env() -> MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct Fixture {
+    _root: TempDir,
+    home: PathBuf,
+    run_counter: Mutex<u32>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("temporary fixture");
+        let home = root.path().join("home");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).expect("fixture bin");
+        fs::write(
+            home.join(".zshrc"),
+            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
+        )
+        .expect("zshrc");
+        fs::write(
+            home.join(".bashrc"),
+            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
+        )
+        .expect("bashrc");
+        fs::write(home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n").expect("bash profile");
+        fs::write(home.join(".profile"), ". \"$HOME/.bashrc\"\n").expect("profile");
+        fs::create_dir_all(home.join(".config/fish")).expect("fish config");
+        fs::write(
+            home.join(".config/fish/config.fish"),
+            "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
+        )
+        .expect("fish config");
+        let executable = bin.join("claude");
+        fs::copy(env!("CARGO_BIN_EXE_claude-fixture"), &executable)
+            .expect("copy fixture binary");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("fixture executable mode");
+        Self {
+            _root: root,
+            home,
+            run_counter: Mutex::new(0),
+        }
+    }
+
+    fn env(&self) -> ProbeEnv {
+        ProbeEnv {
+            shell: PathBuf::from("/bin/zsh"),
+            home: self.home.clone(),
+            uid: current_uid(),
+            deadline: Duration::from_secs(5),
+            env: HashMap::new(),
+        }
+    }
+
+    async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
+        let manifest = Manifest::parse(
+            r#"{"version":1,"entries":[{"id":"claude","command":"claude","transport":{"native_sdk":{"sdk":"claude"}}}]}"#,
+        )
+        .expect("fixture manifest");
+        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        report
+            .candidates
+            .into_iter()
+            .find_map(|(_, verdict)| match verdict {
+                Discovered::Verified(handle) => Some(handle),
+                other => panic!("fixture discovery failed: {other:?}"),
+            })
+            .expect("verified fixture runtime")
+    }
+
+    fn run_dir(&self, scenario: &str) -> PathBuf {
+        let index = {
+            let mut counter = self.run_counter.lock().expect("run counter");
+            *counter += 1;
+            *counter
+        };
+        let dir = self.home.join(format!("run-{index}-{scenario}"));
+        fs::create_dir_all(&dir).expect("run dir");
+        fs::write(dir.join("fixture-scenario"), scenario).expect("scenario");
+        dir
+    }
+
+    async fn open(
+        &self,
+        registry: &RuntimeRegistry,
+        runtime: &RuntimeHandle,
+        scenario: &str,
+    ) -> (Box<dyn Session>, PathBuf) {
+        let dir = self.run_dir(scenario);
+        let session = ClaudeDriver
+            .open(
+                runtime,
+                registry,
+                SessionOptions {
+                    policy: DenyAll::policy(),
+                    cwd: dir.clone(),
+                },
+            )
+            .await
+            .expect("open claude session");
+        (session, dir)
+    }
+}
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+fn current_uid() -> u32 {
+    unsafe { geteuid() }
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<TurnFrame>>);
+
+impl Recorder {
+    fn frames(&self) -> Vec<TurnFrame> {
+        self.0.lock().expect("recorder lock").clone()
+    }
+}
+
+impl FrameSink for Recorder {
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        self.0.lock().expect("recorder lock").push(frame);
+        Ok(())
+    }
+}
+
+fn group_members(pgid: u32) -> Vec<u32> {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pgid=,stat=,pid="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let group: u32 = fields.next()?.parse().ok()?;
+            let stat = fields.next()?;
+            let pid: u32 = fields.next()?.parse().ok()?;
+            (group == pgid && !stat.starts_with('Z')).then_some(pid)
+        })
+        .collect()
+}
+
+fn fixture_pids(dir: &Path) -> Vec<u32> {
+    fs::read_to_string(dir.join("fixture-pids"))
+        .expect("fixture pids")
+        .split_whitespace()
+        .filter_map(|value| value.parse().ok())
+        .collect()
+}
+
+fn prompt_lines(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("fixture-prompts.log"))
+        .map(|content| {
+            content
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn wait_for_prompt(dir: &Path) {
+    for _ in 0..1000 {
+        if !prompt_lines(dir).is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture never logged a prompt");
+}
+
+async fn wait_for_file(path: &Path) {
+    for _ in 0..1000 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture never wrote {path:?}");
+}
+
+async fn assert_no_group_members(pgid: u32) {
+    for _ in 0..500 {
+        if group_members(pgid).is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture process group {pgid} survived");
+}
+
+fn assert_clean_proof(proof: &ReclaimProof) {
+    assert!(
+        matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
+        "tree was not reclaimed: {proof:?}"
+    );
+    assert!(
+        matches!(proof.cleanup, Cleanup::Done { .. }),
+        "cleanup failed: {proof:?}"
+    );
+}
+
+fn destination() -> Destination {
+    Destination {
+        provider: "loopback".to_owned(),
+        model_id: "fixture-model".to_owned(),
+        api: "openai-completions".to_owned(),
+        base_url: "http://127.0.0.1:43117/v1".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let driver = ClaudeDriver;
+    assert_eq!(driver.id(), DriverId::Claude);
+    assert_eq!(
+        driver.transport(),
+        Transport::NativeSdk {
+            sdk: Sdk::Claude,
+            args: Vec::new(),
+        }
+    );
+    let expected = Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: false,
+        destination_attestation: false,
+        permission_policy: false,
+        mcp_injection: false,
+        resume: false,
+    };
+    assert_eq!(driver.declared(), expected);
+    let report = driver.probe(&runtime, &registry).await.expect("probe");
+    assert_eq!(report.driver, DriverId::Claude);
+    assert_eq!(report.negotiated, expected);
+    assert_eq!(report.runtime, runtime);
+}
+
+#[tokio::test]
+async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    assert_eq!(session.capabilities(), ClaudeDriver.declared());
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello fixture".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("positive turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 5,
+            output_tokens: 7,
+        })
+    );
+    assert_eq!(
+        recorder.frames(),
+        vec![
+            TurnFrame::Text {
+                delta: "hello ".to_owned()
+            },
+            TurnFrame::Text {
+                delta: "world".to_owned()
+            },
+            TurnFrame::Thought {
+                delta: "because".to_owned()
+            },
+            TurnFrame::ToolCall {
+                id: "toolu_1".to_owned(),
+                name: "Bash".to_owned(),
+                input: json!({"command": "echo hi"}),
+            },
+            TurnFrame::ToolCallUpdate {
+                id: "toolu_1".to_owned(),
+                output: "done".to_owned(),
+            },
+        ]
+    );
+    let args: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args"),
+    )
+    .expect("args json");
+    let args = args.as_array().expect("args array");
+    let text_args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+    for flag in [
+        "--print",
+        "--verbose",
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "--session-id",
+    ] {
+        assert!(text_args.contains(&flag), "missing {flag}: {text_args:?}");
+    }
+    let env: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env"),
+    )
+    .expect("env json");
+    assert_eq!(env, json!({}), "child environment must be cleared");
+    let lines = prompt_lines(&dir);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("hello fixture"));
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    if let Some(pgid) = proof.pgid {
+        assert_no_group_members(pgid).await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
+    let session = Arc::new(session);
+    let first = Recorder::default();
+    let turn_session = session.clone();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "first".to_owned(),
+                },
+                &first,
+            )
+            .await
+    });
+    wait_for_prompt(&dir).await;
+    wait_for_file(&dir.join("fixture-pids")).await;
+    let pids = fixture_pids(&dir);
+    assert_eq!(pids.len(), 2, "leader and child pid: {pids:?}");
+    let pgid = pids[0];
+    session.cancel().await.expect("cancel");
+    let first_outcome = turn.await.expect("join").expect("cancelled turn");
+    assert_eq!(first_outcome.stop, StopReason::Cancelled);
+    let interrupts = fs::read_to_string(dir.join("fixture-interrupts.log"))
+        .expect("fixture interrupt log");
+    assert_eq!(interrupts.lines().count(), 1);
+    assert!(interrupts.contains("interrupt"));
+
+    let second = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "second".to_owned(),
+            },
+            &second,
+        )
+        .await
+        .expect("second turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        second.frames(),
+        vec![TurnFrame::Text {
+            delta: "after-cancel".to_owned()
+        }]
+    );
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert_no_group_members(pgid).await;
+}
+
+#[tokio::test]
+async fn error_paths_refuse_and_reclaim_without_orphans() {
+    let _lock = lock_env();
+    for (scenario, check_clean) in [
+        ("error-result", true),
+        ("malformed", false),
+        ("eof", false),
+    ] {
+        let fixture = Fixture::new();
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
+        let recorder = Recorder::default();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.turn(
+                TurnRequest::Agentic {
+                    prompt: "trigger".to_owned(),
+                },
+                &recorder,
+            ),
+        )
+        .await
+        .expect("turn stayed bounded");
+        let pids = fixture_pids(&dir);
+        let pgid = pids[0];
+        match result {
+            Ok(outcome) => {
+                assert_eq!(
+                    outcome.stop,
+                    StopReason::Refused(Refusal::ProtocolError),
+                    "scenario {scenario}"
+                );
+                assert_clean_proof(&session.close().await.expect("close"));
+            }
+            Err(error) => {
+                assert_eq!(error.code, Refusal::ProtocolError, "scenario {scenario}");
+                if check_clean {
+                    panic!("error-result scenario must not fail the turn");
+                }
+            }
+        }
+        assert_no_group_members(pgid).await;
+    }
+}
+
+#[tokio::test]
+async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "positive").await;
+    assert_eq!(
+        session
+            .attest()
+            .await
+            .expect_err("claude attestation unsupported")
+            .code,
+        Refusal::Unsupported
+    );
+    let pure = PureReasoning::new(
+        destination(),
+        r#"{"text":"sealed"}"#.to_owned(),
+        json!({"type": "object"}),
+    )
+    .expect("pure request");
+    let recorder = Recorder::default();
+    assert_eq!(
+        session
+            .turn(TurnRequest::PureReasoning(pure), &recorder)
+            .await
+            .expect_err("pure reasoning refused")
+            .code,
+        Refusal::Unsupported
+    );
+    // The refusal did not disturb the supervised session.
+    let outcome = session
+        .turn(
+            TurnRequest::OneShot(agents_hub_core::OneShotTask {
+                prompt: "still alive".to_owned(),
+                output_schema: json!({"type": "object"}),
+                deadline: Duration::from_secs(5),
+            }),
+            &recorder,
+        )
+        .await
+        .expect("one-shot turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    session.close().await.expect("close");
+
+    let missing_handle = RuntimeHandle::mint();
+    assert_eq!(
+        ClaudeDriver
+            .open(
+                &missing_handle,
+                &registry,
+                SessionOptions {
+                    policy: DenyAll::policy(),
+                    cwd: fixture.home.clone(),
+                },
+            )
+            .await
+            .err()
+            .expect("unknown runtime")
+            .code,
+        Refusal::UnknownRuntime
+    );
+
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    fs::remove_file(fixture.home.join("bin/claude")).expect("remove fixture binary");
+    assert_eq!(
+        ClaudeDriver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions {
+                    policy: DenyAll::policy(),
+                    cwd: fixture.home.clone(),
+                },
+            )
+            .await
+            .err()
+            .expect("missing binary")
+            .code,
+        Refusal::UntrustedFile
+    );
+}
