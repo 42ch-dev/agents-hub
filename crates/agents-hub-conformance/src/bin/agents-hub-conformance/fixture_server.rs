@@ -1,4 +1,4 @@
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -62,6 +62,8 @@ pub fn run(args: &[String]) {
     match parsed.protocol.as_str() {
         "acp" => run_acp(&parsed, writer),
         "codex" => run_codex(&parsed, writer),
+        "dsh" => run_dsh_runtime(),
+        "omp-rpc" => run_omp_runtime(),
         other => {
             eprintln!("unknown fixture protocol: {other}");
             std::process::exit(2);
@@ -242,6 +244,11 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
         let id = message.get("id").cloned();
         let method = message.get("method").and_then(Value::as_str);
         match method {
+            Some("model/list") => {
+                if let Some(id) = id {
+                    send(&writer, &codex_response(id, json!({"data": []})));
+                }
+            }
             Some("initialize") => {
                 if let Some(id) = id {
                     send(
@@ -494,6 +501,515 @@ fn codex_turn(
                     }),
                 ),
             );
+        }
+    }
+}
+
+const DSH_SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
+
+fn fixture_hang() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn monotonic_ns() -> i128 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    #[cfg(target_os = "macos")]
+    const CLOCK_MONOTONIC: i32 = 6;
+    #[cfg(target_os = "linux")]
+    const CLOCK_MONOTONIC: i32 = 1;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        return std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos() as i128)
+            .unwrap_or(0);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        unsafe extern "C" {
+            fn clock_gettime(clock_id: i32, tp: *mut Timespec) -> i32;
+        }
+        let mut timespec = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let status = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut timespec) };
+        if status == 0 {
+            i128::from(timespec.tv_sec) * 1_000_000_000 + i128::from(timespec.tv_nsec)
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos() as i128)
+                .unwrap_or(0)
+        }
+    }
+}
+
+fn write_json_line(out: &mut impl Write, value: &Value) {
+    let _ = out.write_all(value.to_string().as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
+fn jsonrpc_respond(out: &mut impl Write, id: &Value, result: Value) {
+    write_json_line(out, &json!({"jsonrpc": "2.0", "id": id, "result": result}));
+}
+
+fn jsonrpc_notify(out: &mut impl Write, method: &str, params: Value) {
+    write_json_line(out, &json!({"jsonrpc": "2.0", "method": method, "params": params}));
+}
+
+fn dsh_receipt(attempt_id: &str, launch_ns: i128, extra_ns: i128) -> Value {
+    let landed = (monotonic_ns() - launch_ns)
+        .max(0)
+        .saturating_add(extra_ns)
+        .to_string();
+    json!({
+        "attemptId": attempt_id,
+        "serverName": "factory",
+        "protocolVersion": "2025-11-25",
+        "tools": ["escalate_to_human"],
+        "landedNs": landed
+    })
+}
+
+fn publish_dsh_receipt(path: &Path, value: &Value) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let temporary = path.with_extension("tmp");
+    let _ = fs::write(&temporary, value.to_string());
+    let _ = fs::rename(&temporary, path);
+}
+
+fn dsh_event(out: &mut impl Write, event: Value) {
+    jsonrpc_notify(
+        out,
+        "session.event",
+        json!({"sessionId": DSH_SESSION_ID, "event": event}),
+    );
+}
+
+fn dsh_stream_content(frames: usize) -> Vec<Value> {
+    (0..frames)
+        .map(|index| match index % 4 {
+            0 => json!({"type": "text", "text": format!("text-{index}")}),
+            1 => json!({"type": "reasoning", "text": format!("thought-{index}")}),
+            2 => json!({
+                "type": "tool-call",
+                "id": format!("call-{index}"),
+                "name": "commandExecution",
+                "arguments": json!({"command": "fixture-command"}).to_string()
+            }),
+            _ => json!({
+                "type": "tool-result",
+                "toolCallId": format!("call-{}", index.saturating_sub(1)),
+                "content": [{"type": "text", "text": "done"}]
+            }),
+        })
+        .collect()
+}
+
+fn run_dsh_probe_loop() {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if let Ok(request) = serde_json::from_str::<Value>(&line) {
+            if request.get("method").and_then(Value::as_str) == Some("initialize") {
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                jsonrpc_respond(
+                    &mut out,
+                    &id,
+                    json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}}),
+                );
+            }
+        }
+    }
+}
+
+fn run_dsh_runtime() {
+    let cwd = std::env::current_dir().expect("fixture cwd");
+    let Ok(scenario_text) = fs::read_to_string(cwd.join("fixture-scenario")) else {
+        run_dsh_probe_loop();
+        return;
+    };
+    let scenario = scenario_text.trim().to_owned();
+    let attempt_dir = std::env::var("DSH_ATTEMPT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| cwd.join(".dsh-attempt-fixture"));
+    let attempt_id = std::env::var("DSH_ATTEMPT_ID").unwrap_or_else(|_| "fixture".to_owned());
+    let launch_ns = std::env::var("DSH_LAUNCH_MONO_NS")
+        .ok()
+        .and_then(|value| value.parse::<i128>().ok())
+        .unwrap_or_else(monotonic_ns);
+    let server_path = attempt_dir.join("mcp-ready.json");
+    let client_path = attempt_dir.join("dsh-ready.json");
+    match scenario.as_str() {
+        "missing-receipts" => {
+            publish_dsh_receipt(&server_path, &dsh_receipt(&attempt_id, launch_ns, 0));
+        }
+        "foreign-receipts" => {
+            publish_dsh_receipt(&server_path, &dsh_receipt("foreign", launch_ns, 0));
+            publish_dsh_receipt(&client_path, &dsh_receipt("foreign", launch_ns, 0));
+        }
+        "closed-receipts" => {
+            publish_dsh_receipt(&server_path, &dsh_receipt(&attempt_id, launch_ns, 0));
+            publish_dsh_receipt(&client_path, &dsh_receipt(&attempt_id, launch_ns, 0));
+            let _ = fs::write(attempt_dir.join("dsh-closed.json"), "{}");
+        }
+        "late-receipts" => {
+            publish_dsh_receipt(
+                &server_path,
+                &dsh_receipt(&attempt_id, launch_ns, 16_000_000_000),
+            );
+            publish_dsh_receipt(&client_path, &dsh_receipt(&attempt_id, launch_ns, 0));
+        }
+        _ => {
+            publish_dsh_receipt(&server_path, &dsh_receipt(&attempt_id, launch_ns, 0));
+            publish_dsh_receipt(&client_path, &dsh_receipt(&attempt_id, launch_ns, 0));
+        }
+    }
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    loop {
+        let line = match lines.next() {
+            Some(Ok(line)) => line,
+            _ => fixture_hang(),
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(request) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        match method {
+            "initialize" => jsonrpc_respond(
+                &mut out,
+                &id,
+                json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}}),
+            ),
+            "session/prompt" => {
+                increment_prompt(Some(&cwd.join("prompt-count")));
+                match scenario.as_str() {
+                    "cancel" => {
+                        jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
+                        dsh_event(
+                            &mut out,
+                            json!({
+                                "type": "assistant/message",
+                                "data": {"message": {"content": [{"type": "text", "text": "cancel-ready"}]}}
+                            }),
+                        );
+                    }
+                    "silent-after-receipt" => {
+                        jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
+                    }
+                    other => {
+                        jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
+                        let content = if other.starts_with("stream-") {
+                            let frames = other
+                                .strip_prefix("stream-")
+                                .and_then(|value| value.parse().ok())
+                                .unwrap_or(4);
+                            dsh_stream_content(frames)
+                        } else {
+                            vec![json!({"type": "text", "text": "hello"})]
+                        };
+                        dsh_event(
+                            &mut out,
+                            json!({
+                                "type": "assistant/message",
+                                "data": {"message": {"content": content}}
+                            }),
+                        );
+                        dsh_event(
+                            &mut out,
+                            json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}}),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct OmpConsent {
+    provider: String,
+    model_id: String,
+    api: String,
+    base_url: String,
+}
+
+fn omp_respond(out: &mut impl Write, id: &Value, data: Value) {
+    write_json_line(
+        out,
+        &json!({"type": "response", "id": id.clone(), "success": true, "data": data}),
+    );
+}
+
+fn parse_omp_consent(args: &[String], cwd: &Path) -> OmpConsent {
+    let mut provider = "loopback".to_owned();
+    let mut model_id = "synthetic-model".to_owned();
+    let mut api = "openai-completions".to_owned();
+    let mut base_url = "http://127.0.0.1:43117/v1".to_owned();
+    if let Some(position) = args.iter().position(|arg| arg == "--model") {
+        if let Some(value) = args.get(position + 1) {
+            if let Some((head, tail)) = value.split_once('/') {
+                provider = head.to_owned();
+                model_id = tail.to_owned();
+            }
+        }
+    }
+    if let Ok(overlay) = fs::read_to_string(cwd.join("overlay.yml")) {
+        for line in overlay.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("api: ") {
+                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
+                    api = value;
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("baseUrl: ") {
+                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
+                    base_url = value;
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("model: ") {
+                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
+                    model_id = value;
+                }
+            }
+        }
+    }
+    OmpConsent {
+        provider,
+        model_id,
+        api,
+        base_url,
+    }
+}
+
+fn omp_model_json(consent: &OmpConsent) -> Value {
+    json!({
+        "provider": consent.provider,
+        "id": consent.model_id,
+        "api": consent.api,
+        "baseUrl": consent.base_url
+    })
+}
+
+fn omp_model_with(
+    consent: &OmpConsent,
+    id: Option<&str>,
+    api: Option<&str>,
+    base_url: Option<&str>,
+) -> Value {
+    json!({
+        "provider": consent.provider,
+        "id": id.unwrap_or(&consent.model_id),
+        "api": api.unwrap_or(&consent.api),
+        "baseUrl": base_url.unwrap_or(&consent.base_url)
+    })
+}
+
+fn omp_state_for(scenario: &str, consent: &OmpConsent) -> Value {
+    let mut state = json!({
+        "systemPrompt": [],
+        "dumpTools": [],
+        "messageCount": 0,
+        "model": omp_model_json(consent)
+    });
+    let object = state.as_object_mut().expect("state object");
+    match scenario {
+        "system-prompt-missing" => {
+            object.remove("systemPrompt");
+        }
+        "system-prompt-nonempty" => {
+            object.insert(
+                "systemPrompt".to_owned(),
+                json!([{"type": "text", "text": "ambient"}]),
+            );
+        }
+        "tools-missing" => {
+            object.remove("dumpTools");
+        }
+        "tools-nonempty" => {
+            object.insert("dumpTools".to_owned(), json!([{"name": "bash"}]));
+        }
+        "history-missing" => {
+            object.remove("messageCount");
+        }
+        "history-nonempty" => {
+            object.insert("messageCount".to_owned(), json!(1));
+        }
+        "model-missing" => {
+            object.remove("model");
+        }
+        "model-unreadable" => {
+            object.insert(
+                "model".to_owned(),
+                json!({
+                    "provider": "",
+                    "id": consent.model_id,
+                    "api": consent.api,
+                    "baseUrl": "not a URL"
+                }),
+            );
+        }
+        "model-invalid-url" => {
+            object.insert(
+                "model".to_owned(),
+                omp_model_with(consent, None, None, Some("https://:443")),
+            );
+        }
+        "destination-changed" => {
+            object.insert(
+                "model".to_owned(),
+                omp_model_with(consent, Some("other-model"), None, None),
+            );
+        }
+        "upstream-changed" => {
+            object.insert(
+                "model".to_owned(),
+                omp_model_with(consent, None, Some("other-api"), None),
+            );
+        }
+        _ => {}
+    }
+    state
+}
+
+fn omp_models_for(scenario: &str, consent: &OmpConsent) -> Value {
+    match scenario {
+        "models-missing" => json!({}),
+        "models-empty" => json!({"models": []}),
+        "models-two" => json!({"models": [omp_model_json(consent), omp_model_json(consent)]}),
+        "models-unreadable" => json!({"models": [{
+            "provider": consent.provider,
+            "id": consent.model_id,
+            "baseUrl": consent.base_url
+        }]}),
+        "models-invalid-url" => {
+            json!({"models": [omp_model_with(consent, None, None, Some("https://:443"))]})
+        }
+        "model-list-differs" | "destination-changed" => {
+            json!({"models": [omp_model_with(consent, Some("other-model"), None, None)]})
+        }
+        "upstream-changed" => {
+            json!({"models": [omp_model_with(consent, None, Some("other-api"), None)]})
+        }
+        _ => json!({"models": [omp_model_json(consent)]}),
+    }
+}
+
+fn run_omp_runtime() {
+    let cwd = std::env::current_dir().expect("fixture cwd");
+    let local_scenario = cwd.join("fixture-scenario");
+    let (scenario_path, caller_dir) = if local_scenario.exists() {
+        (local_scenario, cwd.clone())
+    } else {
+        let parent = cwd
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| cwd.clone());
+        (parent.join("fixture-scenario"), parent)
+    };
+    let scenario = fs::read_to_string(&scenario_path)
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_else(|_| "positive".to_owned());
+    let args: Vec<String> = std::env::args().collect();
+    let consent = parse_omp_consent(&args, &cwd);
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    write_json_line(
+        &mut out,
+        &json!({"type": "ready", "supportedProtocolVersions": [2]}),
+    );
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        let line = match lines.next() {
+            Some(Ok(line)) => line,
+            _ => fixture_hang(),
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(object) = parsed.as_object() else {
+            continue;
+        };
+        let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = object.get("id").cloned().unwrap_or(Value::Null);
+        match kind {
+            "negotiate_protocol" => omp_respond(&mut out, &id, json!({})),
+            "set_fast_mode" | "set_auto_compaction" => {
+                omp_respond(&mut out, &id, json!({"enabled": false}));
+            }
+            "clear_context" => omp_respond(&mut out, &id, json!({})),
+            "get_state" => {
+                if scenario == "state-missing" {
+                    write_json_line(
+                        &mut out,
+                        &json!({"type": "response", "id": id.clone(), "success": true}),
+                    );
+                } else {
+                    omp_respond(&mut out, &id, omp_state_for(&scenario, &consent));
+                }
+            }
+            "get_available_models" => {
+                omp_respond(&mut out, &id, omp_models_for(&scenario, &consent));
+            }
+            "prompt" => {
+                increment_prompt(Some(&caller_dir.join("prompt-count")));
+                match scenario.as_str() {
+                    "cancel" => {}
+                    "timeout-result" => {
+                        omp_respond(&mut out, &id, json!({"agentInvoked": true}));
+                    }
+                    _ => {
+                        omp_respond(&mut out, &id, json!({"agentInvoked": true}));
+                        write_json_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_end",
+                                "message": {
+                                    "role": "assistant",
+                                    "provider": consent.provider,
+                                    "model": consent.model_id
+                                }
+                            }),
+                        );
+                        write_json_line(
+                            &mut out,
+                            &json!({
+                                "type": "prompt_result",
+                                "id": id.clone(),
+                                "status": "completed",
+                                "sessionSettled": true
+                            }),
+                        );
+                    }
+                }
+            }
+            "get_last_assistant_text" => {
+                omp_respond(&mut out, &id, json!({"text": "assistant-ok"}));
+            }
+            _ => {}
         }
     }
 }

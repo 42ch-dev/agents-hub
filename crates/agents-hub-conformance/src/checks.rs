@@ -13,10 +13,9 @@ use agents_hub_core::supervise::{
     ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub_core::{
-    AgenticSession, Attestation, Capabilities, DenyAll, Destination, DriverId, FrameSink,
-    McpServer, McpTransport, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    Session, SessionOptions, SessionSeal, StopReason, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, VerifiedRuntime,
+    AgenticSession, Capabilities, DenyAll, Destination, DriverId, FrameSink, McpServer,
+    McpTransport, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -25,8 +24,8 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::{
-    CheckName, CheckResult, CheckStatus, ConformanceConfig, ConformanceReport, FixtureKind,
-    ReclaimProofReport, Suite,
+    ActiveDriver, CheckName, CheckResult, CheckStatus, ConformanceConfig, ConformanceReport,
+    FixtureKind, ReclaimProofReport, Suite,
 };
 
 const CANARY: &str = "conformance_canary_do_not_emit";
@@ -100,6 +99,19 @@ impl CheckOutcome {
             proof,
         }
     }
+
+    fn skip(name: CheckName, reason: &str) -> Self {
+        Self {
+            result: CheckResult {
+                name,
+                status: CheckStatus::Skip {
+                    reason: reason.to_owned(),
+                },
+                evidence: vec![reason.to_owned()],
+            },
+            proof: None,
+        }
+    }
 }
 
 fn fixture_protocol(fixture: FixtureKind) -> &'static str {
@@ -116,6 +128,42 @@ fn driver_name(driver: DriverId) -> &'static str {
     match driver {
         DriverId::Acp => "acp",
         DriverId::Codex => "codex",
+        DriverId::Claude => "claude",
+        DriverId::Dsh => "dsh",
+        DriverId::OmpRpc => "omp_rpc",
+    }
+}
+
+fn fixture_name(fixture: FixtureKind) -> &'static str {
+    match fixture {
+        FixtureKind::Acp => "acp",
+        FixtureKind::Codex => "codex",
+        FixtureKind::Claude => "claude",
+        FixtureKind::Dsh => "dsh",
+        FixtureKind::OmpRpc => "omp-rpc",
+    }
+}
+
+fn sub_suite(
+    suite: &Suite,
+    fixture: FixtureKind,
+    driver: ActiveDriver,
+    deadline: Duration,
+) -> Suite {
+    Suite {
+        config: ConformanceConfig {
+            fixture,
+            driver: match fixture {
+                FixtureKind::Codex => DriverId::Codex,
+                FixtureKind::Dsh => DriverId::Dsh,
+                FixtureKind::OmpRpc => DriverId::OmpRpc,
+                _ => DriverId::Acp,
+            },
+            stream_frames: suite.config.stream_frames,
+            deadline,
+        },
+        driver,
+        binary: suite.binary.clone(),
     }
 }
 
@@ -140,26 +188,73 @@ fn build_runtime(
         args.push((*flag).to_owned());
         args.push((*value).to_owned());
     }
-    let transport = match suite.config.fixture {
-        FixtureKind::Acp => Transport::Acp { args: args.clone() },
-        FixtureKind::Codex => Transport::NativeSdk {
-            sdk: Sdk::Codex,
-            args: args.clone(),
-        },
-        FixtureKind::Claude | FixtureKind::Dsh | FixtureKind::OmpRpc => {
-            return Err(Refusal::Unsupported);
-        }
+    let (transport, verify_args) = match suite.config.fixture {
+        FixtureKind::Acp => (Transport::Acp { args: args.clone() }, args.clone()),
+        FixtureKind::Codex => (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: args.clone(),
+            },
+            args.clone(),
+        ),
+        FixtureKind::Dsh => (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: vec!["--profile".to_owned(), "sdk".to_owned()],
+            },
+            Vec::new(),
+        ),
+        FixtureKind::OmpRpc => (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            Vec::new(),
+        ),
+        FixtureKind::Claude => return Err(Refusal::Unsupported),
     };
     let verified = VerifiedRuntime::verify(
         format!("conformance-{}", fixture_protocol(suite.config.fixture)),
         transport,
         &suite.binary,
-        args,
+        verify_args,
     )
     .map_err(|error| error.code)?;
     let registry = RuntimeRegistry::new();
     let handle = registry.issue(verified);
     Ok((handle, registry))
+}
+
+fn write_fixture_scenario(
+    fixture: FixtureKind,
+    plan: &str,
+    temp: &TempDir,
+    extra: &[(&str, &str)],
+) -> Result<(), Refusal> {
+    let scenario = match fixture {
+        FixtureKind::Dsh => match plan {
+            "stream" => {
+                let frames = extra
+                    .iter()
+                    .find_map(|(flag, value)| (*flag == "--frames").then_some(*value))
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .unwrap_or(4);
+                format!("stream-{frames}")
+            }
+            "cancel" => "cancel".to_owned(),
+            "hang" | "timeout" => "silent-after-receipt".to_owned(),
+            "basic" => "positive".to_owned(),
+            _ => return Err(Refusal::InvalidInput),
+        },
+        FixtureKind::OmpRpc => match plan {
+            "stream" | "basic" => "positive".to_owned(),
+            "cancel" => "cancel".to_owned(),
+            "hang" | "timeout" => "timeout-result".to_owned(),
+            _ => return Err(Refusal::InvalidInput),
+        },
+        _ => return Ok(()),
+    };
+    fs::write(temp.path().join("fixture-scenario"), scenario).map_err(|_| Refusal::Internal)
 }
 
 async fn open_fixture(
@@ -168,6 +263,7 @@ async fn open_fixture(
     temp: &TempDir,
     extra: &[(&str, &str)],
 ) -> Result<Box<dyn Session>, Refusal> {
+    write_fixture_scenario(suite.config.fixture, plan, temp, extra)?;
     let (runtime, registry) = build_runtime(suite, plan, temp, extra)?;
     suite
         .driver
@@ -181,6 +277,46 @@ async fn open_fixture(
         )
         .await
         .map_err(|error| error.code)
+}
+
+async fn open_scenario(
+    suite: &Suite,
+    scenario: &str,
+    temp: &TempDir,
+) -> Result<Box<dyn Session>, Refusal> {
+    fs::write(temp.path().join("fixture-scenario"), scenario).map_err(|_| Refusal::Internal)?;
+    let (runtime, registry) = build_runtime(suite, "basic", temp, &[])?;
+    suite
+        .driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                policy: DenyAll::policy(),
+                cwd: temp.path().to_path_buf(),
+            },
+        )
+        .await
+        .map_err(|error| error.code)
+}
+
+fn turn_request(fixture: FixtureKind, prompt: &str) -> Result<TurnRequest, Refusal> {
+    match fixture {
+        FixtureKind::OmpRpc => {
+            let payload = serde_json::to_string(&json!({"prompt": prompt}))
+                .map_err(|_| Refusal::Internal)?;
+            let pure = PureReasoning::new(
+                fixture_destination(),
+                payload,
+                json!({"type": "object"}),
+            )
+            .map_err(|error| error.code)?;
+            Ok(TurnRequest::PureReasoning(pure))
+        }
+        _ => Ok(TurnRequest::Agentic {
+            prompt: prompt.to_owned(),
+        }),
+    }
 }
 
 fn close_bound(config: &ConformanceConfig) -> Duration {
@@ -256,17 +392,14 @@ impl FrameSink for RecordingSink {
     }
 }
 
-fn spawn_agentic_turn(
+fn spawn_turn(
     session: Arc<dyn Session>,
-    prompt: &str,
+    request: TurnRequest,
     sink: Arc<RecordingSink>,
 ) -> JoinHandle<Result<TurnOutcome, Refused>> {
-    let prompt = prompt.to_owned();
     tokio::spawn(async move {
         let sink_ref: &dyn FrameSink = sink.as_ref();
-        session
-            .turn(TurnRequest::Agentic { prompt }, sink_ref)
-            .await
+        session.turn(request, sink_ref).await
     })
 }
 
@@ -320,6 +453,10 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
     fs::copy(&suite.binary, &untrusted).map_err(|_| Refusal::Internal)?;
     fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o777))
         .map_err(|_| Refusal::Internal)?;
+    let detect = bin.join("conf-detect");
+    fs::copy(&suite.binary, &detect).map_err(|_| Refusal::Internal)?;
+    fs::set_permissions(&detect, fs::Permissions::from_mode(0o755))
+        .map_err(|_| Refusal::Internal)?;
 
     let manifest = Manifest::parse(
         r#"{"version":1,"entries":[
@@ -370,7 +507,7 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
             ("conf-tool", Discovered::Verified(_)) => verified += 1,
             ("conf-absent", Discovered::NotInstalled) => absent += 1,
             ("conf-untrusted", Discovered::UntrustedFile(_)) => untrusted_count += 1,
-            ("conf-detect", _) => detected_candidates += 1,
+            ("conf-detect", Discovered::Detected) => detected_candidates += 1,
             (_, Discovered::ProbeFailed(_)) => probe_failed += 1,
             _ => {}
         }
@@ -398,7 +535,7 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
     if untrusted_count != 1 {
         return Err(Refusal::UntrustedFile);
     }
-    if !detected_entry || detected_candidates != 0 {
+    if !detected_entry || detected_candidates != 1 {
         return Err(Refusal::ProtocolError);
     }
     Ok(evidence)
@@ -451,12 +588,34 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
     let temp = tempfile::tempdir().map_err(|_| Refusal::Internal)?;
     let (runtime, registry) = build_runtime(suite, "basic", &temp, &[])?;
     let started = Instant::now();
+    let declared = suite.driver.declared();
+    if suite.config.fixture == FixtureKind::OmpRpc {
+        let error = suite
+            .driver
+            .probe(&runtime, &registry)
+            .await
+            .expect_err("omp RPC probe requires a consent destination");
+        if error.code != Refusal::ConsentMissing {
+            return Err(error.code);
+        }
+        let prompts = prompt_count(&temp);
+        if prompts != 0 {
+            return Err(Refusal::ProtocolError);
+        }
+        return Ok(vec![
+            format!("driver={}", driver_name(suite.config.driver)),
+            "probe=CONSENT_MISSING".to_owned(),
+            "handshake=requires_consent".to_owned(),
+            format!("negotiated={}", capabilities_summary(&Capabilities::default())),
+            format!("declared={}", capabilities_summary(&declared)),
+            format!("prompt_writes={prompts}"),
+        ]);
+    }
     let report = suite
         .driver
         .probe(&runtime, &registry)
         .await
         .map_err(|error| error.code)?;
-    let declared = suite.driver.declared();
     if report.driver != suite.config.driver {
         return Err(Refusal::ProtocolError);
     }
@@ -482,7 +641,7 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
 async fn check_streaming(suite: &Suite) -> CheckOutcome {
     let name = CheckName::Streaming;
     let frames = suite.config.stream_frames;
-    if !(4..=4096).contains(&frames) {
+    if suite.config.fixture != FixtureKind::OmpRpc && !(4..=4096).contains(&frames) {
         return CheckOutcome::fail(
             name,
             Refusal::InvalidInput,
@@ -515,19 +674,42 @@ async fn stream_pipeline(
 ) -> Result<Vec<String>, Refusal> {
     let sink = RecordingSink::collector();
     let sink_ref: &dyn FrameSink = sink.as_ref();
+    let request = turn_request(suite.config.fixture, "stream")?;
     let outcome = session
-        .turn(
-            TurnRequest::Agentic {
-                prompt: "stream".to_owned(),
-            },
-            sink_ref,
-        )
+        .turn(request, sink_ref)
         .await
         .map_err(|error| error.code)?;
     if outcome.stop != StopReason::EndTurn {
         return Err(Refusal::ProtocolError);
     }
     let observed = sink.frames();
+    if suite.config.fixture == FixtureKind::OmpRpc {
+        if observed.len() != 1
+            || !matches!(&observed[0], TurnFrame::Text { delta } if delta == "assistant-ok")
+        {
+            return Err(Refusal::ProtocolError);
+        }
+        let serialized = serde_json::to_string(&observed).map_err(|_| Refusal::Internal)?;
+        let path_text = temp.path().to_string_lossy();
+        if serialized.contains(CANARY) || serialized.contains(path_text.as_ref()) {
+            return Err(Refusal::ProtocolError);
+        }
+        let prompts = prompt_count(temp);
+        if prompts != 1 {
+            return Err(Refusal::ProtocolError);
+        }
+        return Ok(vec![
+            format!("fixture={}", fixture_name(suite.config.fixture)),
+            "frames=1".to_owned(),
+            "ordered=true".to_owned(),
+            "contiguous=true".to_owned(),
+            "kinds=text".to_owned(),
+            "outcome=end_turn".to_owned(),
+            "canary_absent=true".to_owned(),
+            "paths_absent=true".to_owned(),
+            format!("prompt_writes={prompts}"),
+        ]);
+    }
     if observed.len() != frames {
         return Err(Refusal::ProtocolError);
     }
@@ -542,6 +724,10 @@ async fn stream_pipeline(
     if serialized.contains(CANARY) || serialized.contains(path_text.as_ref()) {
         return Err(Refusal::ProtocolError);
     }
+    let prompts = prompt_count(temp);
+    if prompts != 1 {
+        return Err(Refusal::ProtocolError);
+    }
     let kinds = expected_kinds.join(",");
     Ok(vec![
         format!("frames={}", observed.len()),
@@ -551,7 +737,7 @@ async fn stream_pipeline(
         "outcome=end_turn".to_owned(),
         "canary_absent=true".to_owned(),
         "paths_absent=true".to_owned(),
-        format!("prompt_writes={}", prompt_count(temp)),
+        format!("prompt_writes={prompts}"),
     ])
 }
 
@@ -605,8 +791,18 @@ async fn check_cancel(suite: &Suite) -> CheckOutcome {
             return CheckOutcome::fail(name, code, vec![format!("open={}", code.as_str())]);
         }
     };
+    if suite.config.fixture == FixtureKind::OmpRpc {
+        return cancel_omp(suite, name, session, &temp).await;
+    }
+    let request = match turn_request(suite.config.fixture, "cancel") {
+        Ok(request) => request,
+        Err(code) => {
+            let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            return CheckOutcome::fail(name, code, vec![format!("request={}", code.as_str())]);
+        }
+    };
     let (sink, mut first_rx) = RecordingSink::with_signal();
-    let mut task = spawn_agentic_turn(session.clone(), "cancel", sink.clone());
+    let mut task = spawn_turn(session.clone(), request, sink.clone());
     let bound = first_frame_bound(&suite.config);
     let pipeline = async {
         let first = timeout(bound, first_rx.recv())
@@ -653,100 +849,306 @@ async fn check_cancel(suite: &Suite) -> CheckOutcome {
     combine_after_close(name, pipeline, close)
 }
 
+async fn cancel_omp(
+    suite: &Suite,
+    name: CheckName,
+    session: Arc<dyn Session>,
+    temp: &TempDir,
+) -> CheckOutcome {
+    let request = match turn_request(FixtureKind::OmpRpc, "cancel") {
+        Ok(request) => request,
+        Err(code) => {
+            let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            return match close {
+                Ok(proof) => CheckOutcome::fail_with_proof(
+                    name,
+                    code,
+                    vec![format!("request={}", code.as_str())],
+                    Some(proof),
+                ),
+                Err(_) => CheckOutcome::fail(name, code, vec![format!("request={}", code.as_str())]),
+            };
+        }
+    };
+    let mut task = spawn_turn(session.clone(), request, RecordingSink::collector());
+    let bound = first_frame_bound(&suite.config);
+    let pipeline = async {
+        let wait_started = Instant::now();
+        loop {
+            if prompt_count(temp) >= 1 {
+                break;
+            }
+            if wait_started.elapsed() >= bound {
+                return Err(Refusal::Timeout);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let cancel_started = Instant::now();
+        match timeout(bound, session.cancel()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error.code),
+            Err(_) => return Err(Refusal::Timeout),
+        }
+        let joined = timeout(bound, &mut task)
+            .await
+            .map_err(|_| Refusal::Timeout)?
+            .map_err(|_| Refusal::Internal)?;
+        let error = joined.expect_err("cancelled omp turn refuses with CANCELLED");
+        if error.code != Refusal::Cancelled {
+            return Err(Refusal::ProtocolError);
+        }
+        let prompts = prompt_count(temp);
+        if prompts != 1 {
+            return Err(Refusal::ProtocolError);
+        }
+        Ok(vec![
+            format!("cancel_ms={}", cancel_started.elapsed().as_millis()),
+            "frames=0".to_owned(),
+            "outcome=cancelled".to_owned(),
+            "outcomes=1".to_owned(),
+            format!("prompt_writes={prompts}"),
+        ])
+    }
+    .await;
+    task.abort();
+    let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+    combine_after_close(name, pipeline, close)
+}
+
+enum TimeoutProbe {
+    TimedOut(Duration),
+    OuterExpired,
+    Refused(Refusal),
+    Completed(StopReason),
+}
+
+async fn probe_turn_deadline<F>(outer_bound: Duration, turn: F) -> TimeoutProbe
+where
+    F: Future<Output = Result<TurnOutcome, Refused>>,
+{
+    let started = Instant::now();
+    match timeout(outer_bound, turn).await {
+        Err(_) => TimeoutProbe::OuterExpired,
+        Ok(Ok(outcome)) => TimeoutProbe::Completed(outcome.stop),
+        Ok(Err(error)) if error.code == Refusal::Timeout => {
+            TimeoutProbe::TimedOut(started.elapsed())
+        }
+        Ok(Err(error)) => TimeoutProbe::Refused(error.code),
+    }
+}
+
+fn judge_timeout(
+    deadline: Duration,
+    probe: TimeoutProbe,
+    prompts: usize,
+) -> Result<Vec<String>, (Refusal, Vec<String>)> {
+    match probe {
+        TimeoutProbe::TimedOut(elapsed) => {
+            if elapsed < deadline {
+                return Err((
+                    Refusal::ProtocolError,
+                    vec![format!(
+                        "timed_refusal_too_early=true; elapsed_ms={}; deadline_ms={}",
+                        elapsed.as_millis(),
+                        deadline.as_millis()
+                    )],
+                ));
+            }
+            if prompts != 1 {
+                return Err((
+                    Refusal::ProtocolError,
+                    vec![format!("prompt_writes={prompts}; expected=1")],
+                ));
+            }
+            Ok(vec![
+                format!("deadline_ms={}", deadline.as_millis()),
+                format!("elapsed_ms={}", elapsed.as_millis()),
+                "timeout_code=TIMEOUT".to_owned(),
+                format!("prompt_writes={prompts}"),
+                "prompt_retries=0".to_owned(),
+                "outer_watchdog=not_expired".to_owned(),
+            ])
+        }
+        TimeoutProbe::OuterExpired => Err((
+            Refusal::ProtocolError,
+            vec![
+                "outer_watchdog=expired; driver_refusal=none".to_owned(),
+                format!("prompt_writes={prompts}"),
+            ],
+        )),
+        TimeoutProbe::Refused(code) => Err((
+            code,
+            vec![
+                format!("unexpected_refusal={}", code.as_str()),
+                format!("prompt_writes={prompts}"),
+            ],
+        )),
+        TimeoutProbe::Completed(stop) => Err((
+            Refusal::ProtocolError,
+            vec![
+                format!("unexpected_outcome={stop:?}"),
+                format!("prompt_writes={prompts}"),
+            ],
+        )),
+    }
+}
+
+fn timeout_target(suite: &Suite) -> Option<Suite> {
+    let deadline = suite.config.deadline;
+    match suite.config.fixture {
+        FixtureKind::Dsh => {
+            #[cfg(feature = "dsh")]
+            {
+                return Some(sub_suite(
+                    suite,
+                    FixtureKind::Dsh,
+                    ActiveDriver::Dsh(agents_hub_native::DshDriver::with_timeouts(
+                        agents_hub_native::DshTimeouts {
+                            admission: deadline.max(Duration::from_secs(1)),
+                            request: deadline,
+                        },
+                    )),
+                    deadline,
+                ));
+            }
+            #[cfg(not(feature = "dsh"))]
+            {
+                return None;
+            }
+        }
+        _ => {
+            #[cfg(feature = "omp-rpc")]
+            {
+                return Some(sub_suite(
+                    suite,
+                    FixtureKind::OmpRpc,
+                    ActiveDriver::OmpRpc(agents_hub_native::OmpRpcDriver::with_timeouts(
+                        agents_hub_native::OmpRpcTimeouts {
+                            command: Duration::from_secs(5),
+                            ready: Duration::from_secs(5),
+                            result: deadline,
+                        },
+                    )),
+                    deadline,
+                ));
+            }
+            #[cfg(not(feature = "omp-rpc"))]
+            {
+                return None;
+            }
+        }
+    }
+}
+
 async fn check_timeout(suite: &Suite) -> CheckOutcome {
     let name = CheckName::Timeout;
-    if suite.config.deadline.is_zero() {
+    let deadline = suite.config.deadline;
+    if deadline.is_zero() {
         return CheckOutcome::fail(
             name,
             Refusal::InvalidInput,
             vec!["deadline_zero".to_owned()],
         );
     }
+    let Some(target) = timeout_target(suite) else {
+        return CheckOutcome::skip(name, "driver feature disabled: omp-rpc");
+    };
     let temp = match tempfile::tempdir() {
         Ok(temp) => temp,
         Err(_) => {
             return CheckOutcome::fail(name, Refusal::Internal, vec!["tempdir=failed".to_owned()]);
         }
     };
-    let session = match open_fixture(suite, "hang", &temp, &[]).await {
-        Ok(session) => Arc::<dyn Session>::from(session),
+    let session = match open_fixture(&target, "timeout", &temp, &[]).await {
+        Ok(session) => session,
         Err(code) => {
             return CheckOutcome::fail(name, code, vec![format!("open={}", code.as_str())]);
         }
     };
-    let (sink, mut first_rx) = RecordingSink::with_signal();
-    let started = Instant::now();
-    let mut task = spawn_agentic_turn(session.clone(), "timeout", sink);
-    let first_bound = first_frame_bound(&suite.config);
-    let pipeline = async {
-        let first = timeout(first_bound, first_rx.recv())
-            .await
-            .map_err(|_| Refusal::Timeout)?;
-        if first.is_none() {
-            return Err(Refusal::ProtocolError);
-        }
-        let remaining = suite.config.deadline.saturating_sub(started.elapsed());
-        let timed_out = match timeout(remaining, &mut task).await {
-            Err(_) => true,
-            Ok(Ok(Ok(outcome))) => {
-                if outcome.stop == StopReason::Cancelled {
-                    return Err(Refusal::ProtocolError);
-                }
-                false
-            }
-            Ok(Ok(Err(error))) => error.code == Refusal::Timeout,
-            Ok(Err(_)) => return Err(Refusal::Internal),
-        };
-        if !timed_out {
-            return Err(Refusal::ProtocolError);
-        }
-        let prompts = prompt_count(&temp);
-        if prompts != 1 {
-            return Err(Refusal::ProtocolError);
-        }
-        Ok(vec![
-            format!("deadline_ms={}", suite.config.deadline.as_millis()),
-            format!("elapsed_ms={}", started.elapsed().as_millis()),
-            "timeout_code=TIMEOUT".to_owned(),
-            format!("prompt_writes={prompts}"),
-            "prompt_retries=0".to_owned(),
-        ])
-    }
-    .await;
-    let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
-    task.abort();
-    let _ = timeout(Duration::from_millis(100), &mut task).await;
-    combine_after_close(name, pipeline, close)
-}
-
-async fn check_force_kill_zero_orphan(suite: &Suite) -> CheckOutcome {
-    let name = CheckName::ForceKillZeroOrphan;
-    let started = Instant::now();
-    let temp = match tempfile::tempdir() {
-        Ok(temp) => temp,
-        Err(_) => {
-            return CheckOutcome::fail(name, Refusal::Internal, vec!["tempdir=failed".to_owned()]);
+    let request = match turn_request(target.config.fixture, "timeout") {
+        Ok(request) => request,
+        Err(code) => {
+            let _ = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            return CheckOutcome::fail(name, code, vec![format!("request={}", code.as_str())]);
         }
     };
-    let cycles = 100usize;
+    let sink = RecordingSink::collector();
+    let outer_bound = deadline.saturating_add(Duration::from_secs(2));
+    let probe = probe_turn_deadline(outer_bound, session.turn(request, sink.as_ref())).await;
+    let prompts = prompt_count(&temp);
+    let verdict = judge_timeout(deadline, probe, prompts);
+    let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+    let mut evidence = vec![
+        format!("fixture={}", fixture_name(target.config.fixture)),
+        format!("driver={}", driver_name(target.config.driver)),
+    ];
+    match (verdict, close) {
+        (Ok(mut lines), Ok(proof)) => {
+            evidence.append(&mut lines);
+            evidence.push("close=reclaimed".to_owned());
+            CheckOutcome::pass(name, evidence, Some(proof))
+        }
+        (Ok(mut lines), Err(code)) => {
+            evidence.append(&mut lines);
+            evidence.push(format!("close={}", code.as_str()));
+            CheckOutcome::fail(name, code, evidence)
+        }
+        (Err((code, mut lines)), Ok(proof)) => {
+            evidence.append(&mut lines);
+            CheckOutcome::fail_with_proof(name, code, evidence, Some(proof))
+        }
+        (Err((code, mut lines)), Err(_)) => {
+            evidence.append(&mut lines);
+            CheckOutcome::fail(name, code, evidence)
+        }
+    }
+}
+
+const UNCOOPERATIVE_TREE_SCRIPT: &str = r#"trap '' TERM
+echo leader=$$ >> "$1"
+/bin/sh -c 'trap "" TERM; echo child=$$ >> "$1"; /bin/sleep 30 & echo grandchild=$! >> "$1"; : > "$2"; wait' sh "$1" "$2" &
+wait"#;
+
+#[cfg(test)]
+const COOPERATIVE_TREE_SCRIPT: &str = r#"echo leader=$$ >> "$1"
+/bin/sh -c 'echo child=$$ >> "$1"; /bin/sleep 30 & echo grandchild=$! >> "$1"; : > "$2"; wait' sh "$1" "$2" &
+wait"#;
+
+#[derive(Debug)]
+struct ForceKillSummary {
+    cycles: usize,
+    reclaimed: usize,
+    escalated_cycles: usize,
+    last_proof: Option<ReclaimProof>,
+}
+
+struct ForceKillFailure {
+    code: Refusal,
+    evidence: Vec<String>,
+    proof: Option<ReclaimProof>,
+}
+
+async fn force_kill_cycles(
+    temp: &TempDir,
+    cycles: usize,
+    script: &str,
+    budget: ReclaimBudget,
+    bound: Duration,
+) -> Result<ForceKillSummary, ForceKillFailure> {
     let mut reclaimed = 0usize;
     let mut escalated_cycles = 0usize;
     let mut last_proof = None;
-    let mut last_pids = Vec::new();
-    let budget = ReclaimBudget {
-        term_grace: Duration::from_millis(500),
-        kill_grace: Duration::from_millis(500),
-        poll: Duration::from_millis(2),
-    };
     for cycle in 0..cycles {
         let pid_path = temp.path().join(format!("pids-{cycle}"));
+        let ready_path = temp.path().join(format!("ready-{cycle}"));
         let pid_arg = pid_path.to_string_lossy().into_owned();
-        let script = "echo leader=$$ > \"$1\"; /bin/sh -c 'echo child=$$ >> \"$1\"; /bin/sleep 30 & echo grandchild=$! >> \"$1\"; wait' sh \"$1\" & wait";
+        let ready_arg = ready_path.to_string_lossy().into_owned();
         let args = [
             std::ffi::OsString::from("-c"),
             std::ffi::OsString::from(script),
             std::ffi::OsString::from("sh"),
             std::ffi::OsString::from(pid_arg),
+            std::ffi::OsString::from(ready_arg),
         ];
         let spawned = match Supervisor::new()
             .spawn(SpawnSpec {
@@ -762,20 +1164,19 @@ async fn check_force_kill_zero_orphan(suite: &Suite) -> CheckOutcome {
         {
             Ok(spawned) => spawned,
             Err(error) => {
-                return CheckOutcome::fail_with_proof(
-                    name,
-                    error.code,
-                    vec![
+                return Err(ForceKillFailure {
+                    code: error.code,
+                    evidence: vec![
                         format!("cycles_completed={cycle}"),
                         format!("spawn={}", error.code.as_str()),
                     ],
-                    last_proof,
-                );
+                    proof: last_proof,
+                });
             }
         };
         let (tree, pipes) = spawned.into_parts();
         drop(pipes);
-        let pids = match wait_for_named_pids(&pid_path, first_frame_bound(&suite.config)).await {
+        let pids = match wait_for_ready_pids(&pid_path, &ready_path, bound).await {
             Ok(pids) => pids,
             Err(code) => {
                 let proof = tree
@@ -785,15 +1186,15 @@ async fn check_force_kill_zero_orphan(suite: &Suite) -> CheckOutcome {
                         budget,
                     })
                     .await;
-                return CheckOutcome::fail_with_proof(
-                    name,
+                return Err(ForceKillFailure {
                     code,
-                    vec![
+                    evidence: vec![
                         format!("cycles_completed={cycle}"),
-                        format!("pid_evidence={}", code.as_str()),
+                        format!("readiness={}", code.as_str()),
+                        format!("proof={}", proof_summary(&proof)),
                     ],
-                    Some(proof),
-                );
+                    proof: Some(proof),
+                });
             }
         };
         let proof = tree
@@ -804,80 +1205,123 @@ async fn check_force_kill_zero_orphan(suite: &Suite) -> CheckOutcome {
             })
             .await;
         if matches!(proof.tree_exit, TreeExit::Alive { .. }) {
-            return CheckOutcome::fail_with_proof(
-                name,
-                Refusal::DescendantsAlive,
-                vec![
+            return Err(ForceKillFailure {
+                code: Refusal::DescendantsAlive,
+                evidence: vec![
                     format!("cycles_completed={cycle}"),
                     format!("proof={}", proof_summary(&proof)),
                 ],
-                Some(proof),
-            );
+                proof: Some(proof),
+            });
         }
         if matches!(proof.tree_exit, TreeExit::Unverified)
             || !matches!(proof.cleanup, Cleanup::Done { .. })
             || !matches!(proof.leader_exit, LeaderExit::Exited | LeaderExit::Gone)
         {
-            return CheckOutcome::fail_with_proof(
-                name,
-                Refusal::ReclaimUnverified,
-                vec![
+            return Err(ForceKillFailure {
+                code: Refusal::ReclaimUnverified,
+                evidence: vec![
                     format!("cycles_completed={cycle}"),
                     format!("proof={}", proof_summary(&proof)),
                 ],
-                Some(proof),
-            );
+                proof: Some(proof),
+            });
         }
-        if let Cleanup::Done {
-            escalated_to_kill: true,
-        } = proof.cleanup
-        {
-            escalated_cycles += 1;
+        let escalated = matches!(
+            proof.cleanup,
+            Cleanup::Done {
+                escalated_to_kill: true
+            }
+        );
+        if !escalated {
+            return Err(ForceKillFailure {
+                code: Refusal::ReclaimUnverified,
+                evidence: vec![
+                    format!("cycles_completed={cycle}"),
+                    "escalation_missing=true".to_owned(),
+                    format!("proof={}", proof_summary(&proof)),
+                ],
+                proof: Some(proof),
+            });
         }
-        last_pids = pids;
+        let live = live_processes(&pids);
+        if live != 0 {
+            return Err(ForceKillFailure {
+                code: Refusal::DescendantsAlive,
+                evidence: vec![
+                    format!("cycles_completed={cycle}"),
+                    format!("live_orphans={live}"),
+                    format!("proof={}", proof_summary(&proof)),
+                ],
+                proof: Some(proof),
+            });
+        }
+        escalated_cycles += 1;
         reclaimed += 1;
         last_proof = Some(proof);
     }
-    let live_orphans = live_processes(&last_pids);
-    if live_orphans != 0 {
-        return CheckOutcome::fail_with_proof(
-            name,
-            Refusal::DescendantsAlive,
-            vec![format!("live_orphans={live_orphans}")],
-            last_proof,
-        );
-    }
-    let final_proof = last_proof;
-    let final_class = final_proof
-        .as_ref()
-        .map(|proof| proof.class())
-        .unwrap_or(ReclaimClass::Unverified);
-    CheckOutcome::pass(
-        name,
-        vec![
-            format!("cycles={cycles}"),
-            format!("reclaimed={reclaimed}"),
-            format!(
-                "survivors={}",
-                final_proof
-                    .as_ref()
-                    .map(|proof| match &proof.tree_exit {
-                        TreeExit::Alive { survivors } => survivors.len(),
-                        _ => 0,
-                    })
-                    .unwrap_or(0)
-            ),
-            "leaders_exited=true".to_owned(),
-            "cleanup_done=true".to_owned(),
-            format!("escalated_to_kill_cycles={escalated_cycles}"),
-            format!("class={}", reclaim_class_name(final_class)),
-            "reason=cancelled".to_owned(),
-            "abort=requested".to_owned(),
-            format!("live_orphans={live_orphans}"),
-            format!("elapsed_ms={}", started.elapsed().as_millis()),
-        ],
-        final_proof,
+    Ok(ForceKillSummary {
+        cycles,
+        reclaimed,
+        escalated_cycles,
+        last_proof,
+    })
+}
+
+async fn check_force_kill_zero_orphan(suite: &Suite) -> CheckOutcome {
+    let name = CheckName::ForceKillZeroOrphan;
+    let started = Instant::now();
+    let temp = match tempfile::tempdir() {
+        Ok(temp) => temp,
+        Err(_) => {
+            return CheckOutcome::fail(name, Refusal::Internal, vec!["tempdir=failed".to_owned()]);
+        }
+    };
+    let budget = ReclaimBudget {
+        term_grace: Duration::from_millis(20),
+        kill_grace: Duration::from_millis(500),
+        poll: Duration::from_millis(2),
+    };
+    match force_kill_cycles(
+        &temp,
+        100,
+        UNCOOPERATIVE_TREE_SCRIPT,
+        budget,
+        first_frame_bound(&suite.config),
     )
+    .await
+    {
+        Ok(summary) => {
+            let final_class = summary
+                .last_proof
+                .as_ref()
+                .map(ReclaimProof::class)
+                .unwrap_or(ReclaimClass::Unverified);
+            CheckOutcome::pass(
+                name,
+                vec![
+                    format!("cycles={}", summary.cycles),
+                    format!("reclaimed={}", summary.reclaimed),
+                    "survivors=0".to_owned(),
+                    "leaders_exited=true".to_owned(),
+                    "cleanup_done=true".to_owned(),
+                    format!("escalated_to_kill_cycles={}", summary.escalated_cycles),
+                    format!("class={}", reclaim_class_name(final_class)),
+                    "reason=cancelled".to_owned(),
+                    "abort=requested".to_owned(),
+                    "live_orphans=0".to_owned(),
+                    format!("elapsed_ms={}", started.elapsed().as_millis()),
+                ],
+                summary.last_proof,
+            )
+        }
+        Err(failure) => CheckOutcome::fail_with_proof(
+            name,
+            failure.code,
+            failure.evidence,
+            failure.proof,
+        ),
+    }
 }
 
 fn proof_summary(proof: &ReclaimProof) -> String {
@@ -937,11 +1381,17 @@ fn read_named_pids(path: &Path) -> Result<Vec<u32>, Refusal> {
     Ok(pids)
 }
 
-async fn wait_for_named_pids(path: &Path, bound: Duration) -> Result<Vec<u32>, Refusal> {
+async fn wait_for_ready_pids(
+    path: &Path,
+    ready: &Path,
+    bound: Duration,
+) -> Result<Vec<u32>, Refusal> {
     let started = Instant::now();
     loop {
-        if let Ok(pids) = read_named_pids(path) {
-            return Ok(pids);
+        if ready.exists() {
+            if let Ok(pids) = read_named_pids(path) {
+                return Ok(pids);
+            }
         }
         if started.elapsed() >= bound {
             return Err(Refusal::Timeout);
@@ -975,103 +1425,330 @@ fn live_processes(pids: &[u32]) -> usize {
     live
 }
 
-async fn check_zero_tool_seal(suite: &Suite) -> CheckOutcome {
-    let name = CheckName::ZeroToolSeal;
-    let temp = match tempfile::tempdir() {
-        Ok(temp) => temp,
-        Err(_) => {
-            return CheckOutcome::fail(name, Refusal::Internal, vec!["tempdir=failed".to_owned()]);
-        }
-    };
-    let session = match open_fixture(suite, "basic", &temp, &[]).await {
-        Ok(session) => session,
-        Err(code) => {
-            return CheckOutcome::fail(name, code, vec![format!("open={}", code.as_str())]);
-        }
-    };
-    let pipeline = zero_tool_seal_pipeline(suite, session.as_ref(), &temp).await;
-    let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
-    combine_after_close(name, pipeline, close)
-}
+#[cfg(feature = "omp-rpc")]
+const OMP_PRELUDE_REFUSALS: &[(&str, Refusal)] = &[
+    ("state-missing", Refusal::PreludeStateMissing),
+    ("system-prompt-missing", Refusal::SealSystemPromptNotEmpty),
+    ("system-prompt-nonempty", Refusal::SealSystemPromptNotEmpty),
+    ("tools-missing", Refusal::SealToolsNotEmpty),
+    ("tools-nonempty", Refusal::SealToolsNotEmpty),
+    ("history-missing", Refusal::SealHistoryNotEmpty),
+    ("history-nonempty", Refusal::SealHistoryNotEmpty),
+    ("model-missing", Refusal::PreludeModelUnreadable),
+    ("model-unreadable", Refusal::PreludeModelUnreadable),
+    ("model-invalid-url", Refusal::PreludeModelUnreadable),
+    ("models-missing", Refusal::PreludeModelListNotPinned),
+    ("models-empty", Refusal::PreludeModelListNotPinned),
+    ("models-two", Refusal::PreludeModelListNotPinned),
+    ("models-unreadable", Refusal::PreludeModelUnreadable),
+    ("models-invalid-url", Refusal::PreludeModelUnreadable),
+    ("model-list-differs", Refusal::ProtocolError),
+    ("destination-changed", Refusal::DestinationChanged),
+    ("upstream-changed", Refusal::UpstreamChanged),
+];
 
-async fn zero_tool_seal_pipeline(
+async fn unsupported_zero_tool_seal_evidence(
     suite: &Suite,
-    session: &dyn Session,
     temp: &TempDir,
 ) -> Result<Vec<String>, Refusal> {
-    let destination = fixture_destination();
-    let prelude_refusals = prelude_refusal_matrix()?;
-    let declared = suite.driver.declared();
-    let capabilities = session.capabilities();
-    if capabilities.zero_tool_seal && !declared.zero_tool_seal {
-        return Err(Refusal::ProtocolError);
+    if suite.driver.declared().zero_tool_seal {
+        return Ok(vec!["selected_zero_tool_seal=true".to_owned()]);
     }
-    let mut evidence = vec![
-        format!("prelude_refusals={prelude_refusals}"),
-        "prelude_valid=accepted".to_owned(),
-    ];
-    if capabilities.zero_tool_seal || declared.zero_tool_seal {
-        let attestation = session.attest().await.map_err(|error| error.code)?;
-        let seal = attestation
-            .session
-            .as_ref()
-            .ok_or(Refusal::PreludeStateMissing)?;
-        if seal.system_prompt_len != Some(0) {
-            return Err(Refusal::SealSystemPromptNotEmpty);
-        }
-        if seal.tools_len != Some(0) {
-            return Err(Refusal::SealToolsNotEmpty);
-        }
-        if seal.message_count != Some(0) {
-            return Err(Refusal::SealHistoryNotEmpty);
-        }
-        let model = seal
-            .model
-            .as_ref()
-            .filter(|model| model.is_readable())
-            .ok_or(Refusal::PreludeModelUnreadable)?;
-        let models = attestation
-            .models
-            .as_ref()
-            .ok_or(Refusal::PreludeModelListNotPinned)?;
-        if models.len() != 1 || models[0] != *model {
-            return Err(Refusal::PreludeModelListNotPinned);
-        }
-        attestation
-            .check_prelude(model)
-            .map_err(|error| error.code)?;
-        evidence.push("zero_tool_seal=true".to_owned());
-        evidence.push("attest=sealed".to_owned());
-    } else {
-        match session.attest().await {
-            Err(error) if error.code == Refusal::Unsupported => {}
-            _ => return Err(Refusal::ProtocolError),
-        }
-        let pure = PureReasoning::new(
-            destination,
+    let session = open_fixture(suite, "basic", temp, &[]).await?;
+    let mut outcome = Ok(());
+    match session.attest().await {
+        Err(error) if error.code == Refusal::Unsupported => {}
+        _ => outcome = Err(Refusal::ProtocolError),
+    }
+    if outcome.is_ok() {
+        let pure = match PureReasoning::new(
+            fixture_destination(),
             r#"{"prompt":"seal-check"}"#.to_owned(),
             json!({"type": "object"}),
-        )
-        .map_err(|error| error.code)?;
-        let sink = RecordingSink::collector();
-        let sink_ref: &dyn FrameSink = sink.as_ref();
-        match session
-            .turn(TurnRequest::PureReasoning(pure), sink_ref)
-            .await
-        {
-            Err(error) if error.code == Refusal::Unsupported => {}
-            _ => return Err(Refusal::ProtocolError),
+        ) {
+            Ok(pure) => pure,
+            Err(error) => {
+                outcome = Err(error.code);
+                PureReasoning {
+                    destination: fixture_destination(),
+                    prompt: "{}".to_owned(),
+                    output_schema: json!({}),
+                }
+            }
+        };
+        if outcome.is_ok() {
+            let sink = RecordingSink::collector();
+            match session
+                .turn(TurnRequest::PureReasoning(pure), sink.as_ref())
+                .await
+            {
+                Err(error) if error.code == Refusal::Unsupported => {}
+                _ => outcome = Err(Refusal::ProtocolError),
+            }
         }
-        let prompts = prompt_count(temp);
-        if prompts != 0 {
-            return Err(Refusal::ProtocolError);
-        }
-        evidence.push("zero_tool_seal=false".to_owned());
-        evidence.push("attest=UNSUPPORTED".to_owned());
-        evidence.push("pure_turn=UNSUPPORTED".to_owned());
-        evidence.push(format!("prompt_writes={prompts}"));
     }
-    Ok(evidence)
+    let prompts = prompt_count(temp);
+    let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+    match (outcome, close) {
+        (Ok(()), Ok(_)) if prompts == 0 => Ok(vec![
+            "selected_zero_tool_seal=false".to_owned(),
+            "unsupported_driver_zero_tool_seal=UNSUPPORTED".to_owned(),
+            format!("unsupported_driver_prompt_writes={prompts}"),
+        ]),
+        (Err(code), _) => Err(code),
+        (Ok(()), Err(code)) => Err(code),
+        _ => Err(Refusal::ProtocolError),
+    }
+}
+
+#[cfg(feature = "omp-rpc")]
+async fn omp_zero_tool_seal(
+    suite: &Suite,
+) -> Result<(Vec<String>, Option<ReclaimProof>), (Refusal, Vec<String>, Option<ReclaimProof>)> {
+    let omp_suite = sub_suite(
+        suite,
+        FixtureKind::OmpRpc,
+        ActiveDriver::OmpRpc(agents_hub_native::OmpRpcDriver::new()),
+        suite.config.deadline,
+    );
+    let mut evidence = vec![
+        "fixture=omp-rpc".to_owned(),
+        format!("driver={}", driver_name(DriverId::OmpRpc)),
+    ];
+    let mut last_proof: Option<ReclaimProof> = None;
+    for (scenario, expected) in OMP_PRELUDE_REFUSALS {
+        let temp = tempfile::tempdir().map_err(|_| {
+            (
+                Refusal::Internal,
+                vec![format!("case={scenario}:tempdir=failed")],
+                last_proof.clone(),
+            )
+        })?;
+        let session = match open_scenario(&omp_suite, scenario, &temp).await {
+            Ok(session) => session,
+            Err(code) => {
+                return Err((
+                    code,
+                    vec![format!("case={scenario}:open={}", code.as_str())],
+                    last_proof,
+                ));
+            }
+        };
+        let request = match turn_request(FixtureKind::OmpRpc, "seal") {
+            Ok(request) => request,
+            Err(code) => {
+                let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                if let Ok(proof) = close {
+                    last_proof = Some(proof);
+                }
+                return Err((
+                    code,
+                    vec![format!("case={scenario}:request={}", code.as_str())],
+                    last_proof,
+                ));
+            }
+        };
+        let sink = RecordingSink::collector();
+        let result = timeout(
+            first_frame_bound(&suite.config),
+            session.turn(request, sink.as_ref()),
+        )
+        .await;
+        let error = match result {
+            Err(_) => {
+                let prompts = prompt_count(&temp);
+                let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                if let Ok(proof) = close {
+                    last_proof = Some(proof);
+                }
+                return Err((
+                    Refusal::Timeout,
+                    vec![format!(
+                        "case={scenario}:outer_timeout=true; prompt_writes={prompts}"
+                    )],
+                    last_proof,
+                ));
+            }
+            Ok(Ok(_)) => {
+                let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                if let Ok(proof) = close {
+                    last_proof = Some(proof);
+                }
+                return Err((
+                    Refusal::ProtocolError,
+                    vec![format!("case={scenario}:unexpected_success=true")],
+                    last_proof,
+                ));
+            }
+            Ok(Err(error)) => error,
+        };
+        let prompts = prompt_count(&temp);
+        let frames = sink.frames();
+        if error.code != *expected || prompts != 0 || !frames.is_empty() {
+            let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            if let Ok(proof) = close {
+                last_proof = Some(proof);
+            }
+            return Err((
+                Refusal::ProtocolError,
+                vec![format!(
+                    "case={scenario}:expected={}:refusal={}:prompt_writes={prompts}",
+                    expected.as_str(),
+                    error.code.as_str()
+                )],
+                last_proof,
+            ));
+        }
+        let close = match close_session(session.as_ref(), close_bound(&suite.config)).await {
+            Ok(proof) => proof,
+            Err(code) => {
+                return Err((
+                    code,
+                    vec![format!("case={scenario}:close={}", code.as_str())],
+                    last_proof,
+                ));
+            }
+        };
+        last_proof = Some(close);
+        evidence.push(format!(
+            "case={scenario}:refusal={}:prompt_writes={prompts}",
+            error.code.as_str()
+        ));
+    }
+    let temp = tempfile::tempdir().map_err(|_| {
+        (
+            Refusal::Internal,
+            vec!["matching=tempdir_failed".to_owned()],
+            last_proof.clone(),
+        )
+    })?;
+    let session = match open_scenario(&omp_suite, "positive", &temp).await {
+        Ok(session) => session,
+        Err(code) => {
+            return Err((
+                code,
+                vec![format!("matching=open={}", code.as_str())],
+                last_proof,
+            ));
+        }
+    };
+    let request = match turn_request(FixtureKind::OmpRpc, "seal") {
+        Ok(request) => request,
+        Err(code) => {
+            let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            if let Ok(proof) = close {
+                last_proof = Some(proof);
+            }
+            return Err((
+                code,
+                vec![format!("matching=request={}", code.as_str())],
+                last_proof,
+            ));
+        }
+    };
+    let sink = RecordingSink::collector();
+    let result = timeout(
+        first_frame_bound(&suite.config),
+        session.turn(request, sink.as_ref()),
+    )
+    .await;
+    let outcome = match result {
+        Err(_) => {
+            let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            if let Ok(proof) = close {
+                last_proof = Some(proof);
+            }
+            return Err((
+                Refusal::Timeout,
+                vec!["matching=outer_timeout=true".to_owned()],
+                last_proof,
+            ));
+        }
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
+            let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+            if let Ok(proof) = close {
+                last_proof = Some(proof);
+            }
+            return Err((
+                error.code,
+                vec![format!("matching_refusal={}", error.code.as_str())],
+                last_proof,
+            ));
+        }
+    };
+    let frames = sink.frames();
+    let prompts = prompt_count(&temp);
+    if outcome.stop != StopReason::EndTurn
+        || prompts != 1
+        || frames.len() != 1
+        || !matches!(&frames[0], TurnFrame::Text { delta } if delta == "assistant-ok")
+    {
+        let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+        if let Ok(proof) = close {
+            last_proof = Some(proof);
+        }
+        return Err((
+            Refusal::ProtocolError,
+            vec![format!(
+                "matching=invalid; prompt_writes={prompts}; frames={}",
+                frames.len()
+            )],
+            last_proof,
+        ));
+    }
+    match close_session(session.as_ref(), close_bound(&suite.config)).await {
+        Ok(proof) => last_proof = Some(proof),
+        Err(code) => {
+            return Err((
+                code,
+                vec![format!("matching=close={}", code.as_str())],
+                last_proof,
+            ));
+        }
+    }
+    evidence.push(format!(
+        "matching=accepted; matching_refusal=none; matching_prompt_writes={prompts}"
+    ));
+    evidence.push(format!("prelude_refusals={}", OMP_PRELUDE_REFUSALS.len()));
+    evidence.push("refused_prompt_writes=0".to_owned());
+    let unsupported_temp = match tempfile::tempdir() {
+        Ok(temp) => temp,
+        Err(_) => {
+            return Err((
+                Refusal::Internal,
+                vec!["unsupported_driver_check=tempdir_failed".to_owned()],
+                last_proof,
+            ));
+        }
+    };
+    match unsupported_zero_tool_seal_evidence(suite, &unsupported_temp).await {
+        Ok(lines) => evidence.extend(lines),
+        Err(code) => {
+            return Err((
+                code,
+                vec![format!("unsupported_driver_check={}", code.as_str())],
+                last_proof,
+            ));
+        }
+    }
+    Ok((evidence, last_proof))
+}
+
+async fn check_zero_tool_seal(suite: &Suite) -> CheckOutcome {
+    let name = CheckName::ZeroToolSeal;
+    #[cfg(not(feature = "omp-rpc"))]
+    {
+        let _ = suite;
+        CheckOutcome::skip(name, "driver feature disabled: omp-rpc")
+    }
+    #[cfg(feature = "omp-rpc")]
+    match omp_zero_tool_seal(suite).await {
+        Ok((evidence, proof)) => CheckOutcome::pass(name, evidence, proof),
+        Err((code, evidence, proof)) => {
+            CheckOutcome::fail_with_proof(name, code, evidence, proof)
+        }
+    }
 }
 
 fn fixture_destination() -> Destination {
@@ -1083,118 +1760,7 @@ fn fixture_destination() -> Destination {
     }
 }
 
-fn prelude_refusal_matrix() -> Result<usize, Refusal> {
-    let destination = fixture_destination();
-    let valid_seal = SessionSeal {
-        system_prompt_len: Some(0),
-        tools_len: Some(0),
-        message_count: Some(0),
-        model: Some(destination.clone()),
-    };
-    let valid = Attestation {
-        session: Some(valid_seal),
-        models: Some(vec![destination.clone()]),
-    };
-    valid
-        .check_prelude(&destination)
-        .map_err(|error| error.code)?;
-
-    let mut cases: Vec<(Attestation, Destination, Refusal)> = Vec::new();
-    let mut blank = destination.clone();
-    blank.provider.clear();
-    cases.push((valid.clone(), blank, Refusal::ConsentMissing));
-    cases.push((
-        Attestation {
-            session: None,
-            models: Some(vec![destination.clone()]),
-        },
-        destination.clone(),
-        Refusal::PreludeStateMissing,
-    ));
-    for value in [Some(1), None] {
-        let mut bad = valid.clone();
-        bad.session.as_mut().expect("valid seal").system_prompt_len = value;
-        cases.push((bad, destination.clone(), Refusal::SealSystemPromptNotEmpty));
-    }
-    for value in [Some(2), None] {
-        let mut bad = valid.clone();
-        bad.session.as_mut().expect("valid seal").tools_len = value;
-        cases.push((bad, destination.clone(), Refusal::SealToolsNotEmpty));
-    }
-    for value in [Some(1), None] {
-        let mut bad = valid.clone();
-        bad.session.as_mut().expect("valid seal").message_count = value;
-        cases.push((bad, destination.clone(), Refusal::SealHistoryNotEmpty));
-    }
-    let mut bad = valid.clone();
-    bad.session.as_mut().expect("valid seal").model = None;
-    cases.push((bad, destination.clone(), Refusal::PreludeModelUnreadable));
-    let mut unreadable = destination.clone();
-    unreadable.base_url.clear();
-    let mut bad = valid.clone();
-    bad.session.as_mut().expect("valid seal").model = Some(unreadable.clone());
-    bad.models = Some(vec![unreadable]);
-    cases.push((bad, destination.clone(), Refusal::PreludeModelUnreadable));
-    let mut bad = valid.clone();
-    bad.models = None;
-    cases.push((bad, destination.clone(), Refusal::PreludeModelListNotPinned));
-    let mut bad = valid.clone();
-    bad.models = Some(Vec::new());
-    cases.push((bad, destination.clone(), Refusal::PreludeModelListNotPinned));
-    let mut other = destination.clone();
-    other.provider = "other-provider".to_owned();
-    let mut bad = valid.clone();
-    bad.session.as_mut().expect("valid seal").model = Some(other.clone());
-    bad.models = Some(vec![other]);
-    cases.push((bad, destination.clone(), Refusal::DestinationChanged));
-    let mut other = destination.clone();
-    other.api = "other-api".to_owned();
-    let mut bad = valid.clone();
-    bad.session.as_mut().expect("valid seal").model = Some(other.clone());
-    bad.models = Some(vec![other]);
-    cases.push((bad, destination.clone(), Refusal::UpstreamChanged));
-
-    for (attestation, consent, expected) in &cases {
-        match attestation.check_prelude(consent) {
-            Err(error) if error.code == *expected => {}
-            _ => return Err(Refusal::ProtocolError),
-        }
-    }
-    Ok(cases.len())
-}
-
-async fn check_mcp_injection(suite: &Suite) -> CheckOutcome {
-    let name = CheckName::McpInjection;
-    let temp = match tempfile::tempdir() {
-        Ok(temp) => temp,
-        Err(_) => {
-            return CheckOutcome::fail(name, Refusal::Internal, vec!["tempdir=failed".to_owned()]);
-        }
-    };
-    let session = match open_fixture(suite, "basic", &temp, &[]).await {
-        Ok(session) => session,
-        Err(code) => {
-            return CheckOutcome::fail(name, code, vec![format!("open={}", code.as_str())]);
-        }
-    };
-    let pipeline = mcp_injection_pipeline(suite, session.as_ref(), &temp).await;
-    let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
-    combine_after_close(name, pipeline, close)
-}
-
-async fn mcp_injection_pipeline(
-    suite: &Suite,
-    session: &dyn Session,
-    temp: &TempDir,
-) -> Result<Vec<String>, Refusal> {
-    let declared = suite.driver.declared();
-    let capabilities = session.capabilities();
-    if capabilities.mcp_injection && !declared.mcp_injection {
-        return Err(Refusal::ProtocolError);
-    }
-    if declared.mcp_injection || capabilities.mcp_injection {
-        return Err(Refusal::Unsupported);
-    }
+fn mcp_unsupported_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
     let empty = AgenticSession::new(DenyAll::policy(), Vec::new()).map_err(|error| error.code)?;
     if !empty.mcp_servers().is_empty() {
         return Err(Refusal::ProtocolError);
@@ -1220,15 +1786,221 @@ async fn mcp_injection_pipeline(
         Err(error) if error.code == Refusal::Unsupported => {}
         _ => return Err(Refusal::ProtocolError),
     }
-    let prompts = prompt_count(temp);
-    if prompts != 0 {
-        return Err(Refusal::ProtocolError);
-    }
     Ok(vec![
-        "mcp_injection=false".to_owned(),
-        "empty_session=pass".to_owned(),
-        "stdio=UNSUPPORTED".to_owned(),
-        "http=UNSUPPORTED".to_owned(),
-        format!("prompt_writes={prompts}"),
+        format!(
+            "selected_driver_mcp_injection={}",
+            suite.driver.declared().mcp_injection
+        ),
+        "core_empty_session=pass".to_owned(),
+        "core_stdio=UNSUPPORTED".to_owned(),
+        "core_http=UNSUPPORTED".to_owned(),
     ])
+}
+
+#[cfg(feature = "dsh")]
+async fn dsh_mcp_injection(
+    suite: &Suite,
+) -> Result<(Vec<String>, Option<ReclaimProof>), (Refusal, Vec<String>, Option<ReclaimProof>)> {
+    let deadline = suite.config.deadline;
+    let dsh_suite = sub_suite(
+        suite,
+        FixtureKind::Dsh,
+        ActiveDriver::Dsh(agents_hub_native::DshDriver::with_timeouts(
+            agents_hub_native::DshTimeouts {
+                admission: deadline.max(Duration::from_secs(1)),
+                request: Duration::from_secs(10),
+            },
+        )),
+        deadline,
+    );
+    let mut evidence = vec![
+        "fixture=dsh".to_owned(),
+        format!("driver={}", driver_name(DriverId::Dsh)),
+    ];
+    let mut last_proof: Option<ReclaimProof> = None;
+    let mut matching_proof: Option<ReclaimProof> = None;
+    let cases: [(&str, Option<Refusal>); 5] = [
+        ("dual-receipts", None),
+        ("missing-receipts", Some(Refusal::Timeout)),
+        ("foreign-receipts", Some(Refusal::CapabilityUnproven)),
+        ("closed-receipts", Some(Refusal::CapabilityUnproven)),
+        ("late-receipts", Some(Refusal::Timeout)),
+    ];
+    for (scenario, expected_refusal) in cases {
+        let temp = tempfile::tempdir().map_err(|_| {
+            (
+                Refusal::Internal,
+                vec![format!("case={scenario}:tempdir=failed")],
+                last_proof.clone(),
+            )
+        })?;
+        let session = match open_scenario(&dsh_suite, scenario, &temp).await {
+            Ok(session) => session,
+            Err(code) => {
+                return Err((
+                    code,
+                    vec![format!("case={scenario}:open={}", code.as_str())],
+                    last_proof,
+                ));
+            }
+        };
+        let request = match turn_request(FixtureKind::Dsh, "carrier") {
+            Ok(request) => request,
+            Err(code) => {
+                let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+                if let Ok(proof) = close {
+                    last_proof = Some(proof);
+                }
+                return Err((
+                    code,
+                    vec![format!("case={scenario}:request={}", code.as_str())],
+                    last_proof,
+                ));
+            }
+        };
+        let sink = RecordingSink::collector();
+        let result = timeout(
+            close_bound(&suite.config),
+            session.turn(request, sink.as_ref()),
+        )
+        .await;
+        let turn_result = match result {
+            Err(_) => Err(Refusal::Timeout),
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(error)) => Err(error.code),
+        };
+        let prompts = prompt_count(&temp);
+        let frames_empty = sink.frames().is_empty();
+        let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
+        let proof_ok = close.is_ok();
+        if let Ok(proof) = close {
+            if scenario == "dual-receipts" {
+                matching_proof = Some(proof.clone());
+            }
+            last_proof = Some(proof);
+        }
+        let case_line = match (expected_refusal, &turn_result) {
+            (None, Ok(outcome)) if outcome.stop == StopReason::EndTurn && prompts == 1 && proof_ok => {
+                format!("case={scenario}:admitted=true:prompt_writes={prompts}")
+            }
+            (Some(expected), Err(code))
+                if *code == expected && prompts == 0 && frames_empty && proof_ok =>
+            {
+                format!(
+                    "case={scenario}:refusal={}:prompt_writes={prompts}",
+                    expected.as_str()
+                )
+            }
+            _ => {
+                let observed = match &turn_result {
+                    Ok(outcome) => format!("outcome={:?}", outcome.stop),
+                    Err(code) => format!("refusal={}", code.as_str()),
+                };
+                return Err((
+                    Refusal::ProtocolError,
+                    vec![format!(
+                        "case={scenario}:{observed}:prompt_writes={prompts}:frames_empty={frames_empty}"
+                    )],
+                    last_proof,
+                ));
+            }
+        };
+        evidence.push(case_line);
+    }
+    evidence.push("matching_prompt_writes=1".to_owned());
+    evidence.push("refused_cases=4".to_owned());
+    evidence.push("refused_prompt_writes=0".to_owned());
+    match mcp_unsupported_evidence(suite) {
+        Ok(lines) => evidence.extend(lines),
+        Err(code) => {
+            return Err((
+                code,
+                vec![format!("unsupported_driver_check={}", code.as_str())],
+                last_proof,
+            ));
+        }
+    }
+    Ok((evidence, matching_proof.or(last_proof)))
+}
+
+async fn check_mcp_injection(suite: &Suite) -> CheckOutcome {
+    let name = CheckName::McpInjection;
+    #[cfg(not(feature = "dsh"))]
+    {
+        let _ = suite;
+        CheckOutcome::skip(name, "driver feature disabled: dsh")
+    }
+    #[cfg(feature = "dsh")]
+    match dsh_mcp_injection(suite).await {
+        Ok((evidence, proof)) => CheckOutcome::pass(name, evidence, proof),
+        Err((code, evidence, proof)) => {
+            CheckOutcome::fail_with_proof(name, code, evidence, proof)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::pending;
+
+    #[tokio::test]
+    async fn timeout_check_requires_timed_refusal_and_fails_outer_watchdog_expiry() {
+        let deadline = Duration::from_millis(30);
+        let returned = probe_turn_deadline(Duration::from_millis(500), async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Err::<TurnOutcome, Refused>(Refused::from(Refusal::Timeout))
+        })
+        .await;
+        let evidence = judge_timeout(deadline, returned, 1)
+            .expect("driver returned TIMEOUT after its configured deadline");
+        assert!(evidence.iter().any(|line| line == "outer_watchdog=not_expired"));
+
+        let hung = probe_turn_deadline(
+            Duration::from_millis(80),
+            pending::<Result<TurnOutcome, Refused>>(),
+        )
+        .await;
+        assert!(matches!(hung, TimeoutProbe::OuterExpired));
+        let failure =
+            judge_timeout(deadline, hung, 1).expect_err("outer watchdog expiry must fail");
+        assert_eq!(failure.0, Refusal::ProtocolError);
+        assert!(
+            failure
+                .1
+                .iter()
+                .any(|line| line.starts_with("outer_watchdog=expired"))
+        );
+
+        let premature = judge_timeout(deadline, TimeoutProbe::TimedOut(Duration::from_millis(1)), 1)
+            .expect_err("premature timeout refusal must fail");
+        assert_eq!(premature.0, Refusal::ProtocolError);
+    }
+
+    #[tokio::test]
+    async fn force_kill_requires_escalation_and_retains_offending_proof() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let budget = ReclaimBudget {
+            term_grace: Duration::from_millis(20),
+            kill_grace: Duration::from_millis(200),
+            poll: Duration::from_millis(2),
+        };
+        let failure = force_kill_cycles(
+            &temp,
+            1,
+            COOPERATIVE_TREE_SCRIPT,
+            budget,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect_err("cooperative tree must not satisfy escalation proof");
+        assert_eq!(failure.code, Refusal::ReclaimUnverified);
+        assert!(failure.proof.is_some(), "offending proof must be retained");
+        assert!(
+            failure
+                .evidence
+                .iter()
+                .any(|line| line == "escalation_missing=true")
+        );
+    }
 }

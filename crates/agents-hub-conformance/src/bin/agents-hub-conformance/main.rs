@@ -23,6 +23,8 @@ fn parse_driver(value: &str) -> DriverId {
     match value.trim().to_ascii_lowercase().as_str() {
         "acp" => DriverId::Acp,
         "codex" => DriverId::Codex,
+        "dsh" => DriverId::Dsh,
+        "omp-rpc" | "omp_rpc" | "omprpc" => DriverId::OmpRpc,
         other => {
             eprintln!("unknown driver: {other}");
             std::process::exit(2);
@@ -46,7 +48,7 @@ fn parse_args(args: &[String]) -> ConformanceConfig {
         match flag {
             "--help" | "-h" => {
                 println!(
-                    "usage: agents-hub-conformance [--fixture acp|codex|claude|dsh|omp-rpc] [--driver acp|codex] [--stream-frames N] [--deadline-ms N]"
+                    "usage: agents-hub-conformance [--fixture acp|codex|claude|dsh|omp-rpc] [--driver acp|codex|dsh|omp-rpc] [--stream-frames N] [--deadline-ms N]"
                 );
                 std::process::exit(0);
             }
@@ -55,6 +57,8 @@ fn parse_args(args: &[String]) -> ConformanceConfig {
                 if !driver_explicit {
                     config.driver = match config.fixture {
                         FixtureKind::Codex => DriverId::Codex,
+                        FixtureKind::Dsh => DriverId::Dsh,
+                        FixtureKind::OmpRpc => DriverId::OmpRpc,
                         _ => DriverId::Acp,
                     };
                 }
@@ -92,6 +96,16 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(position) = args.iter().position(|arg| arg == "--internal-fixture") {
         fixture_server::run(&args[position + 1..]);
+        return;
+    }
+    // Public DSH and omp-rpc drivers launch the verified fixture binary with
+    // their own protocol arguments; serve the matching deterministic fixture.
+    if args.windows(2).any(|pair| pair == ["--profile", "sdk"]) {
+        fixture_server::run(&["dsh".to_owned()]);
+        return;
+    }
+    if args.windows(2).any(|pair| pair == ["--mode", "rpc"]) {
+        fixture_server::run(&["omp-rpc".to_owned()]);
         return;
     }
     let config = parse_args(&args);

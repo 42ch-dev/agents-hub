@@ -303,9 +303,24 @@ fn prepare(config: ConformanceConfig) -> Prepared {
             }
         }
         FixtureKind::Dsh => {
+            if config.driver != DriverId::Dsh {
+                return Prepared::Invalid("driver_fixture_mismatch");
+            }
             #[cfg(feature = "dsh")]
             {
-                return Prepared::Missing("dsh");
+                return match fixture_binary_path() {
+                    Ok(binary) => Prepared::Ready(Suite {
+                        config,
+                        driver: ActiveDriver::Dsh(agents_hub_native::DshDriver::with_timeouts(
+                            agents_hub_native::DshTimeouts {
+                                admission: config.deadline.max(Duration::from_secs(1)),
+                                request: Duration::from_secs(10),
+                            },
+                        )),
+                        binary,
+                    }),
+                    Err(()) => Prepared::Missing("dsh"),
+                };
             }
             #[cfg(not(feature = "dsh"))]
             {
@@ -313,9 +328,27 @@ fn prepare(config: ConformanceConfig) -> Prepared {
             }
         }
         FixtureKind::OmpRpc => {
+            if config.driver != DriverId::OmpRpc {
+                return Prepared::Invalid("driver_fixture_mismatch");
+            }
             #[cfg(feature = "omp-rpc")]
             {
-                return Prepared::Missing("omp-rpc");
+                return match fixture_binary_path() {
+                    Ok(binary) => Prepared::Ready(Suite {
+                        config,
+                        driver: ActiveDriver::OmpRpc(
+                            agents_hub_native::OmpRpcDriver::with_timeouts(
+                                agents_hub_native::OmpRpcTimeouts {
+                                    command: Duration::from_secs(5),
+                                    ready: Duration::from_secs(5),
+                                    result: Duration::from_secs(10),
+                                },
+                            ),
+                        ),
+                        binary,
+                    }),
+                    Err(()) => Prepared::Missing("omp-rpc"),
+                };
             }
             #[cfg(not(feature = "omp-rpc"))]
             {
