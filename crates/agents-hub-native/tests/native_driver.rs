@@ -417,11 +417,13 @@ async fn child_plan_reclaims_descendants_without_orphans() {
 async fn one_hundred_cancel_reclaim_cycles_leave_no_group_members() {
     let _lock = lock_env();
     let mut observed_pgids = Vec::new();
+    let fixture = Fixture::new("hang-ignore-cancel");
+    let _env = FixtureEnv::set(&fixture, "hang-ignore-cancel");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
     for _ in 0..100 {
-        let fixture = Fixture::new("hang-ignore-cancel");
-        let _env = FixtureEnv::set(&fixture, "hang-ignore-cancel");
-        let registry = RuntimeRegistry::new();
-        let runtime = fixture.discover(&registry).await;
+        let _ = fs::remove_file(fixture.home.join("turn-started"));
+        let _ = fs::remove_file(fixture.home.join("pids"));
         let session = Arc::new(fixture.open(&registry, &runtime, None).await);
         let recorder = Recorder::default();
         let turn_session = session.clone();
