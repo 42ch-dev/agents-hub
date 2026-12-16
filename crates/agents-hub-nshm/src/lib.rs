@@ -21,8 +21,10 @@ use nsh_core::element::{
 };
 use nsh_core::fake::Fake;
 use serde_json::{Value, json};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 mod callback;
+mod events;
+pub use events::{FrameView, StatusMessage};
 
 /// The native set imported as `agents-hub`.
 #[native_module("agents-hub")]
@@ -237,16 +239,6 @@ pub struct TurnRequestView {
     pub prompt: String,
     /// Consumer output schema for a sealed turn.
     pub output_schema: Option<Value>,
-}
-
-/// One streamed text frame with its acknowledgement sequence.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct FrameView {
-    /// Monotonic per-turn sequence number.
-    pub seq: u64,
-    /// Incremental text.
-    pub delta: String,
 }
 
 /// Stable final stop information.
@@ -684,9 +676,7 @@ impl Session {
         Ok(request)
     }
 
-    /// Streams one turn, posting each frame before resolving the outcome.
-    ///
-    /// Only text frames are exposed; non-text driver frames are dropped.
+    /// Streams one turn, posting sanitized frames before resolving the outcome.
     ///
     /// # Errors
     /// Returns a deterministic refusal or a disposal type error.
@@ -708,17 +698,17 @@ impl Session {
                 let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 (sender, receiver)
             });
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = mpsc::channel(EVENT_QUEUE_CAPACITY);
         #[cfg(feature = "fixture")]
         let sink = JsFrameSink {
             sender,
-            sequence: AtomicU64::new(0),
+            mapper: Mutex::new(EventMapper::default()),
             permissions: permissions.as_ref().map(|(sender, _)| sender.clone()),
         };
         #[cfg(not(feature = "fixture"))]
         let sink = JsFrameSink {
             sender,
-            sequence: AtomicU64::new(0),
+            mapper: Mutex::new(EventMapper::default()),
         };
         let turn = session.turn(request, &sink);
         tokio::pin!(turn);
@@ -728,11 +718,9 @@ impl Session {
                     let mapped = result
                         .map(TurnOutcomeView::from)
                         .map_err(refusal_to_js_error);
-                    while let Ok(TurnFrame::Text { delta }) = receiver.try_recv() {
-                        on_frame.post(FrameView {
-                            seq: sink.sequence.fetch_add(1, Ordering::Relaxed),
-                            delta,
-                        });
+                    receiver.close();
+                    while let Ok(frame) = receiver.try_recv() {
+                        on_frame.post(frame);
                     }
                     return mapped;
                 }
@@ -769,13 +757,10 @@ impl Session {
                     let _ = answer.send(decision);
                 }
                 frame = receiver.recv() => {
-                    let Some(TurnFrame::Text { delta }) = frame else {
+                    let Some(frame) = frame else {
                         return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
                     };
-                    on_frame.post(FrameView {
-                        seq: sink.sequence.fetch_add(1, Ordering::Relaxed),
-                        delta,
-                    });
+                    on_frame.post(frame);
                 }
             }
         }
@@ -906,8 +891,8 @@ impl Session {
 }
 
 struct JsFrameSink {
-    sender: tokio::sync::mpsc::UnboundedSender<TurnFrame>,
-    sequence: AtomicU64,
+    sender: mpsc::Sender<FrameView>,
+    mapper: Mutex<EventMapper>,
     #[cfg(feature = "fixture")]
     permissions: Option<
         tokio::sync::mpsc::UnboundedSender<(
@@ -1276,6 +1261,7 @@ mod fixture {
         },
         Hang,
         Permission,
+        StructuredEvents,
         Attest(AttestField),
         FramesThenFail {
             frames: usize,
@@ -1354,6 +1340,7 @@ mod fixture {
                         },
                         ["hang"] => Plan::Hang,
                         ["permission"] => Plan::Permission,
+                        ["structured-events"] => Plan::StructuredEvents,
                         ["attest", field] => Plan::Attest(match *field {
                             "state" => AttestField::State,
                             "system_prompt" => AttestField::SystemPrompt,
@@ -2096,11 +2083,11 @@ mod tests {
     }
 
     #[test]
-    fn text_only_sink_drops_non_text_frames_without_failing_the_turn() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    fn sink_maps_every_frame_without_dropping_events() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(EVENT_QUEUE_CAPACITY);
         let sink = JsFrameSink {
             sender,
-            sequence: AtomicU64::new(0),
+            mapper: Mutex::new(EventMapper::default()),
             #[cfg(feature = "fixture")]
             permissions: None,
         };
