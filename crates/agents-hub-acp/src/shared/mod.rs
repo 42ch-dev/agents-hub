@@ -2,9 +2,14 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::process::ChildStdout;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -31,7 +36,229 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::agentic::permission_response;
 
+const STARTUP_BUDGET: Duration = Duration::from_secs(2);
+const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
+const SESSION_BUDGET: Duration = Duration::from_secs(5);
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+struct Deadlines {
+    started: Instant,
+    startup: Instant,
+    total: Instant,
+}
+
+impl Deadlines {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            startup: now + STARTUP_BUDGET,
+            total: now + HANDSHAKE_BUDGET,
+        }
+    }
+
+    fn remaining(&self, stage: HandshakeStage, bound: Duration) -> Duration {
+        let deadline = match stage {
+            HandshakeStage::Startup => self.startup,
+            HandshakeStage::Initialize | HandshakeStage::SessionNew => self.total,
+        };
+        bound.min(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn shutdown_request(&self) -> ReclaimRequest {
+        let remaining = self.total.saturating_duration_since(Instant::now());
+        ReclaimRequest {
+            reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: agents_hub_core::supervise::ReclaimBudget {
+                term_grace: remaining * 4 / 5,
+                kill_grace: remaining - remaining * 4 / 5,
+                poll: Duration::from_millis(20),
+            },
+        }
+    }
+
+    fn cleanup_error(&self, mut primary: Refused, proof: &ReclaimProof) -> Refused {
+        use agents_hub_core::supervise::{Cleanup, TreeExit};
+        let reclaimed = matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly)
+            && matches!(proof.cleanup, Cleanup::Done { .. });
+        if reclaimed {
+            return primary;
+        }
+        let timed_out = Instant::now() >= self.total;
+        let mut message = if timed_out {
+            format!("{}; TIMEOUT:shutdown", primary.message)
+        } else {
+            format!("{}; reclaim={:?}", primary.message, proof.class())
+        };
+        if timed_out {
+            message.push_str("; reclaim not verified");
+        }
+        primary.code = if timed_out {
+            Refusal::Timeout
+        } else {
+            primary.code
+        };
+        primary.message = message;
+        primary
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandshakeStage {
+    Startup,
+    Initialize,
+    SessionNew,
+}
+
+impl HandshakeStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Initialize => "initialize",
+            Self::SessionNew => "session/new",
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Startup => 0,
+            Self::Initialize => 1,
+            Self::SessionNew => 2,
+        }
+    }
+
+    const fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Initialize,
+            2 => Self::SessionNew,
+            _ => Self::Startup,
+        }
+    }
+}
+
+struct HandshakeTrace {
+    stage: AtomicU8,
+    first_byte: AtomicBool,
+    startup_timed_out: AtomicBool,
+}
+
+impl HandshakeTrace {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stage: AtomicU8::new(HandshakeStage::Startup.code()),
+            first_byte: AtomicBool::new(false),
+            startup_timed_out: AtomicBool::new(false),
+        })
+    }
+
+    fn stage(&self) -> HandshakeStage {
+        HandshakeStage::from_code(self.stage.load(Ordering::SeqCst))
+    }
+
+    fn set_stage(&self, stage: HandshakeStage) {
+        self.stage.store(stage.code(), Ordering::SeqCst);
+    }
+
+    fn mark_first_byte(&self) {
+        if !self.first_byte.swap(true, Ordering::SeqCst) && self.stage() == HandshakeStage::Startup
+        {
+            self.set_stage(HandshakeStage::Initialize);
+        }
+    }
+
+    fn mark_startup_timeout(&self) {
+        self.startup_timed_out.store(true, Ordering::SeqCst);
+    }
+
+    fn startup_timed_out(&self) -> bool {
+        self.startup_timed_out.load(Ordering::SeqCst)
+    }
+
+    fn classify_error(&self, error: AcpError) -> Refused {
+        if self.startup_timed_out() {
+            stage_timeout(HandshakeStage::Startup)
+        } else {
+            map_acp_error(error)
+        }
+    }
+}
+
+struct FirstByteReader {
+    inner: ChildStdout,
+    trace: Arc<HandshakeTrace>,
+    startup: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl FirstByteReader {
+    fn with_startup(inner: ChildStdout, trace: Arc<HandshakeTrace>, startup: Instant) -> Self {
+        Self {
+            inner,
+            trace,
+            startup: Some(Box::pin(tokio::time::sleep_until(startup.into()))),
+        }
+    }
+}
+
+impl AsyncRead for FirstByteReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Some(startup) = self.startup.as_mut() {
+            if startup.as_mut().poll(cx).is_ready() {
+                self.trace.mark_startup_timeout();
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "ACP first byte exceeded startup bound",
+                )));
+            }
+        }
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            self.startup = None;
+            self.trace.startup_timed_out.store(false, Ordering::SeqCst);
+        }
+        if let Poll::Ready(Ok(())) = &poll {
+            if buf.filled().len() > before {
+                self.trace.mark_first_byte();
+                self.startup = None;
+            }
+        }
+        poll
+    }
+}
+
+fn stage_timeout(stage: HandshakeStage) -> Refused {
+    refused(
+        Refusal::Timeout,
+        format!("ACP handshake timed out during {}", stage.as_str()),
+    )
+}
+
+async fn wait_handshake<T>(
+    ready_rx: &mut oneshot::Receiver<Result<T, Refused>>,
+    trace: &HandshakeTrace,
+    deadlines: &Deadlines,
+) -> Result<T, Refused> {
+    match tokio::time::timeout_at(deadlines.total.into(), ready_rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => {
+            if trace.startup_timed_out() {
+                Err(stage_timeout(HandshakeStage::Startup))
+            } else {
+                Err(refused(
+                    Refusal::ProtocolError,
+                    "ACP connection ended during handshake",
+                ))
+            }
+        }
+        Err(_) => Err(stage_timeout(trace.stage())),
+    }
+}
 
 /// Capabilities this driver can prove before a session is opened.
 fn declared_capabilities() -> Capabilities {
@@ -62,7 +289,8 @@ fn map_acp_error(error: AcpError) -> Refused {
     };
     Refused {
         code,
-        message: format!("ACP error: {}", error.message),
+        // Peer text may echo request or credential material.
+        message: "ACP peer returned an error".to_owned(),
         source: Some(Box::new(error)),
     }
 }
@@ -167,14 +395,6 @@ fn map_notification(
     map_update(&notification.update)
 }
 
-fn shutdown_request() -> ReclaimRequest {
-    ReclaimRequest {
-        reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
-        abort: AbortObservation::NotRequested,
-        budget: agents_hub_core::supervise::ReclaimBudget::default(),
-    }
-}
-
 async fn spawn_acp(
     supervisor: &Supervisor,
     runtime: &RuntimeHandle,
@@ -207,10 +427,7 @@ async fn spawn_acp(
         "FIXTURE_PID_FILE",
     ];
     let env: Vec<(String, OsString)> = std::env::vars_os()
-        .filter(|(key, _)| {
-            key.to_str()
-                .is_some_and(|key| ENV_ALLOWLIST.contains(&key))
-        })
+        .filter(|(key, _)| key.to_str().is_some_and(|key| ENV_ALLOWLIST.contains(&key)))
         .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
         .collect();
     let spec = SpawnSpec {
@@ -254,7 +471,8 @@ impl AcpDriver {
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
         let declared = declared_capabilities();
-        let (tree, stdio, runtime_handle) =
+        let deadlines = Deadlines::new();
+        let (mut tree, stdio, runtime_handle) =
             spawn_acp(&self.supervisor, runtime, registry, &options.cwd).await?;
 
         let active = watch::channel(false).0;
@@ -264,12 +482,15 @@ impl AcpDriver {
             next_turn: AtomicU64::new(0),
             active: active.clone(),
         });
-        let (ready_tx, ready_rx) =
+        let trace = HandshakeTrace::new();
+        let (ready_tx, mut ready_rx) =
             oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
+
         let policy = options.policy.clone();
         let cwd = options.cwd.clone();
         let notify_shared = shared.clone();
         let init_shared = shared.clone();
+        let task_trace = trace.clone();
         let builder = Client
             .v1()
             .name("agents-hub")
@@ -291,30 +512,48 @@ impl AcpDriver {
                 },
                 on_receive_request!(),
             );
-        let transport = ByteStreams::new(stdio.stdin.compat_write(), stdio.stdout.compat());
+        let transport = ByteStreams::new(
+            stdio.stdin.compat_write(),
+            FirstByteReader::with_startup(stdio.stdout, trace.clone(), deadlines.startup).compat(),
+        );
         let join = tokio::spawn(async move {
             let result = builder
                 .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
-                    let init = match connection
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await
+                    let init = match tokio::time::timeout(
+                        deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+                        connection
+                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .block_task(),
+                    )
+                    .await
                     {
-                        Ok(response) => response,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(map_acp_error(error)));
+                        Ok(Ok(response)) => response,
+                        Ok(Err(error)) => {
+                            let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            let _ = ready_tx.send(Err(stage_timeout(HandshakeStage::Initialize)));
                             return Ok(());
                         }
                     };
                     let negotiated = declared.narrow(observed_from_agent(&init.agent_capabilities));
-                    let new_session = match connection
-                        .send_request(NewSessionRequest::new(cwd))
-                        .block_task()
-                        .await
+                    task_trace.set_stage(HandshakeStage::SessionNew);
+                    let new_session = match tokio::time::timeout(
+                        deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                        connection
+                            .send_request(NewSessionRequest::new(cwd))
+                            .block_task(),
+                    )
+                    .await
                     {
-                        Ok(response) => response,
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(map_acp_error(error)));
+                        Ok(Ok(response)) => response,
+                        Ok(Err(error)) => {
+                            let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            let _ = ready_tx.send(Err(stage_timeout(HandshakeStage::SessionNew)));
                             return Ok(());
                         }
                     };
@@ -322,14 +561,16 @@ impl AcpDriver {
                         Some(new_session.session_id.clone());
                     let _ =
                         ready_tx.send(Ok((connection.clone(), new_session.session_id, negotiated)));
+
                     connection.incoming_closed().await;
                     Ok(())
                 })
                 .await;
             let _ = result;
         });
-        match tokio::time::timeout(HANDSHAKE_BUDGET, ready_rx).await {
-            Ok(Ok(Ok((connection, session_id, negotiated)))) => Ok(AcpSession {
+        let handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
+        match handshake {
+            Ok((connection, session_id, negotiated)) => Ok(AcpSession {
                 id: SessionHandle::mint(),
                 negotiated,
                 connection,
@@ -342,23 +583,23 @@ impl AcpDriver {
                 closed: AtomicBool::new(false),
                 close_proof: Mutex::new(None),
             }),
-            Ok(Ok(Err(refusal))) => {
+            Err(mut refusal) => {
+                if let agents_hub_core::supervise::LeaderState::Exited(status) = tree.leader() {
+                    if !status.success() {
+                        refusal =
+                            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
+                    } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out()
+                    {
+                        refusal = refused(
+                            Refusal::ProtocolError,
+                            "ACP process closed before handshake completed",
+                        );
+                    }
+                }
+
                 join.abort();
-                let _ = tree.reclaim(shutdown_request()).await;
-                Err(refusal)
-            }
-            Ok(Err(_)) => {
-                join.abort();
-                let _ = tree.reclaim(shutdown_request()).await;
-                Err(refused(
-                    Refusal::ProtocolError,
-                    "ACP connection ended during handshake",
-                ))
-            }
-            Err(_) => {
-                join.abort();
-                let _ = tree.reclaim(shutdown_request()).await;
-                Err(refused(Refusal::Timeout, "ACP handshake exceeded deadline"))
+                let proof = tree.reclaim(deadlines.shutdown_request()).await;
+                Err(deadlines.cleanup_error(refusal, &proof))
             }
         }
     }
@@ -384,10 +625,15 @@ impl Driver for AcpDriver {
         registry: &RuntimeRegistry,
     ) -> Result<ProbeReport, Refused> {
         let declared = declared_capabilities();
+        let deadlines = Deadlines::new();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let (tree, stdio, runtime_handle) =
+        let (mut tree, stdio, runtime_handle) =
             spawn_acp(&self.supervisor, runtime, registry, &cwd).await?;
+
         let policy = DenyAll::policy();
+        let trace = HandshakeTrace::new();
+        let (ready_tx, mut ready_rx) =
+            oneshot::channel::<Result<(Duration, Capabilities), Refused>>();
         let builder = Client
             .v1()
             .name("agents-hub")
@@ -401,35 +647,80 @@ impl Driver for AcpDriver {
                 },
                 on_receive_request!(),
             );
-        let transport = ByteStreams::new(stdio.stdin.compat_write(), stdio.stdout.compat());
-        let result = tokio::time::timeout(
-            HANDSHAKE_BUDGET,
-            builder.connect_with(transport, |connection: ConnectionTo<Agent>| async move {
-                let started = Instant::now();
-                let init = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let handshake = started.elapsed();
-                Ok::<_, AcpError>((
-                    handshake,
-                    declared.narrow(observed_from_agent(&init.agent_capabilities)),
-                ))
-            }),
-        )
-        .await;
-        let _ = tree.reclaim(shutdown_request()).await;
-        let result =
-            result.map_err(|_| refused(Refusal::Timeout, "ACP handshake exceeded deadline"))?;
-        match result {
-            Ok((handshake, negotiated)) => Ok(ProbeReport {
-                runtime: runtime_handle,
-                driver: DriverId::Acp,
-                negotiated,
-                handshake,
-            }),
-            Err(error) => Err(map_acp_error(error)),
+        let transport = ByteStreams::new(
+            stdio.stdin.compat_write(),
+            FirstByteReader::with_startup(stdio.stdout, trace.clone(), deadlines.startup).compat(),
+        );
+        let task_trace = trace.clone();
+        let join = tokio::spawn(async move {
+            let result = builder
+                .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+                    let outcome = match tokio::time::timeout(
+                        deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+                        connection
+                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .block_task(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(init)) => Ok((
+                            deadlines.started.elapsed(),
+                            declared.narrow(observed_from_agent(&init.agent_capabilities)),
+                        )),
+                        Ok(Err(error)) => Err(task_trace.classify_error(error)),
+                        Err(_) => Err(stage_timeout(HandshakeStage::Initialize)),
+                    };
+                    let _ = ready_tx.send(outcome);
+                    Ok(())
+                })
+                .await;
+            let _ = result;
+        });
+        let mut handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
+        if let Err(refusal) = &mut handshake {
+            if let agents_hub_core::supervise::LeaderState::Exited(status) = tree.leader() {
+                if !status.success() {
+                    *refusal = refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
+                } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out() {
+                    *refusal = refused(
+                        Refusal::ProtocolError,
+                        "ACP process closed before handshake completed",
+                    );
+                }
+            }
         }
+        join.abort();
+        let proof = tree.reclaim(deadlines.shutdown_request()).await;
+        let handshake = match handshake {
+            Ok(value) => {
+                if !matches!(
+                    proof.cleanup,
+                    agents_hub_core::supervise::Cleanup::Done { .. }
+                ) || !matches!(
+                    proof.tree_exit,
+                    agents_hub_core::supervise::TreeExit::Gone
+                        | agents_hub_core::supervise::TreeExit::ZombiesOnly
+                ) {
+                    Err(deadlines.cleanup_error(
+                        refused(
+                            Refusal::DescendantsAlive,
+                            format!("ACP probe reclaim={:?}", proof.class()),
+                        ),
+                        &proof,
+                    ))
+                } else {
+                    Ok(value)
+                }
+            }
+            Err(refusal) => Err(deadlines.cleanup_error(refusal, &proof)),
+        };
+        let (handshake, negotiated) = handshake?;
+        Ok(ProbeReport {
+            runtime: runtime_handle,
+            driver: DriverId::Acp,
+            negotiated,
+            handshake,
+        })
     }
 
     async fn open(
@@ -480,6 +771,7 @@ impl AcpSession {
         if let Some(handle) = self.connection_task.lock().expect("task lock").take() {
             handle.abort();
         }
+
         Ok(proof)
     }
 }
@@ -579,6 +871,11 @@ impl Session for AcpSession {
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         self.closed.store(true, Ordering::SeqCst);
-        self.reclaim(shutdown_request()).await
+        self.reclaim(ReclaimRequest {
+            reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: agents_hub_core::supervise::ReclaimBudget::default(),
+        })
+        .await
     }
 }

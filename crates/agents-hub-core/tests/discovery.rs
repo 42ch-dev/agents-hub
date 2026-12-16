@@ -132,6 +132,72 @@ async fn alias_false_positive_and_missing_candidate_are_not_installed() {
 }
 
 #[tokio::test]
+async fn failed_probe_is_distinct_from_not_installed_and_untrusted() {
+    let fixture = Fixture::new();
+    let writable = fixture.executable("ke-bucket-untrusted", "exit 0");
+    set_mode(&writable, 0o777);
+    let manifest = fixture.manifest(&["ke-bucket-missing", "ke-bucket-untrusted"]);
+    let env = fixture.env("/bin/zsh");
+
+    let missing =
+        Discovery::run(&manifest, &env, &Supervisor::new(), &RuntimeRegistry::new()).await;
+    assert_eq!(
+        answer(&missing, "ke-bucket-missing"),
+        &Discovered::NotInstalled
+    );
+    assert!(matches!(
+        answer(&missing, "ke-bucket-untrusted"),
+        Discovered::UntrustedFile(_)
+    ));
+
+    let mut failed_env = env;
+    failed_env.deadline = Duration::ZERO;
+    let failed = Discovery::run(
+        &manifest,
+        &failed_env,
+        &Supervisor::new(),
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    for expected in ["ke-bucket-missing", "ke-bucket-untrusted"] {
+        assert!(
+            matches!(answer(&failed, expected), Discovered::ProbeFailed(_)),
+            "expected ProbeFailed for {expected}: {failed:#?}"
+        );
+    }
+    assert!(!failed.candidates.iter().any(|(_, verdict)| matches!(
+        verdict,
+        Discovered::NotInstalled | Discovered::UntrustedFile(_)
+    )));
+}
+
+#[tokio::test]
+async fn same_name_in_another_path_does_not_verify_the_requested_command() {
+    let fixture = Fixture::new();
+    let unrelated = fixture.home.join("unrelated");
+    fs::create_dir(&unrelated).expect("unrelated directory");
+    let other = unrelated.join("ke-same-name");
+    fs::write(&other, "#!/bin/sh\nexit 0\n").expect("unrelated executable");
+    set_mode(&other, 0o755);
+    let report = Discovery::run(
+        &fixture.manifest(&["ke-same-name"]),
+        &fixture.env("/bin/zsh"),
+        &Supervisor::new(),
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    assert_eq!(answer(&report, "ke-same-name"), &Discovered::NotInstalled);
+    assert_eq!(
+        report
+            .candidates
+            .iter()
+            .filter(|(_, verdict)| matches!(verdict, Discovered::Verified(_)))
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn discovery_does_not_write_to_caller_home() {
     let fixture = Fixture::new();
     let empty_home = fixture._root.path().join("empty-home");
@@ -235,15 +301,19 @@ async fn verified_runtime_is_registered_and_alias_reuses_it() {
 #[tokio::test]
 async fn untrusted_and_non_executable_files_are_rejected() {
     let fixture = Fixture::new();
-    let writable = fixture.executable("ke-world-writable", "exit 0");
-    set_mode(&writable, 0o777);
     let non_executable = fixture.bin.join("ke-not-executable");
     fs::write(&non_executable, "#!/bin/sh\nexit 0\n").expect("non executable");
     set_mode(&non_executable, 0o644);
+    let writable = fixture.executable("ke-world-writable", "exit 0");
+    set_mode(&writable, 0o777);
     let wrapper = fixture.executable("ke-non-executable-wrapper", "exit 0");
     fs::write(&wrapper, "#!/not/an/interpreter\nexit 0\n").expect("invalid shebang");
     let report = Discovery::run(
-        &fixture.manifest(&["ke-world-writable", "ke-non-executable-wrapper"]),
+        &fixture.manifest(&[
+            "ke-world-writable",
+            "ke-non-executable-wrapper",
+            "ke-not-executable",
+        ]),
         &fixture.env("/bin/zsh"),
         &Supervisor::new(),
         &RuntimeRegistry::new(),
@@ -255,6 +325,16 @@ async fn untrusted_and_non_executable_files_are_rejected() {
             Discovered::UntrustedFile(_)
         ),
         "{report:#?}"
+    );
+    assert_eq!(
+        answer(&report, "ke-not-executable"),
+        &Discovered::NotInstalled
+    );
+    assert!(
+        !report
+            .candidates
+            .iter()
+            .any(|(_, verdict)| matches!(verdict, Discovered::ProbeFailed(_)))
     );
     assert!(
         matches!(
@@ -332,17 +412,14 @@ async fn discovery_finds_tools_under_env_override_directories() {
     }
     let mut env = fixture.env("/bin/zsh");
     env.env = HashMap::from([
-        ("VOLTA_HOME".to_owned(), volta.to_string_lossy().into_owned()),
+        (
+            "VOLTA_HOME".to_owned(),
+            volta.to_string_lossy().into_owned(),
+        ),
         ("NVM_DIR".to_owned(), nvm.to_string_lossy().into_owned()),
     ]);
     let manifest = fixture.manifest(&["ke-volta-tool", "ke-nvm-tool"]);
-    let report = Discovery::run(
-        &manifest,
-        &env,
-        &Supervisor::new(),
-        &RuntimeRegistry::new(),
-    )
-    .await;
+    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &RuntimeRegistry::new()).await;
     for name in ["ke-volta-tool", "ke-nvm-tool"] {
         assert!(
             matches!(answer(&report, name), Discovered::Verified(_)),
