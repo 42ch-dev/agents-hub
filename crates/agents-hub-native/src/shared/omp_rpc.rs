@@ -971,6 +971,33 @@ async fn send_prompt(
     })
 }
 
+fn render_models(consent: &Destination) -> String {
+    let quoted = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+    [
+        "providers:".to_owned(),
+        format!("  {}:", quoted(&consent.provider)),
+        format!("    baseUrl: {}", quoted(&consent.base_url)),
+        format!("    api: {}", quoted(&consent.api)),
+        "    auth: none".to_owned(),
+        "    serverSideFallback: false".to_owned(),
+        "    models:".to_owned(),
+        format!("      - id: {}", quoted(&consent.model_id)),
+        format!("        name: {}", quoted(&consent.model_id)),
+        format!("        api: {}", quoted(&consent.api)),
+        "        reasoning: false".to_owned(),
+        "        input: [text]".to_owned(),
+        "        contextWindow: 8192".to_owned(),
+        "        maxTokens: 256".to_owned(),
+        "        cost:".to_owned(),
+        "          input: 0".to_owned(),
+        "          output: 0".to_owned(),
+        "          cacheRead: 0".to_owned(),
+        "          cacheWrite: 0".to_owned(),
+        String::new(),
+    ]
+    .join("\n")
+}
+
 fn render_overlay(consent: &Destination) -> String {
     let quoted = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
     let pinned = format!("{}/{}", consent.provider, consent.model_id);
@@ -1145,6 +1172,15 @@ impl OmpRpcSession {
         let overlay = render_overlay(consent);
         fs::write(&overlay_file, overlay)
             .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC overlay cannot be written"))?;
+        let models_dir = cwd.join(".omp/agent");
+        fs::create_dir_all(&models_dir).map_err(|_| {
+            refused(
+                Refusal::SpawnFailed,
+                "omp RPC catalog directory cannot be written",
+            )
+        })?;
+        fs::write(models_dir.join("models.yml"), render_models(consent))
+            .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC catalog cannot be written"))?;
         let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
         let pinned_model = format!("{}/{}", consent.provider, consent.model_id);
         let overlay_arg = overlay_path.to_string_lossy().into_owned();
@@ -1467,7 +1503,6 @@ mod tests {
     };
     use agents_hub_core::{Refusal, RuntimeRegistry, Session, SessionHandle};
     use serde_json::json;
-    use std::error::Error as _;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -1819,6 +1854,24 @@ mod tests {
         )
         .await;
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn catalog_binds_the_consented_provider_and_model() {
+        let consent = agents_hub_core::Destination {
+            provider: "loopback".to_owned(),
+            model_id: "synthetic-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "http://127.0.0.1:43117/v1".to_owned(),
+        };
+        let catalog = super::render_models(&consent);
+        assert!(catalog.contains("\"loopback\":"));
+        assert!(catalog.contains("baseUrl: \"http://127.0.0.1:43117/v1\""));
+        assert!(catalog.contains("api: \"openai-completions\""));
+        assert!(catalog.contains("auth: none"));
+        assert!(catalog.contains("- id: \"synthetic-model\""));
+        assert!(!catalog.contains("apiKey"));
+        assert!(!catalog.contains("https://"));
     }
 
     #[test]
