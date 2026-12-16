@@ -6,7 +6,8 @@ use std::time::Duration;
 use agents_hub_core::{
     AgenticSession, Attestation, Capabilities, DenyAll, Destination, DriverId, McpServer,
     McpTransport, OneShotTask, PermissionDecision, PermissionRequest, PureReasoning, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionBounds, SessionSeal, Transport, TurnFrame,
+    Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionBounds, SessionHandle, SessionSeal,
+    Transport, TurnFrame, TurnHandle,
 };
 use serde_json::json;
 
@@ -122,6 +123,83 @@ fn narrow_never_raises_a_declared_capability() {
             "resume",
         ]
     );
+}
+
+#[test]
+fn capabilities_cover_every_required_field_independently() {
+    let all = Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: true,
+        destination_attestation: true,
+        permission_policy: true,
+        mcp_injection: true,
+        resume: true,
+    };
+    let required_fields = [
+        Capabilities { streaming: true, ..Capabilities::default() },
+        Capabilities { cancel: true, ..Capabilities::default() },
+        Capabilities { zero_tool_seal: true, ..Capabilities::default() },
+        Capabilities { destination_attestation: true, ..Capabilities::default() },
+        Capabilities { permission_policy: true, ..Capabilities::default() },
+        Capabilities { mcp_injection: true, ..Capabilities::default() },
+        Capabilities { resume: true, ..Capabilities::default() },
+    ];
+    assert_eq!(required_fields.len(), Capabilities::NAMES.len());
+    assert!(all.covers(all));
+    assert!(all.covers(Capabilities::default()));
+    assert!(!Capabilities::default().covers(all));
+    for (required, name) in required_fields.into_iter().zip(Capabilities::NAMES) {
+        assert!(all.covers(required), "{name}");
+        for (index, field) in Capabilities::NAMES.iter().enumerate() {
+            let mut available = all;
+            match index {
+                0 => available.streaming = false,
+                1 => available.cancel = false,
+                2 => available.zero_tool_seal = false,
+                3 => available.destination_attestation = false,
+                4 => available.permission_policy = false,
+                5 => available.mcp_injection = false,
+                6 => available.resume = false,
+                _ => unreachable!(),
+            }
+            assert_eq!(available.covers(required), field != name, "{field} / {name}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runtime_trust_pins_canonical_registration_retargeting_and_changed_identity() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use agents_hub_core::VerifiedRuntime;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let first = root.path().join("first");
+    let second = root.path().join("second");
+    for (path, body) in [(&first, "#!/bin/sh\nexit 0\n"), (&second, "#!/bin/sh\nexit 1\n")] {
+        std::fs::write(path, body).expect("write executable");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("executable mode");
+    }
+    let link = root.path().join("runtime");
+    symlink(&first, &link).expect("runtime symlink");
+    let registry = RuntimeRegistry::new();
+    let handle = registry.issue(VerifiedRuntime::verify(
+        "fixture".to_owned(),
+        Transport::Rpc { protocol: "fixture".to_owned(), args: vec![] },
+        &link,
+        vec![],
+    ).expect("verify symlink"));
+    let runtime = registry.resolve(&handle).expect("registered runtime");
+    assert_eq!(runtime.canonical, std::fs::canonicalize(&first).expect("canonical target"));
+    registry.revalidate(&handle).expect("unchanged runtime");
+    std::fs::remove_file(&link).expect("remove symlink");
+    symlink(&second, &link).expect("retarget symlink");
+    registry.revalidate(&handle).expect("registered canonical path is unchanged");
+    std::fs::remove_file(&link).expect("remove retargeted symlink");
+    symlink(&first, &link).expect("restore symlink");
+    std::fs::write(&first, "#!/bin/sh\nexit 22\n").expect("replace executable contents");
+    assert_eq!(registry.revalidate(&handle).expect_err("changed file identity").code, Refusal::UntrustedFile);
 }
 
 #[test]
@@ -493,8 +571,9 @@ fn verified_runtime_constructor_registers_through_public_ingress() {
 
 #[test]
 fn registry_refuses_handles_that_were_never_issued() {
-    let unknown: RuntimeHandle = serde_json::from_value(json!("rt_0000000000000000000000"))
-        .expect("deserialize opaque handle");
+    let unknown: RuntimeHandle =
+        serde_json::from_value(json!("rt_00000000000000000000000000000000"))
+            .expect("deserialize opaque handle");
     let registry = RuntimeRegistry::new();
     assert_eq!(
         registry.resolve(&unknown).unwrap_err().code,
@@ -505,6 +584,31 @@ fn registry_refuses_handles_that_were_never_issued() {
         Refusal::UnknownRuntime
     );
     assert!(registry.list().is_empty());
+}
+
+#[test]
+fn minted_handles_are_128_bit_lowercase_hex_and_unique() {
+    use std::collections::BTreeSet;
+
+    let minters: [(&str, fn() -> String); 3] = [
+        ("rt_", || RuntimeHandle::mint().as_str().to_owned()),
+        ("ses_", || SessionHandle::mint().as_str().to_owned()),
+        ("turn_", || TurnHandle::mint().as_str().to_owned()),
+    ];
+    for (prefix, mint) in minters {
+        let mut seen = BTreeSet::new();
+        for _ in 0..8 {
+            let token = mint();
+            assert!(token.starts_with(prefix));
+            let hex = &token[prefix.len()..];
+            assert_eq!(hex.len(), 32);
+            assert!(
+                hex.bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            );
+            assert!(seen.insert(token), "duplicate token minted for {prefix}");
+        }
+    }
 }
 
 #[test]
@@ -551,5 +655,22 @@ fn one_shot_and_wire_contracts_keep_their_shapes() {
     assert_eq!(
         Sdk::Codex,
         serde_json::from_value(json!("codex")).expect("sdk")
+    );
+    assert_eq!(
+        DriverId::Dsh,
+        serde_json::from_value(json!("dsh")).expect("driver id")
+    );
+    assert_eq!(
+        Sdk::Dsh,
+        serde_json::from_value(json!("dsh")).expect("sdk")
+    );
+    for sdk in [Sdk::Claude, Sdk::Codex, Sdk::Dsh, Sdk::OmpRpc] {
+        let transport = Transport::NativeSdk { sdk, args: Vec::new() };
+        let encoded = serde_json::to_value(&transport).expect("serialize SDK transport");
+        assert_eq!(serde_json::from_value::<Transport>(encoded).expect("deserialize SDK transport"), transport);
+    }
+    assert_eq!(
+        serde_json::to_value(&Transport::NativeSdk { sdk: Sdk::Codex, args: Vec::new() }).expect("codex recipe"),
+        json!({"native_sdk": {"sdk": "codex", "args": []}})
     );
 }

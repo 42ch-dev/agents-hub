@@ -462,16 +462,28 @@ pub trait FrameSink: Send + Sync {
 pub enum DriverId {
     /// Agent Client Protocol driver.
     Acp,
+    /// Native Claude Code SDK driver.
+    Claude,
     /// Native Codex SDK driver.
     Codex,
+    /// Native DeepSeek Harness SDK driver.
+    Dsh,
+    /// oh-my-pi RPC PureReasoning driver.
+    OmpRpc,
 }
 
 /// Native SDK implementations supported by the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sdk {
+    /// Claude Code native SDK.
+    Claude,
     /// Codex native SDK.
     Codex,
+    /// DeepSeek Harness native SDK.
+    Dsh,
+    /// oh-my-pi RPC transport.
+    OmpRpc,
 }
 
 /// A closed list of headless transports, with no PTY or TUI recipe.

@@ -21,6 +21,7 @@ use nsh_core::element::{
 };
 use nsh_core::fake::Fake;
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 mod callback;
 
 /// The native set imported as `agents-hub`.
@@ -95,6 +96,12 @@ static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLoc
     backend.add_driver(Arc::new(agents_hub_acp::AcpDriver::new()));
     #[cfg(feature = "codex")]
     backend.add_driver(Arc::new(agents_hub_native::CodexDriver));
+    #[cfg(feature = "claude")]
+    backend.add_driver(Arc::new(agents_hub_native::ClaudeDriver));
+    #[cfg(feature = "dsh")]
+    backend.add_driver(Arc::new(agents_hub_native::DshDriver::default()));
+    #[cfg(feature = "omp-rpc")]
+    backend.add_driver(Arc::new(agents_hub_native::OmpRpcDriver::new()));
     #[cfg(feature = "fixture")]
     backend.add_driver(Arc::new(fixture::ScriptedDriver));
     Mutex::new(Some(backend))
@@ -122,12 +129,14 @@ pub struct OpenOptions {
 pub struct DiscoveryView {
     /// Verified runtime handles.
     pub runtimes: Vec<RuntimeView>,
-    /// Entry identifiers that were not installed.
+    /// Command or alias spellings that were not installed.
     pub not_installed: Vec<String>,
-    /// Entry identifiers whose runtime probe failed.
+    /// Command or alias spellings whose runtime probe failed.
     pub probe_failed: Vec<String>,
-    /// Entry identifiers whose runtime failed trust checks.
+    /// Command or alias spellings whose runtime failed trust checks.
     pub untrusted: Vec<String>,
+    /// Command or alias spellings detected without a verified transport.
+    pub detected: Vec<String>,
 }
 
 /// Negotiated handshake facts without host runtime details.
@@ -542,11 +551,11 @@ pub fn refusal_to_js_error(refused: agents_hub_core::Refused) -> JsError {
 }
 
 /// Validates and returns an opaque runtime token without resolving it.
-/// Only the lowercase 22-hex shape minted by the kernel is accepted.
+/// Only the lowercase 32-hex shape minted by the kernel is accepted.
 #[must_use]
 pub fn parse_runtime(token: String) -> Option<RuntimeView> {
     let hex = token.strip_prefix("rt_")?;
-    (hex.len() == 22
+    (hex.len() == 32
         && hex
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
@@ -556,10 +565,23 @@ pub fn parse_runtime(token: String) -> Option<RuntimeView> {
     })
 }
 
+struct CancelState {
+    handle: tokio::task::JoinHandle<Result<(), Refused>>,
+}
+
+async fn take_finished_cancel(slot: &mut Option<CancelState>) -> Option<Result<(), Refused>> {
+    if !slot.as_ref().is_some_and(|state| state.handle.is_finished()) {
+        return None;
+    }
+    slot.take().expect("finished cancel").handle.await.ok()
+}
+
 /// Opaque live session with streaming and cancellation.
 #[class]
 pub struct Session {
     session: Arc<dyn DriverSession>,
+    cancel: Arc<AsyncMutex<Option<CancelState>>>,
+    late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
     #[cfg(feature = "fixture")]
     scripted: Option<Arc<ScriptedTurn>>,
 }
@@ -574,6 +596,8 @@ impl Session {
     fn new(session: Box<dyn DriverSession>) -> Self {
         Self {
             session: Arc::from(session),
+            cancel: Arc::new(AsyncMutex::new(None)),
+            late_cancel_error: Arc::new(AsyncMutex::new(None)),
             #[cfg(feature = "fixture")]
             scripted: None,
         }
@@ -586,24 +610,20 @@ impl Session {
     ) -> Self {
         Self {
             session: Arc::from(session),
+            cancel: Arc::new(AsyncMutex::new(None)),
+            late_cancel_error: Arc::new(AsyncMutex::new(None)),
             scripted: Some(Arc::new(ScriptedTurn { policy })),
         }
     }
 
-    /// Streams one turn, posting each frame before resolving the outcome.
-    ///
-    /// Only text frames are exposed; non-text driver frames are dropped.
+    /// Converts one turn request and enforces the pre-turn seal check.
     ///
     /// # Errors
-    /// Returns a deterministic refusal or a disposal type error.
-    pub async fn turn(
-        this: Instance<Self>,
+    /// Returns a deterministic refusal or an invalid request error.
+    async fn prepare_turn(
+        session: &Arc<dyn DriverSession>,
         request: TurnRequestView,
-        #[args(on_frame)] on_frame: Callback<FrameView, ()>,
-    ) -> Result<TurnOutcomeView, JsError> {
-        if this.is_disposed() {
-            return Err(JsError::Type("Session is disposed".to_owned()));
-        }
+    ) -> Result<TurnRequest, JsError> {
         let request = match request.profile.as_str() {
             "agentic" if request.consent.is_none() && request.output_schema.is_none() => {
                 TurnRequest::Agentic {
@@ -630,6 +650,36 @@ impl Session {
             }
             _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
         };
+        if let TurnRequest::PureReasoning(pure) = &request {
+            let capabilities = session.capabilities();
+            if !(capabilities.zero_tool_seal && capabilities.destination_attestation) {
+                session
+                    .attest()
+                    .await
+                    .map_err(refusal_to_js_error)?
+                    .check_prelude(&pure.destination)
+                    .map_err(refusal_to_js_error)?;
+            }
+        }
+        Ok(request)
+    }
+
+    /// Streams one turn, posting each frame before resolving the outcome.
+    ///
+    /// Only text frames are exposed; non-text driver frames are dropped.
+    ///
+    /// # Errors
+    /// Returns a deterministic refusal or a disposal type error.
+    pub async fn turn(
+        this: Instance<Self>,
+        request: TurnRequestView,
+        #[args(on_frame)] on_frame: Callback<FrameView, ()>,
+    ) -> Result<TurnOutcomeView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("Session is disposed".to_owned()));
+        }
+        let session = this.with(|value| value.session.clone());
+        let request = Self::prepare_turn(&session, request).await?;
         #[cfg(feature = "fixture")]
         let mut permissions = this
             .with(|value| value.scripted.clone())
@@ -638,15 +688,6 @@ impl Session {
                 let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 (sender, receiver)
             });
-        let session = this.with(|value| value.session.clone());
-        if let TurnRequest::PureReasoning(pure) = &request {
-            session
-                .attest()
-                .await
-                .map_err(refusal_to_js_error)?
-                .check_prelude(&pure.destination)
-                .map_err(refusal_to_js_error)?;
-        }
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         #[cfg(feature = "fixture")]
         let sink = JsFrameSink {
@@ -723,15 +764,43 @@ impl Session {
     /// Requests cancellation and waits for the active turn to settle.
     ///
     /// # Errors
-    /// Returns the driver's deterministic cancellation refusal.
+    /// Returns the driver's deterministic cancellation refusal, or `TIMEOUT` when
+    /// the five-second cancellation deadline elapses.
     pub async fn cancel(this: Instance<Self>) -> Result<(), JsError> {
         if this.is_disposed() {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
-        this.with(|value| value.session.clone())
-            .cancel()
-            .await
-            .map_err(refusal_to_js_error)
+        let session = this.with(|value| value.session.clone());
+        let cancel = this.with(|value| value.cancel.clone());
+        let mut slot = cancel.lock().await;
+        if slot.as_ref().is_some_and(|state| !state.handle.is_finished()) {
+            return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
+        }
+        if let Some(Err(error)) = take_finished_cancel(&mut slot).await {
+            return Err(refusal_to_js_error(error));
+        }
+        let driver = session.clone();
+        let operation = tokio::spawn(async move { driver.cancel().await });
+        *slot = Some(CancelState { handle: operation });
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            &mut slot.as_mut().expect("cancel operation").handle,
+        )
+        .await
+        {
+            Ok(Ok(result)) => {
+                *slot = None;
+                result.map_err(refusal_to_js_error)
+            }
+            Ok(Err(_)) => {
+                *slot = None;
+                Err(refusal_to_js_error(Refused::from(Refusal::Internal)))
+            }
+            Err(_) => match take_finished_cancel(&mut slot).await {
+                Some(Err(error)) => Err(refusal_to_js_error(error)),
+                Some(Ok(())) | None => Err(refusal_to_js_error(Refused::from(Refusal::Timeout))),
+            },
+        }
     }
 
     /// Reclaims the session and returns the driver's real proof.
@@ -743,11 +812,76 @@ impl Session {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
         let session = this.with(|value| value.session.clone());
-        session
-            .close()
-            .await
-            .map(ReclaimProofView::from)
-            .map_err(refusal_to_js_error)
+        let cancel = this.with(|value| value.cancel.clone());
+        let mut pending = cancel.lock().await.take();
+        let late_cancel_error = this.with(|value| value.late_cancel_error.clone());
+        let stored_cancel_error = late_cancel_error.lock().await.take();
+        let close = session.close();
+        tokio::pin!(close);
+        let mut proof = None;
+        let mut cancel_error = None;
+        if let Some(mut state) = pending.take() {
+            let mut consumed = false;
+            if state.handle.is_finished() {
+                cancel_error = match (&mut state.handle).await {
+                    Ok(result) => result.err(),
+                    Err(_) => Some(Refused::from(Refusal::Internal)),
+                };
+                consumed = true;
+            } else {
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            result = &mut close => {
+                                proof = Some(result);
+                                break;
+                            }
+                            result = &mut state.handle => {
+                                cancel_error = match result {
+                                    Ok(result) => result.err(),
+                                    Err(_) => Some(Refused::from(Refusal::Internal)),
+                                };
+                                consumed = true;
+                                break;
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
+            if state.handle.is_finished() && !consumed {
+                cancel_error = match (&mut state.handle).await {
+                    Ok(result) => result.err(),
+                    Err(_) => Some(Refused::from(Refusal::Internal)),
+                };
+                consumed = true;
+            }
+            if !consumed {
+                pending = Some(state);
+            }
+        }
+        let proof = match proof {
+            Some(proof) => proof,
+            None => close.await,
+        };
+        if let Some(CancelState { handle }) = pending {
+            let late_cancel_error = late_cancel_error.clone();
+            tokio::spawn(async move {
+                let error = match handle.await {
+                    Ok(Err(error)) => Some(error),
+                    Ok(Ok(())) | Err(_) => None,
+                };
+                if let Some(error) = error {
+                    *late_cancel_error.lock().await = Some(error);
+                }
+            });
+        }
+        let proof = proof.map(ReclaimProofView::from).map_err(refusal_to_js_error)?;
+        if let Some(error) = cancel_error.or(stored_cancel_error) {
+            return Err(refusal_to_js_error(error));
+        }
+        Ok(proof)
     }
 }
 
@@ -884,6 +1018,7 @@ impl AgentsHub {
             not_installed: Vec::new(),
             probe_failed: Vec::new(),
             untrusted: Vec::new(),
+            detected: Vec::new(),
         };
         let mut handles = std::collections::BTreeSet::new();
         for (command, discovered) in report.candidates {
@@ -908,6 +1043,7 @@ impl AgentsHub {
                 Discovered::NotInstalled => view.not_installed.push(command),
                 Discovered::ProbeFailed(_) => view.probe_failed.push(command),
                 Discovered::UntrustedFile(_) => view.untrusted.push(command),
+                Discovered::Detected => view.detected.push(command),
             }
         }
         #[cfg(feature = "fixture")]
@@ -983,10 +1119,14 @@ impl AgentsHub {
             .probe(&handle, &backend.registry)
             .await
             .map_err(refusal_to_js_error)?;
+        let verified = backend
+            .registry
+            .resolve(&report.runtime)
+            .map_err(refusal_to_js_error)?;
         Ok(ProbeView {
             runtime: RuntimeView {
                 handle: report.runtime.as_str().to_owned(),
-                entry: String::new(),
+                entry: verified.entry_id.clone(),
             },
             driver: format!("{:?}", report.driver).to_ascii_lowercase(),
             negotiated: report.negotiated.into(),
@@ -1020,40 +1160,8 @@ impl AgentsHub {
             _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
         };
         let declared = driver.declared();
-        let missing = [
-            (required.streaming, declared.streaming, "streaming"),
-            (required.cancel, declared.cancel, "cancel"),
-            (
-                required.zero_tool_seal,
-                declared.zero_tool_seal,
-                "zero_tool_seal",
-            ),
-            (
-                required.destination_attestation,
-                declared.destination_attestation,
-                "destination_attestation",
-            ),
-            (
-                required.permission_policy,
-                declared.permission_policy,
-                "permission_policy",
-            ),
-            (
-                required.mcp_injection,
-                declared.mcp_injection,
-                "mcp_injection",
-            ),
-            (required.resume, declared.resume, "resume"),
-        ];
-        if let Some((_, _, name)) = missing
-            .into_iter()
-            .find(|(required, actual, _)| *required && !actual)
-        {
-            return Err(refusal_to_js_error(Refused {
-                code: Refusal::Unsupported,
-                message: format!("driver does not support {name}"),
-                source: None,
-            }));
+        if !declared.covers(required) {
+            return Err(refusal_to_js_error(Refused::from(Refusal::Unsupported)));
         }
         #[cfg(feature = "fixture")]
         let scripted = matches!(&transport, Transport::Rpc { protocol, .. } if protocol == "agents-hub-fixture");
@@ -1577,6 +1685,395 @@ mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agents_hub_core::Attestation;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct StubSession {
+        state: Arc<CancelState>,
+    }
+
+    struct CancelState {
+        calls: AtomicUsize,
+        finished: AtomicBool,
+        survivors: bool,
+        cancel_error: Option<Refusal>,
+        release_cancel: Option<Arc<tokio::sync::Barrier>>,
+        release_close: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+        close_ready: AtomicBool,
+        cancel_completed: AtomicBool,
+    }
+
+    #[async_trait]
+    impl DriverSession for StubSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            self.state.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(release) = &self.state.release_cancel {
+                release.wait().await;
+            }
+            self.state.cancel_completed.store(true, Ordering::SeqCst);
+            if let Some(code) = self.state.cancel_error {
+                return Err(code.into());
+            }
+            if self.state.release_cancel.is_none() {
+                return std::future::pending().await;
+            }
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            self.state.finished.store(true, Ordering::SeqCst);
+            self.state.close_ready.store(true, Ordering::SeqCst);
+            let release_close = self.state.release_close.lock().expect("close gate").take();
+            if let Some(release) = release_close {
+                release.wait().await;
+            }
+            let (tree_exit, cleanup) = if self.state.survivors {
+                (
+                    TreeExit::Alive {
+                        survivors: vec![agents_hub_core::supervise::Survivor {
+                            pid: 4242,
+                            ppid: 1,
+                            comm: "fixture".to_owned(),
+                        }],
+                    },
+                    Cleanup::Failed {
+                        detail: "fixture survivor".to_owned(),
+                    },
+                )
+            } else {
+                (
+                    TreeExit::Gone,
+                    Cleanup::Done {
+                        escalated_to_kill: false,
+                    },
+                )
+            };
+            Ok(ReclaimProof {
+                pgid: None,
+                reason: ReclaimReason::Shutdown,
+                leader_exit: LeaderExit::Gone,
+                tree_exit,
+                abort: AbortObservation::NotRequested,
+                cleanup,
+            })
+        }
+    }
+
+    fn test_session(state: Arc<CancelState>) -> Instance<Session> {
+        Instance::new(Session::new(Box::new(StubSession { state })))
+    }
+
+    #[tokio::test]
+    async fn cancel_maps_nonresponsive_driver_to_timeout_and_keeps_driver_alive() {
+        let state = Arc::new(CancelState {
+            calls: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            survivors: true,
+            cancel_error: None,
+            release_cancel: None,
+            release_close: std::sync::Mutex::new(None),
+            close_ready: AtomicBool::new(false),
+            cancel_completed: AtomicBool::new(false),
+        });
+        let instance = test_session(state.clone());
+        let started = Instant::now();
+        let error = Session::cancel(instance.clone())
+            .await
+            .expect_err("cancel deadline");
+        assert_eq!(error.code(), Some("TIMEOUT"));
+        assert!(
+            started.elapsed() >= Duration::from_secs(5)
+                && started.elapsed() < Duration::from_secs(7)
+        );
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        assert!(!state.finished.load(Ordering::SeqCst));
+
+        let proof = Session::close(instance)
+            .await
+            .expect("driver remains closable");
+        assert!(state.finished.load(Ordering::SeqCst));
+        assert_eq!(proof.tree_exit, "alive");
+        assert_eq!(proof.survivors, 1);
+        assert_eq!(proof.cleanup, "failed");
+        assert_eq!(proof.class, "descendants_alive");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_observed_before_deadline_wins_over_timeout() {
+        let release = Arc::new(tokio::sync::Barrier::new(2));
+        let state = Arc::new(CancelState {
+            calls: AtomicUsize::new(0),
+            finished: AtomicBool::new(true),
+            survivors: false,
+            cancel_error: None,
+            release_cancel: Some(release.clone()),
+            release_close: std::sync::Mutex::new(None),
+            close_ready: AtomicBool::new(false),
+            cancel_completed: AtomicBool::new(false),
+        });
+        let instance = test_session(state.clone());
+        let cancel_instance = instance.clone();
+        tokio::task::LocalSet::new().run_until(async {
+            let cancel = tokio::task::spawn_local(async move { Session::cancel(cancel_instance).await });
+            tokio::task::yield_now().await;
+            release.wait().await;
+            cancel.await.expect("cancel task").expect("observed cancellation");
+        }).await;
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
+        assert!(state.finished.load(Ordering::SeqCst));
+        let proof = Session::close(instance).await.expect("close after consumed cancel");
+        assert_eq!(proof.tree_exit, "gone");
+    }
+
+    #[tokio::test]
+    async fn cancel_released_after_timeout_completes_before_close() {
+        let release = Arc::new(tokio::sync::Barrier::new(2));
+        let state = Arc::new(CancelState {
+            calls: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            survivors: false,
+            cancel_error: None,
+            release_cancel: Some(release.clone()),
+            release_close: std::sync::Mutex::new(None),
+            close_ready: AtomicBool::new(false),
+            cancel_completed: AtomicBool::new(false),
+        });
+        let instance = test_session(state.clone());
+        let error = Session::cancel(instance.clone()).await.expect_err("cancel deadline");
+        assert_eq!(error.code(), Some("TIMEOUT"));
+        assert!(!state.cancel_completed.load(Ordering::SeqCst));
+        release.wait().await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !state.cancel_completed.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("retained cancel completed");
+        state.finished.store(true, Ordering::SeqCst);
+        let proof = Session::close(instance).await.expect("close reconciles completed cancel");
+        assert_eq!(proof.tree_exit, "gone");
+    }
+
+    #[tokio::test]
+    async fn cancel_late_refusal_is_returned_by_close() {
+        let release = Arc::new(tokio::sync::Barrier::new(2));
+        let state = Arc::new(CancelState {
+            calls: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            survivors: false,
+            cancel_error: Some(Refusal::DescendantsAlive),
+            release_cancel: Some(release.clone()),
+            release_close: std::sync::Mutex::new(None),
+            close_ready: AtomicBool::new(false),
+            cancel_completed: AtomicBool::new(false),
+        });
+        let instance = test_session(state.clone());
+        let error = Session::cancel(instance.clone()).await.expect_err("cancel deadline");
+        assert_eq!(error.code(), Some("TIMEOUT"));
+        release.wait().await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !state.cancel_completed.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("retained cancel completed");
+        let error = Session::close(instance).await.expect_err("late cancel refusal");
+        assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_close_first_preserves_late_refusal() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let release = Arc::new(tokio::sync::Barrier::new(2));
+                let state = Arc::new(CancelState {
+                    calls: AtomicUsize::new(0),
+                    finished: AtomicBool::new(false),
+                    survivors: false,
+                    cancel_error: Some(Refusal::DescendantsAlive),
+                    release_cancel: Some(release.clone()),
+                    release_close: std::sync::Mutex::new(None),
+                    close_ready: AtomicBool::new(false),
+                    cancel_completed: AtomicBool::new(false),
+                });
+                let instance = test_session(state.clone());
+                let error = Session::cancel(instance.clone())
+                    .await
+                    .expect_err("cancel deadline");
+                assert_eq!(error.code(), Some("TIMEOUT"));
+                let close_instance = instance.clone();
+                let close =
+                    tokio::task::spawn_local(async move { Session::close(close_instance).await });
+                tokio::task::yield_now().await;
+                assert!(close.is_finished(), "close must win before late cancel release");
+                release.wait().await;
+                close.await.expect("close task").expect("initial close");
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !state.cancel_completed.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                    tokio::task::yield_now().await;
+                })
+                .await
+                .expect("late cancel completed");
+                let error = Session::close(instance)
+                    .await
+                    .expect_err("retained late refusal");
+                assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_close_simultaneously_ready_preserves_unread_refusal() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let release = Arc::new(tokio::sync::Barrier::new(2));
+                let release_close = Arc::new(tokio::sync::Barrier::new(2));
+                let state = Arc::new(CancelState {
+                    calls: AtomicUsize::new(0),
+                    finished: AtomicBool::new(false),
+                    survivors: false,
+                    cancel_error: Some(Refusal::DescendantsAlive),
+                    release_cancel: Some(release.clone()),
+                    release_close: std::sync::Mutex::new(Some(release_close.clone())),
+                    close_ready: AtomicBool::new(false),
+                    cancel_completed: AtomicBool::new(false),
+                });
+                let instance = test_session(state.clone());
+                let error = Session::cancel(instance.clone())
+                    .await
+                    .expect_err("cancel deadline");
+                assert_eq!(error.code(), Some("TIMEOUT"));
+                let close_instance = instance.clone();
+                let mut close = Box::pin(Session::close(close_instance));
+                let waker = std::task::Waker::noop();
+                let mut context = std::task::Context::from_waker(waker);
+                assert!(
+                    close.as_mut().poll(&mut context).is_pending(),
+                    "close must wait while both readiness gates are held"
+                );
+                assert!(state.close_ready.load(Ordering::SeqCst));
+                assert!(!state.cancel_completed.load(Ordering::SeqCst));
+
+                // Complete cancellation while the same close future is parked on its
+                // proof gate, then make the close proof ready before resuming close.
+                release.wait().await;
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !state.cancel_completed.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await;
+                })
+                .await
+                .expect("cancel completed while close was waiting");
+                release_close.wait().await;
+                let error = tokio::time::timeout(Duration::from_secs(2), close)
+                    .await
+                    .expect("first close deadline")
+                    .expect_err("unread cancellation refusal");
+                assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+                let proof = tokio::time::timeout(Duration::from_secs(2), Session::close(instance))
+                    .await
+                    .expect("second close deadline")
+                    .expect("refusal is consumed once");
+                assert_eq!(proof.tree_exit, "gone");
+            })
+            .await;
+    }
+
+    #[cfg(feature = "claude")]
+    #[test]
+    fn claude_feature_registers_claude_driver() {
+        let driver = agents_hub_native::ClaudeDriver;
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend.driver(&driver.transport()).expect("claude driver").id(),
+            DriverId::Claude
+        );
+    }
+
+    #[cfg(feature = "dsh")]
+    #[test]
+    fn dsh_feature_registers_dsh_driver() {
+        let driver = agents_hub_native::DshDriver::default();
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend.driver(&driver.transport()).expect("dsh driver").id(),
+            DriverId::Dsh
+        );
+    }
+
+    #[cfg(feature = "omp-rpc")]
+    #[test]
+    fn omp_rpc_feature_registers_omp_rpc_driver() {
+        let driver = agents_hub_native::OmpRpcDriver::new();
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend.driver(&driver.transport()).expect("omp rpc driver").id(),
+            DriverId::OmpRpc
+        );
+    }
+
+    #[cfg(feature = "omp-rpc")]
+    #[test]
+    fn omp_manifest_transport_matches_registered_omp_rpc_driver() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "omp")
+            .expect("omp manifest entry");
+        let transport = entry.transport.clone().expect("omp transport");
+        let driver = agents_hub_native::OmpRpcDriver::new();
+        assert_eq!(transport, driver.transport());
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend.driver(&transport).expect("registered omp rpc driver").id(),
+            DriverId::OmpRpc
+        );
+    }
+
+    #[cfg(not(any(feature = "claude", feature = "dsh", feature = "omp-rpc")))]
+    #[test]
+    fn native_drivers_are_absent_without_their_features() {
+        let backend = backend().expect("backend");
+        for transport in [
+            Transport::NativeSdk {
+                sdk: agents_hub_core::Sdk::Claude,
+                args: Vec::new(),
+            },
+            Transport::NativeSdk {
+                sdk: agents_hub_core::Sdk::Dsh,
+                args: Vec::new(),
+            },
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+        ] {
+            assert!(backend.driver(&transport).is_err(), "unexpected driver: {transport:?}");
+        }
+    }
 
     #[test]
     fn text_only_sink_drops_non_text_frames_without_failing_the_turn() {
@@ -1620,5 +2117,221 @@ mod tests {
             receiver.try_recv().is_err(),
             "non-text frame crossed the opaque boundary"
         );
+    }
+}
+
+#[cfg(all(test, unix, feature = "omp-rpc"))]
+mod omp_nshm_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use agents_hub_core::VerifiedRuntime;
+
+    const MODEL: &str = r#"{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}"#;
+    const OTHER_MODEL: &str = r#"{"provider":"loopback","id":"other-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}"#;
+
+    const OMP_SCRIPT: &str = r#"#!/bin/sh
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"negotiate_protocol"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+      ;;
+    *'"type":"set_fast_mode"'*|*'"type":"set_auto_compaction"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"enabled":false}}\n' "$id"
+      ;;
+    *'"type":"clear_context"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+      ;;
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"systemPrompt":__SYSTEM_PROMPT__,"dumpTools":[],"messageCount":0,"model":__STATE_MODEL__}}\n' "$id"
+      ;;
+    *'"type":"get_available_models"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"models":[__LIST_MODEL__]}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      printf '%s\n' "$line" >> '__PROMPT_LOG__'
+      printf '{"type":"response","id":"%s","success":true,"data":{"agentInvoked":true}}\n' "$id"
+      printf '%s\n' '{"type":"message_end","message":{"role":"assistant","provider":"loopback","model":"synthetic-model"}}'
+      printf '{"type":"prompt_result","id":"%s","status":"completed","sessionSettled":true}\n' "$id"
+      ;;
+    *'"type":"get_last_assistant_text"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"text":"assistant-ok"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+    #[derive(Default)]
+    struct RecordingSink(Mutex<Vec<TurnFrame>>);
+
+    impl FrameSink for RecordingSink {
+        fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+            self.0.lock().expect("sink lock").push(frame);
+            Ok(())
+        }
+    }
+
+    async fn open_omp_session(
+        root: &Path,
+        prompt_log: &Path,
+        system_prompt: &str,
+        state_model: &str,
+        list_model: &str,
+    ) -> (Instance<Session>, Arc<dyn DriverSession>) {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).expect("fixture bin");
+        let script = bin.join("omp");
+        let rendered = OMP_SCRIPT
+            .replace("__SYSTEM_PROMPT__", system_prompt)
+            .replace("__STATE_MODEL__", state_model)
+            .replace("__LIST_MODEL__", list_model)
+            .replace("__PROMPT_LOG__", &prompt_log.to_string_lossy());
+        fs::write(&script, rendered).expect("fixture script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("script mode");
+        let backend = backend().expect("backend");
+        let transport = Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        };
+        let verified = VerifiedRuntime::verify("omp".to_owned(), transport.clone(), &script, Vec::new())
+            .expect("verified fixture");
+        let handle = backend.registry.issue(verified);
+        backend.register(handle.as_str().to_owned(), transport);
+        let caller = root.join("caller");
+        fs::create_dir_all(&caller).expect("caller cwd");
+        let hub = AgentsHub::open(Some(OpenOptions {
+            cwd: Some(caller.to_string_lossy().into_owned()),
+        }))
+        .await
+        .expect("hub");
+        let session = AgentsHub::open_session(
+            Instance::new(hub),
+            RuntimeView {
+                handle: handle.as_str().to_owned(),
+                entry: "omp".to_owned(),
+            },
+            ContractView {
+                profile: "pure_reasoning".to_owned(),
+                policy: None,
+            },
+        )
+        .await
+        .expect("open session");
+        let session = Instance::new(session);
+        let driver_session = session.with(|value| value.session.clone());
+        (session, driver_session)
+    }
+
+    fn turn_request(consent: Option<DestinationView>) -> TurnRequestView {
+        TurnRequestView {
+            profile: "pure_reasoning".to_owned(),
+            consent,
+            prompt: r#"{"hello":"world"}"#.to_owned(),
+            output_schema: Some(json!({"type": "object"})),
+        }
+    }
+
+    fn consent() -> DestinationView {
+        DestinationView {
+            provider: "loopback".to_owned(),
+            model_id: "synthetic-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "http://127.0.0.1:43117/v1".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn consented_omp_first_turn_writes_one_prompt_through_nshm_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let prompt_log = temp.path().join("prompts.log");
+        let (session, driver_session) = open_omp_session(
+            temp.path(),
+            &prompt_log,
+            "[]",
+            MODEL,
+            MODEL,
+        )
+        .await;
+        let request = Session::prepare_turn(&driver_session, turn_request(Some(consent())))
+            .await
+            .expect("prepare consented first turn");
+        let sink = RecordingSink::default();
+        let outcome = driver_session.turn(request, &sink).await.expect("turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        assert_eq!(
+            sink.0.lock().expect("sink").as_slice(),
+            &[TurnFrame::Text {
+                delta: "assistant-ok".to_owned()
+            }]
+        );
+        let prompt_lines = fs::read_to_string(&prompt_log).expect("prompt log");
+        assert_eq!(
+            prompt_lines
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count(),
+            1
+        );
+        let proof = Session::close(session).await.expect("close");
+        assert_eq!(proof.class, "reclaimed");
+    }
+
+    #[tokio::test]
+    async fn omp_mismatch_seal_and_missing_consent_write_zero_prompts() {
+        for (name, system_prompt, state_model, list_model, expected) in [
+            ("mismatch", "[]", MODEL, OTHER_MODEL, "PROTOCOL_ERROR"),
+            (
+                "seal",
+                r#"[{"type":"text","text":"ambient"}]"#,
+                MODEL,
+                MODEL,
+                "SEAL_SYSTEM_PROMPT_NOT_EMPTY",
+            ),
+        ] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let prompt_log = temp.path().join("prompts.log");
+            let (session, driver_session) = open_omp_session(
+                temp.path(),
+                &prompt_log,
+                system_prompt,
+                state_model,
+                list_model,
+            )
+            .await;
+            let request = Session::prepare_turn(&driver_session, turn_request(Some(consent())))
+                .await
+                .unwrap_or_else(|error| panic!("{name}: prepare failed: {error:?}"));
+            let sink = RecordingSink::default();
+            let error = driver_session
+                .turn(request, &sink)
+                .await
+                .expect_err("refused prelude");
+            assert_eq!(error.code.as_str(), expected, "case {name}");
+            let logged = fs::read_to_string(&prompt_log).unwrap_or_default();
+            assert_eq!(
+                logged.lines().filter(|line| !line.trim().is_empty()).count(),
+                0,
+                "case {name} wrote a prompt"
+            );
+            let proof = Session::close(session).await.expect("close after refusal");
+            assert_eq!(proof.class, "reclaimed", "case {name}");
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let prompt_log = temp.path().join("prompts.log");
+        let (session, driver_session) =
+            open_omp_session(temp.path(), &prompt_log, "[]", MODEL, MODEL).await;
+        let error = Session::prepare_turn(&driver_session, turn_request(None))
+            .await
+            .expect_err("missing consent");
+        assert_eq!(error.code(), Some("CONSENT_MISSING"));
+        let logged = fs::read_to_string(&prompt_log).unwrap_or_default();
+        assert!(logged.trim().is_empty());
+        let proof = Session::close(session).await.expect("close without spawn");
+        assert_eq!(proof.tree_exit, "gone");
     }
 }

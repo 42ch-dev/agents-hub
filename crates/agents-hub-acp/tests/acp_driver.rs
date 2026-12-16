@@ -255,6 +255,11 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
         report.runtime.as_str(),
         report.handshake
     );
+    assert!(
+        read_pids(&harness.pid_file)
+            .iter()
+            .any(|(key, value)| key == "initialize_version" && *value == 1)
+    );
     assert_eq!(report.driver, DriverId::Acp);
     assert_eq!(report.runtime, harness.runtime);
     assert_eq!(report.negotiated, declared());
@@ -328,6 +333,41 @@ async fn echo_turn_streams_frames_in_order_and_ends() {
         })
         .collect::<Vec<_>>();
     assert_eq!(deltas, vec!["f0:xxx", "f1:xxx", "f2:xxx", "f3:xxx"]);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn v1_stream_preserves_message_and_thought_notification_order() {
+    let harness = Harness::new("stream").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open stream session");
+    let sink = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "stream".to_owned(),
+            },
+            &sink,
+        )
+        .await
+        .expect("stream turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let frames = sink.take();
+    assert!(matches!(
+        frames.as_slice(),
+        [
+            TurnFrame::Text { delta: first },
+            TurnFrame::Thought { delta: thought },
+            TurnFrame::Text { delta: second },
+        ] if first == "first" && thought == "thought" && second == "second"
+    ));
     session.close().await.expect("close");
 }
 
@@ -578,6 +618,31 @@ async fn ignore_term_escalates_to_sigkill() {
 }
 
 #[tokio::test]
+async fn close_after_handshake_deadline_keeps_independent_budget_and_cached_proof() {
+    let harness = Harness::new("ignore-term").await;
+    let session = harness
+        .driver
+        .open_session(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open session");
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    let first = session
+        .close()
+        .await
+        .expect("ordinary close after handshake deadline");
+    assert_eq!(first.class(), ReclaimClass::Reclaimed);
+    let second = session
+        .close()
+        .await
+        .expect("repeat close after handshake deadline");
+    assert_eq!(second, first, "repeat close must return the cached proof");
+}
+
+#[tokio::test]
 async fn repeated_close_returns_the_first_reclaim_proof() {
     let harness = Harness::new("ignore-term").await;
     let session = harness
@@ -674,14 +739,14 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
 }
 
 #[tokio::test]
-async fn unknown_fixture_plan_maps_to_protocol_error() {
+async fn unknown_fixture_plan_maps_to_probe_failed() {
     let harness = Harness::new("no-such-plan").await;
     let refusal = harness
         .driver
         .probe(&harness.runtime, &harness.registry)
         .await
         .expect_err("bad fixture must fail the handshake");
-    assert_eq!(refusal.code, Refusal::ProtocolError);
+    assert_eq!(refusal.code, Refusal::ProbeFailed);
 }
 
 #[tokio::test]
@@ -832,14 +897,36 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
 }
 
 #[tokio::test]
+async fn advertised_load_session_does_not_grant_undeclared_resume() {
+    let harness = Harness::new("load-session").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open load-session session");
+    let capabilities = session.capabilities();
+    assert!(capabilities.streaming);
+    assert!(capabilities.cancel);
+    assert!(capabilities.permission_policy);
+    assert!(!capabilities.zero_tool_seal);
+    assert!(!capabilities.destination_attestation);
+    assert!(!capabilities.mcp_injection);
+    assert!(!capabilities.resume);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     let _guard = fixture_lock();
     let root = tempfile::tempdir().expect("temp root");
     let env_out = root.path().join("child-env.txt");
     let fixture_path = PathBuf::from(env!("CARGO_BIN_EXE_acp-peer-fixture"));
     let wrapper = root.path().join("env-wrapper");
-    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n")
-        .expect("wrapper script");
+    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
     set_mode(&wrapper, 0o755);
     let secret = "AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET";
     // SAFETY: the fixture lock serializes env mutation across this test binary.
