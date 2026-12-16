@@ -1044,6 +1044,17 @@ async fn reclaim_process(
     proof
 }
 
+fn attestation_failure(error: Refused, proof: ReclaimProof) -> Refused {
+    if let Err(reclaim) = ensure_reclaimed(proof) {
+        return Refused {
+            code: reclaim.code,
+            message: reclaim.message,
+            source: Some(Box::new(error)),
+        };
+    }
+    error
+}
+
 fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
     match error.code {
         Refusal::Cancelled => ReclaimReason::Cancelled,
@@ -1289,9 +1300,11 @@ impl Session for OmpRpcSession {
                         AbortObservation::NotRequested,
                     )
                     .await;
-                    *self.close_proof.lock().await = Some(proof);
+                    self.closed.store(true, Ordering::Release);
+                    let retained = proof.clone();
+                    *self.close_proof.lock().await = Some(retained);
+                    return Err(attestation_failure(error, proof));
                 }
-                self.closed.store(true, Ordering::Release);
                 Err(error)
             }
         }
@@ -1396,7 +1409,7 @@ impl Session for OmpRpcSession {
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         if let Some(proof) = self.close_proof.lock().await.clone() {
-            return Ok(proof);
+            return ensure_reclaimed(proof.clone()).map(|()| proof);
         }
         self.closed.store(true, Ordering::Release);
         self.cancel_requested.store(true, Ordering::Release);
@@ -1405,7 +1418,7 @@ impl Session for OmpRpcSession {
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
         if let Some(proof) = self.close_proof.lock().await.clone() {
-            return Ok(proof);
+            return ensure_reclaimed(proof.clone()).map(|()| proof);
         }
         let process = self.process.lock().await.take();
         let (proof, had_process) = match process {
@@ -1440,9 +1453,91 @@ impl Session for OmpRpcSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameAssembler, MAX_PENDING_CHUNKS, MAX_REASSEMBLED_BYTES, decode_base64};
-    use agents_hub_core::Refusal;
+    use super::{
+        AbortObservation, Cleanup, FrameAssembler, LeaderExit, MAX_PENDING_CHUNKS,
+        MAX_REASSEMBLED_BYTES, OmpRpcSession, ReclaimProof, ReclaimReason, TreeExit, decode_base64,
+        ensure_reclaimed,
+    };
+    use agents_hub_core::{Refusal, RuntimeRegistry, Session, SessionHandle};
     use serde_json::json;
+    use std::error::Error as _;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::{Mutex, Notify};
+
+    fn session_with_proof(proof: ReclaimProof) -> OmpRpcSession {
+        OmpRpcSession {
+            handle: SessionHandle::mint(),
+            capabilities: super::declared_capabilities(),
+            timeouts: super::Timeouts::default(),
+            runtime: agents_hub_core::RuntimeHandle::mint(),
+            registry: RuntimeRegistry::new(),
+            cwd: PathBuf::new(),
+            closed: AtomicBool::new(true),
+            active: AtomicBool::new(false),
+            cancel_complete: Mutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            cancel_notify: Arc::new(Notify::new()),
+            turning: Mutex::new(()),
+            process: Mutex::new(None),
+            close_proof: Mutex::new(Some(proof)),
+        }
+    }
+
+    fn failed_proof() -> ReclaimProof {
+        ReclaimProof {
+            pgid: Some(123),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "fixture survivor".to_owned(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn close_revalidates_retained_failure_proof_on_every_attempt() {
+        let proof = failed_proof();
+        let session = session_with_proof(proof.clone());
+        assert!(session.closed.load(super::Ordering::Acquire));
+        for _ in 0..2 {
+            let error = session.close().await.expect_err("failed reclaim must not become success");
+            assert_eq!(error.code, Refusal::ReclaimUnverified);
+            assert_eq!(session.reclaim_proof().await, Some(proof.clone()));
+        }
+        assert!(session.closed.load(super::Ordering::Acquire));
+    }
+
+    #[test]
+    fn reclaim_refusal_preserves_attestation_error_as_source() {
+        let proof = failed_proof();
+        let attestation_error = super::refused(Refusal::PreludeStateMissing, "fixture attestation failed");
+        let retained = super::attestation_failure(attestation_error, proof);
+        assert_eq!(retained.code, Refusal::ReclaimUnverified);
+        let source = retained
+            .source
+            .as_ref()
+            .and_then(|source| source.downcast_ref::<super::Refused>())
+            .expect("original attestation error");
+        assert_eq!(source.code, Refusal::PreludeStateMissing);
+        let proof = ReclaimProof {
+            tree_exit: TreeExit::Alive {
+                survivors: vec![agents_hub_core::supervise::Survivor {
+                    pid: 2,
+                    ppid: 1,
+                    comm: "fixture".to_owned(),
+                }],
+            },
+            ..failed_proof()
+        };
+        assert_eq!(
+            ensure_reclaimed(proof).expect_err("survivors").code,
+            Refusal::DescendantsAlive
+        );
+    }
 
     fn encode_base64(bytes: &[u8]) -> String {
         const ALPHABET: &[u8; 64] =

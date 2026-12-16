@@ -1010,14 +1010,77 @@ impl Session for DshSession {
             return Ok(proof);
         }
         let tree = self.tree.lock().await.take();
-        let proof = if let Some(tree) = tree {
-            let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
-            ensure_reclaimed(&proof)?;
-            proof
-        } else {
+        let Some(tree) = tree else {
             return Err(Refusal::ReclaimUnverified.into());
         };
+        let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
         *self.close_proof.lock().await = Some(proof.clone());
+        ensure_reclaimed(&proof)?;
         Ok(proof)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(all(unix, feature = "fixture"))]
+    #[tokio::test]
+    async fn close_retains_failed_proof_for_retry() {
+        let mut client_child = tokio::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("client pipes");
+        let client = Client::new(
+            client_child.stdout.take().expect("client stdout"),
+            client_child.stdin.take().expect("client stdin"),
+            client_timeouts(Timeouts::default()),
+        );
+        let failed = ReclaimProof {
+            tree_exit: TreeExit::Unverified,
+            cleanup: Cleanup::Failed {
+                detail: "fixture reclaim failure".to_owned(),
+            },
+            ..ReclaimProof {
+                pgid: None,
+                reason: ReclaimReason::Shutdown,
+                leader_exit: LeaderExit::NotObserved,
+                tree_exit: TreeExit::Gone,
+                abort: AbortObservation::NotRequested,
+                cleanup: Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            }
+        };
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let session = DshSession {
+            client: AsyncMutex::new(client),
+            tree: AsyncMutex::new(None),
+            attempt_dir: PathBuf::new(),
+            attempt_id: String::new(),
+            cwd: PathBuf::new(),
+            initialized: AtomicBool::new(false),
+            launch: Instant::now(),
+            admission: Duration::from_secs(1),
+            handle: SessionHandle::mint(),
+            capabilities: Capabilities::default(),
+            closed: AtomicBool::new(false),
+            turning: AsyncMutex::new(()),
+            closed_tx,
+            closed_rx,
+            close_proof: AsyncMutex::new(Some(failed.clone())),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+        };
+
+        let proof = session.close().await.expect("cached proof returned");
+        assert_eq!(proof, failed);
+        assert_eq!(session.reclaim_proof().await, Some(failed));
+        let retry = session.close().await.expect("cached proof on retry");
+        assert_eq!(retry, proof);
+        let _ = client_child;
     }
 }
