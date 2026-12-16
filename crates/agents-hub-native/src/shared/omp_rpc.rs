@@ -1,0 +1,1435 @@
+//! Supervised `omp --mode rpc` PureReasoning driver.
+//!
+//! The process is owned by the kernel supervisor: pinned argv/environment, a
+//! bounded JSON-lines transport, finite deadlines, zero prompt writes before a
+//! complete prelude, and a process-tree reclaim ladder on cancellation/close.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use agents_hub_core::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
+    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
+};
+use agents_hub_core::{
+    Attestation, Capabilities, Destination, Driver, DriverId, FrameSink, ProbeReport,
+    PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+};
+use async_trait::async_trait;
+use serde_json::{Map, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Notify, mpsc};
+use tokio::task::JoinHandle;
+
+use crate::pure::omp_rpc as pure_omp;
+
+const COMMAND_BUDGET: Duration = Duration::from_secs(10);
+const READY_BUDGET: Duration = Duration::from_secs(60);
+const RESULT_BUDGET: Duration = Duration::from_secs(60);
+const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
+    term_grace: Duration::from_millis(500),
+    kill_grace: Duration::from_millis(500),
+    poll: Duration::from_millis(10),
+};
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_REASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PENDING_CHUNKS: usize = 64;
+const ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "LANG", "LC_ALL"];
+const RPC_PROTOCOL: &str = "omp-rpc";
+
+fn refused(code: Refusal, message: impl Into<String>) -> Refused {
+    Refused {
+        code,
+        message: message.into(),
+        source: None,
+    }
+}
+
+fn protocol_error(message: impl Into<String>) -> Refused {
+    refused(Refusal::ProtocolError, message)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Timeouts {
+    command: Duration,
+    ready: Duration,
+    result: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            command: COMMAND_BUDGET,
+            ready: READY_BUDGET,
+            result: RESULT_BUDGET,
+        }
+    }
+}
+
+/// Fixture-only deadline shortening for deterministic timeout tests.
+#[cfg(feature = "fixture")]
+#[derive(Debug, Clone, Copy)]
+pub struct OmpRpcTimeouts {
+    /// Bound for one command response.
+    pub command: Duration,
+    /// Bound from spawn to the unsolicited ready frame.
+    pub ready: Duration,
+    /// Bound for the final prompt result.
+    pub result: Duration,
+}
+
+#[cfg(feature = "fixture")]
+impl From<OmpRpcTimeouts> for Timeouts {
+    fn from(timeouts: OmpRpcTimeouts) -> Self {
+        Self {
+            command: timeouts.command,
+            ready: timeouts.ready,
+            result: timeouts.result,
+        }
+    }
+}
+
+/// Driver for the supervised `omp --mode rpc` PureReasoning adapter.
+#[derive(Debug, Clone, Copy)]
+pub struct OmpRpcDriver {
+    timeouts: Timeouts,
+}
+
+impl Default for OmpRpcDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OmpRpcDriver {
+    /// Creates a driver with the finite kernel deadlines.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            timeouts: Timeouts::default(),
+        }
+    }
+
+    /// Creates a fixture-configured driver with shortened deadlines.
+    #[cfg(feature = "fixture")]
+    #[must_use]
+    pub fn with_timeouts(timeouts: OmpRpcTimeouts) -> Self {
+        Self {
+            timeouts: timeouts.into(),
+        }
+    }
+}
+
+fn declared_capabilities() -> Capabilities {
+    Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: true,
+        destination_attestation: true,
+        permission_policy: false,
+        mcp_injection: false,
+        resume: false,
+    }
+}
+
+#[async_trait]
+impl Driver for OmpRpcDriver {
+    fn id(&self) -> DriverId {
+        DriverId::OmpRpc
+    }
+
+    fn transport(&self) -> Transport {
+        Transport::Rpc {
+            protocol: RPC_PROTOCOL.to_owned(),
+            args: Vec::new(),
+        }
+    }
+
+    fn declared(&self) -> Capabilities {
+        declared_capabilities()
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        // Launch argv pins a consented provider/model; probe carries no consent.
+        Err(refused(
+            Refusal::ConsentMissing,
+            "omp RPC probe requires a consent destination before launch",
+        ))
+    }
+
+    async fn open(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        if !matches!(&verified.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
+        {
+            return Err(refused(
+                Refusal::Unsupported,
+                "runtime transport is not omp RPC",
+            ));
+        }
+        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+            refused(
+                Refusal::InvalidInput,
+                "omp RPC working directory is missing",
+            )
+        })?;
+        if !cwd.is_dir() {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "omp RPC working directory is not a directory",
+            ));
+        }
+        Ok(Box::new(OmpRpcSession {
+            handle: SessionHandle::mint(),
+            capabilities: declared_capabilities(),
+            timeouts: self.timeouts,
+            runtime: runtime.clone(),
+            registry: registry.clone(),
+            cwd,
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_notify: Arc::new(Notify::new()),
+            turning: AsyncMutex::new(()),
+            process: AsyncMutex::new(None),
+            close_proof: AsyncMutex::new(None),
+        }))
+    }
+}
+
+enum FrameEvent {
+    Frame(Map<String, Value>),
+    Fatal(Refusal),
+    Closed,
+}
+
+struct PendingChunk {
+    count: u64,
+    byte_length: u64,
+    next_index: u64,
+    data: Vec<Vec<u8>>,
+    total: usize,
+}
+
+struct FrameAssembler {
+    max_line_bytes: usize,
+    max_reassembled_bytes: usize,
+    max_pending_chunks: usize,
+    pending: BTreeMap<String, PendingChunk>,
+    pending_bytes: usize,
+}
+
+impl Default for FrameAssembler {
+    fn default() -> Self {
+        Self {
+            max_line_bytes: MAX_LINE_BYTES,
+            max_reassembled_bytes: MAX_REASSEMBLED_BYTES,
+            max_pending_chunks: MAX_PENDING_CHUNKS,
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+        }
+    }
+}
+
+impl FrameAssembler {
+    fn push_line(&mut self, line: &str) -> Result<Vec<Map<String, Value>>, Refused> {
+        if line.len() > self.max_line_bytes {
+            return Err(protocol_error("omp RPC line exceeds the 1 MiB limit"));
+        }
+        let value: Value = serde_json::from_str(line)
+            .map_err(|_| protocol_error("omp RPC line is not valid JSON"))?;
+        let Some(frame) = value.as_object().cloned() else {
+            return Err(protocol_error("omp RPC line is not a JSON object"));
+        };
+        if frame.get("type").and_then(Value::as_str) != Some("rpc_chunk") {
+            return Ok(vec![frame]);
+        }
+        let chunk_id = match frame.get("chunkId") {
+            Some(Value::String(id)) if !id.is_empty() => id.clone(),
+            _ => return Err(protocol_error("omp RPC chunk has no chunkId")),
+        };
+        let index = frame
+            .get("index")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| protocol_error("omp RPC chunk index is invalid"))?;
+        let count = frame
+            .get("count")
+            .and_then(Value::as_u64)
+            .filter(|count| *count > 0)
+            .ok_or_else(|| protocol_error("omp RPC chunk count is invalid"))?;
+        let byte_length = frame
+            .get("byteLength")
+            .and_then(Value::as_u64)
+            .filter(|length| *length > 0)
+            .ok_or_else(|| protocol_error("omp RPC chunk byteLength is invalid"))?;
+        if byte_length > self.max_reassembled_bytes as u64 {
+            return Err(protocol_error(
+                "omp RPC reassembled frame exceeds the 64 MiB limit",
+            ));
+        }
+        let data = frame
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| protocol_error("omp RPC chunk has no data"))?;
+        let bytes =
+            decode_base64(data).map_err(|()| protocol_error("omp RPC chunk data is not base64"))?;
+
+        if let Some(chunk) = self.pending.get_mut(&chunk_id) {
+            if chunk.count != count || chunk.byte_length != byte_length {
+                return Err(protocol_error(
+                    "omp RPC chunk metadata changed inside one frame",
+                ));
+            }
+            if index != chunk.next_index {
+                return Err(protocol_error(
+                    "omp RPC chunk indices are missing or out of order",
+                ));
+            }
+            let bytes_len = bytes.len();
+            chunk.data.push(bytes);
+            chunk.total += bytes_len;
+            chunk.next_index += 1;
+            self.pending_bytes += bytes_len;
+            let complete = chunk.next_index == chunk.count;
+            let overflow = chunk.total > self.max_reassembled_bytes
+                || chunk.total as u64 > byte_length
+                || self.pending_bytes > self.max_reassembled_bytes;
+            let total = chunk.total;
+            if overflow {
+                self.pending.remove(&chunk_id);
+                self.pending_bytes -= total;
+                return Err(protocol_error(
+                    "omp RPC reassembled frame exceeds the byte limit",
+                ));
+            }
+            if !complete {
+                return Ok(Vec::new());
+            }
+            let chunk = self
+                .pending
+                .remove(&chunk_id)
+                .expect("completed pending chunk exists");
+            self.pending_bytes -= chunk.total;
+            if chunk.total as u64 != chunk.byte_length {
+                return Err(protocol_error(
+                    "omp RPC reassembled frame has the wrong byte length",
+                ));
+            }
+            let mut complete = Vec::with_capacity(chunk.total);
+            for part in chunk.data {
+                complete.extend_from_slice(&part);
+            }
+            return Ok(vec![finalize_frame(complete)?]);
+        }
+
+        if index != 0 {
+            return Err(protocol_error("omp RPC chunk does not start at index 0"));
+        }
+        if self.pending.len() >= self.max_pending_chunks {
+            return Err(protocol_error("too many pending omp RPC frames"));
+        }
+        let bytes_len = bytes.len();
+        if bytes_len > self.max_reassembled_bytes
+            || self.pending_bytes + bytes_len > self.max_reassembled_bytes
+            || bytes_len as u64 > byte_length
+        {
+            return Err(protocol_error(
+                "omp RPC reassembled frame exceeds the byte limit",
+            ));
+        }
+        if count == 1 {
+            if bytes_len as u64 != byte_length {
+                return Err(protocol_error(
+                    "omp RPC reassembled frame has the wrong byte length",
+                ));
+            }
+            return Ok(vec![finalize_frame(bytes)?]);
+        }
+        self.pending_bytes += bytes_len;
+        self.pending.insert(
+            chunk_id,
+            PendingChunk {
+                count,
+                byte_length,
+                next_index: 1,
+                data: vec![bytes],
+                total: bytes_len,
+            },
+        );
+        Ok(Vec::new())
+    }
+}
+
+fn finalize_frame(bytes: Vec<u8>) -> Result<Map<String, Value>, Refused> {
+    let text = String::from_utf8(bytes)
+        .map_err(|_| protocol_error("omp RPC reassembled frame is not UTF-8"))?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|_| protocol_error("omp RPC reassembled frame is not valid JSON"))?;
+    value
+        .as_object()
+        .cloned()
+        .ok_or_else(|| protocol_error("omp RPC reassembled frame is not a JSON object"))
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
+    let mut values = Vec::with_capacity(input.len());
+    let mut padding = 0usize;
+    let mut seen_padding = false;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => {
+                seen_padding = true;
+                padding += 1;
+                if padding > 2 {
+                    return Err(());
+                }
+                continue;
+            }
+            _ => return Err(()),
+        };
+        if seen_padding {
+            return Err(());
+        }
+        values.push(value);
+    }
+    if values.len() % 4 == 1 {
+        return Err(());
+    }
+    if padding > 0 && ((values.len() + padding) % 4 != 0 || padding != (4 - values.len() % 4) % 4) {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(values.len() * 3 / 4);
+    let mut chunks = values.chunks_exact(4);
+    for chunk in &mut chunks {
+        out.push((chunk[0] << 2) | (chunk[1] >> 4));
+        out.push((chunk[1] << 4) | (chunk[2] >> 2));
+        out.push((chunk[2] << 6) | chunk[3]);
+    }
+    match chunks.remainder() {
+        [] => {}
+        [first, second] => {
+            out.push((first << 2) | (second >> 4));
+        }
+        [first, second, third] => {
+            out.push((first << 2) | (second >> 4));
+            out.push((second << 4) | (third >> 2));
+        }
+        _ => return Err(()),
+    }
+    Ok(out)
+}
+
+async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, ()> {
+    let mut line = Vec::new();
+    loop {
+        let buffer = reader.fill_buf().await.map_err(|_| ())?;
+        if buffer.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            return Err(());
+        }
+        if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+            line.extend_from_slice(&buffer[..position]);
+            reader.consume(position + 1);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            if line.len() > MAX_LINE_BYTES {
+                return Err(());
+            }
+            return Ok(Some(line));
+        }
+        let available = buffer.len();
+        if line.len() + available > MAX_LINE_BYTES {
+            return Err(());
+        }
+        line.extend_from_slice(buffer);
+        reader.consume(available);
+    }
+}
+
+async fn read_frames(stdout: ChildStdout, sender: mpsc::Sender<FrameEvent>) {
+    let mut reader = BufReader::new(stdout);
+    let mut assembler = FrameAssembler::default();
+    loop {
+        match read_line_limited(&mut reader).await {
+            Ok(None) => {
+                let _ = sender.send(FrameEvent::Closed).await;
+                break;
+            }
+            Ok(Some(line)) => {
+                if line.is_empty() {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&line) else {
+                    let _ = sender.send(FrameEvent::Fatal(Refusal::ProtocolError)).await;
+                    break;
+                };
+                match assembler.push_line(text) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            if sender.send(FrameEvent::Frame(frame)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = sender.send(FrameEvent::Fatal(error.code)).await;
+                        break;
+                    }
+                }
+            }
+            Err(()) => {
+                let _ = sender.send(FrameEvent::Fatal(Refusal::ProtocolError)).await;
+                break;
+            }
+        }
+    }
+}
+
+struct Process {
+    stdin: Option<ChildStdin>,
+    tree: Option<ProcessTree>,
+    frames: mpsc::Receiver<FrameEvent>,
+    reader: JoinHandle<()>,
+    next_id: u64,
+    ready: bool,
+    inbox_failure: Option<Refusal>,
+    matched_assistant: bool,
+    consent: Destination,
+}
+
+impl Process {
+    fn next_id(&mut self, prefix: &str) -> String {
+        self.next_id += 1;
+        format!("{prefix}-{}", self.next_id)
+    }
+
+    fn observe(
+        &mut self,
+        frame: &Map<String, Value>,
+        consent: &Destination,
+    ) -> Result<(), Refused> {
+        match frame.get("type").and_then(Value::as_str) {
+            Some("retry_fallback_applied") => {
+                self.inbox_failure = Some(Refusal::ProtocolError);
+                Err(protocol_error("omp RPC used a fallback"))
+            }
+            Some("message_end") => {
+                let Some(message) = frame.get("message").and_then(Value::as_object) else {
+                    return Ok(());
+                };
+                if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                    return Ok(());
+                }
+                let provider = message.get("provider").and_then(Value::as_str);
+                let model = message.get("model").and_then(Value::as_str);
+                if provider != Some(consent.provider.as_str())
+                    || model != Some(consent.model_id.as_str())
+                {
+                    self.inbox_failure = Some(Refusal::ProtocolError);
+                    return Err(protocol_error(
+                        "omp assistant identity differs from the consent",
+                    ));
+                }
+                if let Some(upstream) = message.get("upstreamProvider") {
+                    if upstream.as_str() != Some(consent.provider.as_str()) {
+                        self.inbox_failure = Some(Refusal::UpstreamChanged);
+                        return Err(refused(
+                            Refusal::UpstreamChanged,
+                            "omp upstream provider differs from the consent",
+                        ));
+                    }
+                }
+                if let Some(upstream) = message.get("upstreamModel") {
+                    if upstream.as_str() != Some(consent.model_id.as_str()) {
+                        self.inbox_failure = Some(Refusal::UpstreamChanged);
+                        return Err(refused(
+                            Refusal::UpstreamChanged,
+                            "omp upstream model differs from the consent",
+                        ));
+                    }
+                }
+                self.matched_assistant = true;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn next_frame(
+        &mut self,
+        deadline: Instant,
+        cancel_requested: &AtomicBool,
+        cancel_notify: &Notify,
+        consent: &Destination,
+    ) -> Result<Map<String, Value>, Refused> {
+        loop {
+            if let Some(code) = self.inbox_failure {
+                return Err(Refused::from(code));
+            }
+            if cancel_requested.load(Ordering::Acquire) {
+                return Err(Refused::from(Refusal::Cancelled));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let sleep = tokio::time::sleep(remaining);
+            tokio::pin!(sleep);
+            let event = tokio::select! {
+                biased;
+                _ = cancel_notify.notified() => {
+                    if cancel_requested.load(Ordering::Acquire) {
+                        return Err(Refused::from(Refusal::Cancelled));
+                    }
+                    continue;
+                }
+                _ = &mut sleep => {
+                    if cancel_requested.load(Ordering::Acquire) {
+                        return Err(Refused::from(Refusal::Cancelled));
+                    }
+                    return Err(Refused::from(Refusal::Timeout));
+                }
+                event = self.frames.recv() => event,
+            };
+            let frame = match event {
+                Some(FrameEvent::Frame(frame)) => frame,
+                Some(FrameEvent::Fatal(code)) => return Err(Refused::from(code)),
+                Some(FrameEvent::Closed) | None => {
+                    if let Some(code) = self.inbox_failure {
+                        return Err(Refused::from(code));
+                    }
+                    return Err(protocol_error("omp RPC process closed its stdout"));
+                }
+            };
+            self.observe(&frame, consent)?;
+            match frame.get("type").and_then(Value::as_str) {
+                Some("response") | Some("prompt_result") | Some("ready") => return Ok(frame),
+                _ => continue,
+            }
+        }
+    }
+}
+
+async fn write_line(stdin: &mut Option<ChildStdin>, line: &str) -> Result<(), Refused> {
+    let Some(stdin) = stdin.as_mut() else {
+        return Err(protocol_error("omp RPC stdin is closed"));
+    };
+    stdin
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|_| protocol_error("omp RPC write failed"))?;
+    stdin
+        .write_all(b"\n")
+        .await
+        .map_err(|_| protocol_error("omp RPC write failed"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|_| protocol_error("omp RPC write failed"))?;
+    Ok(())
+}
+
+async fn request(
+    process: &mut Process,
+    prefix: &str,
+    command_type: &str,
+    extra: Map<String, Value>,
+    budget: Duration,
+    cancel_requested: &AtomicBool,
+    cancel_notify: &Notify,
+    consent: &Destination,
+) -> Result<Value, Refused> {
+    let id = process.next_id(prefix);
+    let mut fields = Map::new();
+    fields.insert("id".to_owned(), Value::String(id.clone()));
+    fields.insert("type".to_owned(), Value::String(command_type.to_owned()));
+    for (key, value) in extra {
+        fields.insert(key, value);
+    }
+    let line = serde_json::to_string(&Value::Object(fields))
+        .map_err(|_| protocol_error("omp RPC request cannot be serialized"))?;
+    write_line(&mut process.stdin, &line).await?;
+    let frame = process
+        .next_frame(
+            Instant::now() + budget,
+            cancel_requested,
+            cancel_notify,
+            consent,
+        )
+        .await?;
+    if frame.get("type").and_then(Value::as_str) != Some("response") {
+        return Err(protocol_error("omp RPC returned an unexpected reply"));
+    }
+    if frame.get("id").and_then(Value::as_str) != Some(id.as_str()) {
+        return Err(protocol_error("omp RPC response id does not match"));
+    }
+    if frame.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err(protocol_error("omp RPC command was not successful"));
+    }
+    Ok(frame.get("data").cloned().unwrap_or(Value::Null))
+}
+
+async fn handshake(
+    process: &mut Process,
+    timeouts: Timeouts,
+    cancel_requested: &AtomicBool,
+    cancel_notify: &Notify,
+    consent: &Destination,
+) -> Result<(), Refused> {
+    let ready_deadline = Instant::now() + timeouts.ready;
+    let frame = process
+        .next_frame(ready_deadline, cancel_requested, cancel_notify, consent)
+        .await?;
+    if frame.get("type").and_then(Value::as_str) != Some("ready") {
+        return Err(protocol_error("omp RPC did not start with a ready frame"));
+    }
+    if let Some(supported) = frame.get("supportedProtocolVersions") {
+        let Some(versions) = supported.as_array() else {
+            return Err(protocol_error(
+                "omp RPC supportedProtocolVersions is invalid",
+            ));
+        };
+        if !versions.iter().any(|version| version.as_u64() == Some(2)) {
+            return Err(protocol_error("omp RPC does not support protocol 2"));
+        }
+    }
+    let mut extra = Map::new();
+    extra.insert("protocolVersion".to_owned(), Value::from(2));
+    request(
+        process,
+        "protocol",
+        "negotiate_protocol",
+        extra,
+        timeouts.command,
+        cancel_requested,
+        cancel_notify,
+        consent,
+    )
+    .await?;
+    Ok(())
+}
+
+fn reject_enabled(data: &Value) -> Result<(), Refused> {
+    if let Some(object) = data.as_object() {
+        if let Some(enabled) = object.get("enabled") {
+            if enabled != &Value::Bool(false) {
+                return Err(protocol_error("omp session control was not disabled"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_prelude(
+    process: &mut Process,
+    timeouts: Timeouts,
+    cancel_requested: &AtomicBool,
+    cancel_notify: &Notify,
+    consent: &Destination,
+) -> Result<Attestation, Refused> {
+    let mut fast = Map::new();
+    fast.insert("enabled".to_owned(), Value::Bool(false));
+    let response = request(
+        process,
+        "fast",
+        "set_fast_mode",
+        fast,
+        timeouts.command,
+        cancel_requested,
+        cancel_notify,
+        consent,
+    )
+    .await?;
+    reject_enabled(&response)?;
+    let mut compact = Map::new();
+    compact.insert("enabled".to_owned(), Value::Bool(false));
+    let response = request(
+        process,
+        "compact",
+        "set_auto_compaction",
+        compact,
+        timeouts.command,
+        cancel_requested,
+        cancel_notify,
+        consent,
+    )
+    .await?;
+    reject_enabled(&response)?;
+    request(
+        process,
+        "clear",
+        "clear_context",
+        Map::new(),
+        timeouts.command,
+        cancel_requested,
+        cancel_notify,
+        consent,
+    )
+    .await?;
+    let state = request(
+        process,
+        "state",
+        "get_state",
+        Map::new(),
+        timeouts.command,
+        cancel_requested,
+        cancel_notify,
+        consent,
+    )
+    .await?;
+    let models = request(
+        process,
+        "models",
+        "get_available_models",
+        Map::new(),
+        timeouts.command,
+        cancel_requested,
+        cancel_notify,
+        consent,
+    )
+    .await?;
+    pure_omp::check_prelude(&state, &models, consent)
+}
+
+async fn send_prompt(
+    process: &mut Process,
+    message: String,
+    timeouts: Timeouts,
+    cancel_requested: &AtomicBool,
+    cancel_notify: &Notify,
+    consent: &Destination,
+    sink: &dyn FrameSink,
+) -> Result<TurnOutcome, Refused> {
+    process.matched_assistant = false;
+    let wire_id = process.next_id("wire");
+    let mut fields = Map::new();
+    fields.insert("id".to_owned(), Value::String(wire_id.clone()));
+    fields.insert("type".to_owned(), Value::String("prompt".to_owned()));
+    fields.insert("message".to_owned(), Value::String(message));
+    let line = serde_json::to_string(&Value::Object(fields))
+        .map_err(|_| protocol_error("omp RPC prompt cannot be serialized"))?;
+    if line.contains('@') {
+        return Err(Refused::from(Refusal::InvalidInput));
+    }
+    write_line(&mut process.stdin, &line).await?;
+    let response = process
+        .next_frame(
+            Instant::now() + timeouts.command,
+            cancel_requested,
+            cancel_notify,
+            consent,
+        )
+        .await?;
+    if response.get("type").and_then(Value::as_str) != Some("response") {
+        return Err(protocol_error(
+            "omp RPC prompt returned an unexpected reply",
+        ));
+    }
+    if response.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
+        return Err(protocol_error("omp RPC prompt response id does not match"));
+    }
+    if response.get("success").and_then(Value::as_bool) != Some(true) {
+        return Err(protocol_error("omp RPC prompt was not successful"));
+    }
+    if response
+        .get("data")
+        .and_then(Value::as_object)
+        .and_then(|data| data.get("agentInvoked"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return Err(protocol_error("omp RPC prompt did not invoke the agent"));
+    }
+    let result = process
+        .next_frame(
+            Instant::now() + timeouts.result,
+            cancel_requested,
+            cancel_notify,
+            consent,
+        )
+        .await?;
+    if result.get("type").and_then(Value::as_str) != Some("prompt_result") {
+        return Err(protocol_error("omp RPC prompt result is missing"));
+    }
+    if result.get("id").and_then(Value::as_str) != Some(wire_id.as_str()) {
+        return Err(protocol_error("omp RPC prompt result id does not match"));
+    }
+    if result.get("status").and_then(Value::as_str) != Some("completed") {
+        return Err(protocol_error("omp RPC prompt did not complete"));
+    }
+    if result.get("sessionSettled").and_then(Value::as_bool) != Some(true) {
+        return Err(protocol_error("omp RPC session did not settle"));
+    }
+    if !process.matched_assistant {
+        return Err(protocol_error("omp RPC assistant identity is missing"));
+    }
+    let text_data = request(
+        process,
+        "text",
+        "get_last_assistant_text",
+        Map::new(),
+        timeouts.command,
+        cancel_requested,
+        cancel_notify,
+        consent,
+    )
+    .await?;
+    let text = text_data
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol_error("omp RPC assistant text is missing"))?;
+    sink.push(TurnFrame::Text {
+        delta: text.to_owned(),
+    })?;
+    Ok(TurnOutcome {
+        stop: StopReason::EndTurn,
+        usage: None,
+    })
+}
+
+fn render_overlay(consent: &Destination) -> String {
+    let quoted = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+    let pinned = format!("{}/{}", consent.provider, consent.model_id);
+    [
+        "enabledModels:".to_owned(),
+        format!("  - {}", quoted(&pinned)),
+        "retry:".to_owned(),
+        "  modelFallback: false".to_owned(),
+        "  fallbackOn: any".to_owned(),
+        "providers:".to_owned(),
+        format!("  {}:", quoted(&consent.provider)),
+        "    serverSideFallback: false".to_owned(),
+        format!("    api: {}", quoted(&consent.api)),
+        format!("    baseUrl: {}", quoted(&consent.base_url)),
+        format!("    model: {}", quoted(&consent.model_id)),
+        "advisor:".to_owned(),
+        "  enabled: false".to_owned(),
+        "magicKeywords:".to_owned(),
+        "  enabled: false".to_owned(),
+        "models:".to_owned(),
+        "  offline: true".to_owned(),
+        "  noJudge: true".to_owned(),
+        "  noSpotlight: true".to_owned(),
+        "update:".to_owned(),
+        "  auto: false".to_owned(),
+        "telemetry:".to_owned(),
+        "  otlpExportEnabled: false".to_owned(),
+        String::new(),
+    ]
+    .join("\n")
+}
+
+fn ensure_reclaimed(proof: ReclaimProof) -> Result<(), Refused> {
+    match (&proof.tree_exit, &proof.cleanup) {
+        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
+        (TreeExit::Alive { .. }, _) => Err(Refused::from(Refusal::DescendantsAlive)),
+        _ => Err(Refused::from(Refusal::ReclaimUnverified)),
+    }
+}
+
+async fn reclaim_process(
+    mut process: Process,
+    reason: ReclaimReason,
+    abort: AbortObservation,
+) -> ReclaimProof {
+    drop(process.stdin.take());
+    process.reader.abort();
+    let Some(tree) = process.tree.take() else {
+        return ReclaimProof {
+            pgid: None,
+            reason,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort,
+            cleanup: Cleanup::Failed {
+                detail: "omp process tree was already released".to_owned(),
+            },
+        };
+    };
+    tree.reclaim(ReclaimRequest {
+        reason,
+        abort,
+        budget: RECLAIM_BUDGET,
+    })
+    .await
+}
+
+fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
+    match error.code {
+        Refusal::Cancelled => ReclaimReason::Cancelled,
+        Refusal::Timeout => ReclaimReason::Timeout,
+        _ => ReclaimReason::Shutdown,
+    }
+}
+
+/// A live supervised `omp --mode rpc` session.
+pub struct OmpRpcSession {
+    handle: SessionHandle,
+    capabilities: Capabilities,
+    timeouts: Timeouts,
+    runtime: RuntimeHandle,
+    registry: RuntimeRegistry,
+    cwd: PathBuf,
+    closed: AtomicBool,
+    active: AtomicBool,
+    cancel_requested: AtomicBool,
+    cancel_notify: Arc<Notify>,
+    turning: AsyncMutex<()>,
+    process: AsyncMutex<Option<Process>>,
+    close_proof: AsyncMutex<Option<ReclaimProof>>,
+}
+
+impl OmpRpcSession {
+    /// Returns the last reclaim proof once the process tree was reclaimed.
+    pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
+        self.close_proof.lock().await.clone()
+    }
+
+    async fn create_process(&self, consent: &Destination) -> Result<Process, Refused> {
+        self.registry.revalidate(&self.runtime)?;
+        let verified = self.registry.resolve(&self.runtime)?;
+        let env_file = self.cwd.join(".env");
+        let overlay_file = self.cwd.join("overlay.yml");
+        fs::write(&env_file, "NULL_PROMPT=true\n").map_err(|_| {
+            refused(
+                Refusal::SpawnFailed,
+                "omp RPC run directory cannot be prepared",
+            )
+        })?;
+        let overlay = render_overlay(consent);
+        fs::write(&overlay_file, overlay)
+            .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC overlay cannot be written"))?;
+        let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
+        let pinned_model = format!("{}/{}", consent.provider, consent.model_id);
+        let overlay_arg = overlay_path.to_string_lossy().into_owned();
+        let raw_args = [
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--no-tools",
+            "--no-context-files",
+            "--no-rules",
+            "--no-skills",
+            "--no-extensions",
+            "--no-lsp",
+            "--no-pty",
+            "--no-judge",
+            "--no-spotlight",
+            "--no-title",
+            "--no-ui",
+            "--thinking",
+            "off",
+            "--model",
+            pinned_model.as_str(),
+            "--config",
+            overlay_arg.as_str(),
+            "--system-prompt",
+            "",
+            "--append-system-prompt",
+            "",
+            "--offline",
+        ];
+        let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
+
+        let mut env: Vec<(String, OsString)> = Vec::new();
+        for name in ENV_ALLOWLIST {
+            if let Some(value) = std::env::var_os(name) {
+                env.push(((*name).to_owned(), value));
+            }
+        }
+        env.push(("HOME".to_owned(), self.cwd.as_os_str().to_owned()));
+
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: verified.canonical.as_path(),
+                args: &args,
+                cwd: &self.cwd,
+                env: &env,
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Piped,
+            })
+            .await
+            .map_err(|error| Refused {
+                code: Refusal::SpawnFailed,
+                message: "omp RPC process failed to start".to_owned(),
+                source: Some(Box::new(error)),
+            })?;
+        let (tree, stdio) = spawned.into_parts();
+        let (sender, frames) = mpsc::channel(64);
+        let reader = tokio::spawn(read_frames(stdio.stdout, sender));
+        Ok(Process {
+            stdin: Some(stdio.stdin),
+            tree: Some(tree),
+            frames,
+            reader,
+            next_id: 0,
+            ready: false,
+            inbox_failure: None,
+            matched_assistant: false,
+            consent: consent.clone(),
+        })
+    }
+
+    async fn run_turn(
+        &self,
+        pure: PureReasoning,
+        sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        let message = pure_omp::encode_prompt(&pure)?;
+        let mut guard = self.process.lock().await;
+        if guard.is_none() {
+            let process = self.create_process(&pure.destination).await?;
+            *guard = Some(process);
+        }
+        let process = guard.as_mut().expect("process exists");
+        if !process.ready {
+            handshake(
+                process,
+                self.timeouts,
+                &self.cancel_requested,
+                &self.cancel_notify,
+                &pure.destination,
+            )
+            .await?;
+            process.ready = true;
+        }
+        run_prelude(
+            process,
+            self.timeouts,
+            &self.cancel_requested,
+            &self.cancel_notify,
+            &pure.destination,
+        )
+        .await?;
+        send_prompt(
+            process,
+            message,
+            self.timeouts,
+            &self.cancel_requested,
+            &self.cancel_notify,
+            &pure.destination,
+            sink,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl Session for OmpRpcSession {
+    fn id(&self) -> SessionHandle {
+        self.handle.clone()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let mut guard = self.process.lock().await;
+        let Some(process) = guard.as_mut() else {
+            return Err(refused(
+                Refusal::ConsentMissing,
+                "omp RPC attestation requires a consent-bound process",
+            ));
+        };
+        let consent = process.consent.clone();
+        let result = run_prelude(
+            process,
+            self.timeouts,
+            &self.cancel_requested,
+            &self.cancel_notify,
+            &consent,
+        )
+        .await;
+        drop(guard);
+        match result {
+            Ok(attestation) => Ok(attestation),
+            Err(error) => {
+                if let Some(process) = self.process.lock().await.take() {
+                    let proof = reclaim_process(
+                        process,
+                        reclaim_reason_for(&error),
+                        AbortObservation::NotRequested,
+                    )
+                    .await;
+                    *self.close_proof.lock().await = Some(proof);
+                }
+                self.closed.store(true, Ordering::Release);
+                Err(error)
+            }
+        }
+    }
+
+    async fn turn(
+        &self,
+        request: TurnRequest,
+        sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        let TurnRequest::PureReasoning(pure) = request else {
+            return Err(Refused::from(Refusal::Unsupported));
+        };
+        if pure.destination.has_blank_field() {
+            return Err(Refused::from(Refusal::ConsentMissing));
+        }
+        self.cancel_requested.store(false, Ordering::Release);
+        self.active.store(true, Ordering::Release);
+        let result = self.run_turn(pure, sink).await;
+        self.active.store(false, Ordering::Release);
+        self.cancel_requested.store(false, Ordering::Release);
+        let error = match result {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => error,
+        };
+        let process = self.process.lock().await.take();
+        let Some(process) = process else {
+            return Err(error);
+        };
+        let closed = self.closed.load(Ordering::Acquire);
+        let reason = if closed {
+            ReclaimReason::Shutdown
+        } else {
+            reclaim_reason_for(&error)
+        };
+        let abort = if error.code == Refusal::Cancelled || closed {
+            AbortObservation::Requested
+        } else {
+            AbortObservation::NotRequested
+        };
+        let proof = reclaim_process(process, reason, abort).await;
+        *self.close_proof.lock().await = Some(proof.clone());
+        self.closed.store(true, Ordering::Release);
+        ensure_reclaimed(proof)?;
+        Err(error)
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refused::from(Refusal::HandleClosed));
+        }
+        if !self.active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.cancel_requested.store(true, Ordering::Release);
+        self.cancel_notify.notify_one();
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
+        self.closed.store(true, Ordering::Release);
+        self.cancel_requested.store(true, Ordering::Release);
+        self.cancel_notify.notify_one();
+        let _turning = tokio::time::timeout(Duration::from_secs(5), self.turning.lock())
+            .await
+            .map_err(|_| Refused::from(Refusal::Timeout))?;
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
+        let process = self.process.lock().await.take();
+        let (proof, had_process) = match process {
+            Some(process) => (
+                reclaim_process(
+                    process,
+                    ReclaimReason::Shutdown,
+                    AbortObservation::NotRequested,
+                )
+                .await,
+                true,
+            ),
+            None => (
+                ReclaimProof {
+                    pgid: None,
+                    reason: ReclaimReason::Shutdown,
+                    leader_exit: LeaderExit::NotObserved,
+                    tree_exit: TreeExit::Gone,
+                    abort: AbortObservation::NotRequested,
+                    cleanup: Cleanup::Skipped,
+                },
+                false,
+            ),
+        };
+        *self.close_proof.lock().await = Some(proof.clone());
+        if had_process {
+            ensure_reclaimed(proof.clone())?;
+        }
+        Ok(proof)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FrameAssembler, MAX_LINE_BYTES, MAX_PENDING_CHUNKS, MAX_REASSEMBLED_BYTES, decode_base64,
+    };
+    use serde_json::json;
+
+    fn encode_base64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            out.push(ALPHABET[(b0 >> 2) as usize] as char);
+            out.push(ALPHABET[(((b0 & 0b11) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(ALPHABET[(((b1 & 0b1111) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(ALPHABET[(b2 & 0b111111) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn chunk(id: &str, index: usize, count: usize, byte_length: usize, text: &str) -> String {
+        json!({
+            "type": "rpc_chunk",
+            "chunkId": id,
+            "index": index,
+            "count": count,
+            "byteLength": byte_length,
+            "data": encode_base64(text.as_bytes()),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn framing_bounds_are_the_pinned_limits() {
+        assert_eq!(MAX_LINE_BYTES, 1024 * 1024);
+        assert_eq!(MAX_REASSEMBLED_BYTES, 64 * 1024 * 1024);
+        assert_eq!(MAX_PENDING_CHUNKS, 64);
+    }
+
+    #[test]
+    fn reassembles_chunks_and_rejects_gaps_and_conflicts() {
+        let text =
+            json!({"type": "response", "id": "c", "success": true, "data": {"text": "记忆@\\\""}})
+                .to_string();
+        let split = text.len() / 2;
+        let mut assembler = FrameAssembler::default();
+        assert!(
+            assembler
+                .push_line(&chunk("c1", 0, 2, text.len(), &text[..split]))
+                .unwrap()
+                .is_empty()
+        );
+        let frames = assembler
+            .push_line(&chunk("c1", 1, 2, text.len(), &text[split..]))
+            .expect("reassembled");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["id"], json!("c"));
+
+        let mut assembler = FrameAssembler::default();
+        assert!(assembler.push_line(&chunk("gap", 1, 2, 4, "x")).is_err());
+        assert!(
+            assembler
+                .push_line(&chunk("dup", 0, 2, 4, "x"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(assembler.push_line(&chunk("dup", 0, 2, 4, "y")).is_err());
+    }
+
+    #[test]
+    fn custom_limits_refuse_line_reassembly_and_pending_overflows() {
+        let mut small = FrameAssembler {
+            max_line_bytes: 4,
+            max_reassembled_bytes: 2,
+            max_pending_chunks: 1,
+            pending: Default::default(),
+            pending_bytes: 0,
+        };
+        assert!(small.push_line("12345").is_err());
+
+        let mut reassembly = FrameAssembler {
+            max_line_bytes: 1024,
+            max_reassembled_bytes: 4,
+            max_pending_chunks: 64,
+            pending: Default::default(),
+            pending_bytes: 0,
+        };
+        assert!(
+            reassembly
+                .push_line(&chunk("big", 0, 1, 5, "hello"))
+                .is_err()
+        );
+
+        let mut pending = FrameAssembler {
+            max_line_bytes: 1024,
+            max_reassembled_bytes: 64,
+            max_pending_chunks: 1,
+            pending: Default::default(),
+            pending_bytes: 0,
+        };
+        assert!(
+            pending
+                .push_line(&chunk("a", 0, 2, 2, "{"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(pending.push_line(&chunk("b", 0, 2, 2, "{")).is_err());
+        let frames = pending
+            .push_line(&chunk("a", 1, 2, 2, "}"))
+            .expect("completes");
+        assert_eq!(frames, vec![serde_json::Map::new()]);
+    }
+
+    #[test]
+    fn base64_decoder_handles_padding_and_rejects_malformed() {
+        assert_eq!(decode_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_base64("YQ==").unwrap(), b"a");
+        assert_eq!(decode_base64("YWI=").unwrap(), b"ab");
+        assert_eq!(decode_base64("YWJj").unwrap(), b"abc");
+        assert!(decode_base64("A").is_err());
+        assert!(decode_base64("****").is_err());
+        assert!(decode_base64("AA=A").is_err());
+    }
+}

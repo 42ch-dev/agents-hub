@@ -18,7 +18,11 @@ pub use providers::dsh::DshTimeouts;
 #[cfg(feature = "dsh")]
 pub use providers::dsh::{DshDriver, DshSession};
 #[cfg(feature = "codex")]
+#[path = "shared/codex.rs"]
 mod shared;
+#[cfg(any(feature = "claude", feature = "dsh", feature = "omp-rpc"))]
+#[path = "shared/drivers.rs"]
+mod drivers;
 #[cfg(any(feature = "claude", feature = "dsh", feature = "omp-rpc"))]
 #[path = "shared/lifecycle.rs"]
 mod lifecycle;
