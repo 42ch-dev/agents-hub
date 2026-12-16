@@ -1,0 +1,33 @@
+[package]
+name = "agents-hub-conformance"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+agents-hub-core = { path = "../agents-hub-core" }
+agents-hub-acp = { path = "../agents-hub-acp", optional = true, default-features = false }
+agents-hub-native = { path = "../agents-hub-native", optional = true, default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
+
+[features]
+default = ["acp", "codex"]
+acp = ["dep:agents-hub-acp"]
+codex = ["dep:agents-hub-native", "agents-hub-native/codex"]
+# Reserved driver fixtures stay disabled until their feature-gated driver crates land.
+claude = []
+dsh = []
+omp-rpc = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[[bin]]
+name = "agents-hub-conformance"
+path = "src/bin/agents-hub-conformance/main.rs"
