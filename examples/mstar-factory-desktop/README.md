@@ -10,18 +10,19 @@ nsh check
 nsh test --release
 ```
 
-The app pins `agents-hub-nshm` by path with the `acp`, `codex` and `fixture` features.
+The app pins `agents-hub-nshm` by path with the `acp`, `codex`, `fixture` and `omp-rpc` features.
 
 ## Contract
 
-`openForemanHub()` discovers opaque runtime handles. `runForemanTurn()` probes the runtime, opens an `agentic` session with the caller's permission callback, runs one turn, closes the session and returns the kernel's `ReclaimProofView`. Both `allowOnce` and `denyAll` are injectable; no permission decision is hardcoded in the driver.
+`openForemanHub()` discovers opaque runtime handles. `runForemanTurn()` probes the runtime, opens an `agentic` session, runs one turn, closes the session and returns the kernel's `ReclaimProofView`. A permission callback is optional: scripted sessions exercise `allowOnce` and `denyAll`; real-driver callbacks fail closed with `UNSUPPORTED` because `nsh-core` 0.9 has no public engine-thread scheduler for non-Send callbacks. No-policy real sessions explicitly use the kernel `DenyAll` policy.
 
-`injectMcp()` is the MCP injection placeholder. Both real drivers declare `mcp_injection=false`, so it refuses `UNSUPPORTED`. The current NSHM `ContractView` has no MCP request field, so no unsupported request is smuggled into `openSession`.
+`injectMcp()` checks the runtime capability and refuses `UNSUPPORTED`. The current NSHM `ContractView` has no MCP request field, so no unsupported request is smuggled into `openSession`.
 
 The tests cover:
 
-- scripted `permission` plans allowing and denying the turn, including all reclaim proof fields and opacity;
-- discovered real runtimes declaring MCP injection false and refusing PureReasoning and non-scripted JS policy callbacks with `UNSUPPORTED`;
-- handshake-only probes of up to two discovered real runtimes, logging the observed result or refusal.
+- scripted allow/deny permission decisions, turn errors and all reclaim proof fields;
+- discovered real runtimes reporting MCP injection false and refusing unsupported contracts;
+- an installed Codex runtime completing its real probe, opening and closing an AgenticSession without sending a model prompt, with a real `ReclaimProof` and zero survivors;
+- `SKIPPED_NO_RUNTIME` when no installed Codex runtime is discovered.
 
-Discovery in the TS test process discovers installed host runtimes, not the Rust driver crates' process fixtures. The deterministic allow/deny and proof path therefore uses the in-process scripted fixture. No live provider, credential or model call is made.
+No live provider, credential or model call is made. The real Codex test stops after probe/session close; the scripted fixture supplies the turn-completion path.
