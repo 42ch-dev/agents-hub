@@ -923,12 +923,15 @@ impl FrameSink for JsFrameSink {
     }
 
     fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
-        let TurnFrame::Text { .. } = frame else {
-            return Ok(());
-        };
-        self.sender
-            .send(frame)
-            .map_err(|_| Refusal::Cancelled.into())
+        let frame = self
+            .mapper
+            .lock()
+            .expect("event mapper poisoned")
+            .map(frame);
+        self.sender.try_send(frame).map_err(|error| match error {
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => Refusal::Cancelled.into(),
+            tokio::sync::mpsc::error::TrySendError::Full(_) => Refusal::Timeout.into(),
+        })
     }
 }
 
@@ -1593,6 +1596,44 @@ mod fixture {
                 .expect("fixture plan")
                 .clone()
                 .ok_or(Refusal::Internal)?;
+            if matches!(plan, Plan::StructuredEvents) {
+                for frame in [
+                    TurnFrame::Thought {
+                        delta: "reason".to_owned(),
+                    },
+                    TurnFrame::Status {
+                        message: "running".to_owned(),
+                    },
+                    TurnFrame::ToolCall {
+                        id: "call-1".to_owned(),
+                        name: "read".to_owned(),
+                        input: json!({"nested": {"password": "canary-password", "api_key": "canary-key", "keep": "yes"}}),
+                    },
+                    TurnFrame::ToolCallUpdate {
+                        id: "call-1".to_owned(),
+                        output: "done".to_owned(),
+                    },
+                    TurnFrame::Text {
+                        delta: "answer".to_owned(),
+                    },
+                    TurnFrame::ToolCallUpdate {
+                        id: "unknown".to_owned(),
+                        output: "stale".to_owned(),
+                    },
+                    TurnFrame::Text {
+                        delta: "/Users/canary/private".to_owned(),
+                    },
+                    TurnFrame::Status {
+                        message: "arbitrary driver status".to_owned(),
+                    },
+                ] {
+                    sink.push(frame)?;
+                }
+                return Ok(TurnOutcome {
+                    stop: StopReason::EndTurn,
+                    usage: None,
+                });
+            }
             if matches!(plan, Plan::Hang) {
                 self.cancel.notified().await;
                 if let Some(started) = self.cancel_started.lock().expect("cancel clock").take() {
@@ -2115,14 +2156,65 @@ mod tests {
         })
         .expect("text");
         assert_eq!(
+            receiver.try_recv().expect("thought frame"),
+            FrameView::Thought {
+                seq: 1,
+                delta: "private".to_owned()
+            }
+        );
+        assert!(matches!(
+            receiver.try_recv().expect("tool call"),
+            FrameView::ToolCall { seq: 2, .. }
+        ));
+        assert!(matches!(
+            receiver.try_recv().expect("tool update"),
+            FrameView::ToolCallUpdate { seq: 3, .. }
+        ));
+        assert!(matches!(
+            receiver.try_recv().expect("status"),
+            FrameView::Status {
+                seq: 4,
+                message: StatusMessage::Failed
+            }
+        ));
+        assert_eq!(
             receiver.try_recv().expect("text frame"),
-            TurnFrame::Text {
+            FrameView::Text {
+                seq: 5,
                 delta: "visible".to_owned()
             }
         );
-        assert!(
-            receiver.try_recv().is_err(),
-            "non-text frame crossed the opaque boundary"
+    }
+
+    #[test]
+    fn sink_applies_backpressure_and_closure_refusals() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            #[cfg(feature = "fixture")]
+            permissions: None,
+        };
+        sink.push(TurnFrame::Text {
+            delta: "first".to_owned(),
+        })
+        .expect("queued");
+        assert_eq!(
+            sink.push(TurnFrame::Text {
+                delta: "second".to_owned()
+            })
+            .expect_err("full")
+            .code,
+            Refusal::Timeout
+        );
+        drop(receiver);
+        assert_eq!(
+            sink.push(TurnFrame::Text {
+                delta: "third".to_owned()
+            })
+            .expect_err("closed")
+            .code,
+            Refusal::Cancelled
         );
     }
 

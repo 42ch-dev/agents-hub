@@ -38,6 +38,55 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
 }
 
 #[test]
+fn frame_declarations_expose_only_exact_tagged_fields() {
+    let dts = declarations().declarations;
+    for kind in ["text", "thought", "tool_call", "tool_call_update", "status"] {
+        assert!(
+            dts.contains(&format!("kind: \"{kind}\"")),
+            "missing event kind {kind}:\n{dts}"
+        );
+    }
+    for field in [
+        "delta: string",
+        "id: string",
+        "name: string",
+        "input: unknown",
+        "output: string",
+    ] {
+        assert!(dts.contains(field), "missing event field {field}:\n{dts}");
+    }
+    assert!(
+        dts.contains("export type FrameView ="),
+        "missing tagged union:\n{dts}"
+    );
+    assert!(
+        dts.contains("\"starting\" | \"running\" | \"cancelling\" | \"completed\" | \"failed\""),
+        "missing fixed status vocabulary:\n{dts}"
+    );
+    let frame = dts
+        .split("export type FrameView =")
+        .nth(1)
+        .expect("FrameView declaration");
+    assert_eq!(frame.matches("seq: number;").count(), 5);
+    let union = frame
+        .split("/** Options accepted")
+        .next()
+        .expect("event union only");
+    for forbidden in [
+        "delta?:",
+        "input_preview",
+        "output_preview",
+        "message?:",
+        "arbitrary",
+    ] {
+        assert!(
+            !union.contains(forbidden),
+            "forbidden event field {forbidden}:\n{union}"
+        );
+    }
+}
+
+#[test]
 fn refusal_codes_match_the_kernel_contract() {
     let codes = agents_hub_nshm::AgentsHub::refusal_codes();
     let kernel: Vec<&str> = Refusal::ALL.iter().map(|refusal| refusal.as_str()).collect();
