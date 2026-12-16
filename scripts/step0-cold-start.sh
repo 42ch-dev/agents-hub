@@ -52,7 +52,7 @@ measure() {
   local raw="$WORK/${row}__${name}.tsv"
   local err="$WORK/${row}__${name}.err"
   if ! (cd "$WORK" && "$BIN" "$row" "$RUNS" "$WARMUP" "$bin" "$@") > "$raw" 2> "$err"; then
-    echo "FAILED\t$row\t$name\t$bin $*"
+    printf 'FAILED\t%s\t%s\t%s\n' "$row" "$name" "$bin${*:+ $*}"
     sed 's/^/  /' "$raw" "$err" >&2
     return 1
   fi
@@ -82,7 +82,7 @@ measure() {
 for name in kimi opencode agy; do
   bin="$(command -v "$name" || true)"
   if [[ -z "$bin" ]]; then
-    echo "SKIP\t$name\tnot found on PATH"
+    printf 'SKIP\t%s\tnot found on PATH\n' "$name"
     continue
   fi
   measure direct-acp "$name" "$bin" acp || FAILED=1
@@ -91,7 +91,7 @@ done
 
 codex_bin="$(command -v codex || true)"
 if [[ -z "$codex_bin" ]]; then
-  echo "SKIP\tcodex\tnot found on PATH"
+  printf 'SKIP\tcodex\tnot found on PATH\n'
 else
   measure direct-codex codex "$codex_bin" || FAILED=1
 fi

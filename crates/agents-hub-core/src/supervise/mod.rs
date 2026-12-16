@@ -44,6 +44,8 @@ pub struct ProcessTree {
     leader: Child,
     id: TreeId,
     leader_reaped: bool,
+    #[cfg(unix)]
+    observed_exit: Option<ExitStatus>,
 }
 
 /// The SDK keeps the leader while the supervisor keeps the identity.
@@ -60,7 +62,7 @@ pub struct TreeGuard {
 pub enum LeaderState {
     /// The leader is still running.
     Alive,
-    /// The leader exited and was reaped by this observation.
+    /// The leader exited; observing it does not reap it.
     Exited(ExitStatus),
     /// The leader was already reaped, so no status is available.
     AlreadyReaped,
@@ -152,6 +154,8 @@ impl SpawnedTree {
                 leader: self.leader,
                 id: self.id,
                 leader_reaped: false,
+                #[cfg(unix)]
+                observed_exit: None,
             },
             TreeStdio { stdin, stdout },
         )
@@ -169,24 +173,63 @@ impl ProcessTree {
         self.id
     }
 
-    /// Observation only: reaps the leader when it has exited. Closing stdin is never
-    /// an input to this answer.
+    /// Observes the leader without reaping it on Unix. Closing stdin is never an
+    /// input to this answer.
     ///
-    /// On Unix a driver must keep the leader unreaped until `reclaim` returns; once
-    /// reaped, its process-group id could be recycled before the ladder signals it.
+    /// The leader remains unreaped until `reclaim` finishes so its process-group id
+    /// cannot be recycled before the ladder sends group signals.
     pub fn leader(&mut self) -> LeaderState {
         if self.leader_reaped {
             return LeaderState::AlreadyReaped;
         }
-        match self.leader.try_wait() {
-            Ok(Some(status)) => {
-                self.leader_reaped = true;
-                LeaderState::Exited(status)
+        #[cfg(unix)]
+        {
+            use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+            if let Some(status) = &self.observed_exit {
+                return LeaderState::Exited(*status);
             }
-            Ok(None) => LeaderState::Alive,
-            Err(_) => {
-                self.leader_reaped = true;
-                LeaderState::AlreadyReaped
+            match waitid(
+                WaitId::Pid(Pid::from_raw(self.id.pid as i32).expect("valid spawned pid")),
+                WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT | WaitIdOptions::EXITED,
+            ) {
+                Ok(Some(status)) if status.exited() => {
+                    use std::os::unix::process::ExitStatusExt;
+
+                    let raw = status.exit_status().expect("exited status has a code") << 8;
+                    let status = ExitStatus::from_raw(raw);
+                    self.observed_exit = Some(status);
+                    LeaderState::Exited(status)
+                }
+                Ok(Some(status)) => {
+                    use std::os::unix::process::ExitStatusExt;
+
+                    let signal = status
+                        .terminating_signal()
+                        .expect("exited leader has a termination signal");
+                    let status = ExitStatus::from_raw(signal);
+                    self.observed_exit = Some(status);
+                    LeaderState::Exited(status)
+                }
+                Ok(None) => LeaderState::Alive,
+                Err(_) => {
+                    self.leader_reaped = true;
+                    LeaderState::AlreadyReaped
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match self.leader.try_wait() {
+                Ok(Some(status)) => {
+                    self.leader_reaped = true;
+                    LeaderState::Exited(status)
+                }
+                Ok(None) => LeaderState::Alive,
+                Err(_) => {
+                    self.leader_reaped = true;
+                    LeaderState::AlreadyReaped
+                }
             }
         }
     }
@@ -202,5 +245,96 @@ impl TreeGuard {
     /// Reclaims the whole process group while the SDK owns the leader handle.
     pub async fn reclaim(self, request: ReclaimRequest) -> ReclaimProof {
         reclaim::run(self.id, None, false, request).await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use super::*;
+
+    async fn reclaim_reaped_leader(script: &str) -> ReclaimProof {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leader.sh");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: path.as_path(),
+                args: &[],
+                cwd: dir.path(),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .unwrap();
+        let (mut tree, _stdio) = spawned.into_parts();
+        for _ in 0..400 {
+            if dir.path().join("ready").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(dir.path().join("ready").exists());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if tree.leader.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "leader did not exit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tree.leader_reaped = true;
+        tree.reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: ReclaimBudget {
+                term_grace: Duration::from_millis(15),
+                kill_grace: Duration::from_millis(100),
+                poll: Duration::from_millis(2),
+            },
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn already_reaped_leader_skips_group_signals_and_keeps_survivors() {
+        let proof = reclaim_reaped_leader(
+            "#!/bin/sh\ntrap '' TERM\n: > ready\n/bin/sleep 30 &\nexit 0\n",
+        )
+        .await;
+
+        assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
+        match &proof.tree_exit {
+            TreeExit::Alive { survivors } => {
+                assert_eq!(survivors.len(), 1);
+                assert_eq!(survivors[0].comm, "/bin/sleep");
+            }
+            other => panic!("survivor evidence was not retained: {other:?}"),
+        }
+        assert_eq!(proof.class(), ReclaimClass::DescendantsAlive);
+        assert!(matches!(proof.cleanup, Cleanup::Failed { .. }));
+
+        if let TreeExit::Alive { survivors } = &proof.tree_exit {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_raw(survivors[0].pid as i32).unwrap(),
+                rustix::process::Signal::KILL,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn already_reaped_leader_without_survivors_is_unverified() {
+        let proof = reclaim_reaped_leader("#!/bin/sh\n: > ready\nexit 0\n").await;
+
+        assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
+        assert_eq!(proof.tree_exit, TreeExit::Unverified);
+        assert_eq!(proof.class(), ReclaimClass::Unverified);
+        assert!(matches!(proof.cleanup, Cleanup::Failed { .. }));
     }
 }

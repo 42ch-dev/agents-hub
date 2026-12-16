@@ -406,13 +406,15 @@ fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
     assert_eq!(policy(&request), PermissionDecision::Deny);
     let session = AgenticSession::new(policy.clone(), Vec::new()).expect("empty MCP list");
     assert_eq!(
-        session.bounds,
+        *session.bounds(),
         SessionBounds {
             max_turns: 16,
             idle: Duration::from_secs(300),
             working_set: 8
         }
     );
+    assert!(session.mcp_servers().is_empty());
+    assert_eq!(session.policy()(&request), PermissionDecision::Deny);
     assert_eq!(
         AgenticSession::required_capabilities(),
         Capabilities {
@@ -432,6 +434,60 @@ fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
     assert_eq!(
         AgenticSession::new(policy, vec![server]).unwrap_err().code,
         Refusal::Unsupported,
+    );
+}
+
+#[test]
+fn agentic_session_bounds_are_configurable() {
+    let bounds = SessionBounds {
+        max_turns: 3,
+        idle: Duration::from_secs(15),
+        working_set: 2,
+    };
+    let session = AgenticSession::new(DenyAll::policy(), Vec::new())
+        .expect("empty MCP list")
+        .with_bounds(bounds);
+    assert_eq!(*session.bounds(), bounds);
+}
+
+#[test]
+#[cfg(unix)]
+fn verified_runtime_constructor_registers_through_public_ingress() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use agents_hub_core::VerifiedRuntime;
+
+    let directory = tempfile::tempdir().expect("create fixture directory");
+    let executable = directory.path().join("fixture");
+    fs::write(&executable, b"#!/bin/sh\n").expect("write fixture");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+        .expect("mark fixture executable");
+    let canonical = fs::canonicalize(&executable).expect("canonicalize fixture");
+    let registry = RuntimeRegistry::new();
+    let handle = registry.issue(
+        VerifiedRuntime::verify(
+            "fixture".into(),
+            Transport::Rpc {
+                protocol: "fixture".into(),
+                args: vec![],
+            },
+            &executable,
+            vec!["--fixture".into()],
+        )
+        .expect("verify fixture"),
+    );
+    let runtime = registry.resolve(&handle).expect("resolve issued handle");
+    assert_eq!(runtime.entry_id, "fixture");
+    assert_eq!(runtime.canonical, canonical);
+    assert_eq!(runtime.args, vec!["--fixture".to_owned()]);
+    registry
+        .revalidate(&handle)
+        .expect("unchanged fixture is trusted");
+    registry.invalidate(&handle);
+    assert_eq!(
+        registry.resolve(&handle).unwrap_err().code,
+        Refusal::UnknownRuntime
     );
 }
 

@@ -240,11 +240,11 @@ impl Default for SessionBounds {
 /// A resident multi-turn session with an injectable permission policy.
 pub struct AgenticSession {
     /// Caller policy used for every permission request.
-    pub policy: PermissionPolicy,
-    /// MCP servers requested for the session.
-    pub mcp_servers: Vec<McpServer>,
+    policy: PermissionPolicy,
+    /// MCP servers requested for the session; always empty while MCP is refused.
+    mcp_servers: Vec<McpServer>,
     /// Bounds applied to the session.
-    pub bounds: SessionBounds,
+    bounds: SessionBounds,
 }
 
 impl AgenticSession {
@@ -262,6 +262,31 @@ impl AgenticSession {
             mcp_servers,
             bounds: SessionBounds::default(),
         })
+    }
+
+    /// Replaces the resource bounds applied to the session.
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: SessionBounds) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
+    /// Returns the caller policy used for every permission request.
+    #[must_use]
+    pub fn policy(&self) -> &PermissionPolicy {
+        &self.policy
+    }
+
+    /// Returns the MCP servers requested for the session.
+    #[must_use]
+    pub fn mcp_servers(&self) -> &[McpServer] {
+        &self.mcp_servers
+    }
+
+    /// Returns the bounds applied to the session.
+    #[must_use]
+    pub const fn bounds(&self) -> &SessionBounds {
+        &self.bounds
     }
 
     /// Returns the capabilities required to prove this contract.
