@@ -800,24 +800,28 @@ impl Session {
         let mut proof = None;
         let mut cancel_error = None;
         if let Some(mut state) = pending.take() {
+            let mut consumed = false;
             if state.handle.is_finished() {
                 cancel_error = match (&mut state.handle).await {
                     Ok(result) => result.err(),
                     Err(_) => Some(Refused::from(Refusal::Internal)),
                 };
+                consumed = true;
             } else {
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
                         tokio::select! {
+                            biased;
+                            result = &mut close => {
+                                proof = Some(result);
+                                break;
+                            }
                             result = &mut state.handle => {
                                 cancel_error = match result {
                                     Ok(result) => result.err(),
                                     Err(_) => Some(Refused::from(Refusal::Internal)),
                                 };
-                                break;
-                            }
-                            result = &mut close => {
-                                proof = Some(result);
+                                consumed = true;
                                 break;
                             }
                         }
@@ -825,7 +829,14 @@ impl Session {
                 })
                 .await;
             }
-            if !state.handle.is_finished() {
+            if state.handle.is_finished() && !consumed {
+                cancel_error = match (&mut state.handle).await {
+                    Ok(result) => result.err(),
+                    Err(_) => Some(Refused::from(Refusal::Internal)),
+                };
+                consumed = true;
+            }
+            if !consumed {
                 pending = Some(state);
             }
         }
@@ -1655,7 +1666,6 @@ mod tests {
     use super::*;
     use agents_hub_core::Attestation;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use tokio::sync::Notify;
 
     struct StubSession {
         state: Arc<CancelState>,
@@ -1666,7 +1676,9 @@ mod tests {
         finished: AtomicBool,
         survivors: bool,
         cancel_error: Option<Refusal>,
-        release_cancel: Option<Arc<Notify>>,
+        release_cancel: Option<Arc<tokio::sync::Barrier>>,
+        release_close: std::sync::Mutex<Option<Arc<tokio::sync::Barrier>>>,
+        close_ready: AtomicBool,
         cancel_completed: AtomicBool,
     }
 
@@ -1695,7 +1707,7 @@ mod tests {
         async fn cancel(&self) -> Result<(), Refused> {
             self.state.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(release) = &self.state.release_cancel {
-                release.notified().await;
+                release.wait().await;
             }
             self.state.cancel_completed.store(true, Ordering::SeqCst);
             if let Some(code) = self.state.cancel_error {
@@ -1709,6 +1721,11 @@ mod tests {
 
         async fn close(&self) -> Result<ReclaimProof, Refused> {
             self.state.finished.store(true, Ordering::SeqCst);
+            self.state.close_ready.store(true, Ordering::SeqCst);
+            let release_close = self.state.release_close.lock().expect("close gate").take();
+            if let Some(release) = release_close {
+                release.wait().await;
+            }
             let (tree_exit, cleanup) = if self.state.survivors {
                 (
                     TreeExit::Alive {
@@ -1753,6 +1770,8 @@ mod tests {
             survivors: true,
             cancel_error: None,
             release_cancel: None,
+            release_close: std::sync::Mutex::new(None),
+            close_ready: AtomicBool::new(false),
             cancel_completed: AtomicBool::new(false),
         });
         let instance = test_session(state.clone());
@@ -1780,13 +1799,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cancel_observed_before_deadline_wins_over_timeout() {
-        let release = Arc::new(Notify::new());
+        let release = Arc::new(tokio::sync::Barrier::new(2));
         let state = Arc::new(CancelState {
             calls: AtomicUsize::new(0),
             finished: AtomicBool::new(true),
             survivors: false,
             cancel_error: None,
             release_cancel: Some(release.clone()),
+            release_close: std::sync::Mutex::new(None),
+            close_ready: AtomicBool::new(false),
             cancel_completed: AtomicBool::new(false),
         });
         let instance = test_session(state.clone());
@@ -1794,7 +1815,7 @@ mod tests {
         tokio::task::LocalSet::new().run_until(async {
             let cancel = tokio::task::spawn_local(async move { Session::cancel(cancel_instance).await });
             tokio::task::yield_now().await;
-            release.notify_one();
+            release.wait().await;
             cancel.await.expect("cancel task").expect("observed cancellation");
         }).await;
         assert_eq!(state.calls.load(Ordering::SeqCst), 1);
@@ -1805,20 +1826,22 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_released_after_timeout_completes_before_close() {
-        let release = Arc::new(Notify::new());
+        let release = Arc::new(tokio::sync::Barrier::new(2));
         let state = Arc::new(CancelState {
             calls: AtomicUsize::new(0),
             finished: AtomicBool::new(false),
             survivors: false,
             cancel_error: None,
             release_cancel: Some(release.clone()),
+            release_close: std::sync::Mutex::new(None),
+            close_ready: AtomicBool::new(false),
             cancel_completed: AtomicBool::new(false),
         });
         let instance = test_session(state.clone());
         let error = Session::cancel(instance.clone()).await.expect_err("cancel deadline");
         assert_eq!(error.code(), Some("TIMEOUT"));
         assert!(!state.cancel_completed.load(Ordering::SeqCst));
-        release.notify_one();
+        release.wait().await;
         tokio::time::timeout(Duration::from_secs(1), async {
             while !state.cancel_completed.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
@@ -1831,19 +1854,21 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_late_refusal_is_returned_by_close() {
-        let release = Arc::new(Notify::new());
+        let release = Arc::new(tokio::sync::Barrier::new(2));
         let state = Arc::new(CancelState {
             calls: AtomicUsize::new(0),
             finished: AtomicBool::new(false),
             survivors: false,
             cancel_error: Some(Refusal::DescendantsAlive),
             release_cancel: Some(release.clone()),
+            release_close: std::sync::Mutex::new(None),
+            close_ready: AtomicBool::new(false),
             cancel_completed: AtomicBool::new(false),
         });
         let instance = test_session(state.clone());
         let error = Session::cancel(instance.clone()).await.expect_err("cancel deadline");
         assert_eq!(error.code(), Some("TIMEOUT"));
-        release.notify_one();
+        release.wait().await;
         tokio::time::timeout(Duration::from_secs(1), async {
             while !state.cancel_completed.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
@@ -1857,13 +1882,15 @@ mod tests {
     async fn cancel_close_first_preserves_late_refusal() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let release = Arc::new(Notify::new());
+                let release = Arc::new(tokio::sync::Barrier::new(2));
                 let state = Arc::new(CancelState {
                     calls: AtomicUsize::new(0),
                     finished: AtomicBool::new(false),
                     survivors: false,
                     cancel_error: Some(Refusal::DescendantsAlive),
                     release_cancel: Some(release.clone()),
+                    release_close: std::sync::Mutex::new(None),
+                    close_ready: AtomicBool::new(false),
                     cancel_completed: AtomicBool::new(false),
                 });
                 let instance = test_session(state.clone());
@@ -1876,7 +1903,7 @@ mod tests {
                     tokio::task::spawn_local(async move { Session::close(close_instance).await });
                 tokio::task::yield_now().await;
                 assert!(close.is_finished(), "close must win before late cancel release");
-                release.notify_one();
+                release.wait().await;
                 close.await.expect("close task").expect("initial close");
                 tokio::time::timeout(Duration::from_secs(1), async {
                     while !state.cancel_completed.load(Ordering::SeqCst) {
@@ -1890,6 +1917,66 @@ mod tests {
                     .await
                     .expect_err("retained late refusal");
                 assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_close_simultaneously_ready_preserves_unread_refusal() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let release = Arc::new(tokio::sync::Barrier::new(2));
+                let release_close = Arc::new(tokio::sync::Barrier::new(2));
+                let state = Arc::new(CancelState {
+                    calls: AtomicUsize::new(0),
+                    finished: AtomicBool::new(false),
+                    survivors: false,
+                    cancel_error: Some(Refusal::DescendantsAlive),
+                    release_cancel: Some(release.clone()),
+                    release_close: std::sync::Mutex::new(Some(release_close.clone())),
+                    close_ready: AtomicBool::new(false),
+                    cancel_completed: AtomicBool::new(false),
+                });
+                let instance = test_session(state.clone());
+                let error = Session::cancel(instance.clone())
+                    .await
+                    .expect_err("cancel deadline");
+                assert_eq!(error.code(), Some("TIMEOUT"));
+                release.wait().await;
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !state.cancel_completed.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                    // Let the spawned cancel task publish its completed result while the
+                    // public five-second wait has already stopped consuming it.
+                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await;
+                })
+                .await
+                .expect("cancel completed without a result consumer");
+                let close_instance = instance.clone();
+                let close = tokio::task::spawn_local(async move {
+                    Session::close(close_instance).await
+                });
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while !state.close_ready.load(Ordering::SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("close reached its ready point");
+                release_close.wait().await;
+                let error = tokio::time::timeout(Duration::from_secs(2), close)
+                    .await
+                    .expect("first close deadline")
+                    .expect("close task")
+                    .expect_err("unread cancellation refusal");
+                assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+                let proof = tokio::time::timeout(Duration::from_secs(2), Session::close(instance))
+                    .await
+                    .expect("second close deadline")
+                    .expect("refusal is consumed once");
+                assert_eq!(proof.tree_exit, "gone");
             })
             .await;
     }
