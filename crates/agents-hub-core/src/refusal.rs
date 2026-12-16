@@ -1,0 +1,191 @@
+//! Deterministic refusal codes shared by the kernel, drivers and native module.
+
+use std::error::Error;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// A stable refusal code carried unchanged across every boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Error)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum Refusal {
+    /// The runtime executable is not installed.
+    #[error("runtime not installed")]
+    NotInstalled,
+    /// The runtime probe did not complete successfully.
+    #[error("probe failed")]
+    ProbeFailed,
+    /// The runtime file is not a trusted executable.
+    #[error("file is not a trusted executable")]
+    UntrustedFile,
+    /// The runtime handle was never issued or is no longer valid.
+    #[error("unknown runtime handle")]
+    UnknownRuntime,
+    /// The requested capability or contract is unsupported.
+    #[error("capability not supported")]
+    Unsupported,
+    /// A required capability has not been proven.
+    #[error("capability is not proven")]
+    CapabilityUnproven,
+    /// The caller's consent destination is incomplete.
+    #[error("consent is missing")]
+    ConsentMissing,
+    /// The session state required by the prelude is missing.
+    #[error("session state is missing")]
+    PreludeStateMissing,
+    /// The system prompt is not empty.
+    #[error("system prompt is not empty")]
+    SealSystemPromptNotEmpty,
+    /// The tool surface is not empty.
+    #[error("tool surface is not empty")]
+    SealToolsNotEmpty,
+    /// The session history is not empty.
+    #[error("session history is not empty")]
+    SealHistoryNotEmpty,
+    /// The session model cannot be read.
+    #[error("session model is unreadable")]
+    PreludeModelUnreadable,
+    /// The available model list is not pinned to one model.
+    #[error("model list is not pinned")]
+    PreludeModelListNotPinned,
+    /// The destination differs from the caller's consent.
+    #[error("destination differs from consent")]
+    DestinationChanged,
+    /// The upstream endpoint differs from the caller's consent.
+    #[error("upstream differs from consent")]
+    UpstreamChanged,
+    /// The runtime failed to start.
+    #[error("runtime failed to start")]
+    SpawnFailed,
+    /// The harness broke its protocol or ended unexpectedly.
+    #[error("harness broke its protocol or ended unexpectedly")]
+    ProtocolError,
+    /// The operation's deadline elapsed.
+    #[error("deadline elapsed")]
+    Timeout,
+    /// The operation was cancelled.
+    #[error("cancelled")]
+    Cancelled,
+    /// Descendant processes survived reclamation.
+    #[error("descendants survived reclaim")]
+    DescendantsAlive,
+    /// Process reclamation could not be proven.
+    #[error("reclaim could not be proven")]
+    ReclaimUnverified,
+    /// The caller supplied invalid input.
+    #[error("invalid input")]
+    InvalidInput,
+    /// The handle is closed.
+    #[error("handle is closed")]
+    HandleClosed,
+    /// An internal kernel error occurred.
+    #[error("internal error")]
+    Internal,
+}
+
+impl Refusal {
+    /// Every stable refusal code in wire order.
+    pub const ALL: &'static [Self] = &[
+        Self::NotInstalled,
+        Self::ProbeFailed,
+        Self::UntrustedFile,
+        Self::UnknownRuntime,
+        Self::Unsupported,
+        Self::CapabilityUnproven,
+        Self::ConsentMissing,
+        Self::PreludeStateMissing,
+        Self::SealSystemPromptNotEmpty,
+        Self::SealToolsNotEmpty,
+        Self::SealHistoryNotEmpty,
+        Self::PreludeModelUnreadable,
+        Self::PreludeModelListNotPinned,
+        Self::DestinationChanged,
+        Self::UpstreamChanged,
+        Self::SpawnFailed,
+        Self::ProtocolError,
+        Self::Timeout,
+        Self::Cancelled,
+        Self::DescendantsAlive,
+        Self::ReclaimUnverified,
+        Self::InvalidInput,
+        Self::HandleClosed,
+        Self::Internal,
+    ];
+
+    /// Returns the stable wire literal for this code.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotInstalled => "NOT_INSTALLED",
+            Self::ProbeFailed => "PROBE_FAILED",
+            Self::UntrustedFile => "UNTRUSTED_FILE",
+            Self::UnknownRuntime => "UNKNOWN_RUNTIME",
+            Self::Unsupported => "UNSUPPORTED",
+            Self::CapabilityUnproven => "CAPABILITY_UNPROVEN",
+            Self::ConsentMissing => "CONSENT_MISSING",
+            Self::PreludeStateMissing => "PRELUDE_STATE_MISSING",
+            Self::SealSystemPromptNotEmpty => "SEAL_SYSTEM_PROMPT_NOT_EMPTY",
+            Self::SealToolsNotEmpty => "SEAL_TOOLS_NOT_EMPTY",
+            Self::SealHistoryNotEmpty => "SEAL_HISTORY_NOT_EMPTY",
+            Self::PreludeModelUnreadable => "PRELUDE_MODEL_UNREADABLE",
+            Self::PreludeModelListNotPinned => "PRELUDE_MODEL_LIST_NOT_PINNED",
+            Self::DestinationChanged => "DESTINATION_CHANGED",
+            Self::UpstreamChanged => "UPSTREAM_CHANGED",
+            Self::SpawnFailed => "SPAWN_FAILED",
+            Self::ProtocolError => "PROTOCOL_ERROR",
+            Self::Timeout => "TIMEOUT",
+            Self::Cancelled => "CANCELLED",
+            Self::DescendantsAlive => "DESCENDANTS_ALIVE",
+            Self::ReclaimUnverified => "RECLAIM_UNVERIFIED",
+            Self::InvalidInput => "INVALID_INPUT",
+            Self::HandleClosed => "HANDLE_CLOSED",
+            Self::Internal => "INTERNAL",
+        }
+    }
+
+    /// Parses one stable wire literal.
+    #[must_use]
+    pub fn parse(code: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|candidate| candidate.as_str() == code)
+    }
+}
+
+/// A refusal code with caller-facing detail and an optional underlying cause.
+#[derive(Debug)]
+pub struct Refused {
+    /// The stable code that determines programmatic handling.
+    pub code: Refusal,
+    /// Human-readable detail that never replaces the stable code.
+    pub message: String,
+    /// An optional cause retained for diagnostics.
+    pub source: Option<Box<dyn Error + Send + Sync>>,
+}
+
+impl From<Refusal> for Refused {
+    fn from(code: Refusal) -> Self {
+        Self {
+            message: code.to_string(),
+            code,
+            source: None,
+        }
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.code.as_str(), self.message)
+    }
+}
+
+impl Error for Refused {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn Error + 'static))
+    }
+}

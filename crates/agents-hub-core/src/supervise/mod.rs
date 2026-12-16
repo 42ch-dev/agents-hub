@@ -1,0 +1,340 @@
+//! Host-owned child-tree spawn and process-group supervision.
+
+mod reclaim;
+mod spawn;
+
+pub use reclaim::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,
+    ReclaimReason, ReclaimRequest, Survivor, TreeExit,
+};
+pub use spawn::{CREATE_NO_WINDOW, SpawnSpec, StdioMode, detached_command};
+
+use std::process::ExitStatus;
+
+use tokio::process::{Child, ChildStdin, ChildStdout};
+
+use crate::refusal::{Refusal, Refused};
+
+/// Identity of a spawned process tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeId {
+    /// Leader process id.
+    pub pid: u32,
+    /// Process group id used on Unix (equal to `pid` after `setsid()`).
+    /// Windows has no process group id; this repeats `pid` only as tree identity.
+    pub pgid: u32,
+}
+
+/// A freshly spawned tree whose leader is still owned by the supervisor.
+pub struct SpawnedTree {
+    leader: Child,
+    id: TreeId,
+}
+
+/// Pipes handed to a driver that owns the protocol streams.
+pub struct TreeStdio {
+    /// Child standard input.
+    pub stdin: ChildStdin,
+    /// Child standard output.
+    pub stdout: ChildStdout,
+}
+
+/// The supervisor keeps the leader while a driver takes the pipes (ACP).
+pub struct ProcessTree {
+    leader: Child,
+    id: TreeId,
+    leader_reaped: bool,
+    #[cfg(unix)]
+    observed_exit: Option<ExitStatus>,
+}
+
+/// The SDK keeps the leader while the supervisor keeps the identity.
+///
+/// On Unix the driver must keep the leader unreaped until `reclaim` returns, so its
+/// process-group id cannot be recycled while the ladder sends group signals.
+pub struct TreeGuard {
+    /// Identity of the handed-over tree.
+    pub id: TreeId,
+}
+
+/// Observation of the leader process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaderState {
+    /// The leader is still running.
+    Alive,
+    /// The leader exited; observing it does not reap it.
+    Exited(ExitStatus),
+    /// The leader was already reaped, so no status is available.
+    AlreadyReaped,
+}
+
+/// Spawns detached process trees.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Supervisor();
+
+impl Supervisor {
+    /// Creates a supervisor.
+    pub fn new() -> Self {
+        Self()
+    }
+
+    /// Spawns a detached tree. `SPAWN_FAILED` when the program cannot be started.
+    /// stderr is drained and discarded: it may carry credential material.
+    pub async fn spawn(&self, spec: SpawnSpec<'_>) -> Result<SpawnedTree, Refused> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = spec;
+            return Err(Refusal::Unsupported.into());
+        }
+        #[cfg(any(unix, windows))]
+        {
+            use tokio::io::AsyncReadExt;
+
+            fn stdio(mode: StdioMode) -> std::process::Stdio {
+                match mode {
+                    StdioMode::Piped => std::process::Stdio::piped(),
+                    StdioMode::Null => std::process::Stdio::null(),
+                }
+            }
+
+            let mut command = spawn::detached_command(spec.program);
+            command.args(spec.args);
+            command.current_dir(spec.cwd);
+            command.env_clear();
+            for (key, value) in spec.env {
+                command.env(key, value);
+            }
+            command
+                .stdin(stdio(spec.stdin))
+                .stdout(stdio(spec.stdout))
+                .stderr(stdio(spec.stderr));
+
+            let mut child =
+                tokio::process::Command::from(command)
+                    .spawn()
+                    .map_err(|error| Refused {
+                        code: Refusal::SpawnFailed,
+                        message: format!("failed to spawn process: {error}"),
+                        source: Some(Box::new(error)),
+                    })?;
+            let pid = child.id().ok_or(Refusal::SpawnFailed)?;
+            if let Some(mut stderr) = child.stderr.take() {
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        match stderr.read(&mut buffer).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {}
+                        }
+                    }
+                });
+            }
+            Ok(SpawnedTree {
+                leader: child,
+                id: TreeId { pid, pgid: pid },
+            })
+        }
+    }
+}
+
+impl SpawnedTree {
+    /// Returns the identity of the spawned tree.
+    pub fn id(&self) -> TreeId {
+        self.id
+    }
+
+    /// Splits the tree into the supervisor-owned leader and the driver-owned pipes.
+    ///
+    /// Panics when stdin or stdout was not spawned as `StdioMode::Piped`.
+    pub fn into_parts(mut self) -> (ProcessTree, TreeStdio) {
+        let stdin = self.leader.stdin.take().expect("stdin was not piped");
+        let stdout = self.leader.stdout.take().expect("stdout was not piped");
+        (
+            ProcessTree {
+                leader: self.leader,
+                id: self.id,
+                leader_reaped: false,
+                #[cfg(unix)]
+                observed_exit: None,
+            },
+            TreeStdio { stdin, stdout },
+        )
+    }
+
+    /// Hands the leader to an SDK while the supervisor keeps the tree identity.
+    pub fn hand_over(self) -> (Child, TreeGuard) {
+        (self.leader, TreeGuard { id: self.id })
+    }
+}
+
+impl ProcessTree {
+    /// Returns the identity of the tree.
+    pub fn id(&self) -> TreeId {
+        self.id
+    }
+
+    /// Observes the leader without reaping it on Unix. Closing stdin is never an
+    /// input to this answer.
+    ///
+    /// The leader remains unreaped until `reclaim` finishes so its process-group id
+    /// cannot be recycled before the ladder sends group signals.
+    pub fn leader(&mut self) -> LeaderState {
+        if self.leader_reaped {
+            return LeaderState::AlreadyReaped;
+        }
+        #[cfg(unix)]
+        {
+            use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+            if let Some(status) = &self.observed_exit {
+                return LeaderState::Exited(*status);
+            }
+            match waitid(
+                WaitId::Pid(Pid::from_raw(self.id.pid as i32).expect("valid spawned pid")),
+                WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT | WaitIdOptions::EXITED,
+            ) {
+                Ok(Some(status)) if status.exited() => {
+                    use std::os::unix::process::ExitStatusExt;
+
+                    let raw = status.exit_status().expect("exited status has a code") << 8;
+                    let status = ExitStatus::from_raw(raw);
+                    self.observed_exit = Some(status);
+                    LeaderState::Exited(status)
+                }
+                Ok(Some(status)) => {
+                    use std::os::unix::process::ExitStatusExt;
+
+                    let signal = status
+                        .terminating_signal()
+                        .expect("exited leader has a termination signal");
+                    let status = ExitStatus::from_raw(signal);
+                    self.observed_exit = Some(status);
+                    LeaderState::Exited(status)
+                }
+                Ok(None) => LeaderState::Alive,
+                Err(_) => {
+                    self.leader_reaped = true;
+                    LeaderState::AlreadyReaped
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match self.leader.try_wait() {
+                Ok(Some(status)) => {
+                    self.leader_reaped = true;
+                    LeaderState::Exited(status)
+                }
+                Ok(None) => LeaderState::Alive,
+                Err(_) => {
+                    self.leader_reaped = true;
+                    LeaderState::AlreadyReaped
+                }
+            }
+        }
+    }
+
+    /// Reclaims the whole process group and returns the separate proof facts.
+    pub async fn reclaim(mut self, request: ReclaimRequest) -> ReclaimProof {
+        let leader_reaped = self.leader_reaped;
+        reclaim::run(self.id, Some(&mut self.leader), leader_reaped, request).await
+    }
+}
+
+impl TreeGuard {
+    /// Reclaims the whole process group while the SDK owns the leader handle.
+    pub async fn reclaim(self, request: ReclaimRequest) -> ReclaimProof {
+        reclaim::run(self.id, None, false, request).await
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use super::*;
+
+    async fn reclaim_reaped_leader(script: &str) -> ReclaimProof {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leader.sh");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: path.as_path(),
+                args: &[],
+                cwd: dir.path(),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .unwrap();
+        let (mut tree, _stdio) = spawned.into_parts();
+        for _ in 0..400 {
+            if dir.path().join("ready").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(dir.path().join("ready").exists());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            if tree.leader.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "leader did not exit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tree.leader_reaped = true;
+        tree.reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: ReclaimBudget {
+                term_grace: Duration::from_millis(15),
+                kill_grace: Duration::from_millis(100),
+                poll: Duration::from_millis(2),
+            },
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn already_reaped_leader_skips_group_signals_and_keeps_survivors() {
+        let proof = reclaim_reaped_leader(
+            "#!/bin/sh\ntrap '' TERM\n: > ready\n/bin/sleep 30 &\nexit 0\n",
+        )
+        .await;
+
+        assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
+        match &proof.tree_exit {
+            TreeExit::Alive { survivors } => {
+                assert_eq!(survivors.len(), 1);
+                assert_eq!(survivors[0].comm, "/bin/sleep");
+            }
+            other => panic!("survivor evidence was not retained: {other:?}"),
+        }
+        assert_eq!(proof.class(), ReclaimClass::DescendantsAlive);
+        assert!(matches!(proof.cleanup, Cleanup::Failed { .. }));
+
+        if let TreeExit::Alive { survivors } = &proof.tree_exit {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_raw(survivors[0].pid as i32).unwrap(),
+                rustix::process::Signal::KILL,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn already_reaped_leader_without_survivors_is_unverified() {
+        let proof = reclaim_reaped_leader("#!/bin/sh\n: > ready\nexit 0\n").await;
+
+        assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
+        assert_eq!(proof.tree_exit, TreeExit::Unverified);
+        assert_eq!(proof.class(), ReclaimClass::Unverified);
+        assert!(matches!(proof.cleanup, Cleanup::Failed { .. }));
+    }
+}
