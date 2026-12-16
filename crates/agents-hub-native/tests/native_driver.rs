@@ -19,6 +19,12 @@ use tempfile::TempDir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+fn lock_env() -> MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Fixture {
     _root: TempDir,
     home: PathBuf,
@@ -388,14 +394,22 @@ async fn child_plan_reclaims_descendants_without_orphans() {
         .expect("child turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     let pids = wait_pids(&fixture.home.join("pids"), 2).await;
+    for _ in 0..500 {
+        if fs::read_to_string(fixture.home.join("turn-started"))
+            .is_ok_and(|value| value == "survivor-ready")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(
         group_members(pids[0]).contains(&pids[1]),
         "fixture child was not in the leader group"
     );
     session.close().await.expect("close child fixture");
     assert!(
-        group_members(pids[0]).iter().all(|pid| pids.contains(pid)),
-        "unexpected member in fixture group"
+        group_members(pids[0]).is_empty(),
+        "fixture descendants survived close"
     );
 }
 
@@ -432,7 +446,11 @@ async fn one_hundred_cancel_reclaim_cycles_leave_no_group_members() {
 
         assert!(outcome.is_ok(), "turn join timed out");
         assert_eq!(
-            turn.await.expect("join").expect("cancelled turn").stop,
+            outcome
+                .unwrap()
+                .expect("join")
+                .expect("cancelled turn")
+                .stop,
             StopReason::Cancelled
         );
         let pids = wait_pids(&fixture.home.join("pids"), 1).await;
@@ -445,6 +463,14 @@ async fn one_hundred_cancel_reclaim_cycles_leave_no_group_members() {
             pids[0]
         );
     }
+    assert_eq!(
+        observed_pgids
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        100
+    );
 }
 
 #[tokio::test]

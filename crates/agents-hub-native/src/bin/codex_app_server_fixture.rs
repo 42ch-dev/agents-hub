@@ -4,6 +4,7 @@
 
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -82,7 +83,7 @@ async fn run() {
         match request.method.as_str() {
             methods::INITIALIZE => {
                 respond(
-                    &mut writer,
+                    &writer,
                     &request.id,
                     &serde_json::json!({
                         "codexHome": "/fixture",
@@ -90,8 +91,9 @@ async fn run() {
                         "platformOs": "macos",
                         "userAgent": "codex-fixture"
                     }),
-                );
-                notify(&mut writer, methods::INITIALIZED, &serde_json::json!({}));
+                )
+                .await;
+                notify(&writer, methods::INITIALIZED, &serde_json::json!({})).await;
             }
             methods::THREAD_START => {
                 let params: ThreadStartParams =
@@ -141,10 +143,14 @@ async fn run() {
                     root_turn_id: None,
                     started_at: None,
                 };
-                let response = TurnStartResponse { turn: turn.clone() };
-                respond(&mut writer, &request.id, &response);
+                respond(
+                    &writer,
+                    &request.id,
+                    &TurnStartResponse { turn: turn.clone() },
+                )
+                .await;
                 notify(
-                    &mut writer,
+                    &writer,
                     methods::TURN_STARTED,
                     &TurnStartedNotification {
                         thread_id: thread_id.clone(),
@@ -152,6 +158,27 @@ async fn run() {
                     },
                 )
                 .await;
+                let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<serde_json::Value>();
+                active = Some((thread_id.clone(), turn_id.clone(), reply_tx));
+                let plan = plan.clone();
+                let plan_writer = writer.clone();
+                let plan_thread_id = thread_id.clone();
+                let pid_file = pid_file.clone();
+                let plan_file = plan_file.clone();
+                let children = children.clone();
+                tokio::spawn(async move {
+                    run_plan(
+                        &plan,
+                        &plan_writer,
+                        &plan_thread_id,
+                        &turn_id,
+                        pid_file.as_deref(),
+                        plan_file.as_deref(),
+                        &mut reply_rx,
+                        &children,
+                    )
+                    .await;
+                });
             }
             methods::TURN_INTERRUPT => {
                 let params: TurnInterruptParams =
@@ -167,11 +194,15 @@ async fn run() {
                         let _ = replies.send(serde_json::Value::Null);
                     }
                     complete(
-                        &mut writer,
+                        &writer,
                         &params.thread_id,
                         &params.turn_id,
                         TurnStatus::Interrupted,
-                    );
+                    )
+                    .await;
+                    respond(&writer, &request.id, &TurnInterruptResponse::default()).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    std::process::exit(0);
                 }
             }
             _ => error_response(&writer, &request.id, -32601, "method not supported").await,
@@ -215,7 +246,8 @@ async fn run_plan(
                             thread_id: thread_id.to_owned(),
                             turn_id: turn_id.to_owned(),
                         },
-                    );
+                    )
+                    .await;
                 } else {
                     notify(
                         writer,
@@ -227,7 +259,8 @@ async fn run_plan(
                             thread_id: thread_id.to_owned(),
                             turn_id: turn_id.to_owned(),
                         },
-                    );
+                    )
+                    .await;
                 }
             }
             notify(
@@ -250,8 +283,9 @@ async fn run_plan(
                         model_context_window: None,
                     },
                 },
-            );
-            complete(writer, thread_id, turn_id, TurnStatus::Completed);
+            )
+            .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
         }
         "permission" => {
             let item_id = "command-item".to_owned();
@@ -278,7 +312,8 @@ async fn run_plan(
                     turn_id: turn_id.to_owned(),
                     started_at_ms: 0,
                 },
-            );
+            )
+            .await;
             let request = JsonRpcRequest {
                 id: RequestId::String("approval-1".to_owned()),
                 method: methods::CMD_EXEC_APPROVAL.to_owned(),
@@ -329,8 +364,9 @@ async fn run_plan(
                     completed_at_ms: 1,
                     content_token_count: None,
                 },
-            );
-            complete(writer, thread_id, turn_id, TurnStatus::Completed);
+            )
+            .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
         }
         "hang" | "hang-ignore-cancel" => {
             let _ = replies.recv().await;
@@ -377,7 +413,11 @@ async fn read(
     replies.recv().await
 }
 
-fn emit_items<W: Write>(writer: &mut W, thread_id: &str, turn_id: &str) {
+async fn emit_items(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    thread_id: &str,
+    turn_id: &str,
+) {
     let payload = ThreadItemPayload::CommandExecution {
         aggregated_output: Some("done".to_owned()),
         command: "fixture-command".to_owned(),
@@ -401,7 +441,8 @@ fn emit_items<W: Write>(writer: &mut W, thread_id: &str, turn_id: &str) {
             turn_id: turn_id.to_owned(),
             started_at_ms: 0,
         },
-    );
+    )
+    .await;
     notify(
         writer,
         methods::ITEM_COMPLETED,
@@ -412,36 +453,60 @@ fn emit_items<W: Write>(writer: &mut W, thread_id: &str, turn_id: &str) {
             completed_at_ms: 1,
             content_token_count: None,
         },
-    );
-}
-
-fn respond<W: Write>(writer: &mut W, id: &RequestId, result: &impl serde::Serialize) {
-    serde_json::to_writer(
-        &mut *writer,
-        &JsonRpcResponse {
-            id: id.clone(),
-            result: serde_json::to_value(result).expect("serialize response"),
-        },
     )
-    .expect("write response");
-    writer.write_all(b"\n").expect("write newline");
-    writer.flush().expect("flush response");
+    .await;
 }
 
-fn notify<W: Write>(writer: &mut W, method: &str, params: &impl serde::Serialize) {
-    serde_json::to_writer(
-        &mut *writer,
-        &JsonRpcNotification {
-            method: method.to_owned(),
-            params: Some(serde_json::to_value(params).expect("serialize notification")),
-        },
-    )
-    .expect("write notification");
-    writer.write_all(b"\n").expect("write newline");
-    writer.flush().expect("flush notification");
+async fn respond(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    id: &RequestId,
+    result: &impl serde::Serialize,
+) {
+    let response = JsonRpcResponse {
+        id: id.clone(),
+        result: serde_json::to_value(result).expect("serialize response"),
+    };
+    send_message(writer, &response).await;
 }
 
-fn complete<W: Write>(writer: &mut W, thread_id: &str, turn_id: &str, status: TurnStatus) {
+async fn notify(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    method: &str,
+    params: &impl serde::Serialize,
+) {
+    let notification = JsonRpcNotification {
+        method: method.to_owned(),
+        params: Some(serde_json::to_value(params).expect("serialize notification")),
+    };
+    send_message(writer, &notification).await;
+}
+
+async fn send_message(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    message: &impl serde::Serialize,
+) {
+    let mut bytes = serde_json::to_vec(message).expect("serialize message");
+    bytes.push(b'\n');
+    send_bytes(writer, bytes).await;
+}
+
+async fn send_bytes(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    bytes: Vec<u8>,
+) {
+    writer
+        .lock()
+        .await
+        .send(bytes)
+        .expect("fixture output closed");
+}
+
+async fn complete(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    thread_id: &str,
+    turn_id: &str,
+    status: TurnStatus,
+) {
     notify(
         writer,
         methods::TURN_COMPLETED,
@@ -460,12 +525,18 @@ fn complete<W: Write>(writer: &mut W, thread_id: &str, turn_id: &str, status: Tu
                 started_at: None,
             },
         },
-    );
+    )
+    .await;
 }
 
-fn error_response<W: Write>(writer: &mut W, id: &RequestId, code: i64, message: &str) {
-    serde_json::to_writer(
-        &mut *writer,
+async fn error_response(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    id: &RequestId,
+    code: i64,
+    message: &str,
+) {
+    send_message(
+        writer,
         &codex_codes::JsonRpcError {
             id: id.clone(),
             error: codex_codes::JsonRpcErrorData {
@@ -475,7 +546,5 @@ fn error_response<W: Write>(writer: &mut W, id: &RequestId, code: i64, message: 
             },
         },
     )
-    .expect("write error");
-    writer.write_all(b"\n").expect("write newline");
-    writer.flush().expect("flush error");
+    .await;
 }
