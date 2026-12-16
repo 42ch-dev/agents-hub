@@ -16,7 +16,7 @@ rustc --edition 2024 scripts/step0-verify.rs -o target/step0-verify
 printf '/bin/sh\n' | target/step0-verify
 ```
 
-The benchmark defaults to six rounds. `STEP0_ROUNDS` can override the count. It writes `target/step0/discovery-<UTC timestamp>.tsv`; the header defines every column. `batch` rows carry round, requested shell, resolved shell, fallback flag, batch status, exit status, elapsed milliseconds, clean-rc flag, and escaped raw stdout. `result` rows carry `FOUND`, `NOT_INSTALLED`, or `PROBE_FAILED`. `gap` rows record unavailable/incompatible shells. Neither `target/` nor build artifacts are committed.
+The benchmark defaults to six rounds. `STEP0_ROUNDS` can override the count. It writes `target/step0/discovery-<UTC timestamp>.tsv`; the header defines every column in order: `record`, `round`, `requested` (requested shell), `shell` (resolved shell), `fallback`, `status`, `exit`, `elapsed_ms`, `clean_rc`, `candidate`, `candidate_status`, `path`, `raw_output`. `batch` rows carry round, requested shell, resolved shell, fallback flag, batch status, exit status, elapsed milliseconds, clean-rc flag, and escaped raw stdout. `result` rows carry `FOUND`, `NOT_INSTALLED`, or `PROBE_FAILED`. `gap` rows record unavailable/incompatible shells. Neither `target/` nor build artifacts are committed.
 
 ## Protocol
 
