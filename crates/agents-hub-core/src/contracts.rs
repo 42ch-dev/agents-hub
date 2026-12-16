@@ -470,8 +470,12 @@ pub enum DriverId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sdk {
+    /// Claude native SDK.
+    Claude,
     /// Codex native SDK.
     Codex,
+    /// DSH native SDK.
+    Dsh,
 }
 
 /// A closed list of headless transports, with no PTY or TUI recipe.

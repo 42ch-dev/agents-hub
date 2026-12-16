@@ -656,4 +656,13 @@ fn one_shot_and_wire_contracts_keep_their_shapes() {
         Sdk::Codex,
         serde_json::from_value(json!("codex")).expect("sdk")
     );
+    for sdk in [Sdk::Claude, Sdk::Codex, Sdk::Dsh] {
+        let transport = Transport::NativeSdk { sdk, args: Vec::new() };
+        let encoded = serde_json::to_value(&transport).expect("serialize SDK transport");
+        assert_eq!(serde_json::from_value::<Transport>(encoded).expect("deserialize SDK transport"), transport);
+    }
+    assert_eq!(
+        serde_json::to_value(&Transport::NativeSdk { sdk: Sdk::Codex, args: Vec::new() }).expect("codex recipe"),
+        json!({"native_sdk": {"sdk": "codex", "args": []}})
+    );
 }
