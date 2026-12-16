@@ -121,6 +121,23 @@ pub struct VerifiedRuntime {
     _seal: (),
 }
 
+#[cfg(unix)]
+fn is_trusted(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let mode = metadata.mode();
+    let owner = metadata.uid();
+    metadata.is_file()
+        && mode & 0o111 != 0
+        && mode & 0o022 == 0
+        && (owner == 0 || owner == rustix::process::geteuid().as_raw())
+}
+
+#[cfg(not(unix))]
+fn is_trusted(metadata: &fs::Metadata) -> bool {
+    metadata.is_file()
+}
+
 impl VerifiedRuntime {
     /// Verifies an executable and returns sealed runtime metadata.
     ///
@@ -138,22 +155,7 @@ impl VerifiedRuntime {
             fs::canonicalize(path).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
         let metadata =
             fs::metadata(&canonical).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-
-            let mode = metadata.mode();
-            let owner = metadata.uid();
-            if !metadata.is_file()
-                || mode & 0o111 == 0
-                || mode & 0o022 != 0
-                || (owner != 0 && owner != rustix::process::geteuid().as_raw())
-            {
-                return Err(Refused::from(Refusal::UntrustedFile));
-            }
-        }
-        #[cfg(not(unix))]
-        if !metadata.is_file() {
+        if !is_trusted(&metadata) {
             return Err(Refused::from(Refusal::UntrustedFile));
         }
         let file_id =
@@ -235,7 +237,12 @@ impl RuntimeRegistry {
         let runtime = self.resolve(handle)?;
         let canonical = fs::canonicalize(&runtime.canonical)
             .map_err(|_| Refused::from(Refusal::UntrustedFile))?;
-        if canonical != runtime.canonical || FileId::observe(&canonical) != Some(runtime.file_id) {
+        let metadata =
+            fs::metadata(&canonical).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
+        if canonical != runtime.canonical
+            || !is_trusted(&metadata)
+            || FileId::observe(&canonical) != Some(runtime.file_id)
+        {
             return Err(Refused::from(Refusal::UntrustedFile));
         }
         Ok(())
@@ -348,22 +355,22 @@ mod tests {
         let directory = tempfile::tempdir().expect("create fixture directory");
         let plain = directory.path().join("plain");
         fs::write(&plain, b"#!/bin/sh\n").expect("write fixture");
-        assert_eq!(
-            VerifiedRuntime::verify(
-                "fixture".into(),
-                Transport::Rpc {
-                    protocol: "fixture".into(),
-                    args: vec![],
-                },
-                &plain,
-                vec![],
-            )
-            .expect_err("non-executable file")
-            .code,
-            Refusal::UntrustedFile
-        );
         #[cfg(unix)]
         {
+            assert_eq!(
+                VerifiedRuntime::verify(
+                    "fixture".into(),
+                    Transport::Rpc {
+                        protocol: "fixture".into(),
+                        args: vec![],
+                    },
+                    &plain,
+                    vec![],
+                )
+                .expect_err("non-executable file")
+                .code,
+                Refusal::UntrustedFile
+            );
             fs::set_permissions(&plain, fs::Permissions::from_mode(0o775))
                 .expect("mark fixture writable");
             assert_eq!(
@@ -393,6 +400,43 @@ mod tests {
             )
             .expect_err("missing file")
             .code,
+            Refusal::UntrustedFile
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revalidate_refuses_untrusted_mode_after_registration() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::{Refusal, RuntimeRegistry, Transport, VerifiedRuntime};
+
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let executable = directory.path().join("fixture");
+        fs::write(&executable, b"#!/bin/sh\n").expect("write fixture executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("mark fixture executable");
+        let registry = RuntimeRegistry::new();
+        let handle = registry.issue(
+            VerifiedRuntime::verify(
+                "fixture".into(),
+                Transport::Rpc {
+                    protocol: "fixture".into(),
+                    args: vec![],
+                },
+                &executable,
+                vec![],
+            )
+            .expect("verify fixture"),
+        );
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o775))
+            .expect("make fixture group-writable");
+        assert_eq!(
+            registry
+                .revalidate(&handle)
+                .expect_err("group-writable fixture")
+                .code,
             Refusal::UntrustedFile
         );
     }
