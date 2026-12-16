@@ -100,13 +100,13 @@ Raw output (exit `0`):
 ```text
 APP_GLUE mind-viewer-pure-reasoning count=30 limit=500 PASS
 APP_GLUE mstar-factory-desktop count=29 limit=500 PASS
-DRIVER_LINES crate=crates/agents-hub-acp role=shared count=513
+DRIVER_LINES crate=crates/agents-hub-acp role=shared count=517
 DRIVER_LINES crate=crates/agents-hub-acp role=pure count=9
 DRIVER_LINES crate=crates/agents-hub-acp role=agentic count=38
 DRIVER_LINES crate=crates/agents-hub-native role=shared count=416
 DRIVER_LINES crate=crates/agents-hub-native role=pure count=7
 DRIVER_LINES crate=crates/agents-hub-native role=agentic count=99
-DRIVER_TOTALS shared=929 pure=16 agentic=137
+DRIVER_TOTALS shared=933 pure=16 agentic=137
 SHARED_RATIO 85.91% (threshold 30%) PASS
 FN_CHECK PASS
 VERDICT PASS
