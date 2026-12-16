@@ -722,6 +722,57 @@ async fn probe_requires_protocol_evidence_for_silent_executable() {
 }
 
 #[tokio::test]
+async fn interrupt_eof_without_terminal_result_refuses_and_reclaims_tree() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "cancel-eof").await;
+    let session: Arc<dyn Session> = Arc::from(session);
+    let recorder = Recorder::default();
+    let turn_session = session.clone();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "interrupt eof".to_owned(),
+                },
+                &recorder,
+            )
+            .await
+    });
+    wait_for_prompt(&dir).await;
+    wait_for_file(&dir.join("fixture-pids")).await;
+    let pids = fixture_pids(&dir);
+    assert_eq!(pids.len(), 2, "leader and live child");
+    let leader = pids[0];
+    let cancel_error = session
+        .cancel()
+        .await
+        .expect_err("connection loss before terminal result must refuse");
+    assert_eq!(cancel_error.code, Refusal::ProtocolError);
+    let proof = session.close().await.expect("close after refusal");
+    assert_clean_proof(&proof);
+    assert_no_group_members(leader).await;
+    let turn_error = turn
+        .await
+        .expect("join turn")
+        .expect_err("turn must fail when interrupt confirmation is lost");
+    assert_eq!(turn_error.code, Refusal::ProtocolError);
+    let next = Recorder::default();
+    let reuse = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "reuse".to_owned(),
+            },
+            &next,
+        )
+        .await
+        .expect_err("unconfirmed interrupt retires stream");
+    assert_eq!(reuse.code, Refusal::HandleClosed);
+}
+
+#[tokio::test]
 async fn sentinel_malformed_peer_error_exposes_only_safe_message() {
     let _lock = lock_env();
     let fixture = Fixture::new();

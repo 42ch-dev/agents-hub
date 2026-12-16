@@ -318,8 +318,9 @@ async fn drain_stream(
 async fn drain_until_result(client: &mut AsyncClient) -> Result<(), Refused> {
     loop {
         match client.receive().await {
-            Ok(ClaudeOutput::Result(_)) | Err(ClaudeError::ConnectionClosed) => return Ok(()),
+            Ok(ClaudeOutput::Result(_)) => return Ok(()),
             Ok(_) => {}
+            // Connection loss before a terminal result is not confirmation.
             Err(error) => return Err(sdk_error(error)),
         }
     }

@@ -632,6 +632,112 @@ async fn mismatched_response_ids_are_protocol_errors() {
 }
 
 #[tokio::test]
+async fn turn_notifications_are_scoped_to_each_prompt_and_trailing_status_is_dropped() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("two-turns");
+    let session = DshDriver::default()
+        .open_concrete(
+            &runtime,
+            &registry,
+            SessionOptions {
+                policy: DenyAll::policy(),
+                cwd: dir.clone(),
+            },
+        )
+        .await
+        .expect("open");
+    let first = Recorder::default();
+    let outcome = session
+        .turn(TurnRequest::Agentic { prompt: "prompt-one".into() }, &first)
+        .await
+        .expect("first turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        first.frames(),
+        vec![TurnFrame::Text {
+            delta: "first-turn".to_owned()
+        }]
+    );
+    let second = Recorder::default();
+    let outcome = session
+        .turn(TurnRequest::Agentic { prompt: "prompt-two".into() }, &second)
+        .await
+        .expect("second turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        second.frames(),
+        vec![TurnFrame::Text {
+            delta: "second-turn".to_owned()
+        }],
+        "a previous turn's trailing status must not complete the next turn"
+    );
+    let prompts = prompt_lines(&dir);
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].contains("prompt-one"));
+    assert!(prompts[1].contains("prompt-two"));
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn successive_early_events_do_not_inherit_previous_trailing_events() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "early-events").await;
+    for turn_index in 0..2 {
+        let recorder = Recorder::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: format!("prompt-{turn_index}"),
+                },
+                &recorder,
+            )
+            .await
+            .expect("early turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        assert_eq!(
+            recorder.frames(),
+            vec![TurnFrame::Text {
+                delta: "early".to_owned()
+            }],
+            "turn {turn_index} consumed another turn's trailing events"
+        );
+    }
+    assert_eq!(prompt_lines(&dir).len(), 2);
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn initialization_notifications_are_not_delivered_to_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "init-events").await;
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(TurnRequest::Agentic { prompt: "hello".into() }, &recorder)
+        .await
+        .expect("positive turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(recorder.frames().len(), 5);
+    assert!(
+        !recorder.frames().iter().any(|frame| matches!(
+            frame,
+            TurnFrame::Text { delta } if delta == "init-noise"
+        )),
+        "initialization event leaked into turn frames"
+    );
+    assert_eq!(prompt_lines(&dir).len(), 1);
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
 async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
     let _lock = lock_env();
     let fixture = Fixture::new();

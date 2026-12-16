@@ -1,7 +1,9 @@
 //! Deterministic fixture for the supervised `omp --mode rpc` PureReasoning driver.
 //!
-//! Scenario selection is read from `fixture-scenario` in the isolated run
-//! directory. The fixture never reads credentials or contacts a provider.
+//! Scenario selection is read by the fixture from `fixture-scenario` in the
+//! caller directory beside its private run directory. The shipped driver never
+//! reads or copies that test input. The fixture never reads credentials or
+//! contacts a provider.
 
 #![cfg(feature = "fixture")]
 
@@ -29,7 +31,17 @@ fn main() {
 fn run() {
     let args: Vec<String> = std::env::args().collect();
     let cwd = std::env::current_dir().expect("fixture cwd");
-    let scenario = fs::read_to_string(cwd.join("fixture-scenario"))
+    let scenario_path = {
+        let local = cwd.join("fixture-scenario");
+        if local.exists() {
+            local
+        } else {
+            cwd.parent()
+                .map(|parent| parent.join("fixture-scenario"))
+                .unwrap_or(local)
+        }
+    };
+    let scenario = fs::read_to_string(scenario_path)
         .map(|value| value.trim().to_owned())
         .unwrap_or_else(|_| "positive".to_owned());
     write_json(&cwd.join("fixture-args.json"), &json!(args));

@@ -46,7 +46,7 @@ const SERVER_IDENTITY: &str = "deepseek-harness-sdk-runtime";
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 
 #[cfg(all(unix, target_pointer_width = "64", any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn monotonic_ns() -> i128 {
+pub fn monotonic_ns() -> i128 {
     #[repr(C)]
     struct Timespec {
         tv_sec: i64,
@@ -73,7 +73,7 @@ pub(crate) fn monotonic_ns() -> i128 {
 }
 
 #[cfg(not(all(unix, target_pointer_width = "64", any(target_os = "macos", target_os = "linux"))))]
-pub(crate) fn monotonic_ns() -> i128 {
+pub fn monotonic_ns() -> i128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as i128)
@@ -262,7 +262,12 @@ impl Client {
         Ok(id)
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, Refused> {
+    async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        capture_notifications: bool,
+    ) -> Result<Value, Refused> {
         let timeout = if method == "initialize" {
             self.timeouts.initialize_timeout.unwrap_or(REQUEST_BUDGET)
         } else {
@@ -270,12 +275,70 @@ impl Client {
         };
         let deadline = Instant::now() + timeout;
         let id = self.write(method, params, deadline).await?;
-        tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), self.await_response(id))
-            .await
-            .map_err(|_| refused(Refusal::Timeout, "DSH request deadline elapsed"))?
+        tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            self.await_response(id, capture_notifications),
+        )
+        .await
+        .map_err(|_| refused(Refusal::Timeout, "DSH request deadline elapsed"))?
     }
 
-    async fn await_response(&mut self, id: JsonRpcId) -> Result<Value, Refused> {
+    async fn begin_turn(&mut self) -> Result<(), Refused> {
+        const DRAIN_IDLE: Duration = Duration::from_millis(5);
+        const DRAIN_BUDGET: Duration = Duration::from_millis(50);
+        self.notifications.clear();
+        // Trailing notifications from a completed turn can still be in flight.
+        // Drain notifications until the stream is briefly quiet before opening
+        // the next turn so stale frames cannot be attributed to the new prompt.
+        let deadline = Instant::now() + DRAIN_BUDGET;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Ok(incoming) = tokio::time::timeout(
+                remaining.min(DRAIN_IDLE),
+                self.incoming.recv(),
+            )
+            .await
+            else {
+                break;
+            };
+            match incoming {
+                Some(Incoming::Frame(frame)) => {
+                    if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                        return Err(protocol_error("invalid JSON-RPC version"));
+                    }
+                    match serde_json::from_value::<IncomingFrame>(frame)
+                        .map_err(|_| protocol_error("invalid JSON-RPC frame shape"))?
+                    {
+                        IncomingFrame::Notification(_) => continue,
+                        IncomingFrame::Response(_) => {
+                            return Err(protocol_error("unexpected DSH response id"));
+                        }
+                        IncomingFrame::Request(_) => {
+                            return Err(protocol_error("unexpected client request"));
+                        }
+                    }
+                }
+                Some(Incoming::Closed) | None => {
+                    return Err(protocol_error("DSH transport closed"));
+                }
+                Some(Incoming::Failed(error)) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn end_turn(&mut self) {
+        self.notifications.clear();
+    }
+
+    async fn await_response(
+        &mut self,
+        id: JsonRpcId,
+        capture_notifications: bool,
+    ) -> Result<Value, Refused> {
         async {
             loop {
                 match self.incoming.recv().await {
@@ -301,7 +364,9 @@ impl Client {
                                 return Err(protocol_error("runtime sent an unsupported client request"));
                             }
                             IncomingFrame::Notification(notification) => {
-                                self.notifications.push_back(notification);
+                                if capture_notifications {
+                                    self.notifications.push_back(notification);
+                                }
                             }
                         }
                     }
@@ -321,7 +386,13 @@ impl Client {
             reasoning_effort: None,
             max_tokens: None,
         };
-        let value = self.request("initialize", serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?).await?;
+        let value = self
+            .request(
+                "initialize",
+                serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?,
+                false,
+            )
+            .await?;
         let result: InitializeResult = serde_json::from_value(value)
             .map_err(|_| protocol_error("initialize result shape is invalid"))?;
         if result.server_info.name.as_deref() != Some(SERVER_IDENTITY)
@@ -661,11 +732,28 @@ async fn run_turn(
     prompt: &str,
     sink: &dyn FrameSink,
 ) -> Result<TurnOutcome, Refused> {
+    client.begin_turn().await?;
+    let result = run_turn_events(client, prompt, sink).await;
+    client.end_turn();
+    result
+}
+
+async fn run_turn_events(
+    client: &mut Client,
+    prompt: &str,
+    sink: &dyn FrameSink,
+) -> Result<TurnOutcome, Refused> {
     let params = SessionPromptParams {
         session_id: SESSION_ID.to_owned(),
         content_blocks: vec![ContentBlock::Text { text: prompt.to_owned() }],
     };
-    let value = client.request("session/prompt", serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?).await?;
+    let value = client
+        .request(
+            "session/prompt",
+            serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?,
+            true,
+        )
+        .await?;
     let receipt: SessionPromptResult = serde_json::from_value(value)
         .map_err(|_| protocol_error("session prompt receipt is invalid"))?;
     if receipt.message_id.is_empty() {

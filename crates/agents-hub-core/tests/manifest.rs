@@ -21,7 +21,7 @@ fn three_entries() -> Manifest {
                     "probe": {"shells": ["posix", "fish"]}
                 },
                 {"id": "codex", "command": "codex", "transport": {"native_sdk": {"sdk": "codex"}}},
-                {"id": "omp", "command": "omp", "transport": {"rpc": {"protocol": "omp-v1"}}}
+                {"id": "omp", "command": "omp", "transport": {"rpc": {"protocol": "omp-rpc"}}}
             ]
         }"#,
     )
@@ -136,7 +136,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
         ),
         ("codex", "codex", &[][..], "native_sdk", "codex", &[][..]),
         ("dsh", "dsh", &[][..], "native_sdk", "dsh", &[][..]),
-        ("omp", "omp", &["oh-my-pi"][..], "acp", "acp", &["acp"][..]),
+        ("omp", "omp", &["oh-my-pi"][..], "rpc", "omp-rpc", &[][..]),
         ("hermes", "hermes", &[][..], "acp", "acp", &["acp"][..]),
         (
             "kimi",

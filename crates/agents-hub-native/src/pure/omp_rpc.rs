@@ -39,11 +39,7 @@ fn readable_base_url(value: &str) -> bool {
         let Some((host, suffix)) = bracketed.split_once(']') else {
             return false;
         };
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|ch| ch.is_ascii_hexdigit() || matches!(ch, ':' | '.'))
-        {
+        if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
         if suffix.is_empty() {
@@ -296,6 +292,10 @@ mod tests {
             "https://",
             "http://",
             "ftp:/host",
+            "https://[:::]",
+            "https://[::1",
+            "https://[]/v1",
+            "https://[gggg::1]/v1",
         ] {
             assert!(!readable_base_url(base_url), "accepted malformed {base_url}");
         }
@@ -334,6 +334,24 @@ mod tests {
                 .code,
             Refusal::PreludeModelUnreadable
         );
+        let mut invalid_consent = consent();
+        invalid_consent.base_url = "https://[:::]".into();
+        let mut invalid_state = state();
+        invalid_state["model"]["baseUrl"] = json!("https://[:::]");
+        let invalid_models = json!({"models": [model_with_url("https://[:::]")]});
+        assert_eq!(
+            check_prelude(&invalid_state, &invalid_models, &invalid_consent)
+                .unwrap_err()
+                .code,
+            Refusal::PreludeModelUnreadable
+        );
+        let mut valid_consent = consent();
+        valid_consent.base_url = "https://[::1]:8443/v1".into();
+        let mut valid_state = state();
+        valid_state["model"]["baseUrl"] = json!("https://[::1]:8443/v1");
+        let valid_models = json!({"models": [model_with_url("https://[::1]:8443/v1")]});
+        check_prelude(&valid_state, &valid_models, &valid_consent)
+            .expect("valid IPv6 literal matches consent");
     }
 
     #[test]

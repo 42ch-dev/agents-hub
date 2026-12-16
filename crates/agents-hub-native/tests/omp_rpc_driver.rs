@@ -672,6 +672,33 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
 }
 
 #[tokio::test]
+async fn invalid_bracketed_host_is_prelude_model_unreadable_and_writes_no_prompt() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let mut destination = destination();
+    destination.base_url = "https://[:::]".to_owned();
+    let pure = PureReasoning::new(
+        destination,
+        r#"{"hello":"world"}"#.to_owned(),
+        json!({"type": "object"}),
+    )
+    .expect("structurally valid pure request");
+    let recorder = Recorder::default();
+    let (result, writes) = observe_prompt_writes(
+        &dir,
+        session.turn(TurnRequest::PureReasoning(pure), &recorder),
+    )
+    .await;
+    let error = result.expect_err("invalid bracketed host must refuse");
+    assert_eq!(error.code, Refusal::PreludeModelUnreadable);
+    assert_eq!(writes, 0, "invalid bracketed host wrote a prompt");
+    assert!(recorder.frames().is_empty());
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
 async fn post_prompt_identity_and_result_failures_map_to_the_refusal_table() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -902,7 +929,10 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
     let runtime = fixture.discover(&registry).await;
     let caller = fixture.home.join("shared-project");
     fs::create_dir_all(&caller).expect("caller project");
-    fs::write(caller.join("fixture-scenario"), "positive").expect("scenario");
+    let scenario_target = caller.join("scenario-sentinel.txt");
+    fs::write(&scenario_target, "positive\n").expect("scenario sentinel");
+    std::os::unix::fs::symlink(&scenario_target, caller.join("fixture-scenario"))
+        .expect("scenario symlink");
     fs::write(caller.join(".env"), "CALLER_ENV=sentinel\n").expect("caller env");
     let victim = caller.join("victim.yml");
     fs::write(&victim, "victim: sentinel\n").expect("victim");
@@ -967,6 +997,10 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
             fs::read_to_string(dir.join(".env")).expect("private env"),
             "NULL_PROMPT=true\n"
         );
+        assert!(
+            !dir.join("fixture-scenario").exists(),
+            "production driver copied the caller fixture-scenario input"
+        );
         let lines = fs::read_to_string(dir.join("fixture-prompts.log")).expect("prompt log");
         assert_eq!(
             lines.lines().filter(|line| !line.trim().is_empty()).count(),
@@ -975,6 +1009,16 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
     }
     assert_clean_proof(&s1.close().await.expect("close first"));
     assert_clean_proof(&s2.close().await.expect("close second"));
+    assert!(
+        fs::symlink_metadata(caller.join("fixture-scenario"))
+            .expect("fixture scenario symlink")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(&scenario_target).expect("scenario sentinel"),
+        "positive\n"
+    );
     assert!(run_dirs(&caller).is_empty(), "run dirs must be cleaned after reclaim");
 
     let failing = fixture.home.join("failing-project");

@@ -1098,7 +1098,7 @@ impl OmpRpcSession {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
         let run_dir = create_run_dir(&self.cwd)?;
-        let result = self.create_process_in(&verified, &run_dir, consent).await;
+        let result = Self::create_process_in(&verified, &run_dir, consent).await;
         match result {
             Ok(mut process) => {
                 process.run_dir = Some(run_dir);
@@ -1112,7 +1112,6 @@ impl OmpRpcSession {
     }
 
     async fn create_process_in(
-        &self,
         verified: &VerifiedRuntime,
         cwd: &Path,
         consent: &Destination,
@@ -1130,12 +1129,6 @@ impl OmpRpcSession {
             .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC overlay cannot be written"))?;
         let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
         let pinned_model = format!("{}/{}", consent.provider, consent.model_id);
-        let fixture_scenario = self.cwd.join("fixture-scenario");
-        if let Ok(scenario) = fs::read_to_string(&fixture_scenario) {
-            fs::write(cwd.join("fixture-scenario"), scenario).map_err(|_| {
-                refused(Refusal::SpawnFailed, "omp RPC fixture cannot be prepared")
-            })?;
-        }
         let overlay_arg = overlay_path.to_string_lossy().into_owned();
         let raw_args = [
             "--mode",
@@ -1661,6 +1654,51 @@ mod tests {
             .push_line(&chunk("a", 1, 2, 2, "}"))
             .expect("completes");
         assert_eq!(frames, vec![serde_json::Map::new()]);
+    }
+
+    #[cfg(all(unix, not(feature = "fixture")))]
+    #[tokio::test]
+    async fn non_fixture_spawn_ignores_caller_fixture_scenario() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let caller = root.path();
+        let sentinel = caller.join("fixture-scenario");
+        std::fs::write(&sentinel, "positive\n").expect("sentinel");
+        let run_dir = super::create_run_dir(caller).expect("run dir");
+        let transport = agents_hub_core::Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        };
+        let verified = agents_hub_core::VerifiedRuntime::verify(
+            "omp".to_owned(),
+            transport,
+            std::path::Path::new("/bin/sh"),
+            Vec::new(),
+        )
+        .expect("verified sh");
+        let consent = agents_hub_core::Destination {
+            provider: "loopback".to_owned(),
+            model_id: "synthetic-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "http://127.0.0.1:43117/v1".to_owned(),
+        };
+        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent)
+            .await
+            .expect("spawn");
+        assert!(
+            !run_dir.join("fixture-scenario").exists(),
+            "non-fixture spawn copied caller fixture scenario"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).expect("sentinel"),
+            "positive\n"
+        );
+        let _proof = super::reclaim_process(
+            process,
+            super::ReclaimReason::Shutdown,
+            super::AbortObservation::NotRequested,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&run_dir);
     }
 
     #[test]

@@ -121,6 +121,7 @@ fn main() {
     let mut lines = BufReader::new(stdin.lock()).lines();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut two_turn_prompts = 0_u32;
     loop {
         let line = match lines.next() {
             Some(Ok(line)) => line,
@@ -142,6 +143,9 @@ fn main() {
                         "error": {"code": -32603, "message": "sentinel-secret-token /private/host"}
                     }));
                     hang();
+                }
+                if scenario == "init-events" {
+                    notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "init-noise"}]}}})}));
                 }
                 let identity = if scenario == "wrong-identity" { json!({"name": "other", "version": "1"}) } else { json!({"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}) };
                 respond(&mut out, &request, json!({"serverInfo": identity}));
@@ -165,6 +169,15 @@ fn main() {
                     notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "early"}]}}})}));
                     notify(&mut out, "session.status", json!({"sessionId": SESSION_ID, "status": "idle"}));
                 }
+                if scenario == "two-turns" {
+                    two_turn_prompts += 1;
+                    let text = if two_turn_prompts == 1 { "first-turn" } else { "second-turn" };
+                    notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": text}]}}})}));
+                    notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}})}));
+                    if two_turn_prompts == 1 {
+                        notify(&mut out, "session.status", json!({"sessionId": SESSION_ID, "status": "idle"}));
+                    }
+                }
                 respond(&mut out, &request, json!({"messageId": "msg-1"}));
                 if scenario == "late-response-id" {
                     send_line(&mut out, &json!({"jsonrpc": "2.0", "id": 999, "result": {}}));
@@ -175,6 +188,7 @@ fn main() {
                     hang();
                 }
                 match scenario.as_str() {
+                    "two-turns" => {}
                     "eof" => {
                         unsafe extern "C" { fn close(fd: i32) -> i32; }
                         unsafe { close(1); }

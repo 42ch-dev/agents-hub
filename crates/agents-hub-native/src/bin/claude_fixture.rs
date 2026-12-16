@@ -41,7 +41,7 @@ fn main() {
     }
     write_json(&cwd.join("fixture-env.json"), &Value::Object(env_map));
 
-    let child: Option<Child> = if scenario == "cancel" {
+    let child: Option<Child> = if matches!(scenario.as_str(), "cancel" | "cancel-eof") {
         Command::new("/bin/sleep")
             .arg("30")
             .stdin(Stdio::null())
@@ -97,6 +97,10 @@ fn main() {
                     "cancel-silent" => {
                         send_line(&mut out, &assistant_text("partial"));
                         hang();
+                    }
+                    "cancel-eof" => {
+                        send_line(&mut out, &assistant_text("partial"));
+                        wait_for_interrupt_eof(&mut lines, &cwd);
                     }
                     "sentinel-malformed" => {
                         let _ = out.write_all(b"sentinel-secret-token /private/host\n");
@@ -159,6 +163,35 @@ fn main() {
             }
             _ => {}
         }
+    }
+}
+
+fn wait_for_interrupt_eof(lines: &mut io::Lines<io::StdinLock<'_>>, cwd: &std::path::Path) -> ! {
+    loop {
+        let line = match lines.next() {
+            Some(Ok(line)) => line,
+            _ => hang(),
+        };
+        let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if parsed.get("type").and_then(Value::as_str) != Some("control_request")
+            || parsed
+                .get("request")
+                .and_then(|value| value.get("subtype"))
+                .and_then(Value::as_str)
+                != Some("interrupt")
+        {
+            continue;
+        }
+        append_line(&cwd.join("fixture-interrupts.log"), &line);
+        unsafe extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        unsafe {
+            close(1);
+        }
+        hang();
     }
 }
 

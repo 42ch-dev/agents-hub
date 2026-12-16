@@ -2034,6 +2034,25 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "omp-rpc")]
+    #[test]
+    fn omp_manifest_transport_matches_registered_omp_rpc_driver() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "omp")
+            .expect("omp manifest entry");
+        let transport = entry.transport.clone().expect("omp transport");
+        let driver = agents_hub_native::OmpRpcDriver::new();
+        assert_eq!(transport, driver.transport());
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend.driver(&transport).expect("registered omp rpc driver").id(),
+            DriverId::OmpRpc
+        );
+    }
+
     #[cfg(not(any(feature = "claude", feature = "dsh", feature = "omp-rpc")))]
     #[test]
     fn native_drivers_are_absent_without_their_features() {
