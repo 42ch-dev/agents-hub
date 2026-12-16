@@ -180,10 +180,7 @@ tty_hangs=0
 for ((round = 1; round <= ROUNDS; round++)); do
     for requested in zsh bash fish nu tcsh; do
         shell=$(select_shell "$requested")
-        case "$requested" in
-            fish) fallback=0 ;;
-            *) [[ "$shell" == /bin/sh ]] && fallback=1 || fallback=0 ;;
-        esac
+        [[ "$shell" == /bin/sh ]] && fallback=1 || fallback=0
         nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
         [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || { printf 'ERROR: nonce generation failed\n' >&2; exit 2; }
         script="$TMP/probe.$requested.$round.sh"

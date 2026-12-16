@@ -16,7 +16,7 @@ rustc --edition 2024 scripts/step0-verify.rs -o target/step0-verify
 printf '/bin/sh\n' | target/step0-verify
 ```
 
-The benchmark defaults to six rounds. `STEP0_ROUNDS` can override the count. It writes `target/step0/discovery-<UTC timestamp>.tsv`; the `batch` rows carry round, requested shell, resolved shell, fallback flag, batch status, exit status, elapsed milliseconds, clean-rc flag, and escaped raw stdout. `result` rows carry `FOUND`, `NOT_INSTALLED`, or `PROBE_FAILED`. `gap` rows record unavailable/incompatible shells. Neither `target/` nor build artifacts are committed.
+The benchmark defaults to six rounds. `STEP0_ROUNDS` can override the count. It writes `target/step0/discovery-<UTC timestamp>.tsv`; the header defines every column. `batch` rows carry round, requested shell, resolved shell, fallback flag, batch status, exit status, elapsed milliseconds, clean-rc flag, and escaped raw stdout. `result` rows carry `FOUND`, `NOT_INSTALLED`, or `PROBE_FAILED`. `gap` rows record unavailable/incompatible shells. Neither `target/` nor build artifacts are committed.
 
 ## Protocol
 
@@ -44,7 +44,7 @@ The two fixture commands are added to every batch:
 - Fixture PATH is intentionally clean. Of the 38 inventory commands, only `ollama` resolves (`/usr/local/bin/ollama`). This is expected and does not claim that other commands are absent from the owner's normal enriched PATH.
 - The shell clean batch discovers exactly two fixture paths: `ollama` and the watchdog fixture. The alias fixture is never reported.
 
-## Final measured run
+## Passing measured run
 
 Command: `bash scripts/step0-batch-discovery-bench.sh`
 
@@ -70,7 +70,7 @@ VERDICT	alias_false_positives	count=0	threshold=0	PASS
 VERDICT	dev_tty_hangs	count=0	threshold=0	PASS
 ```
 
-Verdicts: `<150 ms` **PASS**; `0 alias false positives` **PASS**; `0 /dev/tty hangs` **PASS**. The 38-candidate requirement is met. All 30 batches were clean. An earlier run using inline Python startup measured median `170.601 ms` / p95 `275.315 ms` and failed latency; caching the supervisor script in the temporary directory removed that harness startup cost. Raw failed evidence remains at `target/step0/discovery-20261216T030228Z.tsv` locally.
+This run's verdicts were: `<150 ms` **PASS**; `0 alias false positives` **PASS**; `0 /dev/tty hangs` **PASS**. The 38-candidate requirement is met. All 30 batches were clean. An earlier run using inline Python startup measured median `170.601 ms` / p95 `275.315 ms` and failed latency; caching the supervisor script in the temporary directory removed that harness startup cost. Raw failed evidence remains at `target/step0/discovery-20261216T030228Z.tsv` locally. The subsequent post-commit run below failed p95, so latency is not stable across repeated runs.
 
 Rust validation:
 
@@ -85,6 +85,19 @@ running 1 test
 test tests::trust_rules_and_identity ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 ```
+
+## Final post-commit run
+
+Re-running after the final fallback-flag correction used the same commands and produced `target/step0/discovery-20261216T030451Z.tsv`:
+
+```text
+VERDICT	rust_file_verification	paths=2	PASS
+VERDICT	latency	median_ms=70.7345	p95_ms=219.109	threshold=<150ms	FAIL
+VERDICT	alias_false_positives	count=0	threshold=0	PASS
+VERDICT	dev_tty_hangs	count=0	threshold=0	PASS
+```
+
+All 30 batches again exited cleanly, but one or more slow batches pushed p95 above the threshold. The `<150 ms` p95 verdict is therefore **not stable across runs**; the passing aggregate above must not be treated as a guaranteed performance claim. The failing raw output is retained locally and the benchmark exits nonzero on such a run.
 
 ## Limits
 
