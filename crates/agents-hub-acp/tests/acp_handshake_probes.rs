@@ -32,6 +32,7 @@ const TOOL_BUDGET: Duration = Duration::from_secs(20);
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     HandshakeReclaimed,
+    Detected,
     NotInstalled,
     UntrustedFile(String),
     ProbeFailed(String),
@@ -63,6 +64,7 @@ fn manifest_for(tool: &str, command: &str, args: &[&str]) -> Manifest {
 fn wire(outcome: &Outcome) -> &'static str {
     match outcome {
         Outcome::HandshakeReclaimed => "HANDSHAKE_RECLAIMED",
+        Outcome::Detected => "DETECTED",
         Outcome::NotInstalled => "NOT_INSTALLED",
         Outcome::UntrustedFile(_) => "UNTRUSTED_FILE",
         Outcome::ProbeFailed(_) => "PROBE_FAILED",
@@ -112,6 +114,12 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
             "not-observed"
         };
         match verdict {
+            Some(Discovered::Detected) => {
+                println!(
+                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} result=DETECTED skipped=no_transport"
+                );
+                Outcome::Detected
+            }
             Some(Discovered::Verified(runtime)) => {
                 let driver = AcpDriver::new();
                 let handshake_started = Instant::now();
@@ -268,6 +276,7 @@ async fn refused_handshake_returns_failure_classification() {
             outcome,
             Outcome::HandshakeFailed(Refusal::ProtocolError)
                 | Outcome::HandshakeFailed(Refusal::Timeout)
+                | Outcome::HandshakeFailed(Refusal::ProbeFailed)
         ),
         "unexpected outcome: {outcome:?}"
     );
