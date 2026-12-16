@@ -16,7 +16,7 @@ use agents_hub_core::{
     Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason, Transport,
     TurnFrame, TurnRequest,
 };
-use agents_hub_native::{OmpRpcDriver, OmpRpcTimeouts};
+use agents_hub_native::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -364,6 +364,12 @@ async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clea
         .expect("positive turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_eq!(outcome.usage, None);
+    let observation = session.as_any()
+        .downcast_ref::<OmpRpcSession>()
+        .expect("concrete omp RPC session")
+        .rpc_writes();
+    assert_eq!(observation.prompts(), 1, "transport boundary observed the prompt write");
+    assert!(observation.writes() > 1, "prelude commands were observed too");
     assert_eq!(
         recorder.frames(),
         vec![TurnFrame::Text {

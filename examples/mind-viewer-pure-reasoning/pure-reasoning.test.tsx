@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
+import type { FrameView } from "agents-hub";
 import { openPureReasoning, pureRefusal, scriptedConsent, syntheticConsent, turnPureReasoning } from "./src/pure-reasoning";
 
 const acpEntries: Record<string, boolean> = { opencode: true, kimi: true, agy: true };
@@ -104,14 +105,14 @@ test("installed omp RPC refuses an unreadable destination before writing a promp
   const hubWithCwd = real.hub;
   try {
     const { session } = real;
-    const frames: string[] = [];
+    const frames: FrameView[] = [];
     let refusal = null;
     try {
       await turnPureReasoning(
         session,
         '{"ok":true}',
         (frame) => {
-          if (frame.kind === "text") frames.push(frame.delta);
+          frames.push(frame);
         },
         { ...syntheticConsent, baseUrl: "https://:443" },
       );
@@ -120,7 +121,9 @@ test("installed omp RPC refuses an unreadable destination before writing a promp
     }
     expect(refusal?.code).toBe("PRELUDE_MODEL_UNREADABLE");
     expect(frames).toEqual([]);
-    expect(await app.fake("agents-hub", "prompt_count")).toBe(0);
+    const writes = session.rpcWrites();
+    expect(writes).not.toBeNull();
+    expect(writes!.prompts).toBe(0);
     let closeCode = null;
     try {
       const proof = await session.close();
@@ -128,7 +131,7 @@ test("installed omp RPC refuses an unreadable destination before writing a promp
     } catch (error) {
       closeCode = pureRefusal(error).code;
     }
-    console.log(`OMP_REAL_RUNTIME entry=omp launch=sealed promptWrites=0 refusal=${refusal?.code} close=${closeCode} positiveTurn=false`);
+    console.log(`OMP_REAL_RUNTIME entry=omp launch=sealed promptWrites=${writes!.prompts} rpcWrites=${writes!.writes} observedFrames=${frames.length} frameKinds=${frames.map((frame) => frame.kind).join(",")} refusal=${refusal?.code} close=${closeCode} positiveTurn=false`);
     expect(closeCode).not.toBeNull();
   } finally {
     await hubWithCwd.close();

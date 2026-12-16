@@ -302,8 +302,13 @@ fn sensitive_key(key: &str) -> bool {
         "api_key",
         "apikey",
         "secret",
+        "command",
+        "cmd",
+        "shell",
+        "argv",
+        "executable",
     ]
-    .contains(&key.as_str())
+        .contains(&key.as_str())
         || key.ends_with("_key")
         || key.contains("token")
         || key.contains("secret")
@@ -341,6 +346,9 @@ fn sanitize_json(value: Value, depth: usize) -> Option<Value> {
                 if sensitive_key(&key) {
                     continue;
                 }
+                if key.len() > MAX_STRING_BYTES || unsafe_text(&key) {
+                    return None;
+                }
                 sanitized.insert(key, sanitize_json(value, depth + 1)?);
             }
             Some(Value::Object(sanitized))
@@ -372,12 +380,11 @@ fn unsafe_text(value: &str) -> bool {
     {
         return true;
     }
-    for (index, _) in value.match_indices(':') {
-        if value[..index].ends_with('/') || value[..index].contains("://") {
-            let tail = &value[index + 1..];
-            if tail.contains('@') || tail.contains('?') || tail.contains("://") {
-                return true;
-            }
+    if let Some(scheme) = value.find("://") {
+        let tail = &value[scheme + 3..];
+        let authority_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        if tail[..authority_end].contains('@') || tail[authority_end..].starts_with('?') {
+            return true;
         }
     }
     if ["sk-", "ghp_", "github_pat_", "xoxb-", "AKIA"]
@@ -522,6 +529,31 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn sanitizes_keys_and_omits_command_bearing_fields() {
+        assert_eq!(
+            sanitize_input(json!({
+                "nested": {"/Users/canary/private": 1},
+                "keep": "yes"
+            })),
+            None
+        );
+        assert_eq!(
+            sanitize_input(json!({"command": "fixture-command", "keep": "yes"})),
+            Some(json!({"keep": "yes"}))
+        );
+        assert_eq!(
+            sanitize_input(json!({"nested": {"https://user@example.invalid/x?sig=canary": 1}})),
+            None
+        );
+        assert_eq!(
+            sanitize_input(json!({"nested": {"x".repeat(MAX_STRING_BYTES + 1): 1}})),
+            None
+        );
+        assert!(unsafe_text("https://user@example.invalid/x?sig=canary"));
+        assert!(!unsafe_text("https://example.invalid/x"));
     }
 
     #[test]
