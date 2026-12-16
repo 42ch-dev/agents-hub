@@ -308,7 +308,7 @@ fn sensitive_key(key: &str) -> bool {
         "argv",
         "executable",
     ]
-        .contains(&key.as_str())
+    .contains(&key.as_str())
         || key.ends_with("_key")
         || key.contains("token")
         || key.contains("secret")
@@ -380,12 +380,45 @@ fn unsafe_text(value: &str) -> bool {
     {
         return true;
     }
-    if let Some(scheme) = value.find("://") {
-        let tail = &value[scheme + 3..];
-        let authority_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
-        if tail[..authority_end].contains('@') || tail[authority_end..].starts_with('?') {
+    let mut rest = value;
+    while let Some(scheme) = rest.find("://") {
+        rest = &rest[scheme + 3..];
+        let end = rest
+            .find(|character: char| {
+                character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>')
+            })
+            .unwrap_or(rest.len());
+        let url = &rest[..end];
+        let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+        if url[..authority_end].contains('@') {
             return true;
         }
+        if let Some(query) = url.split_once('?').map(|(_, query)| query) {
+            for parameter in query.split(['&', ';', '#']) {
+                let (name, _) = parameter.split_once('=').unwrap_or((parameter, ""));
+                let name = name.to_ascii_lowercase();
+                if [
+                    "sig",
+                    "signature",
+                    "token",
+                    "key",
+                    "secret",
+                    "password",
+                    "passwd",
+                    "api_key",
+                    "apikey",
+                    "authorization",
+                    "auth",
+                    "credential",
+                    "credentials",
+                ]
+                .contains(&name.as_str())
+                {
+                    return true;
+                }
+            }
+        }
+        rest = &rest[end..];
     }
     if ["sk-", "ghp_", "github_pat_", "xoxb-", "AKIA"]
         .iter()
@@ -554,6 +587,53 @@ mod tests {
         );
         assert!(unsafe_text("https://user@example.invalid/x?sig=canary"));
         assert!(!unsafe_text("https://example.invalid/x"));
+        for url in [
+            "https://example.invalid/x?sig=canary",
+            "https://example.invalid/x?token=canary",
+            "https://example.invalid/x?key=canary",
+            "https://example.invalid/x?secret=canary",
+            "https://example.invalid/x?signature=canary",
+            "https://example.invalid/x#fragment?password=canary",
+            "https://example.invalid/x https://example.invalid/y?sig=canary",
+            "https://example.invalid/x?sig=canary https://example.invalid/y",
+        ] {
+            assert!(unsafe_text(url), "unsafe URL accepted: {url}");
+            assert_eq!(
+                sanitize_string(url.to_owned()),
+                None,
+                "unsafe value accepted: {url}"
+            );
+            assert_eq!(
+                sanitize_input(json!({"nested": {"link": url}})),
+                None,
+                "unsafe value accepted in JSON: {url}"
+            );
+            assert!(
+                sanitize_input(json!({"nested": {url: "safe"}})).is_none_or(|input| {
+                    input["nested"]
+                        .as_object()
+                        .expect("nested object")
+                        .is_empty()
+                }),
+                "unsafe key was retained: {url}"
+            );
+        }
+        for url in [
+            "https://example.invalid/x",
+            "https://example.invalid/x?view=full&page=2",
+            "https://example.invalid/x https://example.invalid/y?view=full",
+        ] {
+            assert!(!unsafe_text(url), "safe URL rejected: {url}");
+            assert_eq!(sanitize_string(url.to_owned()), Some(url.to_owned()));
+            assert_eq!(
+                sanitize_input(json!({"nested": {url: "safe"}})),
+                Some(json!({"nested": {url: "safe"}}))
+            );
+            assert_eq!(
+                sanitize_input(json!({"nested": {"link": url}})),
+                Some(json!({"nested": {"link": url}}))
+            );
+        }
     }
 
     #[test]
