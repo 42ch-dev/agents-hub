@@ -24,7 +24,7 @@ macro_rules! opaque_handle {
                 &self.0
             }
 
-            pub(crate) fn mint() -> Self {
+            pub fn mint() -> Self {
                 // shortcut: the pinned 22-hex token carries 88 bits, upgrade the format before requiring 128-bit entropy.
                 let mut bytes = [0_u8; 16];
                 getrandom::fill(&mut bytes)

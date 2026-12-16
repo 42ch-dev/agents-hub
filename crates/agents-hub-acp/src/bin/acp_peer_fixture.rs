@@ -1,0 +1,268 @@
+//! Deterministic ACP agent peer fixture driven by `FIXTURE_PLAN`.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::{Command, Stdio as ProcStdio};
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
+    InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
+    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
+    TextContent, ToolCallUpdate, ToolCallUpdateFields,
+};
+use agent_client_protocol::{Agent, Client, Result, Stdio};
+
+#[derive(Clone, Copy, Debug)]
+enum Plan {
+    Echo { frames: usize, bytes: usize },
+    Permission,
+    Hang { ignore_cancel: bool },
+    Child { seconds: u64 },
+}
+
+fn parse_plan() -> std::result::Result<(Plan, bool), String> {
+    let raw = std::env::var("FIXTURE_PLAN").unwrap_or_else(|_| "echo 3 8".to_owned());
+    let ignore_term = raw.split_whitespace().any(|token| token == "ignore-term");
+    let tokens: Vec<&str> = raw
+        .split_whitespace()
+        .filter(|token| *token != "ignore-term")
+        .collect();
+    let plan = if tokens.is_empty() {
+        Plan::Echo {
+            frames: 1,
+            bytes: 8,
+        }
+    } else {
+        match tokens[0] {
+            "echo" => Plan::Echo {
+                frames: tokens.get(1).and_then(|value| value.parse().ok()).unwrap_or(3),
+                bytes: tokens.get(2).and_then(|value| value.parse().ok()).unwrap_or(8),
+            },
+            "permission" => Plan::Permission,
+            "hang" => Plan::Hang {
+                ignore_cancel: false,
+            },
+            "hang-ignore-cancel" => Plan::Hang {
+                ignore_cancel: true,
+            },
+            "child" => Plan::Child {
+                seconds: tokens
+                    .get(1)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(30),
+            },
+            "ignore-term" => Plan::Echo {
+                frames: 1,
+                bytes: 8,
+            },
+            other => return Err(format!("unknown FIXTURE_PLAN `{other}`")),
+        }
+    };
+    Ok((plan, ignore_term))
+}
+
+#[cfg(unix)]
+fn ignore_sigterm() {
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: *const u8) -> *const u8;
+    }
+    const SIGTERM: i32 = 15;
+    // SIG_IGN is the integer value 1 cast to a signal handler pointer.
+    unsafe {
+        signal(SIGTERM, 1usize as *const u8);
+    }
+}
+
+#[cfg(not(unix))]
+fn ignore_sigterm() {}
+
+fn record_line(path: &PathBuf, line: &str) {
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let _ = writeln!(file, "{line}");
+}
+
+fn init_pid_file() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("FIXTURE_PID_FILE")?);
+    let _ = fs::write(&path, format!("leader={}\n", std::process::id()));
+    Some(path)
+}
+
+struct State {
+    plan: Plan,
+    pending: Mutex<Option<agent_client_protocol::v1::Responder<PromptResponse>>>,
+    pid_file: Option<PathBuf>,
+}
+
+fn echo_text(index: usize, bytes: usize) -> String {
+    let mut text = format!("f{index}:");
+    if text.len() >= bytes {
+        text.truncate(bytes);
+    } else {
+        while text.len() < bytes {
+            text.push('x');
+        }
+    }
+    text
+}
+
+fn send_text(cx: &ConnectionTo<Client>, session_id: &SessionId, text: String) -> Result<()> {
+    cx.send_notification(SessionNotification::new(
+        session_id.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+            TextContent::new(text),
+        ))),
+    ))
+}
+
+fn handle_prompt(
+    prompt: PromptRequest,
+    responder: agent_client_protocol::v1::Responder<PromptResponse>,
+    cx: ConnectionTo<Client>,
+    state: Arc<State>,
+) -> Result<()> {
+    let session_id = prompt.session_id.clone();
+    match state.plan {
+        Plan::Echo { frames, bytes } => {
+            for index in 0..frames {
+                send_text(&cx, &session_id, echo_text(index, bytes))?;
+            }
+            responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+            Ok(())
+        }
+        Plan::Permission => {
+            cx.clone().spawn(async move {
+                let mut fields = ToolCallUpdateFields::default();
+                fields.title = Some("Run the fixture tool".to_owned());
+                fields.name = Some("fixture.tool".to_owned());
+                let options = vec![
+                    PermissionOption::new("deny-once", "Deny", PermissionOptionKind::RejectOnce),
+                    PermissionOption::new(
+                        "allow-once",
+                        "Allow once",
+                        PermissionOptionKind::AllowOnce,
+                    ),
+                ];
+                let request = RequestPermissionRequest::new(
+                    session_id,
+                    ToolCallUpdate::new("fixture-call-1", fields),
+                    options,
+                );
+                let stop = match cx.send_request(request).block_task().await {
+                    Ok(response) => match response.outcome {
+                        RequestPermissionOutcome::Selected(selected)
+                            if selected.option_id.0.as_ref() == "allow-once" =>
+                        {
+                            StopReason::EndTurn
+                        }
+                        _ => StopReason::Cancelled,
+                    },
+                    Err(_) => StopReason::Cancelled,
+                };
+                responder.respond(PromptResponse::new(stop))?;
+                Ok(())
+            })?;
+            Ok(())
+        }
+        Plan::Hang { .. } => {
+            *state.pending.lock().expect("pending lock") = Some(responder);
+            Ok(())
+        }
+        Plan::Child { seconds } => {
+            if let Ok(child) = Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("trap '' TERM; exec /bin/sleep {seconds}"))
+                .stdin(ProcStdio::null())
+                .stdout(ProcStdio::null())
+                .stderr(ProcStdio::null())
+                .spawn()
+            {
+                if let Some(path) = &state.pid_file {
+                    record_line(path, &format!("child={}", child.id()));
+                }
+            }
+            send_text(&cx, &session_id, echo_text(0, 8))?;
+            responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+            Ok(())
+        }
+    }
+}
+
+async fn run() -> Result<()> {
+    let (plan, ignore_term) = match parse_plan() {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    if ignore_term {
+        ignore_sigterm();
+    }
+    let pid_file = init_pid_file();
+    let state = Arc::new(State {
+        plan,
+        pending: Mutex::new(None),
+        pid_file,
+    });
+    let prompt_state = state.clone();
+    let cancel_state = state.clone();
+    Agent
+        .v1()
+        .name("agents-hub-acp-fixture")
+        .on_receive_request(
+            async move |initialize: InitializeRequest, responder, _cx| {
+                responder.respond(
+                    InitializeResponse::new(initialize.protocol_version)
+                        .agent_capabilities(AgentCapabilities::new()),
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_new_session: NewSessionRequest, responder, _cx| {
+                responder.respond(NewSessionResponse::new(SessionId::new("fixture-session")))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |prompt: PromptRequest, responder, cx| {
+                handle_prompt(prompt, responder, cx, prompt_state.clone())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |_cancel: CancelNotification, _cx| {
+                if let Plan::Hang {
+                    ignore_cancel: false,
+                } = cancel_state.plan
+                {
+                    if let Some(responder) =
+                        cancel_state.pending.lock().expect("pending lock").take()
+                    {
+                        let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
+                    }
+                }
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_to(Stdio::new())
+        .await
+}
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    if let Err(error) = runtime.block_on(run()) {
+        eprintln!("acp-peer-fixture: {error}");
+        std::process::exit(1);
+    }
+}
