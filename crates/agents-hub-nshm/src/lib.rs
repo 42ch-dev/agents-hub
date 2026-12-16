@@ -122,12 +122,14 @@ pub struct OpenOptions {
 pub struct DiscoveryView {
     /// Verified runtime handles.
     pub runtimes: Vec<RuntimeView>,
-    /// Entry identifiers that were not installed.
+    /// Command or alias spellings that were not installed.
     pub not_installed: Vec<String>,
-    /// Entry identifiers whose runtime probe failed.
+    /// Command or alias spellings whose runtime probe failed.
     pub probe_failed: Vec<String>,
-    /// Entry identifiers whose runtime failed trust checks.
+    /// Command or alias spellings whose runtime failed trust checks.
     pub untrusted: Vec<String>,
+    /// Command or alias spellings detected without a verified transport.
+    pub detected: Vec<String>,
 }
 
 /// Negotiated handshake facts without host runtime details.
@@ -886,6 +888,7 @@ impl AgentsHub {
             not_installed: Vec::new(),
             probe_failed: Vec::new(),
             untrusted: Vec::new(),
+            detected: Vec::new(),
         };
         let mut handles = std::collections::BTreeSet::new();
         for (command, discovered) in report.candidates {
@@ -910,6 +913,7 @@ impl AgentsHub {
                 Discovered::NotInstalled => view.not_installed.push(command),
                 Discovered::ProbeFailed(_) => view.probe_failed.push(command),
                 Discovered::UntrustedFile(_) => view.untrusted.push(command),
+                Discovered::Detected => view.detected.push(command),
             }
         }
         #[cfg(feature = "fixture")]
@@ -985,10 +989,14 @@ impl AgentsHub {
             .probe(&handle, &backend.registry)
             .await
             .map_err(refusal_to_js_error)?;
+        let verified = backend
+            .registry
+            .resolve(&report.runtime)
+            .map_err(refusal_to_js_error)?;
         Ok(ProbeView {
             runtime: RuntimeView {
                 handle: report.runtime.as_str().to_owned(),
-                entry: String::new(),
+                entry: verified.entry_id.clone(),
             },
             driver: format!("{:?}", report.driver).to_ascii_lowercase(),
             negotiated: report.negotiated.into(),
@@ -1022,40 +1030,8 @@ impl AgentsHub {
             _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
         };
         let declared = driver.declared();
-        let missing = [
-            (required.streaming, declared.streaming, "streaming"),
-            (required.cancel, declared.cancel, "cancel"),
-            (
-                required.zero_tool_seal,
-                declared.zero_tool_seal,
-                "zero_tool_seal",
-            ),
-            (
-                required.destination_attestation,
-                declared.destination_attestation,
-                "destination_attestation",
-            ),
-            (
-                required.permission_policy,
-                declared.permission_policy,
-                "permission_policy",
-            ),
-            (
-                required.mcp_injection,
-                declared.mcp_injection,
-                "mcp_injection",
-            ),
-            (required.resume, declared.resume, "resume"),
-        ];
-        if let Some((_, _, name)) = missing
-            .into_iter()
-            .find(|(required, actual, _)| *required && !actual)
-        {
-            return Err(refusal_to_js_error(Refused {
-                code: Refusal::Unsupported,
-                message: format!("driver does not support {name}"),
-                source: None,
-            }));
+        if !declared.covers(required) {
+            return Err(refusal_to_js_error(Refused::from(Refusal::Unsupported)));
         }
         #[cfg(feature = "fixture")]
         let scripted = matches!(&transport, Transport::Rpc { protocol, .. } if protocol == "agents-hub-fixture");
