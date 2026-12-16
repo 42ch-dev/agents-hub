@@ -380,14 +380,14 @@ fn unsafe_text(value: &str) -> bool {
     {
         return true;
     }
-    let mut rest = value;
-    while let Some(scheme) = rest.find("://") {
-        rest = &rest[scheme + 3..];
-        let end = rest
+    for (scheme, _) in value.match_indices("://") {
+        let rest = &value[scheme + 3..];
+        let next_scheme = rest.find("://").unwrap_or(rest.len());
+        let end = rest[..next_scheme]
             .find(|character: char| {
-                character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>')
+                character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>' | ')' | ']')
             })
-            .unwrap_or(rest.len());
+            .unwrap_or(next_scheme);
         let url = &rest[..end];
         let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
         if url[..authority_end].contains('@') {
@@ -418,7 +418,6 @@ fn unsafe_text(value: &str) -> bool {
                 }
             }
         }
-        rest = &rest[end..];
     }
     if ["sk-", "ghp_", "github_pat_", "xoxb-", "AKIA"]
         .iter()
@@ -596,6 +595,10 @@ mod tests {
             "https://example.invalid/x#fragment?password=canary",
             "https://example.invalid/x https://example.invalid/y?sig=canary",
             "https://example.invalid/x?sig=canary https://example.invalid/y",
+            "[docs](https://example.invalid/a?view=full)[file](https://files.invalid/b?sig=canary)",
+            "https://example.invalid/a?view=full)[file](https://files.invalid/b?sig=canary",
+            "https://example.invalid/a?view=fullhttps://files.invalid/b?sig=canary",
+            "https://example.invalid/a?sig=canary[file](https://files.invalid/b?view=full)",
         ] {
             assert!(unsafe_text(url), "unsafe URL accepted: {url}");
             assert_eq!(
@@ -622,6 +625,8 @@ mod tests {
             "https://example.invalid/x",
             "https://example.invalid/x?view=full&page=2",
             "https://example.invalid/x https://example.invalid/y?view=full",
+            "[docs](https://example.invalid/a?view=full)[file](https://files.invalid/b?page=2)",
+            "https://example.invalid/a?view=fullhttps://files.invalid/b?page=2",
         ] {
             assert!(!unsafe_text(url), "safe URL rejected: {url}");
             assert_eq!(sanitize_string(url.to_owned()), Some(url.to_owned()));
