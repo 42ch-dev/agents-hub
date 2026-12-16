@@ -6,12 +6,12 @@ Aggregated SDK for agents harness runtimes.
 
 ## Status
 
-Early-stage. The Killing Experiment prototype is complete on branch
-`001-killing-experiment`; no release has been published yet. See the
-[Killing Experiment report](docs/killing-experiment/report.md) for measured
-results and the `go` recommendation for `002-full-extraction`, and the
-[proposed license-alignment ADR](.agents/adr/proposed/architecture/2026-12-16-license-alignment.md)
-for the pending owner decision. `LICENSE` remains MIT until that decision.
+Early-stage. The kernel prototype is complete; no release has been published
+yet. `agents-hub` is licensed under Apache-2.0. Current kernel contracts and
+invariants are described in the
+[kernel spec](.agents/specs/architecture/agents-hub-kernel.md), and the license
+decision is recorded in the
+[license alignment ADR](.agents/adr/implemented/architecture/2026-12-16-license-alignment.md).
 
 ## Workspace
 
@@ -34,16 +34,15 @@ bash scripts/killing-experiment-loc-report.sh
 ```
 
 Run a prototype or fixture from its directory with `nsh check` and
-`nsh test --release`; full commands are in the
-[Killing Experiment report](docs/killing-experiment/report.md).
+`nsh test --release`.
 
 ## Repository layout
 
 - `.mstarc` — Morning Star harness layout declaration
-- `.agents/` — harness rules (`AGENTS.md`), ADR corpus, and skills
-- `docs/` — Step 0 baselines and the Killing Experiment report
-- `LICENSE` — MIT
+- `.agents/` — harness rules (`AGENTS.md`), ADR corpus, specs, knowledge, and skills
+- `NOTICE` — project attribution and extraction records
+- `LICENSE` — Apache-2.0
 
 ## License
 
-[MIT](LICENSE) © 2026 42ch.dev
+[Apache-2.0](LICENSE) © 2026 42ch.dev
