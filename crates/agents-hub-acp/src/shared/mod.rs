@@ -128,11 +128,11 @@ struct FirstByteReader {
 }
 
 impl FirstByteReader {
-    fn new(inner: ChildStdout, trace: Arc<HandshakeTrace>) -> Self {
+    fn with_startup(inner: ChildStdout, trace: Arc<HandshakeTrace>, startup: Instant) -> Self {
         Self {
             inner,
             trace,
-            startup: Some(Box::pin(tokio::time::sleep(STARTUP_BUDGET))),
+            startup: Some(Box::pin(tokio::time::sleep_until(startup.into()))),
         }
     }
 }
@@ -154,6 +154,10 @@ impl AsyncRead for FirstByteReader {
         }
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            self.startup = None;
+            self.trace.startup_timed_out.store(false, Ordering::SeqCst);
+        }
         if let Poll::Ready(Ok(())) = &poll {
             if buf.filled().len() > before {
                 self.trace.mark_first_byte();
@@ -174,8 +178,9 @@ fn stage_timeout(stage: HandshakeStage) -> Refused {
 async fn wait_handshake<T>(
     ready_rx: &mut oneshot::Receiver<Result<T, Refused>>,
     trace: &HandshakeTrace,
+    deadlines: &Deadlines,
 ) -> Result<T, Refused> {
-    match tokio::time::timeout(HANDSHAKE_BUDGET, ready_rx).await {
+    match tokio::time::timeout_at(deadlines.total.into(), ready_rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => {
             if trace.startup_timed_out() {
@@ -220,7 +225,8 @@ fn map_acp_error(error: AcpError) -> Refused {
     };
     Refused {
         code,
-        message: format!("ACP error: {}", error.message),
+        // Peer text may echo request or credential material.
+        message: "ACP peer returned an error".to_owned(),
         source: Some(Box::new(error)),
     }
 }
@@ -325,7 +331,7 @@ fn map_notification(
     map_update(&notification.update)
 }
 
-fn shutdown_request() -> ReclaimRequest {
+fn session_shutdown_request() -> ReclaimRequest {
     ReclaimRequest {
         reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
         abort: AbortObservation::NotRequested,
@@ -409,7 +415,8 @@ impl AcpDriver {
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
         let declared = declared_capabilities();
-        let (tree, stdio, runtime_handle) =
+        let deadlines = Deadlines::new();
+        let (mut tree, stdio, runtime_handle) =
             spawn_acp(&self.supervisor, runtime, registry, &options.cwd).await?;
 
         let active = watch::channel(false).0;
@@ -422,6 +429,7 @@ impl AcpDriver {
         let trace = HandshakeTrace::new();
         let (ready_tx, mut ready_rx) =
             oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
+
         let policy = options.policy.clone();
         let cwd = options.cwd.clone();
         let notify_shared = shared.clone();
@@ -450,13 +458,13 @@ impl AcpDriver {
             );
         let transport = ByteStreams::new(
             stdio.stdin.compat_write(),
-            FirstByteReader::new(stdio.stdout, trace.clone()).compat(),
+            FirstByteReader::with_startup(stdio.stdout, trace.clone(), deadlines.startup).compat(),
         );
         let join = tokio::spawn(async move {
             let result = builder
                 .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
                     let init = match tokio::time::timeout(
-                        INITIALIZE_BUDGET,
+                        deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
                         connection
                             .send_request(InitializeRequest::new(ProtocolVersion::V1))
                             .block_task(),
@@ -476,7 +484,7 @@ impl AcpDriver {
                     let negotiated = declared.narrow(observed_from_agent(&init.agent_capabilities));
                     task_trace.set_stage(HandshakeStage::SessionNew);
                     let new_session = match tokio::time::timeout(
-                        SESSION_BUDGET,
+                        deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
                         connection
                             .send_request(NewSessionRequest::new(cwd))
                             .block_task(),
@@ -497,13 +505,15 @@ impl AcpDriver {
                         Some(new_session.session_id.clone());
                     let _ =
                         ready_tx.send(Ok((connection.clone(), new_session.session_id, negotiated)));
+
                     connection.incoming_closed().await;
                     Ok(())
                 })
                 .await;
             let _ = result;
         });
-        match wait_handshake(&mut ready_rx, &trace).await {
+        let handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
+        match handshake {
             Ok((connection, session_id, negotiated)) => Ok(AcpSession {
                 id: SessionHandle::mint(),
                 negotiated,
@@ -519,8 +529,8 @@ impl AcpDriver {
             }),
             Err(refusal) => {
                 join.abort();
-                let _ = tree.reclaim(shutdown_request()).await;
-                Err(refusal)
+                let proof = tree.reclaim(deadlines.shutdown_request()).await;
+                Err(deadlines.cleanup_error(refusal, &proof))
             }
         }
     }
@@ -546,9 +556,11 @@ impl Driver for AcpDriver {
         registry: &RuntimeRegistry,
     ) -> Result<ProbeReport, Refused> {
         let declared = declared_capabilities();
+        let deadlines = Deadlines::new();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let (tree, stdio, runtime_handle) =
+        let (mut tree, stdio, runtime_handle) =
             spawn_acp(&self.supervisor, runtime, registry, &cwd).await?;
+
         let policy = DenyAll::policy();
         let trace = HandshakeTrace::new();
         let (ready_tx, mut ready_rx) =
@@ -568,15 +580,14 @@ impl Driver for AcpDriver {
             );
         let transport = ByteStreams::new(
             stdio.stdin.compat_write(),
-            FirstByteReader::new(stdio.stdout, trace.clone()).compat(),
+            FirstByteReader::with_startup(stdio.stdout, trace.clone(), deadlines.startup).compat(),
         );
         let task_trace = trace.clone();
         let join = tokio::spawn(async move {
             let result = builder
                 .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
-                    let started = Instant::now();
                     let outcome = match tokio::time::timeout(
-                        INITIALIZE_BUDGET,
+                        deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
                         connection
                             .send_request(InitializeRequest::new(ProtocolVersion::V1))
                             .block_task(),
@@ -584,7 +595,7 @@ impl Driver for AcpDriver {
                     .await
                     {
                         Ok(Ok(init)) => Ok((
-                            started.elapsed(),
+                            deadlines.started.elapsed(),
                             declared.narrow(observed_from_agent(&init.agent_capabilities)),
                         )),
                         Ok(Err(error)) => Err(task_trace.classify_error(error)),
@@ -656,6 +667,7 @@ impl AcpSession {
         if let Some(handle) = self.connection_task.lock().expect("task lock").take() {
             handle.abort();
         }
+
         Ok(proof)
     }
 }
@@ -755,6 +767,6 @@ impl Session for AcpSession {
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
         self.closed.store(true, Ordering::SeqCst);
-        self.reclaim(shutdown_request()).await
+        self.reclaim(session_shutdown_request()).await
     }
 }

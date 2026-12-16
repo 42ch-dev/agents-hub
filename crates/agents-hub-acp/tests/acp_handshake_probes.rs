@@ -3,14 +3,18 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use agents_hub_acp::AcpDriver;
 use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub_core::manifest::Manifest;
 use agents_hub_core::supervise::Supervisor;
-use agents_hub_core::{DenyAll, RuntimeRegistry, Session, SessionOptions};
+use agents_hub_core::supervise::{Cleanup, TreeExit};
+use agents_hub_core::{DenyAll, Refusal, RuntimeRegistry, Session, SessionOptions};
 use tempfile::TempDir;
+
+static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Pinned local ACP recipes for the five Task 3 probes (extraction-contracts §5.4).
 const HARNESSES: [(&str, &[&str]); 5] = [
@@ -27,11 +31,13 @@ const TOOL_BUDGET: Duration = Duration::from_secs(20);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
-    Verified,
+    HandshakeReclaimed,
     NotInstalled,
     UntrustedFile(String),
     ProbeFailed(String),
     Timeout,
+    ReclaimFailed(Refusal),
+    HandshakeFailed(Refusal),
 }
 
 unsafe extern "C" {
@@ -42,15 +48,6 @@ fn current_uid() -> u32 {
     unsafe { geteuid() }
 }
 
-fn lookup_on_path(name: &str) -> (Option<PathBuf>, Duration) {
-    let started = Instant::now();
-    let found = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(name))
-            .find(|candidate| candidate.is_file())
-    });
-    (found, started.elapsed())
-}
 
 fn manifest_for(tool: &str, command: &str, args: &[&str]) -> Manifest {
     let args_json = args
@@ -65,16 +62,8 @@ fn manifest_for(tool: &str, command: &str, args: &[&str]) -> Manifest {
 }
 
 async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
-    let (lookup, lookup_ms) = lookup_on_path(command);
-    let lookup_text = lookup.as_ref().map_or_else(
-        || "none".to_owned(),
-        |path| {
-            fs::canonicalize(path)
-                .unwrap_or_else(|_| path.clone())
-                .display()
-                .to_string()
-        },
-    );
+    let lookup_ms = Duration::ZERO;
+    let lookup_text = "discovery-verified".to_owned();
     let manifest = manifest_for(tool, command, args);
     let registry = RuntimeRegistry::new();
     let env = ProbeEnv {
@@ -109,10 +98,11 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
                         let close = session.close().await;
                         let shutdown_ms = close_started.elapsed().as_millis();
                         println!(
-                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} lookup_ms={} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result=OK close={:?}",
+                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} lookup_ms={} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={} close={:?}",
                             lookup_ms.as_millis(),
                             close.map(|proof| proof.class())
                         );
+                        Outcome::HandshakeReclaimed
                     }
                     Err(refusal) => {
                         let handshake_ms = handshake_started.elapsed().as_millis();
@@ -122,9 +112,9 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
                             refusal.code.as_str(),
                             refusal.message
                         );
+                        return Outcome::HandshakeFailed(refusal.code);
                     }
                 }
-                Outcome::Verified
             }
             Some(Discovered::NotInstalled) => {
                 println!(

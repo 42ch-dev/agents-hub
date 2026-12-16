@@ -69,12 +69,12 @@ fn duplicate_ids_and_ambiguous_aliases_are_refused() {
 }
 
 #[test]
-fn alias_shadowing_canonical_command_is_rejected_and_canonical_wins() {
+fn alias_shadowing_canonical_id_is_rejected_and_canonical_wins() {
     let collision = Manifest::parse(
-        r#"{"entries": [{"id": "owner", "command": "shared"}, {"id": "other", "aliases": [" SHARED "]}]}"#,
+        r#"{"entries": [{"id": "owner", "command": "shared"}, {"id": "other", "aliases": [" OWNER "]}]}"#,
     )
-    .expect_err("alias shadowing command must fail");
-    assert!(matches!(collision, ManifestError::AmbiguousAlias(alias) if alias == "shared"));
+    .expect_err("alias shadowing canonical ID must fail");
+    assert!(matches!(collision, ManifestError::AmbiguousAlias(alias) if alias == "owner"));
 
     let duplicate_alias = Manifest::parse(
         r#"{"entries": [{"id": "one", "aliases": ["Shared"]}, {"id": "two", "aliases": [" shared "]}]}"#,

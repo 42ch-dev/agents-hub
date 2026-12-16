@@ -17,7 +17,7 @@ use agent_client_protocol::{Agent, ByteStreams, Client, on_receive_notification}
 use agents_hub_acp::AcpDriver;
 use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub_core::manifest::Manifest;
-use agents_hub_core::supervise::Supervisor;
+use agents_hub_core::supervise::{AbortObservation, ReclaimRequest, Supervisor};
 use agents_hub_core::{
     DenyAll, Driver, Refusal, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
 };
@@ -303,7 +303,7 @@ async fn malformed_json_and_immediate_eof_are_protocol_errors() {
 // cargo test -p agents-hub-acp --features fixture --test opencode_handshake \
 //   live_opencode_and_kimi_diagnosis -- --ignored --nocapture
 #[derive(Default)]
-struct ProbeResult {
+struct DirectResult {
     first_byte_ms: Option<u128>,
     initialize_ms: Option<u128>,
     session_new_ms: Option<u128>,
@@ -312,8 +312,7 @@ struct ProbeResult {
 
 struct TimedFirstByte {
     inner: ChildStdout,
-    started: Instant,
-    result: Arc<Mutex<ProbeResult>>,
+    trace: Arc<DirectTrace>,
     startup: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -336,9 +335,9 @@ impl AsyncRead for TimedFirstByte {
         if let Poll::Ready(Ok(())) = &poll {
             if buf.filled().len() > before {
                 {
-                    let mut result = self.result.lock().expect("probe result lock");
+                    let mut result = self.trace.result.lock().expect("probe result");
                     if result.first_byte_ms.is_none() {
-                        result.first_byte_ms = Some(self.started.elapsed().as_millis());
+                        result.first_byte_ms = Some(self.trace.started.elapsed().as_millis());
                     }
                 }
                 self.startup = None;
@@ -350,74 +349,47 @@ impl AsyncRead for TimedFirstByte {
 
 fn lookup_on_path(name: &str) -> (Option<PathBuf>, Duration) {
     let started = Instant::now();
-    let found = std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|dir| dir.join(name))
-            .find(|candidate| candidate.is_file())
+    let startup_deadline = started + Duration::from_secs(2);
+    let total_deadline = started + Duration::from_secs(10);
+    let cwd = std::env::temp_dir();
+    let trace = Arc::new(DirectTrace {
+        result: Mutex::new(DirectResult::default()),
+        started,
+        first_byte_timed_out: Mutex::new(false),
     });
-    (found, started.elapsed())
-}
-
-async fn version_probe(program: &Path) -> (String, Duration) {
-    let started = Instant::now();
-    let output = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new(program)
-            .arg("--version")
-            .output(),
-    )
-    .await;
-    let elapsed = started.elapsed();
-    let version = match output {
-        Ok(Ok(output)) => {
-            let mut text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            if text.is_empty() {
-                text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            }
-            text.lines().next().unwrap_or("").to_owned()
-        }
-        Ok(Err(error)) => format!("ERROR:{error}"),
-        Err(_) => "TIMEOUT".to_owned(),
+    let env = child_env();
+    let spec = agents_hub_core::supervise::SpawnSpec {
+        program,
+        args,
+        cwd: &cwd,
+        env: &env,
+        stdin: agents_hub_core::supervise::StdioMode::Piped,
+        stdout: agents_hub_core::supervise::StdioMode::Piped,
+        stderr: agents_hub_core::supervise::StdioMode::Null,
     };
-    (version, elapsed)
-}
+    let spawned = Supervisor::new().spawn(spec).await;
 
-async fn direct_probe(program: &Path, tool: &str, run: &str) {
-    let result = Arc::new(Mutex::new(ProbeResult::default()));
-    let spawn_started = Instant::now();
-    let mut command = tokio::process::Command::new(program);
-    command
-        .arg("acp")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .env_clear();
-    for key in ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR"] {
-        if let Ok(value) = std::env::var(key) {
-            command.env(key, value);
+    let (mut tree, stdio, spawn_ms) = match spawned {
+        Ok(spawned) => {
+            let (tree, stdio) = spawned.into_parts();
+            (tree, stdio, started.elapsed().as_millis())
         }
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
         Err(error) => {
+            let classification = format!("SPAWN_FAILED:{:?}", error.code);
             println!(
                 "LIVE tool={tool} mode=direct run={run} result=SPAWN_FAILED detail={}",
                 error.kind()
             );
-            return;
+            return classification;
         }
     };
-    let spawn_ms = spawn_started.elapsed().as_millis();
-    let stdin = child.stdin.take().expect("stdin");
-    let stdout = child.stdout.take().expect("stdout");
     let reader = TimedFirstByte {
-        inner: stdout,
-        started: Instant::now(),
-        result: result.clone(),
-        startup: Some(Box::pin(tokio::time::sleep(Duration::from_secs(2)))),
+        inner: stdio.stdout,
+        trace: trace.clone(),
+        startup: Some(Box::pin(tokio::time::sleep_until(startup_deadline.into()))),
     };
-    let transport = ByteStreams::new(stdin.compat_write(), reader.compat());
-    let task_result = result.clone();
+    let transport = ByteStreams::new(stdio.stdin.compat_write(), reader.compat());
+    let task_trace = trace.clone();
     let builder = Client
         .v1()
         .name("agents-hub-probe")
@@ -425,9 +397,8 @@ async fn direct_probe(program: &Path, tool: &str, run: &str) {
             async move |_notification: SessionNotification, _cx| Ok(()),
             on_receive_notification!(),
         );
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    let total_started = Instant::now();
-    let task = tokio::spawn(async move {
+
+    let mut task = tokio::spawn(async move {
         let outcome = builder
             .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
                 let started = Instant::now();
@@ -447,7 +418,6 @@ async fn direct_probe(program: &Path, tool: &str, run: &str) {
                                 "PROTOCOL_ERROR:version={}",
                                 init.protocol_version.as_u16()
                             );
-                            let _ = done_tx.send(());
                             return Ok(());
                         }
                         init
@@ -459,7 +429,6 @@ async fn direct_probe(program: &Path, tool: &str, run: &str) {
                         } else {
                             format!("PROTOCOL_ERROR:{}", error.message)
                         };
-                        let _ = done_tx.send(());
                         return Ok(());
                     }
                     Err(_) => {
@@ -469,12 +438,11 @@ async fn direct_probe(program: &Path, tool: &str, run: &str) {
                         } else {
                             "TIMEOUT:initialize".to_owned()
                         };
-                        let _ = done_tx.send(());
+                        drop(result);
                         return Ok(());
                     }
                 };
                 let _ = init;
-                let started = Instant::now();
                 let new_session = tokio::time::timeout(
                     Duration::from_secs(5),
                     connection
@@ -493,11 +461,10 @@ async fn direct_probe(program: &Path, tool: &str, run: &str) {
                     }
                     Err(_) => result.classification = "TIMEOUT:session/new".to_owned(),
                 }
-                let _ = done_tx.send(());
                 Ok(())
             })
             .await;
-        let _ = outcome;
+        drop(outcome);
     });
     let bounded = tokio::time::timeout(Duration::from_secs(10), done_rx).await;
     let timed_out = bounded.is_err();
@@ -511,7 +478,7 @@ async fn direct_probe(program: &Path, tool: &str, run: &str) {
     let classification = if timed_out {
         "TIMEOUT:total".to_owned()
     } else if result.classification.is_empty() {
-        "PROTOCOL_ERROR:no-result".to_owned()
+        "PROTOCOL_ERROR:clean-eof".to_owned()
     } else {
         result.classification.clone()
     };
@@ -519,41 +486,11 @@ async fn direct_probe(program: &Path, tool: &str, run: &str) {
         "LIVE tool={tool} mode=direct run={run} spawn_ms={spawn_ms} first_byte_ms={:?} initialize_ms={:?} session_new_ms={:?} shutdown_ms={shutdown_ms} total_ms={total_ms} result={classification}",
         result.first_byte_ms, result.initialize_ms, result.session_new_ms
     );
+    classification
 }
 
-async fn supervised_probe(tool: &str, run: &str) {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
-    let manifest = Manifest::parse(&format!(
-        r#"{{"version":1,"entries":[{{"id":"{tool}","command":"{tool}","transport":{{"acp":{{"args":["acp"]}}}}}}]}}"#
-    ))
-    .expect("manifest");
-    let registry = RuntimeRegistry::new();
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
-    let discovery_started = Instant::now();
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
-    let discovery_ms = discovery_started.elapsed().as_millis();
-    let runtime = report
-        .candidates
-        .iter()
-        .find_map(|(_, verdict)| match verdict {
-            Discovered::Verified(handle) => Some(handle.clone()),
-            _ => None,
-        });
-    let Some(runtime) = runtime else {
-        println!(
-            "LIVE tool={tool} mode=supervised run={run} discovery_ms={discovery_ms} result=NOT_INSTALLED candidates={:?}",
-            report.candidates
-        );
-        return;
-    };
+async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> String {
     let driver = AcpDriver::new();
-    let cwd = std::env::temp_dir();
     let started = Instant::now();
     match driver
         .open_session(
@@ -567,7 +504,6 @@ async fn supervised_probe(tool: &str, run: &str) {
         .await
     {
         Ok(session) => {
-            let handshake_ms = started.elapsed().as_millis();
             let shutdown_started = Instant::now();
             let close = session.close().await;
             let shutdown_ms = shutdown_started.elapsed().as_millis();
@@ -575,14 +511,15 @@ async fn supervised_probe(tool: &str, run: &str) {
                 "LIVE tool={tool} mode=supervised run={run} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result=OK close={:?}",
                 close.map(|proof| proof.class())
             );
+            classification
         }
         Err(refusal) => {
-            let handshake_ms = started.elapsed().as_millis();
             println!(
                 "LIVE tool={tool} mode=supervised run={run} discovery_ms={discovery_ms} handshake_ms={handshake_ms} result={} detail={}",
                 refusal.code.as_str(),
                 refusal.message
             );
+            refusal.code.as_str().to_owned()
         }
     }
 }
@@ -591,13 +528,12 @@ async fn supervised_probe(tool: &str, run: &str) {
 #[ignore = "live local no-prompt handshake probe; run with --ignored --nocapture"]
 async fn live_opencode_and_kimi_diagnosis() {
     for tool in ["opencode", "kimi"] {
-        let (program, lookup) = lookup_on_path(tool);
-        let Some(program) = program else {
-            println!(
-                "LIVE tool={tool} lookup_ms={} result=NOT_INSTALLED",
-                lookup.as_millis()
-            );
-            continue;
+        let target = match discover_diagnosis_target(tool).await {
+            Ok(target) => target,
+            Err(failure) => {
+                println!("LIVE tool={tool} result={}", failure.as_str());
+                continue;
+            }
         };
         let canonical = fs::canonicalize(&program).unwrap_or(program);
         let (version, version_ms) = version_probe(&canonical).await;

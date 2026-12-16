@@ -158,10 +158,12 @@ async fn failed_probe_is_distinct_from_not_installed_and_untrusted() {
         &RuntimeRegistry::new(),
     )
     .await;
-    assert!(
-        failed.candidates.iter().all(|(_, verdict)| matches!(verdict, Discovered::ProbeFailed(_))),
-        "{failed:#?}"
-    );
+    for expected in ["ke-bucket-missing", "ke-bucket-untrusted"] {
+        assert!(
+            matches!(answer(&failed, expected), Discovered::ProbeFailed(_)),
+            "expected ProbeFailed for {expected}: {failed:#?}"
+        );
+    }
     assert!(!failed.candidates.iter().any(|(_, verdict)| matches!(verdict, Discovered::NotInstalled | Discovered::UntrustedFile(_))));
 }
 

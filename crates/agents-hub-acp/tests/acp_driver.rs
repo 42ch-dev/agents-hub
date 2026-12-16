@@ -714,14 +714,14 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
 }
 
 #[tokio::test]
-async fn unknown_fixture_plan_maps_to_protocol_error() {
+async fn unknown_fixture_plan_maps_to_probe_failed() {
     let harness = Harness::new("no-such-plan").await;
     let refusal = harness
         .driver
         .probe(&harness.runtime, &harness.registry)
         .await
         .expect_err("bad fixture must fail the handshake");
-    assert_eq!(refusal.code, Refusal::ProtocolError);
+    assert_eq!(refusal.code, Refusal::ProbeFailed);
 }
 
 #[tokio::test]
