@@ -761,6 +761,7 @@ async fn run_turn_events(
     }
     let terminal_budget = client.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET);
     let terminal_deadline = Instant::now() + terminal_budget;
+    let mut current_turn_evidence = false;
     loop {
         let Some(notification) = client.next_event(terminal_deadline).await? else {
             return Err(protocol_error("DSH transport closed before turn completion"));
@@ -773,6 +774,9 @@ async fn run_turn_events(
                 if event.session_id != SESSION_ID {
                     continue;
                 }
+                // Session-wide status carries no prompt ownership; only an event
+                // observed after this prompt was sent can corroborate its idle.
+                current_turn_evidence = true;
                 if let Some(outcome) = map_event(&event.event, sink)? {
                     return Ok(outcome);
                 }
@@ -781,7 +785,7 @@ async fn run_turn_events(
                 let status: deepseek_harness_sdk::SessionStatusNotification = notification.session_status()
                     .ok_or_else(|| protocol_error("invalid session status method"))?
                     .map_err(|_| protocol_error("session status shape is invalid"))?;
-                if status.session_id == SESSION_ID && status.status == "idle" {
+                if status.session_id == SESSION_ID && status.status == "idle" && current_turn_evidence {
                     return Ok(TurnOutcome { stop: StopReason::EndTurn, usage: None });
                 }
             }

@@ -171,12 +171,13 @@ fn main() {
                 }
                 if scenario == "two-turns" {
                     two_turn_prompts += 1;
+                    if two_turn_prompts == 2 {
+                        // Release turn one's delayed idle only after prompt two is read.
+                        notify(&mut out, "session.status", json!({"sessionId": SESSION_ID, "status": "idle"}));
+                    }
                     let text = if two_turn_prompts == 1 { "first-turn" } else { "second-turn" };
                     notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": text}]}}})}));
                     notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}})}));
-                    if two_turn_prompts == 1 {
-                        notify(&mut out, "session.status", json!({"sessionId": SESSION_ID, "status": "idle"}));
-                    }
                 }
                 respond(&mut out, &request, json!({"messageId": "msg-1"}));
                 if scenario == "late-response-id" {

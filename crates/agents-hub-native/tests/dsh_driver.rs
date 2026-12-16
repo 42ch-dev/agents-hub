@@ -632,7 +632,7 @@ async fn mismatched_response_ids_are_protocol_errors() {
 }
 
 #[tokio::test]
-async fn turn_notifications_are_scoped_to_each_prompt_and_trailing_status_is_dropped() {
+async fn delayed_prior_turn_idle_cannot_complete_the_next_prompt() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
