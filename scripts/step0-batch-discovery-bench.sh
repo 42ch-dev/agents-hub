@@ -63,7 +63,7 @@ exec sleep 30
 EOF
 chmod 755 "$TMP/home/bin/$WATCHDOG_CANDIDATE"
 
-printf 'record\tround\tshell\trequested\tfallback\tstatus\texit\telapsed_ms\tclean_rc\tcandidate\tcandidate_status\tpath\traw_output\n' > "$RAW_FILE"
+printf 'record\tround\trequested\tshell\tfallback\tstatus\texit\telapsed_ms\tclean_rc\tcandidate\tcandidate_status\tpath\traw_output\n' > "$RAW_FILE"
 
 # The parent owns a timeout; the child calls setsid before exec, so /dev/tty
 # cannot accidentally attach to the invoking terminal. Kill the whole group.
@@ -154,7 +154,7 @@ median_ms() {
 }
 
 p95_ms() {
-    printf '%s\n' "$@" | sort -n | awk '{v[NR]=$1} END {print v[int(0.95*NR)+1]}'
+    printf '%s\n' "$@" | sort -n | awk '{v[NR]=$1} END {i=int((95*NR+99)/100); if (i<1) i=1; if (i>NR) i=NR; print v[i]}'
 }
 
 select_shell() {

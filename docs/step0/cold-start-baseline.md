@@ -18,7 +18,7 @@
 | Local ACP binaries (Task 1 `acp` candidates present on PATH) | `kimi` 2.7.2 (`/Users/bibi/.kimi-code/bin/kimi`), `opencode` v2.3.2 (`/opt/homebrew/bin/opencode`), `agy` 1.5.31 (`/Users/bibi/.local/bin/agy`) |
 | Local Codex | `codex-cli 0.177.4` (`/opt/homebrew/bin/codex`) |
 
-`omp` is also locally present and classified `acp` in Task 1, but its ACP route is `omp --mode acp` (not `<bin> acp`), and the pinned Step 0 protocol in `kernel-contracts.md` §12 names `kimi`, `opencode`, and `agy` as the local ACP binaries; this baseline measures those three.
+`omp` is also locally present and classified `acp` in Task 1; its ACP launch route is `omp acp` (matching `nexus/path_scan.rs` row `("omp", "omp", &["acp"])`, confirmed locally by `omp acp --help` on `omp/19.7.0`: "Run omp as an ACP (Agent Client Protocol) server over stdio"; `omp --help` also lists `--mode acp`, but `omp acp` is the route Nexus launches). Its live ACP handshake remains unverified. The pinned Step 0 protocol in `kernel-contracts.md` §12 names `kimi`, `opencode`, and `agy` as the local ACP binaries; this baseline measures those three.
 
 ## 2. Cold-start measurement protocol
 
