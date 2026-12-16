@@ -45,6 +45,36 @@ const MAX_PENDING_CHUNKS: usize = 64;
 const ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "LANG", "LC_ALL"];
 const RPC_PROTOCOL: &str = "omp-rpc";
 
+/// Counts completed RPC writes and the prompt subset at the transport boundary.
+#[cfg(feature = "fixture")]
+#[derive(Debug, Default)]
+pub struct RpcWriteObservation {
+    writes: AtomicU64,
+    prompts: AtomicU64,
+}
+
+#[cfg(feature = "fixture")]
+impl RpcWriteObservation {
+    fn record(&self, prompt: bool) {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if prompt {
+            self.prompts.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Returns the number of flushed RPC lines written to the child.
+    #[must_use]
+    pub fn writes(&self) -> u64 {
+        self.writes.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of prompt lines among the flushed RPC writes.
+    #[must_use]
+    pub fn prompts(&self) -> u64 {
+        self.prompts.load(Ordering::SeqCst)
+    }
+}
+
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
         code,
@@ -200,6 +230,8 @@ impl Driver for OmpRpcDriver {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
             timeouts: self.timeouts,
+            #[cfg(feature = "fixture")]
+            writes: Arc::new(RpcWriteObservation::default()),
             runtime: runtime.clone(),
             registry: registry.clone(),
             cwd,
@@ -652,6 +684,7 @@ async fn write_line(
     deadline: Instant,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
+    #[cfg(feature = "fixture")] observation: &RpcWriteObservation,
 ) -> Result<(), Refused> {
     let Some(stdin) = stdin.as_mut() else {
         return Err(protocol_error("omp RPC stdin is closed"));
@@ -694,6 +727,8 @@ async fn write_line(
         _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
         result = stdin.flush() => result.map_err(|_| protocol_error("omp RPC write failed"))?,
     }
+    #[cfg(feature = "fixture")]
+    observation.record(line.contains("\"type\":\"prompt\""));
     Ok(())
 }
 
@@ -706,6 +741,7 @@ async fn request(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
+    #[cfg(feature = "fixture")] observation: &RpcWriteObservation,
 ) -> Result<Value, Refused> {
     let id = process.next_id(prefix);
     let mut fields = Map::new();
@@ -723,6 +759,8 @@ async fn request(
         deadline,
         cancel_requested,
         cancel_notify,
+        #[cfg(feature = "fixture")]
+        observation,
     )
     .await?;
     let frame = process
@@ -751,6 +789,7 @@ async fn handshake(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
+    #[cfg(feature = "fixture")] observation: &RpcWriteObservation,
 ) -> Result<(), Refused> {
     let ready_deadline = Instant::now() + timeouts.ready;
     let frame = process
@@ -780,6 +819,8 @@ async fn handshake(
         cancel_requested,
         cancel_notify,
         consent,
+        #[cfg(feature = "fixture")]
+        observation,
     )
     .await?;
     Ok(())
@@ -802,6 +843,7 @@ async fn run_prelude(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
+    #[cfg(feature = "fixture")] observation: &RpcWriteObservation,
 ) -> Result<Attestation, Refused> {
     let mut fast = Map::new();
     fast.insert("enabled".to_owned(), Value::Bool(false));
@@ -814,6 +856,8 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
+        #[cfg(feature = "fixture")]
+        observation,
     )
     .await?;
     reject_enabled(&response)?;
@@ -828,6 +872,8 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
+        #[cfg(feature = "fixture")]
+        observation,
     )
     .await?;
     reject_enabled(&response)?;
@@ -840,6 +886,8 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
+        #[cfg(feature = "fixture")]
+        observation,
     )
     .await?;
     let state = request(
@@ -851,6 +899,8 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
+        #[cfg(feature = "fixture")]
+        observation,
     )
     .await?;
     let models = request(
@@ -862,6 +912,8 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
+        #[cfg(feature = "fixture")]
+        observation,
     )
     .await?;
     pure_omp::check_prelude(&state, &models, consent)
@@ -875,6 +927,7 @@ async fn send_prompt(
     cancel_notify: &Notify,
     consent: &Destination,
     sink: &dyn FrameSink,
+    #[cfg(feature = "fixture")] observation: &RpcWriteObservation,
 ) -> Result<TurnOutcome, Refused> {
     process.matched_assistant = false;
     let wire_id = process.next_id("wire");
@@ -894,6 +947,8 @@ async fn send_prompt(
         deadline,
         cancel_requested,
         cancel_notify,
+        #[cfg(feature = "fixture")]
+        observation,
     )
     .await?;
     let response = process
@@ -956,6 +1011,8 @@ async fn send_prompt(
         cancel_requested,
         cancel_notify,
         consent,
+        #[cfg(feature = "fixture")]
+        observation,
     )
     .await?;
     let text = text_data
@@ -969,6 +1026,33 @@ async fn send_prompt(
         stop: StopReason::EndTurn,
         usage: None,
     })
+}
+
+fn render_models(consent: &Destination) -> String {
+    let quoted = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
+    [
+        "providers:".to_owned(),
+        format!("  {}:", quoted(&consent.provider)),
+        format!("    baseUrl: {}", quoted(&consent.base_url)),
+        format!("    api: {}", quoted(&consent.api)),
+        "    auth: none".to_owned(),
+        "    serverSideFallback: false".to_owned(),
+        "    models:".to_owned(),
+        format!("      - id: {}", quoted(&consent.model_id)),
+        format!("        name: {}", quoted(&consent.model_id)),
+        format!("        api: {}", quoted(&consent.api)),
+        "        reasoning: false".to_owned(),
+        "        input: [text]".to_owned(),
+        "        contextWindow: 8192".to_owned(),
+        "        maxTokens: 256".to_owned(),
+        "        cost:".to_owned(),
+        "          input: 0".to_owned(),
+        "          output: 0".to_owned(),
+        "          cacheRead: 0".to_owned(),
+        "          cacheWrite: 0".to_owned(),
+        String::new(),
+    ]
+    .join("\n")
 }
 
 fn render_overlay(consent: &Destination) -> String {
@@ -1086,6 +1170,8 @@ pub struct OmpRpcSession {
     handle: SessionHandle,
     capabilities: Capabilities,
     timeouts: Timeouts,
+    #[cfg(feature = "fixture")]
+    writes: Arc<RpcWriteObservation>,
     runtime: RuntimeHandle,
     registry: RuntimeRegistry,
     cwd: PathBuf,
@@ -1110,6 +1196,13 @@ impl OmpRpcSession {
     /// Returns the last reclaim proof once the process tree was reclaimed.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
         self.close_proof.lock().await.clone()
+    }
+
+    /// Returns a read-only view of completed RPC writes for fixture observations.
+    #[cfg(feature = "fixture")]
+    #[must_use]
+    pub fn rpc_writes(&self) -> Arc<RpcWriteObservation> {
+        self.writes.clone()
     }
 
     async fn create_process(&self, consent: &Destination) -> Result<Process, Refused> {
@@ -1145,6 +1238,15 @@ impl OmpRpcSession {
         let overlay = render_overlay(consent);
         fs::write(&overlay_file, overlay)
             .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC overlay cannot be written"))?;
+        let models_dir = cwd.join(".omp/agent");
+        fs::create_dir_all(&models_dir).map_err(|_| {
+            refused(
+                Refusal::SpawnFailed,
+                "omp RPC catalog directory cannot be written",
+            )
+        })?;
+        fs::write(models_dir.join("models.yml"), render_models(consent))
+            .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC catalog cannot be written"))?;
         let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
         let pinned_model = format!("{}/{}", consent.provider, consent.model_id);
         let overlay_arg = overlay_path.to_string_lossy().into_owned();
@@ -1222,6 +1324,7 @@ impl OmpRpcSession {
         &self,
         pure: PureReasoning,
         sink: &dyn FrameSink,
+        #[cfg(feature = "fixture")] observation: &RpcWriteObservation,
     ) -> Result<TurnOutcome, Refused> {
         let message = pure_omp::encode_prompt(&pure)?;
         let mut guard = self.process.lock().await;
@@ -1237,6 +1340,8 @@ impl OmpRpcSession {
                 &self.cancel_requested,
                 &self.cancel_notify,
                 &pure.destination,
+                #[cfg(feature = "fixture")]
+                observation,
             )
             .await?;
             process.ready = true;
@@ -1247,6 +1352,8 @@ impl OmpRpcSession {
             &self.cancel_requested,
             &self.cancel_notify,
             &pure.destination,
+            #[cfg(feature = "fixture")]
+            &self.writes,
         )
         .await?;
         send_prompt(
@@ -1257,6 +1364,8 @@ impl OmpRpcSession {
             &self.cancel_notify,
             &pure.destination,
             sink,
+            #[cfg(feature = "fixture")]
+            &self.writes,
         )
         .await
     }
@@ -1264,6 +1373,10 @@ impl OmpRpcSession {
 
 #[async_trait]
 impl Session for OmpRpcSession {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn id(&self) -> SessionHandle {
         self.handle.clone()
     }
@@ -1294,6 +1407,8 @@ impl Session for OmpRpcSession {
             &self.cancel_requested,
             &self.cancel_notify,
             &consent,
+            #[cfg(feature = "fixture")]
+            &self.writes,
         )
         .await;
         drop(guard);
@@ -1338,7 +1453,14 @@ impl Session for OmpRpcSession {
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
-        let result = self.run_turn(pure, sink).await;
+        let result = self
+            .run_turn(
+                pure,
+                sink,
+                #[cfg(feature = "fixture")]
+                &self.writes,
+            )
+            .await;
         let error = match result {
             Ok(outcome) => {
                 *self.cancel_complete.lock().await = Some(Ok(()));
@@ -1467,7 +1589,6 @@ mod tests {
     };
     use agents_hub_core::{Refusal, RuntimeRegistry, Session, SessionHandle};
     use serde_json::json;
-    use std::error::Error as _;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -1478,6 +1599,8 @@ mod tests {
             handle: SessionHandle::mint(),
             capabilities: super::declared_capabilities(),
             timeouts: super::Timeouts::default(),
+            #[cfg(feature = "fixture")]
+            writes: Arc::new(super::RpcWriteObservation::default()),
             runtime: agents_hub_core::RuntimeHandle::mint(),
             registry: RuntimeRegistry::new(),
             cwd: PathBuf::new(),
@@ -1819,6 +1942,24 @@ mod tests {
         )
         .await;
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn catalog_binds_the_consented_provider_and_model() {
+        let consent = agents_hub_core::Destination {
+            provider: "loopback".to_owned(),
+            model_id: "synthetic-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "http://127.0.0.1:43117/v1".to_owned(),
+        };
+        let catalog = super::render_models(&consent);
+        assert!(catalog.contains("\"loopback\":"));
+        assert!(catalog.contains("baseUrl: \"http://127.0.0.1:43117/v1\""));
+        assert!(catalog.contains("api: \"openai-completions\""));
+        assert!(catalog.contains("auth: none"));
+        assert!(catalog.contains("- id: \"synthetic-model\""));
+        assert!(!catalog.contains("apiKey"));
+        assert!(!catalog.contains("https://"));
     }
 
     #[test]

@@ -1,29 +1,33 @@
 import { expect, open, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
-import { openPureReasoning, turnPureReasoning } from "./src/pure-reasoning";
+import type { FrameView } from "agents-hub";
+import { openPureReasoning, pureRefusal, scriptedConsent, syntheticConsent, turnPureReasoning } from "./src/pure-reasoning";
 
 const acpEntries: Record<string, boolean> = { opencode: true, kimi: true, agy: true };
 const nativeEntries: Record<string, boolean> = { codex: true, claude: true, dsh: true };
 
-test("real drivers refuse PureReasoning instead of downgrading", async () => {
-  const app = await open("./App.tsx");
-  const { hub, discovery } = await openPureReasoning("fixture-scripted");
+async function discovered() {
+  const hub = await AgentsHub.open();
+  const discovery = await hub.discover();
+  return { hub, discovery };
+}
+
+test("discovered drivers refuse PureReasoning instead of downgrading", async () => {
+  await open("./App.tsx");
+  const { hub, discovery } = await discovered();
   try {
-    const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted");
-    const selected = [
-      real.find((runtime) => acpEntries[runtime.entry]),
-      real.find((runtime) => nativeEntries[runtime.entry]),
-    ].filter((runtime) => runtime !== undefined);
+    const selected = discovery.runtimes.filter((runtime) => acpEntries[runtime.entry] || nativeEntries[runtime.entry]);
     const refusals = [];
     for (const runtime of selected) {
+      let refusal = null;
       try {
         await hub.openSession(runtime, { profile: "pure_reasoning" });
       } catch (error) {
-        refusals.push({ entry: runtime.entry, ...AgentsHub.parseRefusal(error) });
+        refusal = pureRefusal(error);
       }
+      expect(refusal?.code).toBe("UNSUPPORTED");
+      refusals.push({ entry: runtime.entry, code: refusal?.code });
     }
-    expect(refusals).toHaveLength(selected.length);
-    for (const refusal of refusals) expect(refusal.code).toBe("UNSUPPORTED");
     console.log(`REAL_DRIVER_REFUSALS ${JSON.stringify(refusals)}`);
   } finally {
     await hub.close();
@@ -32,7 +36,10 @@ test("real drivers refuse PureReasoning instead of downgrading", async () => {
 
 test("scripted prelude refusal matrix sends no prompt or frame", async () => {
   const app = await open("./App.tsx");
-  const { hub, session } = await openPureReasoning();
+  const { hub, discovery } = await discovered();
+  const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-scripted");
+  if (!runtime) throw new Error("scripted runtime missing");
+  const { session } = await openPureReasoning(runtime);
   try {
     for (const [field, code] of [
       ["state", "PRELUDE_STATE_MISSING"],
@@ -48,9 +55,11 @@ test("scripted prelude refusal matrix sends no prompt or frame", async () => {
       const frames: string[] = [];
       let refusal = null;
       try {
-        await turnPureReasoning(session, (frame) => frames.push(frame.delta));
+        await turnPureReasoning(session, '{"ok":true}', (frame) => {
+          if (frame.kind === "text") frames.push(frame.delta);
+        }, scriptedConsent);
       } catch (error) {
-        refusal = AgentsHub.parseRefusal(error);
+        refusal = pureRefusal(error);
       }
       expect(refusal?.code).toBe(code);
       expect(frames).toEqual([]);
@@ -65,10 +74,15 @@ test("scripted prelude refusal matrix sends no prompt or frame", async () => {
 test("matching scripted attestation writes exactly one prompt", async () => {
   const app = await open("./App.tsx");
   await app.fake("agents-hub", "script", ["attest ok"]);
-  const { hub, session } = await openPureReasoning();
+  const { hub, discovery } = await discovered();
+  const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-scripted");
+  if (!runtime) throw new Error("scripted runtime missing");
+  const { session } = await openPureReasoning(runtime);
   try {
     const frames: string[] = [];
-    const outcome = await turnPureReasoning(session, (frame) => frames.push(frame.delta));
+    const outcome = await turnPureReasoning(session, '{"ok":true}', (frame) => {
+      if (frame.kind === "text") frames.push(frame.delta);
+    }, scriptedConsent);
     expect(outcome.stop.reason).toBe("end_turn");
     expect(frames).toEqual(['{"ok":true}']);
     expect(await app.fake("agents-hub", "prompt_count")).toBe(1);
@@ -77,3 +91,46 @@ test("matching scripted attestation writes exactly one prompt", async () => {
     await hub.close();
   }
 });
+
+test("installed omp RPC refuses an unreadable destination before writing a prompt", async () => {
+  const app = await open("./App.tsx");
+  const { hub, discovery } = await discovered();
+  const runtime = discovery.runtimes.find((candidate) => candidate.entry === "omp");
+  if (!runtime) {
+    console.log("OMP_REAL_RUNTIME SKIPPED_NO_RUNTIME");
+    await hub.close();
+    return;
+  }
+  const real = await openPureReasoning(runtime, "/tmp");
+  const hubWithCwd = real.hub;
+  try {
+    const { session } = real;
+    const frames: FrameView[] = [];
+    let refusal = null;
+    try {
+      await turnPureReasoning(
+        session,
+        '{"ok":true}',
+        (frame) => {
+          frames.push(frame);
+        },
+        { ...syntheticConsent, baseUrl: "https://:443" },
+      );
+    } catch (error) {
+      refusal = pureRefusal(error);
+    }
+    expect(refusal?.code).toBe("PRELUDE_MODEL_UNREADABLE");
+    expect(frames).toEqual([]);
+    const writes = session.rpcWrites();
+    expect(writes).not.toBeNull();
+    expect(writes!.prompts).toBe(0);
+    const proof = await session.close();
+    expect(proof.cleanup).toBe("done");
+    expect(["gone", "zombies_only"]).toContain(proof.treeExit);
+    expect(proof.class).toBe("reclaimed");
+    console.log(`OMP_REAL_RUNTIME entry=omp launch=sealed promptWrites=${writes!.prompts} rpcWrites=${writes!.writes} observedFrames=${frames.length} frameKinds=${frames.map((frame) => frame.kind).join(",")} refusal=${refusal?.code} close=${proof.cleanup}/${proof.treeExit} positiveTurn=false`);
+  } finally {
+    await hubWithCwd.close();
+    await hub.close();
+  }
+}, 120_000);

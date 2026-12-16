@@ -13,7 +13,7 @@ claude = ["dep:agents-hub-native", "agents-hub-native/claude"]
 codex = ["dep:agents-hub-native", "agents-hub-native/codex"]
 dsh = ["dep:agents-hub-native", "agents-hub-native/dsh"]
 omp-rpc = ["dep:agents-hub-native", "agents-hub-native/omp-rpc"]
-fixture = []
+fixture = ["agents-hub-native/fixture"]
 
 [dependencies]
 agents-hub-core = { path = "../agents-hub-core" }
@@ -28,3 +28,8 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 nsh-core = { version = "0.9", features = ["declarations"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
+
+[[bin]]
+name = "nshm-latency-fixture"
+path = "src/bin/nshm-latency-fixture.rs"
+required-features = ["fixture"]

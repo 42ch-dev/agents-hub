@@ -17,7 +17,9 @@ test("scripted policy callbacks decide the turn and close returns proof", async 
   const { hub, runtime } = await scripted(app);
   try {
     const allowedFrames: string[] = [];
-    const allowed = await runForemanTurn(hub, runtime, allowOnce, "run", (frame) => allowedFrames.push(frame.delta));
+    const allowed = await runForemanTurn(hub, runtime, allowOnce, "run", (frame) => {
+      if (frame.kind === "text") allowedFrames.push(frame.delta);
+    });
     expect(allowed.outcome.stop.reason).toBe("end_turn");
     expect(allowed.proof).toEqual({
       reason: "shutdown",
@@ -100,7 +102,7 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
   const app = await open("./App.tsx");
   const { hub, discovery } = await scripted(app);
   try {
-    const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted");
+    const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted" && runtime.entry !== "fixture-latency-process");
     const probes = [];
     for (const runtime of real) {
       let capabilities = null;
@@ -112,8 +114,10 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
       }
       if (capabilities) {
         expect(capabilities.mcpInjection).toBe(false);
-        expect(capabilities.zeroToolSeal).toBe(false);
-        expect(capabilities.destinationAttestation).toBe(false);
+        if (runtime.entry !== "omp") {
+          expect(capabilities.zeroToolSeal).toBe(false);
+          expect(capabilities.destinationAttestation).toBe(false);
+        }
       } else {
         expect(capabilityCode).toBe("UNSUPPORTED");
       }
@@ -129,12 +133,19 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
       }
       expect(mcpCode).toBe("UNSUPPORTED");
       let pureCode = null;
+      let opened = null;
       try {
-        await hub.openSession(runtime, { profile: "pure_reasoning" });
+        opened = await hub.openSession(runtime, { profile: "pure_reasoning" });
       } catch (error) {
         pureCode = AgentsHub.parseRefusal(error)?.code;
       }
-      expect(pureCode).toBe("UNSUPPORTED");
+      if (runtime.entry === "omp") {
+        if (opened === null) throw new Error(`omp session refused: ${pureCode}`);
+        const proof = await opened.close();
+        expect(proof.class).toBe("reclaimed");
+      } else {
+        expect(pureCode).toBe("UNSUPPORTED");
+      }
       let policyCode = null;
       try {
         await hub.openSession(runtime, { profile: "agentic", policy: allowOnce });
@@ -157,3 +168,37 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
     await hub.close();
   }
 });
+
+test("installed codex SDK completes real probe AgenticSession and close without a model prompt", async () => {
+  await open("./App.tsx");
+  const { hub, discovery } = await openForemanHub();
+  const runtime = discovery.runtimes.find((candidate) => candidate.entry === "codex");
+  if (!runtime) {
+    console.log("FACTORY_REAL_RUNTIME SKIPPED_NO_RUNTIME");
+    await hub.close();
+    return;
+  }
+  try {
+    expect(hub.capabilities(runtime).permissionPolicy).toBe(false);
+    let policyCode = null;
+    try {
+      await hub.openSession(runtime, { profile: "agentic", policy: allowOnce });
+    } catch (error) {
+      policyCode = AgentsHub.parseRefusal(error)?.code;
+    }
+    expect(policyCode).toBe("UNSUPPORTED");
+    const probe = await hub.probe(runtime);
+    const session = await hub.openSession(runtime, { profile: "agentic" });
+    const proof = await session.close();
+    expect(probe.driver).toBe("codex");
+    expect(proof.reason).toBe("shutdown");
+    expect(["gone", "zombies_only"]).toContain(proof.treeExit);
+    expect(proof.survivors).toBe(0);
+    expect(proof.abort).toBe("not_requested");
+    expect(proof.cleanup).toBe("done");
+    expect(proof.class).toBe("reclaimed");
+    console.log(`REAL_PROCESS_FOREMAN ${JSON.stringify({ probe, proof, promptWrites: 0 })}`);
+  } finally {
+    await hub.close();
+  }
+}, 120_000);

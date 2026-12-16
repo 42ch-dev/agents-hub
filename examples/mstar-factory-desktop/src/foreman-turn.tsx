@@ -14,12 +14,12 @@ export async function openForemanHub() {
 export async function runForemanTurn(
   hub: AgentsHub,
   runtime: RuntimeView,
-  policy: Policy,
-  prompt: string,
-  onFrame: (frame: FrameView) => void,
+  policy?: Policy,
+  prompt = '{"frames":2}',
+  onFrame: (frame: FrameView) => void = () => {},
 ): Promise<{ probe: ProbeView; outcome: TurnOutcomeView; proof: ReclaimProofView }> {
   const probe = await hub.probe(runtime);
-  const session = await hub.openSession(runtime, { profile: "agentic", policy });
+  const session = await hub.openSession(runtime, policy ? { profile: "agentic", policy } : { profile: "agentic" });
   let outcome: TurnOutcomeView;
   try {
     outcome = await session.turn({ profile: "agentic", prompt }, onFrame);
@@ -35,11 +35,13 @@ export async function runForemanTurn(
   return { probe, outcome, proof };
 }
 
-// Placeholder: the NSHM contract exposes no MCP injection request yet.
-export class McpInjectionRefusal extends Error {
-  code = "UNSUPPORTED";
+export function injectMcp(hub: AgentsHub, runtime: RuntimeView): never {
+  if (!hub.capabilities(runtime).mcpInjection) {
+    throw new McpInjectionRefusal("MCP injection is unsupported");
+  }
+  throw new McpInjectionRefusal("the NSHM contract exposes no MCP injection request");
 }
 
-export function injectMcp(_hub: AgentsHub, _runtime: RuntimeView): never {
-  throw new McpInjectionRefusal("MCP injection is unsupported");
+export class McpInjectionRefusal extends Error {
+  code = "UNSUPPORTED";
 }

@@ -1,0 +1,266 @@
+use std::process::Command;
+use std::sync::Once;
+use std::time::Duration;
+
+use agents_hub_conformance::{
+    CheckName, CheckStatus, CleanupReport, ConformanceConfig, FixtureKind, TreeExitReport, run,
+};
+use agents_hub_core::DriverId;
+use agents_hub_core::supervise::ReclaimClass;
+
+fn use_built_binary() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: every test that calls `run` uses the same built binary path, and the
+        // write happens before any test calls `run`.
+        unsafe {
+            std::env::set_var(
+                "AGENTS_HUB_CONFORMANCE_BIN",
+                env!("CARGO_BIN_EXE_agents-hub-conformance"),
+            );
+        }
+    });
+}
+
+fn config(fixture: FixtureKind, driver: DriverId, stream_frames: u32) -> ConformanceConfig {
+    ConformanceConfig {
+        fixture,
+        driver,
+        stream_frames,
+        deadline: Duration::from_millis(250),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
+    use_built_binary();
+    for (fixture, driver, frames) in [
+        (FixtureKind::Acp, DriverId::Acp, 5),
+        (FixtureKind::Codex, DriverId::Codex, 4),
+        (FixtureKind::Dsh, DriverId::Dsh, 5),
+        (FixtureKind::OmpRpc, DriverId::OmpRpc, 4),
+    ] {
+        let report = run(config(fixture, driver, frames)).await;
+        let names: Vec<CheckName> = report.results.iter().map(|result| result.name).collect();
+        assert_eq!(names, CheckName::ALL);
+        let timeout_applicable = matches!(fixture, FixtureKind::Dsh | FixtureKind::OmpRpc);
+        for result in &report.results {
+            if result.name == CheckName::Timeout && !timeout_applicable {
+                assert!(
+                    matches!(
+                        &result.status,
+                        CheckStatus::Skip { reason } if reason == "driver has no configurable timeout"
+                    ),
+                    "{fixture:?} timeout should skip: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result.status, CheckStatus::Pass),
+                    "{fixture:?} check failed: {result:?}"
+                );
+            }
+            assert!(!result.evidence.is_empty());
+        }
+        let result = |name| {
+            report
+                .results
+                .iter()
+                .find(|result| result.name == name)
+                .expect("named check")
+        };
+        if timeout_applicable {
+            let timeout_evidence = &result(CheckName::Timeout).evidence;
+            assert!(
+                timeout_evidence.iter().any(|line| line == "timeout_code=TIMEOUT"),
+                "{fixture:?} timeout evidence: {timeout_evidence:?}"
+            );
+            assert!(timeout_evidence.iter().any(|line| line == "prompt_writes=1"));
+            assert!(
+                timeout_evidence
+                    .iter()
+                    .any(|line| line == "outer_watchdog=not_expired")
+            );
+        }
+        let force_kill_evidence = &result(CheckName::ForceKillZeroOrphan).evidence;
+        assert!(
+            force_kill_evidence
+                .iter()
+                .any(|line| line == "escalated_to_kill_cycles=100")
+        );
+        assert!(
+            force_kill_evidence
+                .iter()
+                .any(|line| line == "live_orphans=0")
+        );
+        let seal_evidence = &result(CheckName::ZeroToolSeal).evidence;
+        assert!(seal_evidence.iter().any(|line| line == "fixture=omp-rpc"));
+        assert!(seal_evidence.iter().any(|line| line == "prelude_refusals=18"));
+        let seal_cases: Vec<&String> = seal_evidence
+            .iter()
+            .filter(|line| line.starts_with("case="))
+            .collect();
+        assert_eq!(seal_cases.len(), 18);
+        assert!(
+            seal_cases
+                .iter()
+                .all(|line| line.ends_with("prompt_writes=0"))
+        );
+        assert!(
+            seal_evidence
+                .iter()
+                .any(|line| line.contains("matching_prompt_writes=1"))
+        );
+        let mcp_evidence = &result(CheckName::McpInjection).evidence;
+        assert!(mcp_evidence.iter().any(|line| line == "fixture=dsh"));
+        assert!(
+            mcp_evidence
+                .iter()
+                .any(|line| line == "case=dual-receipts:admitted=true:prompt_writes=1")
+        );
+        let refused_cases: Vec<&String> = mcp_evidence
+            .iter()
+            .filter(|line| line.starts_with("case=") && *line != "case=dual-receipts:admitted=true:prompt_writes=1")
+            .collect();
+        assert_eq!(refused_cases.len(), 4);
+        assert!(
+            refused_cases
+                .iter()
+                .all(|line| line.ends_with("prompt_writes=0"))
+        );
+        assert!(mcp_evidence.iter().any(|line| line == "refused_prompt_writes=0"));
+        assert!(matches!(
+            report.reclaim.tree_exit,
+            TreeExitReport::Gone | TreeExitReport::ZombiesOnly
+        ));
+        assert_eq!(report.reclaim.cleanup, CleanupReport::Done);
+        assert_eq!(report.reclaim.survivors, 0);
+        assert_eq!(report.reclaim.class, ReclaimClass::Reclaimed);
+
+        let value = serde_json::to_value(&report).expect("serialize report");
+        let results = value["results"].as_array().expect("results array");
+        assert_eq!(results.len(), 8);
+        for result in results {
+            assert!(result["status"].is_string(), "flattened status: {result}");
+            assert!(result["evidence"].is_array());
+        }
+        let reclaim = value["reclaim"].as_object().expect("reclaim object");
+        let mut keys: Vec<&str> = reclaim.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "abort",
+                "class",
+                "cleanup",
+                "escalated_to_kill",
+                "leader_exit",
+                "reason",
+                "survivors",
+                "tree_exit",
+            ]
+        );
+        let text = serde_json::to_string(&report).expect("serialize report text");
+        for forbidden in ["/Users/", "/var/folders/", "/private/", "/tmp/"] {
+            assert!(
+                !text.contains(forbidden),
+                "report leaked host path fragment {forbidden}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn disabled_feature_skips_and_invalid_mismatch_fails() {
+    let claude_results = run(config(FixtureKind::Claude, DriverId::Acp, 4)).await;
+    assert_eq!(claude_results.results.len(), 8);
+    #[cfg(not(feature = "claude"))]
+    for result in &claude_results.results {
+        match &result.status {
+            CheckStatus::Skip { reason } => {
+                assert!(reason.contains("feature disabled: claude"), "{reason}");
+            }
+            other => panic!("expected skip, got {other:?}"),
+        }
+    }
+    #[cfg(feature = "claude")]
+    for result in &claude_results.results {
+        assert_eq!(
+            result.status,
+            CheckStatus::Fail {
+                code: agents_hub_core::Refusal::Unsupported
+            }
+        );
+    }
+    assert_eq!(claude_results.reclaim.class, ReclaimClass::Unverified);
+
+    for (fixture, driver) in [
+        (FixtureKind::Acp, DriverId::Codex),
+        (FixtureKind::Dsh, DriverId::Acp),
+        (FixtureKind::OmpRpc, DriverId::Dsh),
+    ] {
+        let invalid = run(config(fixture, driver, 4)).await;
+        for result in &invalid.results {
+            assert_eq!(
+                result.status,
+                CheckStatus::Fail {
+                    code: agents_hub_core::Refusal::InvalidInput
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn binary_prints_one_json_report_and_exits_nonzero_on_failure() {
+    let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
+
+    let failed = Command::new(binary)
+        .args(["--fixture", "acp", "--driver", "codex"])
+        .output()
+        .expect("run failing binary");
+    assert!(!failed.status.success());
+    let stdout = String::from_utf8(failed.stdout).expect("utf8 stdout");
+    assert_eq!(stdout.trim().lines().count(), 1);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json report");
+    let results = value["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 8);
+    for result in results {
+        assert_eq!(result["status"], "fail");
+        assert_eq!(result["code"], "INVALID_INPUT");
+    }
+
+    let mismatch = Command::new(binary)
+        .args(["--fixture", "dsh", "--driver", "omp-rpc"])
+        .output()
+        .expect("run mismatch binary");
+    assert!(!mismatch.status.success());
+    let stdout = String::from_utf8(mismatch.stdout).expect("utf8 stdout");
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json report");
+    let results = value["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 8);
+    assert_eq!(results[0]["status"], "fail");
+    assert_eq!(results[0]["code"], "INVALID_INPUT");
+
+    let claude = Command::new(binary)
+        .args(["--fixture", "claude", "--driver", "acp"])
+        .output()
+        .expect("run claude binary");
+    let stdout = String::from_utf8(claude.stdout).expect("utf8 stdout");
+    assert_eq!(stdout.trim().lines().count(), 1);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).expect("json report");
+    let results = value["results"].as_array().expect("results array");
+    assert_eq!(results.len(), 8);
+    for result in results {
+        #[cfg(not(feature = "claude"))]
+        assert_eq!(result["status"], "skip");
+        #[cfg(feature = "claude")]
+        {
+            assert_eq!(result["status"], "fail");
+            assert_eq!(result["code"], "UNSUPPORTED");
+        }
+    }
+    #[cfg(not(feature = "claude"))]
+    assert!(claude.status.success());
+    #[cfg(feature = "claude")]
+    assert!(!claude.status.success());
+}
