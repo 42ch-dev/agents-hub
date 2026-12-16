@@ -211,6 +211,11 @@ async fn partial_initialize_frame_times_out_at_initialize_stage() {
         elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
         "initialize timeout elapsed {elapsed:?}"
     );
+    assert!(
+        !refusal.message.contains("reclaim") && !refusal.message.contains("TIMEOUT:shutdown"),
+        "cleanup proof must succeed: {}",
+        refusal.message
+    );
 }
 
 #[tokio::test]
@@ -233,6 +238,11 @@ async fn delayed_session_new_times_out_at_session_new_stage() {
     assert!(
         elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
         "session/new timeout elapsed {elapsed:?}"
+    );
+    assert!(
+        !refusal.message.contains("reclaim") && !refusal.message.contains("TIMEOUT:shutdown"),
+        "cleanup proof must succeed: {}",
+        refusal.message
     );
 }
 

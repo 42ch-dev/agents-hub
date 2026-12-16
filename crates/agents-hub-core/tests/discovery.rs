@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agents_hub_core::discovery::{Discovered, Discovery, PathEnrichment, ProbeEnv};
+use agents_hub_core::discovery::{Discovered, Discovery, PathEnrichment, ProbeEnv, ShellAnswer};
 use agents_hub_core::manifest::Manifest;
 use agents_hub_core::supervise::Supervisor;
 use agents_hub_core::{RuntimeRegistry, Transport};
@@ -150,15 +150,28 @@ async fn failed_probe_is_distinct_from_not_installed_and_untrusted() {
         Discovered::UntrustedFile(_)
     ));
 
-    let mut failed_env = env;
-    failed_env.deadline = Duration::ZERO;
+    let failing_manifest = Manifest::parse(
+        r#"{"version":1,"entries":[
+            {"id":"ke-bucket-missing","command":"ke-bucket-missing","transport":{"acp":{"args":[]}}},
+            {"id":"ke-bucket-untrusted","command":"ke-bucket-untrusted","transport":{"acp":{"args":[]}}},
+            {"id":"ke-bucket-poison","command":"\u0000","transport":{"acp":{"args":[]}}}
+        ]}"#,
+    )
+    .expect("failing fixture manifest");
     let failed = Discovery::run(
-        &manifest,
-        &failed_env,
+        &failing_manifest,
+        &env,
         &Supervisor::new(),
         &RuntimeRegistry::new(),
     )
     .await;
+    assert!(
+        failed
+            .answers
+            .iter()
+            .all(|answer| matches!(answer, ShellAnswer::Failed(_))),
+        "deterministic manifest failure must fail every shell batch: {failed:#?}"
+    );
     for expected in ["ke-bucket-missing", "ke-bucket-untrusted"] {
         assert!(
             matches!(answer(&failed, expected), Discovered::ProbeFailed(_)),

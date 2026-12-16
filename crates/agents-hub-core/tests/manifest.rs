@@ -136,7 +136,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
         ),
         ("codex", "codex", &[][..], "native_sdk", "codex", &[][..]),
         ("dsh", "dsh", &[][..], "native_sdk", "dsh", &[][..]),
-        ("omp", "omp", &["oh-my-pi"][..], "rpc", "omp-rpc", &[][..]),
+        ("omp", "omp", &["oh-my-pi"][..], "acp", "acp", &["acp"][..]),
         ("hermes", "hermes", &[][..], "acp", "acp", &["acp"][..]),
         (
             "kimi",

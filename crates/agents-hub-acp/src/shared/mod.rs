@@ -23,8 +23,8 @@ use agent_client_protocol::{
     on_receive_request,
 };
 use agents_hub_core::supervise::{
-    AbortObservation, ProcessTree, ReclaimProof, ReclaimRequest, SpawnSpec, StdioMode, Supervisor,
-    TreeStdio,
+    AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest, SpawnSpec,
+    StdioMode, Supervisor, TreeStdio,
 };
 use agents_hub_core::{
     Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
@@ -81,17 +81,10 @@ impl Deadlines {
     }
 
     fn shutdown_request(&self) -> ReclaimRequest {
-        let remaining = self
-            .total_deadline()
-            .saturating_duration_since(Instant::now());
         ReclaimRequest {
             reason: agents_hub_core::supervise::ReclaimReason::Shutdown,
             abort: AbortObservation::NotRequested,
-            budget: agents_hub_core::supervise::ReclaimBudget {
-                term_grace: remaining * 4 / 5,
-                kill_grace: remaining - remaining * 4 / 5,
-                poll: Duration::from_millis(20),
-            },
+            budget: ReclaimBudget::default(),
         }
     }
 
@@ -99,10 +92,14 @@ impl Deadlines {
         use agents_hub_core::supervise::{Cleanup, TreeExit};
         let reclaimed = matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly)
             && matches!(proof.cleanup, Cleanup::Done { .. });
+        let timed_out = Instant::now() >= self.total_deadline();
         if reclaimed {
+            if timed_out {
+                primary.message = format!("{}; TIMEOUT:shutdown", primary.message);
+                primary.code = Refusal::Timeout;
+            }
             return primary;
         }
-        let timed_out = Instant::now() >= self.total_deadline();
         let mut message = if timed_out {
             format!("{}; TIMEOUT:shutdown", primary.message)
         } else {
@@ -910,6 +907,7 @@ impl Session for AcpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agents_hub_core::supervise::{Cleanup, TreeExit};
 
     #[test]
     fn handshake_latency_excludes_pre_connect_spawn_window() {
@@ -926,5 +924,62 @@ mod tests {
             deadlines.started + HANDSHAKE_BUDGET
         );
         assert!(deadlines.total_deadline() < now + HANDSHAKE_BUDGET);
+    }
+
+    #[test]
+    fn expired_handshake_cleanup_budget_is_nonzero_and_bounded() {
+        let now = Instant::now();
+        let mut deadlines = Deadlines::new();
+        deadlines.started = now
+            .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
+            .expect("past instant");
+        let request = deadlines.shutdown_request();
+        assert_eq!(request.budget, ReclaimBudget::default());
+        assert!(request.budget.term_grace > Duration::ZERO);
+        assert!(request.budget.kill_grace > Duration::ZERO);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_handshake_cleanup_succeeds_and_reports_shutdown_overrun() {
+        let now = Instant::now();
+        let mut deadlines = Deadlines::new();
+        deadlines.started = now
+            .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
+            .expect("past instant");
+        let args = [OsString::from("30")];
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: Path::new("/bin/sleep"),
+                args: &args,
+                cwd: Path::new("/"),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .expect("spawn sleep");
+        let (tree, stdio) = spawned.into_parts();
+        drop(stdio);
+        let proof = tree.reclaim(deadlines.shutdown_request()).await;
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:#?}");
+        assert!(
+            matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
+            "{proof:#?}"
+        );
+        let refusal =
+            deadlines.cleanup_error(refused(Refusal::Timeout, "handshake timed out"), &proof);
+        assert_eq!(refusal.code, Refusal::Timeout);
+        assert!(
+            refusal.message.contains("TIMEOUT:shutdown"),
+            "unexpected message: {}",
+            refusal.message
+        );
+        assert!(
+            !refusal.message.contains("reclaim not verified"),
+            "cleanup proof was lost: {}",
+            refusal.message
+        );
     }
 }
