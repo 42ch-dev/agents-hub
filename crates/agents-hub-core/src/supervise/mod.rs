@@ -107,14 +107,13 @@ impl Supervisor {
                 .stdout(stdio(spec.stdout))
                 .stderr(stdio(spec.stderr));
 
-            let mut child =
-                tokio::process::Command::from(command)
-                    .spawn()
-                    .map_err(|error| Refused {
-                        code: Refusal::SpawnFailed,
-                        message: format!("failed to spawn process: {error}"),
-                        source: Some(Box::new(error)),
-                    })?;
+            let mut child = tokio::process::Command::from(command)
+                .spawn()
+                .map_err(|error| Refused {
+                    code: Refusal::SpawnFailed,
+                    message: format!("failed to spawn process: {error}"),
+                    source: Some(Box::new(error)),
+                })?;
             let pid = child.id().ok_or(Refusal::SpawnFailed)?;
             if let Some(mut stderr) = child.stderr.take() {
                 tokio::spawn(async move {
@@ -132,6 +131,28 @@ impl Supervisor {
                 id: TreeId { pid, pgid: pid },
             })
         }
+    }
+
+    /// Spawns an SDK-configured command without replacing its stdio wiring.
+    ///
+    /// The caller keeps the pipes through `hand_over`; no stderr drain is installed.
+    pub async fn spawn_command(
+        &self,
+        command: tokio::process::Command,
+    ) -> Result<SpawnedTree, Refused> {
+        let mut command = command;
+        spawn::apply_detached_hygiene(command.as_std_mut());
+        let child = command.spawn().map_err(|error| Refused {
+            code: Refusal::SpawnFailed,
+            message: format!("failed to spawn process: {error}"),
+            source: Some(Box::new(error)),
+        })?;
+        let pid = child.id().ok_or(Refusal::SpawnFailed)?;
+
+        Ok(SpawnedTree {
+            leader: child,
+            id: TreeId { pid, pgid: pid },
+        })
     }
 }
 
