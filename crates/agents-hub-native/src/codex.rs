@@ -321,7 +321,8 @@ impl Session for CodexSession {
             return Ok(());
         }
         self.close_notify.notify_waiters();
-        let _turning = tokio::time::timeout(Duration::from_secs(2), self.turning.lock()).await
+        let _turning = tokio::time::timeout(Duration::from_secs(2), self.turning.lock())
+            .await
             .map_err(|_| Refusal::Timeout)?;
         self.close_notify.notify_waiters();
         drop(self.client.lock().await);
