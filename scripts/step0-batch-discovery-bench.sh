@@ -18,8 +18,7 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/agents-hub-step0.XXXXXX")
 trap 'rm -rf -- "$TMP"' EXIT
 mkdir -p "$RAW_DIR" "$TMP/home/bin" "$TMP/home/.config/fish"
 
-mapfile -t ROWS < <(awk -F '\t' '!/^#/ && NF >= 5 {print $2 "\t" $3}' "$CANDIDATES")
-mapfile -t COMMANDS < <(printf '%s\n' "${ROWS[@]}" | cut -f1)
+mapfile -t COMMANDS < <(awk -F '\t' '!/^#/ && NF >= 5 {print $2}' "$CANDIDATES")
 ALIAS_CANDIDATE=step0-never-installed-alias-fixture
 WATCHDOG_CANDIDATE=step0-never-installed-watchdog-fixture
 if ((${#COMMANDS[@]} < 30)); then
@@ -37,9 +36,17 @@ cat > "$TMP/home/.zshrc" <<'EOF'
 export PATH="$HOME/bin:/usr/bin:/bin"
 alias step0-never-installed-alias-fixture='printf alias'
 EOF
+# Interactive non-login bash reads .bashrc; bash login reads .bash_profile,
+# and /bin/sh login reads .profile, so both source the shared .bashrc fixture.
 cat > "$TMP/home/.bashrc" <<'EOF'
 export PATH="$HOME/bin:/usr/bin:/bin"
 alias step0-never-installed-alias-fixture='printf alias'
+EOF
+cat > "$TMP/home/.bash_profile" <<'EOF'
+. "$HOME/.bashrc"
+EOF
+cat > "$TMP/home/.profile" <<'EOF'
+. "$HOME/.bashrc"
 EOF
 cat > "$TMP/home/.config/fish/config.fish" <<'EOF'
 set -gx PATH "$HOME/bin" /usr/bin /bin $PATH
@@ -48,9 +55,11 @@ EOF
 cat > "$TMP/home/bin/$WATCHDOG_CANDIDATE" <<'EOF'
 #!/bin/sh
 # Discovery only resolves the path; this fixture must never be executed.
-# If a future probe executes candidates, access to /dev/tty blocks until the
-# watchdog kills its process group, turning that regression into a hang.
-exec sleep 30 </dev/tty
+# If a future probe executes candidates, opening /dev/tty fails fast without
+# a controlling terminal and the fixture then sleeps until the 5 s watchdog
+# kills its process group, so execution surfaces as rc=124 (a hang).
+: </dev/tty 2>/dev/null || true
+exec sleep 30
 EOF
 chmod 755 "$TMP/home/bin/$WATCHDOG_CANDIDATE"
 
@@ -93,8 +102,8 @@ quote_posix() {
 }
 
 make_posix_script() {
-    local file=$1 nonce=$2 round=$3 candidate
-    shift 3
+    local file=$1 nonce=$2 candidate
+    shift 2
     {
         printf 'printf "%%s\\n" %s\n' "$(quote_posix "__AGENTS_HUB_${nonce}_BEGIN__")"
         for candidate in "$@"; do
@@ -151,10 +160,7 @@ p95_ms() {
 select_shell() {
     local requested=$1 resolved path
     case "$requested" in
-        zsh|bash|fish)
-            path=$(PATH=/usr/bin:/bin command -v "$requested" 2>/dev/null || true)
-            ;;
-        nu|tcsh)
+        zsh|bash|fish|nu|tcsh)
             path=$(PATH=/usr/bin:/bin command -v "$requested" 2>/dev/null || true)
             ;;
     esac
@@ -173,10 +179,9 @@ select_shell() {
 }
 
 clean_found=0
-clean_total=0
 clean_by_shell=()
 alias_false_positives=0
-tty_hangs=0
+watchdog_hits=0
 for ((round = 1; round <= ROUNDS; round++)); do
     for requested in zsh bash fish nu tcsh; do
         shell=$(select_shell "$requested")
@@ -189,7 +194,7 @@ for ((round = 1; round <= ROUNDS; round++)); do
             make_fish_script "$script" "$nonce" "${COMMANDS[@]}" "$ALIAS_CANDIDATE" "$WATCHDOG_CANDIDATE"
             argv=("$shell" -lic "$(cat "$script")")
         else
-            make_posix_script "$script" "$nonce" "$round" "${COMMANDS[@]}" "$ALIAS_CANDIDATE" "$WATCHDOG_CANDIDATE"
+            make_posix_script "$script" "$nonce" "${COMMANDS[@]}" "$ALIAS_CANDIDATE" "$WATCHDOG_CANDIDATE"
             argv=("$shell" -lic "$(cat "$script")")
         fi
         start=$EPOCHREALTIME
@@ -204,7 +209,12 @@ for ((round = 1; round <= ROUNDS; round++)); do
         status=clean
         parsed="$TMP/parsed.$requested.$round.tsv"
         : > "$parsed"
-        if ((rc != 0)); then
+        if ((rc == 124)); then
+            status=PROBE_FAILED
+            clean_rc=$rc
+            watchdog_hits=$((watchdog_hits + 1))
+            printf 'WATCHDOG_HIT\t%s round %s\twatchdog timeout at %ss\telapsed_ms=%s\n' "$requested" "$round" "$WATCHDOG_SECONDS" "$elapsed_ms"
+        elif ((rc != 0)); then
             status=PROBE_FAILED
             clean_rc=$rc
             printf 'PROBE_FAILED\t%s round %s\texit=%s\telapsed_ms=%s\n' "$requested" "$round" "$rc" "$elapsed_ms"
@@ -213,15 +223,18 @@ for ((round = 1; round <= ROUNDS; round++)); do
             clean_rc=$rc
             printf 'PROBE_FAILED\t%s round %s\tinvalid nonce frame\texit=%s\telapsed_ms=%s\n' "$requested" "$round" "$rc" "$elapsed_ms"
         else
-            # Any result outside the candidate roster, including an alias, is
-            # a false positive. A missing name in a clean batch is NOT_INSTALLED.
-            if awk -F '\t' -v allowed="${COMMANDS[*]} $ALIAS_CANDIDATE $WATCHDOG_CANDIDATE" '
+            alias_hits=$(awk -F '\t' -v c="$ALIAS_CANDIDATE" '$1==c {n++} END {print n+0}' "$parsed")
+            alias_false_positives=$((alias_false_positives + alias_hits))
+            # Any result outside the candidate roster is malformed. A missing
+            # name in a clean batch is NOT_INSTALLED.
+            if ((alias_hits > 0)); then
+                status=PROBE_FAILED
+                printf 'PROBE_FAILED\t%s round %s\talias candidate was reported\texit=%s\telapsed_ms=%s\n' "$requested" "$round" "$rc" "$elapsed_ms"
+            elif awk -F '\t' -v allowed="${COMMANDS[*]} $WATCHDOG_CANDIDATE" '
                 BEGIN {n=split(allowed,a," "); for(i=1;i<=n;i++) ok[a[i]]=1}
                 !($1 in ok) || $2 !~ /^\// || NF != 2 {bad=1}
                 END {exit bad}
             ' "$parsed"; then
-                alias_hits=$(awk -F '\t' -v c="$ALIAS_CANDIDATE" '$1==c {n++} END {print n+0}' "$parsed")
-                alias_false_positives=$((alias_false_positives + alias_hits))
                 tty_path=$(awk -F '\t' -v c="$WATCHDOG_CANDIDATE" '$1==c {print $2}' "$parsed")
                 if [[ "$tty_path" != "$TMP/home/bin/$WATCHDOG_CANDIDATE" ]]; then
                     status=PROBE_FAILED
@@ -238,7 +251,6 @@ for ((round = 1; round <= ROUNDS; round++)); do
             printf '%s\n' "--- $requested round $round stderr ---" >&2
             sed -n 'l' "$TMP/stderr" >&2
         fi
-        clean_total=$((clean_total + 1))
         if ((rc == 0)) && [[ "$status" == clean ]]; then
             clean_found=$((clean_found + 1))
             clean_by_shell+=("$elapsed_ms")
@@ -280,14 +292,12 @@ done
 
 # Watchdog proof: a nonce-framed batch must not open /dev/tty. With stdin
 # closed and setsid removing the controlling terminal, the fixture cannot
-# block. A timeout at the 5 s watchdog is counted as one hang.
-if ((clean_found == clean_total && clean_found > 0)); then
-    tty_hangs=0
-else
-    tty_hangs=1
-fi
+# block. Only a run that met the 5 s watchdog (exit 124) counts as a hang;
+# other PROBE_FAILED causes are not attributed to /dev/tty.
 for record in zsh bash fish; do
-    printf 'SUMMARY\t%s\tfallback=/bin/sh\tclean_rounds=%s/%s\n' "$record" \
+    fallback_flag=$(awk -F '\t' -v s="$record" '$1=="batch" && $3==s {print $5; exit}' "$RAW_FILE")
+    if [[ "$fallback_flag" == 1 ]]; then fallback_text=/bin/sh; else fallback_text=none; fi
+    printf 'SUMMARY\t%s\tfallback=%s\tclean_rounds=%s/%s\n' "$record" "$fallback_text" \
         "$(awk -F '\t' -v s="$record" '$1=="batch" && $3==s && $6=="clean" {n++} END {print n+0}' "$RAW_FILE")" "$ROUNDS"
 done
 
@@ -321,10 +331,10 @@ else
     latency_verdict=FAIL
 fi
 if ((alias_false_positives == 0)); then alias_verdict=PASS; else alias_verdict=FAIL; fi
-if ((tty_hangs == 0)); then tty_verdict=PASS; else tty_verdict=FAIL; fi
+if ((watchdog_hits == 0)); then tty_verdict=PASS; else tty_verdict=FAIL; fi
 printf 'VERDICT\tlatency\tmedian_ms=%s\tp95_ms=%s\tthreshold=<150ms\t%s\n' "$median" "$p95" "$latency_verdict"
 printf 'VERDICT\talias_false_positives\tcount=%s\tthreshold=0\t%s\n' "$alias_false_positives" "$alias_verdict"
-printf 'VERDICT\tdev_tty_hangs\tcount=%s\tthreshold=0\t%s\n' "$tty_hangs" "$tty_verdict"
+printf 'VERDICT\tdev_tty_hangs\tcount=%s\tthreshold=0\t%s\n' "$watchdog_hits" "$tty_verdict"
 printf 'RAW_OUTPUT\t%s\n' "$RAW_FILE"
 if [[ "$latency_verdict" == PASS && "$alias_verdict" == PASS && "$tty_verdict" == PASS && "$verifier_verdict" != FAIL ]]; then
     exit 0

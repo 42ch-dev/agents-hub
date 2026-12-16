@@ -45,11 +45,11 @@ Evidence shorthand:
 | `hermes` | `hermes` | `-` | `acp` | absent | doc-verified in source; live handshake unverified | `nexus/path_scan.rs` maps `hermes` to `&["acp"]` with `hermes ACP docs`. |
 | `vela` | `vela` | `-` | `detection-only` | absent | detection-only (unverified) | `nexus/path_scan.rs` row `vela` → provider `amr`, no ACP args and no protocol implementation. |
 | `devin` | `devin` | `-` | `acp` | absent | registry-only (unverified) | ACP registry id `devin` binary args `["acp"]`; Nexus row is detection-only. |
-| `opencode` | `opencode` | `opencode-v2` | `acp` | found (`/opt/homebrew/bin/opencode`, `v2.3.2`) | registry-only (unverified live) | ACP registry `opencode`/`opencode-v2` binary `./opencode` args `["acp"]`; Nexus row is detection-only. |
+| `opencode` | `opencode` | `opencode-v2` | `acp` | found (`/opt/homebrew/bin/opencode`, `v2.3.2`) | InitializeResponse handshake verified 2026-12-16 — see cold-start-baseline.md §3 | ACP registry `opencode`/`opencode-v2` binary `./opencode` args `["acp"]`; Nexus row is detection-only. |
 | `opencode-cli` | `opencode-cli` | `byok-opencode` | `detection-only` | absent | detection-only (unverified) | `nexus/path_scan.rs` row `opencode-cli` → provider `byok-opencode`, no headless args. |
 | `traecli` | `traecli` | `trae-cli` | `detection-only` | absent | detection-only (unverified) | `nexus/path_scan.rs` row `traecli` → provider `trae-cli`, no headless args. |
 | `grok` | `grok` | `grok-build` | `acp` | absent | registry-only (unverified) | ACP registry id `grok-build` package `@xai-official/grok` args `agent stdio`; Herdr `grok` matches `grok-build`. |
-| `kimi` | `kimi` | `kimi-code`,`kimicodecli` | `acp` | found (`/Users/bibi/.kimi-code/bin/kimi`, `2.7.2`) | registry-only (unverified live) | ACP registry `kimi` binary args `["acp"]` and `kimi-code` package args `["acp"]`; Herdr match lists both aliases; Nexus row is detection-only. |
+| `kimi` | `kimi` | `kimi-code`,`kimicodecli` | `acp` | found (`/Users/bibi/.kimi-code/bin/kimi`, `2.7.2`) | InitializeResponse handshake verified 2026-12-16 — see cold-start-baseline.md §3 | ACP registry `kimi` binary args `["acp"]` and `kimi-code` package args `["acp"]`; Herdr match lists both aliases; Nexus row is detection-only. |
 | `cursor-agent` | `cursor-agent` | `agent`,`cursor` | `acp` | found (`/Users/bibi/.local/bin/cursor-agent`, `2026.11.22-e9042b2`; `agent` same target) | registry-only (unverified live) | ACP registry id `cursor` binary `cursor-agent` args `["acp"]`; Herdr `cursor` run `agent` and match `agent`,`cursor-agent`; Nexus scans `cursor-agent`. |
 | `qwen` | `qwen` | `qwen-code` | `acp` | absent | registry-only (unverified) | ACP registry id `qwen-code` package args `["--acp","--experimental-skills"]`; Nexus row `qwen` → provider `qwen-code`. |
 | `qodercli` | `qodercli` | `qoder` | `acp` | found (`/Users/bibi/.local/bin/qodercli`, `1.1.103`) | registry-only (unverified live) | ACP registry id `qoder` package `@qoder-ai/qodercli` args `["--acp"]`; Herdr run `qodercli`; Nexus scans `qodercli` → provider `qoder`. |
@@ -60,7 +60,7 @@ Evidence shorthand:
 | `vibe-acp` | `vibe-acp` | `vibe`,`mistral-vibe` | `acp` | absent | registry-only (unverified) | ACP registry id `mistral-vibe` binary `./vibe-acp`; Nexus row `vibe-acp` → provider `vibe` (detection row only). |
 | `deepseek` | `deepseek` | `-` | `detection-only` | absent | detection-only (unverified) | `nexus/path_scan.rs` row `deepseek` → provider `deepseek`, no headless args; not the same command as `dsh`. |
 | `aider` | `aider` | `-` | `detection-only` | absent | detection-only (unverified) | `nexus/path_scan.rs` row `aider`, no headless args. |
-| `agy` | `agy` | `antigravity` | `acp` | found (`/Users/bibi/.local/bin/agy`, `1.5.31`) | registry-only (unverified live) | ACP registry id `antigravity-acp` binary args `["acp","--process-per-session"]`; Herdr run `agy` match `agy`; Nexus row `agy` → provider `antigravity-acp`. |
+| `agy` | `agy` | `antigravity` | `acp` | found (`/Users/bibi/.local/bin/agy`, `1.5.31`) | InitializeResponse handshake verified 2026-12-16 — see cold-start-baseline.md §3 | ACP registry id `antigravity-acp` binary args `["acp","--process-per-session"]`; Herdr run `agy` match `agy`; Nexus row `agy` → provider `antigravity-acp`. |
 | `reasonix` | `reasonix` | `-` | `detection-only` | absent | detection-only (unverified) | `nexus/path_scan.rs` row `reasonix`, no headless args. |
 | `codebuddy` | `codebuddy` | `codebuddy-code` | `acp` | absent | registry-only (unverified) | ACP registry id `codebuddy-code` package `@tencent-ai/codebuddy-code` args `["--acp"]`; Nexus row `codebuddy` → provider `codebuddy-code`. |
 | `mimo` | `mimo` | `-` | `detection-only` | absent | detection-only (unverified) | `nexus/path_scan.rs` row `mimo`, no headless args. |
@@ -97,4 +97,4 @@ Observed canonical commands present: `codex`, `dsh`, `omp`, `opencode`, `kimi`, 
 - Total candidates: 38 (requirement: 30+).
 - Transport totals: `native_sdk` 3; `acp` 19; `detection-only` 13; `missing` 3; `rpc` 0 as a primary label (omp's rpc path is recorded as a secondary verified route under `acp`).
 - Local PATH matches: 9 canonical commands (plus `agent` and `qoder` aliases).
-- Unverified protocol claims: every `registry-only`, `detection-only`, and `missing` row is explicitly marked unverified; no live model/provider call or handshake was performed in this task.
+- Unverified protocol claims: every remaining `registry-only`, `detection-only`, and `missing` row is explicitly marked unverified; no live model/provider call or handshake was performed in Task 1. The three local ACP rows (`opencode`, `kimi`, `agy`) were later handshake-verified for `InitializeResponse` in Task 3 (see `cold-start-baseline.md` §3).
