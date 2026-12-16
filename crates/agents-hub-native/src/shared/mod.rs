@@ -97,6 +97,9 @@ impl Driver for CodexDriver {
             closed: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             active_turn: AsyncMutex::new(None),
+            cancel_done: Arc::new(Notify::new()),
+            cancel_outcome: AsyncMutex::new(None),
+            interrupt_expired: AtomicBool::new(false),
             turning: AsyncMutex::new(()),
             close_notify: Arc::new(Notify::new()),
             cancel_notify: Arc::new(Notify::new()),
@@ -146,7 +149,13 @@ pub(crate) async fn spawn_connected(
     let spawned = Supervisor::new().spawn_command(command).await?;
 
     let (child, tree) = spawned.hand_over();
+    #[cfg(not(feature = "fixture"))]
     let mut client = AsyncClient::new(child).map_err(sdk_error)?;
+    #[cfg(feature = "fixture")]
+    let mut client = TestClient {
+        inner: Some(AsyncClient::new(child).map_err(sdk_error)?),
+        reclaimed: std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from),
+    };
 
     let policy = policy.unwrap_or_else(DenyAll::policy);
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
@@ -159,8 +168,7 @@ pub(crate) async fn spawn_connected(
                 },
                 capabilities: None,
             })
-            .await
-            .map_err(sdk_error)?;
+            .await.map_err(sdk_error)?;
 
         let thread = client
             .thread_start(&ThreadStartParams {
@@ -168,43 +176,99 @@ pub(crate) async fn spawn_connected(
                 approval_policy: Some(codex_codes::AskForApproval::OnRequest),
                 ..Default::default()
             })
-            .await
-            .map_err(sdk_error)?;
+            .await.map_err(sdk_error)?;
 
         Ok::<_, Refused>(thread.thread.id)
     })
     .await;
     match result {
         Ok(Ok(thread_id)) => Ok(Connected {
-            client,
+            client: client.into_inner(),
             thread_id,
             tree,
             policy,
         }),
-        Ok(Err(error)) => {
-            drop(client);
-            let proof = tree
-                .reclaim(ReclaimRequest {
-                    reason: ReclaimReason::Shutdown,
-                    abort: AbortObservation::NotRequested,
-                    budget: RECLAIM_BUDGET,
-                })
-                .await;
-            let _ = ensure_reclaimed(proof);
-            Err(error)
+        Ok(Err(error)) => Err(reclaim_handshake_failure(tree, error, || drop(client)).await),
+        Err(_) => Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await),
+    }
+}
+
+#[cfg(feature = "fixture")]
+struct TestClient {
+    inner: Option<AsyncClient>,
+    reclaimed: Option<std::path::PathBuf>,
+}
+
+#[cfg(feature = "fixture")]
+impl TestClient {
+    async fn initialize(&mut self, params: &InitializeParams) -> Result<(), codex_codes::Error> {
+        self.inner.as_mut().expect("live client").initialize(params).await.map(|_| ())
+    }
+
+    async fn thread_start(&mut self, params: &ThreadStartParams) -> Result<codex_codes::ThreadStartResponse, codex_codes::Error> {
+        self.inner.as_mut().expect("live client").thread_start(params).await
+    }
+}
+
+#[cfg(feature = "fixture")]
+impl Drop for TestClient {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(path) = &self.reclaimed {
+            let reclaimed = std::fs::metadata(path).is_ok_and(|metadata| metadata.size() > 0);
+            let witness = path.with_extension("drop");
+            let _ = std::fs::write(witness, if reclaimed { b"after-reclaim".as_slice() } else { b"before-reclaim".as_slice() });
         }
-        Err(_) => {
-            drop(client);
-            let proof = tree
-                .reclaim(ReclaimRequest {
-                    reason: ReclaimReason::Shutdown,
-                    abort: AbortObservation::NotRequested,
-                    budget: RECLAIM_BUDGET,
-                })
-                .await;
-            let _ = ensure_reclaimed(proof);
-            Err(Refusal::Timeout.into())
-        }
+    }
+}
+
+async fn reclaim_handshake_failure(
+    tree: TreeGuard,
+    cause: Refused,
+    before_drop: impl FnOnce(),
+) -> Refused {
+    #[cfg(feature = "fixture")]
+    let reclaimed = std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from);
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: RECLAIM_BUDGET,
+        })
+        .await;
+    #[cfg(feature = "fixture")]
+    if let Some(path) = reclaimed {
+        let _ = std::fs::write(path, b"reclaimed");
+    }
+    before_drop();
+    classify_reclaim(proof, cause)
+}
+
+fn classify_reclaim(proof: ReclaimProof, cause: Refused) -> Refused {
+    match ensure_reclaimed(proof) {
+        Ok(()) => cause,
+        Err(reclaim) => Refused {
+            source: Some(Box::new(cause)),
+            ..reclaim
+        },
+    }
+}
+
+trait IntoInner {
+    fn into_inner(self) -> AsyncClient;
+}
+
+#[cfg(feature = "fixture")]
+impl IntoInner for TestClient {
+    fn into_inner(mut self) -> AsyncClient {
+        self.inner.take().expect("live client")
+    }
+}
+
+#[cfg(not(feature = "fixture"))]
+impl IntoInner for AsyncClient {
+    fn into_inner(self) -> AsyncClient {
+        self
     }
 }
 
@@ -236,6 +300,9 @@ pub struct CodexSession {
     closed: AtomicBool,
     cancel_requested: AtomicBool,
     active_turn: AsyncMutex<Option<(String, String)>>,
+    cancel_done: Arc<Notify>,
+    cancel_outcome: AsyncMutex<Option<Result<(), Refused>>>,
+    interrupt_expired: AtomicBool,
     turning: AsyncMutex<()>,
     close_notify: Arc<Notify>,
     cancel_notify: Arc<Notify>,
@@ -301,7 +368,9 @@ impl Session for CodexSession {
             .map_err(sdk_error)?;
         let turn_id = response.turn.id;
         self.cancel_requested.store(false, Ordering::Release);
+        self.interrupt_expired.store(false, Ordering::Release);
         *self.active_turn.lock().await = Some((self.thread_id.clone(), turn_id.clone()));
+        *self.cancel_outcome.lock().await = None;
         let result = {
             enum Phase {
                 Done(Result<TurnOutcome, Refused>),
@@ -342,7 +411,10 @@ impl Session for CodexSession {
                             result = tokio::time::timeout(CANCEL_DRAIN_BUDGET, interrupt) => {
                                 match result {
                                     Ok(result) => result,
-                                    Err(_) => Ok(cancelled_outcome()),
+                                    Err(_) => {
+                                        self.interrupt_expired.store(true, Ordering::Release);
+                                        Ok(cancelled_outcome())
+                                    }
                                 }
                             }
                             () = self.close_notify.notified() => Ok(cancelled_outcome()),
@@ -352,6 +424,19 @@ impl Session for CodexSession {
             }
         };
         *self.active_turn.lock().await = None;
+        if self.cancel_requested.load(Ordering::Acquire) {
+            let cancel_result = if self.interrupt_expired.load(Ordering::Acquire) {
+                               Err(Refusal::Timeout.into())
+            } else {
+                result.as_ref().map(|_| ()).map_err(|error| Refused {
+                    code: error.code,
+                    message: error.message.clone(),
+                    source: None,
+                })
+            };
+            *self.cancel_outcome.lock().await = Some(cancel_result);
+            self.cancel_done.notify_one();
+        }
         result
     }
 
@@ -360,15 +445,19 @@ impl Session for CodexSession {
             return Err(Refusal::HandleClosed.into());
         }
         let active = self.active_turn.lock().await;
-        if active.is_none() {
-            return Err(Refusal::InvalidInput.into());
-        }
-        if self.cancel_requested.swap(true, Ordering::AcqRel) {
+        if active.is_none() || self.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refusal::InvalidInput.into());
         }
         drop(active);
+        let settled = self.cancel_done.notified();
+        tokio::pin!(settled);
         self.cancel_notify.notify_one();
-        Ok(())
+        tokio::select! {
+            () = &mut settled => self.cancel_outcome.lock().await.take()
+                .ok_or_else(|| Refused::from(Refusal::Timeout))
+                .and_then(std::convert::identity),
+            () = self.close_notify.notified() => Err(Refusal::HandleClosed.into()),
+        }
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
@@ -383,7 +472,9 @@ impl Session for CodexSession {
             .map_err(|_| Refusal::Timeout)?;
         self.close_notify.notify_waiters();
         self.close_notify.notify_one();
-        drop(self.client.lock().await);
+        *self.active_turn.lock().await = None;
+        *self.cancel_outcome.lock().await = Some(Ok(()));
+        self.cancel_done.notify_waiters();
         let tree = self.tree.lock().await.take().ok_or(Refusal::HandleClosed)?;
         let proof = tokio::time::timeout(
             Duration::from_secs(2),
@@ -405,8 +496,70 @@ impl Session for CodexSession {
             },
         });
         *self.close_proof.lock().await = Some(proof.clone());
+        drop(self.client.lock().await);
         ensure_reclaimed(proof.clone())?;
         Ok(proof)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(code: Refusal) -> Refused {
+        code.into()
+    }
+
+    #[test]
+    fn successful_reclaim_preserves_original_cause() {
+        let clean = ReclaimProof {
+            pgid: Some(1),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: agents_hub_core::supervise::LeaderExit::Exited,
+            tree_exit: agents_hub_core::supervise::TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: agents_hub_core::supervise::Cleanup::Done { escalated_to_kill: false },
+        };
+        assert!(ensure_reclaimed(clean.clone()).is_ok());
+        assert_eq!(classify_reclaim(clean.clone(), refusal(Refusal::ProtocolError)).code, Refusal::ProtocolError);
+        assert_eq!(classify_reclaim(clean, refusal(Refusal::Timeout)).code, Refusal::Timeout);
+    }
+
+    #[test]
+    fn survivor_refusal_takes_precedence_and_retains_cause() {
+        let alive = ReclaimProof {
+            pgid: Some(1),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: agents_hub_core::supervise::LeaderExit::Exited,
+            tree_exit: agents_hub_core::supervise::TreeExit::Alive { survivors: vec![agents_hub_core::supervise::Survivor { pid: 2, ppid: 1, comm: "fixture".to_owned() }] },
+            abort: AbortObservation::NotRequested,
+            cleanup: agents_hub_core::supervise::Cleanup::Failed { detail: "fixture".to_owned() },
+        };
+        assert_eq!(ensure_reclaimed(alive.clone()).expect_err("survivors").code, Refusal::DescendantsAlive);
+        let error = classify_reclaim(alive, refusal(Refusal::ProtocolError));
+        assert_eq!(error.code, Refusal::DescendantsAlive);
+        assert!(error.source.is_some());
+        let unverified = ReclaimProof {
+            pgid: None,
+            reason: ReclaimReason::Shutdown,
+            leader_exit: agents_hub_core::supervise::LeaderExit::NotObserved,
+            tree_exit: agents_hub_core::supervise::TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: agents_hub_core::supervise::Cleanup::Failed { detail: "fixture".to_owned() },
+        };
+        assert_eq!(ensure_reclaimed(unverified).expect_err("unverified").code, Refusal::ReclaimUnverified);
+        let survivor = ReclaimProof {
+            pgid: Some(1),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: agents_hub_core::supervise::LeaderExit::Exited,
+            tree_exit: agents_hub_core::supervise::TreeExit::Alive { survivors: vec![agents_hub_core::supervise::Survivor { pid: 2, ppid: 1, comm: "fixture".to_owned() }] },
+            abort: AbortObservation::NotRequested,
+            cleanup: agents_hub_core::supervise::Cleanup::Failed { detail: "fixture".to_owned() },
+        };
+        assert_eq!(ensure_reclaimed(survivor.clone()).expect_err("timeout survivors").code, Refusal::DescendantsAlive);
+        let error = classify_reclaim(survivor, refusal(Refusal::Timeout));
+        assert_eq!(error.code, Refusal::DescendantsAlive);
+        assert!(error.source.is_some());
     }
 }
 
