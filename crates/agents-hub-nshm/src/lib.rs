@@ -21,8 +21,17 @@ use nsh_core::element::{
 };
 use nsh_core::fake::Fake;
 use serde_json::{Value, json};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 mod callback;
+mod events;
+#[cfg(feature = "fixture")]
+mod fixture_process;
+#[cfg(feature = "fixture")]
+mod latency;
+use events::{EVENT_QUEUE_CAPACITY, EventMapper};
+#[cfg(feature = "fixture")]
+use latency::LatencyTurnView;
+pub use events::{FrameView, StatusMessage};
 
 /// The native set imported as `agents-hub`.
 #[native_module("agents-hub")]
@@ -30,7 +39,10 @@ fn native(registry: &mut Registry) {
     registry.class::<AgentsHub>();
     registry.class::<Session>();
     #[cfg(feature = "fixture")]
-    registry.fake("agents-hub", Arc::new(fixture::HubFake));
+    {
+        registry.fake("agents-hub", Arc::new(fixture::HubFake));
+        backend().expect("fixture backend").add_driver(Arc::new(fixture_process::LatencyDriver));
+    }
 }
 
 #[derive(Clone)]
@@ -113,6 +125,26 @@ fn backend() -> Result<Backend, Refused> {
         .expect("backend registry poisoned")
         .clone()
         .ok_or(Refusal::HandleClosed.into())
+}
+
+fn scripted_transport(transport: &Transport) -> bool {
+    #[cfg(feature = "fixture")]
+    {
+        matches!(transport, Transport::Rpc { protocol, .. } if protocol == "agents-hub-fixture")
+    }
+    #[cfg(not(feature = "fixture"))]
+    {
+        let _ = transport;
+        false
+    }
+}
+
+/// Keeps the NSHM capability claim honest for real-driver callback routing.
+fn nshm_capabilities(mut capabilities: Capabilities, scripted: bool) -> Capabilities {
+    if !scripted {
+        capabilities.permission_policy = false;
+    }
+    capabilities
 }
 
 /// Options accepted by the asynchronous factory.
@@ -201,7 +233,7 @@ impl From<PermissionDecisionView> for PermissionDecision {
 pub struct ContractView {
     /// Requested profile.
     pub profile: String,
-    /// Optional tool permission policy for agentic sessions.
+    /// Optional tool permission policy for agentic sessions; real-driver callbacks fail closed.
     pub policy: Option<callback::PolicyCallback<PermissionRequestView, PermissionDecisionView>>,
 }
 
@@ -217,16 +249,6 @@ pub struct TurnRequestView {
     pub prompt: String,
     /// Consumer output schema for a sealed turn.
     pub output_schema: Option<Value>,
-}
-
-/// One streamed text frame with its acknowledgement sequence.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct FrameView {
-    /// Monotonic per-turn sequence number.
-    pub seq: u64,
-    /// Incremental text.
-    pub delta: String,
 }
 
 /// Stable final stop information.
@@ -485,7 +507,7 @@ pub struct CapabilityView {
     pub zero_tool_seal: bool,
     /// The session attests its destination.
     pub destination_attestation: bool,
-    /// Permission requests can be routed.
+    /// Permission callbacks can be routed; false for real-driver NSHM sessions.
     pub permission_policy: bool,
     /// MCP servers can be injected.
     pub mcp_injection: bool,
@@ -570,7 +592,10 @@ struct CancelState {
 }
 
 async fn take_finished_cancel(slot: &mut Option<CancelState>) -> Option<Result<(), Refused>> {
-    if !slot.as_ref().is_some_and(|state| state.handle.is_finished()) {
+    if !slot
+        .as_ref()
+        .is_some_and(|state| state.handle.is_finished())
+    {
         return None;
     }
     slot.take().expect("finished cancel").handle.await.ok()
@@ -584,11 +609,24 @@ pub struct Session {
     late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
     #[cfg(feature = "fixture")]
     scripted: Option<Arc<ScriptedTurn>>,
+    #[cfg(feature = "fixture")]
+    latency: Arc<latency::LatencyState>,
 }
 
 #[cfg(feature = "fixture")]
 struct ScriptedTurn {
     policy: Option<Callback<PermissionRequestView, PermissionDecisionView>>,
+}
+
+/// Fixture-only counts of flushed RPC writes and their prompt subset.
+#[cfg(feature = "fixture")]
+#[derive(Debug, Clone, Copy, JsObject)]
+#[prop(exact)]
+pub struct RpcWriteView {
+    /// Total RPC lines flushed to the child process.
+    pub writes: u64,
+    /// RPC lines that carry a consumer prompt.
+    pub prompts: u64,
 }
 
 #[class]
@@ -600,6 +638,8 @@ impl Session {
             late_cancel_error: Arc::new(AsyncMutex::new(None)),
             #[cfg(feature = "fixture")]
             scripted: None,
+            #[cfg(feature = "fixture")]
+            latency: Arc::new(latency::LatencyState::default()),
         }
     }
 
@@ -613,6 +653,8 @@ impl Session {
             cancel: Arc::new(AsyncMutex::new(None)),
             late_cancel_error: Arc::new(AsyncMutex::new(None)),
             scripted: Some(Arc::new(ScriptedTurn { policy })),
+            #[cfg(feature = "fixture")]
+            latency: Arc::new(latency::LatencyState::default()),
         }
     }
 
@@ -625,6 +667,12 @@ impl Session {
         request: TurnRequestView,
     ) -> Result<TurnRequest, JsError> {
         let request = match request.profile.as_str() {
+            #[cfg(feature = "fixture")]
+            "latency" if request.consent.is_none() && request.output_schema.is_none() => {
+                TurnRequest::Agentic {
+                    prompt: request.prompt,
+                }
+            }
             "agentic" if request.consent.is_none() && request.output_schema.is_none() => {
                 TurnRequest::Agentic {
                     prompt: request.prompt,
@@ -664,9 +712,7 @@ impl Session {
         Ok(request)
     }
 
-    /// Streams one turn, posting each frame before resolving the outcome.
-    ///
-    /// Only text frames are exposed; non-text driver frames are dropped.
+    /// Streams one turn, posting sanitized frames before resolving the outcome.
     ///
     /// # Errors
     /// Returns a deterministic refusal or a disposal type error.
@@ -688,31 +734,37 @@ impl Session {
                 let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
                 (sender, receiver)
             });
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = mpsc::channel(EVENT_QUEUE_CAPACITY);
         #[cfg(feature = "fixture")]
         let sink = JsFrameSink {
             sender,
-            sequence: AtomicU64::new(0),
+            mapper: Mutex::new(EventMapper::default()),
+            #[cfg(feature = "fixture")]
+            latency: this.with(|value| value.latency.frame_state()),
             permissions: permissions.as_ref().map(|(sender, _)| sender.clone()),
         };
         #[cfg(not(feature = "fixture"))]
         let sink = JsFrameSink {
             sender,
-            sequence: AtomicU64::new(0),
+            mapper: Mutex::new(EventMapper::default()),
+            #[cfg(feature = "fixture")]
+            latency: this.with(|value| value.latency.frame_state()),
         };
         let turn = session.turn(request, &sink);
         tokio::pin!(turn);
+
         loop {
             tokio::select! {
                 result = &mut turn => {
+
                     let mapped = result
                         .map(TurnOutcomeView::from)
                         .map_err(refusal_to_js_error);
-                    while let Ok(TurnFrame::Text { delta }) = receiver.try_recv() {
-                        on_frame.post(FrameView {
-                            seq: sink.sequence.fetch_add(1, Ordering::Relaxed),
-                            delta,
-                        });
+                    #[cfg(feature = "fixture")]
+                    this.with(|value| value.latency.finish());
+                    receiver.close();
+                    while let Ok(frame) = receiver.try_recv() {
+                        on_frame.post(frame);
                     }
                     return mapped;
                 }
@@ -749,13 +801,12 @@ impl Session {
                     let _ = answer.send(decision);
                 }
                 frame = receiver.recv() => {
-                    let Some(TurnFrame::Text { delta }) = frame else {
+                    let Some(frame) = frame else {
+                        #[cfg(feature = "fixture")]
+                        this.with(|value| value.latency.finish());
                         return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
                     };
-                    on_frame.post(FrameView {
-                        seq: sink.sequence.fetch_add(1, Ordering::Relaxed),
-                        delta,
-                    });
+                    on_frame.post(frame);
                 }
             }
         }
@@ -771,9 +822,14 @@ impl Session {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
         let session = this.with(|value| value.session.clone());
+        #[cfg(feature = "fixture")]
+        this.with(|value| value.latency.cancel_started());
         let cancel = this.with(|value| value.cancel.clone());
         let mut slot = cancel.lock().await;
-        if slot.as_ref().is_some_and(|state| !state.handle.is_finished()) {
+        if slot
+            .as_ref()
+            .is_some_and(|state| !state.handle.is_finished())
+        {
             return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
         }
         if let Some(Err(error)) = take_finished_cancel(&mut slot).await {
@@ -782,7 +838,7 @@ impl Session {
         let driver = session.clone();
         let operation = tokio::spawn(async move { driver.cancel().await });
         *slot = Some(CancelState { handle: operation });
-        match tokio::time::timeout(
+        let outcome = match tokio::time::timeout(
             Duration::from_secs(5),
             &mut slot.as_mut().expect("cancel operation").handle,
         )
@@ -800,7 +856,45 @@ impl Session {
                 Some(Err(error)) => Err(refusal_to_js_error(error)),
                 Some(Ok(())) | None => Err(refusal_to_js_error(Refused::from(Refusal::Timeout))),
             },
-        }
+        };
+        #[cfg(feature = "fixture")]
+        this.with(|value| value.latency.cancel_acknowledged());
+        outcome
+    }
+
+    /// Starts a fixture-only Rust monotonic clock for the next measured turn.
+    #[cfg(feature = "fixture")]
+    pub fn begin_latency_turn(this: Instance<Self>) -> Result<u64, JsError> {
+        this.with(|value| value.latency.begin()).map_err(refusal_to_js_error)
+    }
+
+    /// Records a JavaScript acknowledgement on the active Rust clock.
+    #[cfg(feature = "fixture")]
+    pub fn ack_latency_frame(this: Instance<Self>, seq: u64) {
+        this.with(|value| value.latency.ack(seq));
+    }
+
+    /// Takes the completed fixture-only latency report.
+    #[cfg(feature = "fixture")]
+    pub fn take_latency_report(this: Instance<Self>) -> Option<LatencyTurnView> {
+        this.with(|value| value.latency.take())
+    }
+
+    /// Returns fixture-only transport write counts for an omp RPC session.
+    #[cfg(feature = "fixture")]
+    pub fn rpc_writes(this: Instance<Self>) -> Option<RpcWriteView> {
+        this.with(|value| {
+            let _session = value.session.as_ref();
+            #[cfg(feature = "omp-rpc")]
+            if let Some(driver) = _session.as_any().downcast_ref::<agents_hub_native::OmpRpcSession>() {
+                let observation = driver.rpc_writes();
+                return Some(RpcWriteView {
+                    writes: observation.writes(),
+                    prompts: observation.prompts(),
+                });
+            }
+            None
+        })
     }
 
     /// Reclaims the session and returns the driver's real proof.
@@ -877,7 +971,9 @@ impl Session {
                 }
             });
         }
-        let proof = proof.map(ReclaimProofView::from).map_err(refusal_to_js_error)?;
+        let proof = proof
+            .map(ReclaimProofView::from)
+            .map_err(refusal_to_js_error)?;
         if let Some(error) = cancel_error.or(stored_cancel_error) {
             return Err(refusal_to_js_error(error));
         }
@@ -886,8 +982,10 @@ impl Session {
 }
 
 struct JsFrameSink {
-    sender: tokio::sync::mpsc::UnboundedSender<TurnFrame>,
-    sequence: AtomicU64,
+    sender: mpsc::Sender<FrameView>,
+    mapper: Mutex<EventMapper>,
+    #[cfg(feature = "fixture")]
+    latency: Option<Arc<latency::FrameMeasurement>>,
     #[cfg(feature = "fixture")]
     permissions: Option<
         tokio::sync::mpsc::UnboundedSender<(
@@ -918,12 +1016,16 @@ impl FrameSink for JsFrameSink {
     }
 
     fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
-        let TurnFrame::Text { .. } = frame else {
-            return Ok(());
-        };
-        self.sender
-            .send(frame)
-            .map_err(|_| Refusal::Cancelled.into())
+        let mut mapper = self.mapper.lock().expect("event mapper poisoned");
+        let frame = mapper.map(frame);
+        #[cfg(feature = "fixture")]
+        if let Some(latency) = &self.latency {
+            latency.boundary(frame.seq());
+        }
+        self.sender.try_send(frame).map_err(|error| match error {
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => Refusal::Cancelled.into(),
+            tokio::sync::mpsc::error::TrySendError::Full(_) => Refusal::Timeout.into(),
+        })
     }
 }
 
@@ -1049,11 +1151,7 @@ impl AgentsHub {
         #[cfg(feature = "fixture")]
         {
             let executable = std::env::current_exe()
-                .map_err(|error| Refused {
-                    code: Refusal::Internal,
-                    message: error.to_string(),
-                    source: None,
-                })
+                .map_err(|_| Refused::from(Refusal::UntrustedFile))
                 .map_err(refusal_to_js_error)?;
             let transport = Transport::Rpc {
                 protocol: "agents-hub-fixture".to_owned(),
@@ -1073,6 +1171,15 @@ impl AgentsHub {
                 handle: token,
                 entry: "fixture-scripted".to_owned(),
             });
+            if let Some(verified) = fixture_process::optional_fixture(&executable) {
+                let handle = backend.registry.issue(verified);
+                let token = handle.as_str().to_owned();
+                backend.register(token.clone(), fixture_process::fixture_transport());
+                view.runtimes.push(RuntimeView {
+                    handle: token,
+                    entry: "fixture-latency-process".to_owned(),
+                });
+            }
         }
         Ok(view)
     }
@@ -1092,11 +1199,12 @@ impl AgentsHub {
         let transport = backend
             .runtime_transport(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        Ok(backend
+        let scripted = scripted_transport(&transport);
+        let declared = backend
             .driver(&transport)
             .map_err(refusal_to_js_error)?
-            .declared()
-            .into())
+            .declared();
+        Ok(nshm_capabilities(declared, scripted).into())
     }
 
     /// Performs a handshake without sending a model prompt.
@@ -1123,13 +1231,14 @@ impl AgentsHub {
             .registry
             .resolve(&report.runtime)
             .map_err(refusal_to_js_error)?;
+        let negotiated = nshm_capabilities(report.negotiated, scripted_transport(&transport));
         Ok(ProbeView {
             runtime: RuntimeView {
                 handle: report.runtime.as_str().to_owned(),
                 entry: verified.entry_id.clone(),
             },
             driver: format!("{:?}", report.driver).to_ascii_lowercase(),
-            negotiated: report.negotiated.into(),
+            negotiated: negotiated.into(),
             handshake_ms: report.handshake.as_secs_f64() * 1000.0,
         })
     }
@@ -1137,7 +1246,7 @@ impl AgentsHub {
     /// Opens an opaque session after checking the exact contract.
     ///
     /// # Errors
-    /// Returns `UNSUPPORTED` when declared capabilities do not cover the contract.
+    /// Returns `UNSUPPORTED` for real-driver JS policies or uncovered contracts.
     pub async fn open_session(
         this: Instance<Self>,
         runtime: RuntimeView,
@@ -1157,16 +1266,15 @@ impl AgentsHub {
         let required = match contract.profile.as_str() {
             "pure_reasoning" if contract.policy.is_none() => PureReasoning::required_capabilities(),
             "agentic" => agents_hub_core::AgenticSession::required_capabilities(),
+            #[cfg(feature = "fixture")]
+            "latency" if contract.policy.is_none() => Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            },
             _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
         };
-        let declared = driver.declared();
-        if !declared.covers(required) {
-            return Err(refusal_to_js_error(Refused::from(Refusal::Unsupported)));
-        }
-        #[cfg(feature = "fixture")]
-        let scripted = matches!(&transport, Transport::Rpc { protocol, .. } if protocol == "agents-hub-fixture");
-        #[cfg(not(feature = "fixture"))]
-        let scripted = false;
+        let scripted = scripted_transport(&transport);
         if contract.policy.is_some() && !scripted {
             return Err(refusal_to_js_error(Refused {
                 code: Refusal::Unsupported,
@@ -1175,6 +1283,10 @@ impl AgentsHub {
                         .to_owned(),
                 source: None,
             }));
+        }
+        let declared = driver.declared();
+        if !declared.covers(required) {
+            return Err(refusal_to_js_error(Refused::from(Refusal::Unsupported)));
         }
         let session = driver
             .open(
@@ -1257,6 +1369,7 @@ mod fixture {
         },
         Hang,
         Permission,
+        StructuredEvents,
         Attest(AttestField),
         FramesThenFail {
             frames: usize,
@@ -1335,6 +1448,7 @@ mod fixture {
                         },
                         ["hang"] => Plan::Hang,
                         ["permission"] => Plan::Permission,
+                        ["structured-events"] => Plan::StructuredEvents,
                         ["attest", field] => Plan::Attest(match *field {
                             "state" => AttestField::State,
                             "system_prompt" => AttestField::SystemPrompt,
@@ -1587,6 +1701,44 @@ mod fixture {
                 .expect("fixture plan")
                 .clone()
                 .ok_or(Refusal::Internal)?;
+            if matches!(plan, Plan::StructuredEvents) {
+                for frame in [
+                    TurnFrame::Thought {
+                        delta: "reason".to_owned(),
+                    },
+                    TurnFrame::Status {
+                        message: "running".to_owned(),
+                    },
+                    TurnFrame::ToolCall {
+                        id: "call-1".to_owned(),
+                        name: "read".to_owned(),
+                        input: json!({"nested": {"password": "canary-password", "api_key": "canary-key", "keep": "yes"}}),
+                    },
+                    TurnFrame::ToolCallUpdate {
+                        id: "call-1".to_owned(),
+                        output: "done".to_owned(),
+                    },
+                    TurnFrame::Text {
+                        delta: "answer".to_owned(),
+                    },
+                    TurnFrame::ToolCallUpdate {
+                        id: "unknown".to_owned(),
+                        output: "stale".to_owned(),
+                    },
+                    TurnFrame::Text {
+                        delta: "/Users/canary/private".to_owned(),
+                    },
+                    TurnFrame::Status {
+                        message: "arbitrary driver status".to_owned(),
+                    },
+                ] {
+                    sink.push(frame)?;
+                }
+                return Ok(TurnOutcome {
+                    stop: StopReason::EndTurn,
+                    usage: None,
+                });
+            }
             if matches!(plan, Plan::Hang) {
                 self.cancel.notified().await;
                 if let Some(started) = self.cancel_started.lock().expect("cancel clock").take() {
@@ -1686,6 +1838,7 @@ mod fixture {
 mod tests {
     use super::*;
     use agents_hub_core::Attestation;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     struct StubSession {
@@ -1833,15 +1986,23 @@ mod tests {
         });
         let instance = test_session(state.clone());
         let cancel_instance = instance.clone();
-        tokio::task::LocalSet::new().run_until(async {
-            let cancel = tokio::task::spawn_local(async move { Session::cancel(cancel_instance).await });
-            tokio::task::yield_now().await;
-            release.wait().await;
-            cancel.await.expect("cancel task").expect("observed cancellation");
-        }).await;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cancel =
+                    tokio::task::spawn_local(async move { Session::cancel(cancel_instance).await });
+                tokio::task::yield_now().await;
+                release.wait().await;
+                cancel
+                    .await
+                    .expect("cancel task")
+                    .expect("observed cancellation");
+            })
+            .await;
         assert_eq!(state.calls.load(Ordering::SeqCst), 1);
         assert!(state.finished.load(Ordering::SeqCst));
-        let proof = Session::close(instance).await.expect("close after consumed cancel");
+        let proof = Session::close(instance)
+            .await
+            .expect("close after consumed cancel");
         assert_eq!(proof.tree_exit, "gone");
     }
 
@@ -1859,7 +2020,9 @@ mod tests {
             cancel_completed: AtomicBool::new(false),
         });
         let instance = test_session(state.clone());
-        let error = Session::cancel(instance.clone()).await.expect_err("cancel deadline");
+        let error = Session::cancel(instance.clone())
+            .await
+            .expect_err("cancel deadline");
         assert_eq!(error.code(), Some("TIMEOUT"));
         assert!(!state.cancel_completed.load(Ordering::SeqCst));
         release.wait().await;
@@ -1867,9 +2030,13 @@ mod tests {
             while !state.cancel_completed.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
-        }).await.expect("retained cancel completed");
+        })
+        .await
+        .expect("retained cancel completed");
         state.finished.store(true, Ordering::SeqCst);
-        let proof = Session::close(instance).await.expect("close reconciles completed cancel");
+        let proof = Session::close(instance)
+            .await
+            .expect("close reconciles completed cancel");
         assert_eq!(proof.tree_exit, "gone");
     }
 
@@ -1887,15 +2054,21 @@ mod tests {
             cancel_completed: AtomicBool::new(false),
         });
         let instance = test_session(state.clone());
-        let error = Session::cancel(instance.clone()).await.expect_err("cancel deadline");
+        let error = Session::cancel(instance.clone())
+            .await
+            .expect_err("cancel deadline");
         assert_eq!(error.code(), Some("TIMEOUT"));
         release.wait().await;
         tokio::time::timeout(Duration::from_secs(1), async {
             while !state.cancel_completed.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
-        }).await.expect("retained cancel completed");
-        let error = Session::close(instance).await.expect_err("late cancel refusal");
+        })
+        .await
+        .expect("retained cancel completed");
+        let error = Session::close(instance)
+            .await
+            .expect_err("late cancel refusal");
         assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
     }
 
@@ -1923,7 +2096,10 @@ mod tests {
                 let close =
                     tokio::task::spawn_local(async move { Session::close(close_instance).await });
                 tokio::task::yield_now().await;
-                assert!(close.is_finished(), "close must win before late cancel release");
+                assert!(
+                    close.is_finished(),
+                    "close must win before late cancel release"
+                );
                 release.wait().await;
                 close.await.expect("close task").expect("initial close");
                 tokio::time::timeout(Duration::from_secs(1), async {
@@ -2007,7 +2183,10 @@ mod tests {
         let driver = agents_hub_native::ClaudeDriver;
         let backend = backend().expect("backend");
         assert_eq!(
-            backend.driver(&driver.transport()).expect("claude driver").id(),
+            backend
+                .driver(&driver.transport())
+                .expect("claude driver")
+                .id(),
             DriverId::Claude
         );
     }
@@ -2018,7 +2197,10 @@ mod tests {
         let driver = agents_hub_native::DshDriver::default();
         let backend = backend().expect("backend");
         assert_eq!(
-            backend.driver(&driver.transport()).expect("dsh driver").id(),
+            backend
+                .driver(&driver.transport())
+                .expect("dsh driver")
+                .id(),
             DriverId::Dsh
         );
     }
@@ -2029,7 +2211,10 @@ mod tests {
         let driver = agents_hub_native::OmpRpcDriver::new();
         let backend = backend().expect("backend");
         assert_eq!(
-            backend.driver(&driver.transport()).expect("omp rpc driver").id(),
+            backend
+                .driver(&driver.transport())
+                .expect("omp rpc driver")
+                .id(),
             DriverId::OmpRpc
         );
     }
@@ -2048,7 +2233,10 @@ mod tests {
         assert_eq!(transport, driver.transport());
         let backend = backend().expect("backend");
         assert_eq!(
-            backend.driver(&transport).expect("registered omp rpc driver").id(),
+            backend
+                .driver(&transport)
+                .expect("registered omp rpc driver")
+                .id(),
             DriverId::OmpRpc
         );
     }
@@ -2071,16 +2259,21 @@ mod tests {
                 args: Vec::new(),
             },
         ] {
-            assert!(backend.driver(&transport).is_err(), "unexpected driver: {transport:?}");
+            assert!(
+                backend.driver(&transport).is_err(),
+                "unexpected driver: {transport:?}"
+            );
         }
     }
 
     #[test]
-    fn text_only_sink_drops_non_text_frames_without_failing_the_turn() {
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    fn sink_maps_every_frame_without_dropping_events() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(EVENT_QUEUE_CAPACITY);
         let sink = JsFrameSink {
             sender,
-            sequence: AtomicU64::new(0),
+            mapper: Mutex::new(EventMapper::default()),
+            #[cfg(feature = "fixture")]
+            latency: None,
             #[cfg(feature = "fixture")]
             permissions: None,
         };
@@ -2108,15 +2301,513 @@ mod tests {
         })
         .expect("text");
         assert_eq!(
+            receiver.try_recv().expect("thought frame"),
+            FrameView::Thought {
+                seq: 1,
+                delta: "private".to_owned()
+            }
+        );
+        assert!(matches!(
+            receiver.try_recv().expect("tool call"),
+            FrameView::ToolCall { seq: 2, .. }
+        ));
+        assert!(matches!(
+            receiver.try_recv().expect("tool update"),
+            FrameView::ToolCallUpdate { seq: 3, .. }
+        ));
+        assert!(matches!(
+            receiver.try_recv().expect("status"),
+            FrameView::Status {
+                seq: 4,
+                message: StatusMessage::Failed
+            }
+        ));
+        assert_eq!(
             receiver.try_recv().expect("text frame"),
-            TurnFrame::Text {
+            FrameView::Text {
+                seq: 5,
                 delta: "visible".to_owned()
             }
         );
-        assert!(
-            receiver.try_recv().is_err(),
-            "non-text frame crossed the opaque boundary"
+    }
+
+    #[test]
+    fn concurrent_producers_publish_in_sequence_order() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(512);
+        let sink = Arc::new(JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            #[cfg(feature = "fixture")]
+            latency: None,
+            #[cfg(feature = "fixture")]
+            permissions: None,
+        });
+        let barrier = Arc::new(std::sync::Barrier::new(9));
+        let mut threads = Vec::new();
+        for producer in 0..8 {
+            let sink = sink.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..16 {
+                    sink.push(TurnFrame::Text {
+                        delta: format!("producer-{producer}"),
+                    })
+                    .expect("queued");
+                }
+            }));
+        }
+        barrier.wait();
+        for thread in threads {
+            thread.join().expect("producer");
+        }
+        let mut sequences = Vec::new();
+        while let Ok(frame) = receiver.try_recv() {
+            sequences.push(frame.seq());
+        }
+        assert_eq!(sequences, (1..=128).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sink_applies_backpressure_and_closure_refusals() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            #[cfg(feature = "fixture")]
+            latency: None,
+            #[cfg(feature = "fixture")]
+            permissions: None,
+        };
+        sink.push(TurnFrame::Text {
+            delta: "first".to_owned(),
+        })
+        .expect("queued");
+        assert_eq!(
+            sink.push(TurnFrame::Text {
+                delta: "second".to_owned()
+            })
+            .expect_err("full")
+            .code,
+            Refusal::Timeout
         );
+        drop(receiver);
+        assert_eq!(
+            sink.push(TurnFrame::Text {
+                delta: "third".to_owned()
+            })
+            .expect_err("closed")
+            .code,
+            Refusal::Cancelled
+        );
+    }
+
+    macro_rules! assert_not_send {
+        ($ty:ty) => {
+            const _: fn() = || {
+                trait AmbiguousIfSend<A> {
+                    fn some_item() {}
+                }
+                impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+                impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+                let _ = <$ty as AmbiguousIfSend<_>>::some_item;
+            };
+        };
+    }
+
+    #[test]
+    fn nsh_core_callback_and_answer_are_not_send_and_policy_contracts_stay_on_engine_thread() {
+        assert_not_send!(nsh_core::element::Callback<(), ()>);
+        assert_not_send!(nsh_core::element::Answer<()>);
+        assert_not_send!(crate::ContractView);
+    }
+
+    struct UninvokedCallback {
+        invocations: Arc<AtomicUsize>,
+    }
+
+    impl nsh_core::element::CallbackHandle for UninvokedCallback {
+        fn call_now(&self, _call: nsh_core::element::JsCall) {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+        }
+        fn post(&self, _call: nsh_core::element::JsCall) {
+            self.invocations.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct TestJsHost {
+        handle: Rc<dyn nsh_core::element::CallbackHandle>,
+    }
+
+    impl nsh_core::element::JsHost for TestJsHost {
+        fn kind(&self, _v: nsh_core::element::JsRaw) -> nsh_core::element::JsKind {
+            unimplemented!()
+        }
+        fn bool(&self, _v: nsh_core::element::JsRaw) -> Option<bool> {
+            unimplemented!()
+        }
+        fn number(&self, _v: nsh_core::element::JsRaw) -> Option<f64> {
+            unimplemented!()
+        }
+        fn string(&self, _v: nsh_core::element::JsRaw) -> Option<String> {
+            unimplemented!()
+        }
+        fn bytes(&self, _v: nsh_core::element::JsRaw) -> Option<Vec<u8>> {
+            unimplemented!()
+        }
+        fn len(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Result<Option<usize>, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn index(
+            &self,
+            _v: nsh_core::element::JsRaw,
+            _i: usize,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn field(
+            &self,
+            _v: nsh_core::element::JsRaw,
+            _key: &str,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn keys(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Result<Vec<String>, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn date(&self, _v: nsh_core::element::JsRaw) -> Option<f64> {
+            unimplemented!()
+        }
+        fn to_json(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Result<nsh_core::JsonValue, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn describe(&self, _v: nsh_core::element::JsRaw) -> String {
+            unimplemented!()
+        }
+        fn style(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Result<nsh_core::StylePatch, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn node(&self, _v: nsh_core::element::JsRaw) -> Option<nsh_core::NodeId> {
+            unimplemented!()
+        }
+        fn node_value(&self, _id: nsh_core::NodeId) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn instance(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Option<Rc<dyn nsh_core::element::ClassInstance>> {
+            unimplemented!()
+        }
+        fn callback(
+            &self,
+            _v: nsh_core::element::JsRaw,
+        ) -> Option<Rc<dyn nsh_core::element::CallbackHandle>> {
+            Some(self.handle.clone())
+        }
+        fn free(&self, _v: nsh_core::element::JsRaw) {}
+        fn undefined(&self) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn null(&self) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn new_bool(&self, _b: bool) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn new_number(&self, _n: f64) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn new_string(
+            &self,
+            _s: &str,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn new_bytes(
+            &self,
+            _bytes: &[u8],
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn new_date(
+            &self,
+            _millis: f64,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn new_array(
+            &self,
+            _items: Vec<nsh_core::element::JsRaw>,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn new_object(&self) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn set_field(
+            &self,
+            _obj: nsh_core::element::JsRaw,
+            _key: &str,
+            _value: nsh_core::element::JsRaw,
+        ) -> Result<(), nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn json(
+            &self,
+            _v: &nsh_core::JsonValue,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn wrap(
+            &self,
+            _instance: Rc<dyn nsh_core::element::ClassInstance>,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+        fn arg(&self, _i: usize) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn this(&self) -> nsh_core::element::JsRaw {
+            unimplemented!()
+        }
+        fn construct(
+            &self,
+            _instance: Rc<dyn nsh_core::element::ClassInstance>,
+        ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+            unimplemented!()
+        }
+    }
+
+    fn uninvoked_policy(
+        invocations: Arc<AtomicUsize>,
+    ) -> callback::PolicyCallback<PermissionRequestView, PermissionDecisionView> {
+        let host = TestJsHost {
+            handle: Rc::new(UninvokedCallback { invocations }),
+        };
+        <callback::PolicyCallback<PermissionRequestView, PermissionDecisionView> as nsh_core::element::JsValue>::from_js(
+            nsh_core::element::JsIn::new(&host, nsh_core::element::JsRaw([0; 2])),
+        )
+        .expect("test policy callback")
+    }
+
+    struct BoundaryState {
+        opened: AtomicUsize,
+        policy_denied: AtomicBool,
+        closes: AtomicUsize,
+    }
+
+    struct BoundaryDriver {
+        transport: Transport,
+        state: Arc<BoundaryState>,
+    }
+
+    #[async_trait]
+    impl Driver for BoundaryDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+        fn transport(&self) -> Transport {
+            self.transport.clone()
+        }
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+        async fn probe(
+            &self,
+            runtime: &agents_hub_core::RuntimeHandle,
+            _registry: &RuntimeRegistry,
+        ) -> Result<ProbeReport, Refused> {
+            Ok(ProbeReport {
+                runtime: runtime.clone(),
+                driver: DriverId::Acp,
+                negotiated: self.declared(),
+                handshake: Duration::ZERO,
+            })
+        }
+        async fn open(
+            &self,
+            _runtime: &agents_hub_core::RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            options: SessionOptions,
+        ) -> Result<Box<dyn DriverSession>, Refused> {
+            self.state.opened.fetch_add(1, Ordering::SeqCst);
+            let decision = (options.policy)(PermissionRequest {
+                tool: "fixture".to_owned(),
+                summary: "fixture request".to_owned(),
+            })
+            .wait()
+            .await;
+            self.state
+                .policy_denied
+                .store(decision == PermissionDecision::Deny, Ordering::SeqCst);
+            Ok(Box::new(BoundarySession {
+                state: self.state.clone(),
+            }))
+        }
+    }
+
+    struct BoundarySession {
+        state: Arc<BoundaryState>,
+    }
+
+    #[async_trait]
+    impl DriverSession for BoundarySession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                permission_policy: true,
+                ..Capabilities::default()
+            }
+        }
+        async fn attest(&self) -> Result<agents_hub_core::Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            self.state.closes.fetch_add(1, Ordering::SeqCst);
+            Ok(ReclaimProof {
+                pgid: None,
+                reason: ReclaimReason::Shutdown,
+                leader_exit: LeaderExit::Gone,
+                tree_exit: TreeExit::Gone,
+                abort: AbortObservation::NotRequested,
+                cleanup: Cleanup::Skipped,
+            })
+        }
+    }
+
+    fn register_boundary_driver(
+        protocol: &str,
+    ) -> (RuntimeView, Arc<BoundaryState>, tempfile::TempDir) {
+        let state = Arc::new(BoundaryState {
+            opened: AtomicUsize::new(0),
+            policy_denied: AtomicBool::new(false),
+            closes: AtomicUsize::new(0),
+        });
+        let backend = backend().expect("backend");
+        let transport = Transport::Rpc {
+            protocol: protocol.to_owned(),
+            args: Vec::new(),
+        };
+        backend.add_driver(Arc::new(BoundaryDriver {
+            transport: transport.clone(),
+            state: state.clone(),
+        }));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("boundary-runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("script mode");
+        }
+        let verified = agents_hub_core::VerifiedRuntime::verify(
+            "boundary".to_owned(),
+            transport.clone(),
+            &script,
+            Vec::new(),
+        )
+        .expect("verified runtime");
+        let handle = backend.registry.issue(verified);
+        backend.register(handle.as_str().to_owned(), transport);
+        (
+            RuntimeView {
+                handle: handle.as_str().to_owned(),
+                entry: "boundary".to_owned(),
+            },
+            state,
+            dir,
+        )
+    }
+
+    #[tokio::test]
+    async fn real_driver_js_policy_refuses_before_open_with_zero_callbacks() {
+        let (runtime, state, _dir) = register_boundary_driver("callback-boundary-refusal");
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let error = match AgentsHub::open_session(
+            Instance::new(hub),
+            runtime,
+            ContractView {
+                profile: "agentic".to_owned(),
+                policy: Some(uninvoked_policy(invocations.clone())),
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("real-driver JS policy must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some("UNSUPPORTED"));
+        assert!(
+            error.message().contains("nsh-core 0.9")
+                && error.message().contains("engine-thread")
+                && error.message().contains("non-Send"),
+            "unexpected boundary refusal message: {}",
+            error.message()
+        );
+        assert_eq!(state.opened.load(Ordering::SeqCst), 0);
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn no_policy_session_uses_deny_all_and_real_capabilities_are_honest() {
+        let (runtime, state, _dir) = register_boundary_driver("callback-boundary-deny-all");
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let instance = Instance::new(hub);
+        let capabilities =
+            AgentsHub::capabilities(instance.clone(), runtime.clone()).expect("capabilities");
+        assert!(!capabilities.permission_policy);
+        let probed = AgentsHub::probe(instance.clone(), runtime.clone())
+            .await
+            .expect("probe");
+        assert!(!probed.negotiated.permission_policy);
+        let session = AgentsHub::open_session(
+            instance,
+            runtime,
+            ContractView {
+                profile: "agentic".to_owned(),
+                policy: None,
+            },
+        )
+        .await
+        .expect("no-policy session");
+        assert_eq!(state.opened.load(Ordering::SeqCst), 1);
+        assert!(state.policy_denied.load(Ordering::SeqCst));
+        Session::close(Instance::new(session)).await.expect("close");
+        assert_eq!(state.closes.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -2197,8 +2888,9 @@ done
             protocol: "omp-rpc".to_owned(),
             args: Vec::new(),
         };
-        let verified = VerifiedRuntime::verify("omp".to_owned(), transport.clone(), &script, Vec::new())
-            .expect("verified fixture");
+        let verified =
+            VerifiedRuntime::verify("omp".to_owned(), transport.clone(), &script, Vec::new())
+                .expect("verified fixture");
         let handle = backend.registry.issue(verified);
         backend.register(handle.as_str().to_owned(), transport);
         let caller = root.join("caller");
@@ -2248,14 +2940,8 @@ done
     async fn consented_omp_first_turn_writes_one_prompt_through_nshm_session() {
         let temp = tempfile::tempdir().expect("tempdir");
         let prompt_log = temp.path().join("prompts.log");
-        let (session, driver_session) = open_omp_session(
-            temp.path(),
-            &prompt_log,
-            "[]",
-            MODEL,
-            MODEL,
-        )
-        .await;
+        let (session, driver_session) =
+            open_omp_session(temp.path(), &prompt_log, "[]", MODEL, MODEL).await;
         let request = Session::prepare_turn(&driver_session, turn_request(Some(consent())))
             .await
             .expect("prepare consented first turn");
@@ -2313,7 +2999,10 @@ done
             assert_eq!(error.code.as_str(), expected, "case {name}");
             let logged = fs::read_to_string(&prompt_log).unwrap_or_default();
             assert_eq!(
-                logged.lines().filter(|line| !line.trim().is_empty()).count(),
+                logged
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count(),
                 0,
                 "case {name} wrote a prompt"
             );

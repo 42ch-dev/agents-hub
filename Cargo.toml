@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/agents-hub-core", "crates/agents-hub-nshm", "crates/agents-hub-acp", "crates/agents-hub-native"]
+members = ["crates/agents-hub-core", "crates/agents-hub-nshm", "crates/agents-hub-acp", "crates/agents-hub-native", "crates/agents-hub-conformance"]
 
 [workspace.package]
 version = "0.1.0"

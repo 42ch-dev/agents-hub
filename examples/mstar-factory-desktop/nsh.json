@@ -9,7 +9,8 @@
       "features": [
         "acp",
         "codex",
-        "fixture"
+        "fixture",
+        "omp-rpc"
       ]
     }
   }

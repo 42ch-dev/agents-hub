@@ -3,13 +3,19 @@
   "id": "com.example.mindviewerpurereasoning",
   "version": "1.0.0",
   "build": 1,
+  "capabilities": {
+    "fs": {
+      "write": ["${dataDir}"]
+    }
+  },
   "dependencies": {
     "agents-hub-nshm": {
       "path": "../../crates/agents-hub-nshm",
       "features": [
         "acp",
         "codex",
-        "fixture"
+        "fixture",
+        "omp-rpc"
       ]
     }
   }
