@@ -28,7 +28,7 @@ mod events;
 mod fixture_process;
 #[cfg(feature = "fixture")]
 mod latency;
-use events::EventMapper;
+use events::{EventMapper, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_TURN};
 #[cfg(feature = "fixture")]
 use latency::LatencyTurnView;
 pub use events::{FrameView, StatusMessage};
@@ -739,6 +739,7 @@ impl Session {
         let sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
             #[cfg(feature = "fixture")]
             latency: this.with(|value| value.latency.frame_state()),
             permissions: permissions.as_ref().map(|(sender, _)| sender.clone()),
@@ -747,6 +748,7 @@ impl Session {
         let sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
             #[cfg(feature = "fixture")]
             latency: this.with(|value| value.latency.frame_state()),
         };
@@ -981,9 +983,16 @@ impl Session {
     }
 }
 
+#[derive(Default)]
+struct FrameBudget {
+    frames: usize,
+    bytes: usize,
+}
+
 struct JsFrameSink {
     sender: mpsc::UnboundedSender<FrameView>,
     mapper: Mutex<EventMapper>,
+    budget: Mutex<FrameBudget>,
     #[cfg(feature = "fixture")]
     latency: Option<Arc<latency::FrameMeasurement>>,
     #[cfg(feature = "fixture")]
@@ -1018,6 +1027,16 @@ impl FrameSink for JsFrameSink {
     fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
         let mut mapper = self.mapper.lock().expect("event mapper poisoned");
         let frame = mapper.map(frame);
+        let bytes = frame.budget_bytes();
+        let mut budget = self.budget.lock().expect("frame budget poisoned");
+        let frames = budget.frames.saturating_add(1);
+        let total_bytes = budget.bytes.saturating_add(bytes);
+        if frames > MAX_FRAMES_PER_TURN || total_bytes > MAX_BYTES_PER_TURN {
+            return Err(Refusal::ProtocolError.into());
+        }
+        budget.frames = frames;
+        budget.bytes = total_bytes;
+        drop(budget);
         #[cfg(feature = "fixture")]
         if let Some(latency) = &self.latency {
             latency.boundary(frame.seq());
@@ -2271,6 +2290,7 @@ mod tests {
         let sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
             #[cfg(feature = "fixture")]
             latency: None,
             #[cfg(feature = "fixture")]
@@ -2336,6 +2356,7 @@ mod tests {
         let sink = Arc::new(JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
             #[cfg(feature = "fixture")]
             latency: None,
             #[cfg(feature = "fixture")]
@@ -2373,6 +2394,7 @@ mod tests {
         let sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
             #[cfg(feature = "fixture")]
             latency: None,
             #[cfg(feature = "fixture")]
@@ -2397,6 +2419,34 @@ mod tests {
             .expect_err("closed")
             .code,
             Refusal::Cancelled
+        );
+    }
+
+    #[test]
+    fn sink_refuses_turn_budget_overflow() {
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let sink = JsFrameSink {
+            sender,
+            mapper: Mutex::new(EventMapper::default()),
+            budget: Mutex::new(FrameBudget::default()),
+            #[cfg(feature = "fixture")]
+            latency: None,
+            #[cfg(feature = "fixture")]
+            permissions: None,
+        };
+        for _ in 0..crate::events::MAX_FRAMES_PER_TURN {
+            sink.push(TurnFrame::Text {
+                delta: String::new(),
+            })
+            .expect("within frame budget");
+        }
+        assert_eq!(
+            sink.push(TurnFrame::Text {
+                delta: String::new(),
+            })
+            .expect_err("frame budget")
+            .code,
+            Refusal::ProtocolError
         );
     }
 

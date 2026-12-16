@@ -10,6 +10,8 @@ use serde_json::{Map, Value};
 
 pub(crate) const MAX_STRING_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_TOOL_INPUT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_FRAMES_PER_TURN: usize = 8192;
+pub(crate) const MAX_BYTES_PER_TURN: usize = 64 * 1024 * 1024;
 
 /// One ordered, allowlisted event delivered for a turn.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +70,36 @@ impl FrameView {
             | Self::ToolCallUpdate { seq, .. }
             | Self::Status { seq, .. } => *seq,
         }
+    }
+
+    /// Approximate memory cost charged against the per-turn event budget.
+    pub(crate) fn budget_bytes(&self) -> usize {
+        match self {
+            Self::Text { delta, .. } | Self::Thought { delta, .. } => delta.len(),
+            Self::ToolCall { id, name, input, .. } => {
+                id.len().saturating_add(name.len()).saturating_add(value_bytes(input))
+            }
+            Self::ToolCallUpdate { id, output, .. } => {
+                id.len().saturating_add(output.len())
+            }
+            Self::Status { .. } => 8,
+        }
+    }
+}
+
+fn value_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) => 8,
+        Value::Number(_) => 16,
+        Value::String(text) => text.len(),
+        Value::Array(items) => items
+            .iter()
+            .fold(2, |total, item| total.saturating_add(value_bytes(item))),
+        Value::Object(entries) => entries.iter().fold(2, |total, (key, item)| {
+            total
+                .saturating_add(key.len())
+                .saturating_add(value_bytes(item))
+        }),
     }
 }
 
