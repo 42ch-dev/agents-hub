@@ -1,0 +1,16 @@
+{
+  "name": "agents-hub-consumer",
+  "id": "com.example.agentshubconsumer",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "agents-hub-nshm": {
+      "path": "../../crates/agents-hub-nshm",
+      "features": [
+        "acp",
+        "codex",
+        "fixture"
+      ]
+    }
+  }
+}

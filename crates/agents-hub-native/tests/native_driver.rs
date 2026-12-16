@@ -1,0 +1,506 @@
+#![cfg(all(feature = "fixture", unix))]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
+use agents_hub_core::manifest::Manifest;
+use agents_hub_core::supervise::Supervisor;
+use agents_hub_core::{
+    Capabilities, DenyAll, Driver, DriverId, FrameSink, PermissionDecision, PermissionRequest,
+    Refusal, Refused, RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame,
+    TurnRequest,
+};
+use agents_hub_native::CodexDriver;
+use tempfile::TempDir;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_env() -> MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct Fixture {
+    _root: TempDir,
+    home: PathBuf,
+}
+
+impl Fixture {
+    fn new(_plan: &str) -> Self {
+        let root = tempfile::tempdir().expect("temporary fixture");
+        let home = root.path().join("home");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).expect("fixture bin");
+        fs::write(
+            home.join(".zshrc"),
+            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
+        )
+        .expect("zshrc");
+        fs::write(
+            home.join(".bashrc"),
+            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
+        )
+        .expect("bashrc");
+        fs::write(home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n").expect("bash profile");
+        fs::write(home.join(".profile"), ". \"$HOME/.bashrc\"\n").expect("profile");
+        fs::create_dir_all(home.join(".config/fish")).expect("fish config");
+        fs::write(
+            home.join(".config/fish/config.fish"),
+            "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
+        )
+        .expect("fish config");
+        let executable = bin.join("codex");
+        fs::copy(
+            env!("CARGO_BIN_EXE_codex-app-server-fixture"),
+            root.path().join("codex-fixture"),
+        )
+        .expect("copy fixture binary");
+        fs::rename(root.path().join("codex-fixture"), &executable).expect("install fixture binary");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("fixture executable mode");
+        Self { _root: root, home }
+    }
+
+    fn env(&self) -> ProbeEnv {
+        ProbeEnv {
+            shell: PathBuf::from("/bin/zsh"),
+            home: self.home.clone(),
+            uid: current_uid(),
+            deadline: Duration::from_secs(5),
+        }
+    }
+
+    async fn discover(&self, registry: &RuntimeRegistry) -> agents_hub_core::RuntimeHandle {
+        let manifest = Manifest::parse(r#"{"version":1,"entries":[{"id":"codex","command":"codex","transport":{"native_sdk":{"sdk":"codex"}}}]}"#).expect("fixture manifest");
+        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        report
+            .candidates
+            .into_iter()
+            .find_map(|(_, verdict)| match verdict {
+                Discovered::Verified(handle) => Some(handle),
+                other => panic!("fixture discovery failed: {other:?}"),
+            })
+            .expect("verified fixture runtime")
+    }
+
+    async fn open(
+        &self,
+        registry: &RuntimeRegistry,
+        runtime: &agents_hub_core::RuntimeHandle,
+        policy: Option<agents_hub_core::PermissionPolicy>,
+    ) -> Box<dyn Session> {
+        CodexDriver
+            .open(
+                runtime,
+                registry,
+                SessionOptions {
+                    policy: policy.unwrap_or_else(DenyAll::policy),
+                    cwd: self.home.clone(),
+                },
+            )
+            .await
+            .expect("open native session")
+    }
+}
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+fn current_uid() -> u32 {
+    unsafe { geteuid() }
+}
+
+struct FixtureEnv;
+
+impl FixtureEnv {
+    fn set(fixture: &Fixture, plan: &str) -> Self {
+        unsafe {
+            std::env::set_var("FIXTURE_PLAN", plan);
+            std::env::set_var("FIXTURE_PLAN_FILE", fixture.home.join("turn-started"));
+            std::env::set_var("FIXTURE_PID_FILE", fixture.home.join("pids"));
+        }
+        Self
+    }
+}
+
+impl Drop for FixtureEnv {
+    fn drop(&mut self) {
+        for name in ["FIXTURE_PLAN", "FIXTURE_PLAN_FILE", "FIXTURE_PID_FILE"] {
+            unsafe {
+                std::env::remove_var(name);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<TurnFrame>>);
+
+impl FrameSink for Recorder {
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        self.0.lock().unwrap().push(frame);
+        Ok(())
+    }
+}
+
+fn group_members(pgid: u32) -> Vec<u32> {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pgid=,stat=,pid="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let group: u32 = fields.next()?.parse().ok()?;
+            let stat = fields.next()?;
+            let pid: u32 = fields.next()?.parse().ok()?;
+            (group == pgid && !stat.starts_with('Z')).then_some(pid)
+        })
+        .collect()
+}
+
+async fn wait_turn_started(fixture: &Fixture) {
+    let path = fixture.home.join("turn-started");
+    for _ in 0..500 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture never started a turn");
+}
+
+async fn wait_pids(path: &Path, count: usize) -> Vec<u32> {
+    for _ in 0..500 {
+        if let Ok(contents) = fs::read_to_string(path) {
+            let pids: Vec<u32> = contents
+                .split_whitespace()
+                .filter_map(|value| value.parse().ok())
+                .collect();
+            if pids.len() >= count {
+                return pids;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture pid file incomplete");
+}
+
+#[tokio::test]
+async fn probe_and_session_capabilities_are_honest() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let report = CodexDriver.probe(&runtime, &registry).await.expect("probe");
+    assert_eq!(report.driver, DriverId::Codex);
+    assert_eq!(
+        report.negotiated,
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: true,
+            mcp_injection: false,
+            resume: true,
+        }
+    );
+    assert_eq!(report.negotiated, CodexDriver.declared());
+    assert!(matches!(
+        CodexDriver.transport(),
+        Transport::NativeSdk { .. }
+    ));
+    let session = fixture.open(&registry, &runtime, None).await;
+    assert_eq!(session.capabilities(), CodexDriver.declared());
+    assert_eq!(
+        session
+            .attest()
+            .await
+            .expect_err("attestation unsupported")
+            .code,
+        Refusal::Unsupported
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn echo_streams_text_thoughts_tools_and_usage() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 4 3");
+    let _env = FixtureEnv::set(&fixture, "echo 4 3");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture.open(&registry, &runtime, None).await;
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("echo turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        outcome.usage,
+        Some(agents_hub_core::Usage {
+            input_tokens: 2,
+            output_tokens: 4
+        })
+    );
+    let frames = recorder.0.lock().unwrap();
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| matches!(frame, TurnFrame::Text { delta } if delta == "xxx"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| matches!(frame, TurnFrame::Thought { delta } if delta == "rrr"))
+            .count(),
+        2
+    );
+    assert!(frames.iter().any(
+        |frame| matches!(frame, TurnFrame::ToolCall { name, .. } if name == "commandExecution")
+    ));
+    assert!(frames.iter().any(
+        |frame| matches!(frame, TurnFrame::ToolCallUpdate { output, .. } if output == "done")
+    ));
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn permission_policy_controls_approval_answer() {
+    let _lock = lock_env();
+    for (decision, expected) in [
+        (PermissionDecision::AllowOnce, "approved"),
+        (PermissionDecision::Deny, "declined"),
+    ] {
+        let fixture = Fixture::new("permission");
+        let _env = FixtureEnv::set(&fixture, "permission");
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let policy = Arc::new(move |request: PermissionRequest| {
+            assert_eq!(request.tool, "commandExecution");
+            agents_hub_core::PermissionPolicyCall::resolved(decision)
+        });
+        let session = fixture.open(&registry, &runtime, Some(policy)).await;
+        let recorder = Recorder::default();
+        session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "run".to_owned(),
+                },
+                &recorder,
+            )
+            .await
+            .expect("permission turn");
+        let frames = recorder.0.lock().unwrap();
+        assert!(frames.iter().any(
+            |frame| matches!(frame, TurnFrame::ToolCall { name, .. } if name == "commandExecution")
+        ));
+        assert!(frames.iter().any(
+            |frame| matches!(frame, TurnFrame::ToolCallUpdate { output, .. } if output == expected)
+        ));
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn cancel_settles_interrupted_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("hang");
+    let _env = FixtureEnv::set(&fixture, "hang");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = Arc::new(fixture.open(&registry, &runtime, None).await);
+    let recorder = Recorder::default();
+    let turn_session = session.clone();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hang".to_owned(),
+                },
+                &recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    session.cancel().await.expect("cancel");
+    let outcome = turn.await.expect("join").expect("turn result");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn ignored_cancel_is_ended_by_reclaim_ladder() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("hang-ignore-cancel");
+    let _env = FixtureEnv::set(&fixture, "hang-ignore-cancel");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = Arc::new(fixture.open(&registry, &runtime, None).await);
+    let recorder = Recorder::default();
+    let turn_session = session.clone();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hang".to_owned(),
+                },
+                &recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    let _ = session.cancel().await;
+    session.close().await.expect("reclaim close");
+    let outcome = turn.await.expect("join").expect("cancelled turn");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    session.close().await.expect("idempotent close");
+}
+
+#[tokio::test]
+async fn child_plan_reclaims_descendants_without_orphans() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("child 30");
+    let _env = FixtureEnv::set(&fixture, "child 30");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture.open(&registry, &runtime, None).await;
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "child".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("child turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let pids = wait_pids(&fixture.home.join("pids"), 2).await;
+    for _ in 0..500 {
+        if fs::read_to_string(fixture.home.join("turn-started"))
+            .is_ok_and(|value| value == "survivor-ready")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        group_members(pids[0]).contains(&pids[1]),
+        "fixture child was not in the leader group"
+    );
+    session.close().await.expect("close child fixture");
+    assert!(
+        group_members(pids[0]).is_empty(),
+        "fixture descendants survived close"
+    );
+}
+
+#[tokio::test]
+async fn one_hundred_cancel_reclaim_cycles_leave_no_group_members() {
+    let _lock = lock_env();
+    let mut observed_pgids = Vec::new();
+    let fixture = Fixture::new("hang-ignore-cancel");
+    let _env = FixtureEnv::set(&fixture, "hang-ignore-cancel");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    for _ in 0..100 {
+        let _ = fs::remove_file(fixture.home.join("turn-started"));
+        let _ = fs::remove_file(fixture.home.join("pids"));
+        let session = Arc::new(fixture.open(&registry, &runtime, None).await);
+        let recorder = Recorder::default();
+        let turn_session = session.clone();
+        let turn = tokio::spawn(async move {
+            turn_session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "hang".to_owned(),
+                    },
+                    &recorder,
+                )
+                .await
+        });
+        wait_turn_started(&fixture).await;
+        let cancel = tokio::time::timeout(Duration::from_secs(2), session.cancel()).await;
+
+        assert!(cancel.is_ok(), "cancel timed out");
+        let close = tokio::time::timeout(Duration::from_secs(3), session.close()).await;
+
+        assert!(close.is_ok(), "close timed out");
+        let outcome = tokio::time::timeout(Duration::from_secs(10), turn).await;
+
+        assert!(outcome.is_ok(), "turn join timed out after cancel and close");
+        assert_eq!(
+            outcome
+                .unwrap()
+                .expect("join")
+                .expect("cancelled turn")
+                .stop,
+            StopReason::Cancelled
+        );
+        let pids = wait_pids(&fixture.home.join("pids"), 1).await;
+        assert_eq!(pids.len(), 1);
+        observed_pgids.push(pids[0]);
+        let members = group_members(pids[0]);
+        assert!(
+            members.is_empty(),
+            "fixture process group remains after cycle: pid={} members={members:?}",
+            pids[0]
+        );
+    }
+    assert_eq!(
+        observed_pgids
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        100
+    );
+}
+
+#[tokio::test]
+async fn pure_reasoning_is_refused_before_prompt() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture.open(&registry, &runtime, None).await;
+    let destination = agents_hub_core::Destination {
+        provider: "fixture".to_owned(),
+        model_id: "fixture-model".to_owned(),
+        api: "responses".to_owned(),
+        base_url: "https://example.invalid/v1".to_owned(),
+    };
+    let request = agents_hub_core::PureReasoning::new(
+        destination,
+        r#"{"prompt":"hello"}"#.to_owned(),
+        serde_json::json!({}),
+    )
+    .expect("pure reasoning request");
+    let recorder = Recorder::default();
+    let error = session
+        .turn(TurnRequest::PureReasoning(request), &recorder)
+        .await
+        .expect_err("unsupported");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(recorder.0.lock().unwrap().is_empty());
+    session.close().await.expect("close");
+}

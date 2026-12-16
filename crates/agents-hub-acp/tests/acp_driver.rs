@@ -1,0 +1,831 @@
+#![cfg(unix)]
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use agents_hub_acp::AcpDriver;
+use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
+use agents_hub_core::manifest::Manifest;
+use agents_hub_core::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimReason,
+    ReclaimRequest, Supervisor, TreeExit,
+};
+use agents_hub_core::{
+    Capabilities, DenyAll, Driver, DriverId, FrameSink, PermissionDecision, PermissionPolicy,
+    PermissionRequest, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
+    StopReason, Transport, TurnFrame, TurnRequest,
+};
+use tempfile::TempDir;
+
+static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
+
+fn fixture_lock() -> MutexGuard<'static, ()> {
+    FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+
+fn current_uid() -> u32 {
+    unsafe { geteuid() }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("permissions");
+}
+
+fn write_rc(home: &Path) {
+    let posix = "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n";
+    for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
+        fs::write(home.join(name), posix).expect("rc file");
+    }
+    fs::create_dir_all(home.join(".config/fish")).expect("fish config dir");
+    fs::write(
+        home.join(".config/fish/config.fish"),
+        "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
+    )
+    .expect("fish config");
+}
+
+struct Harness {
+    _root: TempDir,
+    _guard: MutexGuard<'static, ()>,
+    cwd: PathBuf,
+    pid_file: PathBuf,
+    registry: RuntimeRegistry,
+    runtime: RuntimeHandle,
+    driver: AcpDriver,
+}
+
+impl Harness {
+    async fn new(plan: &str) -> Self {
+        let guard = fixture_lock();
+        let root = tempfile::tempdir().expect("temp root");
+        let cwd = root.path().to_path_buf();
+        let home = root.path().join("home");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).expect("bin dir");
+        let target = bin.join("acp-peer-fixture");
+        fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
+        set_mode(&target, 0o755);
+        write_rc(&home);
+        let pid_file = root.path().join("fixture-pids.txt");
+        // SAFETY: every test holds FIXTURE_LOCK while the fixture variables are read.
+        unsafe {
+            std::env::set_var("FIXTURE_PLAN", plan);
+            std::env::set_var("FIXTURE_PID_FILE", &pid_file);
+        }
+        let manifest = Manifest::parse(
+            r#"{"version":1,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","transport":{"acp":{"args":[]}}}]}"#,
+        )
+        .expect("manifest");
+        let registry = RuntimeRegistry::new();
+        let env = ProbeEnv {
+            shell: PathBuf::from("/bin/zsh"),
+            home,
+            uid: current_uid(),
+            deadline: Duration::from_secs(5),
+        };
+        let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+        let runtime = report
+            .candidates
+            .iter()
+            .find_map(|(command, verdict)| match (command.as_str(), verdict) {
+                ("acp-peer-fixture", Discovered::Verified(handle)) => Some(handle.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("fixture not discovered: {:?}", report.candidates));
+        Self {
+            _root: root,
+            _guard: guard,
+            cwd,
+            pid_file,
+            registry,
+            runtime,
+            driver: AcpDriver::new(),
+        }
+    }
+
+    fn options(&self, policy: PermissionPolicy) -> SessionOptions {
+        SessionOptions {
+            policy,
+            cwd: self.cwd.clone(),
+        }
+    }
+
+    fn set_plan(&self, plan: &str) {
+        // SAFETY: the lock guard held by this harness serializes env mutation.
+        unsafe {
+            std::env::set_var("FIXTURE_PLAN", plan);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Collector {
+    frames: Mutex<Vec<TurnFrame>>,
+}
+
+impl FrameSink for Collector {
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        self.frames.lock().expect("frames lock").push(frame);
+        Ok(())
+    }
+}
+
+impl Collector {
+    fn take(&self) -> Vec<TurnFrame> {
+        std::mem::take(&mut *self.frames.lock().expect("frames lock"))
+    }
+}
+
+fn fast_budget() -> ReclaimBudget {
+    ReclaimBudget {
+        term_grace: Duration::from_millis(15),
+        kill_grace: Duration::from_millis(500),
+        poll: Duration::from_millis(2),
+    }
+}
+
+fn reclaim_request(reason: ReclaimReason, abort: AbortObservation) -> ReclaimRequest {
+    ReclaimRequest {
+        reason,
+        abort,
+        budget: fast_budget(),
+    }
+}
+
+fn declared() -> Capabilities {
+    Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: false,
+        destination_attestation: false,
+        permission_policy: true,
+        mcp_injection: false,
+        resume: false,
+    }
+}
+
+fn read_pids(path: &Path) -> Vec<(String, u32)> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            if let Ok(pid) = value.trim().parse::<u32>() {
+                pids.push((key.to_owned(), pid));
+            }
+        }
+    }
+    pids
+}
+
+fn ps_lines() -> Vec<String> {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pgid=,stat=,pid=,comm="])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn pid_is_live(pid: u32) -> bool {
+    for line in ps_lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(_pgid), Some(stat), Some(found)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if found.parse::<u32>() == Ok(pid) && !stat.starts_with('Z') {
+            return true;
+        }
+    }
+    false
+}
+
+fn live_fixture_members(pgids: &HashSet<u32>) -> Vec<String> {
+    let mut live = Vec::new();
+    for line in ps_lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pgid), Some(stat), Some(pid)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Ok(pgid) = pgid.parse::<u32>() else {
+            continue;
+        };
+        if !pgids.contains(&pgid) || stat.starts_with('Z') {
+            continue;
+        }
+        let rest = fields.collect::<Vec<_>>().join(" ");
+        if rest.contains("acp-peer-fixture") || rest.contains("sleep") {
+            live.push(format!("pgid={pgid} pid={pid} stat={stat} {rest}"));
+        }
+    }
+    live
+}
+
+#[tokio::test]
+async fn probe_reports_handshake_latency_and_honest_capabilities() {
+    let harness = Harness::new("echo 1 4").await;
+    assert_eq!(harness.driver.id(), DriverId::Acp);
+    assert_eq!(
+        harness.driver.transport(),
+        Transport::Acp { args: Vec::new() }
+    );
+    assert_eq!(harness.driver.declared(), declared());
+    let report = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect("probe handshake");
+    println!(
+        "PROBE driver={:?} runtime={} handshake={:?}",
+        report.driver,
+        report.runtime.as_str(),
+        report.handshake
+    );
+    assert_eq!(report.driver, DriverId::Acp);
+    assert_eq!(report.runtime, harness.runtime);
+    assert_eq!(report.negotiated, declared());
+    assert!(report.handshake > Duration::ZERO);
+    assert!(report.handshake < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
+    let harness = Harness::new("silent").await;
+    let started = Instant::now();
+    let refusal = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect_err("silent probe must time out");
+    assert_eq!(refusal.code, Refusal::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "probe was not bounded"
+    );
+
+    let refusal = harness
+        .driver
+        .open_session(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .err()
+        .expect("silent session must time out");
+    assert_eq!(refusal.code, Refusal::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_secs(25),
+        "session was not bounded"
+    );
+}
+
+#[tokio::test]
+async fn echo_turn_streams_frames_in_order_and_ends() {
+    let harness = Harness::new("echo 4 6").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open session");
+    assert!(session.id().as_str().starts_with("ses_"));
+    let sink = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &sink,
+        )
+        .await
+        .expect("echo turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert!(outcome.usage.is_none());
+    let frames = sink.take();
+    let deltas = frames
+        .into_iter()
+        .map(|frame| match frame {
+            TurnFrame::Text { delta } => delta,
+            other => panic!("unexpected frame {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(deltas, vec!["f0:xxx", "f1:xxx", "f2:xxx", "f3:xxx"]);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn attest_refuses_unsupported_and_unknown_runtime_is_deterministic() {
+    let harness = Harness::new("echo 1 4").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open session");
+    assert_eq!(session.capabilities(), declared());
+    let refusal = session.attest().await.expect_err("attest must refuse");
+    assert_eq!(refusal.code, Refusal::Unsupported);
+    let unknown = harness
+        .driver
+        .probe(&harness.runtime, &RuntimeRegistry::new())
+        .await
+        .expect_err("unknown runtime");
+    assert_eq!(unknown.code, Refusal::UnknownRuntime);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn permission_request_reaches_injected_policy_and_decides_turn() {
+    let harness = Harness::new("permission").await;
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_by_policy = seen.clone();
+    let policy: PermissionPolicy = Arc::new(move |request: PermissionRequest| {
+        seen_by_policy
+            .lock()
+            .expect("seen lock")
+            .push((request.tool, request.summary));
+        agents_hub_core::PermissionPolicyCall::resolved(PermissionDecision::AllowOnce)
+    });
+    let session = harness
+        .driver
+        .open_session(&harness.runtime, &harness.registry, harness.options(policy))
+        .await
+        .expect("open allowing session");
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "needs permission".to_owned(),
+            },
+            &Collector::default(),
+        )
+        .await
+        .expect("allowed turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        *seen.lock().expect("seen lock"),
+        vec![("fixture.tool".to_owned(), "Run the fixture tool".to_owned())]
+    );
+    let _ = session
+        .reclaim(reclaim_request(
+            ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        ))
+        .await;
+
+    let denying = harness
+        .driver
+        .open_session(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open denying session");
+    let outcome = denying
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "needs permission".to_owned(),
+            },
+            &Collector::default(),
+        )
+        .await
+        .expect("denied turn");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    let proof = denying
+        .reclaim(reclaim_request(
+            ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        ))
+        .await
+        .expect("reclaim proof");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+}
+
+#[tokio::test]
+async fn deadline_then_cancel_settles_cancelled() {
+    let harness = Harness::new("hang").await;
+    let session = Arc::new(
+        harness
+            .driver
+            .open_session(
+                &harness.runtime,
+                &harness.registry,
+                harness.options(DenyAll::policy()),
+            )
+            .await
+            .expect("open hanging session"),
+    );
+    let sink = Arc::new(Collector::default());
+    let mut turn_task = tokio::spawn({
+        let session = session.clone();
+        let sink = sink.clone();
+        async move {
+            let sink_ref: &dyn FrameSink = sink.as_ref();
+            session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "hang".to_owned(),
+                    },
+                    sink_ref,
+                )
+                .await
+        }
+    });
+    let deadline = tokio::time::timeout(Duration::from_millis(150), &mut turn_task).await;
+    assert!(
+        deadline.is_err(),
+        "hang fixture must not settle before cancel"
+    );
+    session.cancel().await.expect("cancel settles");
+    let joined = tokio::time::timeout(Duration::from_secs(3), turn_task)
+        .await
+        .expect("turn settles after cancel")
+        .expect("turn task join");
+    let outcome = joined.expect("turn outcome");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    let proof = session
+        .reclaim(reclaim_request(
+            ReclaimReason::Cancelled,
+            AbortObservation::Observed,
+        ))
+        .await
+        .expect("reclaim proof");
+    assert_eq!(proof.class(), ReclaimClass::Cancelled);
+    assert_eq!(proof.abort, AbortObservation::Observed);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
+    let harness = Harness::new("hang-ignore-cancel").await;
+    let session = Arc::new(
+        harness
+            .driver
+            .open_session(
+                &harness.runtime,
+                &harness.registry,
+                harness.options(DenyAll::policy()),
+            )
+            .await
+            .expect("open ignore-cancel session"),
+    );
+    let sink = Arc::new(Collector::default());
+    let turn_task = tokio::spawn({
+        let session = session.clone();
+        let sink = sink.clone();
+        async move {
+            let sink_ref: &dyn FrameSink = sink.as_ref();
+            session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "ignore cancel".to_owned(),
+                    },
+                    sink_ref,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let cancel = tokio::time::timeout(Duration::from_millis(80), session.cancel()).await;
+    assert!(
+        cancel.is_err(),
+        "ignore-cancel fixture must not settle protocol cancel"
+    );
+    let proof = session
+        .reclaim(reclaim_request(
+            ReclaimReason::Timeout,
+            AbortObservation::Requested,
+        ))
+        .await
+        .expect("reclaim proof");
+    assert_eq!(proof.class(), ReclaimClass::Timeout);
+    assert_eq!(proof.reason, ReclaimReason::Timeout);
+    assert_eq!(proof.abort, AbortObservation::Requested);
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    let joined = tokio::time::timeout(Duration::from_secs(3), turn_task)
+        .await
+        .expect("turn task ends after reclaim")
+        .expect("turn task join");
+    assert!(joined.is_err(), "reclaimed turn returns a refusal");
+}
+
+#[tokio::test]
+async fn ignore_term_escalates_to_sigkill() {
+    let harness = Harness::new("ignore-term").await;
+    let session = harness
+        .driver
+        .open_session(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open ignore-term session");
+    let proof = session
+        .reclaim(reclaim_request(
+            ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        ))
+        .await
+        .expect("reclaim proof");
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: true
+        }
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+}
+
+#[tokio::test]
+async fn repeated_close_returns_the_first_reclaim_proof() {
+    let harness = Harness::new("ignore-term").await;
+    let session = harness
+        .driver
+        .open_session(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open ignore-term session");
+    let first = session.close().await.expect("first close");
+    let second = session.close().await.expect("second close");
+    assert_eq!(
+        second, first,
+        "repeat close fabricated or replaced survivor evidence"
+    );
+    let reclaimed = session
+        .reclaim(reclaim_request(
+            ReclaimReason::Timeout,
+            AbortObservation::Requested,
+        ))
+        .await
+        .expect("repeated reclaim");
+    assert_eq!(reclaimed, first, "repeat reclaim replaced the first proof");
+}
+
+#[tokio::test]
+async fn child_survivor_is_reclaimed_with_its_tree() {
+    let harness = Harness::new("child 30").await;
+    let session = harness
+        .driver
+        .open_session(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(DenyAll::policy()),
+        )
+        .await
+        .expect("open child session");
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "spawn child".to_owned(),
+            },
+            &Collector::default(),
+        )
+        .await
+        .expect("child turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let pids = read_pids(&harness.pid_file);
+    let leader = pids
+        .iter()
+        .find(|(key, _)| key == "leader")
+        .map(|(_, pid)| *pid)
+        .expect("leader pid");
+    let child = pids
+        .iter()
+        .find(|(key, _)| key == "child")
+        .map(|(_, pid)| *pid)
+        .expect("child pid");
+    assert_ne!(leader, child);
+    assert!(pid_is_live(child), "child must be alive before reclaim");
+    let proof = session
+        .reclaim(reclaim_request(
+            ReclaimReason::Cancelled,
+            AbortObservation::Observed,
+        ))
+        .await
+        .expect("reclaim proof");
+    assert_eq!(proof.pgid, Some(leader));
+    assert_eq!(proof.class(), ReclaimClass::Cancelled);
+    assert!(matches!(
+        proof.leader_exit,
+        LeaderExit::Exited | LeaderExit::Gone
+    ));
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: true
+        }
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    assert!(
+        !pid_is_live(child),
+        "child must be reclaimed with the leader"
+    );
+    let mut pgids = HashSet::new();
+    pgids.insert(leader);
+    let live = live_fixture_members(&pgids);
+    assert!(live.is_empty(), "live members remained: {live:?}");
+}
+
+#[tokio::test]
+async fn unknown_fixture_plan_maps_to_protocol_error() {
+    let harness = Harness::new("no-such-plan").await;
+    let refusal = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect_err("bad fixture must fail the handshake");
+    assert_eq!(refusal.code, Refusal::ProtocolError);
+}
+
+#[tokio::test]
+async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
+    let harness = Harness::new("echo 1 4").await;
+    let mut pgids = HashSet::new();
+    for cycle in 0..100usize {
+        match cycle % 5 {
+            0 | 1 => {
+                harness.set_plan("echo 1 4");
+                let session = harness
+                    .driver
+                    .open_session(
+                        &harness.runtime,
+                        &harness.registry,
+                        harness.options(DenyAll::policy()),
+                    )
+                    .await
+                    .expect("open echo cycle");
+                let outcome = session
+                    .turn(
+                        TurnRequest::Agentic {
+                            prompt: "cycle".to_owned(),
+                        },
+                        &Collector::default(),
+                    )
+                    .await
+                    .expect("echo cycle turn");
+                assert_eq!(outcome.stop, StopReason::EndTurn);
+                let proof = session
+                    .reclaim(reclaim_request(
+                        ReclaimReason::Shutdown,
+                        AbortObservation::NotRequested,
+                    ))
+                    .await
+                    .expect("reclaim proof");
+                assert_eq!(
+                    proof.cleanup,
+                    Cleanup::Done {
+                        escalated_to_kill: false
+                    }
+                );
+                pgids.extend(proof.pgid);
+            }
+            2 => {
+                harness.set_plan("hang");
+                let session = Arc::new(
+                    harness
+                        .driver
+                        .open_session(
+                            &harness.runtime,
+                            &harness.registry,
+                            harness.options(DenyAll::policy()),
+                        )
+                        .await
+                        .expect("open cancel cycle"),
+                );
+                let sink = Arc::new(Collector::default());
+                let task = tokio::spawn({
+                    let session = session.clone();
+                    let sink = sink.clone();
+                    async move {
+                        let sink_ref: &dyn FrameSink = sink.as_ref();
+                        session
+                            .turn(
+                                TurnRequest::Agentic {
+                                    prompt: "cancel".to_owned(),
+                                },
+                                sink_ref,
+                            )
+                            .await
+                    }
+                });
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                session.cancel().await.expect("cancel settles");
+                let outcome = tokio::time::timeout(Duration::from_secs(3), task)
+                    .await
+                    .expect("cancel cycle settles")
+                    .expect("join")
+                    .expect("turn");
+                assert_eq!(outcome.stop, StopReason::Cancelled);
+                let proof = session
+                    .reclaim(reclaim_request(
+                        ReclaimReason::Cancelled,
+                        AbortObservation::Observed,
+                    ))
+                    .await
+                    .expect("reclaim proof");
+                assert_eq!(
+                    proof.cleanup,
+                    Cleanup::Done {
+                        escalated_to_kill: false
+                    }
+                );
+                pgids.extend(proof.pgid);
+            }
+            _ => {
+                harness.set_plan("hang-ignore-cancel");
+                let session = Arc::new(
+                    harness
+                        .driver
+                        .open_session(
+                            &harness.runtime,
+                            &harness.registry,
+                            harness.options(DenyAll::policy()),
+                        )
+                        .await
+                        .expect("open kill cycle"),
+                );
+                let sink = Arc::new(Collector::default());
+                let task = tokio::spawn({
+                    let session = session.clone();
+                    let sink = sink.clone();
+                    async move {
+                        let sink_ref: &dyn FrameSink = sink.as_ref();
+                        session
+                            .turn(
+                                TurnRequest::Agentic {
+                                    prompt: "kill".to_owned(),
+                                },
+                                sink_ref,
+                            )
+                            .await
+                    }
+                });
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = tokio::time::timeout(Duration::from_millis(20), session.cancel()).await;
+                let proof = session
+                    .reclaim(reclaim_request(
+                        ReclaimReason::Timeout,
+                        AbortObservation::Requested,
+                    ))
+                    .await
+                    .expect("reclaim proof");
+                assert_eq!(
+                    proof.cleanup,
+                    Cleanup::Done {
+                        escalated_to_kill: false
+                    }
+                );
+                pgids.extend(proof.pgid);
+                let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+            }
+        }
+    }
+    let live = live_fixture_members(&pgids);
+    assert!(live.is_empty(), "live members remained: {live:?}");
+}

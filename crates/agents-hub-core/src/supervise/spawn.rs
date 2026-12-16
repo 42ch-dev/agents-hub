@@ -43,27 +43,38 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Windows: `CREATE_NO_WINDOW`. Other targets: the command is returned unchanged.
 #[cfg(unix)]
 pub fn detached_command(program: &Path) -> Command {
-    use std::os::unix::process::CommandExt;
-
     let mut command = Command::new(program);
-    // SAFETY: `setsid` is async-signal-safe and only invokes one syscall in the child.
-    unsafe {
-        command.pre_exec(|| {
-            rustix::process::setsid()
-                .map(|_| ())
-                .map_err(std::io::Error::from)
-        });
-    }
+    apply_detached_hygiene(&mut command);
     command
+}
+
+/// Applies session/console isolation to an already configured command.
+pub fn apply_detached_hygiene(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // SAFETY: `setsid` is async-signal-safe and only invokes one syscall in the child.
+        unsafe {
+            command.pre_exec(|| {
+                rustix::process::setsid()
+                    .map(|_| ())
+                    .map_err(std::io::Error::from)
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
 }
 
 /// Builds a command isolated from the caller's terminal and process group.
 #[cfg(windows)]
 pub fn detached_command(program: &Path) -> Command {
-    use std::os::windows::process::CommandExt;
-
     let mut command = Command::new(program);
-    command.creation_flags(CREATE_NO_WINDOW);
+    apply_detached_hygiene(&mut command);
     command
 }
 
