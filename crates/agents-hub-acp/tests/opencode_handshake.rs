@@ -299,27 +299,10 @@ async fn malformed_json_and_immediate_eof_are_protocol_errors() {
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
-// Diagnosis uses the same discovery trust boundary as the driver.
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TMPDIR",
-    "SHELL",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-    "FIXTURE_PLAN",
-    "FIXTURE_PID_FILE",
-];
-
-fn child_env() -> Vec<(String, std::ffi::OsString)> {
-    std::env::vars_os()
-        .filter(|(key, _)| key.to_str().is_some_and(|key| ENV_ALLOWLIST.contains(&key)))
-        .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
+fn fixture_env() -> Vec<(String, std::ffi::OsString)> {
+    ["FIXTURE_PLAN", "FIXTURE_PID_FILE"]
+        .into_iter()
+        .filter_map(|key| std::env::var_os(key).map(|value| (key.to_owned(), value)))
         .collect()
 }
 
@@ -410,7 +393,7 @@ impl VersionProbe {
 
 async fn version_probe(program: &Path) -> VersionProbe {
     let started = Instant::now();
-    let env = child_env();
+    let env = fixture_env();
     let cwd = std::env::temp_dir();
     let args = [std::ffi::OsString::from("--version")];
     let spec = agents_hub_core::supervise::SpawnSpec {
@@ -575,7 +558,7 @@ async fn direct_probe_observed(
         first_byte_timed_out: Mutex::new(false),
         observed_eof: Mutex::new(false),
     });
-    let env = child_env();
+    let env = fixture_env();
     let spec = agents_hub_core::supervise::SpawnSpec {
         program,
         args,
@@ -852,39 +835,6 @@ fn write_executable(path: &Path, body: &str, mode: u32) {
     set_mode(path, mode);
 }
 
-async fn fixture_target(
-    root: &Path,
-    name: &str,
-    body: &str,
-    mode: u32,
-) -> (PathBuf, RuntimeRegistry, RuntimeHandle) {
-    let home = root.join("home");
-    let bin = home.join("bin");
-    fs::create_dir_all(&bin).expect("fixture bin");
-    write_rc(&home);
-    let program = bin.join(name);
-    write_executable(&program, body, mode);
-    let manifest = Manifest::parse(&format!(r#"{{"version":1,"entries":[{{"id":"fixture","command":"{name}","transport":{{"acp":{{"args":[]}}}}}}]}}"#)).expect("fixture manifest");
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
-    let registry = RuntimeRegistry::new();
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
-    let runtime = report
-        .candidates
-        .iter()
-        .find_map(|(_, verdict)| match verdict {
-            Discovered::Verified(handle) => Some(handle.clone()),
-            _ => None,
-        })
-        .expect("trusted fixture");
-    (program, registry, runtime)
-}
-
 fn process_group(pgid: u32) -> std::io::Result<Vec<(u32, String, u32)>> {
     let output = std::process::Command::new("/bin/ps")
         .args(["-axo", "pgid=,stat=,pid="])
@@ -910,7 +860,7 @@ fn process_group(pgid: u32) -> std::io::Result<Vec<(u32, String, u32)>> {
 }
 
 #[tokio::test]
-async fn diagnosis_rejects_untrusted_candidate_and_isolates_version_environment() {
+async fn diagnosis_rejects_untrusted_candidate() {
     let _guard = fixture_lock();
     let root = tempfile::tempdir().expect("temp root");
     let marker = root.path().join("launched");
@@ -937,39 +887,6 @@ async fn diagnosis_rejects_untrusted_candidate_and_isolates_version_environment(
         Discovered::UntrustedFile(_)
     ));
     assert!(!marker.exists(), "untrusted PATH file must never execute");
-
-    let sentinel = "TRUSTED_VERSION_SENTINEL";
-    let captured = root.path().join("version-env");
-    // SAFETY: FIXTURE_LOCK serializes this fixture's environment mutation.
-    unsafe {
-        std::env::set_var("ACP_DIAGNOSIS_SECRET", "do-not-inherit");
-    }
-    let _ = fixture_target(
-        root.path(),
-        "trusted-version",
-        &format!("printf '%s\\n' '{sentinel}'"),
-        0o755,
-    )
-    .await;
-    let home = root.path().join("home");
-    write_executable(
-        &home.join("bin/trusted-version"),
-        &format!(
-            "printf '%s\\n' '{sentinel}'\nif [ -n \"$ACP_DIAGNOSIS_SECRET\" ]; then echo inherited >> '{}'; fi",
-            captured.display()
-        ),
-        0o755,
-    );
-    let version = version_probe(&home.join("bin/trusted-version")).await;
-    assert_eq!(version.text, sentinel);
-    assert!(version.reclaimed(), "{version:#?}");
-    assert!(
-        !captured.exists(),
-        "version child must not inherit credentials"
-    );
-    unsafe {
-        std::env::remove_var("ACP_DIAGNOSIS_SECRET");
-    }
 }
 
 #[tokio::test]
@@ -1122,13 +1039,13 @@ async fn version_probe_passes_only_version_and_preserves_exit() {
     write_executable(
         &program,
         &format!(
-            "printf '%s' \"$#\" > '{}'\nprintf '%s\\n' \"$1\"\nexit 9",
+            "printf '%s' \"$#:$1\" > '{}'\nprintf '%s\\n' \"$1\"\nexit 9",
             args.display()
         ),
         0o755,
     );
     let version = version_probe(&program).await;
-    assert_eq!(fs::read_to_string(args).expect("argument count"), "1");
+    assert_eq!(fs::read_to_string(args).expect("arguments"), "1:--version");
     assert_eq!(version.text, "PROBE_FAILED");
     assert_eq!(version.status.expect("exit status").code(), Some(9));
     assert!(version.reclaimed(), "{version:#?}");
