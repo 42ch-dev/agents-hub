@@ -59,5 +59,5 @@ done
 # resolution with alias clearing, no candidate execution, watchdog-killed group,
 # and raw logs kept under local harness evidence.
 HOME="$fixture" PATH="$fixture/bin:/usr/bin:/bin" \
-  shell -lic 'p=$(unalias -- "$1" 2>/dev/null; command -v "$1"); case "$p" in /*) printf "%s\n" "$p" ;; esac' sh "$cmd"
+  shell -lic 'p=$(unalias -- "$1" 2>/dev/null; command -v "$1") && case "$p" in /*) printf "%s\n" "$p" ;; *) exit 1 ;; esac' sh "$cmd"
 ```
