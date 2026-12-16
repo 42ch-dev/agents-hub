@@ -382,41 +382,38 @@ fn unsafe_text(value: &str) -> bool {
     }
     for (scheme, _) in value.match_indices("://") {
         let rest = &value[scheme + 3..];
-        let next_scheme = rest.find("://").unwrap_or(rest.len());
-        let end = rest[..next_scheme]
-            .find(|character: char| {
-                character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>' | ')' | ']')
-            })
-            .unwrap_or(next_scheme);
-        let url = &rest[..end];
-        let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-        if url[..authority_end].contains('@') {
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if rest[..authority_end].contains('@') {
             return true;
         }
-        if let Some(query) = url.split_once('?').map(|(_, query)| query) {
-            for parameter in query.split(['&', ';', '#']) {
-                let (name, _) = parameter.split_once('=').unwrap_or((parameter, ""));
-                let name = name.to_ascii_lowercase();
-                if [
-                    "sig",
-                    "signature",
-                    "token",
-                    "key",
-                    "secret",
-                    "password",
-                    "passwd",
-                    "api_key",
-                    "apikey",
-                    "authorization",
-                    "auth",
-                    "credential",
-                    "credentials",
-                ]
-                .contains(&name.as_str())
-                {
-                    return true;
-                }
-            }
+    }
+    for (index, character) in value.char_indices() {
+        if !matches!(character, '?' | '&' | ';') {
+            continue;
+        }
+        let name = value[index + character.len_utf8()..]
+            .split(['=', '&', ';', '#'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if [
+            "sig",
+            "signature",
+            "token",
+            "key",
+            "secret",
+            "password",
+            "passwd",
+            "api_key",
+            "apikey",
+            "authorization",
+            "auth",
+            "credential",
+            "credentials",
+        ]
+        .contains(&name.as_str())
+        {
+            return true;
         }
     }
     if ["sk-", "ghp_", "github_pat_", "xoxb-", "AKIA"]
@@ -599,6 +596,9 @@ mod tests {
             "https://example.invalid/a?view=full)[file](https://files.invalid/b?sig=canary",
             "https://example.invalid/a?view=fullhttps://files.invalid/b?sig=canary",
             "https://example.invalid/a?sig=canary[file](https://files.invalid/b?view=full)",
+            "https://example.invalid/file(1)?view=full&sig=canary",
+            "https://[2001:db8::1]/a?sig=canary",
+            "https://example.invalid/a?next=https://docs.invalid/b&sig=canary",
         ] {
             assert!(unsafe_text(url), "unsafe URL accepted: {url}");
             assert_eq!(
@@ -627,6 +627,9 @@ mod tests {
             "https://example.invalid/x https://example.invalid/y?view=full",
             "[docs](https://example.invalid/a?view=full)[file](https://files.invalid/b?page=2)",
             "https://example.invalid/a?view=fullhttps://files.invalid/b?page=2",
+            "https://example.invalid/file(1)?view=full&page=2",
+            "https://[2001:db8::1]/a?view=full&page=2",
+            "https://example.invalid/a?next=https://docs.invalid/b&view=full",
         ] {
             assert!(!unsafe_text(url), "safe URL rejected: {url}");
             assert_eq!(sanitize_string(url.to_owned()), Some(url.to_owned()));
