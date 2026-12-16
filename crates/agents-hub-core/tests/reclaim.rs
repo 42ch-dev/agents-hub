@@ -238,6 +238,53 @@ async fn term_ignoring_leader_escalates_to_kill() {
 }
 
 #[tokio::test]
+async fn leader_observation_keeps_status_and_leader_waitable_for_reclaim() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(
+        &dir,
+        "observed.sh",
+        "#!/bin/sh\n: > ready\n/bin/sleep 30 &\nexit 0\n",
+    );
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (mut tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+
+    let observed = loop {
+        match tree.leader() {
+            LeaderState::Alive => tokio::time::sleep(Duration::from_millis(5)).await,
+            state => break state,
+        }
+    };
+    assert!(matches!(observed, LeaderState::Exited(_)));
+    assert_eq!(tree.leader(), observed);
+    let group = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &id.pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(group.status.success());
+    let stat = String::from_utf8_lossy(&group.stdout);
+    assert!(stat.starts_with('Z'), "observed leader was reaped: {stat}");
+
+    let proof = tree
+        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+        .await;
+
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
+}
+
+#[tokio::test]
 async fn closing_stdin_is_not_reap_proof() {
     let dir = tempfile::tempdir().unwrap();
     let script = stage(&dir, "reader.sh", STDIN_READER);

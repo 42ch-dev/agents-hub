@@ -341,23 +341,28 @@ mod unix {
         let poll = request.budget.poll.max(Duration::from_millis(1));
         let leader_was_owned = leader.is_some();
         let mut signal_error: Option<String> = None;
-
-        if let Err(error) = send(id.pgid, Signal::TERM) {
-            signal_error.get_or_insert(error);
-        }
-        let mut clear = wait_clear(id.pgid, request.budget.term_grace, poll).await;
         let mut escalated = false;
-        if clear.is_none() {
-            escalated = true;
-            if let Err(error) = send(id.pgid, Signal::KILL) {
+        let clear = if leader_reaped {
+            // A reaped leader no longer pins its pgid against reuse.
+            None
+        } else {
+            if let Err(error) = send(id.pgid, Signal::TERM) {
                 signal_error.get_or_insert(error);
             }
-            clear = wait_clear(id.pgid, request.budget.kill_grace, poll).await;
-        }
+            let mut clear = wait_clear(id.pgid, request.budget.term_grace, poll).await;
+            if clear.is_none() {
+                escalated = true;
+                if let Err(error) = send(id.pgid, Signal::KILL) {
+                    signal_error.get_or_insert(error);
+                }
+                clear = wait_clear(id.pgid, request.budget.kill_grace, poll).await;
+            }
+            clear
+        };
         let group_clear = clear.is_some();
 
         let leader_exit = if leader_reaped {
-            LeaderExit::Gone
+            LeaderExit::NotObserved
         } else if group_clear {
             match leader {
                 Some(child) => {
@@ -373,7 +378,7 @@ mod unix {
             LeaderExit::NotObserved
         };
 
-        let (tree_exit, tree_detail) = match scan_group(id.pgid) {
+        let (mut tree_exit, tree_detail) = match scan_group(id.pgid) {
             Ok(scan) => match scan.state {
                 GroupState::Gone => (TreeExit::Gone, None),
                 GroupState::ZombiesOnly => (TreeExit::ZombiesOnly, None),
@@ -389,8 +394,19 @@ mod unix {
             Err(error) => (TreeExit::Unverified, Some(error)),
         };
 
+        if leader_reaped && !matches!(tree_exit, TreeExit::Alive { .. }) {
+            tree_exit = TreeExit::Unverified;
+        }
+
         let cleanup = if let Some(detail) = tree_detail {
             Cleanup::Failed { detail }
+        } else if leader_reaped {
+            Cleanup::Failed {
+                detail: format!(
+                    "leader process {} was already reaped; process-group signaling skipped",
+                    id.pid
+                ),
+            }
         } else if let Some(detail) = signal_error {
             Cleanup::Failed { detail }
         } else if leader_was_owned && leader_exit == LeaderExit::NotObserved {
