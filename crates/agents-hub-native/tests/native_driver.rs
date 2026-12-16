@@ -125,6 +125,7 @@ impl FixtureEnv {
             std::env::set_var("FIXTURE_PLAN", plan);
             std::env::set_var("FIXTURE_PLAN_FILE", fixture.home.join("turn-started"));
             std::env::set_var("FIXTURE_PID_FILE", fixture.home.join("pids"));
+            std::env::set_var("FIXTURE_REQUESTS_FILE", fixture.home.join("requests"));
         }
         Self
     }
@@ -132,7 +133,12 @@ impl FixtureEnv {
 
 impl Drop for FixtureEnv {
     fn drop(&mut self) {
-        for name in ["FIXTURE_PLAN", "FIXTURE_PLAN_FILE", "FIXTURE_PID_FILE"] {
+        for name in [
+            "FIXTURE_PLAN",
+            "FIXTURE_PLAN_FILE",
+            "FIXTURE_PID_FILE",
+            "FIXTURE_REQUESTS_FILE",
+        ] {
             unsafe {
                 std::env::remove_var(name);
             }
@@ -192,6 +198,116 @@ async fn wait_pids(path: &Path, count: usize) -> Vec<u32> {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("fixture pid file incomplete");
+}
+
+async fn open_handshake(fixture: &Fixture) -> Result<Box<dyn Session>, Refused> {
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    CodexDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                policy: DenyAll::policy(),
+                cwd: fixture.home.clone(),
+            },
+        )
+        .await
+}
+
+fn fixture_pid(fixture: &Fixture) -> u32 {
+    let contents = fs::read_to_string(fixture.home.join("pids")).expect("read fixture pid");
+    contents
+        .split_whitespace()
+        .next()
+        .and_then(|value| value.parse().ok())
+        .expect("fixture pid")
+}
+
+async fn assert_no_group_members(pgid: u32) {
+    for _ in 0..500 {
+        if group_members(pgid).is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture process group {pgid} survived handshake failure");
+}
+
+#[tokio::test]
+async fn delayed_model_list_and_thread_start_complete_handshake() {
+    let _lock = lock_env();
+    for plan in ["delayed-handshake", "delayed-thread-start"] {
+        let fixture = Fixture::new(plan);
+        let _env = FixtureEnv::set(&fixture, plan);
+        let started = std::time::Instant::now();
+        let session = open_handshake(&fixture).await.expect("delayed handshake");
+        assert!(started.elapsed() < Duration::from_secs(10), "plan {plan}");
+        let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+        assert_eq!(requests.matches("model/list").count(), 1, "plan {plan}");
+        assert_eq!(requests.matches("thread/start").count(), 1, "plan {plan}");
+        session.close().await.expect("close");
+        assert_no_group_members(fixture_pid(&fixture)).await;
+    }
+}
+
+#[tokio::test]
+async fn handshake_request_timeouts_reclaim_and_do_not_retry_thread_start() {
+    let _lock = lock_env();
+    for plan in ["model-list-timeout", "thread-start-timeout"] {
+        let fixture = Fixture::new(plan);
+        let _env = FixtureEnv::set(&fixture, plan);
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(12), open_handshake(&fixture))
+            .await
+            .expect("handshake stayed within combined budget")
+            .err()
+            .expect("handshake must time out");
+        assert_eq!(error.code, Refusal::Timeout, "plan {plan}");
+        assert!(
+            started.elapsed() >= Duration::from_secs(5),
+            "request timed out before its bound: {plan}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10), "plan {plan}");
+        let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+        assert_eq!(requests.matches("model/list").count(), 1, "plan {plan}");
+        assert_eq!(
+            requests.matches("thread/start").count(),
+            if plan == "model-list-timeout" { 0 } else { 1 },
+            "ambiguous start must not be retried: {plan}"
+        );
+        assert_no_group_members(fixture_pid(&fixture)).await;
+    }
+}
+
+#[tokio::test]
+async fn empty_thread_id_is_protocol_error_and_reclaims() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "empty-thread-id");
+    let error = open_handshake(&fixture)
+        .await
+        .err()
+        .expect("empty thread id");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("thread/start").count(), 1);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
+async fn malformed_thread_start_is_protocol_error() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "malformed-thread-start");
+    let error = open_handshake(&fixture)
+        .await
+        .err()
+        .expect("malformed thread start");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("thread/start").count(), 1);
+    assert_no_group_members(fixture_pid(&fixture)).await;
 }
 
 #[tokio::test]
@@ -581,7 +697,10 @@ async fn one_hundred_cancel_reclaim_cycles_leave_no_group_members() {
         assert!(close.is_ok(), "close timed out");
         let outcome = tokio::time::timeout(Duration::from_secs(10), turn).await;
 
-        assert!(outcome.is_ok(), "turn join timed out after cancel and close");
+        assert!(
+            outcome.is_ok(),
+            "turn join timed out after cancel and close"
+        );
         assert_eq!(
             outcome
                 .unwrap()

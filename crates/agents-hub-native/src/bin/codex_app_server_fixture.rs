@@ -2,6 +2,8 @@
 
 #![cfg(feature = "fixture")]
 
+use std::fs;
+use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +34,7 @@ async fn run() {
     let plan = std::env::var("FIXTURE_PLAN").unwrap_or_else(|_| "echo 1 1".to_owned());
     let plan_file = std::env::var("FIXTURE_PLAN_FILE").ok();
     let pid_file = std::env::var("FIXTURE_PID_FILE").ok();
+    let requests_file = std::env::var("FIXTURE_REQUESTS_FILE").ok();
     if let Some(path) = &pid_file {
         std::fs::write(path, format!("{}\n", std::process::id())).expect("write fixture pid");
     }
@@ -82,7 +85,18 @@ async fn run() {
             _ => continue,
         };
         match request.method.as_str() {
+            methods::MODEL_LIST => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                tokio::time::sleep(handshake_delay(&plan, methods::MODEL_LIST)).await;
+                respond(
+                    &writer,
+                    &request.id,
+                    &codex_codes::ModelListResponse::default(),
+                )
+                .await;
+            }
             methods::INITIALIZE => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
                 respond(
                     &writer,
                     &request.id,
@@ -97,10 +111,15 @@ async fn run() {
                 notify(&writer, methods::INITIALIZED, &serde_json::json!({})).await;
             }
             methods::THREAD_START => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                tokio::time::sleep(handshake_delay(&plan, methods::THREAD_START)).await;
                 let params: ThreadStartParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("thread/start params");
                 thread_id = format!("thread-{}", std::process::id());
+                if plan == "empty-thread-id" {
+                    thread_id.clear();
+                }
                 let thread = Thread {
                     id: thread_id.clone(),
                     cli_version: "fixture".to_owned(),
@@ -122,9 +141,14 @@ async fn run() {
                     reasoning_effort: None,
                     service_tier: None,
                 };
-                respond(&writer, &request.id, &response).await;
+                if plan == "malformed-thread-start" {
+                    respond(&writer, &request.id, &serde_json::json!({"thread": null})).await;
+                } else {
+                    respond(&writer, &request.id, &response).await;
+                }
             }
             methods::TURN_START => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
                 let _params: TurnStartParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("turn/start params");
@@ -198,6 +222,32 @@ async fn run() {
     }
     input.abort();
     output.abort();
+}
+
+fn record_request(path: Option<&str>, method: &str, id: &RequestId) {
+    let Some(path) = path else {
+        return;
+    };
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open fixture request log");
+    writeln!(file, "{method} {id}").expect("record fixture request");
+}
+
+fn handshake_delay(plan: &str, method: &str) -> Duration {
+    let delayed = (plan == "delayed-handshake" && method == methods::MODEL_LIST)
+        || (plan == "delayed-thread-start" && method == methods::THREAD_START);
+    let timeout = (plan == "model-list-timeout" && method == methods::MODEL_LIST)
+        || (plan == "thread-start-timeout" && method == methods::THREAD_START);
+    if timeout {
+        Duration::from_secs(6)
+    } else if delayed {
+        Duration::from_millis(100)
+    } else {
+        Duration::ZERO
+    }
 }
 
 async fn run_plan(
