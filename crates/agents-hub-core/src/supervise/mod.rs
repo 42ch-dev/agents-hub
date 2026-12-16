@@ -20,7 +20,8 @@ use crate::refusal::{Refusal, Refused};
 pub struct TreeId {
     /// Leader process id.
     pub pid: u32,
-    /// Process group id of the tree (equal to `pid` after `setsid()`).
+    /// Process group id used on Unix (equal to `pid` after `setsid()`).
+    /// Windows has no process group id; this repeats `pid` only as tree identity.
     pub pgid: u32,
 }
 
@@ -46,6 +47,9 @@ pub struct ProcessTree {
 }
 
 /// The SDK keeps the leader while the supervisor keeps the identity.
+///
+/// On Unix the driver must keep the leader unreaped until `reclaim` returns, so its
+/// process-group id cannot be recycled while the ladder sends group signals.
 pub struct TreeGuard {
     /// Identity of the handed-over tree.
     pub id: TreeId,
@@ -167,6 +171,9 @@ impl ProcessTree {
 
     /// Observation only: reaps the leader when it has exited. Closing stdin is never
     /// an input to this answer.
+    ///
+    /// On Unix a driver must keep the leader unreaped until `reclaim` returns; once
+    /// reaped, its process-group id could be recycled before the ladder signals it.
     pub fn leader(&mut self) -> LeaderState {
         if self.leader_reaped {
             return LeaderState::AlreadyReaped;

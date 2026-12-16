@@ -61,6 +61,7 @@ fn runtime_tokens_are_opaque_and_shape_checked() {
         "rt_0123456789abcdef01234",
         "rt_0123456789abcdef0123456",
         "rt_0123456789abcdef01234g",
+        "rt_0123456789ABCDEF012345",
         "ses_0123456789abcdef012345",
         "/tmp/rt_0123456789abcdef012345",
     ] {

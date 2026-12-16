@@ -105,19 +105,7 @@ impl Manifest {
     /// Returns [`ManifestError::Parse`] for malformed JSON or a version other than 1,
     /// and a validation error for duplicate ids or ambiguous names.
     pub fn parse(json: &str) -> Result<Manifest, ManifestError> {
-        let manifest: Self = serde_json::from_str(json).map_err(|error| {
-            if error.to_string().contains("duplicate entry id") {
-                return ManifestError::DuplicateId(
-                    error.to_string().trim_matches('"').to_string(),
-                );
-            }
-            if error.to_string().contains("belongs to more than one entry") {
-                return ManifestError::AmbiguousAlias(
-                    error.to_string().trim_matches('"').to_string(),
-                );
-            }
-            ManifestError::Parse(error)
-        })?;
+        let manifest: Self = serde_json::from_str(json)?;
         if manifest.version != 1 {
             return Err(serde_json::Error::custom(format!(
                 "unsupported manifest version {}; expected 1",

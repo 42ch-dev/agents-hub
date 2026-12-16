@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;

@@ -38,8 +38,9 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Builds a command isolated from the caller's terminal and process group.
 ///
 /// Unix: `setsid()` in `pre_exec`, so the tree has no controlling terminal and its
-/// process group id equals the leader pid. Windows: `CREATE_NO_WINDOW`. Other
-/// targets: the command is returned unchanged.
+/// process group id equals the leader pid. The driver must keep the leader unreaped
+/// until reclaim finishes so that id cannot be recycled while group signals are sent.
+/// Windows: `CREATE_NO_WINDOW`. Other targets: the command is returned unchanged.
 #[cfg(unix)]
 pub fn detached_command(program: &Path) -> Command {
     use std::os::unix::process::CommandExt;

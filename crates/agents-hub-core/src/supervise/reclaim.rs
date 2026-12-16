@@ -123,7 +123,7 @@ pub enum Cleanup {
 /// The four separate facts of one reclaim, plus the request identity and group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReclaimProof {
-    /// Process group id targeted by the ladder.
+    /// Process group id targeted by the ladder on Unix; `None` on Windows.
     pub pgid: Option<u32>,
     /// Reason handed in by the caller.
     pub reason: ReclaimReason,
@@ -427,7 +427,7 @@ pub(crate) async fn run(
     use std::time::Instant;
 
     let poll = request.budget.poll.max(Duration::from_millis(1));
-    let cleanup = match tokio::process::Command::new("taskkill")
+    let cleanup = match tokio::process::Command::new(taskkill_path())
         .arg("/PID")
         .arg(id.pid.to_string())
         .args(["/T", "/F"])
@@ -471,13 +471,26 @@ pub(crate) async fn run(
     };
 
     ReclaimProof {
-        pgid: Some(id.pgid),
+        pgid: None,
         reason: request.reason,
         leader_exit,
         tree_exit: TreeExit::Unverified,
         abort: request.abort,
         cleanup,
     }
+}
+
+#[cfg(windows)]
+fn taskkill_path() -> std::ffi::OsString {
+    use std::path::PathBuf;
+
+    let Some(system_root) = std::env::var_os("SystemRoot") else {
+        return PathBuf::from(r"C:\Windows\System32\taskkill.exe").into_os_string();
+    };
+    let mut path = PathBuf::from(system_root);
+    path.push("System32");
+    path.push("taskkill.exe");
+    path.into_os_string()
 }
 
 #[cfg(not(any(unix, windows)))]

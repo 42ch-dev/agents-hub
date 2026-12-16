@@ -68,6 +68,15 @@ fn duplicate_ids_and_ambiguous_aliases_are_refused() {
 }
 
 #[test]
+fn error_message_collisions_stay_parse_errors() {
+    for value in ["duplicate entry id", "belongs to more than one entry"] {
+        let json = json!({"version": value, "entries": []}).to_string();
+        let error = Manifest::parse(&json).expect_err("version collision must fail");
+        assert!(matches!(error, ManifestError::Parse(_)), "{error:?}");
+    }
+}
+
+#[test]
 fn unknown_fields_and_unsupported_versions_are_refused() {
     let unknown_entry = Manifest::parse(r#"{"entries": [{"id": "one", "tty": true}]}"#)
         .expect_err("unknown entry field must fail");
