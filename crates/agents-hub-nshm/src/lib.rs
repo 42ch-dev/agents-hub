@@ -214,6 +214,27 @@ fn classify(
         view("partial", "js_permission_callbacks_unsupported")
     }
 }
+/// Collapses per-spelling discovery verdicts into one verdict per manifest entry.
+/// A verified alias outranks any non-verified verdict for the same entry.
+fn collapse_verdicts(
+    manifest: &agents_hub_core::manifest::Manifest,
+    candidates: &[(String, Discovered)],
+) -> BTreeMap<String, Discovered> {
+    let mut verdicts: BTreeMap<String, Discovered> = BTreeMap::new();
+    for (command, discovered) in candidates {
+        if let Some(entry) = manifest.normalize(command) {
+            verdicts
+                .entry(entry.id.clone())
+                .and_modify(|current| {
+                    if matches!(discovered, Discovered::Verified(_)) {
+                        *current = discovered.clone();
+                    }
+                })
+                .or_insert_with(|| discovered.clone());
+        }
+    }
+    verdicts
+}
 
 /// Options accepted by the asynchronous factory.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
@@ -1215,18 +1236,13 @@ impl AgentsHub {
             detected: Vec::new(),
             adaptations: Vec::new(),
         };
-        let mut verdicts: BTreeMap<String, Discovered> = BTreeMap::new();
+        let verdicts = collapse_verdicts(&manifest, &report.candidates);
         let mut handles = std::collections::BTreeSet::new();
         for (command, discovered) in report.candidates {
-            let entry = manifest.normalize(&command);
-            if let Some(entry) = entry {
-                verdicts
-                    .entry(entry.id.clone())
-                    .or_insert_with(|| discovered.clone());
-            }
             match discovered {
                 Discovered::Verified(handle) => {
-                    let entry = entry
+                    let entry = manifest
+                        .normalize(&command)
                         .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::Unsupported)))?;
                     let transport = entry
                         .transport
@@ -2750,6 +2766,66 @@ mod tests {
                 ("partial", "js_permission_callbacks_unsupported"),
             );
         }
+    }
+
+    #[test]
+    fn verified_alias_verdict_outranks_non_verified_verdicts() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let backend = classify_backend(&manifest);
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "claude")
+            .expect("claude manifest entry");
+        let candidates = |primary: Discovered| -> Vec<(String, Discovered)> {
+            manifest
+                .probe_commands()
+                .into_iter()
+                .filter(|(id, _)| id == &entry.id)
+                .map(|(_, command)| {
+                    let verdict = if Some(command.as_str()) == entry.command.as_deref() {
+                        primary.clone()
+                    } else {
+                        Discovered::Verified(agents_hub_core::RuntimeHandle::mint())
+                    };
+                    (command, verdict)
+                })
+                .collect()
+        };
+        for primary in [
+            Discovered::NotInstalled,
+            Discovered::UntrustedFile("/tmp/secret".to_owned()),
+            Discovered::ProbeFailed("probe failed".to_owned()),
+        ] {
+            let candidates = candidates(primary.clone());
+            assert!(candidates.len() > 1, "claude must probe at least one alias");
+            let verdicts = collapse_verdicts(&manifest, &candidates);
+            let discovered = verdicts.get(&entry.id).expect("claude verdict");
+            let view = classify(&entry.id, entry.transport.as_ref(), discovered, &backend);
+            assert_eq!(
+                (view.status.as_str(), view.reason.as_str()),
+                ("partial", "js_permission_callbacks_unsupported"),
+                "primary {primary:?} masked verified alias"
+            );
+        }
+        let candidates: Vec<(String, Discovered)> = manifest
+            .probe_commands()
+            .into_iter()
+            .filter(|(id, _)| id == &entry.id)
+            .map(|(_, command)| {
+                let verdict = if Some(command.as_str()) == entry.command.as_deref() {
+                    Discovered::Verified(agents_hub_core::RuntimeHandle::mint())
+                } else {
+                    Discovered::NotInstalled
+                };
+                (command, verdict)
+            })
+            .collect();
+        let verdicts = collapse_verdicts(&manifest, &candidates);
+        assert!(
+            matches!(verdicts.get(&entry.id), Some(Discovered::Verified(_))),
+            "verified primary must survive later uninstalled aliases"
+        );
     }
 
     #[test]

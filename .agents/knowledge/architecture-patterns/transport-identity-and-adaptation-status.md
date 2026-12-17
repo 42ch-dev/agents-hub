@@ -28,7 +28,7 @@ Manifest entries describe launch configuration (for example ACP arguments such a
 - Keep the manifest as the source of launch arguments and do not rewrite drivers or manifest entries to make equality pass.
 - When exposing adaptation state over an opaque module boundary, derive one small record per manifest entry (`entry`, `status`, `reason`) from discovery verdicts plus registrable driver availability, using fixed string vocabularies and first-match precedence:
   - probe failure/untrusted file → `probe_failed` (keep the existing five discovery buckets unchanged, including `untrusted`);
-  - transport-less model server → `model_server`; transport-less detection-only → `detection_only`; other transport-less → `unadapted`;
+  - transport-less model server → `model_server`; transport-less detection-only → `detection_only`; other transport-less → `unadapted`. The manifest has no kind field yet, so `model_server` and `detection_only` are recognized by the hardcoded entry-id lists `MODEL_SERVER_ENTRIES` and `DETECTION_ONLY_ENTRIES` in `crates/agents-hub-nshm/src/lib.rs`: adding a transport-less model-server or detection-only entry to `harnesses.json` also requires adding its id to the matching list. Replace the lists with a manifest kind field when a third transport-less class appears;
   - transport present but driver missing/unregistered → `unadapted`;
   - not installed → `unadapted`;
   - verified with full projected capabilities → `ready`; verified with platform-limited callbacks → `partial` with a stable reason such as `js_permission_callbacks_unsupported`.
