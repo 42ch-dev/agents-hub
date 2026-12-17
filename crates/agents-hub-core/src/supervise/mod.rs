@@ -305,7 +305,45 @@ mod tests {
 
     use super::*;
 
-    async fn reclaim_reaped_leader(script: &str) -> ReclaimProof {
+    async fn wait_for_child_comm(
+        dir: &tempfile::TempDir,
+        expected: &str,
+        pgid: u32,
+    ) -> Result<(), String> {
+        let pid_path = dir.path().join("child.pid");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(text) = fs::read_to_string(&pid_path) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    let output = std::process::Command::new("/bin/ps")
+                        .args(["-o", "comm=", "-p", &pid.to_string()])
+                        .output();
+                    if let Ok(output) = output {
+                        let comm = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                        if comm == expected {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // Clean up any still-live members of the fixture group before failing.
+                let _ = rustix::process::kill_process_group(
+                    rustix::process::Pid::from_raw(pgid as i32).expect("valid pgid"),
+                    rustix::process::Signal::KILL,
+                );
+                return Err(format!(
+                    "child comm did not become {expected:?} before deadline (pgid {pgid})"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn reclaim_reaped_leader(
+        script: &str,
+        expected_survivor_comm: Option<&str>,
+    ) -> ReclaimProof {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("leader.sh");
         fs::write(&path, script).unwrap();
@@ -339,8 +377,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tree.leader_reaped = true;
-        // Let the detached child finish exec before reclaim samples its comm.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(expected) = expected_survivor_comm {
+            if let Err(detail) = wait_for_child_comm(&dir, expected, tree.id().pgid).await {
+                panic!("{detail}");
+            }
+        }
         tree.reclaim(ReclaimRequest {
             reason: ReclaimReason::Shutdown,
             abort: AbortObservation::NotRequested,
@@ -356,7 +397,8 @@ mod tests {
     #[tokio::test]
     async fn already_reaped_leader_skips_group_signals_and_keeps_survivors() {
         let proof = reclaim_reaped_leader(
-            "#!/bin/sh\ntrap '' TERM\n: > ready\n/bin/sleep 30 &\nexit 0\n",
+            "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 &\necho $! > child.pid\n: > ready\nexit 0\n",
+            Some("/bin/sleep"),
         )
         .await;
 
@@ -381,7 +423,7 @@ mod tests {
 
     #[tokio::test]
     async fn already_reaped_leader_without_survivors_is_unverified() {
-        let proof = reclaim_reaped_leader("#!/bin/sh\n: > ready\nexit 0\n").await;
+        let proof = reclaim_reaped_leader("#!/bin/sh\n: > ready\nexit 0\n", None).await;
 
         assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
         assert_eq!(proof.tree_exit, TreeExit::Unverified);
