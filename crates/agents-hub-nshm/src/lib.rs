@@ -2,37 +2,48 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "fixture")]
+use std::rc::Rc;
+#[cfg(feature = "fixture")]
+use std::sync::atomic::AtomicU64;
+#[cfg(any(feature = "fixture", test))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
-use agents_hub_core::supervise::{
+use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
+use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, Supervisor, TreeExit,
 };
-use agents_hub_core::{
-    Capabilities, CatalogSource, Destination, Driver, DriverId, FrameSink, ModelCatalog, ModelInfo,
-    PermissionDecision, PermissionRequest, ProbeReport, ProviderInfo, PureReasoning, Refusal,
-    Refused, RuntimeRegistry, Session as DriverSession, SessionHandle, SessionOptions, StopReason,
-    Transport, TurnFrame, TurnOutcome, TurnRequest,
+use agents_hub::{
+    Capabilities, CatalogSource, Destination, Driver, FrameSink, ModelCatalog, ModelInfo,
+    PermissionDecision, PermissionRequest, ProviderInfo, PureReasoning, Refusal, Refused,
+    RuntimeRegistry, Session as DriverSession, SessionOptions, StopReason, Transport, TurnFrame,
+    TurnOutcome, TurnRequest,
 };
+#[cfg(any(feature = "fixture", test))]
+use agents_hub::{DriverId, ProbeReport, SessionHandle};
+#[cfg(any(feature = "fixture", test))]
 use async_trait::async_trait;
 use nsh_core::element::{
     Callback, Instance, JsError, JsObject, PropEnum, Registry, class, native_module,
 };
+#[cfg(feature = "fixture")]
 use nsh_core::fake::Fake;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "fixture")]
+use serde_json::json;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
-mod callback;
+pub mod callback;
 mod events;
 #[cfg(feature = "fixture")]
 mod fixture_process;
 #[cfg(feature = "fixture")]
 mod latency;
 use events::{EventMapper, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_TURN};
+pub use events::{FrameView, StatusMessage};
 #[cfg(feature = "fixture")]
 use latency::LatencyTurnView;
-pub use events::{FrameView, StatusMessage};
 
 /// The native set imported as `agents-hub`.
 #[native_module("agents-hub")]
@@ -42,15 +53,19 @@ fn native(registry: &mut Registry) {
     #[cfg(feature = "fixture")]
     {
         registry.fake("agents-hub", Arc::new(fixture::HubFake));
-        backend().expect("fixture backend").add_driver(Arc::new(fixture_process::LatencyDriver));
+        backend()
+            .expect("fixture backend")
+            .add_driver(Arc::new(fixture_process::LatencyDriver));
     }
 }
+
+type DriverList = Vec<(Transport, Arc<dyn Driver>)>;
 
 #[derive(Clone)]
 struct Backend {
     registry: RuntimeRegistry,
     runtimes: Arc<Mutex<BTreeMap<String, Transport>>>,
-    drivers: Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>,
+    drivers: Arc<Mutex<DriverList>>,
 }
 
 impl Backend {
@@ -71,6 +86,15 @@ impl Backend {
             .ok_or(Refusal::Unsupported.into())
     }
 
+    #[cfg(any(
+        feature = "acp",
+        feature = "codex",
+        feature = "claude",
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "fixture",
+        test
+    ))]
     fn add_driver(&self, driver: Arc<dyn Driver>) {
         self.drivers
             .lock()
@@ -78,7 +102,7 @@ impl Backend {
             .push((driver.transport(), driver));
     }
 
-    fn runtime_handle(&self, token: &str) -> Result<agents_hub_core::RuntimeHandle, Refused> {
+    fn runtime_handle(&self, token: &str) -> Result<agents_hub::RuntimeHandle, Refused> {
         self.registry
             .list()
             .into_iter()
@@ -116,17 +140,17 @@ fn same_transport(a: &Transport, b: &Transport) -> bool {
 static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLock::new(|| {
     let backend = Backend::new();
     #[cfg(feature = "acp")]
-    backend.add_driver(Arc::new(agents_hub_acp::AcpDriver::new()));
+    backend.add_driver(Arc::new(agents_hub::AcpDriver::new()));
     #[cfg(feature = "codex")]
-    backend.add_driver(Arc::new(agents_hub_native::CodexDriver));
+    backend.add_driver(Arc::new(agents_hub::CodexDriver));
     #[cfg(feature = "claude")]
-    backend.add_driver(Arc::new(agents_hub_native::ClaudeDriver));
+    backend.add_driver(Arc::new(agents_hub::ClaudeDriver));
     #[cfg(feature = "dsh")]
-    backend.add_driver(Arc::new(agents_hub_native::DshDriver::default()));
+    backend.add_driver(Arc::new(agents_hub::DshDriver::default()));
     #[cfg(feature = "omp-rpc")]
-    backend.add_driver(Arc::new(agents_hub_native::OmpRpcDriver::new()));
+    backend.add_driver(Arc::new(agents_hub::OmpRpcDriver::new()));
     #[cfg(feature = "pi-rpc")]
-    backend.add_driver(Arc::new(agents_hub_native::PiRpcDriver::default()));
+    backend.add_driver(Arc::new(agents_hub::PiRpcDriver::default()));
     #[cfg(feature = "fixture")]
     backend.add_driver(Arc::new(fixture::ScriptedDriver));
     Mutex::new(Some(backend))
@@ -228,7 +252,7 @@ fn classify(
 /// Collapses per-spelling discovery verdicts into one verdict per manifest entry.
 /// A verified alias outranks any non-verified verdict for the same entry.
 fn collapse_verdicts(
-    manifest: &agents_hub_core::manifest::Manifest,
+    manifest: &agents_hub::manifest::Manifest,
     candidates: &[(String, Discovered)],
 ) -> BTreeMap<String, Discovered> {
     let mut verdicts: BTreeMap<String, Discovered> = BTreeMap::new();
@@ -415,11 +439,11 @@ pub struct ReclaimProofView {
 impl From<ReclaimProof> for ReclaimProofView {
     fn from(proof: ReclaimProof) -> Self {
         let class = match proof.class() {
-            agents_hub_core::supervise::ReclaimClass::Reclaimed => "reclaimed",
-            agents_hub_core::supervise::ReclaimClass::Cancelled => "cancelled",
-            agents_hub_core::supervise::ReclaimClass::Timeout => "timeout",
-            agents_hub_core::supervise::ReclaimClass::DescendantsAlive => "descendants_alive",
-            agents_hub_core::supervise::ReclaimClass::Unverified => "unverified",
+            agents_hub::supervise::ReclaimClass::Reclaimed => "reclaimed",
+            agents_hub::supervise::ReclaimClass::Cancelled => "cancelled",
+            agents_hub::supervise::ReclaimClass::Timeout => "timeout",
+            agents_hub::supervise::ReclaimClass::DescendantsAlive => "descendants_alive",
+            agents_hub::supervise::ReclaimClass::Unverified => "unverified",
         };
         let (tree_exit, survivors) = match &proof.tree_exit {
             TreeExit::Gone => ("gone", 0),
@@ -744,7 +768,11 @@ fn catalog_credential_word(segment: &str) -> bool {
     parts.windows(2).any(|pair| {
         matches!(
             (pair[0], pair[1]),
-            ("api", "key") | ("private", "key") | ("access", "key") | ("secret", "key") | ("session", "key")
+            ("api", "key")
+                | ("private", "key")
+                | ("access", "key")
+                | ("secret", "key")
+                | ("session", "key")
         )
     })
 }
@@ -851,9 +879,7 @@ fn safe_catalog_base_url(value: &str) -> bool {
         || value.len() > MAX_CATALOG_URL_BYTES
         || value.trim() != value
         || value.chars().any(|ch| {
-            ch.is_control()
-                || ch.is_whitespace()
-                || matches!(ch, '?' | '#' | '\\' | '@' | '%')
+            ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\' | '@' | '%')
         })
     {
         return false;
@@ -904,7 +930,10 @@ fn safe_catalog_base_url(value: &str) -> bool {
 impl ModelView {
     fn safe_from(model: ModelInfo) -> Option<Self> {
         if !safe_catalog_model_id(&model.model_id)
-            || model.api.as_deref().is_some_and(|api| !safe_catalog_name(api))
+            || model
+                .api
+                .as_deref()
+                .is_some_and(|api| !safe_catalog_name(api))
             || model
                 .base_url
                 .as_deref()
@@ -987,7 +1016,7 @@ pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
 
 /// Converts a kernel refusal into a JavaScript error with its stable code.
 #[must_use]
-pub fn refusal_to_js_error(refused: agents_hub_core::Refused) -> JsError {
+pub fn refusal_to_js_error(refused: agents_hub::Refused) -> JsError {
     JsError::Error(refused.message).with_code(refused.code.as_str())
 }
 
@@ -1027,7 +1056,7 @@ pub struct Session {
     cancel: Arc<AsyncMutex<Option<CancelState>>>,
     late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
     #[cfg(feature = "fixture")]
-    scripted: Option<Arc<ScriptedTurn>>,
+    scripted: Option<Rc<ScriptedTurn>>,
     #[cfg(feature = "fixture")]
     latency: Arc<latency::LatencyState>,
 }
@@ -1071,7 +1100,7 @@ impl Session {
             session: Arc::from(session),
             cancel: Arc::new(AsyncMutex::new(None)),
             late_cancel_error: Arc::new(AsyncMutex::new(None)),
-            scripted: Some(Arc::new(ScriptedTurn { policy })),
+            scripted: Some(Rc::new(ScriptedTurn { policy })),
             #[cfg(feature = "fixture")]
             latency: Arc::new(latency::LatencyState::default()),
         }
@@ -1290,7 +1319,8 @@ impl Session {
     /// Starts a fixture-only Rust monotonic clock for the next measured turn.
     #[cfg(feature = "fixture")]
     pub fn begin_latency_turn(this: Instance<Self>) -> Result<u64, JsError> {
-        this.with(|value| value.latency.begin()).map_err(refusal_to_js_error)
+        this.with(|value| value.latency.begin())
+            .map_err(refusal_to_js_error)
     }
 
     /// Records a JavaScript acknowledgement on the active Rust clock.
@@ -1311,7 +1341,10 @@ impl Session {
         this.with(|value| {
             let _session = value.session.as_ref();
             #[cfg(feature = "omp-rpc")]
-            if let Some(driver) = _session.as_any().downcast_ref::<agents_hub_native::OmpRpcSession>() {
+            if let Some(driver) = _session
+                .as_any()
+                .downcast_ref::<agents_hub::OmpRpcSession>()
+            {
                 let observation = driver.rpc_writes();
                 return Some(RpcWriteView {
                     writes: observation.writes(),
@@ -1349,21 +1382,17 @@ impl Session {
                 consumed = true;
             } else {
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        tokio::select! {
-                            biased;
-                            result = &mut close => {
-                                proof = Some(result);
-                                break;
-                            }
-                            result = &mut state.handle => {
-                                cancel_error = match result {
-                                    Ok(result) => result.err(),
-                                    Err(_) => Some(Refused::from(Refusal::Internal)),
-                                };
-                                consumed = true;
-                                break;
-                            }
+                    tokio::select! {
+                        biased;
+                        result = &mut close => {
+                            proof = Some(result);
+                        }
+                        result = &mut state.handle => {
+                            cancel_error = match result {
+                                Ok(result) => result.err(),
+                                Err(_) => Some(Refused::from(Refusal::Internal)),
+                            };
+                            consumed = true;
                         }
                     }
                 })
@@ -1623,7 +1652,7 @@ impl AgentsHub {
                 protocol: "agents-hub-fixture".to_owned(),
                 args: Vec::new(),
             };
-            let verified = agents_hub_core::VerifiedRuntime::verify(
+            let verified = agents_hub::VerifiedRuntime::verify(
                 "fixture-scripted".to_owned(),
                 transport.clone(),
                 &executable,
@@ -1770,7 +1799,7 @@ impl AgentsHub {
         let driver = backend.driver(&transport).map_err(refusal_to_js_error)?;
         let required = match contract.profile.as_str() {
             "pure_reasoning" if contract.policy.is_none() => PureReasoning::required_capabilities(),
-            "agentic" => agents_hub_core::AgenticSession::required_capabilities(),
+            "agentic" => agents_hub::AgenticSession::required_capabilities(),
             #[cfg(feature = "fixture")]
             "latency" if contract.policy.is_none() => Capabilities {
                 streaming: true,
@@ -1798,7 +1827,7 @@ impl AgentsHub {
                 &runtime,
                 &backend.registry,
                 SessionOptions {
-                    policy: agents_hub_core::DenyAll::policy(),
+                    policy: agents_hub::DenyAll::policy(),
                     cwd,
                 },
             )
@@ -1862,7 +1891,7 @@ fn current_uid() -> u32 {
 #[cfg(feature = "fixture")]
 mod fixture {
     use super::*;
-    use agents_hub_core::{Attestation, SessionSeal};
+    use agents_hub::{Attestation, SessionSeal};
     use tokio::sync::Notify;
 
     #[derive(Debug, Clone)]
@@ -2099,7 +2128,7 @@ mod fixture {
         }
         async fn probe(
             &self,
-            runtime: &agents_hub_core::RuntimeHandle,
+            runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
         ) -> Result<ProbeReport, Refused> {
             Ok(ProbeReport {
@@ -2111,7 +2140,7 @@ mod fixture {
         }
         async fn list_models(
             &self,
-            _runtime: &agents_hub_core::RuntimeHandle,
+            _runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
         ) -> Result<ModelCatalog, Refused> {
             let customizable = match STATE.plan.lock().expect("fixture plan").clone() {
@@ -2128,18 +2157,21 @@ mod fixture {
                 }],
             }];
             if customizable {
-                Ok(ModelCatalog::customizable(CatalogSource::Fixture, providers))
+                Ok(ModelCatalog::customizable(
+                    CatalogSource::Fixture,
+                    providers,
+                ))
             } else {
                 Ok(ModelCatalog::readonly(
                     CatalogSource::Fixture,
                     providers,
-                    agents_hub_core::readonly_reason::FIXTURE_MANAGED_DESTINATION,
+                    agents_hub::readonly_reason::FIXTURE_MANAGED_DESTINATION,
                 ))
             }
         }
         async fn open(
             &self,
-            _runtime: &agents_hub_core::RuntimeHandle,
+            _runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
             _options: SessionOptions,
         ) -> Result<Box<dyn DriverSession>, Refused> {
@@ -2376,7 +2408,8 @@ mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agents_hub_core::Attestation;
+    use agents_hub::Attestation;
+    use serde_json::json;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -2442,7 +2475,7 @@ mod tests {
             let (tree_exit, cleanup) = if self.state.survivors {
                 (
                     TreeExit::Alive {
-                        survivors: vec![agents_hub_core::supervise::Survivor {
+                        survivors: vec![agents_hub::supervise::Survivor {
                             pid: 4242,
                             ppid: 1,
                             comm: "fixture".to_owned(),
@@ -2716,6 +2749,12 @@ mod tests {
             .await;
     }
 
+    #[cfg(any(
+        feature = "codex",
+        feature = "claude",
+        feature = "dsh",
+        feature = "pi-rpc"
+    ))]
     fn manifest_transport(id: &str) -> Transport {
         let manifest = Discovery::builtin_manifest().expect("builtin manifest");
         manifest
@@ -2726,6 +2765,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{id} manifest transport"))
     }
 
+    #[cfg(any(feature = "codex", feature = "claude", feature = "dsh"))]
     fn native_sdk_with_args(transport: &Transport, args: Vec<String>) -> Transport {
         let Transport::NativeSdk { sdk, .. } = transport.clone() else {
             panic!("expected native sdk transport, got {transport:?}");
@@ -2804,7 +2844,7 @@ mod tests {
     #[cfg(feature = "omp-rpc")]
     #[test]
     fn omp_rpc_feature_registers_omp_rpc_driver() {
-        let driver = agents_hub_native::OmpRpcDriver::new();
+        let driver = agents_hub::OmpRpcDriver::new();
         let backend = backend().expect("backend");
         assert_eq!(
             backend
@@ -2825,7 +2865,7 @@ mod tests {
             .find(|entry| entry.id == "omp")
             .expect("omp manifest entry");
         let transport = entry.transport.clone().expect("omp transport");
-        let driver = agents_hub_native::OmpRpcDriver::new();
+        let driver = agents_hub::OmpRpcDriver::new();
         assert_eq!(transport, driver.transport());
         let backend = backend().expect("backend");
         assert_eq!(
@@ -2839,7 +2879,7 @@ mod tests {
 
     #[test]
     fn same_transport_matches_variant_and_identity_ignoring_args() {
-        use agents_hub_core::Sdk;
+        use agents_hub::Sdk;
         let acp = Transport::Acp {
             args: vec!["acp".to_owned()],
         };
@@ -2864,10 +2904,7 @@ mod tests {
         assert!(same_transport(&rpc, &rpc));
 
         // Launch args are not identity.
-        assert!(same_transport(
-            &acp,
-            &Transport::Acp { args: Vec::new() }
-        ));
+        assert!(same_transport(&acp, &Transport::Acp { args: Vec::new() }));
         assert!(same_transport(
             &native,
             &Transport::NativeSdk {
@@ -2982,15 +3019,15 @@ mod tests {
         let backend = backend().expect("backend");
         for transport in [
             Transport::NativeSdk {
-                sdk: agents_hub_core::Sdk::Claude,
+                sdk: agents_hub::Sdk::Claude,
                 args: Vec::new(),
             },
             Transport::NativeSdk {
-                sdk: agents_hub_core::Sdk::Codex,
+                sdk: agents_hub::Sdk::Codex,
                 args: Vec::new(),
             },
             Transport::NativeSdk {
-                sdk: agents_hub_core::Sdk::Dsh,
+                sdk: agents_hub::Sdk::Dsh,
                 args: Vec::new(),
             },
             Transport::Rpc {
@@ -3009,7 +3046,7 @@ mod tests {
         }
     }
 
-    fn classify_backend(manifest: &agents_hub_core::manifest::Manifest) -> Backend {
+    fn classify_backend(manifest: &agents_hub::manifest::Manifest) -> Backend {
         let backend = Backend::new();
         let state = Arc::new(BoundaryState {
             opened: AtomicUsize::new(0),
@@ -3023,10 +3060,10 @@ mod tests {
             }));
         };
         for entry in &manifest.entries {
-            if let Some(transport) = &entry.transport {
-                if backend.driver(transport).is_err() {
-                    add(transport.clone());
-                }
+            if let Some(transport) = &entry.transport
+                && backend.driver(transport).is_err()
+            {
+                add(transport.clone());
             }
         }
         add(Transport::Rpc {
@@ -3047,7 +3084,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing manifest entry {id}"))
         };
         let backend = classify_backend(&manifest);
-        let verified = || Discovered::Verified(agents_hub_core::RuntimeHandle::mint());
+        let verified = || Discovered::Verified(agents_hub::RuntimeHandle::mint());
         let leak = "/tmp/host-home --profile sdk --mode rpc";
         let check = |id: &str,
                      transport: Option<&Transport>,
@@ -3185,7 +3222,7 @@ mod tests {
                     let verdict = if Some(command.as_str()) == entry.command.as_deref() {
                         primary.clone()
                     } else {
-                        Discovered::Verified(agents_hub_core::RuntimeHandle::mint())
+                        Discovered::Verified(agents_hub::RuntimeHandle::mint())
                     };
                     (command, verdict)
                 })
@@ -3213,7 +3250,7 @@ mod tests {
             .filter(|(id, _)| id == &entry.id)
             .map(|(_, command)| {
                 let verdict = if Some(command.as_str()) == entry.command.as_deref() {
-                    Discovered::Verified(agents_hub_core::RuntimeHandle::mint())
+                    Discovered::Verified(agents_hub::RuntimeHandle::mint())
                 } else {
                     Discovered::NotInstalled
                 };
@@ -3240,7 +3277,7 @@ mod tests {
                 "opencode" => Discovered::ProbeFailed(leak.clone()),
                 "kimi" => Discovered::UntrustedFile(leak.clone()),
                 _ if entry.transport.is_some() => {
-                    Discovered::Verified(agents_hub_core::RuntimeHandle::mint())
+                    Discovered::Verified(agents_hub::RuntimeHandle::mint())
                 }
                 _ => Discovered::Detected,
             };
@@ -3258,7 +3295,7 @@ mod tests {
         adaptations.push(classify(
             "fixture-scripted",
             Some(&fixture),
-            &Discovered::Verified(agents_hub_core::RuntimeHandle::mint()),
+            &Discovered::Verified(agents_hub::RuntimeHandle::mint()),
             &backend,
         ));
         let view = DiscoveryView {
@@ -3714,7 +3751,7 @@ mod tests {
         }
         async fn probe(
             &self,
-            runtime: &agents_hub_core::RuntimeHandle,
+            runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
         ) -> Result<ProbeReport, Refused> {
             Ok(ProbeReport {
@@ -3726,7 +3763,7 @@ mod tests {
         }
         async fn open(
             &self,
-            _runtime: &agents_hub_core::RuntimeHandle,
+            _runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
             options: SessionOptions,
         ) -> Result<Box<dyn DriverSession>, Refused> {
@@ -3763,7 +3800,7 @@ mod tests {
                 ..Capabilities::default()
             }
         }
-        async fn attest(&self) -> Result<agents_hub_core::Attestation, Refused> {
+        async fn attest(&self) -> Result<agents_hub::Attestation, Refused> {
             Err(Refusal::Unsupported.into())
         }
         async fn turn(
@@ -3815,7 +3852,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("script mode");
         }
-        let verified = agents_hub_core::VerifiedRuntime::verify(
+        let verified = agents_hub::VerifiedRuntime::verify(
             "boundary".to_owned(),
             transport.clone(),
             &script,
@@ -3909,7 +3946,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("script mode");
         }
-        let verified = agents_hub_core::VerifiedRuntime::verify(
+        let verified = agents_hub::VerifiedRuntime::verify(
             "fixture-scripted".to_owned(),
             transport.clone(),
             &script,
@@ -3942,7 +3979,10 @@ mod tests {
         );
         assert_eq!(catalog.providers.len(), 1);
         assert_eq!(catalog.providers[0].id, "fixture");
-        assert_eq!(catalog.providers[0].models, [expected_model.clone()]);
+        assert_eq!(
+            catalog.providers[0].models.as_slice(),
+            std::slice::from_ref(&expected_model)
+        );
 
         fixture::HubFake
             .call("script", &[json!("catalog customizable")])
@@ -3954,7 +3994,10 @@ mod tests {
         assert!(catalog.customizable);
         assert_eq!(catalog.readonly_reason, None);
         assert_eq!(catalog.providers[0].id, "fixture");
-        assert_eq!(catalog.providers[0].models, [expected_model]);
+        assert_eq!(
+            catalog.providers[0].models.as_slice(),
+            std::slice::from_ref(&expected_model)
+        );
 
         fixture::HubFake
             .call("script", &[json!("catalog unsupported")])
@@ -3992,7 +4035,7 @@ mod omp_nshm_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    use agents_hub_core::VerifiedRuntime;
+    use agents_hub::VerifiedRuntime;
 
     const MODEL: &str = r#"{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}"#;
     const OTHER_MODEL: &str = r#"{"provider":"loopback","id":"other-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}"#;
@@ -4097,7 +4140,7 @@ done
             profile: "pure_reasoning".to_owned(),
             consent,
             prompt: r#"{"hello":"world"}"#.to_owned(),
-            output_schema: Some(json!({"type": "object"})),
+            output_schema: Some(serde_json::json!({"type": "object"})),
         }
     }
 

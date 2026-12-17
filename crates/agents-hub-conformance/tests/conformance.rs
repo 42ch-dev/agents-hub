@@ -2,6 +2,8 @@ use std::process::Command;
 use std::sync::Once;
 use std::time::Duration;
 
+use agents_hub::DriverId;
+use agents_hub::supervise::ReclaimClass;
 use agents_hub_conformance::{
     CheckName, CheckStatus, CleanupReport, ConformanceConfig, FixtureKind, TreeExitReport, run,
 };
@@ -9,8 +11,6 @@ use agents_hub_conformance::{
 use agents_hub_conformance::{
     ConformanceTier, RealConformanceReport, RealConformanceRequest, RealStatus,
 };
-use agents_hub_core::DriverId;
-use agents_hub_core::supervise::ReclaimClass;
 
 fn use_built_binary() {
     static ONCE: Once = Once::new();
@@ -75,10 +75,16 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
         if timeout_applicable {
             let timeout_evidence = &result(CheckName::Timeout).evidence;
             assert!(
-                timeout_evidence.iter().any(|line| line == "timeout_code=TIMEOUT"),
+                timeout_evidence
+                    .iter()
+                    .any(|line| line == "timeout_code=TIMEOUT"),
                 "{fixture:?} timeout evidence: {timeout_evidence:?}"
             );
-            assert!(timeout_evidence.iter().any(|line| line == "prompt_writes=1"));
+            assert!(
+                timeout_evidence
+                    .iter()
+                    .any(|line| line == "prompt_writes=1")
+            );
             assert!(
                 timeout_evidence
                     .iter()
@@ -98,7 +104,11 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
         );
         let seal_evidence = &result(CheckName::ZeroToolSeal).evidence;
         assert!(seal_evidence.iter().any(|line| line == "fixture=omp-rpc"));
-        assert!(seal_evidence.iter().any(|line| line == "prelude_refusals=18"));
+        assert!(
+            seal_evidence
+                .iter()
+                .any(|line| line == "prelude_refusals=18")
+        );
         let seal_cases: Vec<&String> = seal_evidence
             .iter()
             .filter(|line| line.starts_with("case="))
@@ -123,7 +133,10 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
         );
         let refused_cases: Vec<&String> = mcp_evidence
             .iter()
-            .filter(|line| line.starts_with("case=") && *line != "case=dual-receipts:admitted=true:prompt_writes=1")
+            .filter(|line| {
+                line.starts_with("case=")
+                    && *line != "case=dual-receipts:admitted=true:prompt_writes=1"
+            })
             .collect();
         assert_eq!(refused_cases.len(), 4);
         assert!(
@@ -131,7 +144,11 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
                 .iter()
                 .all(|line| line.ends_with("prompt_writes=0"))
         );
-        assert!(mcp_evidence.iter().any(|line| line == "refused_prompt_writes=0"));
+        assert!(
+            mcp_evidence
+                .iter()
+                .any(|line| line == "refused_prompt_writes=0")
+        );
         assert!(matches!(
             report.reclaim.tree_exit,
             TreeExitReport::Gone | TreeExitReport::ZombiesOnly
@@ -191,7 +208,7 @@ async fn disabled_feature_skips_and_invalid_mismatch_fails() {
         assert_eq!(
             result.status,
             CheckStatus::Fail {
-                code: agents_hub_core::Refusal::Unsupported
+                code: agents_hub::Refusal::Unsupported
             }
         );
     }
@@ -207,7 +224,7 @@ async fn disabled_feature_skips_and_invalid_mismatch_fails() {
             assert_eq!(
                 result.status,
                 CheckStatus::Fail {
-                    code: agents_hub_core::Refusal::InvalidInput
+                    code: agents_hub::Refusal::InvalidInput
                 }
             );
         }
@@ -225,7 +242,12 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
     .await;
     assert_eq!(skipped.status, RealStatus::Fail);
     assert!(skipped.status.is_failure());
-    assert!(skipped.checks.iter().any(|check| check.status == RealStatus::Fail));
+    assert!(
+        skipped
+            .checks
+            .iter()
+            .any(|check| check.status == RealStatus::Fail)
+    );
 
     let tier2 = agents_hub_conformance::run_real(RealConformanceRequest {
         entry: "hermes".to_owned(),
@@ -322,7 +344,7 @@ fn real_binary_exits_nonzero_for_enabled_tier2_request() {
 #[tokio::test]
 async fn local_acp_process_probe_and_reclaim_pass() {
     use std::collections::HashMap;
-    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::os::unix::fs::{MetadataExt, symlink};
     use std::path::PathBuf;
 
     let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
@@ -333,7 +355,7 @@ async fn local_acp_process_probe_and_reclaim_pass() {
     let target = bin.join("hermes");
     symlink(binary, &target).expect("link ACP fixture");
     let uid = std::fs::metadata(&home).expect("home metadata").uid();
-    let env = agents_hub_core::discovery::ProbeEnv {
+    let env = agents_hub::discovery::ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
         home,
         uid,
@@ -353,7 +375,12 @@ async fn local_acp_process_probe_and_reclaim_pass() {
     assert_eq!(report.status, RealStatus::Pass, "{report:?}");
     assert!(report.reclaim.is_some(), "{report:?}");
     assert!(report.checks.iter().any(|check| check.name == "probe"));
-    assert!(report.checks.iter().any(|check| check.name == "cancel_close"));
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.name == "cancel_close")
+    );
 }
 
 #[cfg(all(unix, feature = "real-binaries"))]
@@ -372,7 +399,8 @@ async fn real_open_timeout_reports_unverified_reclaim_evidence_after_probe_succe
     let conformance = env!("CARGO_BIN_EXE_agents-hub-conformance");
     let source = root.path().join("fake_peer.c");
     let program = bin.join("hermes");
-    let c_string = |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+    let c_string =
+        |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
     let c_source = format!(
         r#"#include <fcntl.h>
 #include <unistd.h>
@@ -413,7 +441,7 @@ int main(void) {{
         String::from_utf8_lossy(&compiled.stderr)
     );
     let uid = std::fs::metadata(&home).expect("home metadata").uid();
-    let env = agents_hub_core::discovery::ProbeEnv {
+    let env = agents_hub::discovery::ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
         home,
         uid,
@@ -431,7 +459,10 @@ int main(void) {{
     )
     .await;
     assert_eq!(report.status, RealStatus::Unverified, "{report:?}");
-    assert!(counter.exists(), "probe did not launch the fake peer: {report:?}");
+    assert!(
+        counter.exists(),
+        "probe did not launch the fake peer: {report:?}"
+    );
     let probe = report
         .checks
         .iter()

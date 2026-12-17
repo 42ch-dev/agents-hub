@@ -448,6 +448,7 @@ impl Shared {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn respond(
     stream: &mut TcpStream,
     shared: &Shared,

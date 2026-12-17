@@ -5,12 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+publish = false
 
 [dependencies]
-agents-hub-core = { path = "../agents-hub-core" }
-agents-hub-acp = { path = "../agents-hub-acp", optional = true, default-features = false }
-agents-hub-native = { path = "../agents-hub-native", optional = true, default-features = false }
+agents-hub = { path = "../agents-hub", default-features = false }
 agents-hub-loopback = { path = "../agents-hub-loopback", optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -19,13 +17,12 @@ tempfile.workspace = true
 
 [features]
 default = ["acp", "codex", "dsh", "omp-rpc", "pi-rpc"]
-acp = ["dep:agents-hub-acp"]
-codex = ["dep:agents-hub-native", "agents-hub-native/codex"]
-# Reserved driver fixture stays disabled until its feature-gated driver crate lands.
-claude = []
-dsh = ["dep:agents-hub-native", "agents-hub-native/dsh", "agents-hub-native/fixture"]
-omp-rpc = ["dep:agents-hub-native", "agents-hub-native/omp-rpc", "agents-hub-native/fixture"]
-pi-rpc = ["dep:agents-hub-native", "agents-hub-native/pi-rpc", "agents-hub-native/fixture"]
+acp = ["agents-hub/acp"]
+codex = ["agents-hub/codex"]
+claude = ["agents-hub/claude"]
+dsh = ["agents-hub/dsh"]
+omp-rpc = ["agents-hub/omp-rpc"]
+pi-rpc = ["agents-hub/pi-rpc"]
 real-binaries = []
 tier2 = ["real-binaries", "dep:agents-hub-loopback"]
 

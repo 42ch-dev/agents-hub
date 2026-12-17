@@ -1,0 +1,721 @@
+name: CI
+
+on:
+  # Every pull request head, every merge-queue entry and every push to main is
+  # covered exactly once. The docs-only detector classifies the pushed head
+  # against its base; the code-checking lanes use GitHub's synthetic PR merge.
+  # A feature-branch push produces no run here: its pull request runs the same
+  # jobs on that merge.
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+  # Nightly anchor: the full workspace run main gets, on a quiet main, so the
+  # workspace is still proven against a fresh cache. Affected selection only
+  # ever applies to a pull request or merge-queue entry.
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+# A pull request or merge-queue entry whose changed files (against the merge base
+# of its head and its base) are all documentation cannot change the result of
+# `lint`, `tests` or `nshm`: they check Rust sources, manifests, tooling scripts
+# and the consumer fixture, none of which read Markdown.
+# `corpus` does read Markdown — it lints `.agents/specs` and `.agents/adr` — so it
+# runs on every pull request, merge group and main push, pure documentation
+# included: a malformed spec or ADR must fail before merge, not after.
+#
+# "Documentation" is the narrow allowlist in tooling/ci/docs-only.mjs — `README*.md`
+# at the root, Markdown under .agents/, exactly the root `LICENSE` and `NOTICE`,
+# and `.gitkeep` under .agents/. Markdown anywhere else (crates/ test fixtures,
+# tooling/, .github/, other root files) is source or test input, and so is any
+# executable, workflow, script or config file below those trees.
+#
+# The judgement comes from tooling/ci/docs-only-gate.sh running the classifier
+# the BASE commit carries, never the head's copy, and it fails closed: an empty
+# change, a missing or invalid SHA, a git failure, a missing or failing base
+# classifier, or any other path is not pure documentation. While the gate itself
+# is being rolled out the base does not carry it yet; the job then applies the
+# same allowlist from this workflow definition, never from a file in the head's
+# tree. `lint`, `tests` and `nshm` each skip only when the detector's job
+# succeeded and its output is exactly `true`; a failed, cancelled or skipped
+# detector, or a missing output, runs them. `rust` keeps the required check name
+# and is an aggregate: it needs all five jobs and succeeds solely when every lane
+# succeeded, or when the three code lanes were skipped behind that proven verdict
+# and `corpus` ran successfully.
+#
+# This job runs on a pull request and on a merge-queue entry, the two events that
+# carry a base/head SHA pair: the pull-request payload supplies the head GitHub
+# merges into its base, `merge_group.base_sha`/`head_sha` supply the queue
+# entry's own pair. A push to main has no base to compare against, so it skips
+# the detector and every lane runs.
+  docs-only:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      is-docs-only: ${{ steps.check.outputs.is-docs-only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The base tree carries the trusted gate and classifier; the head is
+          # only input data to them. Both events this job runs on supply a base.
+          ref: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          persist-credentials: false
+          # The merge base can sit arbitrarily far behind either end, and the
+          # clone also needs the head commit: both need history, not one commit.
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+      - id: check
+        env:
+          # A merge group has no pull-request payload; it names the same pair
+          # itself. An empty SHA makes the gate call fail, so `rust` runs.
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+        # The base tree carries the trusted gate and classifier. While the gate
+        # itself is being rolled out the base does not have it yet: the fallback
+        # below then applies the same judgement from this workflow definition,
+        # never from a file in the pull request's tree, and stops being executed
+        # once the base carries the gate.
+        run: |
+          set -euo pipefail
+          if [ -f tooling/ci/docs-only-gate.sh ]; then
+            result="$(bash tooling/ci/docs-only-gate.sh "$BASE_SHA" "$HEAD_SHA")"
+          else
+            result="$(
+              bash <<'FALLBACK'
+              # >>> docs-only fallback
+              set -euo pipefail
+              # A fork pull request's head commit is not in the base clone;
+              # fetch it by SHA, and run every lane if it is still absent.
+              if git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+                :
+              elif command -v git >/dev/null 2>&1; then
+                git fetch --quiet --no-tags origin "$HEAD_SHA" >/dev/null 2>&1 || true
+                if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+                  printf 'false\n'
+                  exit 0
+                fi
+              fi
+              base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+              [ -n "$base" ]
+              paths=$(mktemp)
+              trap 'rm -f "$paths"' EXIT
+              git diff --name-only --no-renames -z "$base" "$HEAD_SHA" >"$paths"
+              docs_only=true
+              count=0
+              while IFS= read -r -d '' path; do
+                count=$((count + 1))
+                case "$path" in
+                  .agents/*.md | LICENSE | NOTICE) ;;
+                  */.gitkeep)
+                    case "$path" in
+                      .agents/*) ;;
+                      *) docs_only=false ;;
+                    esac
+                    ;;
+                  *)
+                    # A README is documentation only at the repository root. A
+                    # case pattern's `*` matches `/`, so `README*.md` alone would
+                    # also accept README-fixtures/input.md; test the slash first.
+                    [[ "$path" != */* && "$path" == README*.md ]] || docs_only=false
+                    ;;
+                esac
+              done <"$paths"
+              [ "$count" -gt 0 ] || docs_only=false
+              printf '%s\n' "$docs_only"
+              # <<< docs-only fallback
+          FALLBACK
+            )"
+          fi
+          printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
+  # The three lanes below — `lint`, `tests` and `nshm` — are independent: none
+  # needs another, so a code change starts all of them at once, and `corpus`
+  # starts in parallel with every one of them. `lint` and `tests` each own a
+  # Rust cache namespace; see the cache steps for why they cannot share one.
+  lint:
+    needs: docs-only
+    # A prerequisite that fails or is skipped must still let the lane run;
+    # `!cancelled()` sees to that and gives way only to a cancelled run, and the
+    # `result` guard keeps a failed detector from turning into a skip.
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # RUSTFLAGS belongs to this lane's own cache key: rust-cache hashes the
+    # RUST* environment into it. The two lanes carry the same value because they
+    # compile the same crates, not because they share an entry — each lane names
+    # its own. Job-level RUSTFLAGS currently replaces any future config-file
+    # rustflags, so such flags must be added here too. Build scripts link even
+    # under check/clippy, so both lanes install mold.
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The SemVer checker reads the baseline `v*` tag, so the clone needs
+          # the tags and the history behind them.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      # Installs mold and its `ld.mold` name into PATH from the release the
+      # action's pin selects. Must precede rust-cache: the cache step records the
+      # toolchain environment.
+      - name: Install mold
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: mold
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Each lane runs on its own runner and owns its own cache entry. In the
+          # pinned d1527c8f `src/config.ts`, a non-empty `shared-key` replaces the
+          # default job-based key outright — nothing appends the job id to it —
+          # so the string below is this lane's complete namespace, and it is the
+          # distinct prefix (`lint-` versus `tests-`) that isolates the lanes.
+          shared-key: lint-${{ hashFiles('Cargo.lock') }}
+          # Both lanes type-check all five workspace crates; without this only
+          # dependent crates are cached and those artefacts are rebuilt every run.
+          cache-workspace-crates: true
+          # Only main writes: a pull request's cache lands under refs/pull/<N>/merge,
+          # which no other pull request can read, and every write evicts main's
+          # entry for this lane from the repository's 10 GB budget.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # A red main run still holds the artefacts it compiled before the failure;
+          # without this the entry freezes at an old Cargo.lock and every run recompiles.
+          cache-on-failure: true
+      - run: cargo fmt --all -- --check
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+      # Static manifest rules only: the API diff builds rustdoc JSON for the
+      # current and the baseline tree of every published crate, costs minutes
+      # per crate on a cold cache, and is non-blocking off a release tag. It
+      # blocks in the release workflow before the tag exists.
+      - name: SemVer policy check
+        run: node tooling/semver/check.mjs --static
+      # The published `agents-hub` default build is core-only: no driver SDK may
+      # resolve unless its feature is explicitly enabled.
+      - name: Core-only dependency gate
+        run: |
+          set -euo pipefail
+          cargo check --locked -p agents-hub --no-default-features --all-targets
+          tree="$(cargo tree --locked -p agents-hub --no-default-features -e normal)"
+          status=0
+          matches="$(grep -E 'agent-client-protocol|tokio-util|claude-codes|codex-codes|deepseek-harness-sdk' <<<"$tree")" || status=$?
+          if [ "$status" -gt 1 ]; then
+            echo "::error::failed to inspect the core-only agents-hub dependency tree"
+            exit 1
+          fi
+          if [ "$status" -eq 0 ]; then
+            printf '%s\n' "$matches"
+            echo "::error::core-only agents-hub resolved a driver SDK dependency"
+            exit 1
+          fi
+      # Driver tests need their features, but enabling every feature at once would also
+      # `agents-hub-loopback/real-binaries` and `agents-hub-conformance/tier2`,
+      # which need real harness binaries on the runner. The explicit groups keep
+      # those suites compiled out.
+      - run: cargo clippy --locked --workspace --all-targets --features agents-hub/all-drivers,agents-hub-nshm/fixture -- -D warnings
+
+  tests:
+    needs: docs-only
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # Every event runs the selected binaries as two disjoint nextest partitions
+    # in parallel; both legs build the same selection. Pull requests and merge
+    # queue entries use affected-package selection, while main and schedule use
+    # the full workspace. The leg name is also the artifact suffix.
+    strategy:
+      # A failing partition must not cancel its sibling: a red run should show
+      # both halves, and the aggregate consumes the matrix job's result.
+      fail-fast: false
+      matrix:
+        leg: [shard-1, shard-2]
+    # Same RUSTFLAGS value as `lint`, which compiles the same crates; each lane's
+    # own cache key hashes it. See the cache comment there.
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+      # Tests keep symbol names but omit object-level debug data; CI failures
+      # and nextest reports do not need a debuggable test binary.
+      # Job-local so local builds and the separate lint cache are unchanged.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_TEST_INCREMENTAL: "false"
+      CI_TEST_TIMEOUT_SECONDS: "600"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Check out the base first; the preparation step creates the exact
+          # synthetic merge commit that both the selector and tests will use.
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.sha }}
+          # The affected-package classifier needs the merge base of the head
+          # and the base, and the base commit itself must carry its own copy of
+          # tooling/ci/affected.mjs. Main and schedule pay for the deeper clone
+          # to keep one checkout shape.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install mold
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: mold
+      # Before the cache step: the checkout above sits on the base commit, and
+      # hashFiles must hash the synthetic merge tree this run actually compiles.
+      - name: Prepare merge tree
+        id: prepare-merge
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "$PR_HEAD_SHA"
+          tree=$(git merge-tree --write-tree "$BASE_SHA" "$PR_HEAD_SHA")
+          commit=$(printf 'CI synthetic merge\n' | git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree "$tree" -p "$BASE_SHA" -p "$PR_HEAD_SHA")
+          git checkout --detach "$commit"
+          printf 'sha=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+          echo "Prepared synthetic merge $commit"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # This lane's own namespace under the `tests-` prefix; see the `lint`
+          # cache step for how `shared-key` replaces the job-based key. A warm
+          # run restores external-dependency test artifacts; workspace crates
+          # are rebuilt from the checked-out tree. Only main saves this entry,
+          # after nextest has built the full workspace. It runs after the
+          # synthetic merge commit is checked out, so hashFiles sees the
+          # compiled tree.
+          shared-key: tests-profile0-${{ hashFiles('Cargo.lock') }}
+          cache-workspace-crates: false
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.leg == 'shard-2' }}
+          cache-on-failure: true
+      # The supervisor's deadline diagnostics attach gdb to every cargo/test
+      # process to name the blocked thread; without it a timeout reports no
+      # stack. Tests also invoke /bin/zsh, which the Ubuntu runner lacks, so zsh
+      # keeps shell classification identical to dev hosts. Installed after the
+      # cache restore so it cannot perturb the key.
+      - name: Install gdb and zsh
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gdb zsh
+      # Installed after the cache restore so nothing it adds can influence a
+      # cache key. The pin has to satisfy .config/nextest.toml's required
+      # version, which the runner enforces.
+      - name: Install nextest
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: nextest@0.9.152
+      # The classifier is read from the BASE commit, which is still main's copy
+      # while this gate is being rolled out, and only ever narrows a pull
+      # request or merge-queue run. HEAD_SHA is the synthetic merge commit the
+      # checkout tests, not the raw pull-request head, so the diff describes the
+      # tree that actually runs; a missing merge commit makes merge-base fail
+      # and fall back to --workspace.
+      - name: Select affected packages
+        id: affected
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ steps.prepare-merge.outputs.sha }}
+        run: |
+          set -uo pipefail
+          selection=--workspace
+          work=$(mktemp -d) || exit 1
+          trap 'rm -rf "$work"' EXIT
+          if git show "${BASE_SHA}:tooling/ci/affected.mjs" >"$work/affected.mjs" 2>/dev/null; then
+            if output=$(node "$work/affected.mjs" "$BASE_SHA" "$HEAD_SHA"); then
+              if [[ "$output" =~ ^--workspace$ ]] ||
+                [[ "$output" =~ ^-p\ [A-Za-z0-9_-]{1,64}(\ -p\ [A-Za-z0-9_-]{1,64})*$ ]]; then
+                selection=$output
+              fi
+            fi
+          else
+            echo "affected: the base commit carries no tooling/ci/affected.mjs; running the full workspace"
+          fi
+          printf 'args=%s\n' "$selection" >> "$GITHUB_OUTPUT"
+      # Build the selected binaries under the compile budget before nextest's
+      # process-per-test execution, so a cold compile cannot consume its wall.
+      # Features follow the selection; enabling every feature at once would also
+      # enable loopback's real-binaries and conformance's tier2 suites.
+      - name: Build workspace tests
+        id: build-tests
+        env:
+          AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
+        run: |
+          set -euo pipefail
+          args=--workspace
+          if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
+          read -r -a cargo_args <<< "$args"
+          groups=()
+          case " $args " in
+            *" --workspace "* | *" -p agents-hub "*) groups+=(agents-hub/all-drivers) ;;
+          esac
+          case " $args " in
+            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/fixture) ;;
+          esac
+          features=()
+          if (( ${#groups[@]} )); then features=(--features "$(IFS=,; echo "${groups[*]}")"); fi
+          bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" "${features[@]}" --profile ci --no-run
+      # Process-per-test: a hung test is killed by the ci profile's 360s bound
+      # instead of the supervisor ending the whole lane. Nextest also stops
+      # after a failure by default, which is why the profile disables fail-fast.
+      # Each leg executes one disjoint `slice:` half of the same selection, so
+      # the two runs together cover what the single leg used to run.
+      - name: Workspace tests
+        env:
+          AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
+          LEG: ${{ matrix.leg }}
+        run: |
+          set -euo pipefail
+          # Step output is data, never interpolated into this script.
+          args=--workspace
+          if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
+          read -r -a cargo_args <<< "$args"
+          groups=()
+          case " $args " in
+            *" --workspace "* | *" -p agents-hub "*) groups+=(agents-hub/all-drivers) ;;
+          esac
+          case " $args " in
+            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/fixture) ;;
+          esac
+          features=()
+          if (( ${#groups[@]} )); then features=(--features "$(IFS=,; echo "${groups[*]}")"); fi
+          # The leg name is the half of the two-way partition it executes. A
+          # selection small enough to land entirely in one slice leaves the
+          # other empty. Build and selection errors fail their own steps; the
+          # first leg keeps --no-tests=fail so a broken selection turns red.
+          case "$LEG" in
+            shard-1) partition=1/2; empty=--no-tests=fail ;;
+            shard-2) partition=2/2; empty=--no-tests=pass ;;
+            *) echo "::error::unexpected test leg $LEG"; exit 1 ;;
+          esac
+          run_args=(--profile ci --no-fail-fast "$empty" --partition "slice:$partition")
+          bash tooling/ci/test-supervisor.sh cargo nextest run --locked "${cargo_args[@]}" "${features[@]}" "${run_args[@]}"
+      # nextest cannot run doctests; this keeps the selected packages' doctests
+      # in the lane. It runs after a nextest failure (a red test must still show
+      # doctest results). The build step's default success condition already
+      # covers setup and selection.
+      - name: Doctests
+        if: always() && !cancelled() && steps.build-tests.outcome == 'success' && matrix.leg == 'shard-1' && (github.event_name != 'pull_request' && github.event_name != 'merge_group' || steps.affected.outcome == 'success')
+        env:
+          AFFECTED_ARGS: ${{ steps.affected.outputs.args }}
+          CI_TEST_DIAGNOSTICS_DIR: ${{ runner.temp }}/agents-hub-test-diagnostics-doctests
+        run: |
+          set -euo pipefail
+          args=--workspace
+          if [ -n "${AFFECTED_ARGS:-}" ]; then args=$AFFECTED_ARGS; fi
+          read -r -a cargo_args <<< "$args"
+          groups=()
+          case " $args " in
+            *" --workspace "* | *" -p agents-hub "*) groups+=(agents-hub/all-drivers) ;;
+          esac
+          case " $args " in
+            *" --workspace "* | *" -p agents-hub-nshm "*) groups+=(agents-hub-nshm/fixture) ;;
+          esac
+          features=()
+          if (( ${#groups[@]} )); then features=(--features "$(IFS=,; echo "${groups[*]}")"); fi
+          bash tooling/ci/test-supervisor.sh cargo test --locked --doc "${cargo_args[@]}" "${features[@]}"
+
+      # Runs after a failure or cancellation, when the supervisor's diagnostics
+      # directory holds the useful evidence. `runner.temp` is RUNNER_TEMP, the
+      # base of the supervisor's default ${RUNNER_TEMP:-/tmp}/agents-hub-test-diagnostics.
+      - name: Upload test diagnostics
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Artifacts are immutable per run and named per uploader, so a re-run
+          # and each matrix leg need their own name.
+          name: test-diagnostics-${{ github.run_attempt }}-${{ matrix.leg }}
+          path: |
+            ${{ runner.temp }}/agents-hub-test-diagnostics
+            ${{ runner.temp }}/agents-hub-test-diagnostics-doctests
+          retention-days: 7
+      # Per-test timings, also from a red run.
+      - name: Upload nextest report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # Each leg writes the same path; the leg name keeps the two reports
+          # apart, and the run attempt apart from a re-run.
+          name: nextest-junit-${{ github.run_attempt }}-${{ matrix.leg }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+          retention-days: 7
+
+  # The Native Shell consumer proof. `nsh check` compiles the nshm into the app and type-checks
+  # the fixture's TSX against the declarations it generates; `nsh test` runs the lifecycle on the
+  # headless engine. No window, device, network or provider is involved. The CLI release is one of
+  # the machine-owned versions this workflow decides.
+  nshm:
+    needs: docs-only
+    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One leg per command, on every event. Both commands build the same nshm
+    # into the fixture's own target directory, so a single lane paid that
+    # compile twice in sequence; the two legs compile once each in parallel.
+    # A failing leg must not cancel its sibling: a red run should show both
+    # results, and the aggregate consumes the matrix job's result.
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [check, test]
+    env:
+      # Incremental artefacts bloat the restored/saved target directory without
+      # speeding a fresh runner's single compile up; CI wants whole-crate reuse.
+      CARGO_INCREMENTAL: "0"
+      NSH_VERSION: "v0.10.0"
+      # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
+      # `nsh-linux-x86_64.tar.gz.sha256` asset next to it. The downloaded bytes
+      # must match this file before anything is extracted, so a re-tagged or
+      # altered release fails the lane instead of running.
+      NSH_ARCHIVE_SHA256: "e3cf02629ba3efc781f76a60a29b7a85d89c5fba700dc868f346136f987e7f01"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      # `nsh` builds the nshm with this runner's Rust, so a stable upgrade must
+      # change the build cache key; otherwise an exact hit would keep serving the
+      # previous toolchain's artefacts for as long as the archive pin holds.
+      # Both halves of `rustc -vV` go in: the release names the compiler, the
+      # commit hash distinguishes builds that share a release string.
+      - name: Record the Rust compiler identity
+        run: |
+          set -euo pipefail
+          identity="$(rustc -vV | sed -n 's/^release: //p; s/^commit-hash: //p' | paste -sd-)"
+          printf 'NSH_RUSTC=%s\n' "$identity" >> "$GITHUB_ENV"
+          printf 'rustc identity %s\n' "$identity"
+      # The archive comes from the release tag URL and is matched against the
+      # digest above before extraction: no unpinned remote code runs here.
+      - name: Install Native Shell CLI
+        run: |
+          set -euo pipefail
+          asset=nsh-linux-x86_64.tar.gz
+          archive="$RUNNER_TEMP/$asset"
+          curl -fsSL --retry 3 --retry-all-errors \
+            "https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset" -o "$archive"
+          printf '%s  %s\n' "$NSH_ARCHIVE_SHA256" "$archive" | sha256sum -c -
+          # The CLI finds its runtimes next to bin/nsh, so the tree stays whole.
+          install -d "$HOME/.nsh"
+          tar -xzf "$archive" -C "$HOME/.nsh" --strip-components=1
+          printf '%s\n' "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          # The digest proves the bytes, not the version they carry.
+          version=$("$HOME/.nsh/bin/nsh" --version)
+          printf 'installed %s\n' "$version"
+          read -r _ actual _ <<< "$version"
+          [ "$actual" = "${NSH_VERSION#v}" ] ||
+            { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
+      # A path dependency is never a shared build: `nsh check`/`nsh test` build the
+      # fixture's workspace into `fixtures/agents-hub-consumer/target` (CI runners
+      # land at fixtures/agents-hub-consumer/target/debug/nsh-app-agents-hub-nshm-*),
+      # so that directory — not `~/.nsh/builds`, which only registry and nightly
+      # nshms use — is where the minutes go. The target directory and `~/.cache/nsh`
+      # stay mode-keyed; Cargo registry/git use one mode-less entry because both
+      # commands resolve the same locked dependencies. The
+      # build key binds the mode (the two legs only ever restore their own command's
+      # entry), the bytes this job proved (version and archive digest), the Rust
+      # compiler that will build the nshm, the fixture's manifest and lock, and the
+      # workspace lock — never Rust sources, which Cargo fingerprints itself. A
+      # lock-only change still finds the previous entry through the prefix restore
+      # below, which stops before that last segment.
+      - name: Restore Native Shell Cargo cache
+        id: nsh-cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
+      - name: Restore Native Shell build cache
+        id: nsh-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            fixtures/agents-hub-consumer/target
+            ~/.cache/nsh
+          key: ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('fixtures/agents-hub-consumer/nsh.json', 'fixtures/agents-hub-consumer/nsh.lock', 'Cargo.lock') }}
+          # The prefix ends after the same mode, version, digest and compiler
+          # segments the primary key carries, so the `test` leg can never restore
+          # what `check` saved, and a stable upgrade still starts cold rather
+          # than restoring artefacts another compiler produced. Only the
+          # manifest/lock segment may differ.
+          restore-keys: |
+            ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
+      # Each leg executes only the command it is named for. On a fresh runner
+      # `nsh test` initializes the target workspace first, so the `test` leg runs
+      # one test that initializes it, then builds the `required-features` latency
+      # helper into `fixtures/agents-hub-consumer/target/debug/` (plus the legacy
+      # `.nsh/rust/target/debug/` fallback when present) where the harness finds
+      # it as a sibling of the host binary, then runs the full suite including
+      # latency.
+      - name: Run the consumer fixture
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          cd fixtures/agents-hub-consumer
+          case "$MODE" in
+            check) nsh check ;;
+            test)
+              nsh test agents-hub.test.tsx
+              cd ../..
+              cargo build --locked -p agents-hub-nshm --features fixture --bin nshm-latency-fixture
+              mkdir -p fixtures/agents-hub-consumer/target/debug
+              install -m 755 target/debug/nshm-latency-fixture \
+                fixtures/agents-hub-consumer/target/debug/nshm-latency-fixture
+              printf 'nshm helper installed: %s\n' \
+                "$PWD/fixtures/agents-hub-consumer/target/debug/nshm-latency-fixture"
+              if [ -d fixtures/agents-hub-consumer/.nsh/rust/target/debug ]; then
+                install -m 755 target/debug/nshm-latency-fixture \
+                  fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture
+                printf 'nshm helper installed: %s\n' \
+                  "$PWD/fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture"
+              fi
+              runners=()
+              while IFS= read -r -d '' runner; do
+                runners+=("$runner")
+              done < <(find fixtures/agents-hub-consumer -type f \
+                -name 'nsh-app-agents-hub-nshm-*' -perm -100 -print0)
+              printf 'nshm runners found: %d\n' "${#runners[@]}"
+              for runner in "${runners[@]}"; do
+                runner_dir=$(dirname "$runner")
+                install -m 755 target/debug/nshm-latency-fixture "$runner_dir/nshm-latency-fixture"
+                printf 'nshm runner: %s\n' "$runner"
+                printf 'nshm helper installed: %s\n' "$runner_dir/nshm-latency-fixture"
+              done
+              cd fixtures/agents-hub-consumer
+              nsh test
+              ;;
+            *) echo "::error::unexpected nshm mode $MODE"; exit 1 ;;
+          esac
+      # Only main writes, and only over a restore miss: a pull-request entry is
+      # unreachable from other pull requests and would evict main's.
+      - name: Save Native Shell build cache
+        # A failed consumer step skips the save by the default `success()` condition.
+        if: github.ref == 'refs/heads/main' && steps.nsh-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            fixtures/agents-hub-consumer/target
+            ~/.cache/nsh
+          key: ${{ steps.nsh-cache.outputs.cache-primary-key }}
+      - name: Save Native Shell Cargo cache
+        # A failed consumer step skips the save by the default `success()` condition.
+        # Both legs share the mode-less key, so only the check leg saves it.
+        if: github.ref == 'refs/heads/main' && matrix.mode == 'check' && steps.nsh-cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.nsh-cargo-cache.outputs.cache-primary-key }}
+
+  # Runs on every pull request, merge group, main push and schedule, pure
+  # documentation included: this job lints the Markdown that the `docs-only`
+  # gate would otherwise skip, and the tooling tests the narrow allowlist.
+  corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          # The install line below is the only thing that decides the CLI version.
+          package-manager-cache: false
+      - name: Install corpus CLI
+        run: npm install --global @mstar-harness/cli@6.0.0-rc.2
+      - name: Lint specs corpus
+        run: mstar-harness lint .agents/specs --type specs
+      - name: Lint ADR corpus
+        run: mstar-harness lint .agents/adr --type adr
+      - name: Test tooling
+        run: node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/semver/check.test.mjs
+      - name: Test the test supervisor
+        run: bash tooling/ci/test-supervisor.test.sh
+      - name: Upload supervisor fixture diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: supervisor-fixtures-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/test-supervisor.*
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The required check keeps its name while the work moved into the lanes above.
+  # `always()` makes it run after a failed or skipped lane instead of being
+  # skipped along with it, which is the whole point of an aggregate.
+  rust:
+    needs: [docs-only, lint, tests, nshm, corpus]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every lane
+        env:
+          DOCS_ONLY_RESULT: ${{ needs.docs-only.result }}
+          DOCS_ONLY: ${{ needs.docs-only.outputs.is-docs-only }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+          NSHM_RESULT: ${{ needs.nshm.result }}
+          CORPUS_RESULT: ${{ needs.corpus.result }}
+        run: |
+          set -uo pipefail
+          # Only the detector's own success proves the narrow documentation
+          # allowlist; a failed or skipped detector proves nothing, so the lanes
+          # must then have run and passed.
+          proven_docs_only=false
+          if [ "$DOCS_ONLY_RESULT" = success ] && [ "$DOCS_ONLY" = true ]; then
+            proven_docs_only=true
+          fi
+          failed=0
+          require_lane() {
+            lane=$1
+            result=$2
+            case "$result" in
+              success) ;;
+              skipped)
+                if [ "$proven_docs_only" = true ]; then
+                  return 0
+                fi
+                printf '::error::%s was skipped without a proven docs-only verdict\n' "$lane"
+                failed=1
+                ;;
+              *)
+                printf '::error::%s did not succeed (result: %s)\n' "$lane" "$result"
+                failed=1
+                ;;
+            esac
+          }
+          require_lane lint "$LINT_RESULT"
+          require_lane tests "$TESTS_RESULT"
+          require_lane nshm "$NSHM_RESULT"
+          # `corpus` lints documentation itself, so a docs-only verdict must
+          # never skip it; only a real success counts.
+          if [ "$CORPUS_RESULT" = success ]; then
+            :
+          else
+            printf '::error::corpus did not succeed (result: %s)\n' "$CORPUS_RESULT"
+            failed=1
+          fi
+          [ "$failed" -eq 0 ] || exit 1
+          printf 'every lane succeeded (docs-only: %s)\n' "$proven_docs_only"

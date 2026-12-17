@@ -4,8 +4,8 @@ mod fixture_server;
 use std::io::Write as _;
 use std::time::Duration;
 
+use agents_hub::DriverId;
 use agents_hub_conformance::{CheckStatus, ConformanceConfig, FixtureKind, run};
-use agents_hub_core::DriverId;
 
 #[cfg(feature = "real-binaries")]
 #[derive(Default)]
@@ -47,27 +47,37 @@ fn parse_real_args(args: &[String]) -> Option<RealArgs> {
             }
             "--timeout-ms" => {
                 index += 1;
-                parsed.timeout_ms = Some(args.get(index).and_then(|value| value.parse().ok()).unwrap_or_else(|| {
-                    eprintln!("invalid --timeout-ms");
-                    std::process::exit(2);
-                }));
+                parsed.timeout_ms = Some(
+                    args.get(index)
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or_else(|| {
+                            eprintln!("invalid --timeout-ms");
+                            std::process::exit(2);
+                        }),
+                );
             }
             "--output" => {
                 index += 1;
-                parsed.output = Some(std::path::PathBuf::from(args.get(index).cloned().unwrap_or_else(|| {
-                    eprintln!("missing value for --output");
-                    std::process::exit(2);
-                })));
+                parsed.output = Some(std::path::PathBuf::from(
+                    args.get(index).cloned().unwrap_or_else(|| {
+                        eprintln!("missing value for --output");
+                        std::process::exit(2);
+                    }),
+                ));
             }
             "--internal-tier2-child" => {
                 index += 1;
-                parsed.internal_root = Some(std::path::PathBuf::from(args.get(index).cloned().unwrap_or_else(|| {
-                    eprintln!("missing value for --internal-tier2-child");
-                    std::process::exit(2);
-                })));
+                parsed.internal_root = Some(std::path::PathBuf::from(
+                    args.get(index).cloned().unwrap_or_else(|| {
+                        eprintln!("missing value for --internal-tier2-child");
+                        std::process::exit(2);
+                    }),
+                ));
             }
             "--help" | "-h" => {
-                println!("usage: agents-hub-conformance --real --entry ID [--tier tier1|tier2] [--timeout-ms N] [--output FILE]");
+                println!(
+                    "usage: agents-hub-conformance --real --entry ID [--tier tier1|tier2] [--timeout-ms N] [--output FILE]"
+                );
                 std::process::exit(0);
             }
             other => {
@@ -79,7 +89,9 @@ fn parse_real_args(args: &[String]) -> Option<RealArgs> {
     }
     if parsed.entry.is_none() {
         eprintln!("missing value for --entry");
-        eprintln!("usage: agents-hub-conformance --real --entry ID [--tier tier1|tier2] [--timeout-ms N] [--output FILE]");
+        eprintln!(
+            "usage: agents-hub-conformance --real --entry ID [--tier tier1|tier2] [--timeout-ms N] [--output FILE]"
+        );
         std::process::exit(2);
     }
     Some(parsed)
@@ -87,9 +99,9 @@ fn parse_real_args(args: &[String]) -> Option<RealArgs> {
 
 #[cfg(feature = "real-binaries")]
 fn run_real_cli(args: RealArgs) -> ! {
-    use agents_hub_conformance::{RealConformanceRequest, run_real};
     #[cfg(feature = "tier2")]
     use agents_hub_conformance::run_real_tier2;
+    use agents_hub_conformance::{RealConformanceRequest, run_real};
     let RealArgs {
         entry,
         tier,

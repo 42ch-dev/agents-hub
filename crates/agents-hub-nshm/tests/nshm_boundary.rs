@@ -1,4 +1,4 @@
-use agents_hub_core::Refusal;
+use agents_hub::Refusal;
 use agents_hub_nshm::{AgentsHub, RefusalCode};
 use nsh_core::element::description::{ExportKind, SetDescription};
 
@@ -35,7 +35,14 @@ fn declarations_are_opaque_and_forbid_host_control() {
         );
     }
     for word in [
-        "command", "shell", "path", "exec", "spawn", "environ", "credential", "pid",
+        "command",
+        "shell",
+        "path",
+        "exec",
+        "spawn",
+        "environ",
+        "credential",
+        "pid",
     ] {
         assert!(
             !set.declarations.contains(word),
@@ -54,14 +61,23 @@ async fn probe_reports_the_verified_registry_entry_id() {
     use nsh_core::prelude::Instance;
 
     let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions { cwd: Some(root.path().display().to_string()) }))
-        .await
-        .expect("open hub");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
     let instance = Instance::new(hub);
-    let view = AgentsHub::discover(instance.clone()).await.expect("discover");
-    let fixture = view.runtimes.into_iter().find(|runtime| runtime.entry == "fixture-scripted")
+    let view = AgentsHub::discover(instance.clone())
+        .await
+        .expect("discover");
+    let fixture = view
+        .runtimes
+        .into_iter()
+        .find(|runtime| runtime.entry == "fixture-scripted")
         .expect("scripted runtime");
-    let probed = AgentsHub::probe(instance.clone(), fixture.clone()).await.expect("probe");
+    let probed = AgentsHub::probe(instance.clone(), fixture.clone())
+        .await
+        .expect("probe");
     assert_eq!(probed.runtime.handle, fixture.handle);
     assert_eq!(probed.runtime.entry, "fixture-scripted");
     AgentsHub::close(instance).await.expect("close hub");
@@ -70,7 +86,7 @@ async fn probe_reports_the_verified_registry_entry_id() {
 #[cfg(feature = "fixture")]
 #[tokio::test]
 async fn discover_adaptations_cover_manifest_entries_and_fixture() {
-    use agents_hub_core::discovery::Discovery;
+    use agents_hub::discovery::Discovery;
     use agents_hub_nshm::OpenOptions;
     use nsh_core::prelude::Instance;
 
@@ -109,18 +125,29 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
         .map(|row| (row.spelling.clone(), row.entry.clone()))
         .collect();
     assert_eq!(observed, expected);
-    assert!(view
-        .spellings
-        .iter()
-        .any(|row| row.spelling == "claude-code" && row.entry == "claude"));
+    assert!(
+        view.spellings
+            .iter()
+            .any(|row| row.spelling == "claude-code" && row.entry == "claude")
+    );
     AgentsHub::close(instance).await.expect("close hub");
 }
 
 #[test]
 fn discovery_view_documents_detection_only_spellings() {
     let declarations = declarations().declarations;
-    for field in ["detected: (string)[]", "notInstalled: (string)[]", "probeFailed: (string)[]", "untrusted: (string)[]", "adaptations: (AdaptationView)[]", "spellings: (SpellingView)[]"] {
-        assert!(declarations.contains(field), "missing discovery field {field}:\n{declarations}");
+    for field in [
+        "detected: (string)[]",
+        "notInstalled: (string)[]",
+        "probeFailed: (string)[]",
+        "untrusted: (string)[]",
+        "adaptations: (AdaptationView)[]",
+        "spellings: (SpellingView)[]",
+    ] {
+        assert!(
+            declarations.contains(field),
+            "missing discovery field {field}:\n{declarations}"
+        );
     }
 }
 
@@ -186,7 +213,10 @@ fn refusal_conversion_preserves_code_and_detail() {
     let nsh_core::element::JsError::Fields(fields) = error else {
         panic!("refusal conversion must attach fields");
     };
-    assert_eq!(fields.field("code"), Some(&serde_json::json!("INVALID_INPUT")));
+    assert_eq!(
+        fields.field("code"),
+        Some(&serde_json::json!("INVALID_INPUT"))
+    );
 }
 
 struct JsonTestHost {
@@ -341,9 +371,7 @@ impl nsh_core::element::JsHost for JsonTestHost {
             .get(value.0[0] as usize)
             .cloned()
             .expect("field value");
-        let target = values
-            .get_mut(obj.0[0] as usize)
-            .expect("object slot");
+        let target = values.get_mut(obj.0[0] as usize).expect("object slot");
         let Some(map) = target.as_object_mut() else {
             panic!("set_field on a non-object");
         };
@@ -403,7 +431,10 @@ fn model_catalog_view_serializes_without_host_details() {
     };
     let json = to_json(&view);
     assert_eq!(json["providers"][0]["id"], "fixture");
-    assert_eq!(json["providers"][0]["models"][0]["modelId"], "fixture-model");
+    assert_eq!(
+        json["providers"][0]["models"][0]["modelId"],
+        "fixture-model"
+    );
     assert_eq!(json["providers"][0]["models"][0]["api"], "fixture");
     assert_eq!(
         json["providers"][0]["models"][0]["baseUrl"],
@@ -430,7 +461,7 @@ fn model_catalog_view_serializes_without_host_details() {
 
 #[test]
 fn model_catalog_conversion_filters_unsafe_values() {
-    use agents_hub_core::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo};
+    use agents_hub::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo};
     use agents_hub_nshm::{ModelCatalogView, ModelView};
 
     const KEY_48: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV";

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
+publish = false
 
 [features]
 real-binaries = []
@@ -20,8 +20,6 @@ path = "tests/support/omp_loopback_wrapper.rs"
 required-features = ["real-binaries"]
 
 [dev-dependencies]
-agents-hub-acp = { path = "../agents-hub-acp" }
-agents-hub-core = { path = "../agents-hub-core" }
-agents-hub-native = { path = "../agents-hub-native", features = ["dsh", "fixture", "omp-rpc"] }
+agents-hub = { path = "../agents-hub", features = ["acp", "dsh", "omp-rpc"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

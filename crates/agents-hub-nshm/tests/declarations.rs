@@ -1,4 +1,4 @@
-use agents_hub_core::Refusal;
+use agents_hub::Refusal;
 use nsh_core::element::description::{ExportKind, SetDescription};
 
 fn declarations() -> SetDescription {
@@ -73,7 +73,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    for interface in ["SpellingView", "ModelCatalogView", "ProviderView", "ModelView"] {
+    for interface in [
+        "SpellingView",
+        "ModelCatalogView",
+        "ProviderView",
+        "ModelView",
+    ] {
         assert!(
             dts.contains(&format!("export interface {interface} {{")),
             "missing interface {interface}:\n{dts}"
@@ -91,10 +96,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "api?: string | null;",
         "baseUrl?: string | null;",
     ] {
-        assert!(
-            dts.contains(field),
-            "missing catalog field {field}:\n{dts}"
-        );
+        assert!(dts.contains(field), "missing catalog field {field}:\n{dts}");
     }
 }
 

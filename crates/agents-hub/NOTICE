@@ -1,0 +1,15 @@
+agents-hub — Copyright 2026 42ch.dev
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+## Extraction records
+
+Each extraction pull request appends one block per upstream record below before merge, with exactly one `path` per record:
+
+repository: <upstream repository>
+commit: <exact commit hash>
+path: <original path in the upstream repository>
+copyright: <upstream copyright wording>
+destination: <path in this repository>  # modified files only
+
+No upstream extraction records have been added yet.

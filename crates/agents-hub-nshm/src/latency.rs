@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use agents_hub_core::{Refusal, Refused};
+use agents_hub::{Refusal, Refused};
 use nsh_core::element::JsObject;
 
 #[derive(Debug, Clone, Copy, JsObject)]
@@ -127,20 +127,18 @@ impl LatencyState {
     }
 
     pub fn cancel_started(&self) {
-        if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
-            if active.finished.is_none()
-                && !active
-                    .measurement
-                    .produced
-                    .lock()
-                    .expect("production clock poisoned")
-                    .is_empty()
-            {
-                if active.cancel_started.is_none() {
-                    let now = Instant::now();
-                    active.cancel_started = Some(now);
-                }
-            }
+        if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut()
+            && active.finished.is_none()
+            && !active
+                .measurement
+                .produced
+                .lock()
+                .expect("production clock poisoned")
+                .is_empty()
+            && active.cancel_started.is_none()
+        {
+            let now = Instant::now();
+            active.cancel_started = Some(now);
         }
     }
 
@@ -149,12 +147,12 @@ impl LatencyState {
     }
 
     fn cancel_acknowledged_at(&self, acknowledged: Instant) {
-        if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
-            if active.cancel_ack_ns.is_none() {
-                active.cancel_ack_ns = active
-                    .cancel_started
-                    .map(|started| elapsed_ns(started, acknowledged));
-            }
+        if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut()
+            && active.cancel_ack_ns.is_none()
+        {
+            active.cancel_ack_ns = active
+                .cancel_started
+                .map(|started| elapsed_ns(started, acknowledged));
         }
     }
 

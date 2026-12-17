@@ -9,8 +9,8 @@ const RUN_ID = crypto.randomUUID();
 
 type LatencyReport = {
   frames: { seq: number; boundaryNs: number; jsAckNs: number }[];
-  cancelNs: number | null;
-  finalPostAfterDriverCompletion: boolean | null;
+  cancelNs?: number | null;
+  finalPostAfterDriverCompletion?: boolean | null;
 };
 
 type Sample = { ns: number[] };
@@ -90,7 +90,7 @@ test("real process driver stream/cancel latency", async () => {
     emit("boundary", index, FRAMES, boundary);
     emit("js_ack", index, FRAMES, jsAck);
     const lastFrame = report.frames[report.frames.length - 1];
-    const postOrder = report.finalPostAfterDriverCompletion === null
+    const postOrder = report.finalPostAfterDriverCompletion == null
       ? "unknown"
       : report.finalPostAfterDriverCompletion ? "after" : "before";
     if (postOrder === "before") lastFrameOrder.before += 1;
@@ -106,11 +106,15 @@ test("real process driver stream/cancel latency", async () => {
   for (let index = 1; index <= SAMPLES; index += 1) {
     const { outcome, report } = await measuredTurn(session, JSON.stringify({ hang: true }), true);
     expect(outcome.stop.reason).toBe("cancelled");
+    expect(report.cancelNs).toBeDefined();
     expect(report.cancelNs).not.toBeNull();
     const delayed = await measuredTurn(session, JSON.stringify({ hang: true, cancel_delay_ms: 50 }), true);
     expect(delayed.outcome.stop.reason).toBe("cancelled");
+    expect(delayed.report.cancelNs).toBeDefined();
     expect(delayed.report.cancelNs).not.toBeNull();
     expect(delayed.report.cancelNs!).toBeGreaterThanOrEqual(50_000_000);
+    expect(report.cancelNs).toBeDefined();
+    expect(report.cancelNs).not.toBeNull();
     cancel.push({ ns: [report.cancelNs!] });
     emit("cancel", index, 0, [report.cancelNs!]);
 

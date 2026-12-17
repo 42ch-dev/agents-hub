@@ -2,17 +2,23 @@ use std::fmt;
 
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropError, TsTypes};
 
-pub(crate) struct PolicyCallback<A, R>(nsh_core::element::Callback<A, R>);
+pub struct PolicyCallback<A, R>(nsh_core::element::Callback<A, R>);
 
 impl<A, R> Clone for PolicyCallback<A, R> {
-    fn clone(&self) -> Self { Self(self.0.clone()) }
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
 }
 
 impl<A, R> fmt::Debug for PolicyCallback<A, R> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("PolicyCallback") }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PolicyCallback")
+    }
 }
 
-impl<A: nsh_core::element::CallbackArgs + 'static, R: nsh_core::element::CallbackRet + 'static> JsValue for PolicyCallback<A, R> {
+impl<A: nsh_core::element::CallbackArgs + 'static, R: nsh_core::element::CallbackRet + 'static>
+    JsValue for PolicyCallback<A, R>
+{
     fn ts_type(types: &mut TsTypes) -> String {
         <nsh_core::element::Callback<A, R> as nsh_core::element::Arg>::ts_type(types)
     }
@@ -25,5 +31,8 @@ impl<A: nsh_core::element::CallbackArgs + 'static, R: nsh_core::element::Callbac
 }
 
 impl<A, R> PolicyCallback<A, R> {
-    pub(crate) fn into_callback(self) -> nsh_core::element::Callback<A, R> { self.0 }
+    #[cfg(feature = "fixture")]
+    pub(crate) fn into_callback(self) -> nsh_core::element::Callback<A, R> {
+        self.0
+    }
 }

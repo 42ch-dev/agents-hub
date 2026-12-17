@@ -39,11 +39,11 @@ fn parse_args(args: &[String]) -> FixtureArgs {
 }
 
 fn send(writer: &Writer, value: &Value) {
-    if let Ok(mut output) = writer.lock() {
-        if serde_json::to_writer(&mut *output, value).is_ok() {
-            let _ = output.write_all(b"\n");
-            let _ = output.flush();
-        }
+    if let Ok(mut output) = writer.lock()
+        && serde_json::to_writer(&mut *output, value).is_ok()
+    {
+        let _ = output.write_all(b"\n");
+        let _ = output.flush();
     }
 }
 
@@ -562,7 +562,10 @@ fn jsonrpc_respond(out: &mut impl Write, id: &Value, result: Value) {
 }
 
 fn jsonrpc_notify(out: &mut impl Write, method: &str, params: Value) {
-    write_json_line(out, &json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    write_json_line(
+        out,
+        &json!({"jsonrpc": "2.0", "method": method, "params": params}),
+    );
 }
 
 fn dsh_receipt(attempt_id: &str, launch_ns: i128, extra_ns: i128) -> Value {
@@ -624,15 +627,15 @@ fn run_dsh_probe_loop() {
         let Ok(line) = line else {
             break;
         };
-        if let Ok(request) = serde_json::from_str::<Value>(&line) {
-            if request.get("method").and_then(Value::as_str) == Some("initialize") {
-                let id = request.get("id").cloned().unwrap_or(Value::Null);
-                jsonrpc_respond(
-                    &mut out,
-                    &id,
-                    json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}}),
-                );
-            }
+        if let Ok(request) = serde_json::from_str::<Value>(&line)
+            && request.get("method").and_then(Value::as_str) == Some("initialize")
+        {
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            jsonrpc_respond(
+                &mut out,
+                &id,
+                json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}}),
+            );
         }
     }
 }
@@ -767,29 +770,28 @@ fn parse_omp_consent(args: &[String], cwd: &Path) -> OmpConsent {
     let mut model_id = "synthetic-model".to_owned();
     let mut api = "openai-completions".to_owned();
     let mut base_url = "http://127.0.0.1:43117/v1".to_owned();
-    if let Some(position) = args.iter().position(|arg| arg == "--model") {
-        if let Some(value) = args.get(position + 1) {
-            if let Some((head, tail)) = value.split_once('/') {
-                provider = head.to_owned();
-                model_id = tail.to_owned();
-            }
-        }
+    if let Some(position) = args.iter().position(|arg| arg == "--model")
+        && let Some(value) = args.get(position + 1)
+        && let Some((head, tail)) = value.split_once('/')
+    {
+        provider = head.to_owned();
+        model_id = tail.to_owned();
     }
     if let Ok(overlay) = fs::read_to_string(cwd.join("overlay.yml")) {
         for line in overlay.lines() {
             let trimmed = line.trim_start();
-            if let Some(rest) = trimmed.strip_prefix("api: ") {
-                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
-                    api = value;
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("baseUrl: ") {
-                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
-                    base_url = value;
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("model: ") {
-                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
-                    model_id = value;
-                }
+            if let Some(rest) = trimmed.strip_prefix("api: ")
+                && let Ok(value) = serde_json::from_str::<String>(rest.trim())
+            {
+                api = value;
+            } else if let Some(rest) = trimmed.strip_prefix("baseUrl: ")
+                && let Ok(value) = serde_json::from_str::<String>(rest.trim())
+            {
+                base_url = value;
+            } else if let Some(rest) = trimmed.strip_prefix("model: ")
+                && let Ok(value) = serde_json::from_str::<String>(rest.trim())
+            {
+                model_id = value;
             }
         }
     }
