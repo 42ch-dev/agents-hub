@@ -451,6 +451,6 @@ fn builtin_manifest_matches_step0_candidate_count() {
             .iter()
             .filter(|entry| entry.transport.is_some())
             .count()
-            >= 22
+            >= 25
     );
 }

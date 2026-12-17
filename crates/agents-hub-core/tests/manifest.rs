@@ -178,6 +178,30 @@ fn builtin_executable_anchors_match_pinned_recipes() {
             "acp",
             &["--acp"][..],
         ),
+        (
+            "mastracode",
+            "mastracode",
+            &[][..],
+            "acp",
+            "acp",
+            &["--acp"][..],
+        ),
+        (
+            "command-code",
+            "command-code",
+            &["cmd", "cmdc", "commandcode"][..],
+            "acp",
+            "acp",
+            &["acp"][..],
+        ),
+        (
+            "prime-agent",
+            "prime-agent",
+            &["prime"][..],
+            "acp",
+            "acp",
+            &["--mode", "acp", "--no-session"][..],
+        ),
     ];
     let mut canonical = std::collections::BTreeSet::new();
     let mut aliases = std::collections::BTreeSet::<String>::new();
