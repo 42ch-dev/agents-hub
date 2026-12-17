@@ -263,6 +263,47 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
     assert_ne!(missing.status, RealStatus::Pass);
 }
 
+#[cfg(all(feature = "real-binaries", feature = "tier2"))]
+#[test]
+fn internal_tier2_flag_rejects_external_root_without_writing_config() {
+    let external = tempfile::tempdir().expect("external root");
+    let config_dir = external.path().join("codex");
+    std::fs::create_dir_all(&config_dir).expect("external config dir");
+    let sentinel = config_dir.join("config.toml");
+    std::fs::write(&sentinel, "external-sentinel").expect("sentinel");
+    let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
+    let output = Command::new(binary)
+        .args([
+            "--real",
+            "--entry",
+            "codex",
+            "--tier",
+            "tier2",
+            "--internal-tier2-child",
+            external.path().to_str().expect("utf8 path"),
+            "--timeout-ms",
+            "5000",
+        ])
+        .env("AGENTS_HUB_CONFORMANCE_TIER2_CHILD", "1")
+        .output()
+        .expect("run internal tier2 binary");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let report: RealConformanceReport = serde_json::from_str(stdout.trim()).expect("real JSON");
+    assert!(report.status.is_failure());
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.code.as_deref() == Some("PRIVATE_ENV_REJECTED")),
+        "{report:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).expect("sentinel read"),
+        "external-sentinel"
+    );
+}
+
 #[cfg(feature = "real-binaries")]
 #[test]
 fn real_binary_exits_nonzero_for_enabled_tier2_request() {

@@ -253,6 +253,16 @@ pub async fn run_real_tier2(request: RealConformanceRequest) -> RealConformanceR
     real::run_tier2(request).await
 }
 
+/// Internal Tier-2 child entry; only valid inside a parent-created private root.
+#[cfg(all(feature = "real-binaries", feature = "tier2"))]
+#[doc(hidden)]
+pub async fn run_real_tier2_internal(
+    request: RealConformanceRequest,
+    private_root: PathBuf,
+) -> RealConformanceReport {
+    real::run_tier2_internal(request, private_root).await
+}
+
 /// Redacted wire state of a reclaim tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

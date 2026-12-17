@@ -120,7 +120,8 @@ chmod 700 "$HOME_DIR" "$HOME_DIR"/{.config,.local,.local/bin,.local/share,.cache
 for command in $(jq -r '.runtimes[].command' "$ROWS" | sort -u) node; do
   host_bin=$(command -v "$command" 2>/dev/null || true)
   if [[ -n $host_bin && -f $host_bin ]]; then
-    ln -s "$host_bin" "$HOME_DIR/.local/bin/$command" 2>/dev/null || true
+    ln -s "$host_bin" "$HOME_DIR/.local/bin/$command" ||
+      die "failed to create private symlink for $command"
   fi
 done
 
@@ -217,6 +218,10 @@ while IFS= read -r row; do
       if [[ $version_matches != true ]]; then
         status=fail
         code=VERSION_MISMATCH
+        runner_exit=1
+      elif [[ $installed == true && $status == skipped_missing_binary ]]; then
+        status=fail
+        code=DISCOVERY_MISSING
         runner_exit=1
       fi
     fi

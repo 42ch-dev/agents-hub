@@ -14,6 +14,7 @@ struct RealArgs {
     tier: Option<agents_hub_conformance::ConformanceTier>,
     timeout_ms: Option<u64>,
     output: Option<std::path::PathBuf>,
+    internal_root: Option<std::path::PathBuf>,
 }
 
 #[cfg(feature = "real-binaries")]
@@ -58,6 +59,13 @@ fn parse_real_args(args: &[String]) -> Option<RealArgs> {
                     std::process::exit(2);
                 })));
             }
+            "--internal-tier2-child" => {
+                index += 1;
+                parsed.internal_root = Some(std::path::PathBuf::from(args.get(index).cloned().unwrap_or_else(|| {
+                    eprintln!("missing value for --internal-tier2-child");
+                    std::process::exit(2);
+                })));
+            }
             "--help" | "-h" => {
                 println!("usage: agents-hub-conformance --real --entry ID [--tier tier1|tier2] [--timeout-ms N] [--output FILE]");
                 std::process::exit(0);
@@ -82,10 +90,17 @@ fn run_real_cli(args: RealArgs) -> ! {
     use agents_hub_conformance::{RealConformanceRequest, run_real};
     #[cfg(feature = "tier2")]
     use agents_hub_conformance::run_real_tier2;
+    let RealArgs {
+        entry,
+        tier,
+        timeout_ms,
+        output,
+        internal_root,
+    } = args;
     let request = RealConformanceRequest {
-        entry: args.entry.expect("--entry is required for --real"),
-        tier: args.tier.unwrap_or(agents_hub_conformance::ConformanceTier::Tier1),
-        timeout: Duration::from_millis(args.timeout_ms.unwrap_or(30_000)),
+        entry: entry.expect("--entry is required for --real"),
+        tier: tier.unwrap_or(agents_hub_conformance::ConformanceTier::Tier1),
+        timeout: Duration::from_millis(timeout_ms.unwrap_or(30_000)),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -94,10 +109,18 @@ fn run_real_cli(args: RealArgs) -> ! {
     let report = if request.tier == agents_hub_conformance::ConformanceTier::Tier2 {
         #[cfg(feature = "tier2")]
         {
-            runtime.block_on(run_real_tier2(request))
+            if let Some(private_root) = internal_root {
+                runtime.block_on(agents_hub_conformance::run_real_tier2_internal(
+                    request,
+                    private_root,
+                ))
+            } else {
+                runtime.block_on(run_real_tier2(request))
+            }
         }
         #[cfg(not(feature = "tier2"))]
         {
+            let _ = internal_root;
             runtime.block_on(run_real(request))
         }
     } else {
@@ -105,7 +128,7 @@ fn run_real_cli(args: RealArgs) -> ! {
     };
     let failed = report.status.is_failure();
     let json = serde_json::to_string(&report).expect("serialize real report");
-    if let Some(path) = args.output {
+    if let Some(path) = output {
         let mut file = std::fs::File::create(path).expect("create report output");
         writeln!(file, "{json}").expect("write report output");
     } else {

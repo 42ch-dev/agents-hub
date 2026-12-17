@@ -344,19 +344,27 @@ async fn run_tier1_with_env(
         Ok(Ok(report)) => report,
         Ok(Err(error)) => {
             let clean_reclaim = probe_reclaim_clean(error.code);
-            let classified = classify_probe_refusal(error.code, clean_reclaim);
+            let auth_refusal = explicit_no_credential_auth_refusal(&error.message);
+            let classified = classify_probe_refusal(error.code, clean_reclaim, auth_refusal);
             let code = if error.code == Refusal::ConsentMissing {
                 "CONSENT_REQUIRED"
             } else {
                 error.code.as_str()
             };
-            let evidence = if error.code == Refusal::ConsentMissing {
+            let mut evidence = if error.code == Refusal::ConsentMissing {
                 vec![format!("failure={}", error.code.as_str()), "process_launched=false".to_owned()]
             } else if clean_reclaim {
                 vec![format!("failure={}", error.code.as_str()), "reclaim=clean".to_owned()]
             } else {
                 vec![format!("failure={}", error.code.as_str()), "reclaim=unverified".to_owned()]
             };
+            if matches!(error.code, Refusal::ProbeFailed | Refusal::CapabilityUnproven) {
+                evidence.push(if auth_refusal {
+                    "auth_refusal=explicit".to_owned()
+                } else {
+                    "auth_refusal=absent".to_owned()
+                });
+            }
             push(checks, "probe", classified, Some(code), evidence);
             return Ok(classified);
         }
@@ -497,9 +505,31 @@ fn probe_reclaim_clean(code: Refusal) -> bool {
     !matches!(code, Refusal::DescendantsAlive | Refusal::ReclaimUnverified)
 }
 
-fn classify_probe_refusal(code: Refusal, clean_reclaim: bool) -> RealStatus {
+fn explicit_no_credential_auth_refusal(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "vendor auth required",
+        "vendor authentication required",
+        "authentication required",
+        "login required",
+        "credentials required",
+        "credential required",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn classify_probe_refusal(
+    code: Refusal,
+    clean_reclaim: bool,
+    auth_refusal: bool,
+) -> RealStatus {
     match code {
-        Refusal::ProbeFailed | Refusal::CapabilityUnproven if clean_reclaim => RealStatus::VendorAuthLocked,
+        Refusal::ProbeFailed | Refusal::CapabilityUnproven
+            if clean_reclaim && auth_refusal =>
+        {
+            RealStatus::VendorAuthLocked
+        }
         Refusal::ProbeFailed | Refusal::CapabilityUnproven => RealStatus::Unverified,
         Refusal::ConsentMissing | Refusal::Unsupported => RealStatus::Unsupported,
         Refusal::ProtocolError | Refusal::Timeout if clean_reclaim => RealStatus::Unsupported,
@@ -524,9 +554,9 @@ fn downgrade_for_unclean_reclaim(
 }
 
 #[cfg(feature = "tier2")]
-const TIER2_CHILD_ENV: &str = "AGENTS_HUB_CONFORMANCE_TIER2_CHILD";
-#[cfg(feature = "tier2")]
 const TIER2_SUPPORTED: [&str; 3] = ["omp", "codex", "opencode"];
+#[cfg(feature = "tier2")]
+const CANCEL_LIMIT_US: u128 = 20_000;
 
 #[cfg(feature = "tier2")]
 #[derive(Clone, Default)]
@@ -574,6 +604,19 @@ struct PhaseFailure {
 }
 
 #[cfg(feature = "tier2")]
+struct PrivateDirs {
+    home: PathBuf,
+    codex_home: PathBuf,
+    xdg_config_home: PathBuf,
+}
+
+#[cfg(feature = "tier2")]
+#[derive(Default)]
+struct PrivateConfigState {
+    created: Vec<PathBuf>,
+}
+
+#[cfg(feature = "tier2")]
 impl PhaseFailure {
     fn new(
         status: RealStatus,
@@ -608,9 +651,6 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
             vec!["entry must be a manifest identity".to_owned()],
         );
         return finish_report(entry, RealStatus::Fail, checks, None, started);
-    }
-    if std::env::var_os(TIER2_CHILD_ENV).is_some() {
-        return run_tier2_child(request, started).await;
     }
     let manifest = match Discovery::builtin_manifest() {
         Ok(manifest) => manifest,
@@ -667,7 +707,7 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         );
         return finish_report(entry, RealStatus::Unverified, checks, None, started);
     };
-    let root = match TempDir::new() {
+    let root = match TempDir::with_prefix("agents-hub-tier2-") {
         Ok(root) => root,
         Err(_) => {
             push(
@@ -694,8 +734,7 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         }
     };
     let child_report_path = root.path().join("child-report.json");
-    let mut child_env = env_vars;
-    child_env.push((TIER2_CHILD_ENV.to_owned(), OsString::from("1")));
+    let child_env = env_vars;
     let timeout_ms = request.timeout.as_millis().max(1).to_string();
     let args: Vec<OsString> = vec![
         "--real".into(),
@@ -703,6 +742,8 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         entry.clone().into(),
         "--tier".into(),
         "tier2".into(),
+        "--internal-tier2-child".into(),
+        root.path().as_os_str().to_owned(),
         "--timeout-ms".into(),
         timeout_ms.into(),
         "--output".into(),
@@ -843,13 +884,53 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
 }
 
 #[cfg(feature = "tier2")]
+pub(super) async fn run_tier2_internal(
+    request: RealConformanceRequest,
+    private_root: PathBuf,
+) -> RealConformanceReport {
+    let started = Instant::now();
+    let entry = request.entry.trim().to_owned();
+    let mut checks = Vec::new();
+    let invalid = entry.is_empty()
+        || entry.contains(['/', '\\'])
+        || entry.chars().any(char::is_whitespace)
+        || request.timeout.is_zero();
+    if invalid {
+        push(
+            &mut checks,
+            "request",
+            RealStatus::Fail,
+            Some("INVALID_INPUT"),
+            vec!["entry must be a manifest identity".to_owned()],
+        );
+        return finish_report(entry, RealStatus::Fail, checks, None, started);
+    }
+    run_tier2_child(request, started, private_root).await
+}
+
+#[cfg(feature = "tier2")]
 async fn run_tier2_child(
     request: RealConformanceRequest,
     started: Instant,
+    private_root: PathBuf,
 ) -> RealConformanceReport {
     let entry = request.entry.trim().to_owned();
     let mut checks = Vec::new();
     let mut reclaim = None;
+    let dirs = match validate_private_root(&private_root) {
+        Ok(dirs) => dirs,
+        Err(_) => {
+            push(
+                &mut checks,
+                "launcher",
+                RealStatus::Fail,
+                Some("PRIVATE_ENV_REJECTED"),
+                vec!["private_root=rejected".to_owned()],
+            );
+            return finish_report(entry, RealStatus::Fail, checks, None, started);
+        }
+    };
+    let mut config_state = PrivateConfigState::default();
     let manifest = match Discovery::builtin_manifest() {
         Ok(manifest) => manifest,
         Err(_) => {
@@ -883,19 +964,7 @@ async fn run_tier2_child(
         );
         return finish_report(entry, RealStatus::Unsupported, checks, reclaim, started);
     }
-    let home = match env_dir("HOME") {
-        Ok(home) => home,
-        Err(_) => {
-            push(
-                &mut checks,
-                "launcher",
-                RealStatus::Unverified,
-                Some("PRIVATE_HOME_INVALID"),
-                vec!["private_env=missing".to_owned()],
-            );
-            return finish_report(entry, RealStatus::Unverified, checks, reclaim, started);
-        }
-    };
+    let home = dirs.home.clone();
     let probe_env = ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
         home: home.clone(),
@@ -988,6 +1057,8 @@ async fn run_tier2_child(
         &runtime,
         &registry,
         &home,
+        &dirs,
+        &mut config_state,
         request.timeout,
     )
     .await
@@ -1014,25 +1085,30 @@ async fn run_tier2_child(
         None,
         vec!["session=opened".to_owned()],
     );
+    let mut positive_evidence = vec![
+        "stop=end_turn".to_owned(),
+        format!("frames={}", positive.frames),
+        format!("loopback_requests={}", positive.requests),
+        "loopback=verified".to_owned(),
+        "positive_reclaim=clean".to_owned(),
+    ];
+    positive_evidence.extend(proof_evidence(&positive.proof));
     push(
         &mut checks,
         "real_turn",
         RealStatus::Pass,
         None,
-        vec![
-            "stop=end_turn".to_owned(),
-            format!("frames={}", positive.frames),
-            format!("loopback_requests={}", positive.requests),
-            "loopback=verified".to_owned(),
-        ],
+        positive_evidence,
     );
-    reclaim = Some(positive.proof);
+    reclaim = None;
     let cancel = match run_cancel_phase(
         &selected.id,
         &driver,
         &runtime,
         &registry,
         &home,
+        &dirs,
+        &mut config_state,
         request.timeout,
     )
     .await
@@ -1052,30 +1128,48 @@ async fn run_tier2_child(
             return finish_report(entry, status, checks, reclaim, started);
         }
     };
-    reclaim = Some(cancel.proof);
-    let status = RealStatus::Pass;
-    push(
-        &mut checks,
-        "cancel",
-        RealStatus::Pass,
-        None,
-        vec![
-            format!("cancel_us={}", cancel.cancel_us),
-            format!("stop={}", cancel.stop),
-            format!("loopback_requests={}", cancel.requests),
-            "cancel_boundary=driver-return".to_owned(),
-        ],
-    );
-    if let Some(proof) = &reclaim {
+    let status = apply_cancel_result(&mut checks, &mut reclaim, cancel);
+    finish_report(entry, status, checks, reclaim, started)
+}
+
+#[cfg(feature = "tier2")]
+fn apply_cancel_result(
+    checks: &mut Vec<RealCheckResult>,
+    reclaim: &mut Option<ReclaimProofReport>,
+    cancel: CancelSuccess,
+) -> RealStatus {
+    let evidence = vec![
+        format!("cancel_us={}", cancel.cancel_us),
+        format!("limit_us={CANCEL_LIMIT_US}"),
+        format!("stop={}", cancel.stop),
+        format!("loopback_requests={}", cancel.requests),
+        "cancel_boundary=driver-return".to_owned(),
+    ];
+    let within_limit = cancel.cancel_us <= CANCEL_LIMIT_US;
+    if within_limit {
+        push(checks, "cancel", RealStatus::Pass, None, evidence);
+    } else {
         push(
-            &mut checks,
-            "reclaim",
-            RealStatus::Pass,
-            None,
-            proof_evidence(proof),
+            checks,
+            "cancel",
+            RealStatus::Fail,
+            Some("CANCEL_LATENCY"),
+            evidence,
         );
     }
-    finish_report(entry, status, checks, reclaim, started)
+    push(
+        checks,
+        "reclaim",
+        RealStatus::Pass,
+        None,
+        proof_evidence(&cancel.proof),
+    );
+    *reclaim = Some(cancel.proof);
+    if within_limit {
+        RealStatus::Pass
+    } else {
+        RealStatus::Fail
+    }
 }
 
 #[cfg(feature = "tier2")]
@@ -1119,22 +1213,22 @@ fn record_failure(
         Some(&failure.code),
         evidence,
     );
-    if let Some(proof) = failure.proof {
+    if let Some(proof) = &failure.proof {
         if failure.check != "reclaim" {
-            if clean_proof(&proof) {
-                push(checks, "reclaim", RealStatus::Pass, None, proof_evidence(&proof));
+            if clean_proof(proof) {
+                push(checks, "reclaim", RealStatus::Pass, None, proof_evidence(proof));
             } else {
                 push(
                     checks,
                     "reclaim",
                     RealStatus::Unverified,
                     Some("RECLAIM_UNVERIFIED"),
-                    proof_evidence(&proof),
+                    proof_evidence(proof),
                 );
             }
         }
-        *reclaim = Some(proof);
     }
+    *reclaim = failure.proof;
 }
 
 #[cfg(feature = "tier2")]
@@ -1257,43 +1351,174 @@ fn safe_path_for(home: &Path, host_program: &Path) -> OsString {
 }
 
 #[cfg(feature = "tier2")]
-fn env_dir(key: &str) -> Result<PathBuf, Refusal> {
-    let path = PathBuf::from(std::env::var_os(key).ok_or(Refusal::InvalidInput)?);
-    if !path.is_dir() {
-        return Err(Refusal::InvalidInput);
+fn validate_private_root(root_arg: &Path) -> Result<PrivateDirs, Refusal> {
+    let mut paths = Vec::new();
+    for key in [
+        "HOME",
+        "CODEX_HOME",
+        "DSH_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "TMPDIR",
+    ] {
+        let path = PathBuf::from(std::env::var_os(key).ok_or(Refusal::InvalidInput)?);
+        paths.push((key, path));
     }
-    Ok(path)
+    validate_private_root_paths(root_arg, &paths)
 }
 
 #[cfg(feature = "tier2")]
-fn write_private_file(path: &Path, contents: &str) -> Result<(), Refusal> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|_| Refusal::Internal)?;
-        set_private_dir(parent)?;
+fn validate_private_root_paths(
+    root_arg: &Path,
+    env_paths: &[(&str, PathBuf)],
+) -> Result<PrivateDirs, Refusal> {
+    let meta = fs::symlink_metadata(root_arg).map_err(|_| Refusal::InvalidInput)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(Refusal::InvalidInput);
     }
-    fs::write(path, contents).map_err(|_| Refusal::Internal)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o777 != 0o700 || meta.uid() != current_uid() {
+            return Err(Refusal::InvalidInput);
+        }
+    }
+    let name = root_arg
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !name.starts_with("agents-hub-tier2-") {
+        return Err(Refusal::InvalidInput);
+    }
+    let root = fs::canonicalize(root_arg).map_err(|_| Refusal::InvalidInput)?;
+    let mut validated = Vec::new();
+    for (key, expected) in [
+        ("HOME", "home"),
+        ("CODEX_HOME", "codex"),
+        ("DSH_HOME", "dsh"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("TMPDIR", "tmp"),
+    ] {
+        let raw = env_paths
+            .iter()
+            .find_map(|(name, path)| (*name == key).then_some(path.clone()))
+            .ok_or(Refusal::InvalidInput)?;
+        let meta = fs::symlink_metadata(&raw).map_err(|_| Refusal::InvalidInput)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Err(Refusal::InvalidInput);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o777 != 0o700 || meta.uid() != current_uid() {
+                return Err(Refusal::InvalidInput);
+            }
+        }
+        let canonical = fs::canonicalize(&raw).map_err(|_| Refusal::InvalidInput)?;
+        if canonical.parent() != Some(root.as_path())
+            || canonical.file_name().and_then(|name| name.to_str()) != Some(expected)
+        {
+            return Err(Refusal::InvalidInput);
+        }
+        validated.push(canonical);
+    }
+    Ok(PrivateDirs {
+        home: validated[0].clone(),
+        codex_home: validated[1].clone(),
+        xdg_config_home: validated[3].clone(),
+    })
+}
+
+#[cfg(feature = "tier2")]
+fn set_private_file(path: &Path) -> Result<(), Refusal> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
             .map_err(|_| Refusal::Internal)?;
     }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
 #[cfg(feature = "tier2")]
-fn configure_loopback(entry: &str, base_url: &str) -> Result<(), Refusal> {
+fn write_private_file(
+    path: &Path,
+    contents: &str,
+    state: &mut PrivateConfigState,
+) -> Result<(), Refusal> {
+    if state.created.iter().any(|created| created == path) {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|_| Refusal::Internal)?;
+        std::io::Write::write_all(&mut file, contents.as_bytes())
+            .map_err(|_| Refusal::Internal)?;
+        set_private_file(path)?;
+        return Ok(());
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => return Err(Refusal::InvalidInput),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(Refusal::Internal),
+    }
+    if let Some(parent) = path.parent() {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) => {
+                if !meta.is_dir() || meta.file_type().is_symlink() {
+                    return Err(Refusal::InvalidInput);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(parent).map_err(|_| Refusal::Internal)?;
+                set_private_dir(parent)?;
+            }
+            Err(_) => return Err(Refusal::Internal),
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            Refusal::InvalidInput
+        } else {
+            Refusal::Internal
+        }
+    })?;
+    std::io::Write::write_all(&mut file, contents.as_bytes())
+        .map_err(|_| Refusal::Internal)?;
+    set_private_file(path)?;
+    state.created.push(path.to_path_buf());
+    Ok(())
+}
+
+#[cfg(feature = "tier2")]
+fn configure_loopback(
+    entry: &str,
+    base_url: &str,
+    dirs: &PrivateDirs,
+    state: &mut PrivateConfigState,
+) -> Result<(), Refusal> {
     match entry {
         "codex" => {
-            let dir = env_dir("CODEX_HOME")?;
             let config = format!(
                 "model_provider = \"loopback\"\nmodel = \"loopback-model\"\napproval_policy = \"never\"\nsandbox_mode = \"danger-full-access\"\n[model_providers.loopback]\nname = \"Loopback\"\nbase_url = {}\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\n",
                 serde_json::to_string(base_url).map_err(|_| Refusal::Internal)?
             );
-            write_private_file(&dir.join("config.toml"), &config)
+            write_private_file(&dirs.codex_home.join("config.toml"), &config, state)
         }
         "opencode" => {
-            let dir = env_dir("XDG_CONFIG_HOME")?.join("opencode");
+            let dir = dirs.xdg_config_home.join("opencode");
             let config = serde_json::json!({
                 "$schema": "https://opencode.ai/config.json",
                 "provider": {"loopback": {
@@ -1304,7 +1529,7 @@ fn configure_loopback(entry: &str, base_url: &str) -> Result<(), Refusal> {
                 }},
                 "model": "loopback/loopback-model"
             });
-            write_private_file(&dir.join("opencode.json"), &config.to_string())
+            write_private_file(&dir.join("opencode.json"), &config.to_string(), state)
         }
         "omp" => Ok(()),
         _ => Err(Refusal::Unsupported),
@@ -1398,12 +1623,14 @@ async fn run_positive_phase(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     cwd: &Path,
+    dirs: &PrivateDirs,
+    config_state: &mut PrivateConfigState,
     budget: Duration,
 ) -> Result<PositiveSuccess, PhaseFailure> {
     let server = LoopbackServer::bind().await.map_err(|_| {
         PhaseFailure::new(RealStatus::Unverified, "LOOPBACK_BIND", "real_turn", None)
     })?;
-    if let Err(code) = configure_loopback(entry, &server.base_url()) {
+    if let Err(code) = configure_loopback(entry, &server.base_url(), dirs, config_state) {
         server.shutdown().await;
         return Err(PhaseFailure::new(
             if code == Refusal::Unsupported {
@@ -1411,7 +1638,11 @@ async fn run_positive_phase(
             } else {
                 RealStatus::Unverified
             },
-            "PRIVATE_CONFIG",
+            if code == Refusal::InvalidInput {
+                "PRIVATE_CONFIG_REJECTED"
+            } else {
+                "PRIVATE_CONFIG"
+            },
             "real_turn",
             None,
         ));
@@ -1561,12 +1792,14 @@ async fn run_cancel_phase(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     cwd: &Path,
+    dirs: &PrivateDirs,
+    config_state: &mut PrivateConfigState,
     budget: Duration,
 ) -> Result<CancelSuccess, PhaseFailure> {
     let server = LoopbackServer::bind().await.map_err(|_| {
         PhaseFailure::new(RealStatus::Unverified, "LOOPBACK_BIND", "cancel", None)
     })?;
-    if let Err(code) = configure_loopback(entry, &server.base_url()) {
+    if let Err(code) = configure_loopback(entry, &server.base_url(), dirs, config_state) {
         server.shutdown().await;
         return Err(PhaseFailure::new(
             if code == Refusal::Unsupported {
@@ -1574,7 +1807,11 @@ async fn run_cancel_phase(
             } else {
                 RealStatus::Unverified
             },
-            "PRIVATE_CONFIG",
+            if code == Refusal::InvalidInput {
+                "PRIVATE_CONFIG_REJECTED"
+            } else {
+                "PRIVATE_CONFIG"
+            },
             "cancel",
             None,
         ));
@@ -1996,23 +2233,58 @@ mod tests {
     }
 
     #[test]
-    fn vendor_auth_classification_requires_refusal_and_clean_reclaim() {
-        assert_eq!(classify_probe_refusal(Refusal::ProbeFailed, false), RealStatus::Unverified);
-        assert_eq!(classify_probe_refusal(Refusal::ProbeFailed, true), RealStatus::VendorAuthLocked);
-        assert_eq!(classify_probe_refusal(Refusal::ProtocolError, true), RealStatus::Unsupported);
-        assert_eq!(classify_probe_refusal(Refusal::ConsentMissing, true), RealStatus::Unsupported);
+    fn vendor_auth_classification_requires_explicit_refusal_and_clean_reclaim() {
+        assert_eq!(
+            classify_probe_refusal(Refusal::ProbeFailed, false, false),
+            RealStatus::Unverified
+        );
+        assert_eq!(
+            classify_probe_refusal(Refusal::ProbeFailed, true, false),
+            RealStatus::Unverified
+        );
+        assert_eq!(
+            classify_probe_refusal(Refusal::ProbeFailed, true, true),
+            RealStatus::VendorAuthLocked
+        );
+        assert_eq!(
+            classify_probe_refusal(Refusal::CapabilityUnproven, false, true),
+            RealStatus::Unverified
+        );
+        assert_eq!(
+            classify_probe_refusal(Refusal::ProtocolError, true, false),
+            RealStatus::Unsupported
+        );
+        assert_eq!(
+            classify_probe_refusal(Refusal::ConsentMissing, true, false),
+            RealStatus::Unsupported
+        );
+        assert!(!explicit_no_credential_auth_refusal(
+            "ACP process exited unsuccessfully"
+        ));
+        assert!(explicit_no_credential_auth_refusal(
+            "vendor auth required: no credential accepted"
+        ));
         assert!(probe_reclaim_clean(Refusal::ProbeFailed));
         assert_eq!(
             classify_probe_refusal(
                 Refusal::ProbeFailed,
-                probe_reclaim_clean(Refusal::ProbeFailed)
+                probe_reclaim_clean(Refusal::ProbeFailed),
+                false
+            ),
+            RealStatus::Unverified
+        );
+        assert_eq!(
+            classify_probe_refusal(
+                Refusal::ProbeFailed,
+                probe_reclaim_clean(Refusal::ProbeFailed),
+                true
             ),
             RealStatus::VendorAuthLocked
         );
         for code in [Refusal::DescendantsAlive, Refusal::ReclaimUnverified] {
             assert!(!probe_reclaim_clean(code));
             assert_eq!(
-                classify_probe_refusal(code, probe_reclaim_clean(code)),
+                classify_probe_refusal(code, probe_reclaim_clean(code), true),
                 RealStatus::Fail
             );
         }
@@ -2029,5 +2301,207 @@ mod tests {
             ..ReclaimProofReport::unverified()
         };
         assert_eq!(downgrade_for_unclean_reclaim(RealStatus::VendorAuthLocked, Some(&clean)), RealStatus::VendorAuthLocked);
+    }
+
+    #[cfg(feature = "tier2")]
+    fn clean_proof_report() -> ReclaimProofReport {
+        ReclaimProofReport {
+            tree_exit: crate::TreeExitReport::Gone,
+            cleanup: crate::CleanupReport::Done,
+            survivors: 0,
+            ..ReclaimProofReport::unverified()
+        }
+    }
+
+    #[cfg(feature = "tier2")]
+    #[test]
+    fn tier2_cancel_threshold_enforced_with_reclaim_preserved() {
+        let mut checks = Vec::new();
+        let mut reclaim = None;
+        let status = apply_cancel_result(
+            &mut checks,
+            &mut reclaim,
+            CancelSuccess {
+                proof: clean_proof_report(),
+                cancel_us: CANCEL_LIMIT_US,
+                requests: 2,
+                stop: "cancelled",
+            },
+        );
+        assert_eq!(status, RealStatus::Pass);
+        assert_eq!(
+            checks.iter().find(|check| check.name == "cancel").unwrap().status,
+            RealStatus::Pass
+        );
+        assert!(reclaim.is_some());
+
+        for (cancel_us, expected) in [(CANCEL_LIMIT_US + 1, RealStatus::Fail), (0, RealStatus::Pass)] {
+            let mut checks = Vec::new();
+            let mut reclaim = None;
+            let status = apply_cancel_result(
+                &mut checks,
+                &mut reclaim,
+                CancelSuccess {
+                    proof: clean_proof_report(),
+                    cancel_us,
+                    requests: 2,
+                    stop: "cancelled",
+                },
+            );
+            assert_eq!(status, expected, "cancel_us={cancel_us}");
+            let cancel = checks.iter().find(|check| check.name == "cancel").unwrap();
+            if expected == RealStatus::Fail {
+                assert_eq!(cancel.status, RealStatus::Fail);
+                assert_eq!(cancel.code.as_deref(), Some("CANCEL_LATENCY"));
+                assert!(checks.iter().any(|check| {
+                    check.name == "reclaim" && check.status == RealStatus::Pass
+                }));
+                assert!(reclaim.is_some());
+            } else {
+                assert_eq!(cancel.status, RealStatus::Pass);
+            }
+        }
+    }
+
+    #[cfg(feature = "tier2")]
+    #[test]
+    fn cancel_close_failure_does_not_retain_positive_turn_proof() {
+        let mut checks = Vec::new();
+        let mut reclaim = Some(clean_proof_report());
+        assert!(reclaim.take().is_some());
+        record_failure(
+            &mut checks,
+            &mut reclaim,
+            PhaseFailure::new(RealStatus::Unverified, "TIMEOUT", "reclaim", None),
+        );
+        assert!(reclaim.is_none());
+        let check = checks.iter().find(|check| check.name == "reclaim").unwrap();
+        assert_eq!(check.status, RealStatus::Unverified);
+        assert_eq!(check.code.as_deref(), Some("TIMEOUT"));
+
+        let mut checks = Vec::new();
+        let mut reclaim = Some(clean_proof_report());
+        record_failure(
+            &mut checks,
+            &mut reclaim,
+            PhaseFailure::new(RealStatus::Unverified, "TIMEOUT", "reclaim", None),
+        );
+        assert!(reclaim.is_none());
+    }
+
+    #[cfg(feature = "tier2")]
+    fn make_private_tree(root: &Path) -> Vec<(&'static str, PathBuf)> {
+        let mut paths = Vec::new();
+        for (key, name) in [
+            ("HOME", "home"),
+            ("CODEX_HOME", "codex"),
+            ("DSH_HOME", "dsh"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("TMPDIR", "tmp"),
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(&path).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            paths.push((key, path));
+        }
+        paths
+    }
+
+    #[cfg(feature = "tier2")]
+    #[test]
+    fn private_root_rejects_external_and_existing_config_without_write() {
+        let root = tempfile::Builder::new()
+            .prefix("agents-hub-tier2-")
+            .tempdir()
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let env_paths = make_private_tree(root.path());
+        let dirs = validate_private_root_paths(root.path(), &env_paths).unwrap();
+        let sentinel = dirs.codex_home.join("config.toml");
+        fs::write(&sentinel, "sentinel-config").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let before_mode = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(&sentinel).unwrap().mode() & 0o777
+            }
+            #[cfg(not(unix))]
+            {
+                0o600
+            }
+        };
+        let mut state = PrivateConfigState::default();
+        let error = configure_loopback("codex", "http://127.0.0.1:9/v1", &dirs, &mut state)
+            .unwrap_err();
+        assert_eq!(error, Refusal::InvalidInput);
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "sentinel-config");
+        assert!(state.created.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(fs::metadata(&sentinel).unwrap().mode() & 0o777, before_mode);
+        }
+        let opencode_dir = dirs.xdg_config_home.join("opencode");
+        fs::create_dir_all(&opencode_dir).unwrap();
+        let opencode_sentinel = opencode_dir.join("opencode.json");
+        fs::write(&opencode_sentinel, "opencode-sentinel").unwrap();
+        let error = configure_loopback("opencode", "http://127.0.0.1:9/v1", &dirs, &mut state)
+            .unwrap_err();
+        assert_eq!(error, Refusal::InvalidInput);
+        assert_eq!(
+            fs::read_to_string(&opencode_sentinel).unwrap(),
+            "opencode-sentinel"
+        );
+        assert!(state.created.is_empty());
+
+        let external = tempfile::tempdir().unwrap();
+        let external_paths = make_private_tree(external.path());
+        assert!(validate_private_root_paths(external.path(), &external_paths).is_err());
+        assert!(validate_private_root_paths(root.path(), &external_paths).is_err());
+    }
+
+    #[cfg(feature = "tier2")]
+    #[tokio::test]
+    async fn env_marker_cannot_bypass_tier2_internal_root_validation() {
+        unsafe {
+            std::env::set_var("AGENTS_HUB_CONFORMANCE_TIER2_CHILD", "1");
+        }
+        let external = tempfile::tempdir().unwrap();
+        let config_dir = external.path().join("codex");
+        fs::create_dir_all(&config_dir).unwrap();
+        let sentinel = config_dir.join("config.toml");
+        fs::write(&sentinel, "external-sentinel").unwrap();
+        let report = run_tier2_internal(
+            request("codex", ConformanceTier::Tier2),
+            external.path().to_path_buf(),
+        )
+        .await;
+        assert!(report.status.is_failure());
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.code.as_deref() == Some("PRIVATE_ENV_REJECTED")),
+            "{report:?}"
+        );
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "external-sentinel");
+        unsafe {
+            std::env::remove_var("AGENTS_HUB_CONFORMANCE_TIER2_CHILD");
+        }
     }
 }
