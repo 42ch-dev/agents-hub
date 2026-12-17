@@ -1009,7 +1009,7 @@ function ProbeResult(props: { probe: ProbeView }) {
   );
 }
 
-function createStore() {
+export function createStore(openHub?: () => Promise<AgentsHub>) {
   const mode = signal<ExecutionMode>("real");
   const discovery = signal<DiscoveryView | null>(null);
   const discovering = signal(false);
@@ -1074,6 +1074,7 @@ function createStore() {
   let session: Session | null = null;
   let disposed = false;
   let catalogToken = 0;
+  let probeToken = 0;
 
   function effectiveConsent(): DestinationView {
     return override() ?? consent();
@@ -1096,6 +1097,8 @@ function createStore() {
 
   function resetTarget(nextMode: ExecutionMode) {
     catalogToken += 1;
+    probeToken += 1;
+    setProbing(false);
     setProbe(null);
     setProbeRefusal(null);
     setCatalog(null);
@@ -1228,7 +1231,7 @@ function createStore() {
     if (disposed) return;
     if (!hub) {
       try {
-        hub = await AgentsHub.open();
+        hub = await (openHub ?? (() => AgentsHub.open()))();
       } catch (error) {
         setDiscoveryError(toRefusal(error));
         return;
@@ -1278,16 +1281,23 @@ function createStore() {
       return;
     }
     if (!hub || probing()) return;
+    const token = ++probeToken;
     setProbing(true);
     setProbe(null);
     setProbeRefusal(null);
     try {
       const result = await hub.probe(runtime);
-      if (!disposed) setProbe(result);
+      if (!disposed && token === probeToken && selectedRuntime()?.handle === runtime.handle) {
+        setProbe(result);
+      }
     } catch (error) {
-      if (!disposed) setProbeRefusal(toRefusal(error));
+      if (!disposed && token === probeToken && selectedRuntime()?.handle === runtime.handle) {
+        setProbeRefusal(toRefusal(error));
+      }
     } finally {
-      if (!disposed) setProbing(false);
+      if (!disposed && token === probeToken && selectedRuntime()?.handle === runtime.handle) {
+        setProbing(false);
+      }
     }
   }
 

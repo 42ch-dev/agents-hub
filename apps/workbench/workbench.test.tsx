@@ -1,5 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
+import type { AgentsHub, DiscoveryView, ProbeView } from "agents-hub";
 import {
   ADAPTATION_LEGEND_GROUPS,
   CATALOG_UNSUPPORTED_COPY,
@@ -12,6 +13,7 @@ import {
   capabilityPills,
   catalogDestinations,
   catalogReadonlyCopy,
+  createStore,
   destinationDisplay,
   loopbackDefaults,
   probeMode,
@@ -627,6 +629,123 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
   } else {
     console.log("OLLAMA_INSPECTION_SKIPPED reason=ollama-not-detected");
   }
+});
+
+test("stale probe completions cannot repopulate inspection selection", async () => {
+  const runtime = { handle: "rt_0123456789abcdef0123456789abcdef", entry: "omp" };
+  const discovery: DiscoveryView = {
+    runtimes: [runtime],
+    notInstalled: [],
+    probeFailed: ["vela"],
+    untrusted: [],
+    detected: ["ollama"],
+    adaptations: [
+      { entry: "omp", status: "ready", reason: "" },
+      { entry: "ollama", status: "detection_only", reason: "no_headless_transport" },
+      { entry: "vela", status: "probe_failed", reason: "discovery_probe_failed" },
+    ],
+    spellings: [
+      { spelling: "omp", entry: "omp" },
+      { spelling: "ollama", entry: "ollama" },
+      { spelling: "vela", entry: "vela" },
+    ],
+  };
+  const capabilities = {
+    streaming: true,
+    cancel: true,
+    zeroToolSeal: true,
+    destinationAttestation: true,
+    permissionPolicy: true,
+    mcpInjection: false,
+    resume: false,
+  };
+  const pending: { resolve: (value: ProbeView) => void; reject: (reason: unknown) => void }[] = [];
+  let probeCalls = 0;
+  let discoverCalls = 0;
+  const hub = {
+    discover: async () => {
+      discoverCalls += 1;
+      return discovery;
+    },
+    capabilities: () => capabilities,
+    listModels: async () => ({
+      providers: [],
+      source: "fixture",
+      customizable: false,
+      readonlyReason: "runtime_managed_destination",
+    }),
+    probe: () => {
+      probeCalls += 1;
+      return new Promise<ProbeView>((resolve, reject) => {
+        pending.push({ resolve, reject });
+      });
+    },
+    close: async () => undefined,
+  } as unknown as AgentsHub;
+  const store = createStore(async () => hub);
+  await store.discover();
+  expect(store.selectedRuntime()?.handle).toBe(runtime.handle);
+
+  const successRun = store.runProbe();
+  expect(store.probing()).toBe(true);
+  expect(pending.length).toBe(1);
+  store.selectInspection("ollama");
+  expect(store.selection()?.handle).toBe(null);
+  expect(store.probing()).toBe(false);
+  expect(store.probe()).toBe(null);
+  expect(store.probeRefusal()).toBe(null);
+  const probeView: ProbeView = {
+    runtime,
+    driver: "acp",
+    negotiated: capabilities,
+    handshakeMs: 1,
+  };
+  pending[0].resolve(probeView);
+  await successRun;
+  expect(store.probe()).toBe(null);
+  expect(store.probeRefusal()).toBe(null);
+  expect(store.probing()).toBe(false);
+
+  store.selectRuntime(runtime, "real");
+  const rejectionRun = store.runProbe();
+  expect(store.probing()).toBe(true);
+  expect(pending.length).toBe(2);
+  store.selectInspection("ollama");
+  pending[1].reject(new Error("stale probe refusal"));
+  await rejectionRun;
+  expect(store.probe()).toBe(null);
+  expect(store.probeRefusal()).toBe(null);
+  expect(store.probing()).toBe(false);
+
+  store.selectRuntime(runtime, "real");
+  const staleRun = store.runProbe();
+  expect(pending.length).toBe(3);
+  store.selectInspection("ollama");
+  store.selectRuntime(runtime, "real");
+  const currentRun = store.runProbe();
+  expect(pending.length).toBe(4);
+  pending[2].resolve(probeView);
+  await staleRun;
+  expect(store.probing()).toBe(true);
+  expect(store.probe()).toBe(null);
+  pending[3].resolve(probeView);
+  await currentRun;
+  expect(store.probing()).toBe(false);
+  expect(store.probe()?.runtime.handle).toBe(runtime.handle);
+
+  store.selectInspection("vela");
+  expect(store.selection()?.handle).toBe(null);
+  expect(store.probing()).toBe(false);
+  expect(store.probe()).toBe(null);
+  expect(store.probeRefusal()).toBe(null);
+  const status = adaptationFor(store.discovery(), "vela")?.status ?? null;
+  expect(probeMode(status, store.selectedRuntime() !== null)).toBe("retry");
+  const probesBefore = probeCalls;
+  const discoversBefore = discoverCalls;
+  await store.runProbe();
+  expect(discoverCalls).toBe(discoversBefore + 1);
+  expect(probeCalls).toBe(probesBefore);
+  store.dispose();
 });
 
 test("alias spelling row renders the mapped adaptation tag", async () => {
