@@ -10,7 +10,7 @@ const RUN_ID = crypto.randomUUID();
 type LatencyReport = {
   frames: { seq: number; boundaryNs: number; jsAckNs: number }[];
   cancelNs: number | null;
-
+  finalPostAfterDriverCompletion: boolean | null;
 };
 
 type Sample = { ns: number[] };
@@ -75,6 +75,7 @@ test("real process driver stream/cancel latency", async () => {
   const stream: Sample[] = [];
   const boundarySamples: Sample[] = [];
   const jsAckSamples: Sample[] = [];
+  const lastFrameOrder = { before: 0, after: 0, unknown: 0 };
   for (let index = 1; index <= SAMPLES; index += 1) {
     const { outcome, report } = await measuredTurn(session, JSON.stringify({ frames: FRAMES }), false);
     expect(outcome.stop.reason).toBe("end_turn");
@@ -88,7 +89,17 @@ test("real process driver stream/cancel latency", async () => {
     emit("stream", index, FRAMES, elapsed);
     emit("boundary", index, FRAMES, boundary);
     emit("js_ack", index, FRAMES, jsAck);
+    const lastFrame = report.frames[report.frames.length - 1];
+    const postOrder = report.finalPostAfterDriverCompletion === null
+      ? "unknown"
+      : report.finalPostAfterDriverCompletion ? "after" : "before";
+    if (postOrder === "before") lastFrameOrder.before += 1;
+    else if (postOrder === "after") lastFrameOrder.after += 1;
+    else lastFrameOrder.unknown += 1;
+    console.log(`LATENCY_LAST_FRAME_BOUNDARY run=${RUN_ID} turn=${index} seq=${lastFrame.seq} boundary_ns=${lastFrame.boundaryNs} final_post_enqueue=${postOrder}_driver_completion`);
+    console.log(`LATENCY_LAST_FRAME_JS_ACK run=${RUN_ID} turn=${index} seq=${lastFrame.seq} js_ack_ns=${lastFrame.jsAckNs} final_post_enqueue=${postOrder}_driver_completion`);
   }
+  console.log(`LATENCY_LAST_FRAME_ORDER run=${RUN_ID} turns=${SAMPLES} before_driver_completion=${lastFrameOrder.before} after_driver_completion=${lastFrameOrder.after} unknown=${lastFrameOrder.unknown}`);
 
   const cancel: Sample[] = [];
 
