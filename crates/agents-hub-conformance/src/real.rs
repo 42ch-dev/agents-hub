@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "tier2")]
 use std::ffi::OsString;
 #[cfg(feature = "tier2")]
+use std::io::{Seek, SeekFrom, Write as _};
+#[cfg(feature = "tier2")]
 use std::sync::{Arc, Mutex};
 
 use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
@@ -611,9 +613,18 @@ struct PrivateDirs {
 }
 
 #[cfg(feature = "tier2")]
+struct PrivateConfigFile {
+    file: fs::File,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[cfg(feature = "tier2")]
 #[derive(Default)]
 struct PrivateConfigState {
-    created: Vec<PathBuf>,
+    created: HashMap<PathBuf, PrivateConfigFile>,
 }
 
 #[cfg(feature = "tier2")]
@@ -1433,15 +1444,15 @@ fn validate_private_root_paths(
 }
 
 #[cfg(feature = "tier2")]
-fn set_private_file(path: &Path) -> Result<(), Refusal> {
+fn set_private_file_permissions(file: &fs::File) -> Result<(), Refusal> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|_| Refusal::Internal)?;
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = file;
     Ok(())
 }
 
@@ -1451,15 +1462,29 @@ fn write_private_file(
     contents: &str,
     state: &mut PrivateConfigState,
 ) -> Result<(), Refusal> {
-    if state.created.iter().any(|created| created == path) {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
+    if state.created.contains_key(path) {
+        let meta = fs::symlink_metadata(path).map_err(|_| Refusal::InvalidInput)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(Refusal::InvalidInput);
+        }
+        let existing = state.created.get_mut(path).expect("checked created map");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.dev() != existing.dev || meta.ino() != existing.ino {
+                return Err(Refusal::InvalidInput);
+            }
+        }
+        existing.file.set_len(0).map_err(|_| Refusal::Internal)?;
+        existing
+            .file
+            .seek(SeekFrom::Start(0))
             .map_err(|_| Refusal::Internal)?;
-        std::io::Write::write_all(&mut file, contents.as_bytes())
+        existing
+            .file
+            .write_all(contents.as_bytes())
             .map_err(|_| Refusal::Internal)?;
-        set_private_file(path)?;
+        set_private_file_permissions(&existing.file)?;
         return Ok(());
     }
     match fs::symlink_metadata(path) {
@@ -1495,10 +1520,26 @@ fn write_private_file(
             Refusal::Internal
         }
     })?;
-    std::io::Write::write_all(&mut file, contents.as_bytes())
+    file.write_all(contents.as_bytes())
         .map_err(|_| Refusal::Internal)?;
-    set_private_file(path)?;
-    state.created.push(path.to_path_buf());
+    set_private_file_permissions(&file)?;
+    let entry = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata().map_err(|_| Refusal::Internal)?;
+            PrivateConfigFile {
+                file,
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            PrivateConfigFile { file }
+        }
+    };
+    state.created.insert(path.to_path_buf(), entry);
     Ok(())
 }
 
@@ -2473,6 +2514,66 @@ mod tests {
         let external_paths = make_private_tree(external.path());
         assert!(validate_private_root_paths(external.path(), &external_paths).is_err());
         assert!(validate_private_root_paths(root.path(), &external_paths).is_err());
+    }
+
+    #[cfg(all(unix, feature = "tier2"))]
+    #[test]
+    fn second_phase_config_rewrite_rejects_replaced_symlink_without_touching_external_target() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let root = tempfile::Builder::new()
+            .prefix("agents-hub-tier2-")
+            .tempdir()
+            .unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let env_paths = make_private_tree(root.path());
+        let dirs = validate_private_root_paths(root.path(), &env_paths).unwrap();
+        let mut state = PrivateConfigState::default();
+
+        for (entry, config_path) in [
+            ("codex", dirs.codex_home.join("config.toml")),
+            (
+                "opencode",
+                dirs.xdg_config_home.join("opencode/opencode.json"),
+            ),
+        ] {
+            configure_loopback(entry, "http://127.0.0.1:9/v1", &dirs, &mut state).unwrap();
+            assert!(!fs::symlink_metadata(&config_path).unwrap().file_type().is_symlink());
+
+            let external = tempfile::tempdir().unwrap();
+            let external_target = external.path().join("external-config");
+            fs::write(&external_target, "external-sentinel").unwrap();
+            fs::set_permissions(&external_target, fs::Permissions::from_mode(0o644)).unwrap();
+            let before_mode = fs::metadata(&external_target).unwrap().mode() & 0o777;
+
+            fs::remove_file(&config_path).unwrap();
+            std::os::unix::fs::symlink(&external_target, &config_path).unwrap();
+            let error = configure_loopback(
+                entry,
+                "http://127.0.0.1:10/v1",
+                &dirs,
+                &mut state,
+            )
+            .unwrap_err();
+            assert_eq!(error, Refusal::InvalidInput, "{entry}");
+            assert_eq!(
+                fs::read_to_string(&external_target).unwrap(),
+                "external-sentinel",
+                "{entry}"
+            );
+            assert_eq!(
+                fs::metadata(&external_target).unwrap().mode() & 0o777,
+                before_mode,
+                "{entry}"
+            );
+            assert!(
+                fs::symlink_metadata(&config_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{entry}"
+            );
+        }
     }
 
     #[cfg(feature = "tier2")]
