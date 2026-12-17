@@ -186,7 +186,7 @@ impl Driver for PiRpcDriver {
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
-            pending_abort: AsyncMutex::new(None),
+            pending_abort: AsyncMutex::new(Vec::new()),
             turning: AsyncMutex::new(()),
             next_id: AtomicU64::new(0),
             stdin: AsyncMutex::new(Some(stdin)),
@@ -258,7 +258,7 @@ impl Driver for PiRpcDriver {
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
-            pending_abort: AsyncMutex::new(None),
+            pending_abort: AsyncMutex::new(Vec::new()),
             turning: AsyncMutex::new(()),
             next_id: AtomicU64::new(0),
             stdin: AsyncMutex::new(Some(stdin)),
@@ -534,7 +534,7 @@ async fn request(
 async fn send_prompt(
     stdin: &AsyncMutex<Option<ChildStdin>>,
     process: &mut Process,
-    pending_abort: &AsyncMutex<Option<String>>,
+    pending_abort: &AsyncMutex<Vec<String>>,
     id: &str,
     message: &str,
     sink: &dyn FrameSink,
@@ -585,16 +585,18 @@ async fn send_prompt(
                     }
                 }
                 Some("abort") => {
-                    let expected = pending_abort.lock().await.clone();
-                    if expected.is_none()
-                        || frame.get("id").and_then(Value::as_str) != expected.as_deref()
-                    {
+                    let mut pending = pending_abort.lock().await;
+                    let Some(position) = frame
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .and_then(|id| pending.iter().position(|expected| expected == id))
+                    else {
                         return Err(protocol_error("pi RPC abort response id does not match"));
-                    }
+                    };
+                    pending.remove(position);
                     if frame.get("success").and_then(Value::as_bool) != Some(true) {
                         return Err(protocol_error("pi RPC abort was not successful"));
                     }
-                    *pending_abort.lock().await = None;
                 }
                 _ => return Err(protocol_error("pi RPC returned an unexpected response")),
             },
@@ -768,7 +770,7 @@ pub struct PiRpcSession {
     active: AtomicBool,
     cancel_requested: AtomicBool,
     cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
-    pending_abort: AsyncMutex<Option<String>>,
+    pending_abort: AsyncMutex<Vec<String>>,
     turning: AsyncMutex<()>,
     next_id: AtomicU64,
     stdin: AsyncMutex<Option<ChildStdin>>,
@@ -952,9 +954,9 @@ impl Session for PiRpcSession {
             return Err(Refused::from(Refusal::InvalidInput));
         }
         let id = self.next_id("abort");
-        *self.pending_abort.lock().await = Some(id.clone());
+        self.pending_abort.lock().await.push(id.clone());
         let mut fields = Map::new();
-        fields.insert("id".to_owned(), Value::String(id));
+        fields.insert("id".to_owned(), Value::String(id.clone()));
         fields.insert("type".to_owned(), Value::String("abort".to_owned()));
         if let Err(error) = write_command(
             &self.stdin,
@@ -963,7 +965,7 @@ impl Session for PiRpcSession {
         )
         .await
         {
-            *self.pending_abort.lock().await = None;
+            self.pending_abort.lock().await.retain(|value| value != &id);
             return Err(error);
         }
         let deadline = Instant::now() + CANCEL_WAIT_BUDGET;

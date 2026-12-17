@@ -71,6 +71,9 @@ fn main() {
     let stdin = io::stdin();
     let mut cancel_mode = false;
     let mut wrong_abort_mode = false;
+    let mut duplicate_abort_mode = false;
+    let mut late_prompt_count = 0u8;
+    let mut late_abort_a: Option<Value> = None;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -291,6 +294,59 @@ fn main() {
                         );
                         cancel_mode = true;
                     }
+                    "cancel-late-reply" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        late_prompt_count += 1;
+                        let delta = if late_prompt_count == 1 {
+                            "cancel-ready-a"
+                        } else {
+                            "cancel-ready-b"
+                        };
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {
+                                    "type": "text_delta",
+                                    "contentIndex": 0,
+                                    "delta": delta
+                                }
+                            }),
+                        );
+                    }
+                    "cancel-duplicate-abort-reply" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {
+                                    "type": "text_delta",
+                                    "contentIndex": 0,
+                                    "delta": "cancel-ready"
+                                }
+                            }),
+                        );
+                        duplicate_abort_mode = true;
+                    }
                     "cancel-wrong-abort-id" => {
                         send_line(
                             &mut out,
@@ -357,7 +413,34 @@ fn main() {
                 }
             }
             "abort" => {
-                if wrong_abort_mode {
+                if scenario == "cancel-late-reply" {
+                    if late_abort_a.is_none() && late_prompt_count == 1 {
+                        late_abort_a = Some(id);
+                        send_line(&mut out, &json!({"type": "agent_settled", "aborted": true}));
+                    } else {
+                        let first = late_abort_a.take().expect("late abort A id");
+                        send_line(
+                            &mut out,
+                            &json!({"type": "response", "id": first, "command": "abort", "success": true}),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({"type": "response", "id": id, "command": "abort", "success": true}),
+                        );
+                        send_line(&mut out, &json!({"type": "agent_settled", "aborted": true}));
+                    }
+                } else if duplicate_abort_mode {
+                    duplicate_abort_mode = false;
+                    send_line(
+                        &mut out,
+                        &json!({"type": "response", "id": id, "command": "abort", "success": true}),
+                    );
+                    send_line(
+                        &mut out,
+                        &json!({"type": "response", "id": id, "command": "abort", "success": true}),
+                    );
+                    send_line(&mut out, &json!({"type": "agent_settled", "aborted": true}));
+                } else if wrong_abort_mode {
                     wrong_abort_mode = false;
                     send_line(
                         &mut out,

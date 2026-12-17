@@ -677,6 +677,92 @@ async fn wrong_id_abort_response_is_rejected_and_reclaimed() {
 }
 
 #[tokio::test]
+async fn late_abort_reply_survives_consecutive_cancel_turns() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "cancel-late-reply").await;
+    let session_arc: Arc<dyn Session> = Arc::from(session);
+    for (prompt, expected_delta) in [("turn-a", "cancel-ready-a"), ("turn-b", "cancel-ready-b")] {
+        let recorder = Arc::new(Recorder::default());
+        let turn = {
+            let session = session_arc.clone();
+            let recorder = recorder.clone();
+            let prompt = prompt.to_owned();
+            tokio::spawn(async move {
+                session
+                    .turn(TurnRequest::Agentic { prompt }, recorder.as_ref())
+                    .await
+            })
+        };
+        wait_for_frames(&recorder, 1).await;
+        session_arc
+            .cancel()
+            .await
+            .unwrap_or_else(|error| panic!("{prompt} cancel failed: {error:?}"));
+        let outcome = turn
+            .await
+            .expect("turn join")
+            .unwrap_or_else(|error| panic!("{prompt} turn failed: {error:?}"));
+        assert_eq!(outcome.stop, StopReason::Cancelled, "{prompt}");
+        assert_eq!(
+            recorder.frames(),
+            vec![TurnFrame::Text {
+                delta: expected_delta.to_owned()
+            }],
+            "{prompt}"
+        );
+    }
+    let leader = read_pids(&dir)[0];
+    let proof = session_arc.close().await.expect("close after consecutive cancels");
+    assert_clean_proof(&proof);
+    assert!(group_members(leader).is_empty());
+    assert_no_private_home(&dir);
+}
+
+#[tokio::test]
+async fn duplicate_abort_reply_is_rejected_and_reclaimed() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture
+        .open(&registry, &runtime, "cancel-duplicate-abort-reply")
+        .await;
+    let session_arc: Arc<dyn Session> = Arc::from(session);
+    let recorder = Arc::new(Recorder::default());
+    let turn = {
+        let session = session_arc.clone();
+        let recorder = recorder.clone();
+        tokio::spawn(async move {
+            session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "cancel-duplicate".to_owned(),
+                    },
+                    recorder.as_ref(),
+                )
+                .await
+        })
+    };
+    wait_for_frames(&recorder, 1).await;
+    let cancel_error = session_arc
+        .cancel()
+        .await
+        .expect_err("duplicate abort reply must fail");
+    assert_eq!(cancel_error.code, Refusal::ProtocolError);
+    let turn_error = turn
+        .await
+        .expect("turn join")
+        .expect_err("turn must fail on duplicate abort reply");
+    assert_eq!(turn_error.code, Refusal::ProtocolError);
+    let leader = read_pids(&dir)[0];
+    let proof = session_arc.close().await.expect("close after duplicate abort reply");
+    assert_clean_proof(&proof);
+    assert!(group_members(leader).is_empty());
+    assert_no_private_home(&dir);
+}
+
+#[tokio::test]
 async fn interrupted_close_retains_inflight_proof_across_retry() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
