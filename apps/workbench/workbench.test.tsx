@@ -1,6 +1,14 @@
 import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
-import type { AgentsHub, DiscoveryView, ProbeView } from "agents-hub";
+import type {
+  AgentsHub,
+  CapabilityView,
+  DiscoveryView,
+  ModelCatalogView,
+  ProbeView,
+  ReclaimProofView,
+  RuntimeView,
+} from "agents-hub";
 import {
   ADAPTATION_LEGEND_GROUPS,
   CATALOG_UNSUPPORTED_COPY,
@@ -31,6 +39,78 @@ async function tooltipTexts(app: App, selector: string): Promise<string[]> {
   await app.hover(selector);
   await app.wait(300);
   return app.texts();
+}
+
+const FIXTURE_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000001",
+  entry: "fixture-scripted",
+};
+const CODEX_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000002",
+  entry: "codex",
+};
+const OMP_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000003",
+  entry: "omp",
+};
+
+const PARTIAL_CAPABILITIES: CapabilityView = {
+  streaming: true,
+  cancel: true,
+  zeroToolSeal: true,
+  destinationAttestation: true,
+  permissionPolicy: false,
+  mcpInjection: false,
+  resume: false,
+};
+const READY_CAPABILITIES: CapabilityView = { ...PARTIAL_CAPABILITIES, permissionPolicy: true };
+const EMPTY_CATALOG: ModelCatalogView = {
+  providers: [],
+  source: "fixture",
+  customizable: false,
+  readonlyReason: "fixture_managed_destination",
+};
+const RECLAIM_PROOF: ReclaimProofView = {
+  reason: "shutdown",
+  leaderExit: "gone",
+  treeExit: "gone",
+  survivors: 0,
+  abort: "not_requested",
+  cleanup: "skipped",
+  escalatedToKill: false,
+  class: "reclaimed",
+};
+
+type FakeHubOptions = {
+  capabilities?: CapabilityView;
+  catalog?: ModelCatalogView;
+  probe?: () => Promise<ProbeView>;
+  openSession?: () => Promise<{ close: () => Promise<ReclaimProofView> }>;
+};
+
+function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
+  const hub = {
+    discover: async () => discovery,
+    capabilities: () => options.capabilities ?? READY_CAPABILITIES,
+    listModels: async () => options.catalog ?? EMPTY_CATALOG,
+    probe:
+      options.probe ??
+      (async () => {
+        throw new Error("probe not scripted");
+      }),
+    openSession:
+      options.openSession ??
+      (async () => {
+        throw new Error("open session not scripted");
+      }),
+    ack: () => undefined,
+    close: async () => undefined,
+  };
+  return hub as unknown as AgentsHub;
+}
+
+async function settle(turns = 8) {
+  for (let index = 0; index < turns; index += 1) await Promise.resolve();
 }
 
 test("auto-discovery renders compact single-row legend and tooltip copy", async () => {
@@ -227,28 +307,6 @@ test("streaming frames, pure_reasoning refusal cards and probe refusal render st
   await app.press("id:close-session");
   await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
 
-  if (app.shows("id:runtime-omp")) {
-    await app.press("id:mode-real");
-    await app.press("id:runtime-omp");
-    await app.waitUntil(() => app.texts().includes("permissionPolicy ✗"), { timeout: 5_000 });
-    const ompTexts = app.texts();
-    expect(ompTexts).toContain("agentic ✓");
-    expect(ompTexts).toContain("permissionPolicy ✗");
-    expect(ompTexts).toContain("Partial");
-    expect(ompTexts).toContain("No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.");
-    expect(app.enabled("id:policy-allowOnce")).toBe(false);
-    expect(app.enabled("id:policy-denyAll")).toBe(false);
-    expect(app.enabled("id:open-session")).toBe(true);
-    const ompPolicyTip = await tooltipTexts(app, "id:policy-hint");
-    expect(ompPolicyTip.some((text) => text.includes("nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED)"))).toBe(true);
-    const disabledPolicyTip = await tooltipTexts(app, "id:policy-allowOnce");
-    expect(disabledPolicyTip).toContain("No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.");
-    await app.press("id:probe-button");
-    await app.waitFor("id:probe-refusal", { timeout: 15_000 });
-    expect(app.texts()).toContain("CONSENT_MISSING");
-  } else {
-    console.log("OMP_PROBE_REFUSAL_SKIPPED reason=omp-not-discovered");
-  }
 });
 
 test("adaptation controls and agentic pill stay separated from permissionPolicy", () => {
@@ -515,28 +573,97 @@ test("zero-cost blocking matrix and probe retry mode", () => {
 });
 
 test("zero-cost mode clears real selection and only keeps fixture or local omp", async () => {
-  const app = await launch();
-  if (app.shows("id:runtime-codex")) {
-    await app.press("id:runtime-codex");
-    await app.waitFor("id:cap-permissionPolicy", { timeout: 5_000 });
-  }
-  await app.press("id:mode-loopback");
-  await app.waitUntil(
-    () => app.texts().some((text) => text.startsWith("fixture-scripted · ")),
-    { timeout: 5_000 },
+  const discovery: DiscoveryView = {
+    runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME, OMP_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    detected: [],
+    adaptations: [
+      { entry: "codex", status: "partial", reason: "js_permission_callbacks_unsupported" },
+      { entry: "fixture-scripted", status: "ready", reason: "none" },
+      { entry: "omp", status: "partial", reason: "js_permission_callbacks_unsupported" },
+    ],
+    spellings: [
+      { spelling: "codex", entry: "codex" },
+      { spelling: "fixture-scripted", entry: "fixture-scripted" },
+      { spelling: "omp", entry: "omp" },
+    ],
+  };
+  const session = { close: async () => RECLAIM_PROOF };
+  const store = createStore(async () =>
+    fakeHub(discovery, { capabilities: PARTIAL_CAPABILITIES, openSession: async () => session }),
   );
-  const texts = app.texts();
-  expect(texts).toContain(ZERO_COST_GUARD_COPY);
-  if (app.shows("id:runtime-codex")) expect(app.enabled("id:runtime-codex")).toBe(false);
-  expect(app.enabled("id:open-session")).toBe(true);
-  if (app.shows("id:runtime-omp")) {
-    await app.press("id:runtime-omp");
-    expect(app.value("id:consent-baseUrl")).toBe("http://127.0.0.1:43117/v1");
-    expect(app.enabled("id:profile-agentic")).toBe(false);
-    expect(app.enabled("id:open-session")).toBe(true);
-  } else {
-    console.log("OMP_LOOPBACK_SKIPPED reason=omp-not-discovered");
-  }
+  await store.discover();
+  await settle();
+  expect(store.selectedRuntime()?.entry).toBe("codex");
+
+  store.chooseMode("loopback");
+  await settle();
+  expect(store.mode()).toBe("loopback");
+  expect(store.selected()?.entry).toBe("fixture-scripted");
+  expect(store.effectiveConsent()).toEqual({
+    provider: "fixture",
+    modelId: "fixture-model",
+    api: "fixture",
+    baseUrl: "https://fixture.invalid",
+  });
+  expect(adaptationControls("ready").session).toBe(true);
+  expect(zeroCostBlock("loopback", "fixture-scripted", "agentic", store.effectiveConsent())).toBe(null);
+
+  store.selectRuntime(CODEX_RUNTIME, "loopback");
+  await store.openSession();
+  expect(store.sessionOpen()).toBe(false);
+  expect(store.openRefusal()?.message).toBe(ZERO_COST_GUARD_COPY);
+
+  store.selectRuntime(OMP_RUNTIME, "loopback");
+  await settle();
+  expect(store.effectiveConsent().baseUrl).toBe("http://127.0.0.1:43117/v1");
+  expect(store.profile()).toBe("pure_reasoning");
+  expect(adaptationControls("partial").policyCallbacks).toBe(false);
+  expect(zeroCostBlock("loopback", "omp", store.profile(), store.effectiveConsent())).toBe(null);
+  await store.openSession();
+  expect(store.sessionOpen()).toBe(true);
+  store.dispose();
+});
+
+test("partial runtime keeps no-policy agentic controls and surfaces probe refusal", async () => {
+  const discovery: DiscoveryView = {
+    runtimes: [OMP_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    detected: [],
+    adaptations: [
+      { entry: "omp", status: "partial", reason: "js_permission_callbacks_unsupported" },
+    ],
+    spellings: [{ spelling: "omp", entry: "omp" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      capabilities: PARTIAL_CAPABILITIES,
+      probe: async () => {
+        throw { code: "CONSENT_MISSING", message: "consent missing" };
+      },
+    }),
+  );
+  await store.discover();
+  await settle();
+  expect(store.selectedRuntime()?.entry).toBe("omp");
+  const pills = capabilityPills(store.capabilities()!);
+  expect(pills.find((pill) => pill.key === "agentic")?.on).toBe(true);
+  expect(pills.find((pill) => pill.key === "permissionPolicy")?.on).toBe(false);
+  expect(adaptationFor(store.discovery(), "omp")?.status).toBe("partial");
+  expect(adaptationControls("partial")).toEqual({ probe: true, session: true, policyCallbacks: false });
+  expect(adaptationCopy("partial", "js_permission_callbacks_unsupported")).toBe(
+    "No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.",
+  );
+  expect(store.policyChoice()).toBe("none");
+  await store.runProbe();
+  expect(store.probe()).toBe(null);
+  expect(store.probeRefusal()?.code).toBe("CONSENT_MISSING");
+  expect(store.probing()).toBe(false);
+  store.dispose();
 });
 
 test("customize drafts revert on toggle-off and rejected refresh", async () => {
@@ -573,62 +700,115 @@ test("customize drafts revert on toggle-off and rejected refresh", async () => {
 });
 
 test("null catalog fields display not provided and loopback preset stays concrete", async () => {
-  const app = await launch();
-  if (app.shows("id:runtime-codex")) {
-    await app.press("id:runtime-codex");
-    await app.waitFor("id:catalog-source", { timeout: 15_000 });
-    expect(app.value("id:consent-api")).toBe(NOT_PROVIDED_DESTINATION);
-    expect(app.value("id:consent-baseUrl")).toBe(NOT_PROVIDED_DESTINATION);
-    expect(app.value("id:consent-baseUrl")).not.toContain("127.0.0.1");
-  } else {
-    console.log("CODEX_DISPLAY_SKIPPED reason=codex-not-discovered");
-  }
-  await app.press("id:mode-loopback");
-  if (app.shows("id:runtime-omp")) {
-    await app.press("id:runtime-omp");
-    expect(app.value("id:consent-baseUrl")).toBe("http://127.0.0.1:43117/v1");
-    expect(app.value("id:consent-api")).toBe("openai-completions");
-  } else {
-    console.log("OMP_PRESET_SKIPPED reason=omp-not-discovered");
-  }
+  const discovery: DiscoveryView = {
+    runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME, OMP_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    detected: [],
+    adaptations: [
+      { entry: "codex", status: "partial", reason: "js_permission_callbacks_unsupported" },
+      { entry: "fixture-scripted", status: "ready", reason: "none" },
+      { entry: "omp", status: "partial", reason: "js_permission_callbacks_unsupported" },
+    ],
+    spellings: [
+      { spelling: "codex", entry: "codex" },
+      { spelling: "fixture-scripted", entry: "fixture-scripted" },
+      { spelling: "omp", entry: "omp" },
+    ],
+  };
+  const catalog: ModelCatalogView = {
+    providers: [{ id: "codex", models: [{ modelId: "gpt-5", api: null, baseUrl: null }] }],
+    source: "codex_model_list",
+    customizable: false,
+    readonlyReason: "runtime_managed_destination",
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, { capabilities: PARTIAL_CAPABILITIES, catalog }),
+  );
+  await store.discover();
+  await settle();
+  expect(store.selectedRuntime()?.entry).toBe("codex");
+  expect(store.catalog()?.readonlyReason).toBe("runtime_managed_destination");
+  const destination = store.effectiveConsent();
+  expect(destination.api).toBe("");
+  expect(destination.baseUrl).toBe("");
+  expect(destinationDisplay(destination.api, false)).toBe(NOT_PROVIDED_DESTINATION);
+  expect(destinationDisplay(destination.baseUrl, false)).toBe(NOT_PROVIDED_DESTINATION);
+  expect(destination.baseUrl).not.toContain("127.0.0.1");
+
+  store.chooseMode("loopback");
+  await settle();
+  store.selectRuntime(OMP_RUNTIME, "loopback");
+  await settle();
+  expect(store.effectiveConsent().baseUrl).toBe("http://127.0.0.1:43117/v1");
+  expect(store.effectiveConsent().api).toBe("openai-completions");
+  expect(store.profile()).toBe("pure_reasoning");
+  store.dispose();
 });
 
 test("bucket rows enter inspection state without a runtime handle", async () => {
-  const app = await launch();
-  await app.press("id:mode-loopback");
-  await app.press("id:runtime-fixture-scripted");
-  await app.waitFor("id:catalog-source", { timeout: 15_000 });
-  if (app.shows("id:bucket-row-notInstalled-vela")) {
-    await app.press("id:bucket-row-notInstalled-vela");
-    const texts = app.texts();
-    expect(texts).toContain("vela · inspection only (no runtime handle)");
-    expect(app.shows("id:selected-adaptation")).toBe(true);
-    expect(app.shows("id:catalog-source")).toBe(false);
-    expect(app.enabled("id:open-session")).toBe(false);
-    expect(app.enabled("id:probe-button")).toBe(false);
-    expect(app.enabled("id:catalog-refresh")).toBe(false);
-    expect(app.enabled("id:consent-provider")).toBe(false);
-    expect(texts).toContain(
-      "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
-    );
-    const rowTip = await tooltipTexts(app, "id:adaptation-tooltip-vela");
-    expect(rowTip).toContain("Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.");
-    const openTip = await tooltipTexts(app, "id:open-session");
-    expect(openTip).toContain("Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.");
-    const probeTip = await tooltipTexts(app, "id:probe-button");
-    expect(probeTip).toContain("Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.");
-  } else {
-    console.log("VELA_INSPECTION_SKIPPED reason=vela-not-in-notInstalled");
-  }
-  if (app.shows("id:bucket-row-detected-ollama")) {
-    await app.press("id:bucket-row-detected-ollama");
-    expect(app.texts()).toContain("Model server: this entry serves models and is not an agent runtime.");
-    expect(app.enabled("id:probe-button")).toBe(false);
-    expect(app.enabled("id:open-session")).toBe(false);
-    expect(app.enabled("id:catalog-refresh")).toBe(false);
-  } else {
-    console.log("OLLAMA_INSPECTION_SKIPPED reason=ollama-not-detected");
-  }
+  const discovery: DiscoveryView = {
+    runtimes: [FIXTURE_RUNTIME],
+    notInstalled: ["vela"],
+    probeFailed: [],
+    untrusted: [],
+    detected: ["ollama"],
+    adaptations: [
+      { entry: "fixture-scripted", status: "ready", reason: "none" },
+      { entry: "vela", status: "unadapted", reason: "no_headless_transport" },
+      { entry: "ollama", status: "model_server", reason: "model_server" },
+    ],
+    spellings: [
+      { spelling: "fixture-scripted", entry: "fixture-scripted" },
+      { spelling: "vela", entry: "vela" },
+      { spelling: "ollama", entry: "ollama" },
+    ],
+  };
+  const store = createStore(async () => fakeHub(discovery));
+  await store.discover();
+  await settle();
+
+  store.selectInspection("vela");
+  expect(store.selected()).toEqual({ entry: "vela", spelling: "vela", handle: null });
+  expect(store.selectedRuntime()).toBe(null);
+  expect(store.capabilities()).toBe(null);
+  expect(store.catalog()).toBe(null);
+  expect(store.probe()).toBe(null);
+  expect(store.probeRefusal()).toBe(null);
+  expect(adaptationFor(store.discovery(), "vela")).toEqual({
+    entry: "vela",
+    status: "unadapted",
+    reason: "no_headless_transport",
+  });
+  expect(adaptationCopy("unadapted", "no_headless_transport")).toBe(
+    "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
+  );
+  expect(adaptationControls("unadapted")).toEqual({
+    probe: false,
+    session: false,
+    policyCallbacks: false,
+  });
+
+  store.selectInspection("ollama");
+  expect(store.selected()).toEqual({ entry: "ollama", spelling: "ollama", handle: null });
+  expect(store.selectedRuntime()).toBe(null);
+  expect(store.capabilities()).toBe(null);
+  expect(store.catalog()).toBe(null);
+  expect(adaptationFor(store.discovery(), "ollama")).toEqual({
+    entry: "ollama",
+    status: "model_server",
+    reason: "model_server",
+  });
+  expect(adaptationCopy("model_server", "model_server")).toBe(
+    "Model server: this entry serves models and is not an agent runtime.",
+  );
+  expect(adaptationControls("model_server")).toEqual({
+    probe: false,
+    session: false,
+    policyCallbacks: false,
+  });
+  store.dispose();
 });
 
 test("stale probe completions cannot repopulate inspection selection", async () => {
@@ -748,14 +928,90 @@ test("stale probe completions cannot repopulate inspection selection", async () 
   store.dispose();
 });
 
-test("alias spelling row renders the mapped adaptation tag", async () => {
-  const app = await launch();
-  if (app.shows("id:bucket-row-notInstalled-claude-code")) {
-    expect(app.shows("id:adaptation-claude-code")).toBe(true);
-    await app.press("id:bucket-row-notInstalled-claude-code");
-    expect(app.texts()).toContain("claude-code · inspection only (no runtime handle)");
-    expect(app.shows("id:selected-adaptation")).toBe(true);
-  } else {
-    console.log("CLAUDE_ALIAS_SKIPPED reason=claude-code-not-in-notInstalled");
-  }
+test("alias spelling inspection selects the mapped adaptation tag", async () => {
+  const discovery: DiscoveryView = {
+    runtimes: [FIXTURE_RUNTIME],
+    notInstalled: ["claude-code"],
+    probeFailed: [],
+    untrusted: [],
+    detected: [],
+    adaptations: [
+      { entry: "fixture-scripted", status: "ready", reason: "none" },
+      { entry: "claude", status: "unadapted", reason: "not_installed" },
+    ],
+    spellings: [
+      { spelling: "fixture-scripted", entry: "fixture-scripted" },
+      { spelling: "claude", entry: "claude" },
+      { spelling: "claude-code", entry: "claude" },
+    ],
+  };
+  const store = createStore(async () => fakeHub(discovery));
+  await store.discover();
+  await settle();
+  store.selectInspection("claude-code");
+  expect(store.selected()).toEqual({ entry: "claude", spelling: "claude-code", handle: null });
+  expect(store.selectedRuntime()).toBe(null);
+  expect(adaptationFor(store.discovery(), "claude-code")).toEqual({
+    entry: "claude",
+    status: "unadapted",
+    reason: "not_installed",
+  });
+  expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
+  expect(adaptationControls("unadapted")).toEqual({
+    probe: false,
+    session: false,
+    policyCallbacks: false,
+  });
+  store.dispose();
+});
+
+test("refused session close keeps the session open and retry succeeds", async () => {
+  const discovery: DiscoveryView = {
+    runtimes: [FIXTURE_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    detected: [],
+    adaptations: [{ entry: "fixture-scripted", status: "ready", reason: "none" }],
+    spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
+  };
+  let closeAttempts = 0;
+  const session = {
+    close: async () => {
+      closeAttempts += 1;
+      if (closeAttempts === 1) {
+        throw { code: "RECLAIM_UNVERIFIED", message: "reclaim could not be proven" };
+      }
+      return RECLAIM_PROOF;
+    },
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, { openSession: async () => session }),
+  );
+  await store.discover();
+  await settle();
+  store.chooseMode("loopback");
+  await settle();
+  expect(store.selected()?.entry).toBe("fixture-scripted");
+  await store.openSession();
+  expect(store.sessionOpen()).toBe(true);
+  expect(store.sessionInfo()?.entry).toBe("fixture-scripted");
+
+  await store.closeSession();
+  expect(closeAttempts).toBe(1);
+  expect(store.closeRefusal()?.code).toBe("RECLAIM_UNVERIFIED");
+  expect(store.closeRefusal()?.message).toBe("reclaim could not be proven");
+  expect(store.sessionOpen()).toBe(true);
+  expect(store.sessionInfo()?.entry).toBe("fixture-scripted");
+  expect(store.closing()).toBe(false);
+  expect(store.reclaim()).toBe(null);
+
+  await store.closeSession();
+  expect(closeAttempts).toBe(2);
+  expect(store.sessionOpen()).toBe(false);
+  expect(store.sessionInfo()).toBe(null);
+  expect(store.closeRefusal()).toBe(null);
+  expect(store.closing()).toBe(false);
+  expect(store.reclaim()).toEqual(RECLAIM_PROOF);
+  store.dispose();
 });

@@ -193,12 +193,15 @@ const server = createServer(async (request, response) => {
   }
   const model = typeof body.model === "string" && body.model.length > 0 ? body.model : defaultModel;
   const stream = body.stream === true;
-  console.log(`LOOPBACK_REQUEST ${method} ${path} model=${model} stream=${String(stream)}`);
+  let route = "messages";
+  if (path === "/v1/chat/completions") route = "chat-completions";
+  else if (path === "/v1/responses") route = "responses";
+  console.log(`LOOPBACK_REQUEST method=POST route=${route} stream=${String(stream)}`);
   if (stream) {
     const frames =
-      path === "/v1/chat/completions"
+      route === "chat-completions"
         ? chatFrames(model)
-        : path === "/v1/responses"
+        : route === "responses"
           ? responsesFrames(model)
           : messagesFrames(model);
     response.writeHead(200, {
@@ -211,9 +214,9 @@ const server = createServer(async (request, response) => {
     return;
   }
   const payload =
-    path === "/v1/chat/completions"
+    route === "chat-completions"
       ? chatJson(model)
-      : path === "/v1/responses"
+      : route === "responses"
         ? responseJson(model, "completed")
         : messageJson(model, "end_turn");
   response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-cache" });

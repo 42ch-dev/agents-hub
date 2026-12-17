@@ -1405,16 +1405,16 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     setReclaim(null);
     try {
       const proof = await session.close();
-      if (!disposed) setReclaim(proof);
+      session = null;
+      if (!disposed) {
+        setReclaim(proof);
+        setSessionOpen(false);
+        setSessionInfo(null);
+      }
     } catch (error) {
       if (!disposed) setCloseRefusal(toRefusal(error));
     } finally {
-      session = null;
-      if (!disposed) {
-        setSessionOpen(false);
-        setSessionInfo(null);
-        setClosing(false);
-      }
+      if (!disposed) setClosing(false);
     }
   }
 
