@@ -42,9 +42,10 @@ fn three_entry_manifest_round_trips_through_json() {
 
 #[test]
 fn normalize_trims_and_lowercases() {
-    let manifest =
-        Manifest::parse(r#"{"entries": [{"id": "command-owner", "command": "  SHARED  "}]}"#)
-            .expect("parse command");
+    let manifest = Manifest::parse(
+        r#"{"entries": [{"id": "command-owner", "command": "  SHARED  ", "transport": {"acp": {"args": []}}}]}"#,
+    )
+    .expect("parse command");
     assert_eq!(
         manifest
             .normalize(" shared ")
@@ -55,12 +56,20 @@ fn normalize_trims_and_lowercases() {
 
 #[test]
 fn duplicate_ids_and_ambiguous_aliases_are_refused() {
-    let duplicate = Manifest::parse(r#"{"entries": [{"id": "same"}, {"id": "same"}]}"#)
-        .expect_err("duplicate id must fail");
+    let duplicate = Manifest::parse(
+        r#"{"entries": [
+            {"id": "same", "transport": {"acp": {"args": []}}},
+            {"id": "same", "transport": {"acp": {"args": []}}}
+        ]}"#,
+    )
+    .expect_err("duplicate id must fail");
     assert!(matches!(duplicate, ManifestError::DuplicateId(id) if id == "same"));
 
     let ambiguous = Manifest::parse(
-        r#"{"entries": [{"id": "one", "aliases": [" Shared "]}, {"id": "two", "command": "shared"}]}"#,
+        r#"{"entries": [
+            {"id": "one", "aliases": [" Shared "], "transport": {"acp": {"args": []}}},
+            {"id": "two", "command": "shared", "transport": {"acp": {"args": []}}}
+        ]}"#,
     )
     .expect_err("ambiguous alias must fail");
     assert!(matches!(ambiguous, ManifestError::AmbiguousAlias(alias) if alias == "shared"));
@@ -69,13 +78,19 @@ fn duplicate_ids_and_ambiguous_aliases_are_refused() {
 #[test]
 fn alias_shadowing_canonical_id_is_rejected_and_canonical_wins() {
     let collision = Manifest::parse(
-        r#"{"entries": [{"id": "owner", "command": "shared"}, {"id": "other", "aliases": [" OWNER "]}]}"#,
+        r#"{"entries": [
+            {"id": "owner", "command": "shared", "transport": {"acp": {"args": []}}},
+            {"id": "other", "aliases": [" OWNER "], "transport": {"acp": {"args": []}}}
+        ]}"#,
     )
     .expect_err("alias shadowing canonical ID must fail");
     assert!(matches!(collision, ManifestError::AmbiguousAlias(alias) if alias == "owner"));
 
     let duplicate_alias = Manifest::parse(
-        r#"{"entries": [{"id": "one", "aliases": ["Shared"]}, {"id": "two", "aliases": [" shared "]}]}"#,
+        r#"{"entries": [
+            {"id": "one", "aliases": ["Shared"], "transport": {"acp": {"args": []}}},
+            {"id": "two", "aliases": [" shared "], "transport": {"acp": {"args": []}}}
+        ]}"#,
     )
     .expect_err("duplicate normalized alias must fail");
     assert!(matches!(duplicate_alias, ManifestError::AmbiguousAlias(alias) if alias == "shared"));
@@ -152,47 +167,83 @@ fn classification_fields_are_refused_by_manifest_v1() {
 }
 
 #[test]
-fn tui_only_and_model_server_entries_remain_null_detection_only() {
+fn builtin_manifest_has_26_transport_bearing_entries() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-    for (id, command) in [("crush", "crush"), ("ollama", "ollama")] {
-        let entry = manifest
+    assert_eq!(
+        manifest
             .entries
             .iter()
-            .find(|entry| entry.id == id)
-            .unwrap_or_else(|| panic!("missing classification entry {id}"));
-        assert_eq!(entry.command.as_deref(), Some(command), "{id}");
-        assert!(entry.aliases.is_empty(), "{id}");
-        assert_eq!(entry.transport, None, "{id} must remain transport: null");
-        assert_eq!(
-            manifest.normalize(command).map(|entry| entry.id.as_str()),
-            Some(id),
-            "{id}"
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "claude",
+            "codex",
+            "dsh",
+            "omp",
+            "hermes",
+            "devin",
+            "opencode",
+            "grok",
+            "kimi",
+            "cursor-agent",
+            "qwen",
+            "qodercli",
+            "copilot",
+            "amp",
+            "kiro-cli",
+            "kilo",
+            "vibe-acp",
+            "agy",
+            "codebuddy",
+            "pi",
+            "goose",
+            "gemini",
+            "mastracode",
+            "muse",
+            "command-code",
+            "prime-agent",
+        ]
+    );
+    let mut acp = 0usize;
+    let mut native_sdk = 0usize;
+    let mut rpc = 0usize;
+    for entry in &manifest.entries {
+        match &entry.transport {
+            Transport::Acp { .. } => acp += 1,
+            Transport::NativeSdk { .. } => native_sdk += 1,
+            Transport::Rpc { .. } => rpc += 1,
+        }
+    }
+    assert_eq!((acp, native_sdk, rpc), (21, 3, 2));
+    for removed in [
+        "vela",
+        "opencode-cli",
+        "traecli",
+        "deepseek",
+        "aider",
+        "reasonix",
+        "mimo",
+        "atomcode",
+        "pig",
+        "crush",
+        "ollama",
+        "dsh-tui",
+    ] {
+        assert!(
+            !manifest.entries.iter().any(|entry| entry.id == removed),
+            "removed id {removed} must be absent"
         );
     }
-    let parsed = Manifest::parse(
-        r#"{"version":1,"entries":[
-            {"id":"crush","command":"crush","transport":null},
-            {"id":"ollama","command":"ollama","transport":null}
-        ]}"#,
-    )
-    .expect("null transport is valid manifest v1");
-    assert!(parsed.entries.iter().all(|entry| entry.transport.is_none()));
 }
 
 #[test]
-fn deferred_pig_entry_remains_transport_null() {
-    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-    let entry = manifest
-        .entries
-        .iter()
-        .find(|entry| entry.id == "pig")
-        .expect("pig catalog entry must remain present");
-    assert_eq!(entry.command.as_deref(), Some("pig"));
-    assert!(entry.aliases.is_empty());
-    assert_eq!(
-        entry.transport, None,
-        "pig admission is deferred until v0.9.5 parity is evidenced"
-    );
+fn missing_or_null_transport_is_rejected() {
+    let missing = Manifest::parse(r#"{"entries":[{"id":"missing"}]}"#)
+        .expect_err("missing transport must fail");
+    assert!(matches!(missing, ManifestError::Parse(_)), "{missing:?}");
+    let null = Manifest::parse(r#"{"entries":[{"id":"null","transport":null}]}"#)
+        .expect_err("null transport must fail");
+    assert!(matches!(null, ManifestError::Parse(_)), "{null:?}");
 }
 
 #[test]
@@ -300,7 +351,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
         );
         assert_eq!(
             entry.transport,
-            Some(expected_transport(transport, recipe, args)),
+            expected_transport(transport, recipe, args),
             "{id}"
         );
         for alias in expected_aliases {
@@ -333,15 +384,6 @@ fn builtin_executable_anchors_match_pinned_recipes() {
     assert!(
         canonical.is_disjoint(&aliases),
         "alias shadows a canonical command"
-    );
-    let executable = manifest
-        .entries
-        .iter()
-        .filter(|entry| entry.transport.is_some())
-        .count();
-    assert!(
-        executable >= 10,
-        "only {executable} executable declarations"
     );
     assert!(manifest.normalize("not-an-installed-alias").is_none());
 }
@@ -381,7 +423,7 @@ fn native_sdk_schema_accepts_claude_and_dsh() {
         let parsed = Manifest::parse(&manifest.to_string()).expect("native SDK schema");
         assert_eq!(
             parsed.entries[0].transport,
-            Some(expected_transport("native_sdk", sdk, &[]))
+            expected_transport("native_sdk", sdk, &[])
         );
     }
 }
@@ -409,12 +451,16 @@ fn builtin_transport_fields_reject_unknown_and_pty_arguments() {
 #[test]
 fn over_replaces_set_fields_and_inherits_unset_fields() {
     let builtin = three_entries().entries.remove(0);
+    let override_transport = Transport::Rpc {
+        protocol: "override-v1".into(),
+        args: vec![],
+    };
     let override_ = Entry {
         id: builtin.id.clone(),
         display_name: None,
         command: Some("cursor-agent-preview".into()),
         aliases: vec!["preview".into()],
-        transport: None,
+        transport: override_transport.clone(),
         probe: Some(Probe {
             shells: vec![ProbeShell::Sh],
         }),
@@ -424,7 +470,7 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
     assert_eq!(merged.display_name, builtin.display_name);
     assert_eq!(merged.command.as_deref(), Some("cursor-agent-preview"));
     assert_eq!(merged.aliases, vec!["preview"]);
-    assert_eq!(merged.transport, builtin.transport);
+    assert_eq!(merged.transport, override_transport);
     assert_eq!(merged.probe.unwrap().shells, vec![ProbeShell::Sh]);
 
     let empty = Entry {
@@ -432,7 +478,7 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
         display_name: None,
         command: None,
         aliases: vec![],
-        transport: None,
+        transport: builtin.transport.clone(),
         probe: None,
     };
     assert_eq!(
@@ -450,7 +496,7 @@ fn over_refuses_mismatched_ids() {
             display_name: None,
             command: None,
             aliases: vec![],
-            transport: None,
+            transport: builtin.transport.clone(),
             probe: None,
         })
         .expect_err("mismatched id must fail");
@@ -500,10 +546,10 @@ fn resolve_layers_app_then_user_over_builtin_field_by_field() {
     assert_eq!(entry.aliases, vec!["user-agent"]);
     assert_eq!(
         entry.transport,
-        Some(Transport::NativeSdk {
+        Transport::NativeSdk {
             sdk: Sdk::Codex,
             args: vec!["--app".into()],
-        })
+        }
     );
     assert_eq!(entry.probe, builtin.entries[0].probe);
 }
@@ -511,10 +557,14 @@ fn resolve_layers_app_then_user_over_builtin_field_by_field() {
 #[test]
 fn resolve_keeps_builtin_order_and_appends_new_ids() {
     let builtin = three_entries();
-    let user = Manifest::parse(r#"{"entries": [{"id": "user-only", "command": "user-only"}]}"#)
-        .expect("user entry");
-    let app = Manifest::parse(r#"{"entries": [{"id": "app-only", "aliases": ["app"]}]}"#)
-        .expect("app entry");
+    let user = Manifest::parse(
+        r#"{"entries": [{"id": "user-only", "command": "user-only", "transport": {"acp": {"args": []}}}]}"#,
+    )
+    .expect("user entry");
+    let app = Manifest::parse(
+        r#"{"entries": [{"id": "app-only", "aliases": ["app"], "transport": {"acp": {"args": []}}}]}"#,
+    )
+    .expect("app entry");
     let resolved = resolve(
         &builtin,
         &Overrides {
@@ -536,7 +586,7 @@ fn resolve_keeps_builtin_order_and_appends_new_ids() {
 #[test]
 fn probe_commands_returns_each_command_and_alias() {
     let manifest = Manifest::parse(
-        r#"{"entries": [{"id": "one", "command": "one", "aliases": ["uno", "1"]}]}"#,
+        r#"{"entries": [{"id": "one", "command": "one", "aliases": ["uno", "1"], "transport": {"acp": {"args": []}}}]}"#,
     )
     .expect("probe manifest");
     assert_eq!(

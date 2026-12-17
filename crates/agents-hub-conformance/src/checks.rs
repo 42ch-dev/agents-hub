@@ -449,17 +449,11 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
     fs::copy(&suite.binary, &untrusted).map_err(|_| Refusal::Internal)?;
     fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o777))
         .map_err(|_| Refusal::Internal)?;
-    let detect = bin.join("conf-detect");
-    fs::copy(&suite.binary, &detect).map_err(|_| Refusal::Internal)?;
-    fs::set_permissions(&detect, fs::Permissions::from_mode(0o755))
-        .map_err(|_| Refusal::Internal)?;
-
     let manifest = Manifest::parse(
         r#"{"version":1,"entries":[
             {"id":"alias-target","command":"conf-tool","aliases":["conf-alias"],"transport":{"acp":{"args":[]}}},
             {"id":"absent-tool","command":"conf-absent","transport":{"acp":{"args":[]}}},
-            {"id":"untrusted-tool","command":"conf-untrusted","transport":{"acp":{"args":[]}}},
-            {"id":"detect-only","command":"conf-detect","transport":null}
+            {"id":"untrusted-tool","command":"conf-untrusted","transport":{"acp":{"args":[]}}}
         ]}"#,
     )
     .map_err(|_| Refusal::InvalidInput)?;
@@ -489,21 +483,15 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
         .iter()
         .filter(|answer| matches!(answer, ShellAnswer::Clean(_)))
         .count();
-    let detected_entry = manifest
-        .normalize("conf-detect")
-        .filter(|entry| entry.transport.is_none())
-        .is_some();
     let mut verified = 0usize;
     let mut absent = 0usize;
     let mut untrusted_count = 0usize;
     let mut probe_failed = 0usize;
-    let mut detected_candidates = 0usize;
     for (command, verdict) in &report.candidates {
         match (command.as_str(), verdict) {
             ("conf-tool", Discovered::Verified(_)) => verified += 1,
             ("conf-absent", Discovered::NotInstalled) => absent += 1,
             ("conf-untrusted", Discovered::UntrustedFile(_)) => untrusted_count += 1,
-            ("conf-detect", Discovered::Detected) => detected_candidates += 1,
             (_, Discovered::ProbeFailed(_)) => probe_failed += 1,
             _ => {}
         }
@@ -513,8 +501,6 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
         format!("verified={verified}"),
         format!("not_installed={absent}"),
         format!("untrusted={untrusted_count}"),
-        format!("detection_only={}", usize::from(detected_entry)),
-        format!("detection_candidates={detected_candidates}"),
         format!("probe_failed={probe_failed}"),
         format!("clean_batches={clean_batches}"),
         format!("elapsed_ms={}", started.elapsed().as_millis()),
@@ -530,9 +516,6 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
     }
     if untrusted_count != 1 {
         return Err(Refusal::UntrustedFile);
-    }
-    if !detected_entry || detected_candidates != 1 {
-        return Err(Refusal::ProtocolError);
     }
     Ok(evidence)
 }

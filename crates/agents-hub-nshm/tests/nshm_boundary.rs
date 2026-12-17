@@ -134,10 +134,9 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
 }
 
 #[test]
-fn discovery_view_documents_detection_only_spellings() {
+fn discovery_view_documents_opaque_buckets() {
     let declarations = declarations().declarations;
     for field in [
-        "detected: (string)[]",
         "notInstalled: (string)[]",
         "probeFailed: (string)[]",
         "untrusted: (string)[]",
@@ -149,6 +148,10 @@ fn discovery_view_documents_detection_only_spellings() {
             "missing discovery field {field}:\n{declarations}"
         );
     }
+    assert!(
+        !declarations.contains("detected:"),
+        "detected bucket must be removed:\n{declarations}"
+    );
 }
 
 #[test]

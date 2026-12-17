@@ -3,47 +3,66 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 #[cfg(feature = "fixture")]
-use std::rc::Rc;
-#[cfg(feature = "fixture")]
 use std::sync::atomic::AtomicU64;
 #[cfg(any(feature = "fixture", test))]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+#[cfg(any(feature = "fixture", test))]
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
+#[cfg(test)]
+use agents_hub::discovery::Discovery;
+use agents_hub::discovery::{Discovered, ProbeEnv};
+#[cfg(any(feature = "fixture", test))]
 use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, Supervisor, TreeExit,
-};
-use agents_hub::{
-    Capabilities, CatalogSource, Destination, Driver, FrameSink, ModelCatalog, ModelInfo,
-    PermissionDecision, PermissionRequest, ProviderInfo, PureReasoning, Refusal, Refused,
-    RuntimeRegistry, Session as DriverSession, SessionOptions, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest,
-};
-#[cfg(any(feature = "fixture", test))]
-use agents_hub::{DriverId, ProbeReport, SessionHandle};
-#[cfg(any(feature = "fixture", test))]
-use async_trait::async_trait;
-use nsh_core::element::{
-    Callback, Instance, JsError, JsObject, PropEnum, Registry, class, native_module,
+    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
 #[cfg(feature = "fixture")]
+use agents_hub::{
+    CatalogSource, Destination, ModelCatalog, ModelInfo, ProviderInfo, StopReason,
+};
+#[cfg(any(feature = "fixture", test))]
+use agents_hub::{
+    Driver, DriverId, FrameSink, PermissionDecision, PermissionRequest, ProbeReport,
+    RuntimeRegistry, Session as DriverSession, SessionHandle, TurnFrame, TurnOutcome,
+    TurnRequest,
+};
+use agents_hub::{Capabilities, PureReasoning, Refusal, Refused, SessionOptions, Transport};
+#[cfg(any(feature = "fixture", test))]
+use async_trait::async_trait;
+use nsh_core::element::{Instance, JsError, Registry, class, native_module};
+#[cfg(feature = "fixture")]
 use nsh_core::fake::Fake;
+#[cfg(feature = "fixture")]
 use serde_json::Value;
 #[cfg(feature = "fixture")]
 use serde_json::json;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+
 pub mod callback;
 mod events;
 #[cfg(feature = "fixture")]
 mod fixture_process;
 #[cfg(feature = "fixture")]
 mod latency;
-use events::{EventMapper, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_TURN};
+mod session;
+mod views;
+#[cfg(test)]
+use events::EventMapper;
+#[cfg(test)]
+use session::FrameBudget;
+#[cfg(any(feature = "fixture", test))]
+use session::JsFrameSink;
 pub use events::{FrameView, StatusMessage};
+pub use session::Session;
 #[cfg(feature = "fixture")]
-use latency::LatencyTurnView;
+pub use session::RpcWriteView;
+pub use views::{
+    AdaptationView, CapabilityView, ContractView, DestinationView, DiscoveryView, ModelCatalogView,
+    ModelView, OpenOptions, PermissionDecisionView, PermissionRequestView, ProbeView, ProviderView,
+    ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView, SpellingView, StopView,
+    TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime, refusal_to_js_error,
+};
 
 /// The native set imported as `agents-hub`.
 #[native_module("agents-hub")]
@@ -53,115 +72,7 @@ fn native(registry: &mut Registry) {
     #[cfg(feature = "fixture")]
     {
         registry.fake("agents-hub", Arc::new(fixture::HubFake));
-        backend()
-            .expect("fixture backend")
-            .add_driver(Arc::new(fixture_process::LatencyDriver));
     }
-}
-
-type DriverList = Vec<(Transport, Arc<dyn Driver>)>;
-
-#[derive(Clone)]
-struct Backend {
-    registry: RuntimeRegistry,
-    runtimes: Arc<Mutex<BTreeMap<String, Transport>>>,
-    drivers: Arc<Mutex<DriverList>>,
-}
-
-impl Backend {
-    fn new() -> Self {
-        Self {
-            registry: RuntimeRegistry::new(),
-            runtimes: Arc::new(Mutex::new(BTreeMap::new())),
-            drivers: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    fn driver(&self, transport: &Transport) -> Result<Arc<dyn Driver>, Refused> {
-        let drivers = self.drivers.lock().expect("driver registry poisoned");
-        drivers
-            .iter()
-            .find(|(candidate, _)| same_transport(candidate, transport))
-            .map(|(_, driver)| driver.clone())
-            .ok_or(Refusal::Unsupported.into())
-    }
-
-    #[cfg(any(
-        feature = "acp",
-        feature = "codex",
-        feature = "claude",
-        feature = "dsh",
-        feature = "omp-rpc",
-        feature = "fixture",
-        test
-    ))]
-    fn add_driver(&self, driver: Arc<dyn Driver>) {
-        self.drivers
-            .lock()
-            .expect("driver registry poisoned")
-            .push((driver.transport(), driver));
-    }
-
-    fn runtime_handle(&self, token: &str) -> Result<agents_hub::RuntimeHandle, Refused> {
-        self.registry
-            .list()
-            .into_iter()
-            .find(|handle| handle.as_str() == token)
-            .ok_or(Refusal::UnknownRuntime.into())
-    }
-
-    fn runtime_transport(&self, token: &str) -> Result<Transport, Refused> {
-        self.runtimes
-            .lock()
-            .expect("runtime registry poisoned")
-            .get(token)
-            .cloned()
-            .ok_or(Refusal::UnknownRuntime.into())
-    }
-
-    fn register(&self, token: String, transport: Transport) {
-        self.runtimes
-            .lock()
-            .expect("runtime registry poisoned")
-            .insert(token, transport);
-    }
-}
-
-/// Compares driver identity: the variant plus `sdk` / `protocol`; launch `args` are not identity.
-fn same_transport(a: &Transport, b: &Transport) -> bool {
-    match (a, b) {
-        (Transport::Acp { .. }, Transport::Acp { .. }) => true,
-        (Transport::NativeSdk { sdk: x, .. }, Transport::NativeSdk { sdk: y, .. }) => x == y,
-        (Transport::Rpc { protocol: x, .. }, Transport::Rpc { protocol: y, .. }) => x == y,
-        _ => false,
-    }
-}
-
-static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLock::new(|| {
-    let backend = Backend::new();
-    #[cfg(feature = "acp")]
-    backend.add_driver(Arc::new(agents_hub::AcpDriver::new()));
-    #[cfg(feature = "codex")]
-    backend.add_driver(Arc::new(agents_hub::CodexDriver));
-    #[cfg(feature = "claude")]
-    backend.add_driver(Arc::new(agents_hub::ClaudeDriver));
-    #[cfg(feature = "dsh")]
-    backend.add_driver(Arc::new(agents_hub::DshDriver::default()));
-    #[cfg(feature = "omp-rpc")]
-    backend.add_driver(Arc::new(agents_hub::OmpRpcDriver::new()));
-    #[cfg(feature = "pi-rpc")]
-    backend.add_driver(Arc::new(agents_hub::PiRpcDriver::default()));
-    #[cfg(feature = "fixture")]
-    backend.add_driver(Arc::new(fixture::ScriptedDriver));
-    Mutex::new(Some(backend))
-});
-
-fn backend() -> Result<Backend, Refused> {
-    BACKEND
-        .lock()
-        .expect("backend registry poisoned")
-        .clone()
-        .ok_or(Refusal::HandleClosed.into())
 }
 
 fn scripted_transport(transport: &Transport) -> bool {
@@ -184,1345 +95,32 @@ fn nshm_capabilities(mut capabilities: Capabilities, scripted: bool) -> Capabili
     capabilities
 }
 
-const MODEL_SERVER_ENTRIES: &[&str] = &["ollama"];
-// shortcut: local entry lists because the manifest has no kind field; upgrade to a manifest field when a third kind appears.
-const DETECTION_ONLY_ENTRIES: &[&str] = &["crush", "dsh-tui"];
-
-/// Adaptation facts for one manifest entry; no host details.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct AdaptationView {
-    /// Manifest entry identifier.
-    pub entry: String,
-    /// Adaptation status literal.
-    pub status: String,
-    /// Stable machine-readable reason key.
-    pub reason: String,
-}
-
-/// One discovery spelling and its manifest entry.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct SpellingView {
-    /// Original discovery spelling.
-    pub spelling: String,
-    /// Manifest entry identifier.
-    pub entry: String,
-}
-
-fn classify(
-    entry: &str,
-    transport: Option<&Transport>,
-    discovered: &Discovered,
-    backend: &Backend,
-) -> AdaptationView {
-    let view = |status: &str, reason: &str| AdaptationView {
-        entry: entry.to_owned(),
-        status: status.to_owned(),
-        reason: reason.to_owned(),
-    };
-    if matches!(discovered, Discovered::ProbeFailed(_)) {
-        return view("probe_failed", "discovery_probe_failed");
-    }
-    if matches!(discovered, Discovered::UntrustedFile(_)) {
-        return view("probe_failed", "untrusted_file");
-    }
-    let Some(transport) = transport else {
-        if MODEL_SERVER_ENTRIES.contains(&entry) {
-            return view("model_server", "model_server");
-        }
-        if DETECTION_ONLY_ENTRIES.contains(&entry) {
-            return view("detection_only", "no_headless_transport");
-        }
-        return view("unadapted", "no_headless_transport");
-    };
-    let Ok(driver) = backend.driver(transport) else {
-        return view("unadapted", "driver_not_registered");
-    };
-    if matches!(discovered, Discovered::NotInstalled) {
-        return view("unadapted", "not_installed");
-    }
-    let scripted = scripted_transport(transport);
-    if nshm_capabilities(driver.declared(), scripted).permission_policy {
-        view("ready", "none")
-    } else {
-        view("partial", "js_permission_callbacks_unsupported")
-    }
-}
-/// Collapses per-spelling discovery verdicts into one verdict per manifest entry.
-/// A verified alias outranks any non-verified verdict for the same entry.
-fn collapse_verdicts(
-    manifest: &agents_hub::manifest::Manifest,
-    candidates: &[(String, Discovered)],
-) -> BTreeMap<String, Discovered> {
-    let mut verdicts: BTreeMap<String, Discovered> = BTreeMap::new();
-    for (command, discovered) in candidates {
-        if let Some(entry) = manifest.normalize(command) {
-            verdicts
-                .entry(entry.id.clone())
-                .and_modify(|current| {
-                    if matches!(discovered, Discovered::Verified(_)) {
-                        *current = discovered.clone();
-                    }
-                })
-                .or_insert_with(|| discovered.clone());
-        }
-    }
-    verdicts
-}
-
-/// Options accepted by the asynchronous factory.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct OpenOptions {
-    /// Isolated working location for harness sessions.
-    pub cwd: Option<String>,
-}
-
-/// Opaque discovery facts; host runtime details stay in the kernel.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct DiscoveryView {
-    /// Verified runtime handles.
-    pub runtimes: Vec<RuntimeView>,
-    /// Command or alias spellings that were not installed.
-    pub not_installed: Vec<String>,
-    /// Command or alias spellings whose runtime probe failed.
-    pub probe_failed: Vec<String>,
-    /// Command or alias spellings whose runtime failed trust checks.
-    pub untrusted: Vec<String>,
-    /// Command or alias spellings detected without a verified transport.
-    pub detected: Vec<String>,
-    /// One adaptation verdict per manifest entry, in manifest order.
-    pub adaptations: Vec<AdaptationView>,
-    /// Discovery spellings in report order, mapped to manifest entries.
-    pub spellings: Vec<SpellingView>,
-}
-
-/// Negotiated handshake facts without host runtime details.
-#[derive(Debug, Clone, PartialEq, JsObject)]
-#[prop(exact)]
-pub struct ProbeView {
-    /// Runtime that completed the handshake.
-    pub runtime: RuntimeView,
-    /// Driver identifier.
-    pub driver: String,
-    /// Declared capabilities intersected with observations.
-    pub negotiated: CapabilityView,
-    /// Handshake duration in milliseconds.
-    pub handshake_ms: f64,
-}
-
-/// Consent-bound destination supplied by the consumer.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct DestinationView {
-    /// Provider identifier.
-    pub provider: String,
-    /// Pinned model identifier.
-    pub model_id: String,
-    /// API protocol identifier.
-    pub api: String,
-    /// Upstream base URL.
-    pub base_url: String,
-}
-
-/// Tool permission details; tool inputs contain no host details.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct PermissionRequestView {
-    /// Tool name.
-    pub tool: String,
-    /// Human-readable request summary.
-    pub summary: String,
-}
-
-/// The consumer's answer to one tool permission request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct PermissionDecisionView {
-    /// Whether this request is allowed.
-    pub allow: bool,
-}
-
-impl From<PermissionDecisionView> for PermissionDecision {
-    fn from(decision: PermissionDecisionView) -> Self {
-        if decision.allow {
-            Self::AllowOnce
-        } else {
-            Self::Deny
-        }
-    }
-}
-
-/// Exact session contract selector.
-#[derive(Debug, Clone, JsObject)]
-#[prop(exact)]
-pub struct ContractView {
-    /// Requested profile.
-    pub profile: String,
-    /// Optional tool permission policy for agentic sessions; real-driver callbacks fail closed.
-    pub policy: Option<callback::PolicyCallback<PermissionRequestView, PermissionDecisionView>>,
-}
-
-/// Exact turn request union.
-#[derive(Debug, Clone, JsObject)]
-#[prop(exact)]
-pub struct TurnRequestView {
-    /// Requested profile.
-    pub profile: String,
-    /// Consent destination for a sealed turn.
-    pub consent: Option<DestinationView>,
-    /// Prompt sent to the harness.
-    pub prompt: String,
-    /// Consumer output schema for a sealed turn.
-    pub output_schema: Option<Value>,
-}
-
-/// Stable final stop information.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct StopView {
-    /// Stop reason variant name.
-    pub reason: String,
-    /// Refusal code when the turn stopped on a refusal.
-    pub code: Option<RefusalCode>,
-}
-
-/// Exactly one final turn outcome.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct TurnOutcomeView {
-    /// Stable stop information.
-    pub stop: StopView,
-}
-
-impl From<TurnOutcome> for TurnOutcomeView {
-    fn from(outcome: TurnOutcome) -> Self {
-        let (reason, code) = match outcome.stop {
-            StopReason::EndTurn => ("end_turn", None),
-            StopReason::MaxTurns => ("max_turns", None),
-            StopReason::Cancelled => ("cancelled", None),
-            StopReason::Refused(refusal) => ("refused", RefusalCode::from_refusal(refusal)),
-        };
-        Self {
-            stop: StopView {
-                reason: reason.to_owned(),
-                code,
-            },
-        }
-    }
-}
-
-/// Reclaim facts without process names or identities.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct ReclaimProofView {
-    /// Why reclaim was requested.
-    pub reason: String,
-    /// Separate leader-exit observation.
-    pub leader_exit: String,
-    /// Separate tree-exit observation.
-    pub tree_exit: String,
-    /// Number of surviving descendants.
-    pub survivors: usize,
-    /// Abort observation.
-    pub abort: String,
-    /// Cleanup observation.
-    pub cleanup: String,
-    /// Whether reclaim escalated to SIGKILL.
-    pub escalated_to_kill: bool,
-    /// Evidence class.
-    pub class: String,
-}
-
-impl From<ReclaimProof> for ReclaimProofView {
-    fn from(proof: ReclaimProof) -> Self {
-        let class = match proof.class() {
-            agents_hub::supervise::ReclaimClass::Reclaimed => "reclaimed",
-            agents_hub::supervise::ReclaimClass::Cancelled => "cancelled",
-            agents_hub::supervise::ReclaimClass::Timeout => "timeout",
-            agents_hub::supervise::ReclaimClass::DescendantsAlive => "descendants_alive",
-            agents_hub::supervise::ReclaimClass::Unverified => "unverified",
-        };
-        let (tree_exit, survivors) = match &proof.tree_exit {
-            TreeExit::Gone => ("gone", 0),
-            TreeExit::ZombiesOnly => ("zombies_only", 0),
-            TreeExit::Alive { survivors } => ("alive", survivors.len()),
-            TreeExit::Unverified => ("unverified", 0),
-        };
-        let (cleanup, escalated_to_kill) = match proof.cleanup {
-            Cleanup::Done { escalated_to_kill } => ("done", escalated_to_kill),
-            Cleanup::Failed { .. } => ("failed", false),
-            Cleanup::Skipped => ("skipped", false),
-        };
-        Self {
-            reason: match proof.reason {
-                ReclaimReason::Shutdown => "shutdown",
-                ReclaimReason::Cancelled => "cancelled",
-                ReclaimReason::Timeout => "timeout",
-            }
-            .to_owned(),
-            leader_exit: match proof.leader_exit {
-                LeaderExit::NotObserved => "not_observed",
-                LeaderExit::Exited => "exited",
-                LeaderExit::Gone => "gone",
-            }
-            .to_owned(),
-            tree_exit: tree_exit.to_owned(),
-            survivors,
-            abort: match proof.abort {
-                AbortObservation::NotRequested => "not_requested",
-                AbortObservation::Requested => "requested",
-                AbortObservation::Observed => "observed",
-            }
-            .to_owned(),
-            cleanup: cleanup.to_owned(),
-            escalated_to_kill,
-            class: class.to_owned(),
-        }
-    }
-}
-
-/// A stable refusal code exposed as a string literal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
-pub enum RefusalCode {
-    /// The runtime is not installed.
-    #[prop(rename = "NOT_INSTALLED")]
-    NotInstalled,
-    /// Runtime probing failed.
-    #[prop(rename = "PROBE_FAILED")]
-    ProbeFailed,
-    /// The runtime file is not trusted.
-    #[prop(rename = "UNTRUSTED_FILE")]
-    UntrustedFile,
-    /// The runtime handle is unknown.
-    #[prop(rename = "UNKNOWN_RUNTIME")]
-    UnknownRuntime,
-    /// The capability is unsupported.
-    #[prop(rename = "UNSUPPORTED")]
-    Unsupported,
-    /// The capability is unproven.
-    #[prop(rename = "CAPABILITY_UNPROVEN")]
-    CapabilityUnproven,
-    /// Consent is missing.
-    #[prop(rename = "CONSENT_MISSING")]
-    ConsentMissing,
-    /// Prelude state is missing.
-    #[prop(rename = "PRELUDE_STATE_MISSING")]
-    PreludeStateMissing,
-    /// The sealed system prompt is not empty.
-    #[prop(rename = "SEAL_SYSTEM_PROMPT_NOT_EMPTY")]
-    SealSystemPromptNotEmpty,
-    /// The sealed tool surface is not empty.
-    #[prop(rename = "SEAL_TOOLS_NOT_EMPTY")]
-    SealToolsNotEmpty,
-    /// The sealed history is not empty.
-    #[prop(rename = "SEAL_HISTORY_NOT_EMPTY")]
-    SealHistoryNotEmpty,
-    /// The session model is unreadable.
-    #[prop(rename = "PRELUDE_MODEL_UNREADABLE")]
-    PreludeModelUnreadable,
-    /// The model list is not pinned.
-    #[prop(rename = "PRELUDE_MODEL_LIST_NOT_PINNED")]
-    PreludeModelListNotPinned,
-    /// The destination differs from consent.
-    #[prop(rename = "DESTINATION_CHANGED")]
-    DestinationChanged,
-    /// The upstream differs from consent.
-    #[prop(rename = "UPSTREAM_CHANGED")]
-    UpstreamChanged,
-    /// The runtime failed to start.
-    #[prop(rename = "SPAWN_FAILED")]
-    SpawnFailed,
-    /// The runtime protocol failed.
-    #[prop(rename = "PROTOCOL_ERROR")]
-    ProtocolError,
-    /// The deadline elapsed.
-    #[prop(rename = "TIMEOUT")]
-    Timeout,
-    /// Work was cancelled.
-    #[prop(rename = "CANCELLED")]
-    Cancelled,
-    /// Descendants survived reclaim.
-    #[prop(rename = "DESCENDANTS_ALIVE")]
-    DescendantsAlive,
-    /// Reclaim is unverified.
-    #[prop(rename = "RECLAIM_UNVERIFIED")]
-    ReclaimUnverified,
-    /// Input is invalid.
-    #[prop(rename = "INVALID_INPUT")]
-    InvalidInput,
-    /// The handle is closed.
-    #[prop(rename = "HANDLE_CLOSED")]
-    HandleClosed,
-    /// An internal error occurred.
-    #[prop(rename = "INTERNAL")]
-    Internal,
-}
-
-impl RefusalCode {
-    /// Returns the stable wire literal for this code.
-    #[must_use]
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::NotInstalled => "NOT_INSTALLED",
-            Self::ProbeFailed => "PROBE_FAILED",
-            Self::UntrustedFile => "UNTRUSTED_FILE",
-            Self::UnknownRuntime => "UNKNOWN_RUNTIME",
-            Self::Unsupported => "UNSUPPORTED",
-            Self::CapabilityUnproven => "CAPABILITY_UNPROVEN",
-            Self::ConsentMissing => "CONSENT_MISSING",
-            Self::PreludeStateMissing => "PRELUDE_STATE_MISSING",
-            Self::SealSystemPromptNotEmpty => "SEAL_SYSTEM_PROMPT_NOT_EMPTY",
-            Self::SealToolsNotEmpty => "SEAL_TOOLS_NOT_EMPTY",
-            Self::SealHistoryNotEmpty => "SEAL_HISTORY_NOT_EMPTY",
-            Self::PreludeModelUnreadable => "PRELUDE_MODEL_UNREADABLE",
-            Self::PreludeModelListNotPinned => "PRELUDE_MODEL_LIST_NOT_PINNED",
-            Self::DestinationChanged => "DESTINATION_CHANGED",
-            Self::UpstreamChanged => "UPSTREAM_CHANGED",
-            Self::SpawnFailed => "SPAWN_FAILED",
-            Self::ProtocolError => "PROTOCOL_ERROR",
-            Self::Timeout => "TIMEOUT",
-            Self::Cancelled => "CANCELLED",
-            Self::DescendantsAlive => "DESCENDANTS_ALIVE",
-            Self::ReclaimUnverified => "RECLAIM_UNVERIFIED",
-            Self::InvalidInput => "INVALID_INPUT",
-            Self::HandleClosed => "HANDLE_CLOSED",
-            Self::Internal => "INTERNAL",
-        }
-    }
-
-    fn from_refusal(refusal: Refusal) -> Option<Self> {
-        Some(match refusal {
-            Refusal::NotInstalled => Self::NotInstalled,
-            Refusal::ProbeFailed => Self::ProbeFailed,
-            Refusal::UntrustedFile => Self::UntrustedFile,
-            Refusal::UnknownRuntime => Self::UnknownRuntime,
-            Refusal::Unsupported => Self::Unsupported,
-            Refusal::CapabilityUnproven => Self::CapabilityUnproven,
-            Refusal::ConsentMissing => Self::ConsentMissing,
-            Refusal::PreludeStateMissing => Self::PreludeStateMissing,
-            Refusal::SealSystemPromptNotEmpty => Self::SealSystemPromptNotEmpty,
-            Refusal::SealToolsNotEmpty => Self::SealToolsNotEmpty,
-            Refusal::SealHistoryNotEmpty => Self::SealHistoryNotEmpty,
-            Refusal::PreludeModelUnreadable => Self::PreludeModelUnreadable,
-            Refusal::PreludeModelListNotPinned => Self::PreludeModelListNotPinned,
-            Refusal::DestinationChanged => Self::DestinationChanged,
-            Refusal::UpstreamChanged => Self::UpstreamChanged,
-            Refusal::SpawnFailed => Self::SpawnFailed,
-            Refusal::ProtocolError => Self::ProtocolError,
-            Refusal::Timeout => Self::Timeout,
-            Refusal::Cancelled => Self::Cancelled,
-            Refusal::DescendantsAlive => Self::DescendantsAlive,
-            Refusal::ReclaimUnverified => Self::ReclaimUnverified,
-            Refusal::InvalidInput => Self::InvalidInput,
-            Refusal::HandleClosed => Self::HandleClosed,
-            Refusal::Internal => Self::Internal,
-            _ => return None,
-        })
-    }
-}
-
-/// Capabilities a driver can prove at run time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
-pub struct CapabilityView {
-    /// Text deltas can be streamed.
-    pub streaming: bool,
-    /// Cancellation can be requested.
-    pub cancel: bool,
-    /// The session reports an empty tool surface.
-    pub zero_tool_seal: bool,
-    /// The session attests its destination.
-    pub destination_attestation: bool,
-    /// Permission callbacks can be routed; false for real-driver NSHM sessions.
-    pub permission_policy: bool,
-    /// MCP servers can be injected.
-    pub mcp_injection: bool,
-    /// A prior session can be resumed.
-    pub resume: bool,
-}
-
-impl From<Capabilities> for CapabilityView {
-    fn from(capabilities: Capabilities) -> Self {
-        Self {
-            streaming: capabilities.streaming,
-            cancel: capabilities.cancel,
-            zero_tool_seal: capabilities.zero_tool_seal,
-            destination_attestation: capabilities.destination_attestation,
-            permission_policy: capabilities.permission_policy,
-            mcp_injection: capabilities.mcp_injection,
-            resume: capabilities.resume,
-        }
-    }
-}
-
-/// An opaque runtime token without host details.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-pub struct RuntimeView {
-    /// The opaque runtime token.
-    pub handle: String,
-    /// Opaque manifest entry identifier.
-    pub entry: String,
-}
-
-/// One provider and its models in a runtime catalog.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct ProviderView {
-    /// Provider identifier.
-    pub id: String,
-    /// Models served by the provider.
-    pub models: Vec<ModelView>,
-}
-
-/// One model entry in a runtime catalog.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct ModelView {
-    /// Exact model identifier.
-    pub model_id: String,
-    /// API protocol identifier when the runtime reports one.
-    pub api: Option<String>,
-    /// Upstream base URL when the runtime reports one.
-    pub base_url: Option<String>,
-}
-
-/// Opaque provider and model catalog for one runtime.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct ModelCatalogView {
-    /// Providers in runtime order.
-    pub providers: Vec<ProviderView>,
-    /// Where the catalog was read from.
-    pub source: String,
-    /// Whether the consumer may supply provider, API or base URL overrides.
-    pub customizable: bool,
-    /// Why the catalog is read-only; absent when customizable.
-    pub readonly_reason: Option<String>,
-}
-
-const MAX_CATALOG_NAME_BYTES: usize = 128;
-const MAX_CATALOG_MODEL_BYTES: usize = 256;
-const MAX_CATALOG_URL_BYTES: usize = 2048;
-const MAX_CATALOG_UNBROKEN_ALNUM: usize = 32;
-
-fn catalog_credential_prefixed(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    [
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "xoxs-",
-        "xoxc-",
-        "xoxe-",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
-        || segment.starts_with("AKIA")
-        || segment.starts_with("ASIA")
-        || segment.starts_with("AIza")
-        || segment.starts_with("ya29.")
-        || (segment.starts_with("eyJ") && segment.len() > 16)
-}
-
-fn catalog_credential_word(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    let compact: String = lower
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .collect();
-    if matches!(
-        compact.as_str(),
-        "apikey" | "privatekey" | "accesskey" | "secretkey" | "sessionkey"
-    ) {
-        return true;
-    }
-    let parts: Vec<&str> = lower
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.iter().any(|part| {
-        matches!(
-            *part,
-            "secret"
-                | "password"
-                | "passwd"
-                | "token"
-                | "credential"
-                | "credentials"
-                | "bearer"
-                | "auth"
-                | "authorization"
-        )
-    }) {
-        return true;
-    }
-    parts.windows(2).any(|pair| {
-        matches!(
-            (pair[0], pair[1]),
-            ("api", "key")
-                | ("private", "key")
-                | ("access", "key")
-                | ("secret", "key")
-                | ("session", "key")
-        )
-    })
-}
-
-fn catalog_long_unbroken_alnum(segment: &str) -> bool {
-    let mut run = 0_usize;
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() {
-            run += 1;
-            if run >= MAX_CATALOG_UNBROKEN_ALNUM {
-                return true;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    false
-}
-
-fn catalog_credential_like(segment: &str) -> bool {
-    catalog_credential_prefixed(segment)
-        || catalog_credential_word(segment)
-        || catalog_long_unbroken_alnum(segment)
-}
-
-fn safe_catalog_name(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > MAX_CATALOG_NAME_BYTES
-        || value.trim() != value
-        || value.starts_with('.')
-        || value.ends_with('.')
-        || value.contains("..")
-        || catalog_credential_like(value)
-    {
-        return false;
-    }
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
-}
-
-fn safe_catalog_model_id(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > MAX_CATALOG_MODEL_BYTES
-        || value.trim() != value
-        || value.starts_with('/')
-        || value.starts_with('.')
-        || value.contains("..")
-        || value.contains("://")
-        || value.contains(":/")
-    {
-        return false;
-    }
-    if !value.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/')
-    }) {
-        return false;
-    }
-    if value.split(['/', ':']).any(catalog_credential_like) {
-        return false;
-    }
-    !value.split('/').any(str::is_empty)
-}
-
-fn safe_catalog_authority(authority: &str) -> bool {
-    if authority.is_empty() {
-        return false;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, suffix)) = rest.split_once(']') else {
-            return false;
-        };
-        if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        return suffix.is_empty()
-            || suffix
-                .strip_prefix(':')
-                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if host.is_empty()
-        || host.len() > 253
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-        || !host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-    {
-        return false;
-    }
-    match port {
-        Some(port) => port.parse::<u16>().is_ok_and(|port| port > 0),
-        None => true,
-    }
-}
-
-fn safe_catalog_base_url(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > MAX_CATALOG_URL_BYTES
-        || value.trim() != value
-        || value.chars().any(|ch| {
-            ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\' | '@' | '%')
-        })
-    {
-        return false;
-    }
-    let Some((scheme, rest)) = value.split_once("://") else {
-        return false;
-    };
-    if !matches!(scheme, "http" | "https") {
-        return false;
-    }
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, path)) => (authority, Some(path)),
-        None => (rest, None),
-    };
-    if !safe_catalog_authority(authority) {
-        return false;
-    }
-    let Some(path) = path else {
-        return true;
-    };
-    if path.is_empty() {
-        return true;
-    }
-    if path.starts_with('/') {
-        return false;
-    }
-    let mut segments = path.split('/').peekable();
-    while let Some(segment) = segments.next() {
-        if segment == "." || segment == ".." {
-            return false;
-        }
-        if segment.is_empty() && segments.peek().is_some() {
-            return false;
-        }
-        if !segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
-        {
-            return false;
-        }
-        if catalog_credential_like(segment) {
-            return false;
-        }
-    }
-    true
-}
-
-impl ModelView {
-    fn safe_from(model: ModelInfo) -> Option<Self> {
-        if !safe_catalog_model_id(&model.model_id)
-            || model
-                .api
-                .as_deref()
-                .is_some_and(|api| !safe_catalog_name(api))
-            || model
-                .base_url
-                .as_deref()
-                .is_some_and(|url| !safe_catalog_base_url(url))
-        {
-            return None;
-        }
-        Some(Self {
-            model_id: model.model_id,
-            api: model.api,
-            base_url: model.base_url,
-        })
-    }
-}
-
-impl ProviderView {
-    fn safe_from(provider: ProviderInfo) -> Option<Self> {
-        if !safe_catalog_name(&provider.id) {
-            return None;
-        }
-        Some(Self {
-            id: provider.id,
-            models: provider
-                .models
-                .into_iter()
-                .filter_map(ModelView::safe_from)
-                .collect(),
-        })
-    }
-}
-
-impl From<ModelCatalog> for ModelCatalogView {
-    fn from(catalog: ModelCatalog) -> Self {
-        let source = match catalog.source {
-            CatalogSource::CodexModelList => "codex_model_list",
-            CatalogSource::OmpRpcAvailableModels => "omp_rpc_available_models",
-            CatalogSource::DshDriverProfile => "dsh_driver_profile",
-            CatalogSource::Fixture => "fixture",
-        };
-        Self {
-            providers: catalog
-                .providers
-                .into_iter()
-                .filter_map(ProviderView::safe_from)
-                .collect(),
-            source: source.to_owned(),
-            customizable: catalog.customizable,
-            readonly_reason: catalog.readonly_reason,
-        }
-    }
-}
-
-/// A stable refusal code with caller-facing detail.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-pub struct RefusalView {
-    /// The stable programmatic code.
-    pub code: RefusalCode,
-    /// Human-readable detail.
-    pub message: String,
-}
-
-/// A probe of a thrown refusal.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
-pub struct RefusalProbe {
-    /// The stable refusal code.
-    pub code: String,
-    /// The human-readable detail.
-    pub message: String,
-}
-
-/// Reads a refusal code and message from a thrown error.
-#[must_use]
-pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
-    let refusal = Refusal::parse(&error.code)?;
-    Some(RefusalView {
-        code: RefusalCode::from_refusal(refusal)?,
-        message: error.message,
-    })
-}
-
-/// Converts a kernel refusal into a JavaScript error with its stable code.
-#[must_use]
-pub fn refusal_to_js_error(refused: agents_hub::Refused) -> JsError {
-    JsError::Error(refused.message).with_code(refused.code.as_str())
-}
-
-/// Validates and returns an opaque runtime token without resolving it.
-/// Only the lowercase 32-hex shape minted by the kernel is accepted.
-#[must_use]
-pub fn parse_runtime(token: String) -> Option<RuntimeView> {
-    let hex = token.strip_prefix("rt_")?;
-    (hex.len() == 32
-        && hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-    .then(|| RuntimeView {
-        handle: token,
-        entry: String::new(),
-    })
-}
-
-struct CancelState {
-    handle: tokio::task::JoinHandle<Result<(), Refused>>,
-}
-
-async fn take_finished_cancel(slot: &mut Option<CancelState>) -> Option<Result<(), Refused>> {
-    if !slot
-        .as_ref()
-        .is_some_and(|state| state.handle.is_finished())
-    {
-        return None;
-    }
-    slot.take().expect("finished cancel").handle.await.ok()
-}
-
-/// Opaque live session with streaming and cancellation.
-#[class]
-pub struct Session {
-    session: Arc<dyn DriverSession>,
-    cancel: Arc<AsyncMutex<Option<CancelState>>>,
-    late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
-    #[cfg(feature = "fixture")]
-    scripted: Option<Rc<ScriptedTurn>>,
-    #[cfg(feature = "fixture")]
-    latency: Arc<latency::LatencyState>,
-}
-
-#[cfg(feature = "fixture")]
-struct ScriptedTurn {
-    policy: Option<Callback<PermissionRequestView, PermissionDecisionView>>,
-}
-
-/// Fixture-only counts of flushed RPC writes and their prompt subset.
-#[cfg(feature = "fixture")]
-#[derive(Debug, Clone, Copy, JsObject)]
-#[prop(exact)]
-pub struct RpcWriteView {
-    /// Total RPC lines flushed to the child process.
-    pub writes: u64,
-    /// RPC lines that carry a consumer prompt.
-    pub prompts: u64,
-}
-
-#[class]
-impl Session {
-    fn new(session: Box<dyn DriverSession>) -> Self {
-        Self {
-            session: Arc::from(session),
-            cancel: Arc::new(AsyncMutex::new(None)),
-            late_cancel_error: Arc::new(AsyncMutex::new(None)),
-            #[cfg(feature = "fixture")]
-            scripted: None,
-            #[cfg(feature = "fixture")]
-            latency: Arc::new(latency::LatencyState::default()),
-        }
-    }
-
-    #[cfg(feature = "fixture")]
-    fn scripted(
-        session: Box<dyn DriverSession>,
-        policy: Option<Callback<PermissionRequestView, PermissionDecisionView>>,
-    ) -> Self {
-        Self {
-            session: Arc::from(session),
-            cancel: Arc::new(AsyncMutex::new(None)),
-            late_cancel_error: Arc::new(AsyncMutex::new(None)),
-            scripted: Some(Rc::new(ScriptedTurn { policy })),
-            #[cfg(feature = "fixture")]
-            latency: Arc::new(latency::LatencyState::default()),
-        }
-    }
-
-    /// Converts one turn request and enforces the pre-turn seal check.
-    ///
-    /// # Errors
-    /// Returns a deterministic refusal or an invalid request error.
-    async fn prepare_turn(
-        session: &Arc<dyn DriverSession>,
-        request: TurnRequestView,
-    ) -> Result<TurnRequest, JsError> {
-        let request = match request.profile.as_str() {
-            #[cfg(feature = "fixture")]
-            "latency" if request.consent.is_none() && request.output_schema.is_none() => {
-                TurnRequest::Agentic {
-                    prompt: request.prompt,
-                }
-            }
-            "agentic" if request.consent.is_none() && request.output_schema.is_none() => {
-                TurnRequest::Agentic {
-                    prompt: request.prompt,
-                }
-            }
-            "pure_reasoning" => {
-                let consent = request
-                    .consent
-                    .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::ConsentMissing)))?;
-                TurnRequest::PureReasoning(
-                    PureReasoning::new(
-                        Destination {
-                            provider: consent.provider,
-                            model_id: consent.model_id,
-                            api: consent.api,
-                            base_url: consent.base_url,
-                        },
-                        request.prompt,
-                        request.output_schema.unwrap_or(Value::Null),
-                    )
-                    .map_err(refusal_to_js_error)?,
-                )
-            }
-            _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
-        };
-        if let TurnRequest::PureReasoning(pure) = &request {
-            let capabilities = session.capabilities();
-            if !(capabilities.zero_tool_seal && capabilities.destination_attestation) {
-                session
-                    .attest()
-                    .await
-                    .map_err(refusal_to_js_error)?
-                    .check_prelude(&pure.destination)
-                    .map_err(refusal_to_js_error)?;
-            }
-        }
-        Ok(request)
-    }
-
-    /// Streams one turn, posting sanitized frames before resolving the outcome.
-    ///
-    /// # Errors
-    /// Returns a deterministic refusal or a disposal type error.
-    pub async fn turn(
-        this: Instance<Self>,
-        request: TurnRequestView,
-        #[args(on_frame)] on_frame: Callback<FrameView, ()>,
-    ) -> Result<TurnOutcomeView, JsError> {
-        if this.is_disposed() {
-            return Err(JsError::Type("Session is disposed".to_owned()));
-        }
-        let session = this.with(|value| value.session.clone());
-        let request = Self::prepare_turn(&session, request).await?;
-        #[cfg(feature = "fixture")]
-        let mut permissions = this
-            .with(|value| value.scripted.clone())
-            .filter(|_| matches!(request, TurnRequest::Agentic { .. }))
-            .map(|_| {
-                let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-                (sender, receiver)
-            });
-        let (sender, mut receiver) = mpsc::unbounded_channel();
-        #[cfg(feature = "fixture")]
-        let sink = JsFrameSink {
-            sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
-            #[cfg(feature = "fixture")]
-            latency: this.with(|value| value.latency.frame_state()),
-            permissions: permissions.as_ref().map(|(sender, _)| sender.clone()),
-        };
-        #[cfg(not(feature = "fixture"))]
-        let sink = JsFrameSink {
-            sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
-            #[cfg(feature = "fixture")]
-            latency: this.with(|value| value.latency.frame_state()),
-        };
-        let turn = session.turn(request, &sink);
-        tokio::pin!(turn);
-
-        loop {
-            tokio::select! {
-                result = &mut turn => {
-
-                    let mapped = result
-                        .map(TurnOutcomeView::from)
-                        .map_err(refusal_to_js_error);
-                    #[cfg(feature = "fixture")]
-                    this.with(|value| value.latency.finish());
-                    receiver.close();
-                    while let Ok(frame) = receiver.try_recv() {
-                        on_frame.post(frame);
-                        #[cfg(feature = "fixture")]
-                        this.with(|value| value.latency.post_enqueued());
-                    }
-                    return mapped;
-                }
-                permission = async {
-                    #[cfg(feature = "fixture")]
-                    match permissions.as_mut() {
-                        Some((_, receiver)) => receiver.recv().await,
-                        None => std::future::pending().await,
-                    }
-                    #[cfg(not(feature = "fixture"))]
-                    std::future::pending::<Option<(PermissionRequest, tokio::sync::oneshot::Sender<PermissionDecision>)>>().await
-                } => {
-                    let Some((request, answer)) = permission else { continue; };
-                    #[cfg(not(feature = "fixture"))]
-                    let _ = request;
-                    #[cfg(feature = "fixture")]
-                    let scripted = this.with(|value| value.scripted.as_ref().cloned());
-                    #[cfg(feature = "fixture")]
-                    let decision = if let Some(policy) = scripted.as_ref().and_then(|scripted| scripted.policy.as_ref()) {
-                        let decision = policy.call_async(PermissionRequestView {
-                            tool: request.tool,
-                            summary: request.summary,
-                        }).await.map_err(|message| refusal_to_js_error(Refused {
-                            code: Refusal::Internal,
-                            message,
-                            source: None,
-                        }))?;
-                        if decision.allow { PermissionDecision::AllowOnce } else { PermissionDecision::Deny }
-                    } else {
-                        PermissionDecision::Deny
-                    };
-                    #[cfg(not(feature = "fixture"))]
-                    let decision = PermissionDecision::Deny;
-                    let _ = answer.send(decision);
-                }
-                frame = receiver.recv() => {
-                    let Some(frame) = frame else {
-                        #[cfg(feature = "fixture")]
-                        this.with(|value| value.latency.finish());
-                        return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
-                    };
-                    on_frame.post(frame);
-                    #[cfg(feature = "fixture")]
-                    this.with(|value| value.latency.post_enqueued());
-                }
-            }
-        }
-    }
-
-    /// Requests cancellation and waits for the active turn to settle.
-    ///
-    /// # Errors
-    /// Returns the driver's deterministic cancellation refusal, or `TIMEOUT` when
-    /// the five-second cancellation deadline elapses.
-    pub async fn cancel(this: Instance<Self>) -> Result<(), JsError> {
-        if this.is_disposed() {
-            return Err(JsError::Type("Session is disposed".to_owned()));
-        }
-        let session = this.with(|value| value.session.clone());
-        #[cfg(feature = "fixture")]
-        this.with(|value| value.latency.cancel_started());
-        let cancel = this.with(|value| value.cancel.clone());
-        let mut slot = cancel.lock().await;
-        if slot
-            .as_ref()
-            .is_some_and(|state| !state.handle.is_finished())
-        {
-            return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
-        }
-        if let Some(Err(error)) = take_finished_cancel(&mut slot).await {
-            return Err(refusal_to_js_error(error));
-        }
-        let driver = session.clone();
-        let operation = tokio::spawn(async move { driver.cancel().await });
-        *slot = Some(CancelState { handle: operation });
-        let outcome = match tokio::time::timeout(
-            Duration::from_secs(5),
-            &mut slot.as_mut().expect("cancel operation").handle,
-        )
-        .await
-        {
-            Ok(Ok(result)) => {
-                *slot = None;
-                result.map_err(refusal_to_js_error)
-            }
-            Ok(Err(_)) => {
-                *slot = None;
-                Err(refusal_to_js_error(Refused::from(Refusal::Internal)))
-            }
-            Err(_) => match take_finished_cancel(&mut slot).await {
-                Some(Err(error)) => Err(refusal_to_js_error(error)),
-                Some(Ok(())) | None => Err(refusal_to_js_error(Refused::from(Refusal::Timeout))),
-            },
-        };
-        #[cfg(feature = "fixture")]
-        this.with(|value| value.latency.cancel_acknowledged());
-        outcome
-    }
-
-    /// Starts a fixture-only Rust monotonic clock for the next measured turn.
-    #[cfg(feature = "fixture")]
-    pub fn begin_latency_turn(this: Instance<Self>) -> Result<u64, JsError> {
-        this.with(|value| value.latency.begin())
-            .map_err(refusal_to_js_error)
-    }
-
-    /// Records a JavaScript acknowledgement on the active Rust clock.
-    #[cfg(feature = "fixture")]
-    pub fn ack_latency_frame(this: Instance<Self>, seq: u64) {
-        this.with(|value| value.latency.ack(seq));
-    }
-
-    /// Takes the completed fixture-only latency report.
-    #[cfg(feature = "fixture")]
-    pub fn take_latency_report(this: Instance<Self>) -> Option<LatencyTurnView> {
-        this.with(|value| value.latency.take())
-    }
-
-    /// Returns fixture-only transport write counts for an omp RPC session.
-    #[cfg(feature = "fixture")]
-    pub fn rpc_writes(this: Instance<Self>) -> Option<RpcWriteView> {
-        this.with(|value| {
-            let _session = value.session.as_ref();
-            #[cfg(feature = "omp-rpc")]
-            if let Some(driver) = _session
-                .as_any()
-                .downcast_ref::<agents_hub::OmpRpcSession>()
-            {
-                let observation = driver.rpc_writes();
-                return Some(RpcWriteView {
-                    writes: observation.writes(),
-                    prompts: observation.prompts(),
-                });
-            }
-            None
-        })
-    }
-
-    /// Reclaims the session and returns the driver's real proof.
-    ///
-    /// # Errors
-    /// Returns a deterministic refusal when reclaim cannot be proven.
-    pub async fn close(this: Instance<Self>) -> Result<ReclaimProofView, JsError> {
-        if this.is_disposed() {
-            return Err(JsError::Type("Session is disposed".to_owned()));
-        }
-        let session = this.with(|value| value.session.clone());
-        let cancel = this.with(|value| value.cancel.clone());
-        let mut pending = cancel.lock().await.take();
-        let late_cancel_error = this.with(|value| value.late_cancel_error.clone());
-        let stored_cancel_error = late_cancel_error.lock().await.take();
-        let close = session.close();
-        tokio::pin!(close);
-        let mut proof = None;
-        let mut cancel_error = None;
-        if let Some(mut state) = pending.take() {
-            let mut consumed = false;
-            if state.handle.is_finished() {
-                cancel_error = match (&mut state.handle).await {
-                    Ok(result) => result.err(),
-                    Err(_) => Some(Refused::from(Refusal::Internal)),
-                };
-                consumed = true;
-            } else {
-                let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                    tokio::select! {
-                        biased;
-                        result = &mut close => {
-                            proof = Some(result);
-                        }
-                        result = &mut state.handle => {
-                            cancel_error = match result {
-                                Ok(result) => result.err(),
-                                Err(_) => Some(Refused::from(Refusal::Internal)),
-                            };
-                            consumed = true;
-                        }
-                    }
-                })
-                .await;
-            }
-            if state.handle.is_finished() && !consumed {
-                cancel_error = match (&mut state.handle).await {
-                    Ok(result) => result.err(),
-                    Err(_) => Some(Refused::from(Refusal::Internal)),
-                };
-                consumed = true;
-            }
-            if !consumed {
-                pending = Some(state);
-            }
-        }
-        let proof = match proof {
-            Some(proof) => proof,
-            None => close.await,
-        };
-        if let Some(CancelState { handle }) = pending {
-            let late_cancel_error = late_cancel_error.clone();
-            tokio::spawn(async move {
-                let error = match handle.await {
-                    Ok(Err(error)) => Some(error),
-                    Ok(Ok(())) | Err(_) => None,
-                };
-                if let Some(error) = error {
-                    *late_cancel_error.lock().await = Some(error);
-                }
-            });
-        }
-        let proof = proof
-            .map(ReclaimProofView::from)
-            .map_err(refusal_to_js_error)?;
-        if let Some(error) = cancel_error.or(stored_cancel_error) {
-            return Err(refusal_to_js_error(error));
-        }
-        Ok(proof)
-    }
-}
-
-#[derive(Default)]
-struct FrameBudget {
-    frames: usize,
-    bytes: usize,
-}
-
-struct JsFrameSink {
-    sender: mpsc::UnboundedSender<FrameView>,
-    mapper: Mutex<EventMapper>,
-    budget: Mutex<FrameBudget>,
-    #[cfg(feature = "fixture")]
-    latency: Option<Arc<latency::FrameMeasurement>>,
-    #[cfg(feature = "fixture")]
-    permissions: Option<
-        tokio::sync::mpsc::UnboundedSender<(
-            PermissionRequest,
-            tokio::sync::oneshot::Sender<PermissionDecision>,
-        )>,
-    >,
-}
-
-#[cfg(feature = "fixture")]
-impl JsFrameSink {
-    fn permission_sender(
-        &self,
-    ) -> Option<
-        &tokio::sync::mpsc::UnboundedSender<(
-            PermissionRequest,
-            tokio::sync::oneshot::Sender<PermissionDecision>,
-        )>,
-    > {
-        self.permissions.as_ref()
-    }
-}
-
-impl FrameSink for JsFrameSink {
-    #[cfg(feature = "fixture")]
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
-        let mut mapper = self.mapper.lock().expect("event mapper poisoned");
-        let frame = mapper.map(frame);
-        let bytes = frame.budget_bytes();
-        let mut budget = self.budget.lock().expect("frame budget poisoned");
-        let frames = budget.frames.saturating_add(1);
-        let total_bytes = budget.bytes.saturating_add(bytes);
-        if frames > MAX_FRAMES_PER_TURN || total_bytes > MAX_BYTES_PER_TURN {
-            return Err(Refusal::ProtocolError.into());
-        }
-        budget.frames = frames;
-        budget.bytes = total_bytes;
-        drop(budget);
-        #[cfg(feature = "fixture")]
-        if let Some(latency) = &self.latency {
-            latency.boundary(frame.seq());
-        }
-        self.sender
-            .send(frame)
-            .map_err(|_| Refusal::Cancelled.into())
-    }
-}
-
 /// The static boundary for opaque kernel values.
 #[class]
 pub struct AgentsHub {
-    backend: Backend,
-    cwd: PathBuf,
+    hub: agents_hub::AgentsHub,
     acked: Mutex<BTreeMap<u64, Instant>>,
 }
 
 #[class]
 impl AgentsHub {
     /// Opens the asynchronous hub boundary.
-    ///
-    /// # Errors
-    /// Returns a refusal when the backend registry is closed.
     pub async fn open(options: Option<OpenOptions>) -> Result<Self, JsError> {
         let cwd = options
             .and_then(|options| options.cwd)
             .map_or_else(std::env::temp_dir, PathBuf::from);
+        let hub = agents_hub::AgentsHub::new().with_cwd(cwd);
+        #[cfg(feature = "fixture")]
+        {
+            hub.register_driver(Arc::new(fixture::ScriptedDriver));
+            hub.register_driver(Arc::new(fixture_process::LatencyDriver));
+        }
         Ok(Self {
-            backend: backend().map_err(refusal_to_js_error)?,
-            cwd,
+            hub,
             acked: Mutex::new(BTreeMap::new()),
         })
     }
+
     /// Returns every stable refusal code in wire order.
     #[must_use]
     pub fn refusal_codes() -> Vec<RefusalCode> {
@@ -1563,14 +161,8 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
-        let backend = this.with(|value| value.backend.clone());
-        let manifest = Discovery::builtin_manifest()
-            .map_err(|error| Refused {
-                code: Refusal::Internal,
-                message: error.to_string(),
-                source: None,
-            })
-            .map_err(refusal_to_js_error)?;
+        let hub = this.with(|value| value.hub.clone());
+        let manifest = hub.manifest().map_err(refusal_to_js_error)?;
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
         let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
         let probe_env = ProbeEnv {
@@ -1583,8 +175,10 @@ impl AgentsHub {
                 .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
                 .collect(),
         };
-        let report =
-            Discovery::run(&manifest, &probe_env, &Supervisor::new(), &backend.registry).await;
+        let report = hub
+            .discover(&probe_env)
+            .await
+            .map_err(refusal_to_js_error)?;
         let spellings: Vec<SpellingView> = report
             .candidates
             .iter()
@@ -1600,11 +194,10 @@ impl AgentsHub {
             not_installed: Vec::new(),
             probe_failed: Vec::new(),
             untrusted: Vec::new(),
-            detected: Vec::new(),
             adaptations: Vec::new(),
             spellings,
         };
-        let verdicts = collapse_verdicts(&manifest, &report.candidates);
+        let verdicts = agents_hub::collapse_verdicts(&manifest, &report.candidates);
         let mut handles = std::collections::BTreeSet::new();
         for (command, discovered) in report.candidates {
             match discovered {
@@ -1612,12 +205,7 @@ impl AgentsHub {
                     let entry = manifest
                         .normalize(&command)
                         .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::Unsupported)))?;
-                    let transport = entry
-                        .transport
-                        .clone()
-                        .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::Unsupported)))?;
                     let token = handle.as_str().to_owned();
-                    backend.register(token.clone(), transport);
                     if handles.insert(token.clone()) {
                         view.runtimes.push(RuntimeView {
                             handle: token,
@@ -1628,7 +216,6 @@ impl AgentsHub {
                 Discovered::NotInstalled => view.not_installed.push(command),
                 Discovered::ProbeFailed(_) => view.probe_failed.push(command),
                 Discovered::UntrustedFile(_) => view.untrusted.push(command),
-                Discovered::Detected => view.detected.push(command),
             }
         }
         for entry in &manifest.entries {
@@ -1636,12 +223,15 @@ impl AgentsHub {
                 .get(&entry.id)
                 .cloned()
                 .unwrap_or(Discovered::NotInstalled);
-            view.adaptations.push(classify(
+            let scripted = scripted_transport(&entry.transport);
+            let adaptation = agents_hub::classify(
                 &entry.id,
-                entry.transport.as_ref(),
+                &entry.transport,
                 &discovered,
-                &backend,
-            ));
+                &hub,
+                &|capabilities| nshm_capabilities(capabilities, scripted),
+            );
+            view.adaptations.push(adaptation.into());
         }
         #[cfg(feature = "fixture")]
         {
@@ -1659,34 +249,40 @@ impl AgentsHub {
                 Vec::new(),
             )
             .map_err(refusal_to_js_error)?;
-            let handle = backend.registry.issue(verified);
+            let handle = hub.registry().issue(verified);
             let token = handle.as_str().to_owned();
-            backend.register(token.clone(), transport.clone());
+            hub.register_runtime(&handle, transport.clone());
             view.runtimes.push(RuntimeView {
                 handle: token,
                 entry: "fixture-scripted".to_owned(),
             });
-            view.adaptations.push(classify(
+            let scripted = scripted_transport(&transport);
+            let adaptation = agents_hub::classify(
                 "fixture-scripted",
-                Some(&transport),
+                &transport,
                 &Discovered::Verified(handle),
-                &backend,
-            ));
+                &hub,
+                &|capabilities| nshm_capabilities(capabilities, scripted),
+            );
+            view.adaptations.push(adaptation.into());
             if let Some(verified) = fixture_process::optional_fixture(&executable) {
-                let handle = backend.registry.issue(verified);
+                let handle = hub.registry().issue(verified);
                 let token = handle.as_str().to_owned();
                 let transport = fixture_process::fixture_transport();
-                backend.register(token.clone(), transport.clone());
+                hub.register_runtime(&handle, transport.clone());
                 view.runtimes.push(RuntimeView {
                     handle: token,
                     entry: "fixture-latency-process".to_owned(),
                 });
-                view.adaptations.push(classify(
+                let scripted = scripted_transport(&transport);
+                let adaptation = agents_hub::classify(
                     "fixture-latency-process",
-                    Some(&transport),
+                    &transport,
                     &Discovered::Verified(handle),
-                    &backend,
-                ));
+                    &hub,
+                    &|capabilities| nshm_capabilities(capabilities, scripted),
+                );
+                view.adaptations.push(adaptation.into());
             }
         }
         Ok(view)
@@ -1703,12 +299,12 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
-        let backend = this.with(|value| value.backend.clone());
-        let transport = backend
+        let hub = this.with(|value| value.hub.clone());
+        let transport = hub
             .runtime_transport(&runtime.handle)
             .map_err(refusal_to_js_error)?;
         let scripted = scripted_transport(&transport);
-        let declared = backend
+        let declared = hub
             .driver(&transport)
             .map_err(refusal_to_js_error)?
             .declared();
@@ -1723,20 +319,20 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
-        let backend = this.with(|value| value.backend.clone());
-        let transport = backend
+        let hub = this.with(|value| value.hub.clone());
+        let transport = hub
             .runtime_transport(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let driver = backend.driver(&transport).map_err(refusal_to_js_error)?;
-        let handle = backend
+        let driver = hub.driver(&transport).map_err(refusal_to_js_error)?;
+        let handle = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
         let report = driver
-            .probe(&handle, &backend.registry)
+            .probe(&handle, hub.registry())
             .await
             .map_err(refusal_to_js_error)?;
-        let verified = backend
-            .registry
+        let verified = hub
+            .registry()
             .resolve(&report.runtime)
             .map_err(refusal_to_js_error)?;
         let negotiated = nshm_capabilities(report.negotiated, scripted_transport(&transport));
@@ -1762,16 +358,16 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
-        let backend = this.with(|value| value.backend.clone());
-        let transport = backend
+        let hub = this.with(|value| value.hub.clone());
+        let transport = hub
             .runtime_transport(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let driver = backend.driver(&transport).map_err(refusal_to_js_error)?;
-        let handle = backend
+        let driver = hub.driver(&transport).map_err(refusal_to_js_error)?;
+        let handle = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
         let catalog = driver
-            .list_models(&handle, &backend.registry)
+            .list_models(&handle, hub.registry())
             .await
             .map_err(refusal_to_js_error)?;
         Ok(catalog.into())
@@ -1789,14 +385,14 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
-        let (backend, cwd) = this.with(|value| (value.backend.clone(), value.cwd.clone()));
-        let runtime = backend
+        let (hub, cwd) = this.with(|value| (value.hub.clone(), value.hub.cwd().to_path_buf()));
+        let runtime = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let transport = backend
+        let transport = hub
             .runtime_transport(runtime.as_str())
             .map_err(refusal_to_js_error)?;
-        let driver = backend.driver(&transport).map_err(refusal_to_js_error)?;
+        let driver = hub.driver(&transport).map_err(refusal_to_js_error)?;
         let required = match contract.profile.as_str() {
             "pure_reasoning" if contract.policy.is_none() => PureReasoning::required_capabilities(),
             "agentic" => agents_hub::AgenticSession::required_capabilities(),
@@ -1825,7 +421,7 @@ impl AgentsHub {
         let session = driver
             .open(
                 &runtime,
-                &backend.registry,
+                hub.registry(),
                 SessionOptions {
                     policy: agents_hub::DenyAll::policy(),
                     cwd,
@@ -1962,9 +558,6 @@ mod fixture {
             STATE.stream_samples.lock().expect("samples").clear();
             STATE.acked.lock().expect("acks").clear();
             STATE.cancel_latency.lock().expect("cancel samples").clear();
-            backend()
-                .expect("fixture backend")
-                .add_driver(Arc::new(ScriptedDriver));
         }
 
         fn call(&self, method: &str, args: &[Value]) -> Result<Value, String> {
@@ -2761,7 +1354,7 @@ mod tests {
             .entries
             .iter()
             .find(|entry| entry.id == id)
-            .and_then(|entry| entry.transport.clone())
+            .map(|entry| entry.transport.clone())
             .unwrap_or_else(|| panic!("{id} manifest transport"))
     }
 
@@ -2777,7 +1370,7 @@ mod tests {
     #[test]
     fn codex_manifest_transport_resolves_to_codex_driver() {
         let transport = manifest_transport("codex");
-        let backend = backend().expect("backend");
+        let backend = agents_hub::AgentsHub::new();
         assert_eq!(
             backend
                 .driver(&transport)
@@ -2800,7 +1393,7 @@ mod tests {
     #[test]
     fn claude_manifest_transport_resolves_to_claude_driver() {
         let transport = manifest_transport("claude");
-        let backend = backend().expect("backend");
+        let backend = agents_hub::AgentsHub::new();
         assert_eq!(
             backend
                 .driver(&transport)
@@ -2822,7 +1415,7 @@ mod tests {
     #[test]
     fn dsh_manifest_transport_resolves_to_dsh_driver() {
         let transport = manifest_transport("dsh");
-        let backend = backend().expect("backend");
+        let backend = agents_hub::AgentsHub::new();
         assert_eq!(
             backend
                 .driver(&transport)
@@ -2845,7 +1438,7 @@ mod tests {
     #[test]
     fn omp_rpc_feature_registers_omp_rpc_driver() {
         let driver = agents_hub::OmpRpcDriver::new();
-        let backend = backend().expect("backend");
+        let backend = agents_hub::AgentsHub::new();
         assert_eq!(
             backend
                 .driver(&driver.transport())
@@ -2864,10 +1457,10 @@ mod tests {
             .iter()
             .find(|entry| entry.id == "omp")
             .expect("omp manifest entry");
-        let transport = entry.transport.clone().expect("omp transport");
+        let transport = entry.transport.clone();
         let driver = agents_hub::OmpRpcDriver::new();
         assert_eq!(transport, driver.transport());
-        let backend = backend().expect("backend");
+        let backend = agents_hub::AgentsHub::new();
         assert_eq!(
             backend
                 .driver(&transport)
@@ -2877,66 +1470,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn same_transport_matches_variant_and_identity_ignoring_args() {
-        use agents_hub::Sdk;
-        let acp = Transport::Acp {
-            args: vec!["acp".to_owned()],
-        };
-        let native = Transport::NativeSdk {
-            sdk: Sdk::Dsh,
-            args: vec!["--profile".to_owned(), "sdk".to_owned()],
-        };
-        let rpc = Transport::Rpc {
-            protocol: "omp-rpc".to_owned(),
-            args: vec!["--mode".to_owned(), "rpc".to_owned()],
-        };
-
-        // 9-pair matrix: matching variants compare identity, cross-variant pairs never match.
-        assert!(same_transport(&acp, &acp));
-        assert!(!same_transport(&acp, &native));
-        assert!(!same_transport(&acp, &rpc));
-        assert!(!same_transport(&native, &acp));
-        assert!(same_transport(&native, &native));
-        assert!(!same_transport(&native, &rpc));
-        assert!(!same_transport(&rpc, &acp));
-        assert!(!same_transport(&rpc, &native));
-        assert!(same_transport(&rpc, &rpc));
-
-        // Launch args are not identity.
-        assert!(same_transport(&acp, &Transport::Acp { args: Vec::new() }));
-        assert!(same_transport(
-            &native,
-            &Transport::NativeSdk {
-                sdk: Sdk::Dsh,
-                args: Vec::new(),
-            }
-        ));
-        assert!(same_transport(
-            &rpc,
-            &Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            }
-        ));
-
-        // Identity fields still distinguish drivers within one variant.
-        assert!(!same_transport(
-            &native,
-            &Transport::NativeSdk {
-                sdk: Sdk::Claude,
-                args: vec!["--profile".to_owned(), "sdk".to_owned()],
-            }
-        ));
-        assert!(!same_transport(
-            &rpc,
-            &Transport::Rpc {
-                protocol: "pi-rpc".to_owned(),
-                args: vec!["--mode".to_owned(), "rpc".to_owned()],
-            }
-        ));
-    }
-
     #[cfg(feature = "acp")]
     #[test]
     fn every_acp_manifest_entry_resolves_to_acp_driver() {
@@ -2944,13 +1477,13 @@ mod tests {
         let acp_entries: Vec<_> = manifest
             .entries
             .iter()
-            .filter(|entry| matches!(entry.transport, Some(Transport::Acp { .. })))
+            .filter(|entry| matches!(&entry.transport, Transport::Acp { .. }))
             .collect();
         assert!(!acp_entries.is_empty(), "manifest has no ACP entries");
-        let backend = backend().expect("backend");
+        let backend = agents_hub::AgentsHub::new();
         let mut resolved = 0;
         for entry in &acp_entries {
-            let transport = entry.transport.as_ref().expect("acp transport");
+            let transport = &entry.transport;
             assert_eq!(
                 backend
                     .driver(transport)
@@ -2969,7 +1502,7 @@ mod tests {
     #[test]
     fn pi_manifest_transport_resolves_to_pi_rpc_driver() {
         let transport = manifest_transport("pi");
-        let backend = backend().expect("backend");
+        let backend = agents_hub::AgentsHub::new();
         assert_eq!(
             backend
                 .driver(&transport)
@@ -2998,8 +1531,8 @@ mod tests {
             .iter()
             .find(|entry| entry.id == "pi")
             .expect("pi manifest entry");
-        let transport = entry.transport.clone().expect("pi transport");
-        let backend = backend().expect("backend");
+        let transport = entry.transport.clone();
+        let backend = agents_hub::AgentsHub::new();
         let error = backend
             .driver(&transport)
             .err()
@@ -3016,7 +1549,7 @@ mod tests {
     )))]
     #[test]
     fn native_drivers_are_absent_without_their_features() {
-        let backend = backend().expect("backend");
+        let backend = agents_hub::AgentsHub::new();
         for transport in [
             Transport::NativeSdk {
                 sdk: agents_hub::Sdk::Claude,
@@ -3046,35 +1579,57 @@ mod tests {
         }
     }
 
-    fn classify_backend(manifest: &agents_hub::manifest::Manifest) -> Backend {
-        let backend = Backend::new();
+    fn adaptation_hub(manifest: &agents_hub::manifest::Manifest) -> agents_hub::AgentsHub {
         let state = Arc::new(BoundaryState {
             opened: AtomicUsize::new(0),
             policy_denied: AtomicBool::new(false),
             closes: AtomicUsize::new(0),
         });
-        let add = |transport: Transport| {
-            backend.add_driver(Arc::new(BoundaryDriver {
-                transport,
-                state: state.clone(),
-            }));
-        };
+        let mut drivers: Vec<Arc<dyn Driver>> = Vec::new();
+        let mut seen: Vec<Transport> = Vec::new();
         for entry in &manifest.entries {
-            if let Some(transport) = &entry.transport
-                && backend.driver(transport).is_err()
+            if !seen
+                .iter()
+                .any(|transport| agents_hub::same_transport(transport, &entry.transport))
             {
-                add(transport.clone());
+                seen.push(entry.transport.clone());
+                drivers.push(Arc::new(BoundaryDriver {
+                    transport: entry.transport.clone(),
+                    state: state.clone(),
+                }));
             }
         }
-        add(Transport::Rpc {
+        let fixture = Transport::Rpc {
             protocol: "agents-hub-fixture".to_owned(),
             args: Vec::new(),
-        });
-        backend
+        };
+        if !seen
+            .iter()
+            .any(|transport| agents_hub::same_transport(transport, &fixture))
+        {
+            drivers.push(Arc::new(BoundaryDriver {
+                transport: fixture,
+                state: state.clone(),
+            }));
+        }
+        agents_hub::AgentsHub::with_drivers(drivers, std::env::temp_dir())
+    }
+
+    fn adaptation_view(
+        entry_id: &str,
+        transport: &Transport,
+        discovered: &Discovered,
+        hub: &agents_hub::AgentsHub,
+    ) -> AdaptationView {
+        let scripted = scripted_transport(transport);
+        agents_hub::classify(entry_id, transport, discovered, hub, &|capabilities| {
+            nshm_capabilities(capabilities, scripted)
+        })
+        .into()
     }
 
     #[test]
-    fn classify_precedence_covers_nine_rows() {
+    fn adaptation_precedence_covers_six_rows() {
         let manifest = Discovery::builtin_manifest().expect("builtin manifest");
         let entry = |id: &str| {
             manifest
@@ -3083,15 +1638,15 @@ mod tests {
                 .find(|entry| entry.id == id)
                 .unwrap_or_else(|| panic!("missing manifest entry {id}"))
         };
-        let backend = classify_backend(&manifest);
+        let hub = adaptation_hub(&manifest);
         let verified = || Discovered::Verified(agents_hub::RuntimeHandle::mint());
         let leak = "/tmp/host-home --profile sdk --mode rpc";
         let check = |id: &str,
-                     transport: Option<&Transport>,
+                     transport: &Transport,
                      discovered: &Discovered,
-                     backend: &Backend,
+                     hub: &agents_hub::AgentsHub,
                      expected: (&str, &str)| {
-            let view = classify(id, transport, discovered, backend);
+            let view = adaptation_view(id, transport, discovered, hub);
             assert_eq!(
                 (
                     view.entry.as_str(),
@@ -3101,77 +1656,54 @@ mod tests {
                 (id, expected.0, expected.1),
                 "entry {id}"
             );
+            for removed in [
+                "detection_only",
+                "model_server",
+                "no_headless_transport",
+            ] {
+                assert_ne!(view.status, removed, "removed status leaked for {id}");
+                assert_ne!(view.reason, removed, "removed reason leaked for {id}");
+            }
         };
 
         // Row 1: probe failed payload is never forwarded.
         check(
             "opencode",
-            entry("opencode").transport.as_ref(),
+            &entry("opencode").transport,
             &Discovered::ProbeFailed(leak.to_owned()),
-            &backend,
+            &hub,
             ("probe_failed", "discovery_probe_failed"),
         );
         // Row 2: untrusted file payload is never forwarded.
         check(
             "kimi",
-            entry("kimi").transport.as_ref(),
+            &entry("kimi").transport,
             &Discovered::UntrustedFile(leak.to_owned()),
-            &backend,
+            &hub,
             ("probe_failed", "untrusted_file"),
         );
-        // Row 3: model server entry without a transport.
-        check(
-            "ollama",
-            entry("ollama").transport.as_ref(),
-            &Discovered::Detected,
-            &backend,
-            ("model_server", "model_server"),
-        );
-        // Row 4: detection-only entries without a transport.
-        for id in ["crush", "dsh-tui"] {
+        // Row 3: missing driver wins over every verdict.
+        let empty = agents_hub::AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
+        for discovered in [verified(), Discovered::NotInstalled] {
             check(
-                id,
-                entry(id).transport.as_ref(),
-                &Discovered::Detected,
-                &backend,
-                ("detection_only", "no_headless_transport"),
+                "pi",
+                &entry("pi").transport,
+                &discovered,
+                &empty,
+                ("unadapted", "driver_not_registered"),
             );
         }
-        // Row 5: any other transport-less entry.
-        check(
-            "vela",
-            entry("vela").transport.as_ref(),
-            &Discovered::Detected,
-            &backend,
-            ("unadapted", "no_headless_transport"),
-        );
-        // Row 6: missing driver wins over every verdict.
-        let empty = Backend::new();
-        check(
-            "pi",
-            entry("pi").transport.as_ref(),
-            &verified(),
-            &empty,
-            ("unadapted", "driver_not_registered"),
-        );
-        check(
-            "pi",
-            entry("pi").transport.as_ref(),
-            &Discovered::NotInstalled,
-            &empty,
-            ("unadapted", "driver_not_registered"),
-        );
-        // Row 7: not installed with a registered driver.
+        // Row 4: not installed with a registered driver.
         for id in ["opencode", "claude"] {
             check(
                 id,
-                entry(id).transport.as_ref(),
+                &entry(id).transport,
                 &Discovered::NotInstalled,
-                &backend,
+                &hub,
                 ("unadapted", "not_installed"),
             );
         }
-        // Row 8: only the scripted fixture transport keeps permission callbacks.
+        // Row 5: only the scripted fixture transport keeps permission callbacks.
         let fixture = Transport::Rpc {
             protocol: "agents-hub-fixture".to_owned(),
             args: Vec::new(),
@@ -3179,26 +1711,26 @@ mod tests {
         #[cfg(feature = "fixture")]
         check(
             "fixture-scripted",
-            Some(&fixture),
+            &fixture,
             &verified(),
-            &backend,
+            &hub,
             ("ready", "none"),
         );
+        // Row 6: every non-scripted transport is partial through NSHM.
         #[cfg(not(feature = "fixture"))]
         check(
             "fixture-scripted",
-            Some(&fixture),
+            &fixture,
             &verified(),
-            &backend,
+            &hub,
             ("partial", "js_permission_callbacks_unsupported"),
         );
-        // Row 9: every non-scripted transport is partial through NSHM.
         for id in ["opencode", "kimi", "agy", "dsh", "omp", "pi", "claude"] {
             check(
                 id,
-                entry(id).transport.as_ref(),
+                &entry(id).transport,
                 &verified(),
-                &backend,
+                &hub,
                 ("partial", "js_permission_callbacks_unsupported"),
             );
         }
@@ -3207,7 +1739,7 @@ mod tests {
     #[test]
     fn verified_alias_verdict_outranks_non_verified_verdicts() {
         let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-        let backend = classify_backend(&manifest);
+        let hub = adaptation_hub(&manifest);
         let entry = manifest
             .entries
             .iter()
@@ -3235,9 +1767,9 @@ mod tests {
         ] {
             let candidates = candidates(primary.clone());
             assert!(candidates.len() > 1, "claude must probe at least one alias");
-            let verdicts = collapse_verdicts(&manifest, &candidates);
+            let verdicts = agents_hub::collapse_verdicts(&manifest, &candidates);
             let discovered = verdicts.get(&entry.id).expect("claude verdict");
-            let view = classify(&entry.id, entry.transport.as_ref(), discovered, &backend);
+            let view = adaptation_view(&entry.id, &entry.transport, discovered, &hub);
             assert_eq!(
                 (view.status.as_str(), view.reason.as_str()),
                 ("partial", "js_permission_callbacks_unsupported"),
@@ -3257,7 +1789,7 @@ mod tests {
                 (command, verdict)
             })
             .collect();
-        let verdicts = collapse_verdicts(&manifest, &candidates);
+        let verdicts = agents_hub::collapse_verdicts(&manifest, &candidates);
         assert!(
             matches!(verdicts.get(&entry.id), Some(Discovered::Verified(_))),
             "verified primary must survive later uninstalled aliases"
@@ -3267,7 +1799,7 @@ mod tests {
     #[test]
     fn adaptations_serialize_without_host_details() {
         let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-        let backend = classify_backend(&manifest);
+        let hub = adaptation_hub(&manifest);
         let host_dir = tempfile::tempdir().expect("tempdir");
         let host_token = host_dir.path().display().to_string();
         let leak = format!("{host_token}/secret --profile sdk --mode rpc");
@@ -3276,34 +1808,30 @@ mod tests {
             let discovered = match entry.id.as_str() {
                 "opencode" => Discovered::ProbeFailed(leak.clone()),
                 "kimi" => Discovered::UntrustedFile(leak.clone()),
-                _ if entry.transport.is_some() => {
-                    Discovered::Verified(agents_hub::RuntimeHandle::mint())
-                }
-                _ => Discovered::Detected,
+                _ => Discovered::Verified(agents_hub::RuntimeHandle::mint()),
             };
-            adaptations.push(classify(
+            adaptations.push(adaptation_view(
                 &entry.id,
-                entry.transport.as_ref(),
+                &entry.transport,
                 &discovered,
-                &backend,
+                &hub,
             ));
         }
         let fixture = Transport::Rpc {
             protocol: "agents-hub-fixture".to_owned(),
             args: Vec::new(),
         };
-        adaptations.push(classify(
+        adaptations.push(adaptation_view(
             "fixture-scripted",
-            Some(&fixture),
+            &fixture,
             &Discovered::Verified(agents_hub::RuntimeHandle::mint()),
-            &backend,
+            &hub,
         ));
         let view = DiscoveryView {
             runtimes: Vec::new(),
             not_installed: Vec::new(),
             probe_failed: Vec::new(),
             untrusted: Vec::new(),
-            detected: Vec::new(),
             adaptations,
             spellings: vec![SpellingView {
                 spelling: "claude-code".to_owned(),
@@ -3539,6 +2067,23 @@ mod tests {
         assert_not_send!(nsh_core::element::Callback<(), ()>);
         assert_not_send!(nsh_core::element::Answer<()>);
         assert_not_send!(crate::ContractView);
+    }
+
+    #[test]
+    fn thin_wrapper_source_has_no_private_dispatch() {
+        let source = include_str!("lib.rs");
+        for term in [
+            format!("fn {}", "same_transport"),
+            format!("fn {}", "classify"),
+            format!("struct {}", "Backend"),
+            format!("{}{}", "MODEL_SERVER", "_ENTRIES"),
+            format!("{}{}", "DETECTION_ONLY", "_ENTRIES"),
+        ] {
+            assert!(
+                !source.contains(&term),
+                "thin wrapper source still defines {term}"
+            );
+        }
     }
 
     struct UninvokedCallback {
@@ -3827,6 +2372,7 @@ mod tests {
     }
 
     fn register_boundary_driver(
+        hub: &AgentsHub,
         protocol: &str,
     ) -> (RuntimeView, Arc<BoundaryState>, tempfile::TempDir) {
         let state = Arc::new(BoundaryState {
@@ -3834,12 +2380,11 @@ mod tests {
             policy_denied: AtomicBool::new(false),
             closes: AtomicUsize::new(0),
         });
-        let backend = backend().expect("backend");
         let transport = Transport::Rpc {
             protocol: protocol.to_owned(),
             args: Vec::new(),
         };
-        backend.add_driver(Arc::new(BoundaryDriver {
+        hub.hub.register_driver(Arc::new(BoundaryDriver {
             transport: transport.clone(),
             state: state.clone(),
         }));
@@ -3859,8 +2404,8 @@ mod tests {
             Vec::new(),
         )
         .expect("verified runtime");
-        let handle = backend.registry.issue(verified);
-        backend.register(handle.as_str().to_owned(), transport);
+        let handle = hub.hub.registry().issue(verified);
+        hub.hub.register_runtime(&handle, transport);
         (
             RuntimeView {
                 handle: handle.as_str().to_owned(),
@@ -3873,9 +2418,9 @@ mod tests {
 
     #[tokio::test]
     async fn real_driver_js_policy_refuses_before_open_with_zero_callbacks() {
-        let (runtime, state, _dir) = register_boundary_driver("callback-boundary-refusal");
-        let invocations = Arc::new(AtomicUsize::new(0));
         let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, state, _dir) = register_boundary_driver(&hub, "callback-boundary-refusal");
+        let invocations = Arc::new(AtomicUsize::new(0));
         let error = match AgentsHub::open_session(
             Instance::new(hub),
             runtime,
@@ -3903,8 +2448,8 @@ mod tests {
 
     #[tokio::test]
     async fn no_policy_session_uses_deny_all_and_real_capabilities_are_honest() {
-        let (runtime, state, _dir) = register_boundary_driver("callback-boundary-deny-all");
         let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, state, _dir) = register_boundary_driver(&hub, "callback-boundary-deny-all");
         let instance = Instance::new(hub);
         let capabilities =
             AgentsHub::capabilities(instance.clone(), runtime.clone()).expect("capabilities");
@@ -3932,7 +2477,7 @@ mod tests {
     #[cfg(feature = "fixture")]
     #[tokio::test]
     async fn list_models_maps_fixture_catalog_plans_and_refusals() {
-        let backend = backend().expect("backend");
+        let hub = AgentsHub::open(None).await.expect("hub");
         let transport = Transport::Rpc {
             protocol: "agents-hub-fixture".to_owned(),
             args: Vec::new(),
@@ -3953,13 +2498,12 @@ mod tests {
             Vec::new(),
         )
         .expect("verified runtime");
-        let handle = backend.registry.issue(verified);
-        backend.register(handle.as_str().to_owned(), transport);
+        let handle = hub.hub.registry().issue(verified);
+        hub.hub.register_runtime(&handle, transport);
         let runtime = RuntimeView {
             handle: handle.as_str().to_owned(),
             entry: "fixture-scripted".to_owned(),
         };
-        let hub = AgentsHub::open(None).await.expect("hub");
         let instance = Instance::new(hub);
         fixture::HubFake.install();
         let expected_model = ModelView {
@@ -4100,16 +2644,6 @@ done
             .replace("__PROMPT_LOG__", &prompt_log.to_string_lossy());
         fs::write(&script, rendered).expect("fixture script");
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("script mode");
-        let backend = backend().expect("backend");
-        let transport = Transport::Rpc {
-            protocol: "omp-rpc".to_owned(),
-            args: Vec::new(),
-        };
-        let verified =
-            VerifiedRuntime::verify("omp".to_owned(), transport.clone(), &script, Vec::new())
-                .expect("verified fixture");
-        let handle = backend.registry.issue(verified);
-        backend.register(handle.as_str().to_owned(), transport);
         let caller = root.join("caller");
         fs::create_dir_all(&caller).expect("caller cwd");
         let hub = AgentsHub::open(Some(OpenOptions {
@@ -4117,6 +2651,15 @@ done
         }))
         .await
         .expect("hub");
+        let transport = Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        };
+        let verified =
+            VerifiedRuntime::verify("omp".to_owned(), transport.clone(), &script, Vec::new())
+                .expect("verified fixture");
+        let handle = hub.hub.registry().issue(verified);
+        hub.hub.register_runtime(&handle, transport);
         let session = AgentsHub::open_session(
             Instance::new(hub),
             RuntimeView {

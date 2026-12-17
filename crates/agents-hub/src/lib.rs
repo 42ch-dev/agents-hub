@@ -1,13 +1,16 @@
 //! Kernel contracts for verified runtimes, capabilities and headless sessions.
 
+mod adaptation;
 mod capability;
 mod contracts;
 pub mod discovery;
 mod handles;
+mod hub;
 pub mod manifest;
 mod refusal;
 pub mod supervise;
 
+pub use adaptation::{Adaptation, AdaptationReason, AdaptationStatus, classify, collapse_verdicts};
 pub use capability::Capabilities;
 pub use contracts::{
     AgenticSession, Attestation, CatalogSource, DenyAll, Destination, Driver, DriverId, FrameSink,
@@ -19,6 +22,7 @@ pub use contracts::{
 pub use handles::{
     FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedRuntime,
 };
+pub use hub::{AgentsHub, same_transport};
 pub use refusal::{Refusal, Refused};
 
 #[cfg(feature = "acp")]

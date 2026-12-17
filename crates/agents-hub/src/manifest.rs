@@ -35,9 +35,8 @@ pub struct Entry {
     /// Alternative names accepted by discovery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
-    /// Headless transport recipe; absent means detection-only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transport: Option<Transport>,
+    /// Headless transport recipe.
+    pub transport: Transport,
     /// Shells used for batch discovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<Probe>,
@@ -180,7 +179,8 @@ impl Manifest {
 impl Entry {
     /// Layers set fields from `override_` over this entry.
     ///
-    /// `None` options and empty vectors inherit the existing value. The ids must match.
+    /// `None` options and empty vectors inherit the existing value; the override transport replaces
+    /// the existing one. The ids must match.
     ///
     /// # Errors
     /// Returns [`ManifestError::IdMismatch`] when the override names another entry.
@@ -205,10 +205,7 @@ impl Entry {
             } else {
                 override_.aliases.clone()
             },
-            transport: override_
-                .transport
-                .clone()
-                .or_else(|| self.transport.clone()),
+            transport: override_.transport.clone(),
             probe: override_.probe.clone().or_else(|| self.probe.clone()),
         })
     }

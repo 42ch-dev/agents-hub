@@ -12,7 +12,6 @@ type DiscoverySnapshot = {
   notInstalled: string[];
   probeFailed: string[];
   untrusted: string[];
-  detected: string[];
 };
 
 function ompRuntimeOrExplicitSkip(discovery: DiscoverySnapshot, label: string) {
@@ -21,7 +20,6 @@ function ompRuntimeOrExplicitSkip(discovery: DiscoverySnapshot, label: string) {
   const failureClasses = [
     discovery.probeFailed.includes("omp") ? "PROBE_FAILED" : null,
     discovery.untrusted.includes("omp") ? "UNTRUSTED_FILE" : null,
-    discovery.detected.includes("omp") ? "DETECTED" : null,
   ].filter((value): value is string => value !== null);
   if (failureClasses.length > 0) {
     const classification = failureClasses.join("+");
