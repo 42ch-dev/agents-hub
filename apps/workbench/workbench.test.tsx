@@ -1,4 +1,5 @@
 import { expect, open, test } from "nsh/test";
+import { adaptationControls, adaptationCopy, capabilityPills } from "./src/workbench";
 
 async function launch() {
   const app = await open("./App.tsx", { width: 1280, height: 900, platform: "macos" });
@@ -17,10 +18,34 @@ test("auto-discovery renders all five buckets with opaque handle prefixes and ca
   expect(texts.some((text) => /^rt_[0-9a-f]{32}$/.test(text))).toBe(false);
   expect(app.enabled("id:runtime-fixture-scripted")).toBe(false);
   expect(texts.some((text) => text.includes("nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED)"))).toBe(true);
+  expect(texts.some((text) => text.includes("No-policy agentic turns still run with DenyAll."))).toBe(true);
+
+  expect(app.shows("id:adaptation-legend")).toBe(true);
+  for (const tag of ["Ready", "Partial", "Unadapted", "Detection-only", "Model server", "Probe failed"]) {
+    expect(texts).toContain(tag);
+  }
+  for (const copy of [
+    "Fully adapted: every declared capability is available, including JS permission callbacks.",
+    "No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.",
+    "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
+    "Detection-only: the CLI exposes no headless protocol, so no session or model catalog is available.",
+    "Model server: this entry serves models and is not an agent runtime.",
+    "The runtime file failed trust checks.",
+    "Probe failed: capabilities are unconfirmed. Probe again.",
+  ]) {
+    expect(texts).toContain(copy);
+  }
+  expect(app.shows("id:adaptation-fixture-scripted")).toBe(true);
+  expect(app.shows("id:adaptation-vela")).toBe(true);
+  expect(app.shows("id:adaptation-crush")).toBe(true);
+  expect(app.shows("id:adaptation-ollama")).toBe(true);
 
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:cap-permissionPolicy");
+  expect(app.shows("id:selected-adaptation")).toBe(true);
+  expect(app.enabled("id:policy-allowOnce")).toBe(true);
+  expect(app.enabled("id:policy-none")).toBe(true);
   const loopbackTexts = app.texts();
   for (const pill of [
     "pureReasoning ✓",
@@ -133,10 +158,64 @@ test("streaming frames, pure_reasoning refusal cards and probe refusal render st
   if (app.shows("id:runtime-omp")) {
     await app.press("id:mode-real");
     await app.press("id:runtime-omp");
+    await app.waitUntil(() => app.texts().includes("permissionPolicy ✗"), { timeout: 5_000 });
+    const ompTexts = app.texts();
+    expect(ompTexts).toContain("agentic ✓");
+    expect(ompTexts).toContain("permissionPolicy ✗");
+    expect(ompTexts).toContain("Partial");
+    expect(ompTexts).toContain("No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.");
+    expect(app.enabled("id:policy-allowOnce")).toBe(false);
+    expect(app.enabled("id:policy-denyAll")).toBe(false);
+    expect(app.enabled("id:open-session")).toBe(true);
     await app.press("id:probe-button");
     await app.waitFor("id:probe-refusal", { timeout: 15_000 });
     expect(app.texts()).toContain("CONSENT_MISSING");
   } else {
     console.log("OMP_PROBE_REFUSAL_SKIPPED reason=omp-not-discovered");
   }
+});
+
+test("adaptation controls and agentic pill stay separated from permissionPolicy", () => {
+  const pills = capabilityPills({
+    streaming: true,
+    cancel: true,
+    zeroToolSeal: true,
+    destinationAttestation: true,
+    permissionPolicy: false,
+    mcpInjection: false,
+    resume: false,
+  });
+  expect(pills.find((pill) => pill.key === "agentic")?.on).toBe(true);
+  expect(pills.find((pill) => pill.key === "permissionPolicy")?.on).toBe(false);
+
+  expect(adaptationControls("ready").probe).toBe(true);
+  expect(adaptationControls("ready").session).toBe(true);
+  expect(adaptationControls("ready").policyCallbacks).toBe(true);
+
+  expect(adaptationControls("partial").probe).toBe(true);
+  expect(adaptationControls("partial").session).toBe(true);
+  expect(adaptationControls("partial").policyCallbacks).toBe(false);
+
+  expect(adaptationControls("probe_failed").probe).toBe(true);
+  expect(adaptationControls("probe_failed").session).toBe(false);
+  expect(adaptationControls("probe_failed").policyCallbacks).toBe(false);
+
+  for (const status of ["unadapted", "detection_only", "model_server"]) {
+    expect(adaptationControls(status).probe).toBe(false);
+    expect(adaptationControls(status).session).toBe(false);
+    expect(adaptationControls(status).policyCallbacks).toBe(false);
+  }
+  expect(adaptationControls(null).session).toBe(false);
+
+  expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
+  expect(adaptationCopy("unadapted", "driver_not_registered")).toBe(
+    "No headless driver is registered for this runtime in this build.",
+  );
+  expect(adaptationCopy("unadapted", "no_headless_transport")).toBe(
+    "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
+  );
+  expect(adaptationCopy("probe_failed", "untrusted_file")).toBe("The runtime file failed trust checks.");
+  expect(adaptationCopy("probe_failed", "discovery_probe_failed")).toBe(
+    "Probe failed: capabilities are unconfirmed. Probe again.",
+  );
 });

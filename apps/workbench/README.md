@@ -33,10 +33,11 @@ The app grants only `${dataDir}` filesystem writes and the optional `AGENTS_HUB_
 
 ## What the UI covers
 
-- **Discovery panel**: auto-discovers on launch; Refresh re-runs discovery; renders all five buckets (`runtimes`, `detected`, `notInstalled`, `untrusted`, `probeFailed`) with entry names and opaque handle prefixes (`rt_xxxxxxxx…`).
-- **Runtime inspector and probe**: capability status pills (`pureReasoning`, `agentic`, `streaming`, `cancel`, `zeroToolSeal`, `destinationAttestation`, `permissionPolicy`, `mcpInjection`, `resume`), plus Probe showing a live `ProbeView` or a structured `RefusalView` card (code and message).
+- **Discovery panel**: auto-discovers on launch; Refresh re-runs discovery; renders all five buckets (`runtimes`, `detected`, `notInstalled`, `untrusted`, `probeFailed`) with entry names, opaque handle prefixes (`rt_xxxxxxxx…`), and per-entry adaptation tags with reason copy.
+- **Adaptation status**: each discovery item and the selected runtime inspector show an adaptation tag from `DiscoveryView.adaptations` (`Ready`, `Partial`, `Unadapted`, `Detection-only`, `Model server`, `Probe failed`) with a user-facing reason copy and an `id:adaptation-legend` legend. `Partial` runtimes stay runnable for no-policy turns, while `Unadapted`/`Detection-only`/`Model server`/`Probe failed` disable Probe (except retry for failed probes), Open Session and the model catalog.
+- **Runtime inspector and probe**: capability status pills (`pureReasoning`, `agentic`, `streaming`, `cancel`, `zeroToolSeal`, `destinationAttestation`, `permissionPolicy`, `mcpInjection`, `resume`), plus Probe showing a live `ProbeView` or a structured `RefusalView` card (code and message). `agentic` derives from `streaming && cancel`; `permissionPolicy` is reported independently.
 - **Execution mode**: **Real (default)** uses real discovered runtimes and editable provider/modelId/api/baseUrl consent inputs for `pure_reasoning`; **Loopback / Mock (zero-cost)** uses the built-in `fixture-scripted` runtime and pre-fills loopback consent for real `omp` testing.
-- **Permission policy demo**: `none`, `allowOnce` and `denyAll` are passed as a JS policy callback for `agentic` sessions. `nsh-core` 0.10 refuses JS permission callbacks on real drivers with `UNSUPPORTED`; only `fixture-scripted` routes the callback. The UI labels this explicitly.
+- **Permission policy demo**: `none`, `allowOnce` and `denyAll` are passed as a JS policy callback for `agentic` sessions. `nsh-core` 0.10 refuses JS permission callbacks on real drivers with `UNSUPPORTED`; only `fixture-scripted` (Ready) routes the callback, so the policy selector permits only `none` for partial real drivers while no-policy agentic turns still run with DenyAll. The UI labels this explicitly.
 - **Interactive session console**: profile selector (`agentic` / `pure_reasoning`), Open/Close Session, prompt input, Send, Cancel during an active turn, a live frame feed (`seq`, `kind` and detail, with `hub.ack(frame.seq)` per frame), `TurnOutcomeView` stop reason, full `ReclaimProofView` on close, and formatted `RefusalView` cards.
 
 ## Fixture plans in `nsh dev` vs `nsh test`
@@ -53,6 +54,6 @@ await app.fake("agents-hub", "script", ["permission"]);
 
 `workbench.test.tsx` is a smoke test run by `nsh test --release`:
 
-- all five discovery buckets, opaque handle prefixes, capability pills, and fixture `ProbeView`;
+- all five discovery buckets, opaque handle prefixes, six adaptation tags/legend with disabled-copy mapping, capability pills (`agentic ✓` with `permissionPolicy ✗`), and fixture `ProbeView`;
 - `fixture-scripted` permission callback demo for `allowOnce` (`end_turn`) and `denyAll` (`cancelled`) with the full `ReclaimProofView`;
 - structured streaming frames, `TurnOutcomeView`, a `PRELUDE_STATE_MISSING` refusal card, and the `omp` probe `CONSENT_MISSING` refusal card when `omp` is discovered.

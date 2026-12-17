@@ -1,5 +1,6 @@
 import { AgentsHub } from "agents-hub";
 import type {
+  AdaptationView,
   CapabilityView,
   ContractView,
   DestinationView,
@@ -236,6 +237,40 @@ const styles = {
     color: COLORS.muted,
     fontWeight: "bold",
   } satisfies TextStyle,
+  tag: {
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderWidth: 1,
+  } satisfies ViewStyle,
+  tagGood: {
+    backgroundColor: COLORS.greenSoft,
+    borderColor: COLORS.green,
+  } satisfies ViewStyle,
+  tagWarn: {
+    backgroundColor: "#fff8e6",
+    borderColor: "#e0b252",
+  } satisfies ViewStyle,
+  tagBad: {
+    backgroundColor: COLORS.redSoft,
+    borderColor: COLORS.red,
+  } satisfies ViewStyle,
+  tagText: {
+    fontSize: 10,
+    fontWeight: "bold",
+  } satisfies TextStyle,
+  tagTextGood: {
+    color: COLORS.green,
+  } satisfies TextStyle,
+  tagTextWarn: {
+    color: "#7a5300",
+  } satisfies TextStyle,
+  tagTextBad: {
+    color: COLORS.red,
+  } satisfies TextStyle,
+  entryRow: {
+    gap: 2,
+  } satisfies ViewStyle,
   infoBox: {
     backgroundColor: COLORS.neutralSoft,
     borderRadius: 6,
@@ -442,6 +477,80 @@ function handlePrefix(handle: string): string {
   return handle.length > 11 ? `${handle.slice(0, 11)}…` : handle;
 }
 
+type AdaptationStatus = "ready" | "partial" | "unadapted" | "detection_only" | "model_server" | "probe_failed";
+type AdaptationTone = "good" | "warn" | "bad";
+export type AdaptationControls = { probe: boolean; session: boolean; policyCallbacks: boolean };
+
+const ADAPTATION_ORDER: AdaptationStatus[] = [
+  "ready",
+  "partial",
+  "unadapted",
+  "detection_only",
+  "model_server",
+  "probe_failed",
+];
+
+const ADAPTATION_META: Record<AdaptationStatus, { label: string; tone: AdaptationTone }> = {
+  ready: { label: "Ready", tone: "good" },
+  partial: { label: "Partial", tone: "warn" },
+  unadapted: { label: "Unadapted", tone: "bad" },
+  detection_only: { label: "Detection-only", tone: "bad" },
+  model_server: { label: "Model server", tone: "warn" },
+  probe_failed: { label: "Probe failed", tone: "bad" },
+};
+
+const ADAPTATION_LEGEND_ROWS: { status: AdaptationStatus; reason: string }[] = [
+  { status: "ready", reason: "none" },
+  { status: "partial", reason: "js_permission_callbacks_unsupported" },
+  { status: "unadapted", reason: "not_installed" },
+  { status: "unadapted", reason: "driver_not_registered" },
+  { status: "unadapted", reason: "no_headless_transport" },
+  { status: "detection_only", reason: "no_headless_transport" },
+  { status: "model_server", reason: "model_server" },
+  { status: "probe_failed", reason: "untrusted_file" },
+  { status: "probe_failed", reason: "discovery_probe_failed" },
+];
+
+function normalizeAdaptationStatus(status: string | null | undefined): AdaptationStatus | null {
+  if (!status) return null;
+  return status in ADAPTATION_META ? (status as AdaptationStatus) : "unadapted";
+}
+
+export function adaptationCopy(status: string, reason: string): string {
+  switch (normalizeAdaptationStatus(status)) {
+    case "ready":
+      return "Fully adapted: every declared capability is available, including JS permission callbacks.";
+    case "partial":
+      return "No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.";
+    case "unadapted":
+      if (reason === "not_installed") return "Not installed on this host.";
+      if (reason === "driver_not_registered") return "No headless driver is registered for this runtime in this build.";
+      return "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.";
+    case "detection_only":
+      return "Detection-only: the CLI exposes no headless protocol, so no session or model catalog is available.";
+    case "model_server":
+      return "Model server: this entry serves models and is not an agent runtime.";
+    case "probe_failed":
+      return reason === "untrusted_file"
+        ? "The runtime file failed trust checks."
+        : "Probe failed: capabilities are unconfirmed. Probe again.";
+    default:
+      return "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.";
+  }
+}
+
+export function adaptationControls(status: string | null): AdaptationControls {
+  const normalized = normalizeAdaptationStatus(status);
+  if (normalized === "ready") return { probe: true, session: true, policyCallbacks: true };
+  if (normalized === "partial") return { probe: true, session: true, policyCallbacks: false };
+  if (normalized === "probe_failed") return { probe: true, session: false, policyCallbacks: false };
+  return { probe: false, session: false, policyCallbacks: false };
+}
+
+function adaptationFor(discovery: DiscoveryView | null, entry: string): AdaptationView | null {
+  return discovery?.adaptations.find((item) => item.entry === entry) ?? null;
+}
+
 function toRefusal(error: unknown): RefusalView {
   const refusal = AgentsHub.parseRefusal(error);
   if (refusal) return refusal;
@@ -465,7 +574,7 @@ function frameDetail(frame: FrameView): string {
 
 type PillSpec = { key: string; label: string; on: boolean; derived?: boolean };
 
-function capabilityPills(capabilities: CapabilityView): PillSpec[] {
+export function capabilityPills(capabilities: CapabilityView): PillSpec[] {
   return [
     {
       key: "pureReasoning",
@@ -476,7 +585,7 @@ function capabilityPills(capabilities: CapabilityView): PillSpec[] {
     {
       key: "agentic",
       label: "agentic",
-      on: capabilities.streaming && capabilities.cancel && capabilities.permissionPolicy,
+      on: capabilities.streaming && capabilities.cancel,
       derived: true,
     },
     { key: "streaming", label: "streaming", on: capabilities.streaming },
@@ -508,6 +617,57 @@ function Pills(props: { specs: PillSpec[] }) {
       <Each of={props.specs} key={(spec) => spec.key}>
         {(spec) => <Pill spec={spec()} />}
       </Each>
+    </View>
+  );
+}
+
+function AdaptationTag(props: { status: string; testID?: string }) {
+  const meta = ADAPTATION_META[normalizeAdaptationStatus(props.status) ?? "unadapted"];
+  const toneStyle = meta.tone === "good" ? styles.tagGood : meta.tone === "warn" ? styles.tagWarn : styles.tagBad;
+  const textTone = meta.tone === "good" ? styles.tagTextGood : meta.tone === "warn" ? styles.tagTextWarn : styles.tagTextBad;
+  return (
+    <View style={[styles.tag, toneStyle]}>
+      <Text testID={props.testID} style={[styles.tagText, textTone]}>{meta.label}</Text>
+    </View>
+  );
+}
+
+function AdaptationLegend() {
+  return (
+    <View testID="adaptation-legend" style={styles.card}>
+      <Text style={styles.sectionTitle}>Adaptation status legend</Text>
+      <View style={styles.wrapRow}>
+        <Each of={ADAPTATION_ORDER} key={(status) => status}>
+          {(status) => <AdaptationTag status={status()} testID={`legend-tag-${status()}`} />}
+        </Each>
+      </View>
+      <Each of={ADAPTATION_LEGEND_ROWS} key={(row) => `${row.status}:${row.reason}`}>
+        {(row) => (
+          <View style={styles.entryRow}>
+            <AdaptationTag status={row().status} />
+            <Text style={styles.muted}>{adaptationCopy(row().status, row().reason)}</Text>
+          </View>
+        )}
+      </Each>
+    </View>
+  );
+}
+
+function AdaptationEntryRow(props: { entry: string; adaptation: AdaptationView | null }) {
+  return (
+    <View style={styles.entryRow}>
+      <View style={styles.row}>
+        <Text style={styles.body}>{props.entry}</Text>
+        <View style={styles.spacer} />
+        <If when={props.adaptation}>
+          {(adaptation) => <AdaptationTag status={adaptation().status} testID={`adaptation-${props.entry}`} />}
+        </If>
+      </View>
+      <If when={props.adaptation}>
+        {(adaptation) => (
+          <Text style={styles.muted}>{adaptationCopy(adaptation().status, adaptation().reason)}</Text>
+        )}
+      </If>
     </View>
   );
 }
@@ -671,6 +831,10 @@ function createStore() {
       setCapabilityError(null);
       consent.set(nextMode === "real" ? realDefaults() : loopbackDefaults());
       return;
+    }
+    const adaptation = adaptationFor(discovery(), runtime.entry);
+    if (!adaptationControls(adaptation?.status ?? null).policyCallbacks) {
+      policyChoice.set("none");
     }
     if (hub) {
       try {
@@ -903,6 +1067,16 @@ export function App() {
   const selected = () => store.selectedRuntime();
   const currentMode = () => store.mode();
 
+  function selectedAdaptationRow(): AdaptationView | null {
+    const runtime = selected();
+    if (!runtime) return null;
+    return adaptationFor(store.discovery(), runtime.entry);
+  }
+
+  function selectedControls(): AdaptationControls {
+    return adaptationControls(selectedAdaptationRow()?.status ?? null);
+  }
+
   effect(() => {
     void store.start();
     return () => store.dispose();
@@ -1002,6 +1176,10 @@ export function App() {
                         <Text style={styles.body}>{item.entry}</Text>
                         <Text style={styles.mono}>{handlePrefix(item.handle)}</Text>
                       </View>
+                      <AdaptationTag
+                        status={adaptationFor(store.discovery(), item.entry)?.status ?? ""}
+                        testID={`adaptation-${item.entry}`}
+                      />
                       <View style={styles.badge}>
                         <Text style={styles.badgeText}>
                           {isFixtureEntry(item.entry) ? "fixture" : "real"}
@@ -1020,7 +1198,9 @@ export function App() {
               else={<EmptyBucket />}
             >
               <Each of={bucketNames("detected")} key="index">
-                {(entry) => <Text style={styles.body}>{entry()}</Text>}
+                {(entry) => (
+                  <AdaptationEntryRow entry={entry()} adaptation={adaptationFor(store.discovery(), entry())} />
+                )}
               </Each>
             </If>
           </Bucket>
@@ -1031,7 +1211,9 @@ export function App() {
               else={<EmptyBucket />}
             >
               <Each of={bucketNames("notInstalled")} key="index">
-                {(entry) => <Text style={styles.body}>{entry()}</Text>}
+                {(entry) => (
+                  <AdaptationEntryRow entry={entry()} adaptation={adaptationFor(store.discovery(), entry())} />
+                )}
               </Each>
             </If>
           </Bucket>
@@ -1042,7 +1224,9 @@ export function App() {
               else={<EmptyBucket />}
             >
               <Each of={bucketNames("untrusted")} key="index">
-                {(entry) => <Text style={styles.body}>{entry()}</Text>}
+                {(entry) => (
+                  <AdaptationEntryRow entry={entry()} adaptation={adaptationFor(store.discovery(), entry())} />
+                )}
               </Each>
             </If>
           </Bucket>
@@ -1053,7 +1237,9 @@ export function App() {
               else={<EmptyBucket />}
             >
               <Each of={bucketNames("probeFailed")} key="index">
-                {(entry) => <Text style={styles.body}>{entry()}</Text>}
+                {(entry) => (
+                  <AdaptationEntryRow entry={entry()} adaptation={adaptationFor(store.discovery(), entry())} />
+                )}
               </Each>
             </If>
           </Bucket>
@@ -1073,6 +1259,8 @@ export function App() {
               <Text style={styles.badgeText}>desktop acceptance</Text>
             </View>
           </View>
+
+          <AdaptationLegend />
 
           <View testID="mode-card" style={styles.card}>
             <View style={styles.headerRow}>
@@ -1169,20 +1357,28 @@ export function App() {
                 testID="policy-allowOnce"
                 label="allowOnce"
                 selected={store.policyChoice() === "allowOnce"}
-                disabled={store.sessionOpen() || store.opening()}
+                disabled={store.sessionOpen() || store.opening() || !selectedControls().policyCallbacks}
                 onPress={() => store.policyChoice.set("allowOnce")}
               />
               <ToggleButton
                 testID="policy-denyAll"
                 label="denyAll"
                 selected={store.policyChoice() === "denyAll"}
-                disabled={store.sessionOpen() || store.opening()}
+                disabled={store.sessionOpen() || store.opening() || !selectedControls().policyCallbacks}
                 onPress={() => store.policyChoice.set("denyAll")}
               />
             </View>
+            <If when={selectedAdaptationRow()?.status === "partial"}>
+              <Text testID="policy-disabled-note" style={styles.muted}>
+                {adaptationCopy(
+                  "partial",
+                  selectedAdaptationRow()?.reason ?? "js_permission_callbacks_unsupported",
+                )}
+              </Text>
+            </If>
             <View style={styles.warningBox}>
               <Text style={styles.warningText}>
-                {`nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED). ${policyNote()}`}
+                {`nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED). No-policy agentic turns still run with DenyAll. ${policyNote()}`}
               </Text>
             </View>
             <If when={currentMode() === "loopback"}>
@@ -1207,7 +1403,7 @@ export function App() {
               <Button
                 testID="probe-button"
                 onPress={() => void store.runProbe()}
-                disabled={!selected() || store.probing()}
+                disabled={!selected() || store.probing() || !selectedControls().probe}
                 style={styles.primaryButton}
                 disabledStyle={styles.disabledStyle}
               >
@@ -1216,6 +1412,19 @@ export function App() {
                 </Text>
               </Button>
             </View>
+            <If when={selectedAdaptationRow()}>
+              {(adaptation) => (
+                <View testID="selected-adaptation-box" style={styles.infoBox}>
+                  <View style={styles.row}>
+                    <Text style={styles.label}>adaptation</Text>
+                    <AdaptationTag status={adaptation().status} testID="selected-adaptation" />
+                  </View>
+                  <Text testID="selected-adaptation-copy" style={styles.body}>
+                    {adaptationCopy(adaptation().status, adaptation().reason)}
+                  </Text>
+                </View>
+              )}
+            </If>
             <If
               when={store.capabilities()}
               else={<Text style={styles.muted}>Select a runtime to inspect capabilities.</Text>}
@@ -1223,7 +1432,7 @@ export function App() {
               {(caps) => <Pills specs={capabilityPills(caps())} />}
             </If>
             <Text style={styles.muted}>
-              pureReasoning and agentic are derived from the kernel's required capability flags.
+              pureReasoning is derived from streaming && zeroToolSeal && destinationAttestation; agentic from streaming && cancel (permissionPolicy is reported independently).
             </Text>
             <If when={store.capabilityError()}>
               {(error) => (
@@ -1277,11 +1486,22 @@ export function App() {
               </View>
             </View>
 
+            <If when={selected() && !selectedControls().session}>
+              <View testID="session-disabled-note" style={styles.warningBox}>
+                <Text style={styles.warningText}>
+                  {adaptationCopy(
+                    selectedAdaptationRow()?.status ?? "unadapted",
+                    selectedAdaptationRow()?.reason ?? "",
+                  )}
+                </Text>
+              </View>
+            </If>
+
             <View style={styles.row}>
               <Button
                 testID="open-session"
                 onPress={() => void store.openSession()}
-                disabled={!selected() || store.sessionOpen() || store.opening()}
+                disabled={!selected() || store.sessionOpen() || store.opening() || !selectedControls().session}
                 style={styles.primaryButton}
                 disabledStyle={styles.disabledStyle}
               >
