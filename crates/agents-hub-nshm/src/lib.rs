@@ -767,6 +767,8 @@ impl Session {
                     receiver.close();
                     while let Ok(frame) = receiver.try_recv() {
                         on_frame.post(frame);
+                        #[cfg(feature = "fixture")]
+                        this.with(|value| value.latency.post_enqueued());
                     }
                     return mapped;
                 }
@@ -809,6 +811,8 @@ impl Session {
                         return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
                     };
                     on_frame.post(frame);
+                    #[cfg(feature = "fixture")]
+                    this.with(|value| value.latency.post_enqueued());
                 }
             }
         }

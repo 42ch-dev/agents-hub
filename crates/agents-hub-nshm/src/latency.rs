@@ -21,6 +21,7 @@ pub struct LatencyFrameView {
 pub struct LatencyTurnView {
     pub frames: Vec<LatencyFrameView>,
     pub cancel_ns: Option<u64>,
+    pub final_post_after_driver_completion: Option<bool>,
 }
 
 #[derive(Default)]
@@ -80,6 +81,7 @@ struct Active {
     cancel_ns: Option<u64>,
     cancel_ack_ns: Option<u64>,
     finished: Option<Instant>,
+    last_post_after_driver_completion: Option<bool>,
 }
 
 #[derive(Default)]
@@ -113,6 +115,14 @@ impl LatencyState {
     pub fn ack(&self, seq: u64) {
         if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
             active.acked.entry(seq).or_insert_with(Instant::now);
+        }
+    }
+
+    /// Records each `Callback::post` enqueue and whether the driver future had
+    /// already completed; the last recorded value is the final frame's order.
+    pub fn post_enqueued(&self) {
+        if let Some(active) = self.active.lock().expect("latency state poisoned").as_mut() {
+            active.last_post_after_driver_completion = Some(active.finished.is_some());
         }
     }
 
@@ -178,6 +188,7 @@ impl LatencyState {
         Some(LatencyTurnView {
             frames,
             cancel_ns: active.cancel_ns,
+            final_post_after_driver_completion: active.last_post_after_driver_completion,
         })
     }
 }
@@ -208,6 +219,24 @@ mod tests {
         let report = state.take().expect("report").frames;
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].seq, 1);
+    }
+
+    #[test]
+    fn report_records_whether_final_post_precedes_or_follows_turn_completion() {
+        for after in [false, true] {
+            let state = LatencyState::default();
+            state.begin().expect("begin");
+            state.frame_state().expect("frame state").produce();
+            if after {
+                state.finish();
+            }
+            state.post_enqueued();
+            if !after {
+                state.finish();
+            }
+            let report = state.take().expect("report");
+            assert_eq!(report.final_post_after_driver_completion, Some(after));
+        }
     }
 
     #[test]

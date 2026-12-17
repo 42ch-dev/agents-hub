@@ -1128,15 +1128,19 @@ async fn reclaim_process(
     proof
 }
 
-fn attestation_failure(error: Refused, proof: ReclaimProof) -> Refused {
-    if let Err(reclaim) = ensure_reclaimed(proof) {
-        return Refused {
+fn with_reclaim_verdict(error: Refused, reclaim: Result<(), Refused>) -> Refused {
+    match reclaim {
+        Ok(()) => error,
+        Err(reclaim) => Refused {
             code: reclaim.code,
             message: reclaim.message,
             source: Some(Box::new(error)),
-        };
+        },
     }
-    error
+}
+
+fn attestation_failure(error: Refused, proof: ReclaimProof) -> Refused {
+    with_reclaim_verdict(error, ensure_reclaimed(proof))
 }
 
 fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
@@ -1501,8 +1505,7 @@ impl Session for OmpRpcSession {
         *self.cancel_complete.lock().await = Some(cancel_result);
         self.active.store(false, Ordering::Release);
         self.cancel_requested.store(false, Ordering::Release);
-        reclaim?;
-        Err(error)
+        Err(with_reclaim_verdict(error, reclaim))
     }
 
     async fn cancel(&self) -> Result<(), Refused> {
@@ -1585,7 +1588,7 @@ mod tests {
     use super::{
         AbortObservation, Cleanup, FrameAssembler, LeaderExit, MAX_PENDING_CHUNKS,
         MAX_REASSEMBLED_BYTES, OmpRpcSession, ReclaimProof, ReclaimReason, TreeExit, decode_base64,
-        ensure_reclaimed,
+        ensure_reclaimed, with_reclaim_verdict,
     };
     use agents_hub_core::{Refusal, RuntimeRegistry, Session, SessionHandle};
     use serde_json::json;
@@ -1657,6 +1660,30 @@ mod tests {
         assert_eq!(session.close().await.expect("first no-spawn close"), proof);
         assert_eq!(session.close().await.expect("second no-spawn close"), proof);
         assert_eq!(session.reclaim_proof().await, Some(proof));
+    }
+
+    #[test]
+    fn turn_reclaim_verdict_preserves_original_launch_refusal() {
+        let launch = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
+        let clean = ReclaimProof {
+            tree_exit: TreeExit::ZombiesOnly,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: false,
+            },
+            ..failed_proof()
+        };
+        let returned = with_reclaim_verdict(launch, ensure_reclaimed(clean));
+        assert_eq!(returned.code, Refusal::ProtocolError);
+
+        let launch = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
+        let retained = with_reclaim_verdict(launch, ensure_reclaimed(failed_proof()));
+        assert_eq!(retained.code, Refusal::ReclaimUnverified);
+        let source = retained
+            .source
+            .as_ref()
+            .and_then(|source| source.downcast_ref::<super::Refused>())
+            .expect("original launch refusal");
+        assert_eq!(source.code, Refusal::ProtocolError);
     }
 
     #[test]
