@@ -17,9 +17,10 @@ use crate::supervise::{
     ReclaimRequest, Supervisor, TreeExit,
 };
 use crate::{
-    Attestation, Capabilities, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, StopReason,
-    Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    Attestation, Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelCatalog, ModelInfo,
+    ProbeReport, ProviderInfo, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    VerifiedRuntime, readonly_reason,
 };
 use async_trait::async_trait;
 use deepseek_harness_sdk::{
@@ -817,6 +818,28 @@ impl Driver for DshDriver {
         declared_capabilities()
     }
 
+    async fn list_models(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        let ModelConfig::Loopback(config) = &self.model_config else {
+            return Err(Refusal::Unsupported.into());
+        };
+        Ok(ModelCatalog::readonly(
+            CatalogSource::DshDriverProfile,
+            vec![ProviderInfo {
+                id: config.provider.clone(),
+                models: vec![ModelInfo {
+                    model_id: config.model.clone(),
+                    api: Some(config.api.as_str().to_owned()),
+                    base_url: Some(config.base_url.clone()),
+                }],
+            }],
+            readonly_reason::DRIVER_PINNED_DESTINATION,
+        ))
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -1389,6 +1412,47 @@ mod tests {
         assert_eq!(params.provider, config.provider);
         assert_eq!(params.model, config.model);
         assert_eq!(driver.clone().declared(), declared_capabilities());
+    }
+
+    #[tokio::test]
+    async fn list_models_reads_only_the_driver_loopback_profile() {
+        let config = loopback_config("http://127.0.0.1:8080/v1");
+        let driver = DshDriver::with_model_config(config.clone()).expect("valid loopback config");
+        let catalog = driver
+            .list_models(&RuntimeHandle::mint(), &RuntimeRegistry::new())
+            .await
+            .expect("loopback catalog");
+        assert_eq!(
+            catalog,
+            ModelCatalog::readonly(
+                CatalogSource::DshDriverProfile,
+                vec![ProviderInfo {
+                    id: config.provider.clone(),
+                    models: vec![ModelInfo {
+                        model_id: config.model.clone(),
+                        api: Some("openai-completions".to_owned()),
+                        base_url: Some(config.base_url.clone()),
+                    }],
+                }],
+                readonly_reason::DRIVER_PINNED_DESTINATION,
+            )
+        );
+        assert!(!catalog.customizable);
+        assert_eq!(
+            catalog.readonly_reason.as_deref(),
+            Some("driver_pinned_destination")
+        );
+    }
+
+    #[tokio::test]
+    async fn list_models_refuses_official_profile_without_a_catalog() {
+        for driver in [DshDriver::new(), DshDriver::default()] {
+            let error = driver
+                .list_models(&RuntimeHandle::mint(), &RuntimeRegistry::new())
+                .await
+                .expect_err("official profile has no headless catalog");
+            assert_eq!(error.code, Refusal::Unsupported);
+        }
     }
 
     #[test]

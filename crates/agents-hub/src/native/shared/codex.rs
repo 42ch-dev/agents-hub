@@ -11,9 +11,10 @@ use crate::supervise::{
 };
 #[cfg(feature = "codex")]
 use crate::{
-    Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, OneShotTask, PermissionPolicy,
-    ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
+    Attestation, Capabilities, CatalogSource, DenyAll, Driver, DriverId, FrameSink, ModelCatalog,
+    ModelInfo, OneShotTask, PermissionPolicy, ProbeReport, ProviderInfo, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
@@ -33,6 +34,7 @@ use crate::native::agentic::respond_request;
 
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const HANDSHAKE_REQUEST_BUDGET: Duration = Duration::from_secs(5);
+const MAX_MODEL_LIST_PAGES: usize = 16;
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
@@ -86,6 +88,14 @@ impl Driver for CodexDriver {
         })
     }
 
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        list_codex_models(runtime, registry, None).await
+    }
+
     async fn open(
         &self,
         runtime: &RuntimeHandle,
@@ -134,6 +144,51 @@ impl Connected {
     }
 }
 
+type AppClient = TestClient;
+
+async fn spawn_app_client(
+    runtime: &RuntimeHandle,
+    registry: &RuntimeRegistry,
+    cwd: &Path,
+    catalog_home: Option<&Path>,
+) -> Result<(AppClient, TreeGuard), Refused> {
+    let verified = registry.resolve(runtime)?;
+    registry.revalidate(runtime)?;
+    let builder = AppServerBuilder::new()
+        .command(verified.canonical.clone())
+        .working_directory(cwd)
+        .extra_args(verified.args.iter().cloned());
+    let mut command = builder.build_command().map_err(sdk_error)?;
+    if catalog_home.is_none() {
+        apply_fixture_environment(&mut command);
+    }
+    if let Some(home) = catalog_home {
+        command.env("HOME", home);
+    }
+
+    let spawned = Supervisor::new().spawn_command(command).await?;
+
+    let (child, tree) = spawned.hand_over();
+    let reclaim_file = fixture_reclaim_file(catalog_home);
+    let client = match AsyncClient::new(child) {
+        Ok(client) => client,
+        Err(error) => {
+            return Err(reclaim_handshake_failure(
+                tree,
+                sdk_error(error),
+                reclaim_file.as_deref(),
+                || {},
+            )
+            .await);
+        }
+    };
+    let client = TestClient {
+        inner: Some(client),
+        reclaimed: reclaim_file,
+    };
+    Ok((client, tree))
+}
+
 /// Spawns and initializes a verified Codex app-server through the supervisor.
 ///
 /// The SDK owns the child and the supervisor retains its process-group identity.
@@ -144,27 +199,8 @@ pub(crate) async fn spawn_connected(
     cwd: &Path,
     policy: Option<PermissionPolicy>,
 ) -> Result<Connected, Refused> {
-    let verified = registry.resolve(runtime)?;
-    registry.revalidate(runtime)?;
-    let builder = AppServerBuilder::new()
-        .command(verified.canonical.clone())
-        .working_directory(cwd)
-        .extra_args(verified.args.iter().cloned());
-    let mut command = builder.build_command().map_err(sdk_error)?;
-    apply_fixture_environment(&mut command);
-
-    let spawned = Supervisor::new().spawn_command(command).await?;
-
-    let (child, tree) = spawned.hand_over();
-    let mut client = TestClient {
-        inner: Some(match AsyncClient::new(child) {
-            Ok(client) => client,
-            Err(error) => {
-                return Err(reclaim_handshake_failure(tree, sdk_error(error), || {}).await);
-            }
-        }),
-        reclaimed: std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from),
-    };
+    let reclaim_file = fixture_reclaim_file(None);
+    let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None).await?;
 
     let policy = policy.unwrap_or_else(DenyAll::policy);
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
@@ -224,10 +260,305 @@ pub(crate) async fn spawn_connected(
             tree,
             policy,
         }),
-        Ok(Err(error)) => Err(reclaim_handshake_failure(tree, error, || drop(client)).await),
-        Err(_) => {
-            Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await)
+        Ok(Err(error)) => {
+            Err(
+                reclaim_handshake_failure(tree, error, reclaim_file.as_deref(), || drop(client))
+                    .await,
+            )
         }
+        Err(_) => Err(reclaim_handshake_failure(
+            tree,
+            Refusal::Timeout.into(),
+            reclaim_file.as_deref(),
+            || drop(client),
+        )
+        .await),
+    }
+}
+
+const MAX_CATALOG_UNBROKEN_ALNUM: usize = 32;
+
+fn catalog_credential_prefixed(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "xoxc-",
+        "xoxe-",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || segment.starts_with("AKIA")
+        || segment.starts_with("ASIA")
+        || segment.starts_with("AIza")
+        || segment.starts_with("ya29.")
+        || (segment.starts_with("eyJ") && segment.len() > 16)
+}
+
+fn catalog_credential_word(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if matches!(
+        compact.as_str(),
+        "apikey" | "privatekey" | "accesskey" | "secretkey" | "sessionkey"
+    ) {
+        return true;
+    }
+    let parts: Vec<&str> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| {
+        matches!(
+            *part,
+            "secret"
+                | "password"
+                | "passwd"
+                | "token"
+                | "credential"
+                | "credentials"
+                | "bearer"
+                | "auth"
+                | "authorization"
+        )
+    }) {
+        return true;
+    }
+    parts.windows(2).any(|pair| {
+        matches!(
+            (pair[0], pair[1]),
+            ("api", "key")
+                | ("private", "key")
+                | ("access", "key")
+                | ("secret", "key")
+                | ("session", "key")
+        )
+    })
+}
+
+fn catalog_long_unbroken_alnum(segment: &str) -> bool {
+    let mut run = 0_usize;
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            run += 1;
+            if run >= MAX_CATALOG_UNBROKEN_ALNUM {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+fn catalog_credential_like(segment: &str) -> bool {
+    catalog_credential_prefixed(segment)
+        || catalog_credential_word(segment)
+        || catalog_long_unbroken_alnum(segment)
+}
+
+fn safe_catalog_model_id(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 256
+        || value.trim() != value
+        || value.starts_with('/')
+        || value.starts_with('.')
+        || value.contains("..")
+        || value.contains("://")
+        || value.contains(":/")
+    {
+        return false;
+    }
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/')
+    }) {
+        return false;
+    }
+    if value.split(['/', ':']).any(catalog_credential_like) {
+        return false;
+    }
+    !value.split('/').any(str::is_empty)
+}
+
+async fn list_codex_models(
+    runtime: &RuntimeHandle,
+    registry: &RuntimeRegistry,
+    catalog_home: Option<&Path>,
+) -> Result<ModelCatalog, Refused> {
+    let cwd = crate::native::catalog_dir::CatalogCwd::new()?;
+    let reclaim_file = fixture_reclaim_file(catalog_home);
+    let (mut client, tree) = spawn_app_client(runtime, registry, cwd.path(), catalog_home).await?;
+    let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
+        tokio::time::timeout(
+            HANDSHAKE_REQUEST_BUDGET,
+            client.initialize(&InitializeParams {
+                client_info: ClientInfo {
+                    name: "agents-hub".to_owned(),
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    title: None,
+                },
+                capabilities: None,
+            }),
+        )
+        .await
+        .map_err(|_| Refused::from(Refusal::Timeout))?
+        .map_err(|error| sdk_error(*error))?;
+
+        let mut models: Vec<ModelInfo> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0_usize;
+        loop {
+            if pages == MAX_MODEL_LIST_PAGES {
+                return Err(Refused {
+                    code: Refusal::ProtocolError,
+                    message: "Codex model/list exceeded the page bound".to_owned(),
+                    source: None,
+                });
+            }
+            pages += 1;
+            let response = tokio::time::timeout(
+                HANDSHAKE_REQUEST_BUDGET,
+                client.request::<_, ModelListResponse>(
+                    codex_codes::protocol::methods::MODEL_LIST,
+                    &ModelListParams {
+                        cursor: cursor.clone(),
+                        ..ModelListParams::default()
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| Refused::from(Refusal::Timeout))?
+            .map_err(|error| sdk_error(*error))?;
+            let ModelListResponse { data, next_cursor } = response;
+            models.extend(
+                data.into_iter()
+                    .filter(|model| !model.hidden && safe_catalog_model_id(&model.id))
+                    .map(|model| ModelInfo {
+                        model_id: model.id,
+                        api: None,
+                        base_url: None,
+                    }),
+            );
+            let Some(next) = next_cursor.filter(|value| !value.is_empty()) else {
+                break;
+            };
+            if cursor.as_deref() == Some(next.as_str()) {
+                return Err(Refused {
+                    code: Refusal::ProtocolError,
+                    message: "Codex model/list repeated its cursor".to_owned(),
+                    source: None,
+                });
+            }
+            cursor = Some(next);
+        }
+        Ok(models)
+    })
+    .await;
+
+    let models = match result {
+        Ok(Ok(models)) => models,
+        Ok(Err(error)) => {
+            return Err(
+                reclaim_handshake_failure(tree, error, reclaim_file.as_deref(), || drop(client))
+                    .await,
+            );
+        }
+        Err(_) => {
+            return Err(reclaim_handshake_failure(
+                tree,
+                Refusal::Timeout.into(),
+                reclaim_file.as_deref(),
+                || drop(client),
+            )
+            .await);
+        }
+    };
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: RECLAIM_BUDGET,
+        })
+        .await;
+    if let Some(path) = &reclaim_file {
+        let _ = std::fs::write(path, b"reclaimed");
+    }
+    drop(client);
+    ensure_reclaimed(proof)?;
+    Ok(ModelCatalog::readonly(
+        CatalogSource::CodexModelList,
+        vec![ProviderInfo {
+            id: "codex".to_owned(),
+            models,
+        }],
+        readonly_reason::RUNTIME_MANAGED_DESTINATION,
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub struct CodexCatalogDriver {
+    catalog_home: std::path::PathBuf,
+}
+
+impl CodexDriver {
+    /// Creates a test driver whose catalog read uses `home` instead of the inherited `HOME`.
+    #[must_use]
+    pub fn with_catalog_home(home: impl Into<std::path::PathBuf>) -> CodexCatalogDriver {
+        CodexCatalogDriver {
+            catalog_home: home.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Driver for CodexCatalogDriver {
+    fn id(&self) -> DriverId {
+        CodexDriver.id()
+    }
+
+    fn transport(&self) -> Transport {
+        CodexDriver.transport()
+    }
+
+    fn declared(&self) -> Capabilities {
+        CodexDriver.declared()
+    }
+
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        CodexDriver.probe(runtime, registry).await
+    }
+
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        list_codex_models(runtime, registry, Some(&self.catalog_home)).await
+    }
+
+    async fn open(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        CodexDriver.open(runtime, registry, options).await
     }
 }
 
@@ -294,12 +625,18 @@ impl Drop for TestClient {
     }
 }
 
+fn fixture_reclaim_file(catalog_home: Option<&Path>) -> Option<std::path::PathBuf> {
+    catalog_home
+        .map(|home| home.join("fixture-reclaimed"))
+        .or_else(|| std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from))
+}
+
 async fn reclaim_handshake_failure(
     tree: TreeGuard,
     cause: Refused,
+    reclaim_file: Option<&Path>,
     before_drop: impl FnOnce(),
 ) -> Refused {
-    let reclaimed = std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from);
     let proof = tree
         .reclaim(ReclaimRequest {
             reason: ReclaimReason::Shutdown,
@@ -307,7 +644,7 @@ async fn reclaim_handshake_failure(
             budget: RECLAIM_BUDGET,
         })
         .await;
-    if let Some(path) = reclaimed {
+    if let Some(path) = reclaim_file {
         let _ = std::fs::write(path, b"reclaimed");
     }
     before_drop();

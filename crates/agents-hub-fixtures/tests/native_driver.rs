@@ -12,9 +12,9 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::Supervisor;
 use agents_hub::{
-    Capabilities, DenyAll, Driver, DriverId, FrameSink, PermissionDecision, PermissionRequest,
-    Refusal, Refused, RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame,
-    TurnRequest,
+    Capabilities, CatalogSource, DenyAll, Driver, DriverId, FrameSink, ModelInfo,
+    PermissionDecision, PermissionRequest, ProviderInfo, Refusal, Refused, RuntimeRegistry,
+    Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, readonly_reason,
 };
 use tempfile::TempDir;
 
@@ -150,6 +150,36 @@ impl Drop for FixtureEnv {
     }
 }
 
+fn catalog_home_for(plan: &str) -> TempDir {
+    let home = tempfile::tempdir().expect("catalog home");
+    fs::write(home.path().join("fixture-plan"), plan).expect("catalog fixture plan");
+    home
+}
+
+fn assert_catalog_home_witness(home: &Path) {
+    assert_eq!(
+        fs::read_to_string(home.join("fixture-home")).expect("fixture HOME witness"),
+        home.to_string_lossy().as_ref()
+    );
+}
+
+fn catalog_request_methods(home: &Path) -> Vec<String> {
+    fs::read_to_string(home.join("fixture-requests"))
+        .expect("fixture requests")
+        .lines()
+        .map(|line| line.split_whitespace().next().expect("method").to_owned())
+        .collect()
+}
+
+fn catalog_pid(home: &Path) -> u32 {
+    fs::read_to_string(home.join("fixture-pids"))
+        .expect("fixture pid")
+        .split_whitespace()
+        .next()
+        .and_then(|value| value.parse().ok())
+        .expect("fixture pid")
+}
+
 #[derive(Default)]
 struct Recorder(Mutex<Vec<TurnFrame>>);
 
@@ -253,6 +283,188 @@ async fn delayed_model_list_and_thread_start_complete_handshake() {
         session.close().await.expect("close");
         assert_no_group_members(fixture_pid(&fixture)).await;
     }
+}
+
+#[tokio::test]
+async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("models");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = catalog_home_for("models");
+    let started = std::time::Instant::now();
+    let catalog = CodexDriver::with_catalog_home(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("codex catalog");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(catalog.source, CatalogSource::CodexModelList);
+    assert!(!catalog.customizable);
+    assert_eq!(
+        catalog.readonly_reason.as_deref(),
+        Some(readonly_reason::RUNTIME_MANAGED_DESTINATION)
+    );
+    assert_eq!(
+        catalog.providers,
+        vec![ProviderInfo {
+            id: "codex".to_owned(),
+            models: vec![ModelInfo {
+                model_id: "fixture-visible".to_owned(),
+                api: None,
+                base_url: None,
+            }],
+        }]
+    );
+    assert_catalog_home_witness(catalog_home.path());
+    let requests =
+        fs::read_to_string(catalog_home.path().join("fixture-requests")).expect("fixture requests");
+    assert_eq!(
+        catalog_request_methods(catalog_home.path()),
+        vec![
+            "initialize".to_owned(),
+            "initialized".to_owned(),
+            "model/list".to_owned()
+        ]
+    );
+    assert!(!requests.contains("thread/start"));
+    assert!(!requests.contains("turn/start"));
+    assert!(!catalog_home.path().join("fixture-turn-started").exists());
+    assert_no_group_members(catalog_pid(catalog_home.path())).await;
+    assert_eq!(
+        fs::read_to_string(catalog_home.path().join("fixture-reclaimed.drop"))
+            .expect("client drop witness"),
+        "after-reclaim"
+    );
+}
+
+#[tokio::test]
+async fn catalog_model_list_handshake_failure_reclaims_without_thread_start() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("model-list-error");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = catalog_home_for("model-list-error");
+    let error = CodexDriver::with_catalog_home(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("model/list failure");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_catalog_home_witness(catalog_home.path());
+    let requests =
+        fs::read_to_string(catalog_home.path().join("fixture-requests")).expect("fixture requests");
+    assert_eq!(
+        catalog_request_methods(catalog_home.path()),
+        vec![
+            "initialize".to_owned(),
+            "initialized".to_owned(),
+            "model/list".to_owned()
+        ]
+    );
+    assert!(!requests.contains("thread/start"));
+    assert_no_group_members(catalog_pid(catalog_home.path())).await;
+    assert_eq!(
+        fs::read_to_string(catalog_home.path().join("fixture-reclaimed.drop"))
+            .expect("client drop witness"),
+        "after-reclaim"
+    );
+}
+
+#[tokio::test]
+async fn catalog_model_list_follows_next_cursor_pages() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("models-paginated");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = catalog_home_for("models-paginated");
+    let catalog = CodexDriver::with_catalog_home(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("paginated codex catalog");
+    assert_eq!(
+        catalog.providers,
+        vec![ProviderInfo {
+            id: "codex".to_owned(),
+            models: vec![
+                ModelInfo {
+                    model_id: "fixture-page-1".to_owned(),
+                    api: None,
+                    base_url: None,
+                },
+                ModelInfo {
+                    model_id: "fixture-page-2".to_owned(),
+                    api: None,
+                    base_url: None,
+                },
+            ],
+        }]
+    );
+    assert_catalog_home_witness(catalog_home.path());
+    assert_eq!(
+        catalog_request_methods(catalog_home.path()),
+        vec![
+            "initialize".to_owned(),
+            "initialized".to_owned(),
+            "model/list".to_owned(),
+            "model/list".to_owned()
+        ]
+    );
+    let requests =
+        fs::read_to_string(catalog_home.path().join("fixture-requests")).expect("fixture requests");
+    assert!(!requests.contains("thread/start"));
+    assert!(!requests.contains("turn/start"));
+    assert!(!catalog_home.path().join("fixture-turn-started").exists());
+    assert_no_group_members(catalog_pid(catalog_home.path())).await;
+}
+
+#[tokio::test]
+async fn catalog_model_list_skips_unsafe_model_ids() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("models-unsafe");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = catalog_home_for("models-unsafe");
+    let catalog = CodexDriver::with_catalog_home(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("sanitized codex catalog");
+    assert_eq!(
+        catalog.providers,
+        vec![ProviderInfo {
+            id: "codex".to_owned(),
+            models: vec![
+                ModelInfo {
+                    model_id: "fixture-visible".to_owned(),
+                    api: None,
+                    base_url: None,
+                },
+                ModelInfo {
+                    model_id: "openai/gpt-5".to_owned(),
+                    api: None,
+                    base_url: None,
+                },
+            ],
+        }]
+    );
+    let text = serde_json::to_string(&catalog).expect("catalog json");
+    for marker in [
+        "alice",
+        "api_key",
+        "secret",
+        "file://",
+        "user:pass",
+        "gateway.example",
+        "private-model",
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
+        "sk-proj-",
+        "eyJ",
+    ] {
+        assert!(
+            !text.contains(marker),
+            "unsafe catalog value leaked: {marker}"
+        );
+    }
+    assert_catalog_home_witness(catalog_home.path());
+    assert_no_group_members(catalog_pid(catalog_home.path())).await;
 }
 
 async fn probe_failure_peer(

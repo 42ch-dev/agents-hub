@@ -16,9 +16,10 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, Destination, Driver, FrameSink, PermissionDecision, PermissionRequest,
-    PureReasoning, Refusal, Refused, RuntimeRegistry, Session as DriverSession, SessionOptions,
-    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Capabilities, CatalogSource, Destination, Driver, FrameSink, ModelCatalog, ModelInfo,
+    PermissionDecision, PermissionRequest, ProviderInfo, PureReasoning, Refusal, Refused,
+    RuntimeRegistry, Session as DriverSession, SessionOptions, StopReason, Transport, TurnFrame,
+    TurnOutcome, TurnRequest,
 };
 #[cfg(any(feature = "fixture", test))]
 use agents_hub::{DriverId, ProbeReport, SessionHandle};
@@ -651,6 +652,326 @@ pub struct RuntimeView {
     pub handle: String,
     /// Opaque manifest entry identifier.
     pub entry: String,
+}
+
+/// One provider and its models in a runtime catalog.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct ProviderView {
+    /// Provider identifier.
+    pub id: String,
+    /// Models served by the provider.
+    pub models: Vec<ModelView>,
+}
+
+/// One model entry in a runtime catalog.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct ModelView {
+    /// Exact model identifier.
+    pub model_id: String,
+    /// API protocol identifier when the runtime reports one.
+    pub api: Option<String>,
+    /// Upstream base URL when the runtime reports one.
+    pub base_url: Option<String>,
+}
+
+/// Opaque provider and model catalog for one runtime.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct ModelCatalogView {
+    /// Providers in runtime order.
+    pub providers: Vec<ProviderView>,
+    /// Where the catalog was read from.
+    pub source: String,
+    /// Whether the consumer may supply provider, API or base URL overrides.
+    pub customizable: bool,
+    /// Why the catalog is read-only; absent when customizable.
+    pub readonly_reason: Option<String>,
+}
+
+const MAX_CATALOG_NAME_BYTES: usize = 128;
+const MAX_CATALOG_MODEL_BYTES: usize = 256;
+const MAX_CATALOG_URL_BYTES: usize = 2048;
+const MAX_CATALOG_UNBROKEN_ALNUM: usize = 32;
+
+fn catalog_credential_prefixed(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "xoxc-",
+        "xoxe-",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || segment.starts_with("AKIA")
+        || segment.starts_with("ASIA")
+        || segment.starts_with("AIza")
+        || segment.starts_with("ya29.")
+        || (segment.starts_with("eyJ") && segment.len() > 16)
+}
+
+fn catalog_credential_word(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if matches!(
+        compact.as_str(),
+        "apikey" | "privatekey" | "accesskey" | "secretkey" | "sessionkey"
+    ) {
+        return true;
+    }
+    let parts: Vec<&str> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| {
+        matches!(
+            *part,
+            "secret"
+                | "password"
+                | "passwd"
+                | "token"
+                | "credential"
+                | "credentials"
+                | "bearer"
+                | "auth"
+                | "authorization"
+        )
+    }) {
+        return true;
+    }
+    parts.windows(2).any(|pair| {
+        matches!(
+            (pair[0], pair[1]),
+            ("api", "key")
+                | ("private", "key")
+                | ("access", "key")
+                | ("secret", "key")
+                | ("session", "key")
+        )
+    })
+}
+
+fn catalog_long_unbroken_alnum(segment: &str) -> bool {
+    let mut run = 0_usize;
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            run += 1;
+            if run >= MAX_CATALOG_UNBROKEN_ALNUM {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+fn catalog_credential_like(segment: &str) -> bool {
+    catalog_credential_prefixed(segment)
+        || catalog_credential_word(segment)
+        || catalog_long_unbroken_alnum(segment)
+}
+
+fn safe_catalog_name(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_NAME_BYTES
+        || value.trim() != value
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || value.contains("..")
+        || catalog_credential_like(value)
+    {
+        return false;
+    }
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn safe_catalog_model_id(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_MODEL_BYTES
+        || value.trim() != value
+        || value.starts_with('/')
+        || value.starts_with('.')
+        || value.contains("..")
+        || value.contains("://")
+        || value.contains(":/")
+    {
+        return false;
+    }
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/')
+    }) {
+        return false;
+    }
+    if value.split(['/', ':']).any(catalog_credential_like) {
+        return false;
+    }
+    !value.split('/').any(str::is_empty)
+}
+
+fn safe_catalog_authority(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    {
+        return false;
+    }
+    match port {
+        Some(port) => port.parse::<u16>().is_ok_and(|port| port > 0),
+        None => true,
+    }
+}
+
+fn safe_catalog_base_url(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_URL_BYTES
+        || value.trim() != value
+        || value.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\' | '@' | '%')
+        })
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    if !safe_catalog_authority(authority) {
+        return false;
+    }
+    let Some(path) = path else {
+        return true;
+    };
+    if path.is_empty() {
+        return true;
+    }
+    if path.starts_with('/') {
+        return false;
+    }
+    let mut segments = path.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segment == "." || segment == ".." {
+            return false;
+        }
+        if segment.is_empty() && segments.peek().is_some() {
+            return false;
+        }
+        if !segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
+        {
+            return false;
+        }
+        if catalog_credential_like(segment) {
+            return false;
+        }
+    }
+    true
+}
+
+impl ModelView {
+    fn safe_from(model: ModelInfo) -> Option<Self> {
+        if !safe_catalog_model_id(&model.model_id)
+            || model
+                .api
+                .as_deref()
+                .is_some_and(|api| !safe_catalog_name(api))
+            || model
+                .base_url
+                .as_deref()
+                .is_some_and(|url| !safe_catalog_base_url(url))
+        {
+            return None;
+        }
+        Some(Self {
+            model_id: model.model_id,
+            api: model.api,
+            base_url: model.base_url,
+        })
+    }
+}
+
+impl ProviderView {
+    fn safe_from(provider: ProviderInfo) -> Option<Self> {
+        if !safe_catalog_name(&provider.id) {
+            return None;
+        }
+        Some(Self {
+            id: provider.id,
+            models: provider
+                .models
+                .into_iter()
+                .filter_map(ModelView::safe_from)
+                .collect(),
+        })
+    }
+}
+
+impl From<ModelCatalog> for ModelCatalogView {
+    fn from(catalog: ModelCatalog) -> Self {
+        let source = match catalog.source {
+            CatalogSource::CodexModelList => "codex_model_list",
+            CatalogSource::OmpRpcAvailableModels => "omp_rpc_available_models",
+            CatalogSource::DshDriverProfile => "dsh_driver_profile",
+            CatalogSource::Fixture => "fixture",
+        };
+        Self {
+            providers: catalog
+                .providers
+                .into_iter()
+                .filter_map(ProviderView::safe_from)
+                .collect(),
+            source: source.to_owned(),
+            customizable: catalog.customizable,
+            readonly_reason: catalog.readonly_reason,
+        }
+    }
 }
 
 /// A stable refusal code with caller-facing detail.
@@ -1407,6 +1728,32 @@ impl AgentsHub {
         })
     }
 
+    /// Lists the models reported by a runtime without sending a prompt.
+    ///
+    /// # Errors
+    /// Returns a stable refusal when the runtime is unknown or its driver cannot read a catalog.
+    pub async fn list_models(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+    ) -> Result<ModelCatalogView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let backend = this.with(|value| value.backend.clone());
+        let transport = backend
+            .runtime_transport(&runtime.handle)
+            .map_err(refusal_to_js_error)?;
+        let driver = backend.driver(&transport).map_err(refusal_to_js_error)?;
+        let handle = backend
+            .runtime_handle(&runtime.handle)
+            .map_err(refusal_to_js_error)?;
+        let catalog = driver
+            .list_models(&handle, &backend.registry)
+            .await
+            .map_err(refusal_to_js_error)?;
+        Ok(catalog.into())
+    }
+
     /// Opens an opaque session after checking the exact contract.
     ///
     /// # Errors
@@ -1538,6 +1885,10 @@ mod fixture {
         FramesThenFail {
             frames: usize,
         },
+        Catalog {
+            customizable: bool,
+        },
+        CatalogUnsupported,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -1628,6 +1979,8 @@ mod fixture {
                         ["frames-then-fail", frames] => Plan::FramesThenFail {
                             frames: frames.parse().map_err(|_| "invalid frame count")?,
                         },
+                        ["catalog", "customizable"] => Plan::Catalog { customizable: true },
+                        ["catalog", "unsupported"] => Plan::CatalogUnsupported,
                         _ => return Err("unknown script".to_owned()),
                     };
                     *STATE.plan.lock().expect("fixture plan") = Some(plan);
@@ -1761,6 +2114,37 @@ mod fixture {
                 negotiated: self.declared(),
                 handshake: Duration::ZERO,
             })
+        }
+        async fn list_models(
+            &self,
+            _runtime: &agents_hub::RuntimeHandle,
+            _registry: &RuntimeRegistry,
+        ) -> Result<ModelCatalog, Refused> {
+            let customizable = match STATE.plan.lock().expect("fixture plan").clone() {
+                Some(Plan::CatalogUnsupported) => return Err(Refusal::Unsupported.into()),
+                Some(Plan::Catalog { customizable }) => customizable,
+                _ => false,
+            };
+            let providers = vec![ProviderInfo {
+                id: "fixture".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "fixture-model".to_owned(),
+                    api: Some("fixture".to_owned()),
+                    base_url: Some("https://fixture.invalid".to_owned()),
+                }],
+            }];
+            if customizable {
+                Ok(ModelCatalog::customizable(
+                    CatalogSource::Fixture,
+                    providers,
+                ))
+            } else {
+                Ok(ModelCatalog::readonly(
+                    CatalogSource::Fixture,
+                    providers,
+                    agents_hub::readonly_reason::FIXTURE_MANAGED_DESTINATION,
+                ))
+            }
         }
         async fn open(
             &self,
@@ -3512,6 +3896,104 @@ mod tests {
         assert!(state.policy_denied.load(Ordering::SeqCst));
         Session::close(Instance::new(session)).await.expect("close");
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "fixture")]
+    #[tokio::test]
+    async fn list_models_maps_fixture_catalog_plans_and_refusals() {
+        let backend = backend().expect("backend");
+        let transport = Transport::Rpc {
+            protocol: "agents-hub-fixture".to_owned(),
+            args: Vec::new(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fixture-runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("script mode");
+        }
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "fixture-scripted".to_owned(),
+            transport.clone(),
+            &script,
+            Vec::new(),
+        )
+        .expect("verified runtime");
+        let handle = backend.registry.issue(verified);
+        backend.register(handle.as_str().to_owned(), transport);
+        let runtime = RuntimeView {
+            handle: handle.as_str().to_owned(),
+            entry: "fixture-scripted".to_owned(),
+        };
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let instance = Instance::new(hub);
+        fixture::HubFake.install();
+        let expected_model = ModelView {
+            model_id: "fixture-model".to_owned(),
+            api: Some("fixture".to_owned()),
+            base_url: Some("https://fixture.invalid".to_owned()),
+        };
+
+        let catalog = AgentsHub::list_models(instance.clone(), runtime.clone())
+            .await
+            .expect("default catalog");
+        assert_eq!(catalog.source, "fixture");
+        assert!(!catalog.customizable);
+        assert_eq!(
+            catalog.readonly_reason.as_deref(),
+            Some("fixture_managed_destination")
+        );
+        assert_eq!(catalog.providers.len(), 1);
+        assert_eq!(catalog.providers[0].id, "fixture");
+        assert_eq!(
+            catalog.providers[0].models.as_slice(),
+            std::slice::from_ref(&expected_model)
+        );
+
+        fixture::HubFake
+            .call("script", &[json!("catalog customizable")])
+            .expect("customizable plan");
+        let catalog = AgentsHub::list_models(instance.clone(), runtime.clone())
+            .await
+            .expect("customizable catalog");
+        assert_eq!(catalog.source, "fixture");
+        assert!(catalog.customizable);
+        assert_eq!(catalog.readonly_reason, None);
+        assert_eq!(catalog.providers[0].id, "fixture");
+        assert_eq!(
+            catalog.providers[0].models.as_slice(),
+            std::slice::from_ref(&expected_model)
+        );
+
+        fixture::HubFake
+            .call("script", &[json!("catalog unsupported")])
+            .expect("unsupported plan");
+        let error = AgentsHub::list_models(instance.clone(), runtime)
+            .await
+            .expect_err("unsupported catalog");
+        assert_eq!(error.code(), Some("UNSUPPORTED"));
+        assert_eq!(error.message(), "capability not supported");
+        fixture::HubFake.install();
+    }
+
+    #[cfg(feature = "fixture")]
+    #[tokio::test]
+    async fn list_models_refuses_unknown_runtime_handle() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let error = AgentsHub::list_models(
+            Instance::new(hub),
+            RuntimeView {
+                handle: "rt_00000000000000000000000000000000".to_owned(),
+                entry: "unknown".to_owned(),
+            },
+        )
+        .await
+        .expect_err("unknown runtime");
+        assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
+        assert_eq!(error.message(), "unknown runtime handle");
     }
 }
 

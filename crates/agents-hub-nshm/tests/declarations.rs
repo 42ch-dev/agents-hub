@@ -39,6 +39,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "discover(): Promise<DiscoveryView>",
         "capabilities(runtime: RuntimeView): CapabilityView",
         "probe(runtime: RuntimeView): Promise<ProbeView>",
+        "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
         "ack(seq: number): void",
         "close(): Promise<void>",
@@ -68,6 +69,24 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("adaptations: (AdaptationView)[]"),
         "missing discovery adaptation declaration:\n{dts}"
     );
+    for interface in ["ModelCatalogView", "ProviderView", "ModelView"] {
+        assert!(
+            dts.contains(&format!("export interface {interface} {{")),
+            "missing interface {interface}:\n{dts}"
+        );
+    }
+    for field in [
+        "providers: (ProviderView)[];",
+        "source: string;",
+        "customizable: boolean;",
+        "readonlyReason?: string | null;",
+        "models: (ModelView)[];",
+        "modelId: string;",
+        "api?: string | null;",
+        "baseUrl?: string | null;",
+    ] {
+        assert!(dts.contains(field), "missing catalog field {field}:\n{dts}");
+    }
 }
 
 #[test]

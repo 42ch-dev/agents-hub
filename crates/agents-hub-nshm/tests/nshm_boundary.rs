@@ -26,6 +26,7 @@ fn declarations_are_opaque_and_forbid_host_control() {
         "static capabilityNames(): (string)[];",
         "static parseRuntime(token: string): RuntimeView | null",
         "static parseRefusal(error: unknown): RefusalView | null",
+        "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
     ] {
         assert!(
             set.declarations.contains(signature),
@@ -199,4 +200,494 @@ fn refusal_conversion_preserves_code_and_detail() {
         fields.field("code"),
         Some(&serde_json::json!("INVALID_INPUT"))
     );
+}
+
+struct JsonTestHost {
+    values: std::cell::RefCell<Vec<serde_json::Value>>,
+}
+
+impl JsonTestHost {
+    fn new() -> Self {
+        Self {
+            values: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn put(&self, value: serde_json::Value) -> nsh_core::element::JsRaw {
+        let mut values = self.values.borrow_mut();
+        values.push(value);
+        nsh_core::element::JsRaw([(values.len() - 1) as u64, 0])
+    }
+
+    fn get(&self, raw: nsh_core::element::JsRaw) -> serde_json::Value {
+        self.values.borrow()[raw.0[0] as usize].clone()
+    }
+}
+
+impl nsh_core::element::JsHost for JsonTestHost {
+    fn kind(&self, _v: nsh_core::element::JsRaw) -> nsh_core::element::JsKind {
+        unimplemented!()
+    }
+    fn bool(&self, _v: nsh_core::element::JsRaw) -> Option<bool> {
+        unimplemented!()
+    }
+    fn number(&self, _v: nsh_core::element::JsRaw) -> Option<f64> {
+        unimplemented!()
+    }
+    fn string(&self, _v: nsh_core::element::JsRaw) -> Option<String> {
+        unimplemented!()
+    }
+    fn bytes(&self, _v: nsh_core::element::JsRaw) -> Option<Vec<u8>> {
+        unimplemented!()
+    }
+    fn len(
+        &self,
+        _v: nsh_core::element::JsRaw,
+    ) -> Result<Option<usize>, nsh_core::element::PropError> {
+        unimplemented!()
+    }
+    fn index(
+        &self,
+        _v: nsh_core::element::JsRaw,
+        _i: usize,
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        unimplemented!()
+    }
+    fn field(
+        &self,
+        _v: nsh_core::element::JsRaw,
+        _key: &str,
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        unimplemented!()
+    }
+    fn keys(
+        &self,
+        _v: nsh_core::element::JsRaw,
+    ) -> Result<Vec<String>, nsh_core::element::PropError> {
+        unimplemented!()
+    }
+    fn date(&self, _v: nsh_core::element::JsRaw) -> Option<f64> {
+        unimplemented!()
+    }
+    fn to_json(
+        &self,
+        v: nsh_core::element::JsRaw,
+    ) -> Result<nsh_core::JsonValue, nsh_core::element::PropError> {
+        Ok(self.get(v))
+    }
+    fn describe(&self, _v: nsh_core::element::JsRaw) -> String {
+        unimplemented!()
+    }
+    fn style(
+        &self,
+        _v: nsh_core::element::JsRaw,
+    ) -> Result<nsh_core::StylePatch, nsh_core::element::PropError> {
+        unimplemented!()
+    }
+    fn node(&self, _v: nsh_core::element::JsRaw) -> Option<nsh_core::NodeId> {
+        unimplemented!()
+    }
+    fn node_value(&self, _id: nsh_core::NodeId) -> nsh_core::element::JsRaw {
+        unimplemented!()
+    }
+    fn instance(
+        &self,
+        _v: nsh_core::element::JsRaw,
+    ) -> Option<std::rc::Rc<dyn nsh_core::element::ClassInstance>> {
+        unimplemented!()
+    }
+    fn callback(
+        &self,
+        _v: nsh_core::element::JsRaw,
+    ) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
+        unimplemented!()
+    }
+    fn free(&self, _v: nsh_core::element::JsRaw) {}
+    fn undefined(&self) -> nsh_core::element::JsRaw {
+        self.put(serde_json::Value::Null)
+    }
+    fn null(&self) -> nsh_core::element::JsRaw {
+        self.put(serde_json::Value::Null)
+    }
+    fn new_bool(&self, b: bool) -> nsh_core::element::JsRaw {
+        self.put(serde_json::Value::Bool(b))
+    }
+    fn new_number(&self, n: f64) -> nsh_core::element::JsRaw {
+        self.put(serde_json::json!(n))
+    }
+    fn new_string(
+        &self,
+        s: &str,
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        Ok(self.put(serde_json::Value::String(s.to_owned())))
+    }
+    fn new_bytes(
+        &self,
+        _bytes: &[u8],
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        unimplemented!()
+    }
+    fn new_date(
+        &self,
+        _millis: f64,
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        unimplemented!()
+    }
+    fn new_array(
+        &self,
+        items: Vec<nsh_core::element::JsRaw>,
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        let values: Vec<serde_json::Value> = items.into_iter().map(|item| self.get(item)).collect();
+        Ok(self.put(serde_json::Value::Array(values)))
+    }
+    fn new_object(&self) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        Ok(self.put(serde_json::Value::Object(serde_json::Map::new())))
+    }
+    fn set_field(
+        &self,
+        obj: nsh_core::element::JsRaw,
+        key: &str,
+        value: nsh_core::element::JsRaw,
+    ) -> Result<(), nsh_core::element::PropError> {
+        let mut values = self.values.borrow_mut();
+        let field = values
+            .get(value.0[0] as usize)
+            .cloned()
+            .expect("field value");
+        let target = values.get_mut(obj.0[0] as usize).expect("object slot");
+        let Some(map) = target.as_object_mut() else {
+            panic!("set_field on a non-object");
+        };
+        map.insert(key.to_owned(), field);
+        Ok(())
+    }
+    fn json(
+        &self,
+        v: &nsh_core::JsonValue,
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        Ok(self.put(v.clone()))
+    }
+    fn wrap(
+        &self,
+        _instance: std::rc::Rc<dyn nsh_core::element::ClassInstance>,
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        unimplemented!()
+    }
+    fn arg(&self, _i: usize) -> nsh_core::element::JsRaw {
+        unimplemented!()
+    }
+    fn this(&self) -> nsh_core::element::JsRaw {
+        unimplemented!()
+    }
+    fn construct(
+        &self,
+        _instance: std::rc::Rc<dyn nsh_core::element::ClassInstance>,
+    ) -> Result<nsh_core::element::JsRaw, nsh_core::element::PropError> {
+        unimplemented!()
+    }
+}
+
+fn to_json<T: nsh_core::element::JsValue>(value: &T) -> serde_json::Value {
+    let host = JsonTestHost::new();
+    let raw = nsh_core::element::JsValue::to_js(value, &host)
+        .expect("encode JS value")
+        .into_raw();
+    host.get(raw)
+}
+
+#[test]
+fn model_catalog_view_serializes_without_host_details() {
+    use agents_hub_nshm::{ModelCatalogView, ModelView, ProviderView};
+
+    let view = ModelCatalogView {
+        providers: vec![ProviderView {
+            id: "fixture".to_owned(),
+            models: vec![ModelView {
+                model_id: "fixture-model".to_owned(),
+                api: Some("fixture".to_owned()),
+                base_url: Some("https://fixture.invalid".to_owned()),
+            }],
+        }],
+        source: "fixture".to_owned(),
+        customizable: false,
+        readonly_reason: Some("fixture_managed_destination".to_owned()),
+    };
+    let json = to_json(&view);
+    assert_eq!(json["providers"][0]["id"], "fixture");
+    assert_eq!(
+        json["providers"][0]["models"][0]["modelId"],
+        "fixture-model"
+    );
+    assert_eq!(json["providers"][0]["models"][0]["api"], "fixture");
+    assert_eq!(
+        json["providers"][0]["models"][0]["baseUrl"],
+        "https://fixture.invalid"
+    );
+    assert_eq!(json["source"], "fixture");
+    assert_eq!(json["customizable"], false);
+    assert_eq!(json["readonlyReason"], "fixture_managed_destination");
+
+    let text = json.to_string();
+    let without_url = text.replace("https://fixture.invalid", "");
+    assert!(
+        !without_url.contains('/'),
+        "unexpected path separator in catalog:\n{text}"
+    );
+    assert!(!text.contains("--"), "unexpected flag in catalog:\n{text}");
+    for name in ["HOME", "PATH", "SHELL", "USER", "TMPDIR"] {
+        assert!(
+            !text.contains(name),
+            "environment name {name} leaked into catalog:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn model_catalog_conversion_filters_unsafe_values() {
+    use agents_hub::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo};
+    use agents_hub_nshm::{ModelCatalogView, ModelView};
+
+    const KEY_48: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV";
+    let catalog = ModelCatalog::customizable(
+        CatalogSource::OmpRpcAvailableModels,
+        vec![
+            ProviderInfo {
+                id: "safe".to_owned(),
+                models: vec![
+                    ModelInfo {
+                        model_id: "safe-model".to_owned(),
+                        api: Some("openai-completions".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "openai/gpt-5".to_owned(),
+                        api: Some("openai-completions".to_owned()),
+                        base_url: Some("https://models.example/api/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "query".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/v1?api_key=secret".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "fragment".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/v1#token=secret".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "file".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("file://localhost/Users/alice/models".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "userinfo".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://user:pass@gateway.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "/Users/alice/private-model".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "credential-api".to_owned(),
+                        api: Some("api_key=secret".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "traversal".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/../v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "key-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some(format!("https://gateway.example/api_key/{KEY_48}/v1")),
+                    },
+                    ModelInfo {
+                        model_id: "secret-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/secret/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "password-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/v1/password".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "token-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/v1/token".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "auth-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/auth/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "bearer-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/v1/bearer".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "private-key-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/private_key/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: KEY_48.to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: format!("sk-proj-{KEY_48}"),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "prefixed-api".to_owned(),
+                        api: Some(format!("sk-proj-{KEY_48}")),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "credential-word-api".to_owned(),
+                        api: Some("secret".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "sk-ant-api03-test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "ghp_test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "gho_test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "ghu_test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "github_pat_test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "xoxb-test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "AKIASyntheticKey".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "ASIASyntheticKey".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "AIzaSyntheticKey".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "ya29.synthetic".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.payload".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                ],
+            },
+            ProviderInfo {
+                id: "/Users/alice".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "safe-model".to_owned(),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: Some("https://alpha.example/v1".to_owned()),
+                }],
+            },
+            ProviderInfo {
+                id: KEY_48.to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "safe-model".to_owned(),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: Some("https://alpha.example/v1".to_owned()),
+                }],
+            },
+            ProviderInfo {
+                id: "api-key".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "safe-model".to_owned(),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: Some("https://alpha.example/v1".to_owned()),
+                }],
+            },
+        ],
+    );
+    let view: ModelCatalogView = catalog.into();
+    assert_eq!(view.providers.len(), 1);
+    assert_eq!(view.providers[0].id, "safe");
+    assert_eq!(
+        view.providers[0].models,
+        [
+            ModelView {
+                model_id: "safe-model".to_owned(),
+                api: Some("openai-completions".to_owned()),
+                base_url: Some("https://alpha.example/v1".to_owned()),
+            },
+            ModelView {
+                model_id: "openai/gpt-5".to_owned(),
+                api: Some("openai-completions".to_owned()),
+                base_url: Some("https://models.example/api/v1".to_owned()),
+            },
+        ]
+    );
+    let text = to_json(&view).to_string();
+    for marker in [
+        "alice",
+        "api_key",
+        "api-key",
+        "secret",
+        "password",
+        "token",
+        "credential",
+        "bearer",
+        "auth",
+        "private_key",
+        "file://",
+        "user:pass",
+        "gateway.example",
+        "private-model",
+        "../",
+        KEY_48,
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "github_pat_",
+        "xoxb-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "ya29.",
+        "eyJ",
+    ] {
+        assert!(
+            !text.contains(marker),
+            "unsafe catalog value leaked ({marker}):\n{text}"
+        );
+    }
 }

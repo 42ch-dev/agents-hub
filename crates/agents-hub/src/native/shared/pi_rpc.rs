@@ -1031,3 +1031,17 @@ impl Session for PiRpcSession {
         Self::validate_close_proof(proof)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_models_defaults_to_unsupported_without_spawning() {
+        let error = PiRpcDriver::new()
+            .list_models(&RuntimeHandle::mint(), &RuntimeRegistry::new())
+            .await
+            .expect_err("pi-rpc has no catalog command");
+        assert_eq!(error.code, Refusal::Unsupported);
+    }
+}

@@ -10,10 +10,11 @@ pub mod supervise;
 
 pub use capability::Capabilities;
 pub use contracts::{
-    AgenticSession, Attestation, DenyAll, Destination, Driver, DriverId, FrameSink, McpServer,
-    McpTransport, OneShotTask, PermissionDecision, PermissionPolicy, PermissionPolicyCall,
-    PermissionRequest, ProbeReport, PureReasoning, Sdk, Session, SessionBounds, SessionOptions,
-    SessionSeal, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
+    AgenticSession, Attestation, CatalogSource, DenyAll, Destination, Driver, DriverId, FrameSink,
+    McpServer, McpTransport, ModelCatalog, ModelInfo, OneShotTask, PermissionDecision,
+    PermissionPolicy, PermissionPolicyCall, PermissionRequest, ProbeReport, ProviderInfo,
+    PureReasoning, Sdk, Session, SessionBounds, SessionOptions, SessionSeal, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
 pub use handles::{
     FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedRuntime,
@@ -39,10 +40,10 @@ pub use native::dsh_monotonic_ns;
 #[cfg(feature = "claude")]
 pub use native::{ClaudeDriver, ClaudeSession};
 #[cfg(feature = "codex")]
-pub use native::{CodexDriver, CodexSession};
+pub use native::{CodexCatalogDriver, CodexDriver, CodexSession};
 #[cfg(feature = "dsh")]
 pub use native::{DshApi, DshDriver, DshModelConfig, DshSession, DshTimeouts};
 #[cfg(feature = "omp-rpc")]
-pub use native::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
+pub use native::{OmpRpcCatalogDriver, OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 #[cfg(feature = "pi-rpc")]
 pub use native::{PiRpcDriver, PiRpcSession, PiRpcTimeouts};
