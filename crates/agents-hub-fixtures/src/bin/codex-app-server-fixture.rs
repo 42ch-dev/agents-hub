@@ -228,19 +228,33 @@ async fn run() {
                 if plan == "empty-thread-id" {
                     thread_id.clear();
                 }
+                let model = match plan.as_str() {
+                    "model-mismatch" => "fixture-model".to_owned(),
+                    _ => params
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| "fixture-model".to_owned()),
+                };
+                let model_provider = match plan.as_str() {
+                    "provider-mismatch" => "fixture".to_owned(),
+                    _ => params
+                        .model_provider
+                        .clone()
+                        .unwrap_or_else(|| "fixture".to_owned()),
+                };
                 let thread = Thread {
                     id: thread_id.clone(),
                     cli_version: "fixture".to_owned(),
                     cwd: serde_json::json!(params.cwd.unwrap_or_default()),
-                    model_provider: "fixture".to_owned(),
-                    model: Some("fixture-model".to_owned()),
+                    model_provider: model_provider.clone(),
+                    model: Some(model.clone()),
                     ..Default::default()
                 };
                 let response = ThreadStartResponse {
                     approval_policy: AskForApproval::OnRequest,
                     cwd: codex_codes::AbsolutePathBuf(thread.cwd.to_string()),
-                    model: "fixture-model".to_owned(),
-                    model_provider: "fixture".to_owned(),
+                    model,
+                    model_provider,
                     sandbox: serde_json::json!({"type": "read-only"}),
                     thread,
                     approvals_reviewer: serde_json::Value::Null,
@@ -257,14 +271,40 @@ async fn run() {
             }
             methods::TURN_START => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);
+                if let (Some(path), Some(params)) = (&requests_file, &request.params) {
+                    fs::write(
+                        format!("{path}.turn-start"),
+                        serde_json::to_vec(params).expect("turn/start params json"),
+                    )
+                    .expect("write turn/start witness");
+                }
                 let _params: TurnStartParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("turn/start params");
                 let turn_index = turn_count;
                 turn_count += 1;
                 let turn_id = format!("turn-{}-{turn_index}", std::process::id());
+                if plan == "withhold-turn-start-hold"
+                    && let Some(path) = &plan_file
+                {
+                    let marker = PathBuf::from(path).with_extension("hold");
+                    let child = Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg("trap '' TERM; touch \"$1\"; exec /bin/sleep 30")
+                        .arg("sh")
+                        .arg(&marker)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .expect("fixture term-hold child");
+                    children.lock().await.push(child);
+                }
                 if let Some(path) = &plan_file {
                     std::fs::write(path, "started").expect("write turn readiness");
+                }
+                if plan == "withhold-turn-start" || plan == "withhold-turn-start-hold" {
+                    continue;
                 }
                 let turn = Turn {
                     id: turn_id.clone(),
@@ -448,6 +488,25 @@ async fn run_plan(
                     }
                 }
             }
+        }
+        "slow" => {
+            let ms = parts
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(100);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            notify(
+                writer,
+                methods::AGENT_MESSAGE_DELTA,
+                &AgentMessageDeltaNotification {
+                    delta: "slow-turn".to_owned(),
+                    item_id: "item-slow".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
         }
         "echo" => {
             let frames = parts

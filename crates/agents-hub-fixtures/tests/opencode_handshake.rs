@@ -20,7 +20,7 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{AbortObservation, ReclaimRequest, Supervisor};
 use agents_hub::{
-    DenyAll, Driver, Refusal, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
+    Driver, PermissionMode, Refusal, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -123,8 +123,8 @@ impl Harness {
 
     fn options(&self) -> SessionOptions {
         SessionOptions {
-            policy: DenyAll::policy(),
-            cwd: self.cwd.clone(),
+            permission_mode: PermissionMode::DenyAll,
+            ..SessionOptions::new(self.cwd.clone())
         }
     }
 }
@@ -934,8 +934,8 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
             &target.runtime,
             &target.registry,
             SessionOptions {
-                policy: DenyAll::policy(),
-                cwd: std::env::temp_dir(),
+                permission_mode: PermissionMode::DenyAll,
+                ..SessionOptions::new(std::env::temp_dir())
             },
         )
         .await;

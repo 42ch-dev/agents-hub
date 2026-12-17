@@ -4,13 +4,12 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
 use agents_hub::{
-    Adaptation, Capabilities, CatalogSource, ModelCatalog, ModelInfo, PermissionDecision,
-    ProviderInfo, Refusal, StopReason, TurnOutcome,
+    Adaptation, Capabilities, CatalogSource, ModelCatalog, ModelInfo, ProviderInfo, Refusal,
+    StopReason, TurnOutcome,
 };
 use nsh_core::element::{JsError, JsObject, PropEnum};
 use serde_json::Value;
 
-use crate::callback;
 /// Adaptation facts for one manifest entry; no host details.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
@@ -97,30 +96,57 @@ pub struct DestinationView {
     pub base_url: String,
 }
 
-/// Tool permission details; tool inputs contain no host details.
+/// Model and optional provider override for an agentic session.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
-pub struct PermissionRequestView {
-    /// Tool name.
-    pub tool: String,
-    /// Human-readable request summary.
-    pub summary: String,
+pub struct ModelSelectionView {
+    /// Provider identifier; the runtime default applies when absent.
+    pub provider: Option<String>,
+    /// Exact model identifier.
+    pub model_id: String,
 }
 
-/// The consumer's answer to one tool permission request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
-#[prop(exact)]
-pub struct PermissionDecisionView {
-    /// Whether this request is allowed.
-    pub allow: bool,
+impl From<ModelSelectionView> for agents_hub::ModelSelection {
+    fn from(selection: ModelSelectionView) -> Self {
+        Self {
+            provider: selection.provider,
+            model_id: selection.model_id,
+        }
+    }
 }
 
-impl From<PermissionDecisionView> for PermissionDecision {
-    fn from(decision: PermissionDecisionView) -> Self {
-        if decision.allow {
-            Self::AllowOnce
-        } else {
-            Self::Deny
+impl From<agents_hub::ModelSelection> for ModelSelectionView {
+    fn from(selection: agents_hub::ModelSelection) -> Self {
+        Self {
+            provider: selection.provider,
+            model_id: selection.model_id,
+        }
+    }
+}
+
+/// Closed permission mode for an agentic session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum PermissionMode {
+    /// Reject every permission request the driver routes.
+    DenyAll,
+    /// Accept every permission request the driver routes.
+    AllowAll,
+}
+
+impl From<PermissionMode> for agents_hub::PermissionMode {
+    fn from(mode: PermissionMode) -> Self {
+        match mode {
+            PermissionMode::DenyAll => Self::DenyAll,
+            PermissionMode::AllowAll => Self::AllowAll,
+        }
+    }
+}
+
+impl From<agents_hub::PermissionMode> for PermissionMode {
+    fn from(mode: agents_hub::PermissionMode) -> Self {
+        match mode {
+            agents_hub::PermissionMode::DenyAll => Self::DenyAll,
+            agents_hub::PermissionMode::AllowAll => Self::AllowAll,
         }
     }
 }
@@ -131,8 +157,14 @@ impl From<PermissionDecisionView> for PermissionDecision {
 pub struct ContractView {
     /// Requested profile.
     pub profile: String,
-    /// Optional tool permission policy for agentic sessions; real-driver callbacks fail closed.
-    pub policy: Option<callback::PolicyCallback<PermissionRequestView, PermissionDecisionView>>,
+    /// Optional permission mode for an agentic session; absent means deny all.
+    pub permission_mode: Option<PermissionMode>,
+    /// Working directory override for this session.
+    pub cwd: Option<String>,
+    /// One-turn wall-clock bound in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Optional model override for an agentic session.
+    pub model: Option<ModelSelectionView>,
 }
 
 /// Exact turn request union.
@@ -145,8 +177,10 @@ pub struct TurnRequestView {
     pub consent: Option<DestinationView>,
     /// Prompt sent to the harness.
     pub prompt: String,
-    /// Consumer output schema for a sealed turn.
+    /// Consumer output schema for a sealed or one-shot turn.
     pub output_schema: Option<Value>,
+    /// One-shot deadline in milliseconds.
+    pub deadline_ms: Option<u64>,
 }
 
 /// Stable final stop information.

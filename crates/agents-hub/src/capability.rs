@@ -14,7 +14,7 @@ pub struct Capabilities {
     pub zero_tool_seal: bool,
     /// The session reports provider, model, API and base URL.
     pub destination_attestation: bool,
-    /// Tool permission requests can be routed to a caller policy.
+    /// The driver routes harness permission requests and enforces the permission mode.
     pub permission_policy: bool,
     /// MCP servers can be injected into the session.
     pub mcp_injection: bool,

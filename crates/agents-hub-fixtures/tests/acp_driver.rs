@@ -16,9 +16,8 @@ use agents_hub::supervise::{
     ReclaimRequest, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, DenyAll, Driver, DriverId, FrameSink, PermissionDecision, PermissionPolicy,
-    PermissionRequest, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
-    StopReason, Transport, TurnFrame, TurnRequest,
+    Capabilities, Driver, DriverId, FrameSink, PermissionMode, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use tempfile::TempDir;
 
@@ -116,10 +115,10 @@ impl Harness {
         }
     }
 
-    fn options(&self, policy: PermissionPolicy) -> SessionOptions {
+    fn options(&self, mode: PermissionMode) -> SessionOptions {
         SessionOptions {
-            policy,
-            cwd: self.cwd.clone(),
+            permission_mode: mode,
+            ..SessionOptions::new(self.cwd.clone())
         }
     }
 
@@ -289,7 +288,7 @@ async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
         .open_session(
             &harness.runtime,
             &harness.registry,
-            harness.options(DenyAll::policy()),
+            harness.options(PermissionMode::DenyAll),
         )
         .await
         .err()
@@ -309,7 +308,7 @@ async fn echo_turn_streams_frames_in_order_and_ends() {
         .open(
             &harness.runtime,
             &harness.registry,
-            harness.options(DenyAll::policy()),
+            harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open session");
@@ -346,7 +345,7 @@ async fn v1_stream_preserves_message_and_thought_notification_order() {
         .open(
             &harness.runtime,
             &harness.registry,
-            harness.options(DenyAll::policy()),
+            harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open stream session");
@@ -381,7 +380,7 @@ async fn attest_refuses_unsupported_and_unknown_runtime_is_deterministic() {
         .open(
             &harness.runtime,
             &harness.registry,
-            harness.options(DenyAll::policy()),
+            harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open session");
@@ -398,20 +397,15 @@ async fn attest_refuses_unsupported_and_unknown_runtime_is_deterministic() {
 }
 
 #[tokio::test]
-async fn permission_request_reaches_injected_policy_and_decides_turn() {
+async fn permission_mode_decides_turn_by_option_kind() {
     let harness = Harness::new("permission").await;
-    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-    let seen_by_policy = seen.clone();
-    let policy: PermissionPolicy = Arc::new(move |request: PermissionRequest| {
-        seen_by_policy
-            .lock()
-            .expect("seen lock")
-            .push((request.tool, request.summary));
-        agents_hub::PermissionPolicyCall::resolved(PermissionDecision::AllowOnce)
-    });
     let session = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options(policy))
+        .open_session(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::AllowAll),
+        )
         .await
         .expect("open allowing session");
     let outcome = session
@@ -424,10 +418,6 @@ async fn permission_request_reaches_injected_policy_and_decides_turn() {
         .await
         .expect("allowed turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(
-        *seen.lock().expect("seen lock"),
-        vec![("fixture.tool".to_owned(), "Run the fixture tool".to_owned())]
-    );
     let _ = session
         .reclaim(reclaim_request(
             ReclaimReason::Shutdown,
@@ -440,7 +430,7 @@ async fn permission_request_reaches_injected_policy_and_decides_turn() {
         .open_session(
             &harness.runtime,
             &harness.registry,
-            harness.options(DenyAll::policy()),
+            harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open denying session");
@@ -473,7 +463,7 @@ async fn deadline_then_cancel_settles_cancelled() {
             .open_session(
                 &harness.runtime,
                 &harness.registry,
-                harness.options(DenyAll::policy()),
+                harness.options(PermissionMode::DenyAll),
             )
             .await
             .expect("open hanging session"),
@@ -532,7 +522,7 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
             .open_session(
                 &harness.runtime,
                 &harness.registry,
-                harness.options(DenyAll::policy()),
+                harness.options(PermissionMode::DenyAll),
             )
             .await
             .expect("open ignore-cancel session"),
@@ -595,7 +585,7 @@ async fn ignore_term_escalates_to_sigkill() {
         .open_session(
             &harness.runtime,
             &harness.registry,
-            harness.options(DenyAll::policy()),
+            harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open ignore-term session");
@@ -627,7 +617,7 @@ async fn close_after_handshake_deadline_keeps_independent_budget_and_cached_proo
         .open_session(
             &harness.runtime,
             &harness.registry,
-            harness.options(DenyAll::policy()),
+            harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open session");
@@ -652,7 +642,7 @@ async fn repeated_close_returns_the_first_reclaim_proof() {
         .open_session(
             &harness.runtime,
             &harness.registry,
-            harness.options(DenyAll::policy()),
+            harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open ignore-term session");
@@ -680,7 +670,7 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
         .open_session(
             &harness.runtime,
             &harness.registry,
-            harness.options(DenyAll::policy()),
+            harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open child session");
@@ -764,7 +754,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                     .open_session(
                         &harness.runtime,
                         &harness.registry,
-                        harness.options(DenyAll::policy()),
+                        harness.options(PermissionMode::DenyAll),
                     )
                     .await
                     .expect("open echo cycle");
@@ -801,7 +791,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         .open_session(
                             &harness.runtime,
                             &harness.registry,
-                            harness.options(DenyAll::policy()),
+                            harness.options(PermissionMode::DenyAll),
                         )
                         .await
                         .expect("open cancel cycle"),
@@ -853,7 +843,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         .open_session(
                             &harness.runtime,
                             &harness.registry,
-                            harness.options(DenyAll::policy()),
+                            harness.options(PermissionMode::DenyAll),
                         )
                         .await
                         .expect("open kill cycle"),
@@ -899,6 +889,34 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
 }
 
 #[tokio::test]
+async fn one_shot_turn_is_unsupported() {
+    let harness = Harness::new("echo 1 4").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open echo session");
+    let sink = Collector::default();
+    let error = session
+        .turn(
+            TurnRequest::OneShot(agents_hub::OneShotTask {
+                prompt: "task".to_owned(),
+                output_schema: serde_json::json!({"type": "object"}),
+                deadline: Duration::from_secs(5),
+            }),
+            &sink,
+        )
+        .await
+        .expect_err("one-shot is unsupported on ACP");
+    assert_eq!(error.code, Refusal::Unsupported);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn advertised_load_session_does_not_grant_undeclared_resume() {
     let harness = Harness::new("load-session").await;
     let session = harness
@@ -906,7 +924,7 @@ async fn advertised_load_session_does_not_grant_undeclared_resume() {
         .open(
             &harness.runtime,
             &harness.registry,
-            harness.options(DenyAll::policy()),
+            harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open load-session session");

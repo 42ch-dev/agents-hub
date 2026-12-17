@@ -1,10 +1,16 @@
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use agents_hub::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
+};
 use agents_hub::{
-    AgentsHub, Capabilities, DenyAll, Driver, DriverId, ModelCatalog, ProbeReport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, Transport,
-    same_transport,
+    AgentsHub, Attestation, Capabilities, Driver, DriverId, FrameSink, ModelCatalog,
+    ModelSelection, OneShotTask, PermissionMode, ProbeReport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnOutcome, TurnRequest, same_transport,
 };
 
 struct StubDriver {
@@ -444,17 +450,11 @@ async fn registered_runtime_delegates_to_its_driver() {
         Refusal::Unsupported
     );
     assert_eq!(
-        hub.open_session(
-            &handle,
-            SessionOptions {
-                policy: DenyAll::policy(),
-                cwd: hub.cwd().to_path_buf(),
-            },
-        )
-        .await
-        .err()
-        .expect("stub open refuses")
-        .code,
+        hub.open_session(&handle, SessionOptions::new(hub.cwd()))
+            .await
+            .err()
+            .expect("stub open refuses")
+            .code,
         Refusal::Unsupported
     );
 
@@ -465,6 +465,143 @@ async fn registered_runtime_delegates_to_its_driver() {
             .code,
         Refusal::UnknownRuntime
     );
+}
+
+struct UnmanagedDriver {
+    transport: Transport,
+    declared: Capabilities,
+    opened: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Driver for UnmanagedDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Claude
+    }
+
+    fn transport(&self) -> Transport {
+        self.transport.clone()
+    }
+
+    fn declared(&self) -> Capabilities {
+        self.declared
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(UnmanagedSession))
+    }
+}
+
+struct UnmanagedSession;
+
+#[async_trait::async_trait]
+impl Session for UnmanagedSession {
+    fn id(&self) -> SessionHandle {
+        SessionHandle::mint()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        _request: TurnRequest,
+        _sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        Ok(TurnOutcome {
+            stop: StopReason::EndTurn,
+            usage: None,
+        })
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        Ok(ReclaimProof {
+            pgid: None,
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::Gone,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Skipped,
+        })
+    }
+}
+
+fn unmanaged_hub() -> (AgentsHub, RuntimeHandle, Arc<AtomicUsize>) {
+    let transport = Transport::NativeSdk {
+        sdk: Sdk::Claude,
+        args: Vec::new(),
+    };
+    let opened = Arc::new(AtomicUsize::new(0));
+    let driver = Arc::new(UnmanagedDriver {
+        transport: transport.clone(),
+        declared: Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: false,
+            ..Capabilities::default()
+        },
+        opened: Arc::clone(&opened),
+    });
+    let hub = AgentsHub::with_drivers(vec![driver], std::env::temp_dir());
+    let handle = issued_handle(&hub, transport.clone());
+    hub.register_runtime(&handle, transport);
+    (hub, handle, opened)
+}
+
+#[tokio::test]
+async fn allow_all_requires_permission_policy() {
+    let (hub, handle, opened) = unmanaged_hub();
+    let refused = hub
+        .open_session(
+            &handle,
+            SessionOptions {
+                permission_mode: PermissionMode::AllowAll,
+                ..SessionOptions::new(hub.cwd())
+            },
+        )
+        .await
+        .err()
+        .expect("allow all needs a driver that routes permission requests");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn deny_all_opens_agentic_on_unmanaged_drivers() {
+    let (hub, handle, opened) = unmanaged_hub();
+    let session = hub
+        .open_session(&handle, SessionOptions::new(hub.cwd()))
+        .await
+        .expect("deny all opens on unmanaged drivers");
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    session.close().await.expect("close");
 }
 
 #[tokio::test]
@@ -490,10 +627,7 @@ async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
 
     hub.registry().invalidate(&handle);
     let before = calls.load(Ordering::SeqCst);
-    let options = SessionOptions {
-        policy: DenyAll::policy(),
-        cwd: hub.cwd().to_path_buf(),
-    };
+    let options = SessionOptions::new(hub.cwd());
     assert_eq!(
         hub.capabilities(&handle).expect_err("invalidated").code,
         Refusal::UnknownRuntime
@@ -576,4 +710,740 @@ async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
         before,
         "driver must not be called for unissued, foreign, or mismatched handles"
     );
+}
+
+fn streaming_and_cancel() -> Capabilities {
+    Capabilities {
+        streaming: true,
+        cancel: true,
+        ..Capabilities::default()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenedOptions {
+    profile: SessionProfile,
+    permission_mode: PermissionMode,
+    cwd: PathBuf,
+    timeout: Option<Duration>,
+    model: Option<ModelSelection>,
+}
+
+struct MatrixDriver {
+    id: DriverId,
+    transport: Transport,
+    declared: Capabilities,
+    one_shot: bool,
+    model_selection: bool,
+    hang: bool,
+    gated: bool,
+    opened: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicUsize>,
+    started: Arc<AtomicUsize>,
+    release: Arc<tokio::sync::Notify>,
+    last: Arc<Mutex<Option<OpenedOptions>>>,
+}
+
+#[async_trait::async_trait]
+impl Driver for MatrixDriver {
+    fn id(&self) -> DriverId {
+        self.id
+    }
+
+    fn transport(&self) -> Transport {
+        self.transport.clone()
+    }
+
+    fn declared(&self) -> Capabilities {
+        self.declared
+    }
+
+    fn supports_one_shot(&self) -> bool {
+        self.one_shot
+    }
+
+    fn supports_model_selection(&self) -> bool {
+        self.model_selection
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        *self.last.lock().expect("options lock") = Some(OpenedOptions {
+            profile: options.profile,
+            permission_mode: options.permission_mode,
+            cwd: options.cwd,
+            timeout: options.timeout,
+            model: options.model,
+        });
+        Ok(Box::new(MatrixSession {
+            declared: self.declared,
+            hang: self.hang,
+            gated: self.gated,
+            cancelled: Arc::clone(&self.cancelled),
+            started: Arc::clone(&self.started),
+            release: Arc::clone(&self.release),
+        }))
+    }
+}
+
+struct MatrixSession {
+    declared: Capabilities,
+    hang: bool,
+    gated: bool,
+    cancelled: Arc<AtomicUsize>,
+    started: Arc<AtomicUsize>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl Session for MatrixSession {
+    fn id(&self) -> SessionHandle {
+        SessionHandle::mint()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.declared
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        _request: TurnRequest,
+        _sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        if self.gated {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            self.release.notified().await;
+        }
+        if self.hang {
+            std::future::pending::<Result<TurnOutcome, Refused>>().await
+        } else {
+            Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage: None,
+            })
+        }
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        self.cancelled.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        Ok(ReclaimProof {
+            pgid: None,
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::Gone,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Skipped,
+        })
+    }
+}
+
+struct NoopSink;
+
+impl FrameSink for NoopSink {
+    fn push(&self, _frame: agents_hub::TurnFrame) -> Result<(), Refused> {
+        Ok(())
+    }
+}
+
+struct MatrixFixture {
+    hub: AgentsHub,
+    handle: RuntimeHandle,
+    opened: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicUsize>,
+    started: Arc<AtomicUsize>,
+    release: Arc<tokio::sync::Notify>,
+    last: Arc<Mutex<Option<OpenedOptions>>>,
+}
+
+fn matrix_fixture(
+    id: DriverId,
+    declared: Capabilities,
+    one_shot: bool,
+    model_selection: bool,
+    hang: bool,
+) -> MatrixFixture {
+    matrix_fixture_with_gate(id, declared, one_shot, model_selection, hang, false)
+}
+
+fn matrix_fixture_with_gate(
+    id: DriverId,
+    declared: Capabilities,
+    one_shot: bool,
+    model_selection: bool,
+    hang: bool,
+    gated: bool,
+) -> MatrixFixture {
+    let transport = Transport::Rpc {
+        protocol: "matrix".to_owned(),
+        args: Vec::new(),
+    };
+    let opened = Arc::new(AtomicUsize::new(0));
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let last = Arc::new(Mutex::new(None));
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(MatrixDriver {
+            id,
+            transport: transport.clone(),
+            declared,
+            one_shot,
+            model_selection,
+            hang,
+            gated,
+            opened: Arc::clone(&opened),
+            cancelled: Arc::clone(&cancelled),
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            last: Arc::clone(&last),
+        })],
+        std::env::temp_dir(),
+    );
+    let handle = issued_handle(&hub, transport.clone());
+    hub.register_runtime(&handle, transport);
+    MatrixFixture {
+        hub,
+        handle,
+        opened,
+        cancelled,
+        started,
+        release,
+        last,
+    }
+}
+
+#[tokio::test]
+async fn one_shot_refuses_before_spawn_without_support() {
+    let refused = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
+    let error = refused
+        .hub
+        .open_session(
+            &refused.handle,
+            SessionOptions::new(refused.hub.cwd()).with_profile(SessionProfile::OneShot),
+        )
+        .await
+        .err()
+        .expect("one-shot needs a supporting driver");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_eq!(refused.opened.load(Ordering::SeqCst), 0);
+
+    let supported = matrix_fixture(DriverId::Codex, streaming_and_cancel(), true, false, false);
+    let session = supported
+        .hub
+        .open_session(
+            &supported.handle,
+            SessionOptions::new(supported.hub.cwd()).with_profile(SessionProfile::OneShot),
+        )
+        .await
+        .expect("supported one-shot opens");
+    assert_eq!(supported.opened.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        supported
+            .last
+            .lock()
+            .expect("options lock")
+            .as_ref()
+            .expect("opened options")
+            .profile,
+        SessionProfile::OneShot
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn pure_reasoning_refuses_without_seal_and_attestation() {
+    let refused = matrix_fixture(
+        DriverId::OmpRpc,
+        streaming_and_cancel(),
+        false,
+        false,
+        false,
+    );
+    let error = refused
+        .hub
+        .open_session(
+            &refused.handle,
+            SessionOptions::new(refused.hub.cwd()).with_profile(SessionProfile::PureReasoning),
+        )
+        .await
+        .err()
+        .expect("pure reasoning needs seal and attestation");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_eq!(refused.opened.load(Ordering::SeqCst), 0);
+
+    let sealed = Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: true,
+        destination_attestation: true,
+        ..Capabilities::default()
+    };
+    let supported = matrix_fixture(DriverId::OmpRpc, sealed, false, false, false);
+    let session = supported
+        .hub
+        .open_session(
+            &supported.handle,
+            SessionOptions::new(supported.hub.cwd()).with_profile(SessionProfile::PureReasoning),
+        )
+        .await
+        .expect("sealed pure reasoning opens");
+    assert_eq!(supported.opened.load(Ordering::SeqCst), 1);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn agentic_refuses_without_streaming_or_cancel() {
+    for declared in [
+        Capabilities {
+            streaming: true,
+            cancel: false,
+            ..Capabilities::default()
+        },
+        Capabilities {
+            streaming: false,
+            cancel: true,
+            ..Capabilities::default()
+        },
+    ] {
+        let fixture = matrix_fixture(DriverId::Acp, declared, false, false, false);
+        let error = fixture
+            .hub
+            .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
+            .await
+            .err()
+            .expect("agentic needs streaming and cancel");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(fixture.opened.load(Ordering::SeqCst), 0);
+    }
+
+    let omp = Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: true,
+        destination_attestation: true,
+        ..Capabilities::default()
+    };
+    let fixture = matrix_fixture(DriverId::OmpRpc, omp, false, false, false);
+    let error = fixture
+        .hub
+        .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
+        .await
+        .err()
+        .expect("omp has no agentic session");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_eq!(fixture.opened.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn model_refuses_before_spawn_without_support() {
+    let selection = ModelSelection {
+        provider: Some("provider".to_owned()),
+        model_id: "model".to_owned(),
+    };
+    let refused = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, false, false);
+    let error = refused
+        .hub
+        .open_session(
+            &refused.handle,
+            SessionOptions {
+                model: Some(selection.clone()),
+                ..SessionOptions::new(refused.hub.cwd())
+            },
+        )
+        .await
+        .err()
+        .expect("model override needs driver support");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_eq!(refused.opened.load(Ordering::SeqCst), 0);
+
+    let session_dir = tempfile::tempdir().expect("session cwd");
+    let supported = matrix_fixture(DriverId::Codex, streaming_and_cancel(), true, true, false);
+    let session = supported
+        .hub
+        .open_session(
+            &supported.handle,
+            SessionOptions {
+                cwd: session_dir.path().to_path_buf(),
+                timeout: Some(Duration::from_millis(250)),
+                model: Some(selection.clone()),
+                ..SessionOptions::new(supported.hub.cwd())
+            },
+        )
+        .await
+        .expect("supported model override opens");
+    assert_eq!(supported.opened.load(Ordering::SeqCst), 1);
+    {
+        let last = supported.last.lock().expect("options lock");
+        let opened = last.as_ref().expect("opened options");
+        assert_eq!(opened.profile, SessionProfile::Agentic);
+        assert_eq!(opened.permission_mode, PermissionMode::DenyAll);
+        assert_eq!(
+            opened.cwd,
+            std::fs::canonicalize(session_dir.path()).expect("canonical session cwd")
+        );
+        assert_eq!(opened.timeout, Some(Duration::from_millis(250)));
+        assert_eq!(opened.model, Some(selection));
+    }
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn invalid_cwd_precedes_unknown_runtime_and_missing_driver() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let missing = directory.path().join("missing");
+    let hub = AgentsHub::with_drivers(Vec::new(), directory.path());
+    let error = hub
+        .open_session(&RuntimeHandle::mint(), SessionOptions::new(&missing))
+        .await
+        .err()
+        .expect("bad cwd must win over unknown runtime");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    let transport = Transport::Rpc {
+        protocol: "missing-driver".to_owned(),
+        args: Vec::new(),
+    };
+    let handle = issued_handle(&hub, transport.clone());
+    hub.register_runtime(&handle, transport);
+    let error = hub
+        .open_session(&handle, SessionOptions::new(&missing))
+        .await
+        .err()
+        .expect("bad cwd must win over missing driver");
+    assert_eq!(error.code, Refusal::InvalidInput);
+}
+
+#[tokio::test]
+async fn bad_cwd_is_invalid_input() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let missing = directory.path().join("missing");
+    let file = directory.path().join("file");
+    std::fs::write(&file, b"not a directory").expect("file");
+    for cwd in [missing, file] {
+        let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
+        let error = fixture
+            .hub
+            .open_session(&fixture.handle, SessionOptions::new(cwd))
+            .await
+            .err()
+            .expect("bad cwd must be refused");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(fixture.opened.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn misplaced_mode_model_and_duration_are_invalid_input() {
+    let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, true, false);
+    let selection = ModelSelection {
+        provider: None,
+        model_id: "model".to_owned(),
+    };
+    for options in [
+        SessionOptions {
+            profile: SessionProfile::PureReasoning,
+            permission_mode: PermissionMode::AllowAll,
+            ..SessionOptions::new(fixture.hub.cwd())
+        },
+        SessionOptions {
+            profile: SessionProfile::OneShot,
+            model: Some(selection.clone()),
+            ..SessionOptions::new(fixture.hub.cwd())
+        },
+        SessionOptions {
+            timeout: Some(Duration::ZERO),
+            ..SessionOptions::new(fixture.hub.cwd())
+        },
+        SessionOptions {
+            timeout: Some(Duration::from_millis(3_600_001)),
+            ..SessionOptions::new(fixture.hub.cwd())
+        },
+    ] {
+        let error = fixture
+            .hub
+            .open_session(&fixture.handle, options)
+            .await
+            .err()
+            .expect("invalid options must be refused");
+        assert_eq!(error.code, Refusal::InvalidInput);
+    }
+    assert_eq!(fixture.opened.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn bounded_session_returns_timeout_and_cancels() {
+    let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, true);
+    let session = fixture
+        .hub
+        .open_session(
+            &fixture.handle,
+            SessionOptions {
+                timeout: Some(Duration::from_millis(20)),
+                ..SessionOptions::new(fixture.hub.cwd())
+            },
+        )
+        .await
+        .expect("open bounded session");
+    let started = std::time::Instant::now();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hang".to_owned(),
+            },
+            &NoopSink,
+        )
+        .await
+        .expect_err("bounded turn must time out");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 1);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn queued_turn_deadline_does_not_cancel_owner_turn() {
+    let fixture = matrix_fixture_with_gate(
+        DriverId::Codex,
+        streaming_and_cancel(),
+        true,
+        true,
+        false,
+        true,
+    );
+    let session = Arc::new(
+        fixture
+            .hub
+            .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
+            .await
+            .expect("open session"),
+    );
+    let first_session = Arc::clone(&session);
+    let first = tokio::spawn(async move {
+        first_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "first".to_owned(),
+                },
+                &NoopSink,
+            )
+            .await
+    });
+    for _ in 0..1000 {
+        if fixture.started.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
+    let started = std::time::Instant::now();
+    let error = session
+        .turn(
+            TurnRequest::OneShot(OneShotTask {
+                prompt: "second".to_owned(),
+                output_schema: serde_json::json!({"type": "object"}),
+                deadline: Duration::from_millis(30),
+            }),
+            &NoopSink,
+        )
+        .await
+        .expect_err("queued turn deadline must time out");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
+    fixture.release.notify_one();
+    let outcome = first.await.expect("join").expect("first turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn waiter_resumed_after_deadline_and_admission_returns_timeout_without_start() {
+    let fixture = matrix_fixture_with_gate(
+        DriverId::Codex,
+        streaming_and_cancel(),
+        true,
+        true,
+        false,
+        true,
+    );
+    let session = Arc::new(
+        fixture
+            .hub
+            .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
+            .await
+            .expect("open session"),
+    );
+    let first_session = Arc::clone(&session);
+    let first = tokio::spawn(async move {
+        first_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "first".to_owned(),
+                },
+                &NoopSink,
+            )
+            .await
+    });
+    for _ in 0..1000 {
+        if fixture.started.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
+    let mut second = std::pin::pin!(session.turn(
+        TurnRequest::OneShot(OneShotTask {
+            prompt: "second".to_owned(),
+            output_schema: serde_json::json!({"type": "object"}),
+            deadline: Duration::from_millis(30),
+        }),
+        &NoopSink,
+    ));
+    std::future::poll_fn(|cx| {
+        let _ = Future::poll(second.as_mut(), cx);
+        std::task::Poll::Ready(())
+    })
+    .await;
+    fixture.release.notify_one();
+    let first_outcome = first.await.expect("join").expect("first turn");
+    assert_eq!(first_outcome.stop, StopReason::EndTurn);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let error = second
+        .await
+        .expect_err("expired waiter must not start the driver");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 0);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn one_shot_deadline_bounds_turn_without_session_timeout() {
+    let fixture = matrix_fixture(DriverId::Codex, streaming_and_cancel(), true, true, true);
+    let session = fixture
+        .hub
+        .open_session(
+            &fixture.handle,
+            SessionOptions::new(fixture.hub.cwd()).with_profile(SessionProfile::OneShot),
+        )
+        .await
+        .expect("open one-shot session");
+    let error = session
+        .turn(
+            TurnRequest::OneShot(OneShotTask {
+                prompt: "hang".to_owned(),
+                output_schema: serde_json::json!({"type": "object"}),
+                deadline: Duration::from_millis(20),
+            }),
+            &NoopSink,
+        )
+        .await
+        .expect_err("one-shot deadline must bound the turn");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 1);
+    session.close().await.expect("close");
+}
+
+#[test]
+fn every_builtin_driver_declares_resume_false() {
+    let hub = AgentsHub::new();
+    let cases = [
+        (
+            Transport::Acp { args: Vec::new() },
+            DriverId::Acp,
+            cfg!(feature = "acp"),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            DriverId::Claude,
+            cfg!(feature = "claude"),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            DriverId::Codex,
+            cfg!(feature = "codex"),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            DriverId::Dsh,
+            cfg!(feature = "dsh"),
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            DriverId::OmpRpc,
+            cfg!(feature = "omp-rpc"),
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            DriverId::PiRpc,
+            cfg!(feature = "pi-rpc"),
+        ),
+    ];
+    for (transport, expected, enabled) in cases {
+        match hub.driver(&transport) {
+            Ok(driver) => {
+                assert!(enabled, "unexpected driver for {transport:?}");
+                assert_eq!(driver.id(), expected);
+                assert!(
+                    !driver.declared().resume,
+                    "built-in driver {expected:?} must declare resume false"
+                );
+            }
+            Err(error) => {
+                assert!(!enabled, "missing driver for {transport:?}");
+                assert_eq!(error.code, Refusal::Unsupported);
+            }
+        }
+    }
+    #[cfg(feature = "acp")]
+    {
+        let driver = agents_hub::AcpDriver::new();
+        let all_true = Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: true,
+            destination_attestation: true,
+            permission_policy: true,
+            mcp_injection: true,
+            resume: true,
+        };
+        assert!(!driver.declared().resume);
+        assert!(!driver.declared().narrow(all_true).resume);
+    }
 }

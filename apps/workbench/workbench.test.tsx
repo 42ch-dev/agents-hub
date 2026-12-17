@@ -54,7 +54,7 @@ const OMP_RUNTIME: RuntimeView = {
   entry: "omp",
 };
 
-const PARTIAL_CAPABILITIES: CapabilityView = {
+const UNMANAGED_CAPABILITIES: CapabilityView = {
   streaming: true,
   cancel: true,
   zeroToolSeal: true,
@@ -63,7 +63,7 @@ const PARTIAL_CAPABILITIES: CapabilityView = {
   mcpInjection: false,
   resume: false,
 };
-const READY_CAPABILITIES: CapabilityView = { ...PARTIAL_CAPABILITIES, permissionPolicy: true };
+const READY_CAPABILITIES: CapabilityView = { ...UNMANAGED_CAPABILITIES, permissionPolicy: true };
 const EMPTY_CATALOG: ModelCatalogView = {
   providers: [],
   source: "fixture",
@@ -85,7 +85,10 @@ type FakeHubOptions = {
   capabilities?: CapabilityView;
   catalog?: ModelCatalogView;
   probe?: () => Promise<ProbeView>;
-  openSession?: () => Promise<{ close: () => Promise<ReclaimProofView> }>;
+  openSession?: (
+    runtime: RuntimeView,
+    contract: unknown,
+  ) => Promise<{ turn?: (request: unknown) => Promise<unknown>; close: () => Promise<ReclaimProofView> }>;
 };
 
 function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
@@ -129,16 +132,19 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(app.layout("id:adaptation-legend")!.height).toBeLessThan(100);
   expect(app.shows("id:mode-hint")).toBe(true);
   expect(app.shows("id:policy-hint")).toBe(true);
+  expect(app.shows("id:profile-agentic")).toBe(true);
+  expect(app.shows("id:profile-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-one_shot")).toBe(true);
   expect(app.shows("id:loopback-helper-defaults")).toBe(false);
-  expect(texts.some((text) => text.includes("nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED)"))).toBe(false);
-  expect(texts.some((text) => text.includes("No-policy agentic turns still run with DenyAll."))).toBe(false);
+  expect(texts.some((text) => text.includes("JS permission callbacks"))).toBe(false);
+  expect(texts.some((text) => text.includes("js_permission_callbacks_unsupported"))).toBe(false);
   expect(texts.some((text) => text.startsWith("Real discovered runtimes only."))).toBe(false);
 
-  const legendTags = ["ready", "partial", "unadapted", "probe_failed"];
-  for (const tag of ["Ready", "Partial", "Unadapted", "Probe failed"]) {
+  const legendTags = ["ready", "unadapted", "probe_failed"];
+  for (const tag of ["Ready", "Unadapted", "Probe failed"]) {
     expect(texts).toContain(tag);
   }
-  for (const removed of ["Detection-only", "Model server"]) {
+  for (const removed of ["Detection-only", "Model server", "Partial"]) {
     expect(texts).not.toContain(removed);
   }
   const legendTop = app.layout("id:legend-tag-ready")!.y;
@@ -148,10 +154,9 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
     expect(app.shows(`id:legend-hint-${status}`)).toBe(true);
     expect(Math.abs(app.layout(`id:legend-tag-${status}`)!.y - legendTop) <= 1).toBe(true);
   }
-  expect(texts).toContain("No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.");
-  expect(app.accessibility("id:selected-adaptation")?.name).toBe("Partial");
+  expect(texts).toContain("Fully adapted: every declared capability is available.");
+  expect(app.accessibility("id:selected-adaptation")?.name).toBe("Ready");
   for (const copy of [
-    "Fully adapted: every declared capability is available, including JS permission callbacks.",
     "Not installed on this host.",
     "No headless driver is registered for this runtime in this build.",
     "The runtime file failed trust checks.",
@@ -161,9 +166,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   }
 
   const readyTip = await tooltipTexts(app, "id:legend-tooltip-ready");
-  expect(readyTip).toContain("Fully adapted: every declared capability is available, including JS permission callbacks.");
-  const partialTip = await tooltipTexts(app, "id:legend-tooltip-partial");
-  expect(partialTip).toContain("No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.");
+  expect(readyTip).toContain("Fully adapted: every declared capability is available.");
   const unadaptedTip = await tooltipTexts(app, "id:legend-tooltip-unadapted");
   expect(unadaptedTip).toContain("not_installed: Not installed on this host.");
   expect(unadaptedTip).toContain("driver_not_registered: No headless driver is registered for this runtime in this build.");
@@ -173,11 +176,11 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(probeTip).toContain("discovery_probe_failed: Probe failed: capabilities are unconfirmed. Probe again.");
 
   const modeTip = await tooltipTexts(app, "id:mode-hint");
-  expect(modeTip).toContain("Real discovered runtimes only. PureReasoning needs consent; agentic uses the runtime's own policy.");
+  expect(modeTip).toContain("Real discovered runtimes only. PureReasoning needs consent; agentic uses the selected permission mode.");
   expect(modeTip.some((text) => text.includes("Loopback helper defaults: http://127.0.0.1:43117/v1 · model synthetic-model · start with: bun scripts/loopback-server.ts"))).toBe(true);
   const policyTip = await tooltipTexts(app, "id:policy-hint");
-  expect(policyTip.some((text) => text.includes("nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED)"))).toBe(true);
-  expect(policyTip.some((text) => text.includes("No-policy agentic turns still run with DenyAll."))).toBe(true);
+  expect(policyTip.some((text) => text.includes("No permission mode is sent; the kernel uses DenyAll."))).toBe(true);
+  expect(policyTip.some((text) => text.includes("JS permission callbacks"))).toBe(false);
 
   expect(app.shows("id:adaptation-fixture-scripted")).toBe(true);
   expect(app.shows("id:adaptation-hermes")).toBe(true);
@@ -189,11 +192,12 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   await app.waitFor("id:cap-permissionPolicy");
   expect(app.shows("id:selected-adaptation")).toBe(true);
   expect(app.accessibility("id:selected-adaptation")?.name).toBe("Ready");
-  expect(app.texts()).toContain("Fully adapted: every declared capability is available, including JS permission callbacks.");
+  expect(app.texts()).toContain("Fully adapted: every declared capability is available.");
   expect(app.shows("id:loopback-helper-defaults")).toBe(true);
   expect(app.texts().some((text) => text.includes("Loopback helper defaults: http://127.0.0.1:43117/v1 · model synthetic-model · start with: bun scripts/loopback-server.ts"))).toBe(true);
-  expect(app.enabled("id:policy-allowOnce")).toBe(true);
+  expect(app.enabled("id:policy-allowAll")).toBe(true);
   expect(app.enabled("id:policy-none")).toBe(true);
+  expect(app.enabled("id:policy-denyAll")).toBe(true);
   const loopbackTexts = app.texts();
   for (const pill of [
     "pureReasoning ✓",
@@ -215,16 +219,27 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(probeTexts).toContain("ProbeView");
   expect(probeTexts).toContain("driver: acp");
   expect(probeTexts.some((text) => text.startsWith("handshake: "))).toBe(true);
+
+  if (app.shows("id:runtime-omp")) {
+    await app.press("id:runtime-omp");
+    await app.waitUntil(
+      () => app.shows("id:cap-permissionPolicy") && !app.enabled("id:policy-allowAll"),
+      { timeout: 15_000 },
+    );
+    expect(app.enabled("id:policy-allowAll")).toBe(false);
+    expect(app.texts()).toContain("permissionPolicy ✗");
+  }
 });
 
-test("fixture-scripted permission policy decides allowOnce and denyAll with full reclaim proof", async () => {
+test("fixture-scripted permission modes decide allowAll and denyAll with full reclaim proof", async () => {
   const app = await launch();
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
-  await app.press("id:policy-allowOnce");
+  await app.press("id:policy-allowAll");
   await app.fake("agents-hub", "script", ["permission"]);
   await app.press("id:open-session");
   await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  expect(app.texts().some((text) => text.includes("mode allowAll"))).toBe(true);
   await app.press("id:send-button");
   await app.waitFor("id:turn-outcome", { timeout: 15_000 });
   expect(app.texts()).toContain("stop.reason: end_turn");
@@ -241,6 +256,7 @@ test("fixture-scripted permission policy decides allowOnce and denyAll with full
   await app.fake("agents-hub", "script", ["permission"]);
   await app.press("id:open-session");
   await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  expect(app.texts().some((text) => text.includes("mode denyAll"))).toBe(true);
   await app.press("id:send-button");
   await app.waitFor("id:turn-outcome", { timeout: 15_000 });
   texts = app.texts();
@@ -318,23 +334,14 @@ test("adaptation controls and agentic pill stay separated from permissionPolicy"
   expect(pills.find((pill) => pill.key === "agentic")?.on).toBe(true);
   expect(pills.find((pill) => pill.key === "permissionPolicy")?.on).toBe(false);
 
-  expect(adaptationControls("ready").probe).toBe(true);
-  expect(adaptationControls("ready").session).toBe(true);
-  expect(adaptationControls("ready").policyCallbacks).toBe(true);
-
-  expect(adaptationControls("partial").probe).toBe(true);
-  expect(adaptationControls("partial").session).toBe(true);
-  expect(adaptationControls("partial").policyCallbacks).toBe(false);
-
-  expect(adaptationControls("probe_failed").probe).toBe(true);
-  expect(adaptationControls("probe_failed").session).toBe(false);
-  expect(adaptationControls("probe_failed").policyCallbacks).toBe(false);
-
-  expect(adaptationControls("unadapted").probe).toBe(false);
-  expect(adaptationControls("unadapted").session).toBe(false);
-  expect(adaptationControls("unadapted").policyCallbacks).toBe(false);
+  expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
+  expect("policyCallbacks" in adaptationControls("ready")).toBe(false);
+  expect(adaptationControls("probe_failed")).toEqual({ probe: true, session: false });
+  expect(adaptationControls("unadapted")).toEqual({ probe: false, session: false });
+  expect(adaptationControls("partial")).toEqual({ probe: false, session: false });
   expect(adaptationControls(null).session).toBe(false);
 
+  expect(adaptationCopy("ready", "none")).toBe("Fully adapted: every declared capability is available.");
   expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
   expect(adaptationCopy("unadapted", "driver_not_registered")).toBe(
     "No headless driver is registered for this runtime in this build.",
@@ -347,12 +354,7 @@ test("adaptation controls and agentic pill stay separated from permissionPolicy"
 
 test("adaptation legend groups keep every reason copy intact", () => {
   const expected = [
-    { status: "ready", reason: "none", copy: "Fully adapted: every declared capability is available, including JS permission callbacks." },
-    {
-      status: "partial",
-      reason: "js_permission_callbacks_unsupported",
-      copy: "No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.",
-    },
+    { status: "ready", reason: "none", copy: "Fully adapted: every declared capability is available." },
     { status: "unadapted", reason: "not_installed", copy: "Not installed on this host." },
     {
       status: "unadapted",
@@ -366,7 +368,8 @@ test("adaptation legend groups keep every reason copy intact", () => {
       copy: "Probe failed: capabilities are unconfirmed. Probe again.",
     },
   ] as const;
-  expect(Object.keys(ADAPTATION_LEGEND_GROUPS).length).toBe(4);
+  expect(Object.keys(ADAPTATION_LEGEND_GROUPS).length).toBe(3);
+  expect("partial" in ADAPTATION_LEGEND_GROUPS).toBe(false);
   for (const row of expected) {
     const group = ADAPTATION_LEGEND_GROUPS[row.status].find((item) => item.reason === row.reason);
     expect(group?.copy).toBe(row.copy);
@@ -546,10 +549,9 @@ test("zero-cost blocking matrix and probe retry mode", () => {
   expect(zeroCostBlock("loopback", null, "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
   expect(probeMode("probe_failed", false)).toBe("retry");
   expect(probeMode("probe_failed", true)).toBe("probe");
-  expect(probeMode("partial", true)).toBe("probe");
-  expect(probeMode("partial", false)).toBe("disabled");
-  expect(probeMode("unadapted", false)).toBe("disabled");
+  expect(probeMode("ready", true)).toBe("probe");
   expect(probeMode("ready", false)).toBe("disabled");
+  expect(probeMode("unadapted", false)).toBe("disabled");
 });
 
 test("zero-cost mode clears real selection and only keeps fixture or local omp", async () => {
@@ -559,9 +561,9 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "partial", reason: "js_permission_callbacks_unsupported" },
+      { entry: "codex", status: "ready", reason: "none" },
       { entry: "fixture-scripted", status: "ready", reason: "none" },
-      { entry: "omp", status: "partial", reason: "js_permission_callbacks_unsupported" },
+      { entry: "omp", status: "ready", reason: "none" },
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -571,7 +573,7 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
   };
   const session = { close: async () => RECLAIM_PROOF };
   const store = createStore(async () =>
-    fakeHub(discovery, { capabilities: PARTIAL_CAPABILITIES, openSession: async () => session }),
+    fakeHub(discovery, { capabilities: UNMANAGED_CAPABILITIES, openSession: async () => session }),
   );
   await store.discover();
   await settle();
@@ -599,27 +601,25 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
   await settle();
   expect(store.effectiveConsent().baseUrl).toBe("http://127.0.0.1:43117/v1");
   expect(store.profile()).toBe("pure_reasoning");
-  expect(adaptationControls("partial").policyCallbacks).toBe(false);
+  expect(store.policyChoice()).toBe("none");
   expect(zeroCostBlock("loopback", "omp", store.profile(), store.effectiveConsent())).toBe(null);
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
   store.dispose();
 });
 
-test("partial runtime keeps no-policy agentic controls and surfaces probe refusal", async () => {
+test("unmanaged runtime keeps agentic controls and surfaces probe refusal", async () => {
   const discovery: DiscoveryView = {
     runtimes: [OMP_RUNTIME],
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [
-      { entry: "omp", status: "partial", reason: "js_permission_callbacks_unsupported" },
-    ],
+    adaptations: [{ entry: "omp", status: "ready", reason: "none" }],
     spellings: [{ spelling: "omp", entry: "omp" }],
   };
   const store = createStore(async () =>
     fakeHub(discovery, {
-      capabilities: PARTIAL_CAPABILITIES,
+      capabilities: UNMANAGED_CAPABILITIES,
       probe: async () => {
         throw { code: "CONSENT_MISSING", message: "consent missing" };
       },
@@ -631,11 +631,12 @@ test("partial runtime keeps no-policy agentic controls and surfaces probe refusa
   const pills = capabilityPills(store.capabilities()!);
   expect(pills.find((pill) => pill.key === "agentic")?.on).toBe(true);
   expect(pills.find((pill) => pill.key === "permissionPolicy")?.on).toBe(false);
-  expect(adaptationFor(store.discovery(), "omp")?.status).toBe("partial");
-  expect(adaptationControls("partial")).toEqual({ probe: true, session: true, policyCallbacks: false });
-  expect(adaptationCopy("partial", "js_permission_callbacks_unsupported")).toBe(
-    "No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.",
-  );
+  expect(adaptationFor(store.discovery(), "omp")?.status).toBe("ready");
+  expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
+  expect(adaptationCopy("ready", "none")).toBe("Fully adapted: every declared capability is available.");
+  expect(store.policyChoice()).toBe("none");
+  store.policyChoice.set("allowAll");
+  store.selectRuntime(OMP_RUNTIME, "real");
   expect(store.policyChoice()).toBe("none");
   await store.runProbe();
   expect(store.probe()).toBe(null);
@@ -684,9 +685,9 @@ test("null catalog fields display not provided and loopback preset stays concret
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "partial", reason: "js_permission_callbacks_unsupported" },
+      { entry: "codex", status: "ready", reason: "none" },
       { entry: "fixture-scripted", status: "ready", reason: "none" },
-      { entry: "omp", status: "partial", reason: "js_permission_callbacks_unsupported" },
+      { entry: "omp", status: "ready", reason: "none" },
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -701,7 +702,7 @@ test("null catalog fields display not provided and loopback preset stays concret
     readonlyReason: "runtime_managed_destination",
   };
   const store = createStore(async () =>
-    fakeHub(discovery, { capabilities: PARTIAL_CAPABILITIES, catalog }),
+    fakeHub(discovery, { capabilities: UNMANAGED_CAPABILITIES, catalog }),
   );
   await store.discover();
   await settle();
@@ -761,7 +762,6 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
   expect(adaptationControls("unadapted")).toEqual({
     probe: false,
     session: false,
-    policyCallbacks: false,
   });
 
   store.selectInspection("hermes");
@@ -780,7 +780,6 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
   expect(adaptationControls("probe_failed")).toEqual({
     probe: true,
     session: false,
-    policyCallbacks: false,
   });
   store.dispose();
 });
@@ -932,7 +931,6 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
   expect(adaptationControls("unadapted")).toEqual({
     probe: false,
     session: false,
-    policyCallbacks: false,
   });
   store.dispose();
 });
@@ -984,5 +982,61 @@ test("refused session close keeps the session open and retry succeeds", async ()
   expect(store.closeRefusal()).toBe(null);
   expect(store.closing()).toBe(false);
   expect(store.reclaim()).toEqual(RECLAIM_PROOF);
+  store.dispose();
+});
+
+test("one_shot turns send outputSchema and deadlineMs and agentic sends permissionMode", async () => {
+  const discovery: DiscoveryView = {
+    runtimes: [FIXTURE_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [{ entry: "fixture-scripted", status: "ready", reason: "none" }],
+    spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
+  };
+  const contracts: unknown[] = [];
+  const requests: unknown[] = [];
+  const session = {
+    turn: async (request: unknown) => {
+      requests.push(request);
+      return { stop: { reason: "end_turn", code: null }, usage: null };
+    },
+    close: async () => RECLAIM_PROOF,
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      capabilities: READY_CAPABILITIES,
+      openSession: async (_runtime, contract) => {
+        contracts.push(contract);
+        return session;
+      },
+    }),
+  );
+  await store.discover();
+  await settle();
+  store.chooseMode("loopback");
+  await settle();
+
+  store.profile.set("one_shot");
+  store.policyChoice.set("denyAll");
+  await store.openSession();
+  expect(store.sessionOpen()).toBe(true);
+  expect(contracts[0]).toEqual({ profile: "one_shot" });
+  expect(store.sessionInfo()?.mode).toBe(null);
+  await store.sendPrompt();
+  expect(requests[0]).toEqual({
+    profile: "one_shot",
+    prompt: '{"ok":true}',
+    outputSchema: { type: "object" },
+    deadlineMs: 30_000,
+  });
+  await store.closeSession();
+
+  store.profile.set("agentic");
+  store.policyChoice.set("allowAll");
+  await store.openSession();
+  expect(contracts[1]).toEqual({ profile: "agentic", permissionMode: "allowAll" });
+  expect(store.sessionInfo()?.mode).toBe("allowAll");
+  await store.closeSession();
   store.dispose();
 });

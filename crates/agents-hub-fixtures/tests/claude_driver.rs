@@ -13,7 +13,7 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
 use agents_hub::{
-    Capabilities, DenyAll, Destination, Driver, DriverId, FrameSink, PureReasoning, Refusal,
+    Capabilities, Destination, Driver, DriverId, FrameSink, PermissionMode, PureReasoning, Refusal,
     Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport,
     TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
@@ -121,8 +121,8 @@ impl Fixture {
                 runtime,
                 registry,
                 SessionOptions {
-                    policy: DenyAll::policy(),
-                    cwd: dir.clone(),
+                    permission_mode: PermissionMode::DenyAll,
+                    ..SessionOptions::new(dir.clone())
                 },
             )
             .await
@@ -480,7 +480,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
         Refusal::Unsupported
     );
     // The refusal did not disturb the supervised session.
-    let outcome = session
+    let one_shot = session
         .turn(
             TurnRequest::OneShot(agents_hub::OneShotTask {
                 prompt: "still alive".to_owned(),
@@ -490,7 +490,17 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             &recorder,
         )
         .await
-        .expect("one-shot turn");
+        .expect_err("one-shot is unsupported on claude");
+    assert_eq!(one_shot.code, Refusal::Unsupported);
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "still alive".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("agentic turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     session.close().await.expect("close");
 
@@ -501,8 +511,8 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
                 &missing_handle,
                 &registry,
                 SessionOptions {
-                    policy: DenyAll::policy(),
-                    cwd: fixture.home.clone(),
+                    permission_mode: PermissionMode::DenyAll,
+                    ..SessionOptions::new(fixture.home.clone())
                 },
             )
             .await
@@ -522,8 +532,8 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
                 &runtime,
                 &registry,
                 SessionOptions {
-                    policy: DenyAll::policy(),
-                    cwd: fixture.home.clone(),
+                    permission_mode: PermissionMode::DenyAll,
+                    ..SessionOptions::new(fixture.home.clone())
                 },
             )
             .await

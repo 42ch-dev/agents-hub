@@ -1,9 +1,8 @@
 import { AgentsHub } from "agents-hub";
-import type { FrameView, PermissionDecisionView, PermissionRequestView, ProbeView, ReclaimProofView, RuntimeView, TurnOutcomeView } from "agents-hub";
+import type { ContractView, FrameView, PermissionMode, ProbeView, ReclaimProofView, RuntimeView, TurnOutcomeView } from "agents-hub";
 
-export type Policy = (request: PermissionRequestView) => PermissionDecisionView;
-export const denyAll: Policy = () => ({ allow: false });
-export const allowOnce: Policy = () => ({ allow: true });
+export const denyAll: PermissionMode = "denyAll";
+export const allowAll: PermissionMode = "allowAll";
 
 export async function openForemanHub() {
   const hub = await AgentsHub.open();
@@ -14,12 +13,14 @@ export async function openForemanHub() {
 export async function runForemanTurn(
   hub: AgentsHub,
   runtime: RuntimeView,
-  policy?: Policy,
+  mode?: PermissionMode,
   prompt = '{"frames":2}',
   onFrame: (frame: FrameView) => void = () => {},
 ): Promise<{ probe: ProbeView; outcome: TurnOutcomeView; proof: ReclaimProofView }> {
   const probe = await hub.probe(runtime);
-  const session = await hub.openSession(runtime, policy ? { profile: "agentic", policy } : { profile: "agentic" });
+  const contract: ContractView = { profile: "agentic" };
+  if (mode) contract.permissionMode = mode;
+  const session = await hub.openSession(runtime, contract);
   let outcome: TurnOutcomeView;
   try {
     outcome = await session.turn({ profile: "agentic", prompt }, onFrame);
