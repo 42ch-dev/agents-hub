@@ -718,14 +718,16 @@ mod tests {
             .trim()
             .parse::<u32>()
             .expect("numeric child pid");
-        let alive = std::process::Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &child.to_string()])
-            .output()
-            .map(|output| {
-                let stat = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                output.status.success() && !stat.is_empty() && !stat.starts_with('Z')
-            })
-            .unwrap_or(false);
+        let alive = match observe_descendant_alive(child) {
+            Ok(alive) => alive,
+            Err(detail) => {
+                let _ = rustix::process::kill_process(
+                    rustix::process::Pid::from_raw(child as i32).expect("valid child pid"),
+                    rustix::process::Signal::KILL,
+                );
+                panic!("{detail}");
+            }
+        };
         if alive {
             let _ = rustix::process::kill_process(
                 rustix::process::Pid::from_raw(child as i32).expect("valid child pid"),
@@ -744,6 +746,45 @@ mod tests {
             }
             ShellAnswer::Clean(probe) => panic!("observation failure must not succeed: {probe:?}"),
         }
+    }
+
+    fn observe_descendant_alive(pid: u32) -> Result<bool, String> {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .map_err(|error| format!("failed to invoke /bin/ps for descendant {pid}: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() {
+            let stat = stdout.trim();
+            if stat.is_empty() {
+                return Err(format!(
+                    "/bin/ps reported success without state for descendant {pid}"
+                ));
+            }
+            return Ok(!stat.starts_with('Z'));
+        }
+        let no_such_process = matches!(
+            rustix::process::test_kill_process(
+                rustix::process::Pid::from_raw(pid as i32).expect("valid child pid")
+            ),
+            Err(rustix::io::Errno::SRCH)
+        );
+        if no_such_process {
+            return Ok(false);
+        }
+        Err(format!(
+            "failed to observe descendant {pid} via /bin/ps: status={} stdout={:?} stderr={:?}",
+            output.status, stdout, stderr
+        ))
+    }
+
+    #[test]
+    fn observe_descendant_alive_requires_ps_and_distinguishes_live_and_missing_pids() {
+        assert!(
+            observe_descendant_alive(std::process::id()).expect("/bin/ps must observe current test process")
+        );
+        assert!(!observe_descendant_alive(999_999).expect("/bin/ps must classify missing pid as absent"));
     }
 
     #[test]

@@ -132,7 +132,7 @@ done
 CLEAN_PATH="$HOME_DIR/.local/bin:$HOME_DIR/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 PATH_POLICY="fixed private/system dirs only; caller PATH is not inherited"
 if [[ $MODE == container ]]; then
-  PATH_POLICY="fixed private/system dirs plus explicit Nix store/profile bin dirs; arbitrary caller PATH is not inherited"
+  PATH_POLICY="fixed private/system dirs plus canonicalized trusted Nix store/profile bin dirs; arbitrary caller PATH is not inherited"
   path_has_dir() {
     case ":$CLEAN_PATH:" in
       *":$1:"*) return 0 ;;
@@ -144,32 +144,60 @@ if [[ $MODE == container ]]; then
       CLEAN_PATH="$CLEAN_PATH:$1"
     fi
   }
-  is_safe_nix_profile_root() {
-    local root=$1
-    [[ $root =~ ^/nix/(store/[0-9a-z]{32}-[A-Za-z0-9._+-]+|var/nix/profiles/[A-Za-z0-9._+/-]+)$ ]] || return 1
-    [[ $root != *//* && /$root/ != *"/../"* && /$root/ != *"/./"* ]]
-  }
-  is_nix_bin_dir() {
+  is_nix_bin_candidate() {
     local dir=$1
     [[ $dir != *//* && /$dir/ != *"/../"* && /$dir/ != *"/./"* ]] || return 1
     [[ $dir =~ ^/nix/store/[0-9a-z]{32}-[A-Za-z0-9._+-]+/bin$ ]] && return 0
-    [[ $dir =~ ^/nix/var/nix/profiles/[A-Za-z0-9._+/-]+/bin$ ]] && return 0
+    [[ $dir =~ ^/nix/var/nix/profiles/[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*/bin$ ]] && return 0
     [[ $dir == /run/current-system/sw/bin ]]
+  }
+  nix_root_owned_immutable() {
+    local path=$1 owner perms
+    if owner=$(stat -c '%u' -- "$path" 2>/dev/null); then
+      perms=$(stat -c '%A' -- "$path" 2>/dev/null) || return 1
+    else
+      owner=$(stat -f '%u' "$path" 2>/dev/null) || return 1
+      perms=$(stat -f '%Sp' "$path" 2>/dev/null) || return 1
+    fi
+    [[ $owner == 0 ]] || return 1
+    [[ ${perms:5:1} != w && ${perms:8:1} != w ]]
+  }
+  is_trusted_canonical_nix_bin() {
+    local dir=$1
+    [[ $dir != *//* && /$dir/ != *"/../"* && /$dir/ != *"/./"* ]] || return 1
+    if [[ $dir =~ ^/nix/store/[0-9a-z]{32}-[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*/bin$ ]]; then
+      return 0
+    fi
+    if [[ $dir =~ ^/nix/var/nix/profiles/[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*/bin$ ]] ||
+      [[ $dir == /run/current-system/sw/bin ]]; then
+      nix_root_owned_immutable "$dir"
+      return $?
+    fi
+    return 1
+  }
+  canonical_trusted_nix_bin() {
+    local candidate=$1 resolved
+    is_nix_bin_candidate "$candidate" || return 1
+    resolved=$(realpath -- "$candidate" 2>/dev/null) || return 1
+    [[ -d $resolved ]] || return 1
+    is_trusted_canonical_nix_bin "$resolved" || return 1
+    printf '%s\n' "$resolved"
+  }
+  add_nix_candidate() {
+    local candidate=$1 resolved
+    resolved=$(canonical_trusted_nix_bin "$candidate") || return 0
+    append_path_dir "$resolved"
   }
   if [[ -n ${NIX_PROFILES:-} ]]; then
     read -r -a nix_profile_roots <<< "$NIX_PROFILES"
     for root in "${nix_profile_roots[@]}"; do
-      if is_safe_nix_profile_root "$root"; then
-        append_path_dir "$root/bin"
-      fi
+      add_nix_candidate "$root/bin"
     done
   fi
   if [[ -n ${PATH:-} ]]; then
     IFS=: read -r -a inherited_dirs <<< "$PATH"
     for dir in "${inherited_dirs[@]}"; do
-      if is_nix_bin_dir "$dir"; then
-        append_path_dir "$dir"
-      fi
+      add_nix_candidate "$dir"
     done
   fi
 fi
