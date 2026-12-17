@@ -1612,10 +1612,7 @@ impl AgentsHub {
                     let entry = manifest
                         .normalize(&command)
                         .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::Unsupported)))?;
-                    let transport = entry
-                        .transport
-                        .clone()
-                        .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::Unsupported)))?;
+                    let transport = entry.transport.clone();
                     let token = handle.as_str().to_owned();
                     backend.register(token.clone(), transport);
                     if handles.insert(token.clone()) {
@@ -1628,7 +1625,6 @@ impl AgentsHub {
                 Discovered::NotInstalled => view.not_installed.push(command),
                 Discovered::ProbeFailed(_) => view.probe_failed.push(command),
                 Discovered::UntrustedFile(_) => view.untrusted.push(command),
-                Discovered::Detected => view.detected.push(command),
             }
         }
         for entry in &manifest.entries {
@@ -1638,7 +1634,7 @@ impl AgentsHub {
                 .unwrap_or(Discovered::NotInstalled);
             view.adaptations.push(classify(
                 &entry.id,
-                entry.transport.as_ref(),
+                Some(&entry.transport),
                 &discovered,
                 &backend,
             ));
@@ -2761,7 +2757,7 @@ mod tests {
             .entries
             .iter()
             .find(|entry| entry.id == id)
-            .and_then(|entry| entry.transport.clone())
+            .map(|entry| entry.transport.clone())
             .unwrap_or_else(|| panic!("{id} manifest transport"))
     }
 
@@ -2864,7 +2860,7 @@ mod tests {
             .iter()
             .find(|entry| entry.id == "omp")
             .expect("omp manifest entry");
-        let transport = entry.transport.clone().expect("omp transport");
+        let transport = entry.transport.clone();
         let driver = agents_hub::OmpRpcDriver::new();
         assert_eq!(transport, driver.transport());
         let backend = backend().expect("backend");
@@ -2944,13 +2940,13 @@ mod tests {
         let acp_entries: Vec<_> = manifest
             .entries
             .iter()
-            .filter(|entry| matches!(entry.transport, Some(Transport::Acp { .. })))
+            .filter(|entry| matches!(&entry.transport, Transport::Acp { .. }))
             .collect();
         assert!(!acp_entries.is_empty(), "manifest has no ACP entries");
         let backend = backend().expect("backend");
         let mut resolved = 0;
         for entry in &acp_entries {
-            let transport = entry.transport.as_ref().expect("acp transport");
+            let transport = &entry.transport;
             assert_eq!(
                 backend
                     .driver(transport)
@@ -2998,7 +2994,7 @@ mod tests {
             .iter()
             .find(|entry| entry.id == "pi")
             .expect("pi manifest entry");
-        let transport = entry.transport.clone().expect("pi transport");
+        let transport = entry.transport.clone();
         let backend = backend().expect("backend");
         let error = backend
             .driver(&transport)
@@ -3060,9 +3056,8 @@ mod tests {
             }));
         };
         for entry in &manifest.entries {
-            if let Some(transport) = &entry.transport
-                && backend.driver(transport).is_err()
-            {
+            let transport = &entry.transport;
+            if backend.driver(transport).is_err() {
                 add(transport.clone());
             }
         }
@@ -3106,7 +3101,7 @@ mod tests {
         // Row 1: probe failed payload is never forwarded.
         check(
             "opencode",
-            entry("opencode").transport.as_ref(),
+            Some(&entry("opencode").transport),
             &Discovered::ProbeFailed(leak.to_owned()),
             &backend,
             ("probe_failed", "discovery_probe_failed"),
@@ -3114,49 +3109,23 @@ mod tests {
         // Row 2: untrusted file payload is never forwarded.
         check(
             "kimi",
-            entry("kimi").transport.as_ref(),
+            Some(&entry("kimi").transport),
             &Discovered::UntrustedFile(leak.to_owned()),
             &backend,
             ("probe_failed", "untrusted_file"),
-        );
-        // Row 3: model server entry without a transport.
-        check(
-            "ollama",
-            entry("ollama").transport.as_ref(),
-            &Discovered::Detected,
-            &backend,
-            ("model_server", "model_server"),
-        );
-        // Row 4: detection-only entries without a transport.
-        for id in ["crush", "dsh-tui"] {
-            check(
-                id,
-                entry(id).transport.as_ref(),
-                &Discovered::Detected,
-                &backend,
-                ("detection_only", "no_headless_transport"),
-            );
-        }
-        // Row 5: any other transport-less entry.
-        check(
-            "vela",
-            entry("vela").transport.as_ref(),
-            &Discovered::Detected,
-            &backend,
-            ("unadapted", "no_headless_transport"),
         );
         // Row 6: missing driver wins over every verdict.
         let empty = Backend::new();
         check(
             "pi",
-            entry("pi").transport.as_ref(),
+            Some(&entry("pi").transport),
             &verified(),
             &empty,
             ("unadapted", "driver_not_registered"),
         );
         check(
             "pi",
-            entry("pi").transport.as_ref(),
+            Some(&entry("pi").transport),
             &Discovered::NotInstalled,
             &empty,
             ("unadapted", "driver_not_registered"),
@@ -3165,7 +3134,7 @@ mod tests {
         for id in ["opencode", "claude"] {
             check(
                 id,
-                entry(id).transport.as_ref(),
+                Some(&entry(id).transport),
                 &Discovered::NotInstalled,
                 &backend,
                 ("unadapted", "not_installed"),
@@ -3196,7 +3165,7 @@ mod tests {
         for id in ["opencode", "kimi", "agy", "dsh", "omp", "pi", "claude"] {
             check(
                 id,
-                entry(id).transport.as_ref(),
+                Some(&entry(id).transport),
                 &verified(),
                 &backend,
                 ("partial", "js_permission_callbacks_unsupported"),
@@ -3237,7 +3206,7 @@ mod tests {
             assert!(candidates.len() > 1, "claude must probe at least one alias");
             let verdicts = collapse_verdicts(&manifest, &candidates);
             let discovered = verdicts.get(&entry.id).expect("claude verdict");
-            let view = classify(&entry.id, entry.transport.as_ref(), discovered, &backend);
+            let view = classify(&entry.id, Some(&entry.transport), discovered, &backend);
             assert_eq!(
                 (view.status.as_str(), view.reason.as_str()),
                 ("partial", "js_permission_callbacks_unsupported"),
@@ -3276,14 +3245,11 @@ mod tests {
             let discovered = match entry.id.as_str() {
                 "opencode" => Discovered::ProbeFailed(leak.clone()),
                 "kimi" => Discovered::UntrustedFile(leak.clone()),
-                _ if entry.transport.is_some() => {
-                    Discovered::Verified(agents_hub::RuntimeHandle::mint())
-                }
-                _ => Discovered::Detected,
+                _ => Discovered::Verified(agents_hub::RuntimeHandle::mint()),
             };
             adaptations.push(classify(
                 &entry.id,
-                entry.transport.as_ref(),
+                Some(&entry.transport),
                 &discovered,
                 &backend,
             ));
