@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use agents_hub_core::supervise::{Cleanup, TreeExit};
 use agents_hub_core::{
-    DenyAll, FrameSink, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    DenyAll, FrameSink, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
     SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use agents_hub_loopback::{
@@ -21,6 +21,7 @@ use agents_hub_loopback::{
 use agents_hub_native::{DshApi, DshDriver, DshModelConfig};
 use serde_json::Value;
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::{Instant, timeout};
 
@@ -123,6 +124,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
 struct DshRuntime {
     registry: RuntimeRegistry,
     handle: RuntimeHandle,
+    program: PathBuf,
     version: String,
 }
 
@@ -168,9 +170,57 @@ impl DshRuntime {
         Some(Self {
             registry,
             handle,
+            program,
             version,
         })
     }
+}
+
+async fn confirms_missing_provider_adapter(runtime: &DshRuntime, attempt_dir: &Path) -> bool {
+    let mut child = Command::new(&runtime.program)
+        .args(["--profile", "sdk"])
+        .env_clear()
+        .env("HOME", attempt_dir)
+        .env("DSH_HOME", attempt_dir)
+        .env("PATH", safe_path())
+        .env("TMPDIR", attempt_dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("probe DSH provider adapter");
+    let mut stdin = child.stdin.take().expect("probe stdin");
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"cwd": "/tmp", "provider": "loopback", "model": "loopback-model"}
+    });
+    if stdin.write_all(format!("{request}\n").as_bytes()).await.is_err() {
+        return false;
+    }
+    drop(stdin);
+    let Ok(Ok(output)) = timeout(Duration::from_secs(5), child.wait_with_output()).await else {
+        return false;
+    };
+    let Ok(response) = serde_json::from_slice::<Value>(&output.stdout) else {
+        return false;
+    };
+    response["error"]["code"] == -32603
+        && response["error"]["message"] == "no adapter registered for provider \"loopback\""
+}
+
+fn attempt_directory(dir: &Path) -> PathBuf {
+    fs::read_dir(dir)
+        .expect("run directory")
+        .map(|entry| entry.expect("attempt entry").path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".dsh-attempt-"))
+        })
+        .expect("private attempt directory")
 }
 
 fn assert_clean_proof(proof: &agents_hub_core::supervise::ReclaimProof) {
@@ -269,11 +319,11 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
     .await
     {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(error))
-            if error.code == Refusal::ProtocolError
-                || error.code == Refusal::CapabilityUnproven
-                || error.code == Refusal::Timeout =>
+        Ok(Err(_))
+            if server.requests().get().len() == before
+                && confirms_missing_provider_adapter(&runtime, &attempt_directory(&dir)).await =>
         {
+            private_home_assertions(&dir).await;
             let proof = session
                 .close()
                 .await
@@ -282,7 +332,7 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
             server.shutdown().await;
             let _ = fs::remove_dir_all(&dir);
             eprintln!(
-                "UNSUPPORTED_RUNTIME: dsh {} does not support the reviewed loopback provider seam ({error:?}); profile was generated but no provider turn was accepted",
+                "UNSUPPORTED_RUNTIME: dsh {} rejected initialize with -32603 no adapter registered for provider \"loopback\"; generated profile verified, zero provider requests, no turn accepted",
                 runtime.version
             );
             return;

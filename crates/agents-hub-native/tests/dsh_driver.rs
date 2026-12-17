@@ -250,7 +250,7 @@ fn loopback_driver(base_url: &str) -> DshDriver {
 }
 
 #[tokio::test]
-async fn invalid_loopback_configuration_refuses_before_creating_an_attempt() {
+async fn invalid_loopback_configuration_is_rejected_by_the_constructor() {
     let error = DshDriver::with_model_config(DshModelConfig {
         provider: "loopback".to_owned(),
         model: "loopback-model".to_owned(),

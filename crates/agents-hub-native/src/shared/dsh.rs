@@ -260,9 +260,20 @@ fn validate_loopback_config(config: &DshModelConfig) -> Result<(), Refused> {
     Ok(())
 }
 
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
 fn write_loopback_profile(attempt_dir: &Path, config: &DshModelConfig) -> Result<(), Refused> {
     let profile_dir = attempt_dir.join("profiles/sdk");
-    std::fs::create_dir_all(&profile_dir).map_err(|_| {
+    create_private_dir(&profile_dir).map_err(|_| {
         refused(
             Refusal::InvalidInput,
             "cannot create private DSH SDK profile directory",
@@ -296,36 +307,32 @@ fn write_loopback_profile(attempt_dir: &Path, config: &DshModelConfig) -> Result
     let contents =
         serde_json::to_vec_pretty(&patch).map_err(|error| sdk_error(DshError::Json(error)))?;
     let path = profile_dir.join("cordis.patch.yml");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|_| {
-            refused(
-                Refusal::InvalidInput,
-                "cannot create private DSH SDK profile",
-            )
-        })?;
-    file.write_all(&contents)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|_| {
+        refused(
+            Refusal::InvalidInput,
+            "cannot create private DSH SDK profile",
+        )
+    })?;
+    let write_result = file
+        .write_all(&contents)
         .and_then(|()| file.flush())
         .map_err(|_| {
             refused(
                 Refusal::InvalidInput,
                 "cannot write private DSH SDK profile",
             )
-        })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| {
-                refused(
-                    Refusal::InvalidInput,
-                    "cannot secure private DSH SDK profile",
-                )
-            })?;
+        });
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&path);
     }
+    write_result?;
     Ok(())
 }
 
@@ -658,10 +665,16 @@ impl Drop for Client {
 fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
     match response.outcome {
         deepseek_harness_sdk::JsonRpcResponseOutcome::Success { result } => Ok(result),
-        deepseek_harness_sdk::JsonRpcResponseOutcome::Error { error: _ } => Err(refused(
-            Refusal::ProtocolError,
-            "DSH protocol request failed",
-        )),
+        deepseek_harness_sdk::JsonRpcResponseOutcome::Error { error } => {
+            let message = if error.code == Some(-32603)
+                && error.message == "no adapter registered for provider \"loopback\""
+            {
+                "DSH runtime has no adapter registered for the loopback provider"
+            } else {
+                "DSH protocol request failed"
+            };
+            Err(refused(Refusal::ProtocolError, message))
+        }
     }
 }
 
@@ -695,7 +708,7 @@ async fn spawn_connected(
     model_config: &ModelConfig,
 ) -> Result<Connected, Refused> {
     let attempt_dir = cwd.join(format!(".dsh-attempt-{attempt_id}"));
-    std::fs::create_dir_all(&attempt_dir)
+    create_private_dir(&attempt_dir)
         .map_err(|_| refused(Refusal::InvalidInput, "cannot create DSH attempt directory"))?;
     if let ModelConfig::Loopback(config) = model_config {
         write_loopback_profile(&attempt_dir, config)?;
@@ -1478,6 +1491,16 @@ mod tests {
                     & 0o777,
                 0o600
             );
+            for directory in [dir.path().join("profiles"), dir.path().join("profiles/sdk")] {
+                assert_eq!(
+                    std::fs::metadata(directory)
+                        .expect("profile directory metadata")
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+            }
         }
     }
     #[cfg(all(unix, feature = "fixture"))]
