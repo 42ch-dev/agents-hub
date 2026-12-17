@@ -1003,6 +1003,43 @@ mod tests {
         assert!(request.budget.kill_grace > Duration::ZERO);
     }
 
+    #[test]
+    fn unclean_reclaim_proof_is_structured_reclaim_unverified() {
+        let proof = ReclaimProof {
+            pgid: None,
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "cleanup failed".to_owned(),
+            },
+        };
+        let deadlines = Deadlines::new();
+        let refusal =
+            deadlines.cleanup_error(refused(Refusal::ProtocolError, "peer refused"), &proof);
+        assert_eq!(refusal.code, Refusal::ReclaimUnverified);
+        assert!(
+            refusal.message.contains("peer refused") && refusal.message.contains("reclaim="),
+            "unexpected message: {}",
+            refusal.message
+        );
+
+        let now = Instant::now();
+        let mut expired = Deadlines::new();
+        expired.started = now
+            .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
+            .expect("past instant");
+        let refusal = expired.cleanup_error(refused(Refusal::Timeout, "handshake timed out"), &proof);
+        assert_eq!(refusal.code, Refusal::Timeout);
+        assert!(
+            refusal.message.contains("TIMEOUT:shutdown")
+                && refusal.message.contains("reclaim not verified"),
+            "unexpected message: {}",
+            refusal.message
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn expired_handshake_cleanup_succeeds_and_reports_shutdown_overrun() {

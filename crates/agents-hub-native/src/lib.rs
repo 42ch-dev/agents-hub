@@ -27,7 +27,7 @@ pub use providers::claude::{ClaudeDriver, ClaudeSession};
 #[cfg(all(feature = "dsh", feature = "fixture"))]
 pub use providers::dsh::DshTimeouts;
 #[cfg(feature = "dsh")]
-pub use providers::dsh::{DshDriver, DshSession};
+pub use providers::dsh::{DshApi, DshDriver, DshModelConfig, DshSession};
 #[cfg(all(feature = "dsh", feature = "fixture"))]
 #[doc(hidden)]
 pub use crate::drivers::dsh::monotonic_ns as dsh_monotonic_ns;
