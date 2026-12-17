@@ -304,9 +304,8 @@ fn assert_child_environment() {
 }
 
 fn manifest_args(peer: &str) -> Result<Vec<String>, String> {
-    let manifest: Value =
-        serde_json::from_str(include_str!("../../agents-hub/harnesses.json"))
-            .map_err(|_| "invalid audited manifest".to_owned())?;
+    let manifest: Value = serde_json::from_str(include_str!("../../agents-hub/harnesses.json"))
+        .map_err(|_| "invalid audited manifest".to_owned())?;
     let entry = manifest["entries"]
         .as_array()
         .and_then(|entries| entries.iter().find(|entry| entry["id"] == peer))
@@ -358,8 +357,7 @@ async fn open_session(
     base_url: &str,
 ) -> Result<Box<dyn Session>, AcpOpenError> {
     use AcpOpenError::{Refused as OpenRefused, Setup, Timeout as OpenTimeout};
-    let program = find_program(peer)
-        .ok_or_else(|| Setup("SKIPPED_NO_RUNTIME".to_owned()))?;
+    let program = find_program(peer).ok_or_else(|| Setup("SKIPPED_NO_RUNTIME".to_owned()))?;
     let args = manifest_args(peer).map_err(Setup)?;
     home.configure(peer, base_url)
         .map_err(|_| Setup("private peer config failed".to_owned()))?;
@@ -499,7 +497,9 @@ async fn run_peer_child(peer: &str) {
         // evidence) classify as UNSUPPORTED_RUNTIME; any opened session whose
         // turn stops unexpectedly, refuses, or times out fails after its clean
         // close/reclaim proof is verified above.
-        panic!("ACP peer {peer} failed after {requests} loopback requests: {detail}; proof={proof:?}");
+        panic!(
+            "ACP peer {peer} failed after {requests} loopback requests: {detail}; proof={proof:?}"
+        );
     }
     let proof = match close_result {
         Ok(proof) => {
@@ -532,7 +532,8 @@ async fn run_peer_child(peer: &str) {
         action: FaultAction::NeverRespond,
     });
     let cancel_home = PrivateHome::from_environment();
-    let session: Arc<dyn Session> = match open_session(&cancel_home, peer, &server.base_url()).await {
+    let session: Arc<dyn Session> = match open_session(&cancel_home, peer, &server.base_url()).await
+    {
         Ok(session) => Arc::from(session),
         Err(error) => {
             server.shutdown().await;
@@ -555,9 +556,12 @@ async fn run_peer_child(peer: &str) {
         })
     };
     let cancel_work: Result<(u128, TurnOutcome), String> = async {
-        timeout(Duration::from_secs(15), server.wait_for_requests(before + 1))
-            .await
-            .map_err(|_| "loopback request did not arrive before cancel".to_owned())?;
+        timeout(
+            Duration::from_secs(15),
+            server.wait_for_requests(before + 1),
+        )
+        .await
+        .map_err(|_| "loopback request did not arrive before cancel".to_owned())?;
         let started = Instant::now();
         timeout(Duration::from_secs(10), session.cancel())
             .await

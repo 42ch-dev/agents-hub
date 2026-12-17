@@ -11,6 +11,15 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::ChildStdout;
 
+use crate::supervise::{
+    AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest, SpawnSpec,
+    StdioMode, Supervisor, TreeStdio,
+};
+use crate::{
+    Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest,
+};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
@@ -21,15 +30,6 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
     on_receive_request,
-};
-use crate::supervise::{
-    AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest, SpawnSpec,
-    StdioMode, Supervisor, TreeStdio,
-};
-use crate::{
-    Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
@@ -282,14 +282,14 @@ impl AsyncRead for FirstByteReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if let Some(startup) = self.startup.as_mut() {
-            if startup.as_mut().poll(cx).is_ready() {
-                self.trace.mark_startup_timeout();
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "ACP first byte exceeded startup bound",
-                )));
-            }
+        if let Some(startup) = self.startup.as_mut()
+            && startup.as_mut().poll(cx).is_ready()
+        {
+            self.trace.mark_startup_timeout();
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "ACP first byte exceeded startup bound",
+            )));
         }
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
@@ -297,11 +297,11 @@ impl AsyncRead for FirstByteReader {
             self.startup = None;
             self.trace.startup_timed_out.store(false, Ordering::SeqCst);
         }
-        if let Poll::Ready(Ok(())) = &poll {
-            if buf.filled().len() > before {
-                self.trace.mark_first_byte();
-                self.startup = None;
-            }
+        if let Poll::Ready(Ok(())) = &poll
+            && buf.filled().len() > before
+        {
+            self.trace.mark_first_byte();
+            self.startup = None;
         }
         poll
     }
@@ -763,30 +763,28 @@ impl Driver for AcpDriver {
             let _ = result;
         });
         let mut handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
-        if let Err(refusal) = &mut handshake {
-            if let crate::supervise::LeaderState::Exited(status) = tree.leader() {
-                if !status.success() {
-                    *refusal = refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
-                } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out() {
-                    *refusal = refused(
-                        Refusal::ProtocolError,
-                        "ACP process closed before handshake completed",
-                    );
-                }
+        if let Err(refusal) = &mut handshake
+            && let crate::supervise::LeaderState::Exited(status) = tree.leader()
+        {
+            if !status.success() {
+                *refusal = refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
+            } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out() {
+                *refusal = refused(
+                    Refusal::ProtocolError,
+                    "ACP process closed before handshake completed",
+                );
             }
         }
         join.abort();
         let proof = tree.reclaim(deadlines.shutdown_request()).await;
         let handshake = match handshake {
             Ok(value) => {
-                if !matches!(
-                    proof.cleanup,
-                    crate::supervise::Cleanup::Done { .. }
-                ) || !matches!(
-                    proof.tree_exit,
-                    crate::supervise::TreeExit::Gone
-                        | crate::supervise::TreeExit::ZombiesOnly
-                ) {
+                if !matches!(proof.cleanup, crate::supervise::Cleanup::Done { .. })
+                    || !matches!(
+                        proof.tree_exit,
+                        crate::supervise::TreeExit::Gone | crate::supervise::TreeExit::ZombiesOnly
+                    )
+                {
                     Err(deadlines.cleanup_error(
                         refused(
                             Refusal::DescendantsAlive,
@@ -969,9 +967,7 @@ impl Session for AcpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::supervise::{
-        AbortObservation, Cleanup, LeaderExit, ReclaimReason, TreeExit,
-    };
+    use crate::supervise::{AbortObservation, Cleanup, LeaderExit, ReclaimReason, TreeExit};
 
     #[test]
     fn handshake_latency_excludes_pre_connect_spawn_window() {
@@ -1030,7 +1026,8 @@ mod tests {
         expired.started = now
             .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
             .expect("past instant");
-        let refusal = expired.cleanup_error(refused(Refusal::Timeout, "handshake timed out"), &proof);
+        let refusal =
+            expired.cleanup_error(refused(Refusal::Timeout, "handshake timed out"), &proof);
         assert_eq!(refusal.code, Refusal::Timeout);
         assert!(
             refusal.message.contains("TIMEOUT:shutdown")
@@ -1104,7 +1101,9 @@ mod tests {
         assert_eq!(refusal.code, Refusal::DescendantsAlive);
         assert_ne!(refusal.code, Refusal::ProbeFailed);
         assert!(
-            refusal.message.contains("ACP process exited unsuccessfully"),
+            refusal
+                .message
+                .contains("ACP process exited unsuccessfully"),
             "primary message lost: {}",
             refusal.message
         );

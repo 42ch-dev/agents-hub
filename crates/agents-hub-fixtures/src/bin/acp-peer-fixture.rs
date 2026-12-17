@@ -113,7 +113,7 @@ fn ignore_sigterm() {
     const SIGTERM: i32 = 15;
     // SIG_IGN is the integer value 1 cast to a signal handler pointer.
     unsafe {
-        signal(SIGTERM, 1usize as *const u8);
+        signal(SIGTERM, std::ptr::dangling::<u8>());
     }
 }
 
@@ -249,10 +249,9 @@ fn handle_prompt(
                 .stdout(ProcStdio::null())
                 .stderr(ProcStdio::null())
                 .spawn()
+                && let Some(path) = &state.pid_file
             {
-                if let Some(path) = &state.pid_file {
-                    record_line(path, &format!("child={}", child.id()));
-                }
+                record_line(path, &format!("child={}", child.id()));
             }
             send_text(&cx, &session_id, echo_text(0, 8))?;
             responder.respond(PromptResponse::new(StopReason::EndTurn))?;
@@ -382,12 +381,10 @@ async fn run() -> Result<()> {
                 if let Plan::Hang {
                     ignore_cancel: false,
                 } = cancel_state.plan
-                {
-                    if let Some(responder) =
+                    && let Some(responder) =
                         cancel_state.pending.lock().expect("pending lock").take()
-                    {
-                        let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
-                    }
+                {
+                    let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
                 }
                 Ok(())
             },

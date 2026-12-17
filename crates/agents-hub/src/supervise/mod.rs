@@ -317,16 +317,16 @@ mod tests {
         let pid_path = dir.path().join("child.pid");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
-            if let Ok(text) = fs::read_to_string(&pid_path) {
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    let output = std::process::Command::new("/bin/ps")
-                        .args(["-o", "comm=", "-p", &pid.to_string()])
-                        .output();
-                    if let Ok(output) = output {
-                        let comm = String::from_utf8_lossy(&output.stdout);
-                        if comm_basename(comm.trim()) == comm_basename(expected) {
-                            return Ok(());
-                        }
+            if let Ok(text) = fs::read_to_string(&pid_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                let output = std::process::Command::new("/bin/ps")
+                    .args(["-o", "comm=", "-p", &pid.to_string()])
+                    .output();
+                if let Ok(output) = output {
+                    let comm = String::from_utf8_lossy(&output.stdout);
+                    if comm_basename(comm.trim()) == comm_basename(expected) {
+                        return Ok(());
                     }
                 }
             }
@@ -377,14 +377,17 @@ mod tests {
             if tree.leader.try_wait().unwrap().is_some() {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "leader did not exit");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "leader did not exit"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tree.leader_reaped = true;
-        if let Some(expected) = expected_survivor_comm {
-            if let Err(detail) = wait_for_child_comm(&dir, expected, tree.id().pgid).await {
-                panic!("{detail}");
-            }
+        if let Some(expected) = expected_survivor_comm
+            && let Err(detail) = wait_for_child_comm(&dir, expected, tree.id().pgid).await
+        {
+            panic!("{detail}");
         }
         tree.reclaim(ReclaimRequest {
             reason: ReclaimReason::Shutdown,
@@ -437,9 +440,7 @@ mod tests {
 
     #[tokio::test]
     async fn observation_failure_does_not_skip_group_reclaim_ladder() {
-        use rustix::process::{
-            Pid, Signal, WaitOptions, kill_process, waitpid,
-        };
+        use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("observer.sh");

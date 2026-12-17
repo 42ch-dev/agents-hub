@@ -1,4 +1,6 @@
 #![cfg(unix)]
+// Tests serialize fixture processes with a process-wide lock held across awaits.
+#![allow(clippy::await_holding_lock)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -653,18 +655,18 @@ impl AsyncRead for TimedFirstByte {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if let Some(startup) = self.startup.as_mut() {
-            if startup.as_mut().poll(cx).is_ready() {
-                *self
-                    .trace
-                    .first_byte_timed_out
-                    .lock()
-                    .expect("timeout flag") = true;
-                return Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "startup bound",
-                )));
-            }
+        if let Some(startup) = self.startup.as_mut()
+            && startup.as_mut().poll(cx).is_ready()
+        {
+            *self
+                .trace
+                .first_byte_timed_out
+                .lock()
+                .expect("timeout flag") = true;
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "startup bound",
+            )));
         }
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
@@ -887,7 +889,7 @@ async fn direct_probe_observed_in(
     };
     drop(result);
     let observed_pgid = Some(tree.id().pgid);
-    let observed_group = process_group(observed_pgid.expect("tree id")).ok();
+    let observed_group = process_group(tree.id().pgid).ok();
     let shutdown_started = Instant::now();
     let remaining = total_deadline.saturating_duration_since(Instant::now());
     let proof = tree
@@ -965,14 +967,12 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
             }
             let classification = match close {
                 Ok(proof)
-                    if matches!(
-                        proof.cleanup,
-                        agents_hub::supervise::Cleanup::Done { .. }
-                    ) && matches!(
-                        proof.tree_exit,
-                        agents_hub::supervise::TreeExit::Gone
-                            | agents_hub::supervise::TreeExit::ZombiesOnly
-                    ) =>
+                    if matches!(proof.cleanup, agents_hub::supervise::Cleanup::Done { .. })
+                        && matches!(
+                            proof.tree_exit,
+                            agents_hub::supervise::TreeExit::Gone
+                                | agents_hub::supervise::TreeExit::ZombiesOnly
+                        ) =>
                 {
                     "OK".to_owned()
                 }

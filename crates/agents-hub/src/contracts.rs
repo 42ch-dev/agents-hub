@@ -195,16 +195,23 @@ pub struct PermissionPolicyCall {
 
 impl PermissionPolicyCall {
     /// Creates an already answered permission call.
-    #[must_use]
     pub fn resolved(decision: PermissionDecision) -> Self {
-        Self { immediate: Some(decision), receiver: None }
+        Self {
+            immediate: Some(decision),
+            receiver: None,
+        }
     }
 
     /// Returns the sender for an asynchronously answered permission call.
-    #[must_use]
     pub fn channel() -> (tokio::sync::oneshot::Sender<PermissionDecision>, Self) {
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        (sender, Self { immediate: None, receiver: Some(receiver) })
+        (
+            sender,
+            Self {
+                immediate: None,
+                receiver: Some(receiver),
+            },
+        )
     }
 
     /// Waits for the decision without blocking either thread.
@@ -212,7 +219,10 @@ impl PermissionPolicyCall {
         if let Some(decision) = self.immediate {
             return decision;
         }
-        self.receiver.expect("permission receiver").await.unwrap_or(PermissionDecision::Deny)
+        self.receiver
+            .expect("permission receiver")
+            .await
+            .unwrap_or(PermissionDecision::Deny)
     }
 }
 
@@ -446,7 +456,9 @@ pub struct TurnOutcome {
 /// Destination for frames produced by one turn.
 pub trait FrameSink: Send + Sync {
     /// Returns this sink as a type-erased value when the implementation supports it.
-    fn as_any(&self) -> &dyn std::any::Any { &() }
+    fn as_any(&self) -> &dyn std::any::Any {
+        &()
+    }
 
     /// Delivers one frame, preserving its order relative to other frames.
     ///

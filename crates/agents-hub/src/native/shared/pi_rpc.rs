@@ -25,8 +25,8 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::{Notify, mpsc};
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::native::lifecycle::ensure_reclaimed;
@@ -143,7 +143,10 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     if matches!(transport, Transport::Rpc { protocol, .. } if protocol.as_str() == PROTOCOL) {
         Ok(())
     } else {
-        Err(refused(Refusal::Unsupported, "runtime transport is not pi-rpc"))
+        Err(refused(
+            Refusal::Unsupported,
+            "runtime transport is not pi-rpc",
+        ))
     }
 }
 
@@ -236,9 +239,8 @@ impl Driver for PiRpcDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
-        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
-            refused(Refusal::InvalidInput, "pi RPC working directory is missing")
-        })?;
+        let cwd = fs::canonicalize(&options.cwd)
+            .map_err(|_| refused(Refusal::InvalidInput, "pi RPC working directory is missing"))?;
         if !cwd.is_dir() {
             return Err(refused(
                 Refusal::InvalidInput,
@@ -842,10 +844,7 @@ impl PiRpcSession {
     async fn reclaim_after_failure(&self, error: &Refused) {
         let closed = self.closed.load(Ordering::Acquire);
         let cancelled = error.code == Refusal::Cancelled;
-        let abort = if cancelled
-            || self.cancel_requested.load(Ordering::Acquire)
-            || closed
-        {
+        let abort = if cancelled || self.cancel_requested.load(Ordering::Acquire) || closed {
             AbortObservation::Requested
         } else {
             AbortObservation::NotRequested
@@ -955,19 +954,15 @@ impl Session for PiRpcSession {
         let mut fields = Map::new();
         fields.insert("id".to_owned(), Value::String(id.clone()));
         fields.insert("type".to_owned(), Value::String("abort".to_owned()));
-        if let Err(error) = write_command(
-            &self.stdin,
-            &Value::Object(fields),
-            self.timeouts.command,
-        )
-        .await
+        if let Err(error) =
+            write_command(&self.stdin, &Value::Object(fields), self.timeouts.command).await
         {
             self.pending_abort.lock().await.retain(|value| value != &id);
             return Err(error);
         }
         let deadline = Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
-            if let Some(result) = self.cancel_complete.lock().await.clone() {
+            if let Some(result) = *self.cancel_complete.lock().await {
                 return result.map_err(Refused::from);
             }
             if !self.active.load(Ordering::Acquire) {

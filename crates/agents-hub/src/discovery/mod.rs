@@ -109,7 +109,10 @@ impl Discovery {
             let verdict = if entry.transport.is_none() {
                 if clean.is_empty() {
                     Discovered::ProbeFailed("all shell batches failed".to_owned())
-                } else if reported.get(&command).is_some_and(|paths| !paths.is_empty()) {
+                } else if reported
+                    .get(&command)
+                    .is_some_and(|paths| !paths.is_empty())
+                {
                     Discovered::Detected
                 } else {
                     Discovered::NotInstalled

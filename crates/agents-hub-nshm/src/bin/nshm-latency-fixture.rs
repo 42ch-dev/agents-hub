@@ -6,13 +6,21 @@ use std::time::Duration;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let frames: u64 = args.next().and_then(|value| value.parse().ok()).unwrap_or(20);
+    let frames: u64 = args
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(20);
     let hang = args.next().as_deref() == Some("hang");
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     let mut input = stdin.lock();
     let mut line = String::new();
-    if input.read_line(&mut line).ok().filter(|count| *count > 0).is_none() {
+    if input
+        .read_line(&mut line)
+        .ok()
+        .filter(|count| *count > 0)
+        .is_none()
+    {
         return;
     }
     if hang {

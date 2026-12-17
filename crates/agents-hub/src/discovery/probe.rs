@@ -542,24 +542,38 @@ mod tests {
     fn trusted_file_rejects_non_regular_non_executable_and_writable_files() {
         let temp = tempfile::tempdir().expect("temporary directory");
         let root = temp.path();
-        assert!(trusted_file(root, current_uid()).expect_err("directory").contains("not a regular file"));
+        assert!(
+            trusted_file(root, current_uid())
+                .expect_err("directory")
+                .contains("not a regular file")
+        );
 
         let executable = root.join("executable");
         fs::write(&executable, b"#!/bin/sh\nexit 0\n").expect("write executable");
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).expect("set mode");
-        assert!(trusted_file(&executable, current_uid()).expect_err("non-executable").contains("not executable"));
+        assert!(
+            trusted_file(&executable, current_uid())
+                .expect_err("non-executable")
+                .contains("not executable")
+        );
         for mode in [0o755, 0o775, 0o757] {
             fs::set_permissions(&executable, fs::Permissions::from_mode(mode)).expect("set mode");
             let result = trusted_file(&executable, current_uid());
             if mode == 0o755 {
                 assert!(result.is_ok(), "{result:?}");
                 if current_uid() != 0 {
-                    assert!(trusted_file(&executable, current_uid() + 1)
-                        .expect_err("wrong owner")
-                        .contains("foreign owner"));
+                    assert!(
+                        trusted_file(&executable, current_uid() + 1)
+                            .expect_err("wrong owner")
+                            .contains("foreign owner")
+                    );
                 }
             } else {
-                assert!(result.expect_err("writable file").contains("group or other writable"));
+                assert!(
+                    result
+                        .expect_err("writable file")
+                        .contains("group or other writable")
+                );
             }
         }
     }
@@ -567,8 +581,15 @@ mod tests {
     #[test]
     fn ownership_predicate_accepts_root_and_rejects_foreign_nonroot() {
         assert!(validate_owner(0, 1001).is_ok(), "root owner is trusted");
-        assert!(validate_owner(1001, 1001).is_ok(), "equal nonroot owner is trusted");
-        assert!(validate_owner(1001, 1002).expect_err("unequal nonroot owner").contains("foreign owner"));
+        assert!(
+            validate_owner(1001, 1001).is_ok(),
+            "equal nonroot owner is trusted"
+        );
+        assert!(
+            validate_owner(1001, 1002)
+                .expect_err("unequal nonroot owner")
+                .contains("foreign owner")
+        );
     }
 
     #[test]
@@ -580,14 +601,22 @@ mod tests {
         fs::write(&executable, b"exit 0\n").expect("write executable");
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("set mode");
         let owner = fs::metadata(&executable).expect("metadata").uid();
-        assert!(trusted_file(&executable, owner).is_ok(), "same owner is trusted");
+        assert!(
+            trusted_file(&executable, owner).is_ok(),
+            "same owner is trusted"
+        );
         let other = if owner == 0 { 1 } else { owner + 1 };
         if owner == 0 {
-            assert!(trusted_file(&executable, other).is_ok(), "root-owned executable is trusted");
+            assert!(
+                trusted_file(&executable, other).is_ok(),
+                "root-owned executable is trusted"
+            );
         } else {
-            assert!(trusted_file(&executable, other)
-                .expect_err("unequal nonroot owner")
-                .contains("foreign owner"));
+            assert!(
+                trusted_file(&executable, other)
+                    .expect_err("unequal nonroot owner")
+                    .contains("foreign owner")
+            );
         }
     }
 
@@ -600,7 +629,10 @@ mod tests {
             let body = if index == 4 {
                 "#!/bin/sh\nexit 0\n".to_owned()
             } else {
-                format!("#!{}\n", root.join(format!("interpreter-{}", index + 1)).display())
+                format!(
+                    "#!{}\n",
+                    root.join(format!("interpreter-{}", index + 1)).display()
+                )
             };
             fs::write(&path, body).expect("write interpreter");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("set mode");
@@ -623,10 +655,16 @@ mod tests {
         }
         let link = temp.path().join("runtime");
         symlink(&first, &link).expect("runtime symlink");
-        assert_eq!(trusted_file(&link, current_uid()).expect("first target").0, fs::canonicalize(first).expect("canonical first"));
+        assert_eq!(
+            trusted_file(&link, current_uid()).expect("first target").0,
+            fs::canonicalize(first).expect("canonical first")
+        );
         fs::remove_file(&link).expect("remove symlink");
         symlink(&second, &link).expect("retarget symlink");
-        assert_eq!(trusted_file(&link, current_uid()).expect("second target").0, fs::canonicalize(second).expect("canonical second"));
+        assert_eq!(
+            trusted_file(&link, current_uid()).expect("second target").0,
+            fs::canonicalize(second).expect("canonical second")
+        );
     }
 
     fn current_uid() -> u32 {
@@ -637,7 +675,10 @@ mod tests {
     #[test]
     fn finish_batch_accepts_cleanly_framed_output() {
         let frame = frame();
-        let output = format!("{}\nke-shell\t/usr/bin/ke-shell\n{}\n", frame.begin, frame.end);
+        let output = format!(
+            "{}\nke-shell\t/usr/bin/ke-shell\n{}\n",
+            frame.begin, frame.end
+        );
         let found = finish_batch(
             ProbeShell::Bash,
             &std::process::ExitStatus::from_raw(0),
@@ -695,7 +736,8 @@ mod tests {
             "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 </dev/null >/dev/null 2>&1 &\necho $! > child.pid\n: > ready\nexit 0\n",
         )
         .expect("write probe shell");
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod probe shell");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("chmod probe shell");
         let env = ProbeEnv {
             shell: PathBuf::from("/bin/sh"),
             home: dir.path().to_path_buf(),
@@ -738,7 +780,9 @@ mod tests {
         match answer {
             ShellAnswer::Failed(failure) => {
                 assert!(
-                    failure.detail.contains("probe leader could not be observed"),
+                    failure
+                        .detail
+                        .contains("probe leader could not be observed"),
                     "{failure:?}"
                 );
                 assert!(failure.detail.contains("reclaim cleanup="), "{failure:?}");
@@ -782,9 +826,13 @@ mod tests {
     #[test]
     fn observe_descendant_alive_requires_ps_and_distinguishes_live_and_missing_pids() {
         assert!(
-            observe_descendant_alive(std::process::id()).expect("/bin/ps must observe current test process")
+            observe_descendant_alive(std::process::id())
+                .expect("/bin/ps must observe current test process")
         );
-        assert!(!observe_descendant_alive(999_999).expect("/bin/ps must classify missing pid as absent"));
+        assert!(
+            !observe_descendant_alive(999_999)
+                .expect("/bin/ps must classify missing pid as absent")
+        );
     }
 
     #[test]

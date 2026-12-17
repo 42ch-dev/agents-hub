@@ -304,14 +304,11 @@ async fn open_scenario(
 fn turn_request(fixture: FixtureKind, prompt: &str) -> Result<TurnRequest, Refusal> {
     match fixture {
         FixtureKind::OmpRpc => {
-            let payload = serde_json::to_string(&json!({"prompt": prompt}))
-                .map_err(|_| Refusal::Internal)?;
-            let pure = PureReasoning::new(
-                fixture_destination(),
-                payload,
-                json!({"type": "object"}),
-            )
-            .map_err(|error| error.code)?;
+            let payload =
+                serde_json::to_string(&json!({"prompt": prompt})).map_err(|_| Refusal::Internal)?;
+            let pure =
+                PureReasoning::new(fixture_destination(), payload, json!({"type": "object"}))
+                    .map_err(|error| error.code)?;
             Ok(TurnRequest::PureReasoning(pure))
         }
         _ => Ok(TurnRequest::Agentic {
@@ -384,10 +381,8 @@ impl FrameSink for RecordingSink {
             }
             Err(_) => return Err(Refusal::Internal.into()),
         };
-        if first {
-            if let Some(tx) = &self.first_tx {
-                let _ = tx.send(());
-            }
+        if first && let Some(tx) = &self.first_tx {
+            let _ = tx.send(());
         }
         Ok(())
     }
@@ -607,7 +602,10 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
             format!("driver={}", driver_name(suite.config.driver)),
             "probe=CONSENT_MISSING".to_owned(),
             "handshake=requires_consent".to_owned(),
-            format!("negotiated={}", capabilities_summary(&Capabilities::default())),
+            format!(
+                "negotiated={}",
+                capabilities_summary(&Capabilities::default())
+            ),
             format!("declared={}", capabilities_summary(&declared)),
             format!("prompt_writes={prompts}"),
         ]);
@@ -867,7 +865,9 @@ async fn cancel_omp(
                     vec![format!("request={}", code.as_str())],
                     Some(proof),
                 ),
-                Err(_) => CheckOutcome::fail(name, code, vec![format!("request={}", code.as_str())]),
+                Err(_) => {
+                    CheckOutcome::fail(name, code, vec![format!("request={}", code.as_str())])
+                }
             };
         }
     };
@@ -1320,12 +1320,9 @@ async fn check_force_kill_zero_orphan(suite: &Suite) -> CheckOutcome {
                 summary.last_proof,
             )
         }
-        Err(failure) => CheckOutcome::fail_with_proof(
-            name,
-            failure.code,
-            failure.evidence,
-            failure.proof,
-        ),
+        Err(failure) => {
+            CheckOutcome::fail_with_proof(name, failure.code, failure.evidence, failure.proof)
+        }
     }
 }
 
@@ -1372,12 +1369,11 @@ fn read_named_pids(path: &Path) -> Result<Vec<u32>, Refusal> {
     let text = fs::read_to_string(path).map_err(|_| Refusal::ProtocolError)?;
     let mut pids = Vec::new();
     for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            if matches!(key, "leader" | "child" | "grandchild") {
-                if let Ok(pid) = value.trim().parse::<u32>() {
-                    pids.push(pid);
-                }
-            }
+        if let Some((key, value)) = line.split_once('=')
+            && matches!(key, "leader" | "child" | "grandchild")
+            && let Ok(pid) = value.trim().parse::<u32>()
+        {
+            pids.push(pid);
         }
     }
     if pids.len() != 3 {
@@ -1393,10 +1389,10 @@ async fn wait_for_ready_pids(
 ) -> Result<Vec<u32>, Refusal> {
     let started = Instant::now();
     loop {
-        if ready.exists() {
-            if let Ok(pids) = read_named_pids(path) {
-                return Ok(pids);
-            }
+        if ready.exists()
+            && let Ok(pids) = read_named_pids(path)
+        {
+            return Ok(pids);
         }
         if started.elapsed() >= bound {
             return Err(Refusal::Timeout);
@@ -1750,9 +1746,7 @@ async fn check_zero_tool_seal(suite: &Suite) -> CheckOutcome {
     #[cfg(feature = "omp-rpc")]
     match omp_zero_tool_seal(suite).await {
         Ok((evidence, proof)) => CheckOutcome::pass(name, evidence, proof),
-        Err((code, evidence, proof)) => {
-            CheckOutcome::fail_with_proof(name, code, evidence, proof)
-        }
+        Err((code, evidence, proof)) => CheckOutcome::fail_with_proof(name, code, evidence, proof),
     }
 }
 
@@ -1856,7 +1850,9 @@ fn judge_mcp_case(
         (None, Ok(outcome))
             if outcome.stop == StopReason::EndTurn && prompts == 1 && close.is_ok() =>
         {
-            Ok(format!("case={scenario}:admitted=true:prompt_writes={prompts}"))
+            Ok(format!(
+                "case={scenario}:admitted=true:prompt_writes={prompts}"
+            ))
         }
         (Some(expected), Err(code))
             if *code == expected && prompts == 0 && frames_empty && close.is_ok() =>
@@ -1993,9 +1989,7 @@ async fn check_mcp_injection(suite: &Suite) -> CheckOutcome {
     #[cfg(feature = "dsh")]
     match dsh_mcp_injection(suite).await {
         Ok((evidence, proof)) => CheckOutcome::pass(name, evidence, proof),
-        Err((code, evidence, proof)) => {
-            CheckOutcome::fail_with_proof(name, code, evidence, proof)
-        }
+        Err((code, evidence, proof)) => CheckOutcome::fail_with_proof(name, code, evidence, proof),
     }
 }
 
@@ -2014,7 +2008,11 @@ mod tests {
         .await;
         let evidence = judge_timeout(deadline, returned, 1)
             .expect("driver returned TIMEOUT after its configured deadline");
-        assert!(evidence.iter().any(|line| line == "outer_watchdog=not_expired"));
+        assert!(
+            evidence
+                .iter()
+                .any(|line| line == "outer_watchdog=not_expired")
+        );
 
         let hung = probe_turn_deadline(
             Duration::from_millis(80),
@@ -2032,8 +2030,12 @@ mod tests {
                 .any(|line| line.starts_with("outer_watchdog=expired"))
         );
 
-        let premature = judge_timeout(deadline, TimeoutProbe::TimedOut(Duration::from_millis(1)), 1)
-            .expect_err("premature timeout refusal must fail");
+        let premature = judge_timeout(
+            deadline,
+            TimeoutProbe::TimedOut(Duration::from_millis(1)),
+            1,
+        )
+        .expect_err("premature timeout refusal must fail");
         assert_eq!(premature.0, Refusal::ProtocolError);
     }
 
@@ -2068,7 +2070,10 @@ mod tests {
             Ok(()),
         )
         .expect("returned driver TIMEOUT with zero writes and successful close must pass");
-        assert_eq!(line, "case=missing-receipts:refusal=TIMEOUT:prompt_writes=0");
+        assert_eq!(
+            line,
+            "case=missing-receipts:refusal=TIMEOUT:prompt_writes=0"
+        );
 
         let pending_probe = probe_refusal_turn(
             Duration::from_millis(30),
@@ -2098,8 +2103,18 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("outer_watchdog=expired"))
         );
-        assert!(failure.1.iter().any(|line| line.contains("close=reclaimed")));
-        assert!(failure.1.iter().any(|line| line.contains("prompt_writes=0")));
+        assert!(
+            failure
+                .1
+                .iter()
+                .any(|line| line.contains("close=reclaimed"))
+        );
+        assert!(
+            failure
+                .1
+                .iter()
+                .any(|line| line.contains("prompt_writes=0"))
+        );
 
         let wrong_refusal = RefusalProbe::Returned(Err(Refusal::CapabilityUnproven));
         assert!(

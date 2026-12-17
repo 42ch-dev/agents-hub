@@ -1,9 +1,7 @@
 //! Public manifest schema, normalization and override tests.
 
 use agents_hub::discovery::Discovery;
-use agents_hub::manifest::{
-    Entry, Manifest, ManifestError, Overrides, Probe, ProbeShell, resolve,
-};
+use agents_hub::manifest::{Entry, Manifest, ManifestError, Overrides, Probe, ProbeShell, resolve};
 use agents_hub::{Sdk, Transport};
 use serde_json::json;
 

@@ -1,4 +1,6 @@
 #![cfg(unix)]
+// Tests serialize environment mutations with a process-wide lock held across awaits.
+#![allow(clippy::await_holding_lock)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -77,10 +79,11 @@ impl Fixture {
         report
             .candidates
             .into_iter()
-            .find_map(|(_, verdict)| match verdict {
-                Discovered::Verified(handle) => Some(handle),
+            .map(|(_, verdict)| match verdict {
+                Discovered::Verified(handle) => handle,
                 other => panic!("fixture discovery failed: {other:?}"),
             })
+            .next()
             .expect("verified runtime")
     }
 
@@ -256,8 +259,7 @@ async fn invalid_loopback_configuration_is_rejected_by_the_constructor() {
         api: DshApi::OpenAiCompletions,
         base_url: "https://example.com/v1".to_owned(),
     })
-    .err()
-    .expect("invalid configuration rejected");
+    .expect_err("invalid configuration rejected");
     assert_eq!(error.code, Refusal::InvalidInput);
 }
 

@@ -25,7 +25,10 @@ fn main() {
     write_json(&cwd.join("fixture-args.json"), &json!(args));
     let mut env = serde_json::Map::new();
     for (key, value) in std::env::vars_os() {
-        env.insert(key.to_string_lossy().into_owned(), Value::String(value.to_string_lossy().into_owned()));
+        env.insert(
+            key.to_string_lossy().into_owned(),
+            Value::String(value.to_string_lossy().into_owned()),
+        );
     }
     write_json(&cwd.join("fixture-env.json"), &Value::Object(env));
 
@@ -44,11 +47,21 @@ fn main() {
     if let Some(child) = child.as_ref() {
         pids.push(child.id());
     }
-    fs::write(cwd.join("fixture-pids"), pids.iter().map(u32::to_string).collect::<Vec<_>>().join("\n")).expect("pids");
+    fs::write(
+        cwd.join("fixture-pids"),
+        pids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("pids");
     drop(child);
 
     if scenario == "closed-before-ready" {
-        write_json(&std::path::Path::new(&attempt_dir).join("dsh-closed.json"), &json!({}));
+        write_json(
+            &std::path::Path::new(&attempt_dir).join("dsh-closed.json"),
+            &json!({}),
+        );
     }
     match scenario.as_str() {
         "ready-before-poll" => publish_receipts(&attempt_dir, &attempt_id),
@@ -60,57 +73,106 @@ fn main() {
                 publish_receipts(&delayed_dir, &delayed_id);
             });
         }
-        "server-only" => publish_receipt(&std::path::Path::new(&attempt_dir).join("mcp-ready.json"), &attempt_id),
-        "client-only" => publish_receipt(&std::path::Path::new(&attempt_dir).join("dsh-ready.json"), &attempt_id),
+        "server-only" => publish_receipt(
+            &std::path::Path::new(&attempt_dir).join("mcp-ready.json"),
+            &attempt_id,
+        ),
+        "client-only" => publish_receipt(
+            &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
+            &attempt_id,
+        ),
         "wrong-attempt" => {
-            publish_receipt(&std::path::Path::new(&attempt_dir).join("mcp-ready.json"), "foreign");
-            publish_receipt(&std::path::Path::new(&attempt_dir).join("dsh-ready.json"), "foreign");
+            publish_receipt(
+                &std::path::Path::new(&attempt_dir).join("mcp-ready.json"),
+                "foreign",
+            );
+            publish_receipt(
+                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
+                "foreign",
+            );
         }
         "wrong-server" => {
             let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
             publish_receipt(&path, &attempt_id);
             mutate_receipt(&path, &json!({"serverName": "other"}));
-            write_json(&std::path::Path::new(&attempt_dir).join("dsh-ready.json"), &receipt(&attempt_id));
+            write_json(
+                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
+                &receipt(&attempt_id),
+            );
         }
         "wrong-protocol" => {
             let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
             publish_receipt(&path, &attempt_id);
             mutate_receipt(&path, &json!({"protocolVersion": "old"}));
-            write_json(&std::path::Path::new(&attempt_dir).join("dsh-ready.json"), &receipt(&attempt_id));
+            write_json(
+                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
+                &receipt(&attempt_id),
+            );
         }
         "wrong-roster" => {
             let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
             publish_receipt(&path, &attempt_id);
             mutate_receipt(&path, &json!({"tools": ["other"]}));
-            write_json(&std::path::Path::new(&attempt_dir).join("dsh-ready.json"), &receipt(&attempt_id));
+            write_json(
+                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
+                &receipt(&attempt_id),
+            );
         }
         "partial-receipt" => {
-            write_json(&std::path::Path::new(&attempt_dir).join("mcp-ready.json"), &json!({"attemptId": attempt_id}));
-            write_json(&std::path::Path::new(&attempt_dir).join("dsh-ready.json"), &receipt(&attempt_id));
+            write_json(
+                &std::path::Path::new(&attempt_dir).join("mcp-ready.json"),
+                &json!({"attemptId": attempt_id}),
+            );
+            write_json(
+                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
+                &receipt(&attempt_id),
+            );
         }
         "missing-landing" => {
             let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
             publish_receipt(&path, &attempt_id);
             mutate_receipt(&path, &json!({"landedNs": null}));
-            write_json(&std::path::Path::new(&attempt_dir).join("dsh-ready.json"), &receipt(&attempt_id));
+            write_json(
+                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
+                &receipt(&attempt_id),
+            );
         }
         "late-receipt" => {
             let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
             publish_receipt(&path, &attempt_id);
             let landed = receipt_after(&attempt_id, 16_000_000_000);
             mutate_receipt(&path, &json!({"landedNs": landed["landedNs"].clone()}));
-            write_json(&std::path::Path::new(&attempt_dir).join("dsh-ready.json"), &receipt(&attempt_id));
+            write_json(
+                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
+                &receipt(&attempt_id),
+            );
         }
         "closed-after-ready" => {
             publish_receipts(&attempt_dir, &attempt_id);
-            write_json(&std::path::Path::new(&attempt_dir).join("dsh-closed.json"), &json!({}));
+            write_json(
+                &std::path::Path::new(&attempt_dir).join("dsh-closed.json"),
+                &json!({}),
+            );
         }
         "stalled-read" => publish_receipts(&attempt_dir, &attempt_id),
         "cancel-waiting" => {}
         _ => publish_receipts(&attempt_dir, &attempt_id),
     }
 
-    if matches!(scenario.as_str(), "cancel-waiting" | "server-only" | "client-only" | "wrong-attempt" | "wrong-server" | "wrong-protocol" | "wrong-roster" | "partial-receipt" | "missing-landing" | "closed-before-ready" | "closed-after-ready") {
+    if matches!(
+        scenario.as_str(),
+        "cancel-waiting"
+            | "server-only"
+            | "client-only"
+            | "wrong-attempt"
+            | "wrong-server"
+            | "wrong-protocol"
+            | "wrong-roster"
+            | "partial-receipt"
+            | "missing-landing"
+            | "closed-before-ready"
+            | "closed-after-ready"
+    ) {
         wait_on_stdin();
         return;
     }
@@ -135,17 +197,28 @@ fn main() {
         match method {
             "initialize" => {
                 if scenario == "sentinel-error" {
-                    send_line(&mut out, &json!({
-                        "jsonrpc": "2.0",
-                        "id": request.get("id"),
-                        "error": {"code": -32603, "message": "sentinel-secret-token /private/host"}
-                    }));
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": request.get("id"),
+                            "error": {"code": -32603, "message": "sentinel-secret-token /private/host"}
+                        }),
+                    );
                     hang();
                 }
                 if scenario == "init-events" {
-                    notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "init-noise"}]}}})}));
+                    notify(
+                        &mut out,
+                        "session.event",
+                        json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "init-noise"}]}}})}),
+                    );
                 }
-                let identity = if scenario == "wrong-identity" { json!({"name": "other", "version": "1"}) } else { json!({"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}) };
+                let identity = if scenario == "wrong-identity" {
+                    json!({"name": "other", "version": "1"})
+                } else {
+                    json!({"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"})
+                };
                 respond(&mut out, &request, json!({"serverInfo": identity}));
                 if scenario == "stalled-write" {
                     write_json(&cwd.join("fixture-initialized"), &json!({}));
@@ -155,31 +228,64 @@ fn main() {
             "session/prompt" => {
                 append_line(&cwd.join("fixture-prompts.log"), &line);
                 if scenario == "cancel-waiting" || scenario == "cancel-stream" {
-                    write_json(&std::path::Path::new(&attempt_dir).join("prompt-received"), &json!({}));
+                    write_json(
+                        &std::path::Path::new(&attempt_dir).join("prompt-received"),
+                        &json!({}),
+                    );
                     write_json(&cwd.join("prompt-received"), &json!({}));
                     wait_on_stdin();
                 }
                 if scenario == "wrong-response-id" {
-                    send_line(&mut out, &json!({"jsonrpc": "2.0", "id": "wrong-id", "result": {"messageId": "msg-1"}}));
+                    send_line(
+                        &mut out,
+                        &json!({"jsonrpc": "2.0", "id": "wrong-id", "result": {"messageId": "msg-1"}}),
+                    );
                     hang();
                 }
                 if scenario == "early-events" {
-                    notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "early"}]}}})}));
-                    notify(&mut out, "session.status", json!({"sessionId": SESSION_ID, "status": "idle"}));
+                    notify(
+                        &mut out,
+                        "session.event",
+                        json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "early"}]}}})}),
+                    );
+                    notify(
+                        &mut out,
+                        "session.status",
+                        json!({"sessionId": SESSION_ID, "status": "idle"}),
+                    );
                 }
                 if scenario == "two-turns" {
                     two_turn_prompts += 1;
                     if two_turn_prompts == 2 {
                         // Release turn one's delayed idle only after prompt two is read.
-                        notify(&mut out, "session.status", json!({"sessionId": SESSION_ID, "status": "idle"}));
+                        notify(
+                            &mut out,
+                            "session.status",
+                            json!({"sessionId": SESSION_ID, "status": "idle"}),
+                        );
                     }
-                    let text = if two_turn_prompts == 1 { "first-turn" } else { "second-turn" };
-                    notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": text}]}}})}));
-                    notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}})}));
+                    let text = if two_turn_prompts == 1 {
+                        "first-turn"
+                    } else {
+                        "second-turn"
+                    };
+                    notify(
+                        &mut out,
+                        "session.event",
+                        json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": text}]}}})}),
+                    );
+                    notify(
+                        &mut out,
+                        "session.event",
+                        json!({"sessionId": SESSION_ID, "event": json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}})}),
+                    );
                 }
                 respond(&mut out, &request, json!({"messageId": "msg-1"}));
                 if scenario == "late-response-id" {
-                    send_line(&mut out, &json!({"jsonrpc": "2.0", "id": 999, "result": {}}));
+                    send_line(
+                        &mut out,
+                        &json!({"jsonrpc": "2.0", "id": 999, "result": {}}),
+                    );
                     hang();
                 }
                 if scenario == "silent-after-receipt" {
@@ -189,15 +295,27 @@ fn main() {
                 match scenario.as_str() {
                     "two-turns" => {}
                     "eof" => {
-                        unsafe extern "C" { fn close(fd: i32) -> i32; }
-                        unsafe { close(1); }
+                        unsafe extern "C" {
+                            fn close(fd: i32) -> i32;
+                        }
+                        unsafe {
+                            close(1);
+                        }
                         hang();
                     }
                     "wrong-event-shape" => {
-                        notify(&mut out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": 7})}));
+                        notify(
+                            &mut out,
+                            "session.event",
+                            json!({"sessionId": SESSION_ID, "event": json!({"type": 7})}),
+                        );
                     }
                     "stalled-read" => {
-                        notify(&mut out, "session.event", json!({"sessionId": "foreign", "event": json!({"type": "assistant/message", "data": {"message": {"content": []}}})}));
+                        notify(
+                            &mut out,
+                            "session.event",
+                            json!({"sessionId": "foreign", "event": json!({"type": "assistant/message", "data": {"message": {"content": []}}})}),
+                        );
                     }
                     "wrong-prompt-shape" => {
                         respond(&mut out, &request, json!({"messageId": 7}));
@@ -209,7 +327,10 @@ fn main() {
                         hang();
                     }
                     "malformed-frame" => {
-                        send_line(&mut out, &json!({"jsonrpc": "2.0", "id": request.get("id"), "result": {"messageId": "msg-1"}, "error": {"code": -32603, "message": "ambiguous"}}));
+                        send_line(
+                            &mut out,
+                            &json!({"jsonrpc": "2.0", "id": request.get("id"), "result": {"messageId": "msg-1"}, "error": {"code": -32603, "message": "ambiguous"}}),
+                        );
                         hang();
                     }
                     _ => positive_turn(&mut out),
@@ -235,8 +356,14 @@ fn receipt_after(attempt_id: &str, extra_ns: i128) -> Value {
 }
 
 fn publish_receipts(dir: &str, attempt_id: &str) {
-    publish_receipt(&std::path::Path::new(dir).join("mcp-ready.json"), attempt_id);
-    publish_receipt(&std::path::Path::new(dir).join("dsh-ready.json"), attempt_id);
+    publish_receipt(
+        &std::path::Path::new(dir).join("mcp-ready.json"),
+        attempt_id,
+    );
+    publish_receipt(
+        &std::path::Path::new(dir).join("dsh-ready.json"),
+        attempt_id,
+    );
 }
 
 fn publish_receipt(path: &std::path::Path, attempt_id: &str) {
@@ -249,34 +376,52 @@ fn publish_receipt(path: &std::path::Path, attempt_id: &str) {
 }
 
 fn mutate_receipt(path: &std::path::Path, patch: &Value) {
-    let mut receipt: Value = serde_json::from_slice(&fs::read(path).expect("read receipt")).expect("receipt");
+    let mut receipt: Value =
+        serde_json::from_slice(&fs::read(path).expect("read receipt")).expect("receipt");
     for (key, value) in patch.as_object().expect("patch") {
         if value.is_null() {
             receipt.as_object_mut().expect("receipt object").remove(key);
         } else {
-            receipt.as_object_mut().expect("receipt object").insert(key.clone(), value.clone());
+            receipt
+                .as_object_mut()
+                .expect("receipt object")
+                .insert(key.clone(), value.clone());
         }
     }
     write_json(path, &receipt);
 }
 
 fn respond(out: &mut impl Write, request: &Value, result: Value) {
-    send_line(out, &json!({"jsonrpc": "2.0", "id": request.get("id"), "result": result}));
+    send_line(
+        out,
+        &json!({"jsonrpc": "2.0", "id": request.get("id"), "result": result}),
+    );
 }
 
 fn notify(out: &mut impl Write, method: &str, params: Value) {
-    send_line(out, &json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    send_line(
+        out,
+        &json!({"jsonrpc": "2.0", "method": method, "params": params}),
+    );
 }
 
 fn positive_turn(out: &mut impl Write) {
-    notify(out, "session.event", json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [
-        json!({"type": "text", "text": "hello "}),
-        json!({"type": "text", "text": "world"}),
-        json!({"type": "reasoning", "text": "because"}),
-        json!({"type": "tool-call", "id": "tool-1", "name": "escalate_to_human", "arguments": "{\"reason\":\"fixture\"}"}),
-        json!({"type": "tool-result", "toolCallId": "tool-1", "content": [{"type": "text", "text": "done"}]})
-    ]}}})}));
-    notify(out, "session.status", json!({"sessionId": SESSION_ID, "status": "idle"}));
+    notify(
+        out,
+        "session.event",
+        json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [
+            json!({"type": "text", "text": "hello "}),
+            json!({"type": "text", "text": "world"}),
+            json!({"type": "reasoning", "text": "because"}),
+            json!({"type": "tool-call", "id": "tool-1", "name": "escalate_to_human", "arguments": "{\"reason\":\"fixture\"}"}),
+            json!({"type": "tool-result", "toolCallId": "tool-1", "content": [{"type": "text", "text": "done"}]})
+        ]}}})}),
+    );
+    notify(
+        out,
+        "session.status",
+        json!({"sessionId": SESSION_ID, "status": "idle"}),
+    );
 }
 
 fn send_line(out: &mut impl Write, value: &Value) {
@@ -290,10 +435,14 @@ fn probe_loop() {
     let stdout = io::stdout();
     let mut out = stdout.lock();
     while let Some(Ok(line)) = lines.next() {
-        if let Ok(request) = serde_json::from_str::<Value>(&line) {
-            if request.get("method").and_then(Value::as_str) == Some("initialize") {
-                respond(&mut out, &request, json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}}));
-            }
+        if let Ok(request) = serde_json::from_str::<Value>(&line)
+            && request.get("method").and_then(Value::as_str) == Some("initialize")
+        {
+            respond(
+                &mut out,
+                &request,
+                json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}}),
+            );
         }
     }
 }
@@ -310,7 +459,11 @@ fn hang() -> ! {
 }
 
 fn append_line(path: &std::path::Path, line: &str) {
-    let mut file = OpenOptions::new().create(true).append(true).open(path).expect("append");
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("append");
     let _ = writeln!(file, "{line}");
 }
 

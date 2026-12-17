@@ -251,6 +251,7 @@ fn handshake_delay(plan: &str, method: &str) -> Duration {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_plan(
     plan: &str,
     writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,

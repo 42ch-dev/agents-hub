@@ -1,4 +1,6 @@
 #![cfg(unix)]
+// Tests serialize environment mutations with a process-wide lock held across awaits.
+#![allow(clippy::await_holding_lock)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,8 +59,7 @@ impl Fixture {
         )
         .expect("fish config");
         let executable = bin.join("pi");
-        fs::copy(env!("CARGO_BIN_EXE_pi-rpc-fixture"), &executable)
-            .expect("copy fixture binary");
+        fs::copy(env!("CARGO_BIN_EXE_pi-rpc-fixture"), &executable).expect("copy fixture binary");
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("fixture executable mode");
@@ -88,10 +89,11 @@ impl Fixture {
         report
             .candidates
             .into_iter()
-            .find_map(|(_, verdict)| match verdict {
-                Discovered::Verified(handle) => Some(handle),
+            .map(|(_, verdict)| match verdict {
+                Discovered::Verified(handle) => handle,
                 other => panic!("fixture discovery failed: {other:?}"),
             })
+            .next()
             .expect("verified fixture runtime")
     }
 
@@ -169,7 +171,10 @@ fn group_members(pgid: u32) -> Vec<u32> {
         .args(["-axo", "pgid=,stat=,pid="])
         .output()
         .expect("ps");
-    assert!(output.status.success(), "process enumeration failed: {output:?}");
+    assert!(
+        output.status.success(),
+        "process enumeration failed: {output:?}"
+    );
     let listing = String::from_utf8(output.stdout).expect("ps utf8");
     let mut members = Vec::new();
     for line in listing.lines().filter(|line| !line.trim().is_empty()) {
@@ -404,8 +409,14 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
         .expect("private home")
         .to_string_lossy()
         .into_owned();
-    assert_eq!(fs::canonicalize(env.get("HOME").expect("home")).expect("canonical home"), expected_home);
-    assert_ne!(env.get("HOME").map(String::as_str), Some(dir.to_string_lossy().as_ref()));
+    assert_eq!(
+        fs::canonicalize(env.get("HOME").expect("home")).expect("canonical home"),
+        expected_home
+    );
+    assert_ne!(
+        env.get("HOME").map(String::as_str),
+        Some(dir.to_string_lossy().as_ref())
+    );
     for key in env.keys() {
         assert!(
             matches!(key.as_str(), "PATH" | "TMPDIR" | "LANG" | "LC_ALL" | "HOME"),
@@ -414,7 +425,10 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
     }
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
-    assert!(dir.join("fixture-eof").exists(), "stdin EOF was not observed");
+    assert!(
+        dir.join("fixture-eof").exists(),
+        "stdin EOF was not observed"
+    );
 }
 
 #[tokio::test]
@@ -441,7 +455,10 @@ async fn abort_cancels_active_turn_and_close_reclaims_child_group() {
     };
     wait_for_frames(&recorder, 1).await;
     session_arc.cancel().await.expect("cancel");
-    let outcome = turn.await.expect("turn join").expect("cancelled turn outcome");
+    let outcome = turn
+        .await
+        .expect("turn join")
+        .expect("cancelled turn outcome");
     assert_eq!(outcome.stop, StopReason::Cancelled);
     assert_eq!(
         recorder.frames(),
@@ -462,7 +479,10 @@ async fn abort_cancels_active_turn_and_close_reclaims_child_group() {
         group_members(leader).is_empty(),
         "child {child} survived reclaim"
     );
-    assert!(dir.join("fixture-eof").exists(), "stdin EOF was not observed");
+    assert!(
+        dir.join("fixture-eof").exists(),
+        "stdin EOF was not observed"
+    );
     assert_no_private_home(&dir);
 }
 
@@ -485,7 +505,10 @@ async fn close_reclaims_child_process_group_and_is_idempotent() {
         group_members(leader).is_empty(),
         "child {child} survived reclaim"
     );
-    assert!(dir.join("fixture-eof").exists(), "stdin EOF was not observed");
+    assert!(
+        dir.join("fixture-eof").exists(),
+        "stdin EOF was not observed"
+    );
     assert_no_private_home(&dir);
     assert_eq!(session.close().await.expect("idempotent close"), proof);
 }
@@ -515,12 +538,7 @@ async fn handshake_and_protocol_refusals_map_to_protocol_error() {
     }
     let dir = fixture.run_dir("invalid-cwd");
     let error = fixture
-        .open_in(
-            PiRpcDriver::new(),
-            &registry,
-            &runtime,
-            dir.join("missing"),
-        )
+        .open_in(PiRpcDriver::new(), &registry, &runtime, dir.join("missing"))
         .await
         .err()
         .expect("missing cwd must refuse");
@@ -643,7 +661,9 @@ async fn wrong_id_abort_response_is_rejected_and_reclaimed() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let (session, dir) = fixture.open(&registry, &runtime, "cancel-wrong-abort-id").await;
+    let (session, dir) = fixture
+        .open(&registry, &runtime, "cancel-wrong-abort-id")
+        .await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
     let recorder = Arc::new(Recorder::default());
     let turn = {
@@ -661,7 +681,10 @@ async fn wrong_id_abort_response_is_rejected_and_reclaimed() {
         })
     };
     wait_for_frames(&recorder, 1).await;
-    let cancel_error = session_arc.cancel().await.expect_err("wrong abort id must fail");
+    let cancel_error = session_arc
+        .cancel()
+        .await
+        .expect_err("wrong abort id must fail");
     assert_eq!(cancel_error.code, Refusal::ProtocolError);
     let turn_error = turn
         .await
@@ -669,7 +692,10 @@ async fn wrong_id_abort_response_is_rejected_and_reclaimed() {
         .expect_err("turn must fail on uncorrelated abort response");
     assert_eq!(turn_error.code, Refusal::ProtocolError);
     let leader = read_pids(&dir)[0];
-    let proof = session_arc.close().await.expect("close after wrong abort id");
+    let proof = session_arc
+        .close()
+        .await
+        .expect("close after wrong abort id");
     assert_clean_proof(&proof);
     assert!(group_members(leader).is_empty());
     assert_no_private_home(&dir);
@@ -713,7 +739,10 @@ async fn late_abort_reply_survives_consecutive_cancel_turns() {
         );
     }
     let leader = read_pids(&dir)[0];
-    let proof = session_arc.close().await.expect("close after consecutive cancels");
+    let proof = session_arc
+        .close()
+        .await
+        .expect("close after consecutive cancels");
     assert_clean_proof(&proof);
     assert!(group_members(leader).is_empty());
     assert_no_private_home(&dir);
@@ -755,7 +784,10 @@ async fn duplicate_abort_reply_is_rejected_and_reclaimed() {
         .expect_err("turn must fail on duplicate abort reply");
     assert_eq!(turn_error.code, Refusal::ProtocolError);
     let leader = read_pids(&dir)[0];
-    let proof = session_arc.close().await.expect("close after duplicate abort reply");
+    let proof = session_arc
+        .close()
+        .await
+        .expect("close after duplicate abort reply");
     assert_clean_proof(&proof);
     assert!(group_members(leader).is_empty());
     assert_no_private_home(&dir);
@@ -773,13 +805,24 @@ async fn interrupted_close_retains_inflight_proof_across_retry() {
         members.contains(&leader) && members.contains(&child),
         "descendant was not observed before reclaim: {members:?}"
     );
-    let interrupted =
-        tokio::time::timeout(Duration::from_millis(50), session.close()).await;
-    assert!(interrupted.is_err(), "close should still be waiting on stdout EOF");
-    let proof = session.close().await.expect("retry close awaits retained proof");
+    let interrupted = tokio::time::timeout(Duration::from_millis(50), session.close()).await;
+    assert!(
+        interrupted.is_err(),
+        "close should still be waiting on stdout EOF"
+    );
+    let proof = session
+        .close()
+        .await
+        .expect("retry close awaits retained proof");
     assert_clean_proof(&proof);
-    assert!(proof.pgid.is_some(), "retry must not synthesize a skipped proof");
-    assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+    assert!(
+        proof.pgid.is_some(),
+        "retry must not synthesize a skipped proof"
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
     let retained = session
         .as_any()
         .downcast_ref::<agents_hub::PiRpcSession>()
@@ -791,7 +834,10 @@ async fn interrupted_close_retains_inflight_proof_across_retry() {
         group_members(leader).is_empty(),
         "child {child} survived reclaim"
     );
-    assert!(dir.join("fixture-eof").exists(), "stdin EOF was not observed");
+    assert!(
+        dir.join("fixture-eof").exists(),
+        "stdin EOF was not observed"
+    );
     assert_no_private_home(&dir);
 }
 

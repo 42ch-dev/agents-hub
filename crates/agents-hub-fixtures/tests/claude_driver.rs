@@ -1,4 +1,6 @@
 #![cfg(unix)]
+// Tests serialize environment mutations with a process-wide lock held across awaits.
+#![allow(clippy::await_holding_lock)]
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,6 +8,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use agents_hub::ClaudeDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
@@ -14,7 +17,6 @@ use agents_hub::{
     Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport,
     TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
-use agents_hub::ClaudeDriver;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -57,8 +59,7 @@ impl Fixture {
         )
         .expect("fish config");
         let executable = bin.join("claude");
-        fs::copy(env!("CARGO_BIN_EXE_claude-fixture"), &executable)
-            .expect("copy fixture binary");
+        fs::copy(env!("CARGO_BIN_EXE_claude-fixture"), &executable).expect("copy fixture binary");
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("fixture executable mode");
@@ -88,10 +89,11 @@ impl Fixture {
         report
             .candidates
             .into_iter()
-            .find_map(|(_, verdict)| match verdict {
-                Discovered::Verified(handle) => Some(handle),
+            .map(|(_, verdict)| match verdict {
+                Discovered::Verified(handle) => handle,
                 other => panic!("fixture discovery failed: {other:?}"),
             })
+            .next()
             .expect("verified fixture runtime")
     }
 
@@ -378,8 +380,8 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
     session.cancel().await.expect("cancel");
     let first_outcome = turn.await.expect("join").expect("cancelled turn");
     assert_eq!(first_outcome.stop, StopReason::Cancelled);
-    let interrupts = fs::read_to_string(dir.join("fixture-interrupts.log"))
-        .expect("fixture interrupt log");
+    let interrupts =
+        fs::read_to_string(dir.join("fixture-interrupts.log")).expect("fixture interrupt log");
     assert_eq!(interrupts.lines().count(), 1);
     assert!(interrupts.contains("interrupt"));
 
@@ -408,11 +410,7 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
 #[tokio::test]
 async fn error_paths_refuse_and_reclaim_without_orphans() {
     let _lock = lock_env();
-    for (scenario, check_clean) in [
-        ("error-result", true),
-        ("malformed", false),
-        ("eof", false),
-    ] {
+    for (scenario, check_clean) in [("error-result", true), ("malformed", false), ("eof", false)] {
         let fixture = Fixture::new();
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
@@ -568,7 +566,10 @@ async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
         "cancel acknowledged before the terminal result settled"
     );
     fs::write(dir.join("release-result"), "release").expect("release result");
-    cancel.await.expect("join cancel").expect("confirmed cancel");
+    cancel
+        .await
+        .expect("join cancel")
+        .expect("confirmed cancel");
     let outcome = turn.await.expect("join turn").expect("cancelled outcome");
     assert_eq!(outcome.stop, StopReason::Cancelled);
 
@@ -777,7 +778,9 @@ async fn sentinel_malformed_peer_error_exposes_only_safe_message() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let (session, _dir) = fixture.open(&registry, &runtime, "sentinel-malformed").await;
+    let (session, _dir) = fixture
+        .open(&registry, &runtime, "sentinel-malformed")
+        .await;
     let recorder = Recorder::default();
     let error = session
         .turn(

@@ -83,7 +83,10 @@ pub(crate) async fn respond_request(
     }
 }
 
-async fn permission_decision(request: &ServerRequest, policy: &PermissionPolicy) -> PermissionDecision {
+async fn permission_decision(
+    request: &ServerRequest,
+    policy: &PermissionPolicy,
+) -> PermissionDecision {
     let exec_summary;
     let (tool, summary) = match request {
         ServerRequest::CmdExecApproval(params) => (
@@ -98,5 +101,10 @@ async fn permission_decision(request: &ServerRequest, policy: &PermissionPolicy)
         }
         _ => return PermissionDecision::Deny,
     };
-    policy(PermissionRequest { tool: tool.to_owned(), summary: summary.to_owned() }).wait().await
+    policy(PermissionRequest {
+        tool: tool.to_owned(),
+        summary: summary.to_owned(),
+    })
+    .wait()
+    .await
 }

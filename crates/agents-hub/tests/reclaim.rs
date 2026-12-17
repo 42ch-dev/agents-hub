@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ReclaimBudget, ReclaimClass, ReclaimProof,
-    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, SpawnedTree, Supervisor, Survivor,
+    ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor, Survivor,
     TreeExit,
 };
 use tempfile::TempDir;
@@ -80,7 +80,10 @@ async fn four_facts_are_separate_fields_of_one_proof() {
     wait_ready(&dir).await;
 
     let proof = tree
-        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::Requested))
+        .reclaim(request(
+            ReclaimReason::Shutdown,
+            AbortObservation::Requested,
+        ))
         .await;
 
     assert_eq!(proof.pgid, Some(id.pgid));
@@ -172,7 +175,10 @@ async fn live_cancel_keeps_class_when_child_ignores_term() {
     wait_ready(&dir).await;
 
     let proof = tree
-        .reclaim(request(ReclaimReason::Cancelled, AbortObservation::Observed))
+        .reclaim(request(
+            ReclaimReason::Cancelled,
+            AbortObservation::Observed,
+        ))
         .await;
 
     assert_eq!(proof.pgid, Some(id.pgid));
@@ -221,7 +227,10 @@ async fn term_ignoring_leader_escalates_to_kill() {
     wait_ready(&dir).await;
 
     let proof = tree
-        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+        .reclaim(request(
+            ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        ))
         .await;
 
     assert_eq!(proof.leader_exit, LeaderExit::Exited);
@@ -267,7 +276,10 @@ async fn leader_observation_keeps_status_and_leader_waitable_for_reclaim() {
     assert!(stat.starts_with('Z'), "observed leader was reaped: {stat}");
 
     let proof = tree
-        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+        .reclaim(request(
+            ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        ))
         .await;
 
     assert_eq!(proof.leader_exit, LeaderExit::Exited);
@@ -298,7 +310,10 @@ async fn closing_stdin_is_not_reap_proof() {
     assert_eq!(tree.leader(), LeaderState::Alive);
 
     let proof = tree
-        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+        .reclaim(request(
+            ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        ))
         .await;
 
     assert_eq!(proof.pgid, Some(id.pgid));
@@ -327,14 +342,20 @@ async fn tree_guard_reclaims_handed_over_tree() {
     wait_ready(&dir).await;
 
     let proof = guard
-        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+        .reclaim(request(
+            ReclaimReason::Shutdown,
+            AbortObservation::NotRequested,
+        ))
         .await;
 
     assert_eq!(proof.pgid, Some(id.pgid));
     assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
-    assert_eq!(proof.cleanup, Cleanup::Done {
-        escalated_to_kill: true,
-    });
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: true,
+        }
+    );
     assert!(matches!(
         proof.tree_exit,
         TreeExit::Gone | TreeExit::ZombiesOnly
@@ -398,7 +419,10 @@ async fn alive_survivor_after_leader_exit_still_signals_the_group() {
     }
 
     let proof = tree
-        .reclaim(request(ReclaimReason::Cancelled, AbortObservation::Observed))
+        .reclaim(request(
+            ReclaimReason::Cancelled,
+            AbortObservation::Observed,
+        ))
         .await;
 
     assert_eq!(proof.leader_exit, LeaderExit::Exited);
@@ -482,7 +506,10 @@ fn sandbox_probe_child() {
         let (tree, _stdio) = spawned.into_parts();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let proof = tree
-            .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+            .reclaim(request(
+                ReclaimReason::Shutdown,
+                AbortObservation::NotRequested,
+            ))
             .await;
         assert_eq!(proof.tree_exit, TreeExit::Unverified);
         assert_eq!(proof.class(), ReclaimClass::Unverified);
@@ -568,7 +595,9 @@ async fn hundred_cycles_leave_no_orphans() {
             proof.tree_exit
         );
         *reasons.entry(format!("{reason:?}")).or_insert(0u32) += 1;
-        *classes.entry(format!("{:?}", proof.class())).or_insert(0u32) += 1;
+        *classes
+            .entry(format!("{:?}", proof.class()))
+            .or_insert(0u32) += 1;
         let tree_label = match &proof.tree_exit {
             TreeExit::Gone => "Gone",
             TreeExit::ZombiesOnly => "ZombiesOnly",

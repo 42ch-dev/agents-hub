@@ -103,6 +103,7 @@ impl FileId {
 /// The canonical path is never exposed over the NSHM/JS boundary, where only
 /// opaque handles cross; Rust drivers read verified metadata from the registry.
 /// External crates cannot construct this type: verification is the only source.
+#[non_exhaustive]
 pub struct VerifiedRuntime {
     /// The opaque token issued to callers.
     pub handle: RuntimeHandle,
@@ -116,8 +117,6 @@ pub struct VerifiedRuntime {
     pub args: Vec<String>,
     /// The executable identity observed during verification.
     pub file_id: FileId,
-    /// Prevents construction outside this module; verification is the sole source.
-    _seal: (),
 }
 
 #[cfg(unix)]
@@ -166,7 +165,6 @@ impl VerifiedRuntime {
             canonical,
             args,
             file_id,
-            _seal: (),
         })
     }
 }

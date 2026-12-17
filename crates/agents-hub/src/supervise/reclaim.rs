@@ -4,8 +4,6 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-
-
 /// Why the tree is being reclaimed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,9 +175,7 @@ mod unix {
     use rustix::io::Errno;
     use rustix::process::{Pid, Signal};
 
-    use super::{
-        Cleanup, LeaderExit, ReclaimProof, ReclaimRequest, Survivor, TreeExit,
-    };
+    use super::{Cleanup, LeaderExit, ReclaimProof, ReclaimRequest, Survivor, TreeExit};
 
     #[derive(Debug)]
     struct ProcEntry {
@@ -241,7 +237,7 @@ mod unix {
                 comm: entry.comm.clone(),
             })
             .collect();
-        let state = match probe_group(pgid) {
+        match probe_group(pgid) {
             Probe::Present => {
                 if live.is_empty() {
                     if entries.is_empty() {
@@ -281,8 +277,7 @@ mod unix {
                 }
             }
             Probe::Failed(detail) => GroupState::Unverified(detail),
-        };
-        state
+        }
     }
 
     fn leader_exited_now(pid: u32) -> bool {
@@ -324,12 +319,7 @@ mod unix {
         }
     }
 
-    async fn wait_clear(
-        pgid: u32,
-        leader_pid: u32,
-        grace: Duration,
-        poll: Duration,
-    ) -> bool {
+    async fn wait_clear(pgid: u32, leader_pid: u32, grace: Duration, poll: Duration) -> bool {
         let start = Instant::now();
         loop {
             let state = observe_group(pgid, leader_exited_now(leader_pid));
@@ -400,8 +390,7 @@ mod unix {
         if !leader_reaped {
             // An observation failure leaves the leader owned and unreaped; do not
             // use a failed observation as evidence that the group is already clear.
-            let leader_exited =
-                !leader_observation_failed && leader_exited_now(id.pid);
+            let leader_exited = !leader_observation_failed && leader_exited_now(id.pid);
             let initial = observe_group(id.pgid, leader_exited);
 
             // Early-exit fast path: an exited leader with no live group members needs no signal.
@@ -460,7 +449,7 @@ mod unix {
         let leader_exit = if leader_reaped {
             LeaderExit::NotObserved
         } else if group_clear {
-            match leader.as_deref_mut() {
+            match leader {
                 Some(child) => {
                     if reap_leader(child, request.budget.kill_grace, poll).await {
                         LeaderExit::Exited
@@ -662,8 +651,7 @@ mod unix {
         }
 
         // The C layout is fixed by the macOS SDK headers (sys/proc_info.h).
-        const _: () =
-            assert!(std::mem::size_of::<ProcBsdInfo>() == 136);
+        const _: () = assert!(std::mem::size_of::<ProcBsdInfo>() == 136);
 
         fn clear_errno() {
             // SAFETY: __error() returns the thread-local errno pointer on macOS.
@@ -676,7 +664,10 @@ mod unix {
         }
 
         fn c_string(bytes: &[u8]) -> String {
-            let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+            let end = bytes
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(bytes.len());
             String::from_utf8_lossy(&bytes[..end]).into_owned()
         }
 
@@ -690,12 +681,7 @@ mod unix {
                 clear_errno();
                 // SAFETY: buffer is valid for byte_len bytes and written only by the OS.
                 let result = unsafe {
-                    proc_listpids(
-                        PROC_PGRP_ONLY,
-                        pgid,
-                        buffer.as_mut_ptr().cast(),
-                        byte_len,
-                    )
+                    proc_listpids(PROC_PGRP_ONLY, pgid, buffer.as_mut_ptr().cast(), byte_len)
                 };
                 let errno = current_errno();
                 if result < 0 {
@@ -745,7 +731,10 @@ mod unix {
             }
             let end = (length as usize).min(buffer.len());
             let bytes = &buffer[..end];
-            let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+            let end = bytes
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(bytes.len());
             Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
         }
 
@@ -832,7 +821,11 @@ mod unix {
             for dir_entry in proc_dir {
                 let dir_entry =
                     dir_entry.map_err(|error| format!("cannot read /proc entry: {error}"))?;
-                let Some(name) = dir_entry.file_name().as_os_str().to_str().map(str::to_owned)
+                let Some(name) = dir_entry
+                    .file_name()
+                    .as_os_str()
+                    .to_str()
+                    .map(str::to_owned)
                 else {
                     continue;
                 };

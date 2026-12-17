@@ -1,4 +1,7 @@
 #![cfg(unix)]
+#![cfg(feature = "acp")]
+// Probe tests serialize environment mutations with a process-wide lock held across awaits.
+#![allow(clippy::await_holding_lock)]
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -270,7 +273,7 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
                             refusal.code.as_str(),
                             refusal.message
                         );
-                        return Outcome::HandshakeFailed(refusal.code);
+                        Outcome::HandshakeFailed(refusal.code)
                     }
                 }
             }

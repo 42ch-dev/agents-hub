@@ -56,12 +56,20 @@ fn read(path: &Path, attempt_id: &str, launch: Instant) -> Result<Option<Instant
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(refusal(Refusal::ProtocolError, "carrier receipt is unreadable")),
+        Err(_) => {
+            return Err(refusal(
+                Refusal::ProtocolError,
+                "carrier receipt is unreadable",
+            ));
+        }
     };
     let receipt: Receipt = serde_json::from_slice(&bytes)
         .map_err(|_| refusal(Refusal::ProtocolError, "carrier receipt shape is invalid"))?;
     if !receipt.matches(attempt_id) {
-        return Err(refusal(Refusal::CapabilityUnproven, "carrier receipt identity or roster mismatch"));
+        return Err(refusal(
+            Refusal::CapabilityUnproven,
+            "carrier receipt identity or roster mismatch",
+        ));
     }
     receipt
         .landed(launch)
@@ -78,26 +86,41 @@ pub(crate) fn poll_with_bound(
     bound: Duration,
 ) -> Result<Option<Instant>, Refused> {
     if closed(dir) {
-        return Err(refusal(Refusal::CapabilityUnproven, "carrier closed before admission"));
+        return Err(refusal(
+            Refusal::CapabilityUnproven,
+            "carrier closed before admission",
+        ));
     }
     let server = read(&dir.join("mcp-ready.json"), attempt_id, launch);
     if closed(dir) {
-        return Err(refusal(Refusal::CapabilityUnproven, "carrier closed before admission"));
+        return Err(refusal(
+            Refusal::CapabilityUnproven,
+            "carrier closed before admission",
+        ));
     }
     let server = server?;
     let client = read(&dir.join("dsh-ready.json"), attempt_id, launch);
     if closed(dir) {
-        return Err(refusal(Refusal::CapabilityUnproven, "carrier closed before admission"));
+        return Err(refusal(
+            Refusal::CapabilityUnproven,
+            "carrier closed before admission",
+        ));
     }
     let client = client?;
     if closed(dir) {
-        return Err(refusal(Refusal::CapabilityUnproven, "carrier closed before admission"));
+        return Err(refusal(
+            Refusal::CapabilityUnproven,
+            "carrier closed before admission",
+        ));
     }
     match (server, client) {
         (Some(server), Some(client)) => {
             let landing = server.max(client);
             if landing > launch + bound {
-                return Err(refusal(Refusal::Timeout, "carrier landing proof exceeded admission bound"));
+                return Err(refusal(
+                    Refusal::Timeout,
+                    "carrier landing proof exceeded admission bound",
+                ));
             }
             Ok(Some(landing))
         }
@@ -120,21 +143,56 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let launch = Instant::now();
         let landing = Duration::from_secs(1);
-        std::fs::write(dir.path().join("mcp-ready.json"), receipt("a", landing).to_string()).expect("write");
-        std::fs::write(dir.path().join("dsh-ready.json"), receipt("a", landing).to_string()).expect("write");
-        assert!(poll_with_bound(dir.path(), "a", launch, ADMISSION_BOUND).expect("ready").is_some());
-        assert_eq!(poll_with_bound(dir.path(), "b", launch, ADMISSION_BOUND).expect_err("foreign").code, Refusal::CapabilityUnproven);
+        std::fs::write(
+            dir.path().join("mcp-ready.json"),
+            receipt("a", landing).to_string(),
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("dsh-ready.json"),
+            receipt("a", landing).to_string(),
+        )
+        .expect("write");
+        assert!(
+            poll_with_bound(dir.path(), "a", launch, ADMISSION_BOUND)
+                .expect("ready")
+                .is_some()
+        );
+        assert_eq!(
+            poll_with_bound(dir.path(), "b", launch, ADMISSION_BOUND)
+                .expect_err("foreign")
+                .code,
+            Refusal::CapabilityUnproven
+        );
         std::fs::write(dir.path().join("dsh-closed.json"), "{}").expect("write");
-        assert_eq!(poll_with_bound(dir.path(), "a", launch, ADMISSION_BOUND).expect_err("closed").code, Refusal::CapabilityUnproven);
+        assert_eq!(
+            poll_with_bound(dir.path(), "a", launch, ADMISSION_BOUND)
+                .expect_err("closed")
+                .code,
+            Refusal::CapabilityUnproven
+        );
     }
 
     #[test]
     fn landing_proofs_enforce_deadline_even_for_late_observation() {
         let dir = tempfile::tempdir().expect("dir");
         let launch = Instant::now() - ADMISSION_BOUND - Duration::from_secs(1);
-        std::fs::write(dir.path().join("mcp-ready.json"), receipt("a", ADMISSION_BOUND + Duration::from_secs(1)).to_string()).expect("write");
-        std::fs::write(dir.path().join("dsh-ready.json"), receipt("a", Duration::from_secs(1)).to_string()).expect("write");
-        assert_eq!(poll_with_bound(dir.path(), "a", launch, ADMISSION_BOUND).expect_err("late").code, Refusal::Timeout);
+        std::fs::write(
+            dir.path().join("mcp-ready.json"),
+            receipt("a", ADMISSION_BOUND + Duration::from_secs(1)).to_string(),
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("dsh-ready.json"),
+            receipt("a", Duration::from_secs(1)).to_string(),
+        )
+        .expect("write");
+        assert_eq!(
+            poll_with_bound(dir.path(), "a", launch, ADMISSION_BOUND)
+                .expect_err("late")
+                .code,
+            Refusal::Timeout
+        );
     }
 
     #[test]
@@ -142,9 +200,21 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let launch = Instant::now() - ADMISSION_BOUND - Duration::from_secs(1);
         let landing = Duration::from_secs(1);
-        std::fs::write(dir.path().join("mcp-ready.json"), receipt("a", landing).to_string()).expect("write");
-        std::fs::write(dir.path().join("dsh-ready.json"), receipt("a", landing).to_string()).expect("write");
-        assert!(poll_with_bound(dir.path(), "a", launch, ADMISSION_BOUND).expect("timely").is_some());
+        std::fs::write(
+            dir.path().join("mcp-ready.json"),
+            receipt("a", landing).to_string(),
+        )
+        .expect("write");
+        std::fs::write(
+            dir.path().join("dsh-ready.json"),
+            receipt("a", landing).to_string(),
+        )
+        .expect("write");
+        assert!(
+            poll_with_bound(dir.path(), "a", launch, ADMISSION_BOUND)
+                .expect("timely")
+                .is_some()
+        );
     }
 
     #[test]
@@ -152,7 +222,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let launch = Instant::now() - ADMISSION_BOUND - Duration::from_secs(1);
         let started = Instant::now();
-        assert!(poll_with_bound(dir.path(), "a", launch, ADMISSION_BOUND).expect("absent").is_none());
+        assert!(
+            poll_with_bound(dir.path(), "a", launch, ADMISSION_BOUND)
+                .expect("absent")
+                .is_none()
+        );
         assert!(started.elapsed() < Duration::from_millis(100));
     }
 }

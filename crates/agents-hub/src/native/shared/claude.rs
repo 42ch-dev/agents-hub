@@ -21,11 +21,11 @@ use crate::{
 };
 use async_trait::async_trait;
 use claude_codes::client_async::ResponseStream;
+use claude_codes::io::ResultSubtype;
 use claude_codes::{
     AsyncClient, ClaudeCliBuilder, ClaudeOutput, ContentBlock, Error as ClaudeError,
     ToolResultContent,
 };
-use claude_codes::io::ResultSubtype;
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
@@ -54,7 +54,13 @@ fn declared_capabilities() -> Capabilities {
 }
 
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
-    if matches!(transport, Transport::NativeSdk { sdk: Sdk::Claude, .. }) {
+    if matches!(
+        transport,
+        Transport::NativeSdk {
+            sdk: Sdk::Claude,
+            ..
+        }
+    ) {
         Ok(())
     } else {
         Err(Refusal::Unsupported.into())
@@ -66,10 +72,7 @@ struct Connected {
     tree: TreeGuard,
 }
 
-async fn spawn_connected(
-    verified: &VerifiedRuntime,
-    cwd: &Path,
-) -> Result<Connected, Refused> {
+async fn spawn_connected(verified: &VerifiedRuntime, cwd: &Path) -> Result<Connected, Refused> {
     let builder = ClaudeCliBuilder::new()
         .command(verified.canonical.clone())
         .working_directory(cwd);
@@ -266,7 +269,10 @@ fn process_output(
             } else {
                 StopReason::Refused(Refusal::ProtocolError)
             };
-            Ok(Some(TurnOutcome { stop, usage: *usage }))
+            Ok(Some(TurnOutcome {
+                stop,
+                usage: *usage,
+            }))
         }
         ClaudeOutput::Error(_) => Err(Refusal::ProtocolError.into()),
         _ => Ok(None),
@@ -425,11 +431,7 @@ impl ClaudeSession {
         self.close_proof.lock().await.clone()
     }
 
-    async fn run_turn(
-        &self,
-        prompt: &str,
-        sink: &dyn FrameSink,
-    ) -> Result<TurnOutcome, Refused> {
+    async fn run_turn(&self, prompt: &str, sink: &dyn FrameSink) -> Result<TurnOutcome, Refused> {
         let mut client = self.client.lock().await;
         let mut stream = client.query_stream(prompt).await.map_err(sdk_error)?;
         let phase = drain_stream(
@@ -441,7 +443,6 @@ impl ClaudeSession {
             &self.close_notify,
         )
         .await;
-        drop(stream);
         match phase {
             StreamPhase::Done(result) => result,
             StreamPhase::Closed => Ok(cancelled_outcome()),
@@ -509,9 +510,7 @@ impl Session for ClaudeSession {
         let was_cancelled = self.cancel_requested.load(Ordering::Acquire);
         match result {
             Ok(outcome) => {
-                let cancel_result = if was_cancelled
-                    && outcome.stop != StopReason::Cancelled
-                {
+                let cancel_result = if was_cancelled && outcome.stop != StopReason::Cancelled {
                     Err(Refusal::InvalidInput)
                 } else {
                     Ok(())
@@ -562,7 +561,7 @@ impl Session for ClaudeSession {
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(result) = self.cancel_complete.lock().await.clone() {
+            if let Some(result) = *self.cancel_complete.lock().await {
                 return result.map_err(Refused::from);
             }
             if !self.active_turn.load(Ordering::Acquire) {

@@ -456,17 +456,19 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, ()> {
     if values.len() % 4 == 1 {
         return Err(());
     }
-    if padding > 0 && ((values.len() + padding) % 4 != 0 || padding != (4 - values.len() % 4) % 4) {
+    if padding > 0
+        && (!(values.len() + padding).is_multiple_of(4) || padding != (4 - values.len() % 4) % 4)
+    {
         return Err(());
     }
     let mut out = Vec::with_capacity(values.len() * 3 / 4);
-    let mut chunks = values.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = values.as_chunks::<4>();
+    for chunk in chunks {
         out.push((chunk[0] << 2) | (chunk[1] >> 4));
         out.push((chunk[1] << 4) | (chunk[2] >> 2));
         out.push((chunk[2] << 6) | chunk[3]);
     }
-    match chunks.remainder() {
+    match remainder {
         [] => {}
         [first, second] => {
             out.push((first << 2) | (second >> 4));
@@ -595,23 +597,23 @@ impl Process {
                         "omp assistant identity differs from the consent",
                     ));
                 }
-                if let Some(upstream) = message.get("upstreamProvider") {
-                    if upstream.as_str() != Some(consent.provider.as_str()) {
-                        self.inbox_failure = Some(Refusal::UpstreamChanged);
-                        return Err(refused(
-                            Refusal::UpstreamChanged,
-                            "omp upstream provider differs from the consent",
-                        ));
-                    }
+                if let Some(upstream) = message.get("upstreamProvider")
+                    && upstream.as_str() != Some(consent.provider.as_str())
+                {
+                    self.inbox_failure = Some(Refusal::UpstreamChanged);
+                    return Err(refused(
+                        Refusal::UpstreamChanged,
+                        "omp upstream provider differs from the consent",
+                    ));
                 }
-                if let Some(upstream) = message.get("upstreamModel") {
-                    if upstream.as_str() != Some(consent.model_id.as_str()) {
-                        self.inbox_failure = Some(Refusal::UpstreamChanged);
-                        return Err(refused(
-                            Refusal::UpstreamChanged,
-                            "omp upstream model differs from the consent",
-                        ));
-                    }
+                if let Some(upstream) = message.get("upstreamModel")
+                    && upstream.as_str() != Some(consent.model_id.as_str())
+                {
+                    self.inbox_failure = Some(Refusal::UpstreamChanged);
+                    return Err(refused(
+                        Refusal::UpstreamChanged,
+                        "omp upstream model differs from the consent",
+                    ));
                 }
                 self.matched_assistant = true;
                 Ok(())
@@ -725,6 +727,7 @@ async fn write_line(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn request(
     process: &mut Process,
     prefix: &str,
@@ -756,12 +759,7 @@ async fn request(
     )
     .await?;
     let frame = process
-        .next_frame(
-            deadline,
-            cancel_requested,
-            cancel_notify,
-            consent,
-        )
+        .next_frame(deadline, cancel_requested, cancel_notify, consent)
         .await?;
     if frame.get("type").and_then(Value::as_str) != Some("response") {
         return Err(protocol_error("omp RPC returned an unexpected reply"));
@@ -818,12 +816,11 @@ async fn handshake(
 }
 
 fn reject_enabled(data: &Value) -> Result<(), Refused> {
-    if let Some(object) = data.as_object() {
-        if let Some(enabled) = object.get("enabled") {
-            if enabled != &Value::Bool(false) {
-                return Err(protocol_error("omp session control was not disabled"));
-            }
-        }
+    if let Some(object) = data.as_object()
+        && let Some(enabled) = object.get("enabled")
+        && enabled != &Value::Bool(false)
+    {
+        return Err(protocol_error("omp session control was not disabled"));
     }
     Ok(())
 }
@@ -905,6 +902,7 @@ async fn run_prelude(
     pure_omp::check_prelude(&state, &models, consent)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_prompt(
     process: &mut Process,
     message: String,
@@ -937,12 +935,7 @@ async fn send_prompt(
     )
     .await?;
     let response = process
-        .next_frame(
-            deadline,
-            cancel_requested,
-            cancel_notify,
-            consent,
-        )
+        .next_frame(deadline, cancel_requested, cancel_notify, consent)
         .await?;
     if response.get("type").and_then(Value::as_str) != Some("response") {
         return Err(protocol_error(
@@ -1140,17 +1133,17 @@ fn create_run_dir(caller_cwd: &Path) -> Result<PathBuf, Refused> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..100 {
         let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        let run_dir = caller_cwd.join(format!(
-            ".omp-run-{}-{nonce}",
-            std::process::id()
-        ));
+        let run_dir = caller_cwd.join(format!(".omp-run-{}-{nonce}", std::process::id()));
         match std::fs::DirBuilder::new().mode(0o700).create(&run_dir) {
             Ok(()) => return Ok(run_dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => break,
         }
     }
-    Err(refused(Refusal::SpawnFailed, "omp RPC private run directory cannot be created"))
+    Err(refused(
+        Refusal::SpawnFailed,
+        "omp RPC private run directory cannot be created",
+    ))
 }
 
 /// A live supervised `omp --mode rpc` session.
@@ -1435,13 +1428,7 @@ impl Session for OmpRpcSession {
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
-        let result = self
-            .run_turn(
-                pure,
-                sink,
-                &self.writes,
-            )
-            .await;
+        let result = self.run_turn(pure, sink, &self.writes).await;
         let error = match result {
             Ok(outcome) => {
                 *self.cancel_complete.lock().await = Some(Ok(()));
@@ -1498,7 +1485,7 @@ impl Session for OmpRpcSession {
         self.cancel_notify.notify_one();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if let Some(result) = self.cancel_complete.lock().await.clone() {
+            if let Some(result) = *self.cancel_complete.lock().await {
                 return result.map_err(Refused::from);
             }
             if !self.active.load(Ordering::Acquire) {
@@ -1613,7 +1600,10 @@ mod tests {
         let session = session_with_proof(proof.clone());
         assert!(session.closed.load(super::Ordering::Acquire));
         for _ in 0..2 {
-            let error = session.close().await.expect_err("failed reclaim must not become success");
+            let error = session
+                .close()
+                .await
+                .expect_err("failed reclaim must not become success");
             assert_eq!(error.code, Refusal::ReclaimUnverified);
             assert_eq!(session.reclaim_proof().await, Some(proof.clone()));
         }
@@ -1665,7 +1655,8 @@ mod tests {
     #[test]
     fn reclaim_refusal_preserves_attestation_error_as_source() {
         let proof = failed_proof();
-        let attestation_error = super::refused(Refusal::PreludeStateMissing, "fixture attestation failed");
+        let attestation_error =
+            super::refused(Refusal::PreludeStateMissing, "fixture attestation failed");
         let retained = super::attestation_failure(attestation_error, proof);
         assert_eq!(retained.code, Refusal::ReclaimUnverified);
         let source = retained
@@ -1754,7 +1745,10 @@ mod tests {
             ))
             .expect("frame at the accepted boundary");
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0]["p"].as_str().map(str::len), Some(MAX_PENDING_CHUNKS - 8));
+        assert_eq!(
+            frames[0]["p"].as_str().map(str::len),
+            Some(MAX_PENDING_CHUNKS - 8)
+        );
         assert_eq!(assembler.pending_parts, 0);
         assert_eq!(assembler.pending_bytes, 0);
 
@@ -1786,7 +1780,13 @@ mod tests {
         for index in 0..MAX_PENDING_CHUNKS - 1 {
             assert!(
                 assembler
-                    .push_line(&chunk("other", index, MAX_PENDING_CHUNKS, MAX_PENDING_CHUNKS, "x"))
+                    .push_line(&chunk(
+                        "other",
+                        index,
+                        MAX_PENDING_CHUNKS,
+                        MAX_PENDING_CHUNKS,
+                        "x"
+                    ))
                     .is_ok(),
                 "part {index} below the per-connection bound"
             );
@@ -1805,7 +1805,13 @@ mod tests {
 
         let mut empty = FrameAssembler::default();
         let error = empty
-            .push_line(&chunk("empty", 0, MAX_PENDING_CHUNKS, MAX_PENDING_CHUNKS, ""))
+            .push_line(&chunk(
+                "empty",
+                0,
+                MAX_PENDING_CHUNKS,
+                MAX_PENDING_CHUNKS,
+                "",
+            ))
             .expect_err("empty chunk cannot retain progress");
         assert_eq!(error.code, Refusal::ProtocolError);
         assert!(empty.pending.is_empty());
@@ -1814,7 +1820,13 @@ mod tests {
 
         let mut too_many_parts = FrameAssembler::default();
         let error = too_many_parts
-            .push_line(&chunk("count", 0, MAX_PENDING_CHUNKS, MAX_PENDING_CHUNKS - 1, "x"))
+            .push_line(&chunk(
+                "count",
+                0,
+                MAX_PENDING_CHUNKS,
+                MAX_PENDING_CHUNKS - 1,
+                "x",
+            ))
             .expect_err("count cannot exceed byteLength");
         assert_eq!(error.code, Refusal::ProtocolError);
         let mut oversized = FrameAssembler::default();

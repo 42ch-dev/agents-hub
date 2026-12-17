@@ -109,7 +109,9 @@ fn parse_session(state: &Value) -> Option<SessionSeal> {
     })
 }
 
-fn parse_model_list(available_models: &Value) -> (Option<Vec<Destination>>, Option<Vec<Value>>, bool) {
+fn parse_model_list(
+    available_models: &Value,
+) -> (Option<Vec<Destination>>, Option<Vec<Value>>, bool) {
     let Some(list) = object(available_models)
         .and_then(|response| response.get("models"))
         .and_then(Value::as_array)
@@ -297,7 +299,10 @@ mod tests {
             "https://[]/v1",
             "https://[gggg::1]/v1",
         ] {
-            assert!(!readable_base_url(base_url), "accepted malformed {base_url}");
+            assert!(
+                !readable_base_url(base_url),
+                "accepted malformed {base_url}"
+            );
         }
         for base_url in [
             "http://127.0.0.1:43117/v1",
@@ -326,8 +331,7 @@ mod tests {
                 .code,
             Refusal::PreludeModelUnreadable
         );
-        let sole_invalid_url =
-            json!({"models": [model_with_url("https://:443")]});
+        let sole_invalid_url = json!({"models": [model_with_url("https://:443")]});
         assert_eq!(
             check_prelude(&state(), &sole_invalid_url, &consent())
                 .unwrap_err()
@@ -366,7 +370,10 @@ mod tests {
             Refusal::SealSystemPromptNotEmpty
         );
         let mut unreadable_list = models();
-        unreadable_list["models"][0].as_object_mut().expect("model object").remove("api");
+        unreadable_list["models"][0]
+            .as_object_mut()
+            .expect("model object")
+            .remove("api");
         let mut changed_consent = consent();
         changed_consent.provider = "other-provider".into();
         assert_eq!(
@@ -398,7 +405,11 @@ mod tests {
             Refusal::DestinationChanged
         );
         assert_eq!(
-            check_prelude(&state(), &equal_valid, &consent()).expect("matching prelude").models.as_ref().map(Vec::len),
+            check_prelude(&state(), &equal_valid, &consent())
+                .expect("matching prelude")
+                .models
+                .as_ref()
+                .map(Vec::len),
             Some(1)
         );
     }

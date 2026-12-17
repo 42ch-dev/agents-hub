@@ -19,15 +19,15 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use agents_hub::supervise::{
-    AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
-    TreeExit,
+    AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
+    Supervisor, TreeExit,
 };
 use agents_hub::{
     DenyAll, Destination, Driver, FrameSink, PureReasoning, Refusal, Refused, RuntimeRegistry,
     SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
-use agents_hub_loopback::LoopbackServer;
 use agents_hub::{OmpRpcDriver, OmpRpcSession};
+use agents_hub_loopback::LoopbackServer;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -41,8 +41,7 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     kill_grace: Duration::from_millis(500),
     poll: Duration::from_millis(10),
 };
-const SANDBOX_PROFILE: &str =
-    "(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip \"localhost:*\"))";
+const SANDBOX_PROFILE: &str = "(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip \"localhost:*\"))";
 
 const REFUSAL_CASES: &[(&str, Refusal)] = &[
     ("state-missing", Refusal::PreludeStateMissing),
@@ -234,10 +233,9 @@ fn safe_path() -> OsString {
     for name in ["omp", "nsh"] {
         if let Some(parent) =
             find_program(name).and_then(|path| path.parent().map(Path::to_path_buf))
+            && !paths.contains(&parent)
         {
-            if !paths.contains(&parent) {
-                paths.push(parent);
-            }
+            paths.push(parent);
         }
     }
     for fixed in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
@@ -338,7 +336,11 @@ fn assert_clean(proof: &ReclaimProof) {
 
 fn assert_sealed_launch(log: &Path) {
     let entries = invocations(log);
-    assert_eq!(entries.len(), 1, "wrapper log is stale or missing: {entries:?}");
+    assert_eq!(
+        entries.len(),
+        1,
+        "wrapper log is stale or missing: {entries:?}"
+    );
     let invocation = &entries[0];
     let args: Vec<String> = invocation["argv"]
         .as_array()
@@ -398,7 +400,9 @@ fn assert_sealed_launch(log: &Path) {
         .filter(|key| !platform.contains(key) && !key.starts_with("__CF_"))
         .collect();
     let expected_env: std::collections::BTreeSet<&str> =
-        ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL"].into_iter().collect();
+        ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL"]
+            .into_iter()
+            .collect();
     assert_eq!(actual, expected_env, "wrapper env allowlist drift");
     let logged_home = env
         .get("HOME")
@@ -509,8 +513,15 @@ async fn run_case(
         recorder.frames().len(),
         new_chat_requests,
         after_requests - before_requests,
-        match &proof.cleanup { Cleanup::Done { .. } => "done", _ => "failed" },
-        match &proof.tree_exit { TreeExit::Gone => "gone", TreeExit::ZombiesOnly => "zombies_only", _ => "failed" },
+        match &proof.cleanup {
+            Cleanup::Done { .. } => "done",
+            _ => "failed",
+        },
+        match &proof.tree_exit {
+            TreeExit::Gone => "gone",
+            TreeExit::ZombiesOnly => "zombies_only",
+            _ => "failed",
+        },
     );
 }
 
@@ -581,7 +592,10 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
     let dirs = run_dirs(&cwd);
     assert_eq!(dirs.len(), 1, "one private run directory");
     let run_dir = &dirs[0];
-    assert_eq!(fs::metadata(run_dir).expect("run dir mode").mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(run_dir).expect("run dir mode").mode() & 0o777,
+        0o700
+    );
     let models = fs::read_to_string(run_dir.join(".omp/agent/models.yml")).expect("models.yml");
     assert_eq!(models.matches("- id:").count(), 1);
     assert!(models.contains("\"loopback\":"));
@@ -594,7 +608,10 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
     assert!(overlay.contains("enabledModels:"));
     assert!(overlay.contains("modelFallback: false"));
     assert!(overlay.contains("offline: true"));
-    assert_eq!(fs::read_to_string(run_dir.join(".env")).expect(".env"), "NULL_PROMPT=true\n");
+    assert_eq!(
+        fs::read_to_string(run_dir.join(".env")).expect(".env"),
+        "NULL_PROMPT=true\n"
+    );
     assert_sealed_launch(&log);
 
     let requests = server.requests().get().to_vec();
@@ -608,33 +625,52 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
         "positive turn must make exactly one chat completions request: {requests:?}"
     );
     assert!(
-        requests.iter().all(|request| !request.path.contains("__omp_case__")),
+        requests
+            .iter()
+            .all(|request| !request.path.contains("__omp_case__")),
         "positive turn used a refusal case URL"
     );
     for request in &chat_requests {
         assert_eq!(
-            request.body.as_ref().and_then(|body| body.get("model")).and_then(Value::as_str),
+            request
+                .body
+                .as_ref()
+                .and_then(|body| body.get("model"))
+                .and_then(Value::as_str),
             Some("loopback-model")
         );
     }
     for request in &requests {
         assert!(
-            !request.headers.keys().any(|key| key.contains("authorization") && request.headers[key] != "[redacted]"),
+            !request
+                .headers
+                .keys()
+                .any(|key| key.contains("authorization") && request.headers[key] != "[redacted]"),
             "loopback capture contained an unredacted authorization header"
         );
     }
     let request_count = requests.len();
     let proof = session.close().await.expect("close after positive turn");
     assert_clean(&proof);
-    assert!(run_dirs(&cwd).is_empty(), "positive run dir was not removed");
+    assert!(
+        run_dirs(&cwd).is_empty(),
+        "positive run dir was not removed"
+    );
     println!(
         "OMP_LOOPBACK_POSITIVE promptWrites={} rpcWrites={} frames={} requestCount={} close={}/{}",
         writes.prompts(),
         writes.writes(),
         recorder.frames().len(),
         request_count,
-        match &proof.cleanup { Cleanup::Done { .. } => "done", _ => "failed" },
-        match &proof.tree_exit { TreeExit::Gone => "gone", TreeExit::ZombiesOnly => "zombies_only", _ => "failed" },
+        match &proof.cleanup {
+            Cleanup::Done { .. } => "done",
+            _ => "failed",
+        },
+        match &proof.tree_exit {
+            TreeExit::Gone => "gone",
+            TreeExit::ZombiesOnly => "zombies_only",
+            _ => "failed",
+        },
     );
 }
 
@@ -737,7 +773,10 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
     .expect("omp version budget")
     .expect("omp version");
     let version = String::from_utf8_lossy(&version.stdout).trim().to_owned();
-    assert!(version.starts_with("omp/"), "unexpected omp version: {version}");
+    assert!(
+        version.starts_with("omp/"),
+        "unexpected omp version: {version}"
+    );
     let spawned = Supervisor::new()
         .spawn_command(sanitized_launcher(&home))
         .await
@@ -776,16 +815,20 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
         ("destination-changed", "DESTINATION_CHANGED"),
         ("upstream-changed", "UPSTREAM_CHANGED"),
     ] {
-        let marker = format!(
-            "OMP_LOOPBACK_REFUSAL case={case} code={code} promptWrites=0"
+        let marker = format!("OMP_LOOPBACK_REFUSAL case={case} code={code} promptWrites=0");
+        assert!(
+            stdout.contains(&marker),
+            "missing refusal marker {marker}: {stdout}"
         );
-        assert!(stdout.contains(&marker), "missing refusal marker {marker}: {stdout}");
     }
     assert!(
         stdout.contains("\"refusals\":8") && stdout.contains("test result: ok"),
         "incomplete omp child result: {stdout}"
     );
-    for line in stdout.lines().filter(|line| line.starts_with("OMP_LOOPBACK_")) {
+    for line in stdout
+        .lines()
+        .filter(|line| line.starts_with("OMP_LOOPBACK_"))
+    {
         println!("{line}");
     }
     println!(
@@ -904,8 +947,11 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     let installed_wrapper = bin.join("omp");
     // Host discovery follows shebang interpreters, so NSHM's PATH enrichment
     // requires a real executable here rather than a shell script wrapper.
-    fs::copy(env!("CARGO_BIN_EXE_omp-loopback-wrapper"), &installed_wrapper)
-        .expect("install wrapper binary");
+    fs::copy(
+        env!("CARGO_BIN_EXE_omp-loopback-wrapper"),
+        &installed_wrapper,
+    )
+    .expect("install wrapper binary");
     fs::set_permissions(&installed_wrapper, fs::Permissions::from_mode(0o755))
         .expect("wrapper binary mode");
 
@@ -928,7 +974,10 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
             "AGENTS_HUB_LOOPBACK_BASE_URL",
             OsString::from(server.base_url()),
         ),
-        ("AGENTS_HUB_LOOPBACK_MODEL", OsString::from("loopback-model")),
+        (
+            "AGENTS_HUB_LOOPBACK_MODEL",
+            OsString::from("loopback-model"),
+        ),
         ("CARGO_NET_OFFLINE", OsString::from("true")),
     ];
     for (key, subdir) in [
@@ -1012,13 +1061,15 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
             format!(
                 "installed={} mode={:?} log={}",
                 installed_wrapper.is_file(),
-                fs::metadata(&installed_wrapper).map(|meta| format!("{:o}", meta.permissions().mode())),
+                fs::metadata(&installed_wrapper)
+                    .map(|meta| format!("{:o}", meta.permissions().mode())),
                 wrapper_text.chars().take(1200).collect::<String>()
             )
         }
     );
     assert!(
-        !output_text.contains("SKIPPED_NO_LOOPBACK_HOOK") && !output_text.contains("SKIPPED_NO_RUNTIME"),
+        !output_text.contains("SKIPPED_NO_LOOPBACK_HOOK")
+            && !output_text.contains("SKIPPED_NO_RUNTIME"),
         "mind-viewer launcher did not execute the real loopback branch: {output_text}"
     );
     assert!(
@@ -1036,14 +1087,22 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         ("upstream-changed", "UPSTREAM_CHANGED"),
     ] {
         let marker = format!("OMP_LOOPBACK_REFUSAL case={case} code={code} promptWrites=0");
-        assert!(output_text.contains(&marker), "mind-viewer refusal marker missing {marker}: {output_text}");
+        assert!(
+            output_text.contains(&marker),
+            "mind-viewer refusal marker missing {marker}: {output_text}"
+        );
     }
     assert!(
-        output_text.contains("OMP_LOOPBACK_MATRIX positive=pass refusals=8 refusalPromptWrites=0 refusalFrames=0"),
+        output_text.contains(
+            "OMP_LOOPBACK_MATRIX positive=pass refusals=8 refusalPromptWrites=0 refusalFrames=0"
+        ),
         "mind-viewer matrix marker missing: {output_text}"
     );
     assert_eq!(
-        output_text.lines().filter(|line| line.starts_with("OMP_LOOPBACK_REFUSAL ")).count(),
+        output_text
+            .lines()
+            .filter(|line| line.starts_with("OMP_LOOPBACK_REFUSAL "))
+            .count(),
         8,
         "mind-viewer refusal marker count: {output_text}"
     );
@@ -1068,7 +1127,9 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         "mind-viewer wrapper invocations missing: {}",
         wrapper_entries.len()
     );
-    for line in output_text.lines().filter(|line| line.starts_with("OMP_LOOPBACK_") || line.starts_with("✓ ") || line.starts_with("✓ pure")) {
+    for line in output_text.lines().filter(|line| {
+        line.starts_with("OMP_LOOPBACK_") || line.starts_with("✓ ") || line.starts_with("✓ pure")
+    }) {
         println!("{line}");
     }
     println!(
@@ -1078,4 +1139,3 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     );
     server.shutdown().await;
 }
-

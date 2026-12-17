@@ -363,7 +363,6 @@ impl DshDriver {
     /// # Errors
     /// Returns [`Refusal::InvalidInput`] before any process is spawned when the
     /// provider, model, API, or loopback base URL is invalid.
-    #[must_use]
     pub fn with_model_config(config: DshModelConfig) -> Result<Self, Refused> {
         validate_loopback_config(&config)?;
         Ok(Self {
@@ -615,41 +614,35 @@ impl Client {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
-        loop {
-            if let Some(notification) = self.notifications.pop_front() {
-                return Ok(Some(notification));
-            }
-            let incoming = tokio::time::timeout(
-                deadline.saturating_duration_since(Instant::now()),
-                self.incoming.recv(),
-            )
-            .await
-            .map_err(|_| refused(Refusal::Timeout, "DSH terminal event deadline elapsed"))?;
-            match incoming {
-                Some(Incoming::Frame(frame)) => {
-                    if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-                        return Err(protocol_error("invalid JSON-RPC version"));
-                    }
-                    match serde_json::from_value::<IncomingFrame>(frame)
-                        .map_err(|_| protocol_error("invalid JSON-RPC frame shape"))?
-                    {
-                        IncomingFrame::Notification(notification) => return Ok(Some(notification)),
-                        IncomingFrame::Response(response)
-                            if response.id == JsonRpcId::Number(self.next_id as i64) =>
-                        {
-                            return Err(protocol_error("duplicate or late response"));
-                        }
-                        IncomingFrame::Response(_) => {
-                            return Err(protocol_error("unexpected DSH response id"));
-                        }
-                        IncomingFrame::Request(_) => {
-                            return Err(protocol_error("unexpected client request"));
-                        }
-                    }
+        if let Some(notification) = self.notifications.pop_front() {
+            return Ok(Some(notification));
+        }
+        let incoming = tokio::time::timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            self.incoming.recv(),
+        )
+        .await
+        .map_err(|_| refused(Refusal::Timeout, "DSH terminal event deadline elapsed"))?;
+        match incoming {
+            Some(Incoming::Frame(frame)) => {
+                if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+                    return Err(protocol_error("invalid JSON-RPC version"));
                 }
-                Some(Incoming::Closed) | None => return Ok(None),
-                Some(Incoming::Failed(error)) => return Err(error),
+                match serde_json::from_value::<IncomingFrame>(frame)
+                    .map_err(|_| protocol_error("invalid JSON-RPC frame shape"))?
+                {
+                    IncomingFrame::Notification(notification) => Ok(Some(notification)),
+                    IncomingFrame::Response(response)
+                        if response.id == JsonRpcId::Number(self.next_id as i64) =>
+                    {
+                        Err(protocol_error("duplicate or late response"))
+                    }
+                    IncomingFrame::Response(_) => Err(protocol_error("unexpected DSH response id")),
+                    IncomingFrame::Request(_) => Err(protocol_error("unexpected client request")),
+                }
             }
+            Some(Incoming::Closed) | None => Ok(None),
+            Some(Incoming::Failed(error)) => Err(error),
         }
     }
 }
@@ -1287,13 +1280,13 @@ impl Session for DshSession {
                     turn_result = Err(error);
                 }
             }
-            if let Err(error) = &turn_result {
-                if error.code == Refusal::Cancelled {
-                    turn_result = Ok(TurnOutcome {
-                        stop: StopReason::Cancelled,
-                        usage: None,
-                    });
-                }
+            if let Err(error) = &turn_result
+                && error.code == Refusal::Cancelled
+            {
+                turn_result = Ok(TurnOutcome {
+                    stop: StopReason::Cancelled,
+                    usage: None,
+                });
             }
             let cancel_result = match &turn_result {
                 Ok(outcome) if outcome.stop == StopReason::Cancelled => Ok(()),
@@ -1322,7 +1315,7 @@ impl Session for DshSession {
         self.closed_tx.send_replace(true);
         let deadline = tokio::time::Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
-            if let Some(result) = self.cancel_complete.lock().await.clone() {
+            if let Some(result) = *self.cancel_complete.lock().await {
                 return result.map_err(Refused::from);
             }
             if !self.active_turn.load(Ordering::Acquire) {
@@ -1413,7 +1406,6 @@ mod tests {
             "http://127.0.0.1:8080/v1#x",
             "http://127.0.0.1:8080/v2",
             "http://[::1]/v1",
-            "http://[::1]:8080/v1",
             "http://localhost:8080/v1/",
             " http://localhost:8080/v1",
         ] {

@@ -1,10 +1,13 @@
 #![cfg(unix)]
+// Tests serialize environment mutations with a process-wide lock held across awaits.
+#![allow(clippy::await_holding_lock)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use agents_hub::CodexDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::Supervisor;
@@ -13,7 +16,6 @@ use agents_hub::{
     Refusal, Refused, RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame,
     TurnRequest,
 };
-use agents_hub::CodexDriver;
 use tempfile::TempDir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -82,10 +84,11 @@ impl Fixture {
         report
             .candidates
             .into_iter()
-            .find_map(|(_, verdict)| match verdict {
-                Discovered::Verified(handle) => Some(handle),
+            .map(|(_, verdict)| match verdict {
+                Discovered::Verified(handle) => handle,
                 other => panic!("fixture discovery failed: {other:?}"),
             })
+            .next()
             .expect("verified fixture runtime")
     }
 
@@ -248,7 +251,7 @@ async fn delayed_model_list_and_thread_start_complete_handshake() {
         assert_eq!(requests.matches("model/list").count(), 1, "plan {plan}");
         assert_eq!(requests.matches("thread/start").count(), 1, "plan {plan}");
         session.close().await.expect("close");
-       assert_no_group_members(fixture_pid(&fixture)).await;
+        assert_no_group_members(fixture_pid(&fixture)).await;
     }
 }
 
@@ -271,8 +274,7 @@ async fn probe_failure_peer(
     )
     .expect("install failure peer");
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&peer_path, fs::Permissions::from_mode(0o755))
-        .expect("failure peer mode");
+    fs::set_permissions(&peer_path, fs::Permissions::from_mode(0o755)).expect("failure peer mode");
     let runtime = registry.issue(
         agents_hub::VerifiedRuntime::verify(
             "codex".to_owned(),
@@ -305,12 +307,21 @@ async fn assert_probe_failure_reclaims(
     let members = group_members(peer);
     assert!(members.is_empty(), "probe survivors: {members:?}");
     let drop_witness = fixture.home.join("reclaimed.drop");
-    assert_eq!(fs::read_to_string(&drop_witness).expect("client drop witness"), "after-reclaim");
-    assert!(started.elapsed() < probe_budget, "probe exceeded its deadline");
+    assert_eq!(
+        fs::read_to_string(&drop_witness).expect("client drop witness"),
+        "after-reclaim"
+    );
+    assert!(
+        started.elapsed() < probe_budget,
+        "probe exceeded its deadline"
+    );
     let error = result.expect_err("probe must fail");
     assert_eq!(error.code, expected);
     if expected == Refusal::DescendantsAlive || expected == Refusal::ReclaimUnverified {
-        assert!(error.source.is_some(), "original handshake cause was discarded");
+        assert!(
+            error.source.is_some(),
+            "original handshake cause was discarded"
+        );
     }
 }
 
@@ -552,7 +563,10 @@ async fn cancel_settles_interrupted_turn() {
     wait_turn_started(&fixture).await;
     let started = std::time::Instant::now();
     session.cancel().await.expect("observed interrupt settles");
-    assert!(started.elapsed() < Duration::from_secs(1), "observed cancel missed its settlement budget");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "observed cancel missed its settlement budget"
+    );
     let outcome = turn.await.expect("join").expect("turn result");
     assert_eq!(outcome.stop, StopReason::Cancelled);
     session.close().await.expect("close");
@@ -688,7 +702,9 @@ async fn double_cancel_during_drain_does_not_cancel_next_turn() {
                 Err(error) if error.code == Refusal::InvalidInput => {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-                Err(error) if error.code == Refusal::Timeout && plan == "cancel-drain-timeout" => break,
+                Err(error) if error.code == Refusal::Timeout && plan == "cancel-drain-timeout" => {
+                    break;
+                }
                 Err(error) => panic!("first cancel failed for {plan}: {error:?}"),
             }
         }

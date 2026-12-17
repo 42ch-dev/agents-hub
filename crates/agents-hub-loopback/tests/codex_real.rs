@@ -182,10 +182,9 @@ fn safe_path() -> OsString {
     for name in ["node", "codex"] {
         if let Some(parent) =
             find_program(name).and_then(|path| path.parent().map(Path::to_path_buf))
+            && !paths.contains(&parent)
         {
-            if !paths.contains(&parent) {
-                paths.push(parent);
-            }
+            paths.push(parent);
         }
     }
     for fixed in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
@@ -384,19 +383,19 @@ impl CodexProcess {
         timeout(TURN_BUDGET, async {
             loop {
                 let message = self.read_message().await?;
-                if let Some(method) = message["method"].as_str() {
-                    if method == "turn/completed" {
-                        let status = message["params"]["turn"]["status"]
-                            .as_str()
-                            .or_else(|| message["params"]["status"].as_str())
-                            .ok_or("Codex turn completion omitted status")?;
-                        if status != expected {
-                            return Err(format!(
-                                "Codex turn completed with {status}, expected {expected}"
-                            ));
-                        }
-                        return Ok(message);
+                if let Some(method) = message["method"].as_str()
+                    && method == "turn/completed"
+                {
+                    let status = message["params"]["turn"]["status"]
+                        .as_str()
+                        .or_else(|| message["params"]["status"].as_str())
+                        .ok_or("Codex turn completion omitted status")?;
+                    if status != expected {
+                        return Err(format!(
+                            "Codex turn completed with {status}, expected {expected}"
+                        ));
                     }
+                    return Ok(message);
                 }
                 if let Some(error) = message.get("error") {
                     return Err(format!("Codex turn error: {error:?}"));
@@ -558,8 +557,7 @@ async fn run_codex_child() {
         scope: RequestScope::new(Protocol::OpenAi, Operation::Responses),
         action: FaultAction::NeverRespond,
     });
-    let outcome =
-        turn_exchange(&home, "cancel-loopback", true, Some((&server, before))).await;
+    let outcome = turn_exchange(&home, "cancel-loopback", true, Some((&server, before))).await;
     let (proof, cancel_elapsed) = match outcome {
         Ok(value) => value,
         Err(error) => {

@@ -124,17 +124,17 @@ impl Manifest {
             if ids.insert(&entry.id, ()).is_some() {
                 return Err(ManifestError::DuplicateId(entry.id.clone()));
             }
-            if let Some(previous) = names.insert(normalize_name(&entry.id), &entry.id) {
-                if previous != &entry.id {
-                    return Err(ManifestError::AmbiguousAlias(normalize_name(&entry.id)));
-                }
+            if let Some(previous) = names.insert(normalize_name(&entry.id), &entry.id)
+                && previous != &entry.id
+            {
+                return Err(ManifestError::AmbiguousAlias(normalize_name(&entry.id)));
             }
             for name in entry.command.iter().chain(&entry.aliases) {
                 let name = normalize_name(name);
-                if let Some(previous) = names.insert(name.clone(), &entry.id) {
-                    if previous != &entry.id {
-                        return Err(ManifestError::AmbiguousAlias(name));
-                    }
+                if let Some(previous) = names.insert(name.clone(), &entry.id)
+                    && previous != &entry.id
+                {
+                    return Err(ManifestError::AmbiguousAlias(name));
                 }
             }
         }

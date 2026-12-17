@@ -526,29 +526,28 @@ fn parse_consent(args: &[String], cwd: &std::path::Path) -> Consent {
     let mut model_id = "synthetic-model".to_owned();
     let mut api = "openai-completions".to_owned();
     let mut base_url = "http://127.0.0.1:43117/v1".to_owned();
-    if let Some(position) = args.iter().position(|arg| arg == "--model") {
-        if let Some(value) = args.get(position + 1) {
-            if let Some((head, tail)) = value.split_once('/') {
-                provider = head.to_owned();
-                model_id = tail.to_owned();
-            }
-        }
+    if let Some(position) = args.iter().position(|arg| arg == "--model")
+        && let Some(value) = args.get(position + 1)
+        && let Some((head, tail)) = value.split_once('/')
+    {
+        provider = head.to_owned();
+        model_id = tail.to_owned();
     }
     if let Ok(overlay) = fs::read_to_string(cwd.join("overlay.yml")) {
         for line in overlay.lines() {
             let trimmed = line.trim_start();
-            if let Some(rest) = trimmed.strip_prefix("api: ") {
-                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
-                    api = value;
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("baseUrl: ") {
-                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
-                    base_url = value;
-                }
-            } else if let Some(rest) = trimmed.strip_prefix("model: ") {
-                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
-                    model_id = value;
-                }
+            if let Some(rest) = trimmed.strip_prefix("api: ")
+                && let Ok(value) = serde_json::from_str::<String>(rest.trim())
+            {
+                api = value;
+            } else if let Some(rest) = trimmed.strip_prefix("baseUrl: ")
+                && let Ok(value) = serde_json::from_str::<String>(rest.trim())
+            {
+                base_url = value;
+            } else if let Some(rest) = trimmed.strip_prefix("model: ")
+                && let Ok(value) = serde_json::from_str::<String>(rest.trim())
+            {
+                model_id = value;
             }
         }
     }

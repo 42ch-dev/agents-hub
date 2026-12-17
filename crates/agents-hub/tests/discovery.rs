@@ -92,10 +92,7 @@ fn set_mode(path: &Path, mode: u32) {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) {}
 
-fn answer<'a>(
-    report: &'a agents_hub::discovery::DiscoveryReport,
-    name: &str,
-) -> &'a Discovered {
+fn answer<'a>(report: &'a agents_hub::discovery::DiscoveryReport, name: &str) -> &'a Discovered {
     &report
         .candidates
         .iter()
@@ -254,8 +251,14 @@ async fn detection_only_commands_have_an_explicit_detected_verdict() {
     assert_eq!(report.candidates.len(), 4, "{report:#?}");
     assert_eq!(answer(&report, "ke-detected"), &Discovered::Detected);
     assert_eq!(answer(&report, "ke-detected-alias"), &Discovered::Detected);
-    assert_eq!(answer(&report, "ke-absent-detection"), &Discovered::NotInstalled);
-    assert_eq!(answer(&report, "ke-absent-headless"), &Discovered::NotInstalled);
+    assert_eq!(
+        answer(&report, "ke-absent-detection"),
+        &Discovered::NotInstalled
+    );
+    assert_eq!(
+        answer(&report, "ke-absent-headless"),
+        &Discovered::NotInstalled
+    );
 }
 
 fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
@@ -371,12 +374,10 @@ async fn missing_fish_records_gap_and_uses_fallback() {
     if !Path::new("/usr/bin/fish").exists() {
         assert!(report.answers.iter().any(|answer| matches!(
             answer,
-            agents_hub::discovery::ShellAnswer::Failed(
-                agents_hub::discovery::ProbeFailure {
-                    shell: agents_hub::discovery::ProbeShell::Fish,
-                    ..
-                }
-            )
+            agents_hub::discovery::ShellAnswer::Failed(agents_hub::discovery::ProbeFailure {
+                shell: agents_hub::discovery::ProbeShell::Fish,
+                ..
+            })
         )));
         assert!(report.answers.iter().any(|answer| matches!(
             answer,
@@ -471,8 +472,16 @@ async fn tui_only_and_model_server_entries_stay_detected_without_verification() 
         &registry,
     )
     .await;
-    assert_eq!(answer(&report, "crush"), &Discovered::Detected, "{report:#?}");
-    assert_eq!(answer(&report, "ollama"), &Discovered::Detected, "{report:#?}");
+    assert_eq!(
+        answer(&report, "crush"),
+        &Discovered::Detected,
+        "{report:#?}"
+    );
+    assert_eq!(
+        answer(&report, "ollama"),
+        &Discovered::Detected,
+        "{report:#?}"
+    );
     assert!(
         report
             .candidates

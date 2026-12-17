@@ -2,7 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "fixture")]
+use std::rc::Rc;
+#[cfg(feature = "fixture")]
+use std::sync::atomic::AtomicU64;
+#[cfg(any(feature = "fixture", test))]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,27 +16,33 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, Destination, Driver, DriverId, FrameSink, PermissionDecision, PermissionRequest,
-    ProbeReport, PureReasoning, Refusal, Refused, RuntimeRegistry, Session as DriverSession,
-    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Capabilities, Destination, Driver, FrameSink, PermissionDecision, PermissionRequest,
+    PureReasoning, Refusal, Refused, RuntimeRegistry, Session as DriverSession, SessionOptions,
+    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
+#[cfg(any(feature = "fixture", test))]
+use agents_hub::{DriverId, ProbeReport, SessionHandle};
+#[cfg(any(feature = "fixture", test))]
 use async_trait::async_trait;
 use nsh_core::element::{
     Callback, Instance, JsError, JsObject, PropEnum, Registry, class, native_module,
 };
+#[cfg(feature = "fixture")]
 use nsh_core::fake::Fake;
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(feature = "fixture")]
+use serde_json::json;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
-mod callback;
+pub mod callback;
 mod events;
 #[cfg(feature = "fixture")]
 mod fixture_process;
 #[cfg(feature = "fixture")]
 mod latency;
 use events::{EventMapper, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_TURN};
+pub use events::{FrameView, StatusMessage};
 #[cfg(feature = "fixture")]
 use latency::LatencyTurnView;
-pub use events::{FrameView, StatusMessage};
 
 /// The native set imported as `agents-hub`.
 #[native_module("agents-hub")]
@@ -41,15 +52,19 @@ fn native(registry: &mut Registry) {
     #[cfg(feature = "fixture")]
     {
         registry.fake("agents-hub", Arc::new(fixture::HubFake));
-        backend().expect("fixture backend").add_driver(Arc::new(fixture_process::LatencyDriver));
+        backend()
+            .expect("fixture backend")
+            .add_driver(Arc::new(fixture_process::LatencyDriver));
     }
 }
+
+type DriverList = Vec<(Transport, Arc<dyn Driver>)>;
 
 #[derive(Clone)]
 struct Backend {
     registry: RuntimeRegistry,
     runtimes: Arc<Mutex<BTreeMap<String, Transport>>>,
-    drivers: Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>,
+    drivers: Arc<Mutex<DriverList>>,
 }
 
 impl Backend {
@@ -70,6 +85,15 @@ impl Backend {
             .ok_or(Refusal::Unsupported.into())
     }
 
+    #[cfg(any(
+        feature = "acp",
+        feature = "codex",
+        feature = "claude",
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "fixture",
+        test
+    ))]
     fn add_driver(&self, driver: Arc<dyn Driver>) {
         self.drivers
             .lock()
@@ -608,7 +632,7 @@ pub struct Session {
     cancel: Arc<AsyncMutex<Option<CancelState>>>,
     late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
     #[cfg(feature = "fixture")]
-    scripted: Option<Arc<ScriptedTurn>>,
+    scripted: Option<Rc<ScriptedTurn>>,
     #[cfg(feature = "fixture")]
     latency: Arc<latency::LatencyState>,
 }
@@ -652,7 +676,7 @@ impl Session {
             session: Arc::from(session),
             cancel: Arc::new(AsyncMutex::new(None)),
             late_cancel_error: Arc::new(AsyncMutex::new(None)),
-            scripted: Some(Arc::new(ScriptedTurn { policy })),
+            scripted: Some(Rc::new(ScriptedTurn { policy })),
             #[cfg(feature = "fixture")]
             latency: Arc::new(latency::LatencyState::default()),
         }
@@ -871,7 +895,8 @@ impl Session {
     /// Starts a fixture-only Rust monotonic clock for the next measured turn.
     #[cfg(feature = "fixture")]
     pub fn begin_latency_turn(this: Instance<Self>) -> Result<u64, JsError> {
-        this.with(|value| value.latency.begin()).map_err(refusal_to_js_error)
+        this.with(|value| value.latency.begin())
+            .map_err(refusal_to_js_error)
     }
 
     /// Records a JavaScript acknowledgement on the active Rust clock.
@@ -892,7 +917,10 @@ impl Session {
         this.with(|value| {
             let _session = value.session.as_ref();
             #[cfg(feature = "omp-rpc")]
-            if let Some(driver) = _session.as_any().downcast_ref::<agents_hub::OmpRpcSession>() {
+            if let Some(driver) = _session
+                .as_any()
+                .downcast_ref::<agents_hub::OmpRpcSession>()
+            {
                 let observation = driver.rpc_writes();
                 return Some(RpcWriteView {
                     writes: observation.writes(),
@@ -930,21 +958,17 @@ impl Session {
                 consumed = true;
             } else {
                 let _ = tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        tokio::select! {
-                            biased;
-                            result = &mut close => {
-                                proof = Some(result);
-                                break;
-                            }
-                            result = &mut state.handle => {
-                                cancel_error = match result {
-                                    Ok(result) => result.err(),
-                                    Err(_) => Some(Refused::from(Refusal::Internal)),
-                                };
-                                consumed = true;
-                                break;
-                            }
+                    tokio::select! {
+                        biased;
+                        result = &mut close => {
+                            proof = Some(result);
+                        }
+                        result = &mut state.handle => {
+                            cancel_error = match result {
+                                Ok(result) => result.err(),
+                                Err(_) => Some(Refused::from(Refusal::Internal)),
+                            };
+                            consumed = true;
                         }
                     }
                 })
@@ -2975,7 +2999,7 @@ done
             profile: "pure_reasoning".to_owned(),
             consent,
             prompt: r#"{"hello":"world"}"#.to_owned(),
-            output_schema: Some(json!({"type": "object"})),
+            output_schema: Some(serde_json::json!({"type": "object"})),
         }
     }
 

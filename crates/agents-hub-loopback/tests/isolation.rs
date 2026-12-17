@@ -188,11 +188,7 @@ fn loopback_only_configuration_rejects_non_loopback_provider_endpoints() {
             base_url: base_url.to_owned(),
         })
         .expect_err("non-loopback endpoint must be refused before spawn");
-        assert_eq!(
-            error.code,
-            agents_hub::Refusal::InvalidInput,
-            "{base_url}"
-        );
+        assert_eq!(error.code, agents_hub::Refusal::InvalidInput, "{base_url}");
     }
 }
 

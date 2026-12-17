@@ -22,18 +22,15 @@ mod agentic;
 mod providers;
 #[cfg(any(feature = "codex", feature = "dsh", feature = "omp-rpc"))]
 mod pure;
+#[cfg(feature = "dsh")]
+#[doc(hidden)]
+pub use crate::native::drivers::dsh::monotonic_ns as dsh_monotonic_ns;
 #[cfg(feature = "claude")]
 pub use providers::claude::{ClaudeDriver, ClaudeSession};
 #[cfg(feature = "dsh")]
 pub use providers::dsh::DshTimeouts;
 #[cfg(feature = "dsh")]
 pub use providers::dsh::{DshApi, DshDriver, DshModelConfig, DshSession};
-#[cfg(feature = "dsh")]
-#[doc(hidden)]
-pub use crate::native::drivers::dsh::monotonic_ns as dsh_monotonic_ns;
-#[cfg(feature = "codex")]
-#[path = "shared/codex.rs"]
-mod shared;
 #[cfg(any(
     feature = "claude",
     feature = "dsh",
@@ -42,14 +39,12 @@ mod shared;
 ))]
 #[path = "shared/drivers.rs"]
 mod drivers;
-#[cfg(any(
-    feature = "claude",
-    feature = "dsh",
-    feature = "omp-rpc",
-    feature = "pi-rpc"
-))]
+#[cfg(any(feature = "dsh", feature = "pi-rpc"))]
 #[path = "shared/lifecycle.rs"]
 mod lifecycle;
+#[cfg(feature = "codex")]
+#[path = "shared/codex.rs"]
+mod shared;
 
 #[cfg(feature = "omp-rpc")]
 pub use providers::omp_rpc::OmpRpcTimeouts;

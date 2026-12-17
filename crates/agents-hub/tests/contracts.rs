@@ -137,13 +137,34 @@ fn capabilities_cover_every_required_field_independently() {
         resume: true,
     };
     let required_fields = [
-        Capabilities { streaming: true, ..Capabilities::default() },
-        Capabilities { cancel: true, ..Capabilities::default() },
-        Capabilities { zero_tool_seal: true, ..Capabilities::default() },
-        Capabilities { destination_attestation: true, ..Capabilities::default() },
-        Capabilities { permission_policy: true, ..Capabilities::default() },
-        Capabilities { mcp_injection: true, ..Capabilities::default() },
-        Capabilities { resume: true, ..Capabilities::default() },
+        Capabilities {
+            streaming: true,
+            ..Capabilities::default()
+        },
+        Capabilities {
+            cancel: true,
+            ..Capabilities::default()
+        },
+        Capabilities {
+            zero_tool_seal: true,
+            ..Capabilities::default()
+        },
+        Capabilities {
+            destination_attestation: true,
+            ..Capabilities::default()
+        },
+        Capabilities {
+            permission_policy: true,
+            ..Capabilities::default()
+        },
+        Capabilities {
+            mcp_injection: true,
+            ..Capabilities::default()
+        },
+        Capabilities {
+            resume: true,
+            ..Capabilities::default()
+        },
     ];
     assert_eq!(required_fields.len(), Capabilities::NAMES.len());
     assert!(all.covers(all));
@@ -163,7 +184,11 @@ fn capabilities_cover_every_required_field_independently() {
                 6 => available.resume = false,
                 _ => unreachable!(),
             }
-            assert_eq!(available.covers(required), field != name, "{field} / {name}");
+            assert_eq!(
+                available.covers(required),
+                field != name,
+                "{field} / {name}"
+            );
         }
     }
 }
@@ -171,35 +196,56 @@ fn capabilities_cover_every_required_field_independently() {
 #[cfg(unix)]
 #[test]
 fn runtime_trust_pins_canonical_registration_retargeting_and_changed_identity() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
     use agents_hub::VerifiedRuntime;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     let root = tempfile::tempdir().expect("temporary directory");
     let first = root.path().join("first");
     let second = root.path().join("second");
-    for (path, body) in [(&first, "#!/bin/sh\nexit 0\n"), (&second, "#!/bin/sh\nexit 1\n")] {
+    for (path, body) in [
+        (&first, "#!/bin/sh\nexit 0\n"),
+        (&second, "#!/bin/sh\nexit 1\n"),
+    ] {
         std::fs::write(path, body).expect("write executable");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("executable mode");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("executable mode");
     }
     let link = root.path().join("runtime");
     symlink(&first, &link).expect("runtime symlink");
     let registry = RuntimeRegistry::new();
-    let handle = registry.issue(VerifiedRuntime::verify(
-        "fixture".to_owned(),
-        Transport::Rpc { protocol: "fixture".to_owned(), args: vec![] },
-        &link,
-        vec![],
-    ).expect("verify symlink"));
+    let handle = registry.issue(
+        VerifiedRuntime::verify(
+            "fixture".to_owned(),
+            Transport::Rpc {
+                protocol: "fixture".to_owned(),
+                args: vec![],
+            },
+            &link,
+            vec![],
+        )
+        .expect("verify symlink"),
+    );
     let runtime = registry.resolve(&handle).expect("registered runtime");
-    assert_eq!(runtime.canonical, std::fs::canonicalize(&first).expect("canonical target"));
+    assert_eq!(
+        runtime.canonical,
+        std::fs::canonicalize(&first).expect("canonical target")
+    );
     registry.revalidate(&handle).expect("unchanged runtime");
     std::fs::remove_file(&link).expect("remove symlink");
     symlink(&second, &link).expect("retarget symlink");
-    registry.revalidate(&handle).expect("registered canonical path is unchanged");
+    registry
+        .revalidate(&handle)
+        .expect("registered canonical path is unchanged");
     std::fs::remove_file(&link).expect("remove retargeted symlink");
     symlink(&first, &link).expect("restore symlink");
     std::fs::write(&first, "#!/bin/sh\nexit 22\n").expect("replace executable contents");
-    assert_eq!(registry.revalidate(&handle).expect_err("changed file identity").code, Refusal::UntrustedFile);
+    assert_eq!(
+        registry
+            .revalidate(&handle)
+            .expect_err("changed file identity")
+            .code,
+        Refusal::UntrustedFile
+    );
 }
 
 #[test]
@@ -481,7 +527,10 @@ async fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
         tool: "fixture".to_owned(),
         summary: "fixture request".to_owned(),
     };
-    assert_eq!(policy(request.clone()).wait().await, PermissionDecision::Deny);
+    assert_eq!(
+        policy(request.clone()).wait().await,
+        PermissionDecision::Deny
+    );
     let session = AgenticSession::new(policy.clone(), Vec::new()).expect("empty MCP list");
     assert_eq!(
         *session.bounds(),
@@ -492,7 +541,10 @@ async fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
         }
     );
     assert!(session.mcp_servers().is_empty());
-    assert_eq!(session.policy()(request).wait().await, PermissionDecision::Deny);
+    assert_eq!(
+        session.policy()(request).wait().await,
+        PermissionDecision::Deny
+    );
     assert_eq!(
         AgenticSession::required_capabilities(),
         Capabilities {
@@ -590,7 +642,8 @@ fn registry_refuses_handles_that_were_never_issued() {
 fn minted_handles_are_128_bit_lowercase_hex_and_unique() {
     use std::collections::BTreeSet;
 
-    let minters: [(&str, fn() -> String); 3] = [
+    type Minter = (&'static str, fn() -> String);
+    let minters: [Minter; 3] = [
         ("rt_", || RuntimeHandle::mint().as_str().to_owned()),
         ("ses_", || SessionHandle::mint().as_str().to_owned()),
         ("turn_", || TurnHandle::mint().as_str().to_owned()),
@@ -668,17 +721,24 @@ fn one_shot_and_wire_contracts_keep_their_shapes() {
         serde_json::to_value(DriverId::PiRpc).expect("serialize pi rpc driver id"),
         json!("pi_rpc")
     );
-    assert_eq!(
-        Sdk::Dsh,
-        serde_json::from_value(json!("dsh")).expect("sdk")
-    );
+    assert_eq!(Sdk::Dsh, serde_json::from_value(json!("dsh")).expect("sdk"));
     for sdk in [Sdk::Claude, Sdk::Codex, Sdk::Dsh, Sdk::OmpRpc] {
-        let transport = Transport::NativeSdk { sdk, args: Vec::new() };
+        let transport = Transport::NativeSdk {
+            sdk,
+            args: Vec::new(),
+        };
         let encoded = serde_json::to_value(&transport).expect("serialize SDK transport");
-        assert_eq!(serde_json::from_value::<Transport>(encoded).expect("deserialize SDK transport"), transport);
+        assert_eq!(
+            serde_json::from_value::<Transport>(encoded).expect("deserialize SDK transport"),
+            transport
+        );
     }
     assert_eq!(
-        serde_json::to_value(&Transport::NativeSdk { sdk: Sdk::Codex, args: Vec::new() }).expect("codex recipe"),
+        serde_json::to_value(&Transport::NativeSdk {
+            sdk: Sdk::Codex,
+            args: Vec::new()
+        })
+        .expect("codex recipe"),
         json!({"native_sdk": {"sdk": "codex", "args": []}})
     );
 }

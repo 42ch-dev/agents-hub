@@ -1,4 +1,6 @@
 #![cfg(unix)]
+// Tests serialize fixture processes with a process-wide lock held across awaits.
+#![allow(clippy::await_holding_lock)]
 
 use std::collections::HashSet;
 use std::fs;
@@ -179,10 +181,10 @@ fn read_pids(path: &Path) -> Vec<(String, u32)> {
     let text = fs::read_to_string(path).unwrap_or_default();
     let mut pids = Vec::new();
     for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            if let Ok(pid) = value.trim().parse::<u32>() {
-                pids.push((key.to_owned(), pid));
-            }
+        if let Some((key, value)) = line.split_once('=')
+            && let Ok(pid) = value.trim().parse::<u32>()
+        {
+            pids.push((key.to_owned(), pid));
         }
     }
     pids

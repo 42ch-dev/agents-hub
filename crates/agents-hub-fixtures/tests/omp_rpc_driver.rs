@@ -1,7 +1,9 @@
 #![cfg(unix)]
+// Tests serialize environment mutations with a process-wide lock held across awaits.
+#![allow(clippy::await_holding_lock)]
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -106,10 +108,11 @@ impl Fixture {
         report
             .candidates
             .into_iter()
-            .find_map(|(_, verdict)| match verdict {
-                Discovered::Verified(handle) => Some(handle),
+            .map(|(_, verdict)| match verdict {
+                Discovered::Verified(handle) => handle,
                 other => panic!("fixture discovery failed: {other:?}"),
             })
+            .next()
             .expect("verified fixture runtime")
     }
 
@@ -199,8 +202,16 @@ fn group_members(pgid: u32) -> Vec<u32> {
 }
 
 fn private_run_dir(caller: &Path) -> PathBuf {
-    fs::read_dir(caller).expect("caller run dir").flatten().map(|entry| entry.path())
-        .find(|path| path.is_dir() && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".omp-run-")))
+    fs::read_dir(caller)
+        .expect("caller run dir")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".omp-run-"))
+        })
         .unwrap_or_else(|| caller.to_path_buf())
 }
 
@@ -381,12 +392,20 @@ async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clea
         .expect("positive turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_eq!(outcome.usage, None);
-    let observation = session.as_any()
+    let observation = session
+        .as_any()
         .downcast_ref::<OmpRpcSession>()
         .expect("concrete omp RPC session")
         .rpc_writes();
-    assert_eq!(observation.prompts(), 1, "transport boundary observed the prompt write");
-    assert!(observation.writes() > 1, "prelude commands were observed too");
+    assert_eq!(
+        observation.prompts(),
+        1,
+        "transport boundary observed the prompt write"
+    );
+    assert!(
+        observation.writes() > 1,
+        "prelude commands were observed too"
+    );
     assert_eq!(
         recorder.frames(),
         vec![TurnFrame::Text {
@@ -418,9 +437,10 @@ async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clea
         })
     );
 
-    let args: Vec<String> =
-        serde_json::from_str(&fs::read_to_string(private_run_dir(&dir).join("fixture-args.json")).expect("args"))
-            .expect("args json");
+    let args: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(private_run_dir(&dir).join("fixture-args.json")).expect("args"),
+    )
+    .expect("args json");
     let overlay_arg = fs::canonicalize(private_run_dir(&dir).join("overlay.yml"))
         .expect("canonical overlay")
         .to_string_lossy()
@@ -908,9 +928,10 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
         )
         .await
         .expect("turn");
-    let env: Value =
-        serde_json::from_str(&fs::read_to_string(private_run_dir(&dir).join("fixture-env.json")).expect("env"))
-            .expect("env json");
+    let env: Value = serde_json::from_str(
+        &fs::read_to_string(private_run_dir(&dir).join("fixture-env.json")).expect("env"),
+    )
+    .expect("env json");
     let env_object = env.as_object().expect("env object");
     for (name, value) in canaries {
         assert!(
@@ -933,7 +954,9 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     }
     assert_eq!(
         env_object.get("HOME").and_then(Value::as_str),
-        fs::canonicalize(private_run_dir(&dir)).expect("canonical run dir").to_str()
+        fs::canonicalize(private_run_dir(&dir))
+            .expect("canonical run dir")
+            .to_str()
     );
     let args = fs::read_to_string(private_run_dir(&dir).join("fixture-args.json")).expect("args");
     assert!(!args.contains("canary-secret-value"));
@@ -1010,10 +1033,18 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
     assert!(!caller.join("fixture-args.json").exists());
     assert!(!caller.join("fixture-prompts.log").exists());
     let dirs = run_dirs(&caller);
-    assert_eq!(dirs.len(), 2, "each session owns a distinct private run dir");
+    assert_eq!(
+        dirs.len(),
+        2,
+        "each session owns a distinct private run dir"
+    );
     for dir in &dirs {
         assert_eq!(
-            fs::metadata(dir).expect("run dir metadata").permissions().mode() & 0o777,
+            fs::metadata(dir)
+                .expect("run dir metadata")
+                .permissions()
+                .mode()
+                & 0o777,
             0o700
         );
         assert_eq!(
@@ -1042,7 +1073,10 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
         fs::read_to_string(&scenario_target).expect("scenario sentinel"),
         "positive\n"
     );
-    assert!(run_dirs(&caller).is_empty(), "run dirs must be cleaned after reclaim");
+    assert!(
+        run_dirs(&caller).is_empty(),
+        "run dirs must be cleaned after reclaim"
+    );
 
     let failing = fixture.home.join("failing-project");
     fs::create_dir_all(&failing).expect("failing project");

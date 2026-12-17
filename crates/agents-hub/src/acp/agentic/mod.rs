@@ -1,8 +1,8 @@
+use crate::{PermissionDecision, PermissionPolicy, PermissionRequest};
 use agent_client_protocol::v1::schema::{
     PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome,
 };
-use crate::{PermissionDecision, PermissionPolicy, PermissionRequest};
 
 pub(crate) async fn permission_response(
     request: &RequestPermissionRequest,
@@ -16,7 +16,12 @@ pub(crate) async fn permission_response(
         .or(request.tool_call.fields.title.as_deref())
         .unwrap_or("");
     let summary = request.tool_call.fields.title.as_deref().unwrap_or("");
-    let decision = policy(PermissionRequest { tool: tool.to_owned(), summary: summary.to_owned() }).wait().await;
+    let decision = policy(PermissionRequest {
+        tool: tool.to_owned(),
+        summary: summary.to_owned(),
+    })
+    .wait()
+    .await;
     match decision {
         PermissionDecision::AllowOnce => {
             let option = request
@@ -24,16 +29,14 @@ pub(crate) async fn permission_response(
                 .iter()
                 .find(|option| option.kind == PermissionOptionKind::AllowOnce);
             match option {
-                Some(option) => RequestPermissionResponse::new(
-                    RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                        option.option_id.clone(),
-                    )),
-                ),
+                Some(option) => RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+                    SelectedPermissionOutcome::new(option.option_id.clone()),
+                )),
                 None => RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled),
             }
         }
-        PermissionDecision::Deny => RequestPermissionResponse::new(
-            RequestPermissionOutcome::Cancelled,
-        ),
+        PermissionDecision::Deny => {
+            RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
+        }
     }
 }

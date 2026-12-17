@@ -26,10 +26,8 @@ fn main() {
     let _ = fs::write(cwd.join("fixture-env.json"), Value::Object(env).to_string());
 
     let mut pids = vec![std::process::id()];
-    let child: Option<Child> = if matches!(
-        scenario.as_str(),
-        "cancel" | "child" | "stalled-child"
-    ) {
+    let child: Option<Child> = if matches!(scenario.as_str(), "cancel" | "child" | "stalled-child")
+    {
         let child = Command::new("/bin/sleep")
             .arg("30")
             .stdin(Stdio::null())
@@ -44,7 +42,10 @@ fn main() {
     };
     let _ = fs::write(
         cwd.join("fixture-pids"),
-        pids.iter().map(u32::to_string).collect::<Vec<_>>().join("\n"),
+        pids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
     );
 
     let stdout = io::stdout();
@@ -244,7 +245,10 @@ fn main() {
                                 "data": {"disposition": "handled"}
                             }),
                         );
-                        send_line(&mut out, &json!({"type": "agent_settled", "aborted": false}));
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_settled", "aborted": false}),
+                        );
                     }
                     "unsolicited-abort-response" => {
                         send_line(
@@ -266,7 +270,10 @@ fn main() {
                                 "success": true
                             }),
                         );
-                        send_line(&mut out, &json!({"type": "agent_settled", "aborted": false}));
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_settled", "aborted": false}),
+                        );
                     }
                     "cancel" => {
                         send_line(
@@ -406,7 +413,10 @@ fn main() {
                             &mut out,
                             &json!({"type": "agent_end", "messages": [], "willRetry": false}),
                         );
-                        send_line(&mut out, &json!({"type": "agent_settled", "aborted": false}));
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_settled", "aborted": false}),
+                        );
                     }
                 }
             }

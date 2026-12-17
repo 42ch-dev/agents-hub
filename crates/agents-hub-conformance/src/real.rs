@@ -14,12 +14,12 @@ use std::sync::{Arc, Mutex};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
 use agents_hub::supervise::Supervisor;
-use agents_hub::{DenyAll, Refusal, SessionOptions, Transport};
 #[cfg(feature = "tier2")]
 use agents_hub::supervise::{
-    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimReason, ReclaimRequest,
-    ReclaimProof, SpawnSpec, StdioMode,
+    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
+    ReclaimRequest, SpawnSpec, StdioMode,
 };
+use agents_hub::{DenyAll, Refusal, SessionOptions, Transport};
 #[cfg(feature = "tier2")]
 use agents_hub::{
     Destination, FrameSink, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry, Session,
@@ -147,7 +147,10 @@ async fn run_inner(
         };
         if status == RealStatus::Pass
             || (reclaim.is_some()
-                && !matches!(status, RealStatus::SkippedMissingBinary | RealStatus::Unsupported))
+                && !matches!(
+                    status,
+                    RealStatus::SkippedMissingBinary | RealStatus::Unsupported
+                ))
         {
             status = downgrade_for_unclean_reclaim(status, reclaim.as_ref());
         }
@@ -229,9 +232,7 @@ async fn run_tier1_with_env(
     cwd: PathBuf,
 ) -> Result<RealStatus, Refusal> {
     let manifest = Discovery::builtin_manifest().map_err(|_| Refusal::InvalidInput)?;
-    let selected = manifest
-        .normalize(entry)
-        .ok_or(Refusal::InvalidInput)?;
+    let selected = manifest.normalize(entry).ok_or(Refusal::InvalidInput)?;
     install_host_binary(
         selected.command.as_deref().unwrap_or(&selected.id),
         &env.home,
@@ -276,7 +277,10 @@ async fn run_tier1_with_env(
         "discovery",
         RealStatus::Pass,
         None,
-        vec!["clean_batch=true".to_owned(), format!("entry={}", selected.id)],
+        vec![
+            "clean_batch=true".to_owned(),
+            format!("entry={}", selected.id),
+        ],
     );
     let Some(runtime) = discovery.candidates.iter().find_map(|(command, verdict)| {
         (command == selected.command.as_deref().unwrap_or(&selected.id))
@@ -343,7 +347,12 @@ async fn run_tier1_with_env(
         });
     };
 
-    let probe = match tokio::time::timeout(Duration::from_secs(15), driver.probe(&runtime, &registry)).await {
+    let probe = match tokio::time::timeout(
+        Duration::from_secs(15),
+        driver.probe(&runtime, &registry),
+    )
+    .await
+    {
         Ok(Ok(report)) => report,
         Ok(Err(error)) => {
             let auth_refusal = explicit_no_credential_auth_refusal(&error.message);
@@ -397,15 +406,16 @@ async fn run_tier1_with_env(
         ],
     );
 
-    let session = match driver.open(
-        &runtime,
-        &registry,
-        SessionOptions {
-            policy: DenyAll::policy(),
-            cwd,
-        },
-    )
-    .await
+    let session = match driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                policy: DenyAll::policy(),
+                cwd,
+            },
+        )
+        .await
     {
         Ok(session) => session,
         Err(error) => {
@@ -446,7 +456,7 @@ async fn run_tier1_with_env(
 
     let proof = tokio::time::timeout(Duration::from_secs(15), session.close()).await;
     *reclaim = match &proof {
-        Ok(Ok(proof)) => Some(ReclaimProofReport::project(&proof)),
+        Ok(Ok(proof)) => Some(ReclaimProofReport::project(proof)),
         Ok(Err(error)) => {
             push(
                 checks,
@@ -540,8 +550,10 @@ fn downgrade_for_unclean_reclaim(
 ) -> RealStatus {
     match reclaim {
         Some(proof)
-            if matches!(proof.tree_exit, crate::TreeExitReport::Gone | crate::TreeExitReport::ZombiesOnly)
-                && proof.cleanup == crate::CleanupReport::Done
+            if matches!(
+                proof.tree_exit,
+                crate::TreeExitReport::Gone | crate::TreeExitReport::ZombiesOnly
+            ) && proof.cleanup == crate::CleanupReport::Done
                 && proof.survivors == 0 =>
         {
             status
@@ -691,7 +703,11 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         );
         return finish_report(entry, RealStatus::Unsupported, checks, None, started);
     }
-    let command = selected.command.as_deref().unwrap_or(&selected.id).to_owned();
+    let command = selected
+        .command
+        .as_deref()
+        .unwrap_or(&selected.id)
+        .to_owned();
     let Some(found) = resolve_host_command(&command) else {
         push(
             &mut checks,
@@ -700,7 +716,13 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
             Some("NOT_INSTALLED"),
             vec!["binary=absent".to_owned()],
         );
-        return finish_report(entry, RealStatus::SkippedMissingBinary, checks, None, started);
+        return finish_report(
+            entry,
+            RealStatus::SkippedMissingBinary,
+            checks,
+            None,
+            started,
+        );
     };
     let host_program = fs::canonicalize(&found).unwrap_or(found);
     let Some(binary) = tier2_binary_path() else {
@@ -779,12 +801,7 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
     };
     let (tree, stdio) = spawned.into_parts();
     drop(stdio);
-    let outcome = observe_and_reclaim_tree(
-        tree,
-        request.timeout,
-        ReclaimBudget::default(),
-    )
-    .await;
+    let outcome = observe_and_reclaim_tree(tree, request.timeout, ReclaimBudget::default()).await;
     let timed_out = outcome.timed_out;
     let wait_failed = outcome.wait_failed;
     let parent_proof = outcome.proof;
@@ -826,9 +843,7 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         let reclaim = parent_clean.then_some(parent_report);
         return finish_report(entry, RealStatus::Fail, checks, reclaim, started);
     };
-    if report.schema_version != 1
-        || report.entry != entry
-        || report.tier != ConformanceTier::Tier2
+    if report.schema_version != 1 || report.entry != entry || report.tier != ConformanceTier::Tier2
     {
         push(
             &mut checks,
@@ -979,14 +994,17 @@ async fn run_tier2_child(
         return finish_report(entry, RealStatus::Unverified, checks, reclaim, started);
     }
     let command = selected.command.as_deref().unwrap_or(&selected.id);
-    let runtime = discovery.candidates.iter().find_map(|(candidate, verdict)| {
-        (candidate == command)
-            .then_some(verdict)
-            .and_then(|verdict| match verdict {
-                Discovered::Verified(handle) => Some(handle.clone()),
-                _ => None,
-            })
-    });
+    let runtime = discovery
+        .candidates
+        .iter()
+        .find_map(|(candidate, verdict)| {
+            (candidate == command)
+                .then_some(verdict)
+                .and_then(|verdict| match verdict {
+                    Discovered::Verified(handle) => Some(handle.clone()),
+                    _ => None,
+                })
+        });
     let Some(runtime) = runtime else {
         let verdict = discovery
             .candidates
@@ -1001,9 +1019,11 @@ async fn run_tier2_child(
             Some(Discovered::UntrustedFile(_)) => {
                 (RealStatus::Fail, "UNTRUSTED_FILE", "binary=untrusted")
             }
-            Some(Discovered::ProbeFailed(_)) => {
-                (RealStatus::Unverified, "PROBE_FAILED", "discovery=probe_failed")
-            }
+            Some(Discovered::ProbeFailed(_)) => (
+                RealStatus::Unverified,
+                "PROBE_FAILED",
+                "discovery=probe_failed",
+            ),
             Some(Discovered::Detected) => (
                 RealStatus::Unsupported,
                 "UNSUPPORTED",
@@ -1029,7 +1049,10 @@ async fn run_tier2_child(
         "discovery",
         RealStatus::Pass,
         None,
-        vec!["clean_batch=true".to_owned(), format!("entry={}", selected.id)],
+        vec![
+            "clean_batch=true".to_owned(),
+            format!("entry={}", selected.id),
+        ],
     );
     let Some(driver) = tier2_driver_for(&selected.id) else {
         push(
@@ -1203,19 +1226,25 @@ fn record_failure(
         Some(&failure.code),
         evidence,
     );
-    if let Some(proof) = &failure.proof {
-        if failure.check != "reclaim" {
-            if clean_proof(proof) {
-                push(checks, "reclaim", RealStatus::Pass, None, proof_evidence(proof));
-            } else {
-                push(
-                    checks,
-                    "reclaim",
-                    RealStatus::Unverified,
-                    Some("RECLAIM_UNVERIFIED"),
-                    proof_evidence(proof),
-                );
-            }
+    if let Some(proof) = &failure.proof
+        && failure.check != "reclaim"
+    {
+        if clean_proof(proof) {
+            push(
+                checks,
+                "reclaim",
+                RealStatus::Pass,
+                None,
+                proof_evidence(proof),
+            );
+        } else {
+            push(
+                checks,
+                "reclaim",
+                RealStatus::Unverified,
+                Some("RECLAIM_UNVERIFIED"),
+                proof_evidence(proof),
+            );
         }
     }
     *reclaim = failure.proof;
@@ -1296,10 +1325,7 @@ fn setup_private_env(
     ] {
         vars.push((key.to_owned(), OsString::from(value)));
     }
-    vars.push((
-        "PATH".to_owned(),
-        safe_path_for(&home, &target),
-    ));
+    vars.push(("PATH".to_owned(), safe_path_for(&home, &target)));
     Ok((vars, home))
 }
 
@@ -1329,10 +1355,10 @@ fn safe_path_for(home: &Path, host_program: &Path) -> OsString {
     if let Some(parent) = host_program.parent() {
         push_unique_dir(&mut dirs, parent.to_path_buf());
     }
-    if let Some(node) = resolve_host_command("node") {
-        if let Some(parent) = node.parent() {
-            push_unique_dir(&mut dirs, parent.to_path_buf());
-        }
+    if let Some(node) = resolve_host_command("node")
+        && let Some(parent) = node.parent()
+    {
+        push_unique_dir(&mut dirs, parent.to_path_buf());
     }
     for fixed in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
         push_unique_dir(&mut dirs, PathBuf::from(fixed));
@@ -1703,6 +1729,7 @@ fn proof_evidence(proof: &ReclaimProofReport) -> Vec<String> {
 }
 
 #[cfg(feature = "tier2")]
+#[allow(clippy::too_many_arguments)]
 async fn run_positive_phase(
     entry: &str,
     driver: &ActiveDriver,
@@ -1872,6 +1899,7 @@ fn open_failure_status(code: Refusal) -> RealStatus {
 }
 
 #[cfg(feature = "tier2")]
+#[allow(clippy::too_many_arguments)]
 async fn run_cancel_phase(
     entry: &str,
     driver: &ActiveDriver,
@@ -1882,9 +1910,9 @@ async fn run_cancel_phase(
     config_state: &mut PrivateConfigState,
     budget: Duration,
 ) -> Result<CancelSuccess, PhaseFailure> {
-    let server = LoopbackServer::bind().await.map_err(|_| {
-        PhaseFailure::new(RealStatus::Unverified, "LOOPBACK_BIND", "cancel", None)
-    })?;
+    let server = LoopbackServer::bind()
+        .await
+        .map_err(|_| PhaseFailure::new(RealStatus::Unverified, "LOOPBACK_BIND", "cancel", None))?;
     if let Err(code) = configure_loopback(entry, &server.base_url(), dirs, config_state) {
         server.shutdown().await;
         return Err(PhaseFailure::new(
@@ -1961,7 +1989,8 @@ async fn run_cancel_phase(
     let turn_session = Arc::clone(&session);
     let turn_sink = recorder.clone();
     let mut turn_task = tokio::spawn(async move { turn_session.turn(request, &turn_sink).await });
-    let wait_request = tokio::time::timeout(Duration::from_secs(15), server.wait_for_requests(1)).await;
+    let wait_request =
+        tokio::time::timeout(Duration::from_secs(15), server.wait_for_requests(1)).await;
     let mut cancel_us = 0u128;
     let mut cancel_failure = None;
     if wait_request.is_err() {
@@ -2196,13 +2225,11 @@ fn active_dsh() -> Option<ActiveDriver> {
 #[cfg(feature = "omp-rpc")]
 fn active_omp() -> Option<ActiveDriver> {
     Some(ActiveDriver::OmpRpc(
-        agents_hub::OmpRpcDriver::with_timeouts(
-            agents_hub::OmpRpcTimeouts {
-                command: Duration::from_secs(5),
-                ready: Duration::from_secs(5),
-                result: Duration::from_secs(10),
-            },
-        ),
+        agents_hub::OmpRpcDriver::with_timeouts(agents_hub::OmpRpcTimeouts {
+            command: Duration::from_secs(5),
+            ready: Duration::from_secs(5),
+            result: Duration::from_secs(10),
+        }),
     ))
 }
 
@@ -2251,7 +2278,11 @@ mod tests {
 
     #[tokio::test]
     async fn missing_binary_and_disabled_tier_are_distinct_from_failure() {
-        let missing = run(request("agents-hub-conformance-missing-entry", ConformanceTier::Tier1)).await;
+        let missing = run(request(
+            "agents-hub-conformance-missing-entry",
+            ConformanceTier::Tier1,
+        ))
+        .await;
         assert!(missing.status.is_failure());
         let tier2 = run(request("hermes", ConformanceTier::Tier2)).await;
         assert_eq!(tier2.status, RealStatus::Unsupported);
@@ -2262,20 +2293,36 @@ mod tests {
     #[tokio::test]
     async fn missing_manifest_binary_is_not_a_pass() {
         let report = run(request("vela", ConformanceTier::Tier1)).await;
-        assert!(matches!(report.status, RealStatus::Unsupported | RealStatus::SkippedMissingBinary));
+        assert!(matches!(
+            report.status,
+            RealStatus::Unsupported | RealStatus::SkippedMissingBinary
+        ));
     }
 
     #[tokio::test]
     async fn enabled_failure_cannot_be_skipped_away() {
-        let report = run(request("agents-hub-conformance-missing-entry", ConformanceTier::Tier1)).await;
+        let report = run(request(
+            "agents-hub-conformance-missing-entry",
+            ConformanceTier::Tier1,
+        ))
+        .await;
         assert_eq!(report.status, RealStatus::Fail);
         assert!(report.status.is_failure());
-        assert!(report.checks.iter().any(|check| check.status == RealStatus::Fail));
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.status == RealStatus::Fail)
+        );
     }
 
     #[tokio::test]
     async fn invalid_identity_fails_closed_and_redacts_host_paths() {
-        let report = run(request("/Users/private/token=secret", ConformanceTier::Tier1)).await;
+        let report = run(request(
+            "/Users/private/token=secret",
+            ConformanceTier::Tier1,
+        ))
+        .await;
         assert_eq!(report.status, RealStatus::Fail);
         assert!(report.status.is_failure());
         let json = serde_json::to_string(&report).expect("real report JSON");
@@ -2352,7 +2399,10 @@ mod tests {
         ));
         for code in [Refusal::DescendantsAlive, Refusal::ReclaimUnverified] {
             assert_eq!(classify_probe_refusal(code, true), RealStatus::Unverified);
-            assert_ne!(classify_probe_refusal(code, true), RealStatus::VendorAuthLocked);
+            assert_ne!(
+                classify_probe_refusal(code, true),
+                RealStatus::VendorAuthLocked
+            );
             assert!(classify_probe_refusal(code, true).is_failure());
         }
     }
@@ -2399,14 +2449,20 @@ mod tests {
     #[test]
     fn vendor_auth_lock_requires_a_clean_reclaim_projection() {
         let dirty = ReclaimProofReport::unverified();
-        assert_eq!(downgrade_for_unclean_reclaim(RealStatus::VendorAuthLocked, Some(&dirty)), RealStatus::Unverified);
+        assert_eq!(
+            downgrade_for_unclean_reclaim(RealStatus::VendorAuthLocked, Some(&dirty)),
+            RealStatus::Unverified
+        );
         let clean = ReclaimProofReport {
             tree_exit: crate::TreeExitReport::Gone,
             cleanup: crate::CleanupReport::Done,
             survivors: 0,
             ..ReclaimProofReport::unverified()
         };
-        assert_eq!(downgrade_for_unclean_reclaim(RealStatus::VendorAuthLocked, Some(&clean)), RealStatus::VendorAuthLocked);
+        assert_eq!(
+            downgrade_for_unclean_reclaim(RealStatus::VendorAuthLocked, Some(&clean)),
+            RealStatus::VendorAuthLocked
+        );
     }
 
     #[cfg(all(unix, feature = "tier2"))]
@@ -2456,8 +2512,7 @@ mod tests {
         ));
         assert!(matches!(
             outcome.proof.tree_exit,
-            agents_hub::supervise::TreeExit::Gone
-                | agents_hub::supervise::TreeExit::ZombiesOnly
+            agents_hub::supervise::TreeExit::Gone | agents_hub::supervise::TreeExit::ZombiesOnly
         ));
     }
 
@@ -2517,12 +2572,19 @@ mod tests {
         );
         assert_eq!(status, RealStatus::Pass);
         assert_eq!(
-            checks.iter().find(|check| check.name == "cancel").unwrap().status,
+            checks
+                .iter()
+                .find(|check| check.name == "cancel")
+                .unwrap()
+                .status,
             RealStatus::Pass
         );
         assert!(reclaim.is_some());
 
-        for (cancel_us, expected) in [(CANCEL_LIMIT_US + 1, RealStatus::Fail), (0, RealStatus::Pass)] {
+        for (cancel_us, expected) in [
+            (CANCEL_LIMIT_US + 1, RealStatus::Fail),
+            (0, RealStatus::Pass),
+        ] {
             let mut checks = Vec::new();
             let mut reclaim = None;
             let status = apply_cancel_result(
@@ -2540,9 +2602,11 @@ mod tests {
             if expected == RealStatus::Fail {
                 assert_eq!(cancel.status, RealStatus::Fail);
                 assert_eq!(cancel.code.as_deref(), Some("CANCEL_LATENCY"));
-                assert!(checks.iter().any(|check| {
-                    check.name == "reclaim" && check.status == RealStatus::Pass
-                }));
+                assert!(
+                    checks.iter().any(|check| {
+                        check.name == "reclaim" && check.status == RealStatus::Pass
+                    })
+                );
                 assert!(reclaim.is_some());
             } else {
                 assert_eq!(cancel.status, RealStatus::Pass);
@@ -2633,8 +2697,8 @@ mod tests {
             }
         };
         let mut state = PrivateConfigState::default();
-        let error = configure_loopback("codex", "http://127.0.0.1:9/v1", &dirs, &mut state)
-            .unwrap_err();
+        let error =
+            configure_loopback("codex", "http://127.0.0.1:9/v1", &dirs, &mut state).unwrap_err();
         assert_eq!(error, Refusal::InvalidInput);
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "sentinel-config");
         assert!(state.created.is_empty());
@@ -2647,8 +2711,8 @@ mod tests {
         fs::create_dir_all(&opencode_dir).unwrap();
         let opencode_sentinel = opencode_dir.join("opencode.json");
         fs::write(&opencode_sentinel, "opencode-sentinel").unwrap();
-        let error = configure_loopback("opencode", "http://127.0.0.1:9/v1", &dirs, &mut state)
-            .unwrap_err();
+        let error =
+            configure_loopback("opencode", "http://127.0.0.1:9/v1", &dirs, &mut state).unwrap_err();
         assert_eq!(error, Refusal::InvalidInput);
         assert_eq!(
             fs::read_to_string(&opencode_sentinel).unwrap(),
@@ -2684,7 +2748,12 @@ mod tests {
             ),
         ] {
             configure_loopback(entry, "http://127.0.0.1:9/v1", &dirs, &mut state).unwrap();
-            assert!(!fs::symlink_metadata(&config_path).unwrap().file_type().is_symlink());
+            assert!(
+                !fs::symlink_metadata(&config_path)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
 
             let external = tempfile::tempdir().unwrap();
             let external_target = external.path().join("external-config");
@@ -2694,13 +2763,8 @@ mod tests {
 
             fs::remove_file(&config_path).unwrap();
             std::os::unix::fs::symlink(&external_target, &config_path).unwrap();
-            let error = configure_loopback(
-                entry,
-                "http://127.0.0.1:10/v1",
-                &dirs,
-                &mut state,
-            )
-            .unwrap_err();
+            let error =
+                configure_loopback(entry, "http://127.0.0.1:10/v1", &dirs, &mut state).unwrap_err();
             assert_eq!(error, Refusal::InvalidInput, "{entry}");
             assert_eq!(
                 fs::read_to_string(&external_target).unwrap(),

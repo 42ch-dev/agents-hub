@@ -11,18 +11,17 @@ use crate::supervise::{
 };
 #[cfg(feature = "codex")]
 use crate::{
-    Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, OneShotTask,
-    PermissionPolicy, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage,
+    Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, OneShotTask, PermissionPolicy,
+    ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
 #[cfg(feature = "codex")]
 use codex_codes::{
-    AppServerBuilder, AsyncClient, ClientInfo, InitializeParams, ModelListParams, ModelListResponse,
-    Notification, ServerMessage, ThreadStartParams, TurnInterruptParams, TurnStartParams,
-    TurnStatus, UserInput,
+    AppServerBuilder, AsyncClient, ClientInfo, InitializeParams, ModelListParams,
+    ModelListResponse, Notification, ServerMessage, ThreadStartParams, TurnInterruptParams,
+    TurnStartParams, TurnStatus, UserInput,
 };
 #[cfg(feature = "codex")]
 use serde_json::json;
@@ -182,7 +181,7 @@ pub(crate) async fn spawn_connected(
         )
         .await
         .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(sdk_error)?;
+        .map_err(|error| sdk_error(*error))?;
 
         tokio::time::timeout(
             HANDSHAKE_REQUEST_BUDGET,
@@ -193,7 +192,7 @@ pub(crate) async fn spawn_connected(
         )
         .await
         .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(sdk_error)?;
+        .map_err(|error| sdk_error(*error))?;
 
         // A timed-out start may already have created a thread, so never retry it.
         let thread = tokio::time::timeout(
@@ -206,7 +205,7 @@ pub(crate) async fn spawn_connected(
         )
         .await
         .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(sdk_error)?;
+        .map_err(|error| sdk_error(*error))?;
         if thread.thread.id.trim().is_empty() {
             return Err(Refused {
                 code: Refusal::ProtocolError,
@@ -226,7 +225,9 @@ pub(crate) async fn spawn_connected(
             policy,
         }),
         Ok(Err(error)) => Err(reclaim_handshake_failure(tree, error, || drop(client)).await),
-        Err(_) => Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await),
+        Err(_) => {
+            Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await)
+        }
     }
 }
 
@@ -236,20 +237,42 @@ struct TestClient {
 }
 
 impl TestClient {
-    async fn initialize(&mut self, params: &InitializeParams) -> Result<(), codex_codes::Error> {
-        self.inner.as_mut().expect("live client").initialize(params).await.map(|_| ())
+    async fn initialize(
+        &mut self,
+        params: &InitializeParams,
+    ) -> Result<(), Box<codex_codes::Error>> {
+        self.inner
+            .as_mut()
+            .expect("live client")
+            .initialize(params)
+            .await
+            .map(|_| ())
+            .map_err(Box::new)
     }
 
-    async fn thread_start(&mut self, params: &ThreadStartParams) -> Result<codex_codes::ThreadStartResponse, codex_codes::Error> {
-        self.inner.as_mut().expect("live client").thread_start(params).await
+    async fn thread_start(
+        &mut self,
+        params: &ThreadStartParams,
+    ) -> Result<codex_codes::ThreadStartResponse, Box<codex_codes::Error>> {
+        self.inner
+            .as_mut()
+            .expect("live client")
+            .thread_start(params)
+            .await
+            .map_err(Box::new)
     }
 
     async fn request<P: serde::Serialize, R: serde::de::DeserializeOwned>(
         &mut self,
         method: &str,
         params: &P,
-    ) -> Result<R, codex_codes::Error> {
-        self.inner.as_mut().expect("live client").request(method, params).await
+    ) -> Result<R, Box<codex_codes::Error>> {
+        self.inner
+            .as_mut()
+            .expect("live client")
+            .request(method, params)
+            .await
+            .map_err(Box::new)
     }
 }
 
@@ -259,7 +282,14 @@ impl Drop for TestClient {
         if let Some(path) = &self.reclaimed {
             let reclaimed = std::fs::metadata(path).is_ok_and(|metadata| metadata.size() > 0);
             let witness = path.with_extension("drop");
-            let _ = std::fs::write(witness, if reclaimed { b"after-reclaim".as_slice() } else { b"before-reclaim".as_slice() });
+            let _ = std::fs::write(
+                witness,
+                if reclaimed {
+                    b"after-reclaim".as_slice()
+                } else {
+                    b"before-reclaim".as_slice()
+                },
+            );
         }
     }
 }
@@ -463,7 +493,7 @@ impl Session for CodexSession {
         *self.active_turn.lock().await = None;
         if self.cancel_requested.load(Ordering::Acquire) {
             let cancel_result = if self.interrupt_expired.load(Ordering::Acquire) {
-                               Err(Refusal::Timeout.into())
+                Err(Refusal::Timeout.into())
             } else {
                 result.as_ref().map(|_| ()).map_err(|error| Refused {
                     code: error.code,
@@ -536,67 +566,6 @@ impl Session for CodexSession {
         drop(self.client.lock().await);
         ensure_reclaimed(proof.clone())?;
         Ok(proof)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn refusal(code: Refusal) -> Refused {
-        code.into()
-    }
-
-    #[test]
-    fn successful_reclaim_preserves_original_cause() {
-        let clean = ReclaimProof {
-            pgid: Some(1),
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::Exited,
-            tree_exit: crate::supervise::TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Done { escalated_to_kill: false },
-        };
-        assert!(ensure_reclaimed(clean.clone()).is_ok());
-        assert_eq!(classify_reclaim(clean.clone(), refusal(Refusal::ProtocolError)).code, Refusal::ProtocolError);
-        assert_eq!(classify_reclaim(clean, refusal(Refusal::Timeout)).code, Refusal::Timeout);
-    }
-
-    #[test]
-    fn survivor_refusal_takes_precedence_and_retains_cause() {
-        let alive = ReclaimProof {
-            pgid: Some(1),
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::Exited,
-            tree_exit: crate::supervise::TreeExit::Alive { survivors: vec![crate::supervise::Survivor { pid: 2, ppid: 1, comm: "fixture".to_owned() }] },
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Failed { detail: "fixture".to_owned() },
-        };
-        assert_eq!(ensure_reclaimed(alive.clone()).expect_err("survivors").code, Refusal::DescendantsAlive);
-        let error = classify_reclaim(alive, refusal(Refusal::ProtocolError));
-        assert_eq!(error.code, Refusal::DescendantsAlive);
-        assert!(error.source.is_some());
-        let unverified = ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::NotObserved,
-            tree_exit: crate::supervise::TreeExit::Unverified,
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Failed { detail: "fixture".to_owned() },
-        };
-        assert_eq!(ensure_reclaimed(unverified).expect_err("unverified").code, Refusal::ReclaimUnverified);
-        let survivor = ReclaimProof {
-            pgid: Some(1),
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::Exited,
-            tree_exit: crate::supervise::TreeExit::Alive { survivors: vec![crate::supervise::Survivor { pid: 2, ppid: 1, comm: "fixture".to_owned() }] },
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Failed { detail: "fixture".to_owned() },
-        };
-        assert_eq!(ensure_reclaimed(survivor.clone()).expect_err("timeout survivors").code, Refusal::DescendantsAlive);
-        let error = classify_reclaim(survivor, refusal(Refusal::Timeout));
-        assert_eq!(error.code, Refusal::DescendantsAlive);
-        assert!(error.source.is_some());
     }
 }
 
@@ -699,5 +668,103 @@ pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
         code,
         message: format!("Codex SDK error: {error}"),
         source: Some(Box::new(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refusal(code: Refusal) -> Refused {
+        code.into()
+    }
+
+    #[test]
+    fn successful_reclaim_preserves_original_cause() {
+        let clean = ReclaimProof {
+            pgid: Some(1),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: crate::supervise::LeaderExit::Exited,
+            tree_exit: crate::supervise::TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: crate::supervise::Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        };
+        assert!(ensure_reclaimed(clean.clone()).is_ok());
+        assert_eq!(
+            classify_reclaim(clean.clone(), refusal(Refusal::ProtocolError)).code,
+            Refusal::ProtocolError
+        );
+        assert_eq!(
+            classify_reclaim(clean, refusal(Refusal::Timeout)).code,
+            Refusal::Timeout
+        );
+    }
+
+    #[test]
+    fn survivor_refusal_takes_precedence_and_retains_cause() {
+        let alive = ReclaimProof {
+            pgid: Some(1),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: crate::supervise::LeaderExit::Exited,
+            tree_exit: crate::supervise::TreeExit::Alive {
+                survivors: vec![crate::supervise::Survivor {
+                    pid: 2,
+                    ppid: 1,
+                    comm: "fixture".to_owned(),
+                }],
+            },
+            abort: AbortObservation::NotRequested,
+            cleanup: crate::supervise::Cleanup::Failed {
+                detail: "fixture".to_owned(),
+            },
+        };
+        assert_eq!(
+            ensure_reclaimed(alive.clone()).expect_err("survivors").code,
+            Refusal::DescendantsAlive
+        );
+        let error = classify_reclaim(alive, refusal(Refusal::ProtocolError));
+        assert_eq!(error.code, Refusal::DescendantsAlive);
+        assert!(error.source.is_some());
+        let unverified = ReclaimProof {
+            pgid: None,
+            reason: ReclaimReason::Shutdown,
+            leader_exit: crate::supervise::LeaderExit::NotObserved,
+            tree_exit: crate::supervise::TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: crate::supervise::Cleanup::Failed {
+                detail: "fixture".to_owned(),
+            },
+        };
+        assert_eq!(
+            ensure_reclaimed(unverified).expect_err("unverified").code,
+            Refusal::ReclaimUnverified
+        );
+        let survivor = ReclaimProof {
+            pgid: Some(1),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: crate::supervise::LeaderExit::Exited,
+            tree_exit: crate::supervise::TreeExit::Alive {
+                survivors: vec![crate::supervise::Survivor {
+                    pid: 2,
+                    ppid: 1,
+                    comm: "fixture".to_owned(),
+                }],
+            },
+            abort: AbortObservation::NotRequested,
+            cleanup: crate::supervise::Cleanup::Failed {
+                detail: "fixture".to_owned(),
+            },
+        };
+        assert_eq!(
+            ensure_reclaimed(survivor.clone())
+                .expect_err("timeout survivors")
+                .code,
+            Refusal::DescendantsAlive
+        );
+        let error = classify_reclaim(survivor, refusal(Refusal::Timeout));
+        assert_eq!(error.code, Refusal::DescendantsAlive);
+        assert!(error.source.is_some());
     }
 }

@@ -15,10 +15,10 @@ use agents_hub::{
     DenyAll, FrameSink, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions,
     StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
+use agents_hub::{DshApi, DshDriver, DshModelConfig};
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
 };
-use agents_hub::{DshApi, DshDriver, DshModelConfig};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -58,12 +58,11 @@ fn program(name: &str) -> Option<PathBuf> {
 fn safe_path() -> OsString {
     let mut paths = Vec::new();
     for name in ["node", "dsh"] {
-        if let Some(path) = program(name) {
-            if let Some(parent) = path.parent() {
-                if !paths.contains(&parent.to_path_buf()) {
-                    paths.push(parent.to_path_buf());
-                }
-            }
+        if let Some(path) = program(name)
+            && let Some(parent) = path.parent()
+            && !paths.contains(&parent.to_path_buf())
+        {
+            paths.push(parent.to_path_buf());
         }
     }
     for fixed in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
@@ -345,14 +344,15 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
         Err(_) => panic!("DSH turn budget elapsed"),
     };
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    let frames = recorder.0.lock().expect("recorder");
-    assert!(
-        frames
-            .iter()
-            .any(|frame| matches!(frame, TurnFrame::Text { delta } if delta.contains("loopback"))),
-        "mapped text frames: {frames:?}"
-    );
-    drop(frames);
+    {
+        let frames = recorder.0.lock().expect("recorder");
+        assert!(
+            frames.iter().any(
+                |frame| matches!(frame, TurnFrame::Text { delta } if delta.contains("loopback"))
+            ),
+            "mapped text frames: {frames:?}"
+        );
+    }
     server.wait_for_requests(before + 1).await;
     let requests = server.requests();
     assert!(
@@ -396,9 +396,12 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
                 .await
         })
     };
-    if timeout(Duration::from_secs(10), server.wait_for_requests(before + 1))
-        .await
-        .is_err()
+    if timeout(
+        Duration::from_secs(10),
+        server.wait_for_requests(before + 1),
+    )
+    .await
+    .is_err()
     {
         let observed = server.requests().get().len().saturating_sub(before);
         let _ = timeout(Duration::from_secs(5), turn_session.cancel()).await;
