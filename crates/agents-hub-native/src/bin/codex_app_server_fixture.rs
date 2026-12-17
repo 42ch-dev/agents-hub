@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,10 +32,31 @@ fn main() {
 }
 
 async fn run() {
-    let plan = std::env::var("FIXTURE_PLAN").unwrap_or_else(|_| "echo 1 1".to_owned());
-    let plan_file = std::env::var("FIXTURE_PLAN_FILE").ok();
-    let pid_file = std::env::var("FIXTURE_PID_FILE").ok();
-    let requests_file = std::env::var("FIXTURE_REQUESTS_FILE").ok();
+    let fixture_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.join("fixture-plan").exists());
+    if let Some(home) = &fixture_home {
+        std::fs::write(
+            home.join("fixture-home"),
+            home.to_string_lossy().as_bytes(),
+        )
+        .expect("write fixture home witness");
+    }
+    let home_path = |name: &str| {
+        fixture_home
+            .as_ref()
+            .map(|home| home.join(name).to_string_lossy().into_owned())
+    };
+    let plan = home_path("fixture-plan")
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|value| value.trim().to_owned())
+        .or_else(|| std::env::var("FIXTURE_PLAN").ok())
+        .unwrap_or_else(|| "echo 1 1".to_owned());
+    let plan_file = home_path("fixture-turn-started")
+        .or_else(|| std::env::var("FIXTURE_PLAN_FILE").ok());
+    let pid_file = home_path("fixture-pids").or_else(|| std::env::var("FIXTURE_PID_FILE").ok());
+    let requests_file =
+        home_path("fixture-requests").or_else(|| std::env::var("FIXTURE_REQUESTS_FILE").ok());
     if let Some(path) = &pid_file {
         std::fs::write(path, format!("{}\n", std::process::id())).expect("write fixture pid");
     }
@@ -82,18 +104,114 @@ async fn run() {
                 }
                 continue;
             }
+            JsonRpcMessage::Notification(notification) => {
+                record_notification(requests_file.as_deref(), &notification.method);
+                continue;
+            }
             _ => continue,
         };
         match request.method.as_str() {
             methods::MODEL_LIST => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);
                 tokio::time::sleep(handshake_delay(&plan, methods::MODEL_LIST)).await;
-                respond(
-                    &writer,
-                    &request.id,
-                    &codex_codes::ModelListResponse::default(),
-                )
-                .await;
+                let cursor = request
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("cursor"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                if plan == "model-list-error" {
+                    error_response(
+                        &writer,
+                        &request.id,
+                        -32603,
+                        "fixture model/list failure",
+                    )
+                    .await;
+                } else if plan == "models" {
+                    respond(
+                        &writer,
+                        &request.id,
+                        &serde_json::json!({
+                            "data": [
+                                {
+                                    "id": "fixture-visible",
+                                    "model": "fixture-visible",
+                                    "displayName": "Fixture Visible",
+                                    "description": "fixture",
+                                    "defaultReasoningEffort": "medium",
+                                    "hidden": false,
+                                    "isDefault": true
+                                },
+                                {
+                                    "id": "fixture-hidden",
+                                    "model": "fixture-hidden",
+                                    "displayName": "Fixture Hidden",
+                                    "description": "fixture",
+                                    "defaultReasoningEffort": "medium",
+                                    "hidden": true
+                                }
+                            ]
+                        }),
+                    )
+                    .await;
+                } else if plan == "models-unsafe" {
+                    const KEY_48: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV";
+                    respond(
+                        &writer,
+                        &request.id,
+                        &serde_json::json!({
+                            "data": [
+                                model_entry("fixture-visible", false),
+                                model_entry("openai/gpt-5", false),
+                                model_entry("/Users/alice/private-model", false),
+                                model_entry("https://gateway.example/v1?api_key=secret", false),
+                                model_entry("file://localhost/Users/alice/models", false),
+                                model_entry("user:pass@gateway.example", false),
+                                model_entry("../../private-model", false),
+                                model_entry(KEY_48, false),
+                                model_entry(&format!("sk-proj-{KEY_48}"), false),
+                                model_entry("org/secret-token", false),
+                                model_entry("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.payload", false),
+                                model_entry("", false),
+                                model_entry("fixture-hidden", true)
+                            ]
+                        }),
+                    )
+                    .await;
+                } else if plan == "models-paginated" {
+                    if cursor.as_deref() == Some("page-2") {
+                        respond(
+                            &writer,
+                            &request.id,
+                            &serde_json::json!({
+                                "data": [model_entry("fixture-page-2", false)],
+                                "nextCursor": null
+                            }),
+                        )
+                        .await;
+                    } else {
+                        respond(
+                            &writer,
+                            &request.id,
+                            &serde_json::json!({
+                                "data": [
+                                    model_entry("fixture-page-1", false),
+                                    model_entry("fixture-page-hidden", true)
+                                ],
+                                "nextCursor": "page-2"
+                            }),
+                        )
+                        .await;
+                    }
+                } else {
+                    respond(
+                        &writer,
+                        &request.id,
+                        &codex_codes::ModelListResponse::default(),
+                    )
+                    .await;
+                }
             }
             methods::INITIALIZE => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);
@@ -227,6 +345,17 @@ async fn run() {
     output.abort();
 }
 
+fn model_entry(id: &str, hidden: bool) -> serde_json::Value {
+    serde_json::json!({
+        "id": id,
+        "model": id,
+        "displayName": id,
+        "description": "fixture",
+        "defaultReasoningEffort": "medium",
+        "hidden": hidden
+    })
+}
+
 fn record_request(path: Option<&str>, method: &str, id: &RequestId) {
     let Some(path) = path else {
         return;
@@ -237,6 +366,18 @@ fn record_request(path: Option<&str>, method: &str, id: &RequestId) {
         .open(path)
         .expect("open fixture request log");
     writeln!(file, "{method} {id}").expect("record fixture request");
+}
+
+fn record_notification(path: Option<&str>, method: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open fixture request log");
+    writeln!(file, "{method}").expect("record fixture notification");
 }
 
 fn handshake_delay(plan: &str, method: &str) -> Duration {

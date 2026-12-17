@@ -4,10 +4,11 @@ use std::error::Error;
 use std::time::Duration;
 
 use agents_hub_core::{
-    AgenticSession, Attestation, Capabilities, DenyAll, Destination, DriverId, McpServer,
-    McpTransport, OneShotTask, PermissionDecision, PermissionRequest, PureReasoning, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionBounds, SessionHandle, SessionSeal,
-    Transport, TurnFrame, TurnHandle,
+    AgenticSession, Attestation, Capabilities, CatalogSource, DenyAll, Destination, DriverId,
+    McpServer, McpTransport, ModelCatalog, ModelInfo, OneShotTask, PermissionDecision,
+    PermissionRequest, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Sdk, SessionBounds, SessionHandle, SessionSeal, Transport, TurnFrame,
+    TurnHandle, readonly_reason,
 };
 use serde_json::json;
 
@@ -609,6 +610,112 @@ fn minted_handles_are_128_bit_lowercase_hex_and_unique() {
             assert!(seen.insert(token), "duplicate token minted for {prefix}");
         }
     }
+}
+
+#[test]
+fn model_catalog_constructors_keep_the_customizable_invariant() {
+    let providers = vec![ProviderInfo {
+        id: "codex".into(),
+        models: vec![ModelInfo {
+            model_id: "gpt-fixture".into(),
+            api: None,
+            base_url: None,
+        }],
+    }];
+    let readonly = ModelCatalog::readonly(
+        CatalogSource::CodexModelList,
+        providers.clone(),
+        readonly_reason::RUNTIME_MANAGED_DESTINATION,
+    );
+    assert!(!readonly.customizable);
+    assert_eq!(
+        readonly.readonly_reason.as_deref(),
+        Some("runtime_managed_destination")
+    );
+    assert_eq!(readonly.customizable, readonly.readonly_reason.is_none());
+
+    let customizable = ModelCatalog::customizable(CatalogSource::OmpRpcAvailableModels, providers);
+    assert!(customizable.customizable);
+    assert_eq!(customizable.readonly_reason, None);
+    assert_eq!(customizable.customizable, customizable.readonly_reason.is_none());
+
+    assert_eq!(
+        readonly_reason::RUNTIME_MANAGED_DESTINATION,
+        "runtime_managed_destination"
+    );
+    assert_eq!(
+        readonly_reason::DRIVER_PINNED_DESTINATION,
+        "driver_pinned_destination"
+    );
+    assert_eq!(
+        readonly_reason::FIXTURE_MANAGED_DESTINATION,
+        "fixture_managed_destination"
+    );
+}
+
+#[test]
+fn model_catalog_wire_shape_is_closed_and_snake_case() {
+    let catalogs = [
+        CatalogSource::CodexModelList,
+        CatalogSource::OmpRpcAvailableModels,
+        CatalogSource::DshDriverProfile,
+        CatalogSource::Fixture,
+    ];
+    let sources: Vec<String> = catalogs
+        .iter()
+        .map(|source| serde_json::to_value(source).expect("serialize source"))
+        .map(|value| value.as_str().expect("source string").to_owned())
+        .collect();
+    assert_eq!(
+        sources,
+        [
+            "codex_model_list",
+            "omp_rpc_available_models",
+            "dsh_driver_profile",
+            "fixture"
+        ]
+    );
+    for source in catalogs {
+        let encoded = serde_json::to_value(source).expect("serialize source");
+        assert_eq!(
+            serde_json::from_value::<CatalogSource>(encoded).expect("deserialize source"),
+            source
+        );
+    }
+    assert!(serde_json::from_value::<CatalogSource>(json!("acp")).is_err());
+
+    let catalog = ModelCatalog::customizable(
+        CatalogSource::OmpRpcAvailableModels,
+        vec![ProviderInfo {
+            id: "provider-fixture".into(),
+            models: vec![ModelInfo {
+                model_id: "model-fixture".into(),
+                api: Some("responses".into()),
+                base_url: Some("https://fixture.invalid/v1".into()),
+            }],
+        }],
+    );
+    let encoded = serde_json::to_value(&catalog).expect("serialize catalog");
+    assert_eq!(
+        encoded,
+        json!({
+            "providers": [{
+                "id": "provider-fixture",
+                "models": [{
+                    "model_id": "model-fixture",
+                    "api": "responses",
+                    "base_url": "https://fixture.invalid/v1"
+                }]
+            }],
+            "source": "omp_rpc_available_models",
+            "customizable": true,
+            "readonly_reason": null
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<ModelCatalog>(encoded).expect("deserialize catalog"),
+        catalog
+    );
 }
 
 #[test]

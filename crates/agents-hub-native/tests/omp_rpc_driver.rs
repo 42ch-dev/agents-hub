@@ -14,9 +14,9 @@ use agents_hub_core::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub_core::{
-    Capabilities, DenyAll, Destination, Driver, DriverId, FrameSink, PureReasoning, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason, Transport,
-    TurnFrame, TurnRequest,
+    Capabilities, CatalogSource, DenyAll, Destination, Driver, DriverId, FrameSink, ModelInfo,
+    ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub_native::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use serde_json::{Value, json};
@@ -323,6 +323,15 @@ fn assert_clean_proof(proof: &agents_hub_core::supervise::ReclaimProof) {
     }
 }
 
+#[test]
+fn omp_rpc_driver_stays_copy_and_clone() {
+    fn assert_copy<T: Copy + Clone>() {}
+    assert_copy::<OmpRpcDriver>();
+    let driver = OmpRpcDriver::new();
+    let copy = driver;
+    assert_eq!(driver.id(), copy.id());
+}
+
 #[tokio::test]
 async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent() {
     let fixture = Fixture::new();
@@ -354,6 +363,235 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         .await
         .expect_err("probe has no consent destination");
     assert_eq!(error.code, Refusal::ConsentMissing);
+}
+
+#[tokio::test]
+async fn catalog_lists_available_models_without_prompt_or_models_file() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
+    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("omp catalog");
+    assert_eq!(catalog.source, CatalogSource::OmpRpcAvailableModels);
+    assert!(catalog.customizable);
+    assert_eq!(catalog.readonly_reason, None);
+    assert_eq!(
+        catalog.providers,
+        vec![ProviderInfo {
+            id: "loopback".to_owned(),
+            models: vec![ModelInfo {
+                model_id: "synthetic-model".to_owned(),
+                api: Some("openai-completions".to_owned()),
+                base_url: Some("http://127.0.0.1:43117/v1".to_owned()),
+            }],
+        }]
+    );
+    assert!(!catalog_home.path().join("fixture-prompts.log").exists());
+    assert!(!catalog_home.path().join("models.yml").exists());
+    assert!(!catalog_home.path().join(".omp").exists());
+
+    let args: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(catalog_home.path().join("fixture-args.json")).expect("args"),
+    )
+    .expect("args json");
+    let expected = [
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--no-tools",
+        "--no-extensions",
+        "--no-lsp",
+        "--no-pty",
+        "--offline",
+    ]
+    .map(str::to_owned);
+    assert_eq!(args[1..], expected);
+    assert!(!args.iter().any(|arg| arg == "--config" || arg == "--model"));
+
+    let env: Value = serde_json::from_str(
+        &fs::read_to_string(catalog_home.path().join("fixture-env.json")).expect("env"),
+    )
+    .expect("env json");
+    let env_object = env.as_object().expect("env object");
+    for key in env_object.keys() {
+        assert!(
+            matches!(key.as_str(), "PATH" | "TMPDIR" | "LANG" | "LC_ALL" | "HOME"),
+            "unexpected env key: {key}"
+        );
+    }
+    assert_eq!(
+        env_object.get("HOME").and_then(Value::as_str),
+        catalog_home.path().to_str()
+    );
+
+    let pids: Vec<u32> = fs::read_to_string(catalog_home.path().join("fixture-pids"))
+        .expect("fixture pids")
+        .split_whitespace()
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    assert!(!pids.is_empty());
+    for pid in pids {
+        for _ in 0..200 {
+            if group_members(pid).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(group_members(pid).is_empty(), "catalog process {pid} survived reclaim");
+    }
+}
+
+#[tokio::test]
+async fn catalog_skips_blank_and_unreadable_available_models() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(
+        catalog_home.path().join("fixture-scenario"),
+        "models-catalog",
+    )
+    .expect("scenario");
+    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("omp catalog");
+    assert_eq!(
+        catalog.providers,
+        vec![
+            ProviderInfo {
+                id: "alpha".to_owned(),
+                models: vec![
+                    ModelInfo {
+                        model_id: "a1".to_owned(),
+                        api: Some("openai-completions".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "a2".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("http://127.0.0.1:8080/v1".to_owned()),
+                    },
+                ],
+            },
+            ProviderInfo {
+                id: "gamma".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "g1".to_owned(),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: Some("http://127.0.0.1:43117/v1".to_owned()),
+                }],
+            },
+        ]
+    );
+    assert!(!catalog_home.path().join("fixture-prompts.log").exists());
+    assert!(!catalog_home.path().join("models.yml").exists());
+    assert!(!catalog_home.path().join(".omp").exists());
+}
+
+#[tokio::test]
+async fn catalog_skips_unsafe_credentials_paths_and_urls() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(
+        catalog_home.path().join("fixture-scenario"),
+        "models-malicious",
+    )
+    .expect("scenario");
+    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("omp catalog");
+    assert_eq!(
+        catalog.providers,
+        vec![
+            ProviderInfo {
+                id: "alpha".to_owned(),
+                models: vec![
+                    ModelInfo {
+                        model_id: "safe-model".to_owned(),
+                        api: Some("openai-completions".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "openai/gpt-5".to_owned(),
+                        api: Some("openai-completions".to_owned()),
+                        base_url: Some("https://models.example/api/v1".to_owned()),
+                    },
+                ],
+            },
+            ProviderInfo {
+                id: "beta".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "llama3:8b".to_owned(),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: Some("http://[::1]:8080/v1".to_owned()),
+                }],
+            },
+        ]
+    );
+    let text = serde_json::to_string(&catalog).expect("catalog json");
+    for marker in [
+        "alice",
+        "api_key",
+        "secret",
+        "file://",
+        "user:pass",
+        "gateway.example",
+        "private-model",
+        "../",
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
+        "sk-proj-",
+        "eyJ",
+        "token-path",
+    ] {
+        assert!(
+            !text.contains(marker),
+            "unsafe catalog value leaked: {marker}"
+        );
+    }
+    assert!(!catalog_home.path().join("fixture-prompts.log").exists());
+    assert!(!catalog_home.path().join("models.yml").exists());
+    assert!(!catalog_home.path().join(".omp").exists());
+}
+
+#[tokio::test]
+async fn catalog_handshake_failure_refuses_and_reclaims() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(catalog_home.path().join("fixture-scenario"), "success-false")
+        .expect("scenario");
+    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("handshake refusal");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(!catalog_home.path().join("fixture-prompts.log").exists());
+    assert!(!catalog_home.path().join("models.yml").exists());
+    assert!(!catalog_home.path().join(".omp").exists());
+    let pids: Vec<u32> = fs::read_to_string(catalog_home.path().join("fixture-pids"))
+        .expect("fixture pids")
+        .split_whitespace()
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    assert!(!pids.is_empty());
+    for pid in pids {
+        for _ in 0..200 {
+            if group_members(pid).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(group_members(pid).is_empty(), "catalog process {pid} survived reclaim");
+    }
 }
 
 #[tokio::test]

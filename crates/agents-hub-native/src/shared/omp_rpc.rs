@@ -17,9 +17,10 @@ use agents_hub_core::supervise::{
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub_core::{
-    Attestation, Capabilities, Destination, Driver, DriverId, FrameSink, ProbeReport,
-    PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    Attestation, Capabilities, CatalogSource, Destination, Driver, DriverId, FrameSink,
+    ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -87,6 +88,265 @@ fn protocol_error(message: impl Into<String>) -> Refused {
     refused(Refusal::ProtocolError, message)
 }
 
+const MAX_CATALOG_NAME_BYTES: usize = 128;
+const MAX_CATALOG_MODEL_BYTES: usize = 256;
+const MAX_CATALOG_URL_BYTES: usize = 2048;
+const MAX_CATALOG_UNBROKEN_ALNUM: usize = 32;
+
+fn catalog_credential_prefixed(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "xoxc-",
+        "xoxe-",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || segment.starts_with("AKIA")
+        || segment.starts_with("ASIA")
+        || segment.starts_with("AIza")
+        || segment.starts_with("ya29.")
+        || (segment.starts_with("eyJ") && segment.len() > 16)
+}
+
+fn catalog_credential_word(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if matches!(
+        compact.as_str(),
+        "apikey" | "privatekey" | "accesskey" | "secretkey" | "sessionkey"
+    ) {
+        return true;
+    }
+    let parts: Vec<&str> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| {
+        matches!(
+            *part,
+            "secret"
+                | "password"
+                | "passwd"
+                | "token"
+                | "credential"
+                | "credentials"
+                | "bearer"
+                | "auth"
+                | "authorization"
+        )
+    }) {
+        return true;
+    }
+    parts.windows(2).any(|pair| {
+        matches!(
+            (pair[0], pair[1]),
+            ("api", "key") | ("private", "key") | ("access", "key") | ("secret", "key") | ("session", "key")
+        )
+    })
+}
+
+fn catalog_long_unbroken_alnum(segment: &str) -> bool {
+    let mut run = 0_usize;
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            run += 1;
+            if run >= MAX_CATALOG_UNBROKEN_ALNUM {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+fn catalog_credential_like(segment: &str) -> bool {
+    catalog_credential_prefixed(segment)
+        || catalog_credential_word(segment)
+        || catalog_long_unbroken_alnum(segment)
+}
+
+fn safe_catalog_name(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_NAME_BYTES
+        || value.trim() != value
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || value.contains("..")
+        || catalog_credential_like(value)
+    {
+        return false;
+    }
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn safe_catalog_model_id(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_MODEL_BYTES
+        || value.trim() != value
+        || value.starts_with('/')
+        || value.starts_with('.')
+        || value.contains("..")
+        || value.contains("://")
+        || value.contains(":/")
+    {
+        return false;
+    }
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/')
+    }) {
+        return false;
+    }
+    if value.split(['/', ':']).any(catalog_credential_like) {
+        return false;
+    }
+    !value.split('/').any(str::is_empty)
+}
+
+fn safe_catalog_authority(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    {
+        return false;
+    }
+    match port {
+        Some(port) => port.parse::<u16>().is_ok_and(|port| port > 0),
+        None => true,
+    }
+}
+
+fn safe_catalog_base_url(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_URL_BYTES
+        || value.trim() != value
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\' | '@' | '%'))
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    if !safe_catalog_authority(authority) {
+        return false;
+    }
+    let Some(path) = path else {
+        return true;
+    };
+    if path.is_empty() {
+        return true;
+    }
+    if path.starts_with('/') {
+        return false;
+    }
+    let mut segments = path.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segment == "." || segment == ".." {
+            return false;
+        }
+        if segment.is_empty() && segments.peek().is_some() {
+            return false;
+        }
+        if !segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
+        {
+            return false;
+        }
+        if catalog_credential_like(segment) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
+    let entries = data
+        .get("models")
+        .and_then(Value::as_array)
+        .ok_or_else(|| protocol_error("omp RPC get_available_models response is missing models"))?;
+    let mut providers: Vec<ProviderInfo> = Vec::new();
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let provider = object.get("provider").and_then(Value::as_str).unwrap_or_default();
+        let model_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
+        let api = object.get("api").and_then(Value::as_str).unwrap_or_default();
+        let base_url = object.get("baseUrl").and_then(Value::as_str).unwrap_or_default();
+        if !safe_catalog_name(provider)
+            || !safe_catalog_model_id(model_id)
+            || !safe_catalog_name(api)
+            || !safe_catalog_base_url(base_url)
+        {
+            continue;
+        }
+        let model = ModelInfo {
+            model_id: model_id.to_owned(),
+            api: Some(api.to_owned()),
+            base_url: Some(base_url.to_owned()),
+        };
+        if let Some(existing) = providers.iter_mut().find(|existing| existing.id == provider) {
+            existing.models.push(model);
+        } else {
+            providers.push(ProviderInfo {
+                id: provider.to_owned(),
+                models: vec![model],
+            });
+        }
+    }
+    Ok(providers)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Timeouts {
     command: Duration,
@@ -133,6 +393,14 @@ pub struct OmpRpcDriver {
     timeouts: Timeouts,
 }
 
+/// Test-only driver wrapper whose catalog read uses a private HOME.
+#[cfg(any(test, feature = "fixture"))]
+#[derive(Debug, Clone)]
+pub struct OmpRpcCatalogDriver {
+    timeouts: Timeouts,
+    catalog_home: PathBuf,
+}
+
 impl Default for OmpRpcDriver {
     fn default() -> Self {
         Self::new()
@@ -156,6 +424,159 @@ impl OmpRpcDriver {
             timeouts: timeouts.into(),
         }
     }
+
+    /// Creates a test driver whose catalog read uses `home` instead of the ambient `HOME`.
+    #[cfg(any(test, feature = "fixture"))]
+    #[must_use]
+    pub fn with_catalog_home(home: impl Into<PathBuf>) -> OmpRpcCatalogDriver {
+        OmpRpcCatalogDriver {
+            timeouts: Timeouts::default(),
+            catalog_home: home.into(),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fixture"))]
+impl OmpRpcCatalogDriver {
+    fn base(&self) -> OmpRpcDriver {
+        OmpRpcDriver {
+            timeouts: self.timeouts,
+        }
+    }
+}
+
+async fn read_catalog(
+    runtime: &RuntimeHandle,
+    registry: &RuntimeRegistry,
+    timeouts: Timeouts,
+    catalog_home: Option<&Path>,
+) -> Result<ModelCatalog, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        if !matches!(&verified.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
+        {
+            return Err(refused(
+                Refusal::Unsupported,
+                "runtime transport is not omp RPC",
+            ));
+        }
+        let cwd = crate::catalog_dir::CatalogCwd::new()?;
+        let raw_args = [
+            "--mode",
+            "rpc",
+            "--no-session",
+            "--no-tools",
+            "--no-extensions",
+            "--no-lsp",
+            "--no-pty",
+            "--offline",
+        ];
+        let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
+        let mut env: Vec<(String, OsString)> = Vec::new();
+        for name in ENV_ALLOWLIST {
+            if let Some(value) = std::env::var_os(name) {
+                env.push(((*name).to_owned(), value));
+            }
+        }
+        let home = catalog_home
+            .map(|home| home.as_os_str().to_owned())
+            .or_else(|| std::env::var_os("HOME"));
+        if let Some(home) = home {
+            env.push(("HOME".to_owned(), home));
+        }
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: verified.canonical.as_path(),
+                args: &args,
+                cwd: cwd.path(),
+                env: &env,
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Piped,
+            })
+            .await
+            .map_err(|error| Refused {
+                code: Refusal::SpawnFailed,
+                message: "omp RPC catalog process failed to start".to_owned(),
+                source: Some(Box::new(error)),
+            })?;
+        let (tree, stdio) = spawned.into_parts();
+        let (sender, frames) = mpsc::channel(64);
+        let reader = tokio::spawn(read_frames(stdio.stdout, sender));
+        /* Catalog read never sends an assistant message; identity observation is inert. */
+        let consent = Destination {
+            provider: String::new(),
+            model_id: String::new(),
+            api: String::new(),
+            base_url: String::new(),
+        };
+        let mut process = Process {
+            run_dir: None,
+            stdin: Some(stdio.stdin),
+            tree: Some(tree),
+            frames,
+            reader,
+            next_id: 0,
+            ready: false,
+            inbox_failure: None,
+            matched_assistant: false,
+            consent: consent.clone(),
+        };
+        let cancel_requested = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        #[cfg(feature = "fixture")]
+        let observation = RpcWriteObservation::default();
+        let result = async {
+            handshake(
+                &mut process,
+                timeouts,
+                &cancel_requested,
+                &cancel_notify,
+                &consent,
+                #[cfg(feature = "fixture")]
+                &observation,
+            )
+            .await?;
+            let data = request(
+                &mut process,
+                "models",
+                "get_available_models",
+                Map::new(),
+                timeouts.command,
+                &cancel_requested,
+                &cancel_notify,
+                &consent,
+                #[cfg(feature = "fixture")]
+                &observation,
+            )
+            .await?;
+            parse_available_models(&data)
+        }
+        .await;
+        match result {
+            Ok(providers) => {
+                let proof = reclaim_process(
+                    process,
+                    ReclaimReason::Shutdown,
+                    AbortObservation::NotRequested,
+                )
+                .await;
+                ensure_reclaimed(proof)?;
+                Ok(ModelCatalog::customizable(
+                    CatalogSource::OmpRpcAvailableModels,
+                    providers,
+                ))
+            }
+            Err(error) => {
+                let proof = reclaim_process(
+                    process,
+                    reclaim_reason_for(&error),
+                    AbortObservation::NotRequested,
+                )
+                .await;
+                Err(with_reclaim_verdict(error, ensure_reclaimed(proof)))
+            }
+        }
 }
 
 fn declared_capabilities() -> Capabilities {
@@ -199,6 +620,14 @@ impl Driver for OmpRpcDriver {
         ))
     }
 
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        read_catalog(runtime, registry, self.timeouts, None).await
+    }
+
     async fn open(
         &self,
         runtime: &RuntimeHandle,
@@ -227,6 +656,7 @@ impl Driver for OmpRpcDriver {
             ));
         }
         Ok(Box::new(OmpRpcSession {
+
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
             timeouts: self.timeouts,
@@ -244,6 +674,53 @@ impl Driver for OmpRpcDriver {
             process: AsyncMutex::new(None),
             close_proof: AsyncMutex::new(None),
         }))
+    }
+}
+
+#[cfg(any(test, feature = "fixture"))]
+#[async_trait]
+impl Driver for OmpRpcCatalogDriver {
+    fn id(&self) -> DriverId {
+        self.base().id()
+    }
+
+    fn transport(&self) -> Transport {
+        self.base().transport()
+    }
+
+    fn declared(&self) -> Capabilities {
+        self.base().declared()
+    }
+
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        self.base().probe(runtime, registry).await
+    }
+
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        read_catalog(
+            runtime,
+            registry,
+            self.timeouts,
+            Some(self.catalog_home.as_path()),
+        )
+        .await
+    }
+
+    async fn open(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.base().open(runtime, registry, options).await
     }
 }
 

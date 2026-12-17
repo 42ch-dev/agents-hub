@@ -607,3 +607,17 @@ impl Session for ClaudeSession {
         Ok(proof)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_models_defaults_to_unsupported_without_spawning() {
+        let error = ClaudeDriver
+            .list_models(&RuntimeHandle::mint(), &RuntimeRegistry::new())
+            .await
+            .expect_err("claude-codes has no catalog call");
+        assert_eq!(error.code, Refusal::Unsupported);
+    }
+}
