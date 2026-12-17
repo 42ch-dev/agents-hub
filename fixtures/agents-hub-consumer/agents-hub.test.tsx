@@ -120,7 +120,7 @@ test("scripted permission callback decides and real callbacks refuse", async () 
       realRefusal = AgentsHub.parseRefusal(error);
     }
     expect(realRefusal?.code).toBe("UNSUPPORTED");
-    expect(realRefusal?.message).toContain("nsh-core 0.9");
+    expect(realRefusal?.message).toContain("nsh-core 0.10");
   } else {
     console.log("PERMISSION_REAL_SKIPPED reason=no-real-runtime-discovered");
   }

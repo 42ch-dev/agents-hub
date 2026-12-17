@@ -1301,7 +1301,7 @@ impl AgentsHub {
             return Err(refusal_to_js_error(Refused {
                 code: Refusal::Unsupported,
                 message:
-                    "nsh-core 0.9 lacks a public engine-thread scheduler for non-Send callbacks"
+                    "nsh-core 0.10 lacks a public engine-thread scheduler for non-Send callbacks"
                         .to_owned(),
                 source: None,
             }));
@@ -2824,7 +2824,7 @@ mod tests {
         };
         assert_eq!(error.code(), Some("UNSUPPORTED"));
         assert!(
-            error.message().contains("nsh-core 0.9")
+            error.message().contains("nsh-core 0.10")
                 && error.message().contains("engine-thread")
                 && error.message().contains("non-Send"),
             "unexpected boundary refusal message: {}",
