@@ -11,9 +11,10 @@ use agents_hub_core::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub_core::{
-    Capabilities, Destination, Driver, DriverId, FrameSink, PermissionDecision, PermissionRequest,
-    ProbeReport, PureReasoning, Refusal, Refused, RuntimeRegistry, Session as DriverSession,
-    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Capabilities, CatalogSource, Destination, Driver, DriverId, FrameSink, ModelCatalog, ModelInfo,
+    PermissionDecision, PermissionRequest, ProbeReport, ProviderInfo, PureReasoning, Refusal,
+    Refused, RuntimeRegistry, Session as DriverSession, SessionHandle, SessionOptions, StopReason,
+    Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
 use async_trait::async_trait;
 use nsh_core::element::{
@@ -536,6 +537,82 @@ pub struct RuntimeView {
     pub handle: String,
     /// Opaque manifest entry identifier.
     pub entry: String,
+}
+
+/// One provider and its models in a runtime catalog.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct ProviderView {
+    /// Provider identifier.
+    pub id: String,
+    /// Models served by the provider.
+    pub models: Vec<ModelView>,
+}
+
+/// One model entry in a runtime catalog.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct ModelView {
+    /// Exact model identifier.
+    pub model_id: String,
+    /// API protocol identifier when the runtime reports one.
+    pub api: Option<String>,
+    /// Upstream base URL when the runtime reports one.
+    pub base_url: Option<String>,
+}
+
+/// Opaque provider and model catalog for one runtime.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct ModelCatalogView {
+    /// Providers in runtime order.
+    pub providers: Vec<ProviderView>,
+    /// Where the catalog was read from.
+    pub source: String,
+    /// Whether the consumer may supply provider, API or base URL overrides.
+    pub customizable: bool,
+    /// Why the catalog is read-only; absent when customizable.
+    pub readonly_reason: Option<String>,
+}
+
+impl From<ModelCatalog> for ModelCatalogView {
+    fn from(catalog: ModelCatalog) -> Self {
+        let source = match catalog.source {
+            CatalogSource::CodexModelList => "codex_model_list",
+            CatalogSource::OmpRpcAvailableModels => "omp_rpc_available_models",
+            CatalogSource::DshDriverProfile => "dsh_driver_profile",
+            CatalogSource::Fixture => "fixture",
+        };
+        Self {
+            providers: catalog
+                .providers
+                .into_iter()
+                .map(ProviderView::from)
+                .collect(),
+            source: source.to_owned(),
+            customizable: catalog.customizable,
+            readonly_reason: catalog.readonly_reason,
+        }
+    }
+}
+
+impl From<ProviderInfo> for ProviderView {
+    fn from(provider: ProviderInfo) -> Self {
+        Self {
+            id: provider.id,
+            models: provider.models.into_iter().map(ModelView::from).collect(),
+        }
+    }
+}
+
+impl From<ModelInfo> for ModelView {
+    fn from(model: ModelInfo) -> Self {
+        Self {
+            model_id: model.model_id,
+            api: model.api,
+            base_url: model.base_url,
+        }
+    }
 }
 
 /// A stable refusal code with caller-facing detail.
@@ -1265,6 +1342,32 @@ impl AgentsHub {
         })
     }
 
+    /// Lists the models reported by a runtime without sending a prompt.
+    ///
+    /// # Errors
+    /// Returns a stable refusal when the runtime is unknown or its driver cannot read a catalog.
+    pub async fn list_models(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+    ) -> Result<ModelCatalogView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let backend = this.with(|value| value.backend.clone());
+        let transport = backend
+            .runtime_transport(&runtime.handle)
+            .map_err(refusal_to_js_error)?;
+        let driver = backend.driver(&transport).map_err(refusal_to_js_error)?;
+        let handle = backend
+            .runtime_handle(&runtime.handle)
+            .map_err(refusal_to_js_error)?;
+        let catalog = driver
+            .list_models(&handle, &backend.registry)
+            .await
+            .map_err(refusal_to_js_error)?;
+        Ok(catalog.into())
+    }
+
     /// Opens an opaque session after checking the exact contract.
     ///
     /// # Errors
@@ -1396,6 +1499,10 @@ mod fixture {
         FramesThenFail {
             frames: usize,
         },
+        Catalog {
+            customizable: bool,
+        },
+        CatalogUnsupported,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -1486,6 +1593,8 @@ mod fixture {
                         ["frames-then-fail", frames] => Plan::FramesThenFail {
                             frames: frames.parse().map_err(|_| "invalid frame count")?,
                         },
+                        ["catalog", "customizable"] => Plan::Catalog { customizable: true },
+                        ["catalog", "unsupported"] => Plan::CatalogUnsupported,
                         _ => return Err("unknown script".to_owned()),
                     };
                     *STATE.plan.lock().expect("fixture plan") = Some(plan);
@@ -1619,6 +1728,34 @@ mod fixture {
                 negotiated: self.declared(),
                 handshake: Duration::ZERO,
             })
+        }
+        async fn list_models(
+            &self,
+            _runtime: &agents_hub_core::RuntimeHandle,
+            _registry: &RuntimeRegistry,
+        ) -> Result<ModelCatalog, Refused> {
+            let customizable = match STATE.plan.lock().expect("fixture plan").clone() {
+                Some(Plan::CatalogUnsupported) => return Err(Refusal::Unsupported.into()),
+                Some(Plan::Catalog { customizable }) => customizable,
+                _ => false,
+            };
+            let providers = vec![ProviderInfo {
+                id: "fixture".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "fixture-model".to_owned(),
+                    api: Some("fixture".to_owned()),
+                    base_url: Some("https://fixture.invalid".to_owned()),
+                }],
+            }];
+            if customizable {
+                Ok(ModelCatalog::customizable(CatalogSource::Fixture, providers))
+            } else {
+                Ok(ModelCatalog::readonly(
+                    CatalogSource::Fixture,
+                    providers,
+                    agents_hub_core::readonly_reason::FIXTURE_MANAGED_DESTINATION,
+                ))
+            }
         }
         async fn open(
             &self,
@@ -2860,6 +2997,98 @@ mod tests {
         assert!(state.policy_denied.load(Ordering::SeqCst));
         Session::close(Instance::new(session)).await.expect("close");
         assert_eq!(state.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "fixture")]
+    #[tokio::test]
+    async fn list_models_maps_fixture_catalog_plans_and_refusals() {
+        let backend = backend().expect("backend");
+        let transport = Transport::Rpc {
+            protocol: "agents-hub-fixture".to_owned(),
+            args: Vec::new(),
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fixture-runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("script mode");
+        }
+        let verified = agents_hub_core::VerifiedRuntime::verify(
+            "fixture-scripted".to_owned(),
+            transport.clone(),
+            &script,
+            Vec::new(),
+        )
+        .expect("verified runtime");
+        let handle = backend.registry.issue(verified);
+        backend.register(handle.as_str().to_owned(), transport);
+        let runtime = RuntimeView {
+            handle: handle.as_str().to_owned(),
+            entry: "fixture-scripted".to_owned(),
+        };
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let instance = Instance::new(hub);
+        fixture::HubFake.install();
+        let expected_model = ModelView {
+            model_id: "fixture-model".to_owned(),
+            api: Some("fixture".to_owned()),
+            base_url: Some("https://fixture.invalid".to_owned()),
+        };
+
+        let catalog = AgentsHub::list_models(instance.clone(), runtime.clone())
+            .await
+            .expect("default catalog");
+        assert_eq!(catalog.source, "fixture");
+        assert!(!catalog.customizable);
+        assert_eq!(
+            catalog.readonly_reason.as_deref(),
+            Some("fixture_managed_destination")
+        );
+        assert_eq!(catalog.providers.len(), 1);
+        assert_eq!(catalog.providers[0].id, "fixture");
+        assert_eq!(catalog.providers[0].models, [expected_model.clone()]);
+
+        fixture::HubFake
+            .call("script", &[json!("catalog customizable")])
+            .expect("customizable plan");
+        let catalog = AgentsHub::list_models(instance.clone(), runtime.clone())
+            .await
+            .expect("customizable catalog");
+        assert_eq!(catalog.source, "fixture");
+        assert!(catalog.customizable);
+        assert_eq!(catalog.readonly_reason, None);
+        assert_eq!(catalog.providers[0].id, "fixture");
+        assert_eq!(catalog.providers[0].models, [expected_model]);
+
+        fixture::HubFake
+            .call("script", &[json!("catalog unsupported")])
+            .expect("unsupported plan");
+        let error = AgentsHub::list_models(instance.clone(), runtime)
+            .await
+            .expect_err("unsupported catalog");
+        assert_eq!(error.code(), Some("UNSUPPORTED"));
+        assert_eq!(error.message(), "capability not supported");
+        fixture::HubFake.install();
+    }
+
+    #[cfg(feature = "fixture")]
+    #[tokio::test]
+    async fn list_models_refuses_unknown_runtime_handle() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let error = AgentsHub::list_models(
+            Instance::new(hub),
+            RuntimeView {
+                handle: "rt_00000000000000000000000000000000".to_owned(),
+                entry: "unknown".to_owned(),
+            },
+        )
+        .await
+        .expect_err("unknown runtime");
+        assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
+        assert_eq!(error.message(), "unknown runtime handle");
     }
 }
 
