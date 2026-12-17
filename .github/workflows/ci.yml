@@ -549,18 +549,12 @@ jobs:
           # manifest/lock segment may differ.
           restore-keys: |
             ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
-      # `nsh test` does not build the `required-features` fixture binary; the
-      # latency harness discovers it as a sibling of the running host binary in
-      # `.nsh/rust/target/debug/`. Build it and place it in that directory first.
-      - name: Build the latency fixture helper
-        if: matrix.mode == 'test'
-        run: |
-          set -euo pipefail
-          cargo build --locked -p agents-hub-nshm --features fixture --bin nshm-latency-fixture
-          mkdir -p fixtures/agents-hub-consumer/.nsh/rust/target/debug
-          install -m 755 target/debug/nshm-latency-fixture \
-            fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture
-      # Each leg executes only the command it is named for.
+      # Each leg executes only the command it is named for. On a fresh runner
+      # `nsh test` initializes the `.nsh/rust` workspace and may clear a
+      # pre-created target directory, so the `test` leg first runs one test that
+      # initializes that directory, then builds the `required-features` latency
+      # helper into `.nsh/rust/target/debug/` where the harness finds it as a
+      # sibling of the host binary, then runs the full suite including latency.
       - name: Run the consumer fixture
         env:
           MODE: ${{ matrix.mode }}
@@ -569,7 +563,16 @@ jobs:
           cd fixtures/agents-hub-consumer
           case "$MODE" in
             check) nsh check ;;
-            test) nsh test ;;
+            test)
+              nsh test agents-hub.test.tsx
+              cd ../..
+              cargo build --locked -p agents-hub-nshm --features fixture --bin nshm-latency-fixture
+              mkdir -p fixtures/agents-hub-consumer/.nsh/rust/target/debug
+              install -m 755 target/debug/nshm-latency-fixture \
+                fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture
+              cd fixtures/agents-hub-consumer
+              nsh test
+              ;;
             *) echo "::error::unexpected nshm mode $MODE"; exit 1 ;;
           esac
       # Only main writes, and only over a restore miss: a pull-request entry is

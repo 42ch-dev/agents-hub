@@ -587,16 +587,27 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   );
 
   // Each leg executes only the command it is named for, and an unknown mode is
-  // a failure rather than a silent pass.
+  // a failure rather than a silent pass. The test leg first runs one test to
+  // initialize a fresh `.nsh/rust` workspace, then builds the latency helper
+  // into its target, then runs the full suite including latency.
   const run = step('Run the consumer fixture');
   assert.ok(run.includes('cd fixtures/agents-hub-consumer'));
   assert.match(run, /^ {10}MODE: \$\{\{ matrix\.mode \}\}$/m);
-  assert.match(run, /case "\$MODE" in\n\s+check\) nsh check ;;\n\s+test\) nsh test ;;\n/);
+  assert.match(run, /case "\$MODE" in\n\s+check\) nsh check ;;\n\s+test\)\n\s+nsh test agents-hub\.test\.tsx\n/);
   assert.match(run, /\*\) echo "::error::unexpected nshm mode \$MODE"; exit 1 ;;/);
   assert.doesNotMatch(run, /nsh check\n\s+nsh test/);
-  // Both commands still exist exactly once, one per leg.
   assert.equal(run.match(/nsh check/g).length, 1);
-  assert.equal(run.match(/nsh test/g).length, 1);
+  const initial = run.indexOf('nsh test agents-hub.test.tsx');
+  const build = run.indexOf(
+    'cargo build --locked -p agents-hub-nshm --features fixture --bin nshm-latency-fixture',
+  );
+  const install = run.indexOf('install -m 755 target/debug/nshm-latency-fixture');
+  const full = run.lastIndexOf('nsh test\n');
+  assert.ok(initial > 0 && build > initial, 'fresh target initialized before helper build');
+  assert.ok(install > build, 'helper built before install');
+  assert.ok(full > install, 'full suite runs after helper install');
+  assert.equal(run.match(/nsh test/g).length, 2);
+  assert.ok(!job.includes('Build the latency fixture helper'), 'no separate helper step');
 
   assert.ok(
     job.indexOf(cargoRestoreStep) < job.indexOf(restoreStep) &&
