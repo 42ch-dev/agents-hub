@@ -1,0 +1,19 @@
+[package]
+name = "agents-hub-loopback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+real-binaries = []
+
+[dependencies]
+serde_json = "1"
+tokio = { workspace = true, features = ["net", "io-util", "macros"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
