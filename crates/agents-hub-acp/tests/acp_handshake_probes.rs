@@ -26,6 +26,13 @@ const HARNESSES: [(&str, &[&str]); 5] = [
     ("omp", &["acp"]),
 ];
 
+/// Pinned local ACP recipes for the three herdr entries admitted in `harnesses.json`.
+const ADMITTED_HARNESSES: [(&str, &[&str]); 3] = [
+    ("mastracode", &["--acp"]),
+    ("command-code", &["acp"]),
+    ("prime-agent", &["--mode", "acp", "--no-session"]),
+];
+
 const DISCOVERY_DEADLINE: Duration = Duration::from_secs(5);
 /// Per-command bound around discovery + handshake; the driver adds 2s/5s/5s/10s stage bounds.
 const TOOL_BUDGET: Duration = Duration::from_secs(20);
@@ -62,8 +69,9 @@ fn manifest_for(tool: &str, command: &str, args: &[&str]) -> Manifest {
     .expect("probe manifest")
 }
 
-fn wire(outcome: &Outcome) -> &'static str {
+fn wire(tool: &str, outcome: &Outcome) -> &'static str {
     match outcome {
+        Outcome::HandshakeReclaimed if tool == "prime-agent" => "HANDSHAKE_RECLAIMED_GROUP_ONLY",
         Outcome::HandshakeReclaimed => "HANDSHAKE_RECLAIMED",
         Outcome::Detected => "DETECTED",
         Outcome::NotInstalled => "NOT_INSTALLED",
@@ -72,6 +80,14 @@ fn wire(outcome: &Outcome) -> &'static str {
         Outcome::Timeout => "TIMEOUT",
         Outcome::ReclaimFailed(_) => "RECLAIM_FAILED",
         Outcome::HandshakeFailed(_) => "HANDSHAKE_FAILED",
+    }
+}
+
+fn proof_qualifier(tool: &str) -> &'static str {
+    if tool == "prime-agent" {
+        " tree_scope=launcher-group daemon_worker_tree=UNVERIFIED"
+    } else {
+        ""
     }
 }
 
@@ -225,10 +241,25 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
                         let close_started = Instant::now();
                         let close = session.close().await;
                         let shutdown_ms = close_started.elapsed().as_millis();
+                        let proof = match &close {
+                            Ok(proof) => format!(
+                                "proof_class={:?} cleanup={:?} tree_exit={:?} leader_exit={:?}",
+                                proof.class(),
+                                proof.cleanup,
+                                proof.tree_exit,
+                                proof.leader_exit
+                            ),
+                            Err(refusal) => format!(
+                                "reclaim_error_code={} detail={}",
+                                refusal.code.as_str(),
+                                refusal.message
+                            ),
+                        };
                         let outcome = close_outcome(close);
                         println!(
-                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={}",
-                            wire(&outcome)
+                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={} {proof}{}",
+                            wire(tool, &outcome),
+                            proof_qualifier(tool)
                         );
                         outcome
                     }
@@ -319,7 +350,24 @@ fn non_reclaimed_proof_returns_failure() {
     };
     let outcome = close_outcome(Ok(proof));
     assert_eq!(outcome, Outcome::ReclaimFailed(Refusal::DescendantsAlive));
-    assert_eq!(wire(&outcome), "RECLAIM_FAILED");
+    assert_eq!(wire("mastracode", &outcome), "RECLAIM_FAILED");
+}
+
+#[test]
+fn prime_probe_qualifies_daemon_tree_as_unverified() {
+    assert_eq!(
+        wire("prime-agent", &Outcome::HandshakeReclaimed),
+        "HANDSHAKE_RECLAIMED_GROUP_ONLY"
+    );
+    assert_eq!(
+        proof_qualifier("prime-agent"),
+        " tree_scope=launcher-group daemon_worker_tree=UNVERIFIED"
+    );
+    assert_eq!(
+        wire("mastracode", &Outcome::HandshakeReclaimed),
+        "HANDSHAKE_RECLAIMED"
+    );
+    assert_eq!(proof_qualifier("mastracode"), "");
 }
 
 #[tokio::test]
@@ -367,6 +415,25 @@ async fn refused_handshake_returns_failure_classification() {
     );
 }
 
+#[test]
+fn admitted_probe_recipes_match_manifest() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    for (tool, args) in ADMITTED_HARNESSES {
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == tool)
+            .unwrap_or_else(|| panic!("{tool} manifest entry missing"));
+        assert_eq!(
+            entry.transport,
+            Some(agents_hub_core::Transport::Acp {
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            }),
+            "{tool} manifest transport drifted from probe recipe"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "live local no-prompt ACP handshake probes; run with --ignored --nocapture"]
 async fn live_five_harness_acp_handshakes() {
@@ -386,5 +453,17 @@ async fn live_five_harness_acp_handshakes() {
             ),
             "tool={tool} unexpected live probe outcome: {outcome:?}"
         );
+    }
+}
+
+#[tokio::test]
+#[ignore = "live local no-prompt ACP probe for admitted entries; run with --ignored --nocapture"]
+async fn live_admitted_harness_acp_handshakes() {
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for (tool, args) in ADMITTED_HARNESSES {
+        let (_root, home) = private_home(tool);
+        let _ = probe_tool_in(tool, tool, args, &home).await;
     }
 }

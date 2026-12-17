@@ -470,6 +470,8 @@ pub enum DriverId {
     Dsh,
     /// oh-my-pi RPC PureReasoning driver.
     OmpRpc,
+    /// Pi-compatible JSONL RPC driver.
+    PiRpc,
 }
 
 /// Native SDK implementations supported by the kernel.

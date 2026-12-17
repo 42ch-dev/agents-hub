@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 
 mod checks;
 mod driver;
+#[cfg(feature = "real-binaries")]
+mod real;
 
 pub(crate) use driver::ActiveDriver;
 
@@ -129,6 +131,117 @@ pub struct ConformanceReport {
     pub reclaim: ReclaimProofReport,
 }
 
+/// Real-binary conformance tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConformanceTier {
+    /// Real discovery, handshake, shutdown and clean reclaim.
+    Tier1,
+    /// Real loopback turn, bounded cancel, shutdown and clean reclaim.
+    Tier2,
+}
+
+impl ConformanceTier {
+    /// Stable lowercase tier identity.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tier1 => "tier1",
+            Self::Tier2 => "tier2",
+        }
+    }
+}
+
+/// One request for a real manifest entry.
+#[cfg(feature = "real-binaries")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RealConformanceRequest {
+    /// Manifest entry id, never a host path.
+    pub entry: String,
+    /// Requested real-binary tier.
+    pub tier: ConformanceTier,
+    /// Overall operation deadline.
+    pub timeout: Duration,
+}
+
+/// Overall real-binary outcome; skipped and vendor-locked rows are not passes.
+#[cfg(feature = "real-binaries")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RealStatus {
+    /// Every required check passed.
+    Pass,
+    /// An enabled check failed.
+    Fail,
+    /// The optional entry's binary is not installed.
+    SkippedMissingBinary,
+    /// A real no-credential refusal and clean reclaim were observed.
+    VendorAuthLocked,
+    /// The requested capability or tier is unsupported.
+    Unsupported,
+    /// The requested outcome could not be verified.
+    Unverified,
+}
+
+#[cfg(feature = "real-binaries")]
+impl RealStatus {
+    /// Whether this outcome must make an enabled invocation exit nonzero.
+    pub const fn is_failure(self) -> bool {
+        !matches!(
+            self,
+            Self::Pass | Self::SkippedMissingBinary | Self::VendorAuthLocked
+        )
+    }
+}
+
+/// One named real-binary check with stable, redacted evidence.
+#[cfg(feature = "real-binaries")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealCheckResult {
+    /// Stable check identity.
+    pub name: String,
+    /// Outcome of this check.
+    pub status: RealStatus,
+    /// Stable machine-readable failure code.
+    pub code: Option<String>,
+    /// Stable counts and observations, never raw diagnostics.
+    pub evidence: Vec<String>,
+}
+
+/// Redacted real-binary report consumed by the CLI matrix.
+#[cfg(feature = "real-binaries")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RealConformanceReport {
+    /// Report schema version.
+    pub schema_version: u32,
+    /// Manifest entry identity.
+    pub entry: String,
+    /// Requested tier.
+    pub tier: ConformanceTier,
+    /// Overall outcome.
+    pub status: RealStatus,
+    /// Named checks in execution order.
+    pub checks: Vec<RealCheckResult>,
+    /// Redacted final reclaim proof.
+    pub reclaim: Option<ReclaimProofReport>,
+    /// Observed wall duration.
+    pub duration_ms: u128,
+}
+
+/// Runs one real-binary Tier-1 or unavailable Tier-2 request.
+///
+/// Tier-2 remains explicitly unavailable until the loopback crate provides its
+/// public API; it never inherits a Tier-1 pass.
+#[cfg(feature = "real-binaries")]
+pub async fn run_real(request: RealConformanceRequest) -> RealConformanceReport {
+    real::run(request).await
+}
+
+/// Runs a real-binary Tier-2 request, available only with the `tier2` feature.
+#[cfg(all(feature = "real-binaries", feature = "tier2"))]
+pub async fn run_real_tier2(request: RealConformanceRequest) -> RealConformanceReport {
+    real::run(request).await
+}
+
 /// Redacted wire state of a reclaim tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -223,6 +336,13 @@ pub(crate) struct Suite {
 
 enum Prepared {
     Ready(Suite),
+    #[cfg(any(
+        not(feature = "acp"),
+        not(feature = "codex"),
+        not(feature = "dsh"),
+        not(feature = "omp-rpc"),
+        not(feature = "claude")
+    ))]
     Unavailable(&'static str),
     Missing(&'static str),
     Invalid(&'static str),
@@ -251,6 +371,9 @@ fn fixture_binary_path() -> Result<PathBuf, ()> {
 }
 
 fn prepare(config: ConformanceConfig) -> Prepared {
+    if config.driver == DriverId::PiRpc {
+        return Prepared::Invalid("driver_fixture_mismatch");
+    }
     match config.fixture {
         FixtureKind::Acp => {
             if config.driver != DriverId::Acp {
@@ -358,6 +481,13 @@ fn prepare(config: ConformanceConfig) -> Prepared {
     }
 }
 
+#[cfg(any(
+    not(feature = "acp"),
+    not(feature = "codex"),
+    not(feature = "dsh"),
+    not(feature = "omp-rpc"),
+    not(feature = "claude")
+))]
 fn skip_report(feature: &str) -> ConformanceReport {
     let reason = format!("driver feature disabled: {feature}");
     let results = CheckName::ALL
@@ -397,6 +527,13 @@ fn fail_report(code: Refusal, evidence: &str) -> ConformanceReport {
 pub async fn run(config: ConformanceConfig) -> ConformanceReport {
     match prepare(config) {
         Prepared::Ready(suite) => checks::run_suite(suite).await,
+        #[cfg(any(
+            not(feature = "acp"),
+            not(feature = "codex"),
+            not(feature = "dsh"),
+            not(feature = "omp-rpc"),
+            not(feature = "claude")
+        ))]
         Prepared::Unavailable(feature) => skip_report(feature),
         Prepared::Missing(feature) => fail_report(
             Refusal::Unsupported,

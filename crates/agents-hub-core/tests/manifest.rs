@@ -114,12 +114,87 @@ fn run_pty_and_tui_transport_recipes_are_refused() {
         json!({"pty": true}),
         json!({"tui": true}),
         json!({"osc": true}),
+        json!({"interactive": true}),
+        json!({"terminal": "pty"}),
     ] {
         let manifest = json!({"entries": [{"id": "interactive", "transport": transport}]});
         let error =
             Manifest::parse(&manifest.to_string()).expect_err("interactive transport must fail");
         assert!(matches!(error, ManifestError::Parse(_)));
     }
+}
+
+#[test]
+fn classification_fields_are_refused_by_manifest_v1() {
+    for entry in [
+        json!({"id": "invalid", "classification": "tui_only"}),
+        json!({"id": "invalid", "kind": "model_server"}),
+        json!({"id": "invalid", "detection_only": true}),
+        json!({"id": "invalid", "model_server": true}),
+        json!({"id": "invalid", "interactive": true}),
+        json!({"id": "invalid", "tty": true}),
+        json!({"id": "invalid", "pty": true}),
+    ] {
+        let manifest = json!({"entries": [entry]});
+        assert!(
+            matches!(
+                Manifest::parse(&manifest.to_string()),
+                Err(ManifestError::Parse(_))
+            ),
+            "{manifest}"
+        );
+    }
+    let model_server_transport = json!({
+        "entries": [{"id": "ollama", "transport": {"model_server": {"command": "ollama"}}}]
+    });
+    assert!(matches!(
+        Manifest::parse(&model_server_transport.to_string()),
+        Err(ManifestError::Parse(_))
+    ));
+}
+
+#[test]
+fn tui_only_and_model_server_entries_remain_null_detection_only() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    for (id, command) in [("crush", "crush"), ("ollama", "ollama")] {
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap_or_else(|| panic!("missing classification entry {id}"));
+        assert_eq!(entry.command.as_deref(), Some(command), "{id}");
+        assert!(entry.aliases.is_empty(), "{id}");
+        assert_eq!(entry.transport, None, "{id} must remain transport: null");
+        assert_eq!(
+            manifest.normalize(command).map(|entry| entry.id.as_str()),
+            Some(id),
+            "{id}"
+        );
+    }
+    let parsed = Manifest::parse(
+        r#"{"version":1,"entries":[
+            {"id":"crush","command":"crush","transport":null},
+            {"id":"ollama","command":"ollama","transport":null}
+        ]}"#,
+    )
+    .expect("null transport is valid manifest v1");
+    assert!(parsed.entries.iter().all(|entry| entry.transport.is_none()));
+}
+
+#[test]
+fn deferred_pig_entry_remains_transport_null() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "pig")
+        .expect("pig catalog entry must remain present");
+    assert_eq!(entry.command.as_deref(), Some("pig"));
+    assert!(entry.aliases.is_empty());
+    assert_eq!(
+        entry.transport, None,
+        "pig admission is deferred until v0.9.5 parity is evidenced"
+    );
 }
 
 #[test]
@@ -177,6 +252,38 @@ fn builtin_executable_anchors_match_pinned_recipes() {
             "acp",
             "acp",
             &["--acp"][..],
+        ),
+        (
+            "mastracode",
+            "mastracode",
+            &[][..],
+            "acp",
+            "acp",
+            &["--acp"][..],
+        ),
+        (
+            "command-code",
+            "command-code",
+            &["cmd", "cmdc", "commandcode"][..],
+            "acp",
+            "acp",
+            &["acp"][..],
+        ),
+        (
+            "prime-agent",
+            "prime-agent",
+            &["prime"][..],
+            "acp",
+            "acp",
+            &["--mode", "acp", "--no-session"][..],
+        ),
+        (
+            "pi",
+            "pi",
+            &[][..],
+            "rpc",
+            "pi-rpc",
+            &["--mode", "rpc", "--no-session"][..],
         ),
     ];
     let mut canonical = std::collections::BTreeSet::new();
@@ -258,6 +365,10 @@ fn expected_transport(kind: &str, recipe: &str, args: &[&str]) -> Transport {
             args,
         },
         ("rpc", "omp-rpc") => Transport::Rpc {
+            protocol: recipe.to_owned(),
+            args,
+        },
+        ("rpc", "pi-rpc") => Transport::Rpc {
             protocol: recipe.to_owned(),
             args,
         },
