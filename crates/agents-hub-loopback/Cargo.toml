@@ -17,6 +17,6 @@ tokio = { workspace = true, features = ["net", "io-util", "macros"] }
 [dev-dependencies]
 agents-hub-acp = { path = "../agents-hub-acp" }
 agents-hub-core = { path = "../agents-hub-core" }
-agents-hub-native = { path = "../agents-hub-native", features = ["dsh", "fixture"] }
+agents-hub-native = { path = "../agents-hub-native", features = ["dsh", "fixture", "omp-rpc"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

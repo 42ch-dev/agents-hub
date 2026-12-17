@@ -6,6 +6,12 @@
   "capabilities": {
     "fs": {
       "write": ["${dataDir}"]
+    },
+    "process": {
+      "env": [
+        "AGENTS_HUB_LOOPBACK_BASE_URL",
+        "AGENTS_HUB_LOOPBACK_MODEL"
+      ]
     }
   },
   "dependencies": {

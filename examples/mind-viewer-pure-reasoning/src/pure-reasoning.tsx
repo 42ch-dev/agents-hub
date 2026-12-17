@@ -22,6 +22,18 @@ export const syntheticConsent: PureReasoningConsent = {
   baseUrl: "http://127.0.0.1:43117/v1",
 };
 
+export function loopbackConsent(caseName?: string): PureReasoningConsent {
+  const baseUrl = process.env.AGENTS_HUB_LOOPBACK_BASE_URL;
+  const modelId = process.env.AGENTS_HUB_LOOPBACK_MODEL;
+  if (!baseUrl || !modelId) throw new Error("loopback hook is absent");
+  return {
+    provider: "loopback",
+    modelId,
+    api: "openai-completions",
+    baseUrl: caseName ? `${baseUrl}/__omp_case__/${caseName}` : baseUrl,
+  };
+}
+
 export async function openPureReasoning(runtime: RuntimeView, cwd?: string) {
   const hub = await AgentsHub.open(cwd ? { cwd } : undefined);
   let session: Session;
