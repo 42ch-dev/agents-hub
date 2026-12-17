@@ -182,6 +182,22 @@ fn tui_only_and_model_server_entries_remain_null_detection_only() {
 }
 
 #[test]
+fn deferred_pig_entry_remains_transport_null() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "pig")
+        .expect("pig catalog entry must remain present");
+    assert_eq!(entry.command.as_deref(), Some("pig"));
+    assert!(entry.aliases.is_empty());
+    assert_eq!(
+        entry.transport, None,
+        "pig admission is deferred until v0.9.5 parity is evidenced"
+    );
+}
+
+#[test]
 fn builtin_executable_anchors_match_pinned_recipes() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
     let entries = [
@@ -264,14 +280,6 @@ fn builtin_executable_anchors_match_pinned_recipes() {
         (
             "pi",
             "pi",
-            &[][..],
-            "rpc",
-            "pi-rpc",
-            &["--mode", "rpc", "--no-session"][..],
-        ),
-        (
-            "pig",
-            "pig",
             &[][..],
             "rpc",
             "pi-rpc",

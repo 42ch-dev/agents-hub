@@ -29,7 +29,7 @@
     { "id": "mimo", "command": "mimo", "transport": null },
     { "id": "atomcode", "command": "atomcode", "transport": null },
     { "id": "pi", "command": "pi", "transport": { "rpc": { "protocol": "pi-rpc", "args": ["--mode", "rpc", "--no-session"] } } },
-    { "id": "pig", "command": "pig", "transport": { "rpc": { "protocol": "pi-rpc", "args": ["--mode", "rpc", "--no-session"] } } },
+    { "id": "pig", "command": "pig", "transport": null },
     { "id": "goose", "command": "goose", "transport": { "acp": { "args": ["acp"] } } },
     { "id": "crush", "command": "crush", "transport": null },
     { "id": "gemini", "command": "gemini", "transport": { "acp": { "args": ["--acp"] } } },

@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use agents_hub_core::supervise::{
@@ -24,7 +25,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{ChildStdin, ChildStdout};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 
@@ -185,11 +186,12 @@ impl Driver for PiRpcDriver {
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
+            pending_abort: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             next_id: AtomicU64::new(0),
             stdin: AsyncMutex::new(Some(stdin)),
             process: AsyncMutex::new(Some(process)),
-            close_proof: AsyncMutex::new(None),
+            close_shared: Arc::new(CloseShared::new()),
         };
         let handshake = session.handshake().await;
         let elapsed = started.elapsed();
@@ -203,7 +205,7 @@ impl Driver for PiRpcDriver {
                 )
                 .await
             }
-            None => skipped_proof(ReclaimReason::Shutdown, AbortObservation::NotRequested),
+            None => missing_proof(ReclaimReason::Shutdown, AbortObservation::NotRequested),
         };
         match handshake {
             Ok(()) => {
@@ -256,11 +258,12 @@ impl Driver for PiRpcDriver {
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
+            pending_abort: AsyncMutex::new(None),
             turning: AsyncMutex::new(()),
             next_id: AtomicU64::new(0),
             stdin: AsyncMutex::new(Some(stdin)),
             process: AsyncMutex::new(Some(process)),
-            close_proof: AsyncMutex::new(None),
+            close_shared: Arc::new(CloseShared::new()),
         };
         if let Err(error) = session.handshake().await {
             let _ = session.stdin.lock().await.take();
@@ -531,6 +534,7 @@ async fn request(
 async fn send_prompt(
     stdin: &AsyncMutex<Option<ChildStdin>>,
     process: &mut Process,
+    pending_abort: &AsyncMutex<Option<String>>,
     id: &str,
     message: &str,
     sink: &dyn FrameSink,
@@ -557,6 +561,9 @@ async fn send_prompt(
                     if frame.get("success").and_then(Value::as_bool) != Some(true) {
                         return Err(protocol_error("pi RPC prompt was rejected"));
                     }
+                    if accepted {
+                        return Err(protocol_error("pi RPC duplicate prompt response"));
+                    }
                     let disposition = frame
                         .get("data")
                         .and_then(Value::as_object)
@@ -578,9 +585,16 @@ async fn send_prompt(
                     }
                 }
                 Some("abort") => {
+                    let expected = pending_abort.lock().await.clone();
+                    if expected.is_none()
+                        || frame.get("id").and_then(Value::as_str) != expected.as_deref()
+                    {
+                        return Err(protocol_error("pi RPC abort response id does not match"));
+                    }
                     if frame.get("success").and_then(Value::as_bool) != Some(true) {
                         return Err(protocol_error("pi RPC abort was not successful"));
                     }
+                    *pending_abort.lock().await = None;
                 }
                 _ => return Err(protocol_error("pi RPC returned an unexpected response")),
             },
@@ -639,14 +653,16 @@ async fn send_prompt(
     }
 }
 
-fn skipped_proof(reason: ReclaimReason, abort: AbortObservation) -> ReclaimProof {
+fn missing_proof(reason: ReclaimReason, abort: AbortObservation) -> ReclaimProof {
     ReclaimProof {
         pgid: None,
         reason,
         leader_exit: LeaderExit::NotObserved,
-        tree_exit: TreeExit::Gone,
+        tree_exit: TreeExit::Unverified,
         abort,
-        cleanup: Cleanup::Skipped,
+        cleanup: Cleanup::Failed {
+            detail: "pi process tree was already released without a reclaim proof".to_owned(),
+        },
     }
 }
 
@@ -665,16 +681,7 @@ async fn reclaim_process(
             })
             .await
         }
-        None => ReclaimProof {
-            pgid: None,
-            reason,
-            leader_exit: LeaderExit::NotObserved,
-            tree_exit: TreeExit::Unverified,
-            abort,
-            cleanup: Cleanup::Failed {
-                detail: "pi process tree was already released".to_owned(),
-            },
-        },
+        None => missing_proof(reason, abort),
     };
     if let Some(run_dir) = process.run_dir.take() {
         let _ = fs::remove_dir_all(run_dir);
@@ -690,6 +697,68 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
     }
 }
 
+#[derive(Default)]
+struct CloseState {
+    proof: Option<ReclaimProof>,
+    inflight: bool,
+}
+
+/// Single in-flight reclaim owner shared across cancelled/retried closes.
+struct CloseShared {
+    state: StdMutex<CloseState>,
+    notify: Notify,
+}
+
+impl CloseShared {
+    fn new() -> Self {
+        Self {
+            state: StdMutex::new(CloseState::default()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn proof(&self) -> Option<ReclaimProof> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .proof
+            .clone()
+    }
+
+    fn claim(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.proof.is_some() || state.inflight {
+            return false;
+        }
+        state.inflight = true;
+        true
+    }
+
+    fn complete(&self, proof: ReclaimProof) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.proof = Some(proof);
+        state.inflight = false;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    async fn wait(&self) -> ReclaimProof {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(proof) = self.proof() {
+                return proof;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// A live supervised Pi/PiG JSONL RPC session.
 pub struct PiRpcSession {
     handle: SessionHandle,
@@ -699,11 +768,12 @@ pub struct PiRpcSession {
     active: AtomicBool,
     cancel_requested: AtomicBool,
     cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
+    pending_abort: AsyncMutex<Option<String>>,
     turning: AsyncMutex<()>,
     next_id: AtomicU64,
     stdin: AsyncMutex<Option<ChildStdin>>,
     process: AsyncMutex<Option<Process>>,
-    close_proof: AsyncMutex<Option<ReclaimProof>>,
+    close_shared: Arc<CloseShared>,
 }
 
 impl PiRpcSession {
@@ -713,16 +783,13 @@ impl PiRpcSession {
     }
 
     fn validate_close_proof(proof: ReclaimProof) -> Result<ReclaimProof, Refused> {
-        if proof.cleanup == Cleanup::Skipped && proof.pgid.is_none() {
-            return Ok(proof);
-        }
         ensure_reclaimed(&proof)?;
         Ok(proof)
     }
 
     /// Returns the last reclaim proof once the process tree was reclaimed.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
-        self.close_proof.lock().await.clone()
+        self.close_shared.proof()
     }
 
     async fn handshake(&self) -> Result<(), Refused> {
@@ -743,8 +810,14 @@ impl PiRpcSession {
         let state = data
             .as_object()
             .ok_or_else(|| protocol_error("pi RPC get_state data is missing or invalid"))?;
-        if state.get("isStreaming").and_then(Value::as_bool) == Some(true) {
-            return Err(protocol_error("pi RPC session is streaming before prompt"));
+        match state.get("isStreaming") {
+            None | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                return Err(protocol_error("pi RPC session is streaming before prompt"));
+            }
+            Some(_) => {
+                return Err(protocol_error("pi RPC isStreaming state is not a boolean"));
+            }
         }
         Ok(())
     }
@@ -758,6 +831,7 @@ impl PiRpcSession {
         send_prompt(
             &self.stdin,
             process,
+            &self.pending_abort,
             &id,
             &prompt,
             sink,
@@ -791,7 +865,7 @@ impl PiRpcSession {
             reclaim_reason_for(error)
         };
         let proof = reclaim_process(process, reason, abort).await;
-        *self.close_proof.lock().await = Some(proof.clone());
+        self.close_shared.complete(proof.clone());
         self.closed.store(true, Ordering::Release);
         let reclaim = ensure_reclaimed(&proof);
         let cancel_result = match &reclaim {
@@ -861,7 +935,7 @@ impl Session for PiRpcSession {
             Err(error) => error,
         };
         self.reclaim_after_failure(&error).await;
-        if let Some(proof) = self.close_proof.lock().await.clone() {
+        if let Some(proof) = self.close_shared.proof() {
             ensure_reclaimed(&proof)?;
         }
         Err(error)
@@ -878,15 +952,20 @@ impl Session for PiRpcSession {
             return Err(Refused::from(Refusal::InvalidInput));
         }
         let id = self.next_id("abort");
+        *self.pending_abort.lock().await = Some(id.clone());
         let mut fields = Map::new();
         fields.insert("id".to_owned(), Value::String(id));
         fields.insert("type".to_owned(), Value::String("abort".to_owned()));
-        write_command(
+        if let Err(error) = write_command(
             &self.stdin,
             &Value::Object(fields),
             self.timeouts.command,
         )
-        .await?;
+        .await
+        {
+            *self.pending_abort.lock().await = None;
+            return Err(error);
+        }
         let deadline = Instant::now() + CANCEL_WAIT_BUDGET;
         loop {
             if let Some(result) = self.cancel_complete.lock().await.clone() {
@@ -908,7 +987,7 @@ impl Session for PiRpcSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        if let Some(proof) = self.close_proof.lock().await.clone() {
+        if let Some(proof) = self.close_shared.proof() {
             return Self::validate_close_proof(proof);
         }
         self.closed.store(true, Ordering::Release);
@@ -916,39 +995,45 @@ impl Session for PiRpcSession {
         let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
-        if let Some(proof) = self.close_proof.lock().await.clone() {
+        if let Some(proof) = self.close_shared.proof() {
             return Self::validate_close_proof(proof);
         }
-        let process = self.process.lock().await.take();
-        let (proof, had_process) = match process {
-            Some(mut process) => {
-                let _ = tokio::time::timeout(ORDERLY_EOF_BUDGET, async {
-                    while let Some(event) = process.frames.recv().await {
-                        if !matches!(event, FrameEvent::Frame(_)) {
-                            break;
+        let mut process_guard = self.process.lock().await;
+        if let Some(proof) = self.close_shared.proof() {
+            return Self::validate_close_proof(proof);
+        }
+        if !self.close_shared.claim() {
+            drop(process_guard);
+            let proof = self.close_shared.wait().await;
+            return Self::validate_close_proof(proof);
+        }
+        let process = process_guard.take();
+        drop(process_guard);
+        // No await points between claim and spawn: cancelling close cannot orphan ownership.
+        let shared = Arc::clone(&self.close_shared);
+        tokio::spawn(async move {
+            let proof = match process {
+                Some(mut process) => {
+                    let _ = tokio::time::timeout(ORDERLY_EOF_BUDGET, async {
+                        while let Some(event) = process.frames.recv().await {
+                            if !matches!(event, FrameEvent::Frame(_)) {
+                                break;
+                            }
                         }
-                    }
-                })
-                .await;
-                (
+                    })
+                    .await;
                     reclaim_process(
                         process,
                         ReclaimReason::Shutdown,
                         AbortObservation::NotRequested,
                     )
-                    .await,
-                    true,
-                )
-            }
-            None => (
-                skipped_proof(ReclaimReason::Shutdown, AbortObservation::NotRequested),
-                false,
-            ),
-        };
-        *self.close_proof.lock().await = Some(proof.clone());
-        if had_process {
-            ensure_reclaimed(&proof)?;
-        }
-        Ok(proof)
+                    .await
+                }
+                None => missing_proof(ReclaimReason::Shutdown, AbortObservation::NotRequested),
+            };
+            shared.complete(proof);
+        });
+        let proof = self.close_shared.wait().await;
+        Self::validate_close_proof(proof)
     }
 }

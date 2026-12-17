@@ -28,20 +28,22 @@ fn main() {
     let _ = fs::write(cwd.join("fixture-env.json"), Value::Object(env).to_string());
 
     let mut pids = vec![std::process::id()];
-    let child: Option<Child> = if matches!(scenario.as_str(), "cancel" | "child") {
-        Command::new("/bin/sleep")
+    let child: Option<Child> = if matches!(
+        scenario.as_str(),
+        "cancel" | "child" | "stalled-child"
+    ) {
+        let child = Command::new("/bin/sleep")
             .arg("30")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::inherit())
             .stderr(Stdio::null())
             .spawn()
-            .ok()
+            .expect("fixture descendant spawn");
+        pids.push(child.id());
+        Some(child)
     } else {
         None
     };
-    if let Some(child) = child.as_ref() {
-        pids.push(child.id());
-    }
     let _ = fs::write(
         cwd.join("fixture-pids"),
         pids.iter().map(u32::to_string).collect::<Vec<_>>().join("\n"),
@@ -68,6 +70,7 @@ fn main() {
 
     let stdin = io::stdin();
     let mut cancel_mode = false;
+    let mut wrong_abort_mode = false;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -111,6 +114,26 @@ fn main() {
                         "id": id,
                         "command": "get_state",
                         "success": true
+                    }),
+                ),
+                "state-streaming-string" => send_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "get_state",
+                        "success": true,
+                        "data": {"sessionId": "fixture", "isStreaming": "true"}
+                    }),
+                ),
+                "state-streaming-true" => send_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "get_state",
+                        "success": true,
+                        "data": {"sessionId": "fixture", "isStreaming": true}
                     }),
                 ),
                 _ => send_line(
@@ -199,6 +222,51 @@ fn main() {
                             "data": {"disposition": "handled"}
                         }),
                     ),
+                    "duplicate-ack" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "handled"}
+                            }),
+                        );
+                        send_line(&mut out, &json!({"type": "agent_settled", "aborted": false}));
+                    }
+                    "unsolicited-abort-response" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": "abort-stale",
+                                "command": "abort",
+                                "success": true
+                            }),
+                        );
+                        send_line(&mut out, &json!({"type": "agent_settled", "aborted": false}));
+                    }
                     "cancel" => {
                         send_line(
                             &mut out,
@@ -222,6 +290,30 @@ fn main() {
                             }),
                         );
                         cancel_mode = true;
+                    }
+                    "cancel-wrong-abort-id" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {
+                                    "type": "text_delta",
+                                    "contentIndex": 0,
+                                    "delta": "cancel-ready"
+                                }
+                            }),
+                        );
+                        wrong_abort_mode = true;
                     }
                     _ => {
                         send_line(
@@ -265,13 +357,22 @@ fn main() {
                 }
             }
             "abort" => {
-                send_line(
-                    &mut out,
-                    &json!({"type": "response", "id": id, "command": "abort", "success": true}),
-                );
-                if cancel_mode {
-                    cancel_mode = false;
+                if wrong_abort_mode {
+                    wrong_abort_mode = false;
+                    send_line(
+                        &mut out,
+                        &json!({"type": "response", "id": "wrong-abort", "command": "abort", "success": true}),
+                    );
                     send_line(&mut out, &json!({"type": "agent_settled", "aborted": true}));
+                } else {
+                    send_line(
+                        &mut out,
+                        &json!({"type": "response", "id": id, "command": "abort", "success": true}),
+                    );
+                    if cancel_mode {
+                        cancel_mode = false;
+                        send_line(&mut out, &json!({"type": "agent_settled", "aborted": true}));
+                    }
                 }
             }
             _ => send_line(
@@ -288,7 +389,9 @@ fn main() {
     }
     let _ = fs::write(cwd.join("fixture-eof"), "eof\n");
     let _ = out.flush();
-    close_stdout();
+    if scenario != "stalled-child" {
+        close_stdout();
+    }
     let _ = child;
     hang();
 }

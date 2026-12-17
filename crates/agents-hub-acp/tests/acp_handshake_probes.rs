@@ -68,8 +68,9 @@ fn manifest_for(tool: &str, command: &str, args: &[&str]) -> Manifest {
     .expect("probe manifest")
 }
 
-fn wire(outcome: &Outcome) -> &'static str {
+fn wire(tool: &str, outcome: &Outcome) -> &'static str {
     match outcome {
+        Outcome::HandshakeReclaimed if tool == "prime-agent" => "HANDSHAKE_RECLAIMED_GROUP_ONLY",
         Outcome::HandshakeReclaimed => "HANDSHAKE_RECLAIMED",
         Outcome::Detected => "DETECTED",
         Outcome::NotInstalled => "NOT_INSTALLED",
@@ -78,6 +79,14 @@ fn wire(outcome: &Outcome) -> &'static str {
         Outcome::Timeout => "TIMEOUT",
         Outcome::ReclaimFailed(_) => "RECLAIM_FAILED",
         Outcome::HandshakeFailed(_) => "HANDSHAKE_FAILED",
+    }
+}
+
+fn proof_qualifier(tool: &str) -> &'static str {
+    if tool == "prime-agent" {
+        " tree_scope=launcher-group daemon_worker_tree=UNVERIFIED"
+    } else {
+        ""
     }
 }
 
@@ -169,8 +178,9 @@ async fn probe_tool_with_home(
                         };
                         let outcome = close_outcome(close);
                         println!(
-                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={} {proof}",
-                            wire(&outcome)
+                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={} {proof}{}",
+                            wire(tool, &outcome),
+                            proof_qualifier(tool)
                         );
                         outcome
                     }
@@ -308,7 +318,24 @@ fn non_reclaimed_proof_returns_failure() {
     };
     let outcome = close_outcome(Ok(proof));
     assert_eq!(outcome, Outcome::ReclaimFailed(Refusal::DescendantsAlive));
-    assert_eq!(wire(&outcome), "RECLAIM_FAILED");
+    assert_eq!(wire("mastracode", &outcome), "RECLAIM_FAILED");
+}
+
+#[test]
+fn prime_probe_qualifies_daemon_tree_as_unverified() {
+    assert_eq!(
+        wire("prime-agent", &Outcome::HandshakeReclaimed),
+        "HANDSHAKE_RECLAIMED_GROUP_ONLY"
+    );
+    assert_eq!(
+        proof_qualifier("prime-agent"),
+        " tree_scope=launcher-group daemon_worker_tree=UNVERIFIED"
+    );
+    assert_eq!(
+        wire("mastracode", &Outcome::HandshakeReclaimed),
+        "HANDSHAKE_RECLAIMED"
+    );
+    assert_eq!(proof_qualifier("mastracode"), "");
 }
 
 #[tokio::test]
