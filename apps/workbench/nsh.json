@@ -1,0 +1,31 @@
+{
+  "name": "agents-hub-workbench",
+  "id": "dev.42ch.agents-hub.workbench",
+  "version": "1.0.0",
+  "build": 1,
+  "capabilities": {
+    "fs": {
+      "write": ["${dataDir}"]
+    },
+    "process": {
+      "env": [
+        "AGENTS_HUB_LOOPBACK_BASE_URL",
+        "AGENTS_HUB_LOOPBACK_MODEL"
+      ]
+    }
+  },
+  "dependencies": {
+    "agents-hub-nshm": {
+      "path": "../../crates/agents-hub-nshm",
+      "features": [
+        "acp",
+        "claude",
+        "codex",
+        "dsh",
+        "omp-rpc",
+        "pi-rpc",
+        "fixture"
+      ]
+    }
+  }
+}
