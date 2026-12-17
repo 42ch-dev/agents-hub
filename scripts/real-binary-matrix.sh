@@ -129,7 +129,7 @@ done
 # vendor cloud tokens cannot cross this boundary.
 CLEAN_ENV=(
   "HOME=$HOME_DIR" "USER=${USER:-$(id -un)}" "LOGNAME=${USER:-$(id -un)}"
-  "PATH=$HOME_DIR/.local/bin:$HOME_DIR/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" "LANG=${LANG:-C}" "LC_ALL=${LC_ALL:-C}"
+  "PATH=$HOME_DIR/.local/bin:$HOME_DIR/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin${PATH:+:$PATH}" "LANG=${LANG:-C}" "LC_ALL=${LC_ALL:-C}"
   "LC_CTYPE=${LC_CTYPE:-C}" "TERM=${TERM:-dumb}" "SHELL=/bin/sh" "TMPDIR=$TMP"
   "XDG_CONFIG_HOME=$HOME_DIR/.config" "XDG_DATA_HOME=$HOME_DIR/.local/share"
   "XDG_CACHE_HOME=$HOME_DIR/.cache" "CODEX_HOME=$HOME_DIR/.codex" "DSH_HOME=$HOME_DIR/.dsh"

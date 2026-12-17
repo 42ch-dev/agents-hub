@@ -17,7 +17,8 @@ use agents_hub_core::supervise::Supervisor;
 use agents_hub_core::{DenyAll, Refusal, SessionOptions, Transport};
 #[cfg(feature = "tier2")]
 use agents_hub_core::supervise::{
-    AbortObservation, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode,
+    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimReason, ReclaimRequest,
+    ReclaimProof, SpawnSpec, StdioMode,
 };
 #[cfg(feature = "tier2")]
 use agents_hub_core::{
@@ -507,10 +508,10 @@ fn explicit_no_credential_auth_refusal(message: &str) -> bool {
     [
         "vendor auth required",
         "vendor authentication required",
-        "authentication required",
-        "login required",
-        "credentials required",
-        "credential required",
+        "no credential",
+        "no credentials",
+        "missing credential",
+        "missing credentials",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
@@ -759,8 +760,8 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         args: &args,
         cwd: &home,
         env: &child_env,
-        stdin: StdioMode::Null,
-        stdout: StdioMode::Null,
+        stdin: StdioMode::Piped,
+        stdout: StdioMode::Piped,
         stderr: StdioMode::Null,
     };
     let spawned = match Supervisor::new().spawn(spec).await {
@@ -776,33 +777,17 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
             return finish_report(entry, RealStatus::Fail, checks, None, started);
         }
     };
-    let (mut child, tree) = spawned.hand_over();
-    let wait = tokio::time::timeout(request.timeout, child.wait()).await;
-    let timed_out = wait.is_err();
-    let wait_failed = matches!(&wait, Ok(Err(_)));
-    if timed_out {
-        let _ = child.start_kill();
-    }
-    let reason = if timed_out {
-        ReclaimReason::Timeout
-    } else {
-        ReclaimReason::Shutdown
-    };
-    let abort = if timed_out {
-        AbortObservation::Requested
-    } else {
-        AbortObservation::NotRequested
-    };
-    let parent_proof = tree
-        .reclaim(ReclaimRequest {
-            reason,
-            abort,
-            budget: ReclaimBudget::default(),
-        })
-        .await;
-    if timed_out {
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-    }
+    let (tree, stdio) = spawned.into_parts();
+    drop(stdio);
+    let outcome = observe_and_reclaim_tree(
+        tree,
+        request.timeout,
+        ReclaimBudget::default(),
+    )
+    .await;
+    let timed_out = outcome.timed_out;
+    let wait_failed = outcome.wait_failed;
+    let parent_proof = outcome.proof;
     let parent_report = ReclaimProofReport::project(&parent_proof);
     let parent_clean = clean_proof(&parent_report);
     if timed_out {
@@ -855,7 +840,7 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         let reclaim = parent_clean.then_some(parent_report);
         return finish_report(entry, RealStatus::Fail, checks, reclaim, started);
     }
-    let child_success = matches!(wait, Ok(Ok(status)) if status.success());
+    let child_success = outcome.exit_success;
     if child_success == report.status.is_failure() {
         report.status = RealStatus::Fail;
         report.checks.push(RealCheckResult {
@@ -1568,6 +1553,74 @@ fn configure_loopback(
         }
         "omp" => Ok(()),
         _ => Err(Refusal::Unsupported),
+    }
+}
+
+#[cfg(feature = "tier2")]
+struct LauncherOutcome {
+    timed_out: bool,
+    wait_failed: bool,
+    exit_success: bool,
+    proof: ReclaimProof,
+}
+
+/// Observes the launcher leader without reaping it, then reclaims the tree and
+/// only lets reclaim reap the leader. Reaping the leader first would allow its
+/// process-group id to be reused before the group-signal ladder runs.
+#[cfg(feature = "tier2")]
+async fn observe_and_reclaim_tree(
+    mut tree: ProcessTree,
+    timeout: Duration,
+    budget: ReclaimBudget,
+) -> LauncherOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut observed_status = None;
+    let mut timed_out = false;
+    let mut wait_failed = false;
+    loop {
+        match tree.leader() {
+            LeaderState::Exited(status) => {
+                observed_status = Some(status);
+                break;
+            }
+            LeaderState::AlreadyReaped => {
+                wait_failed = true;
+                break;
+            }
+            LeaderState::Alive => {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+            }
+        }
+    }
+    let reason = if timed_out {
+        ReclaimReason::Timeout
+    } else {
+        ReclaimReason::Shutdown
+    };
+    let abort = if timed_out {
+        AbortObservation::Requested
+    } else {
+        AbortObservation::NotRequested
+    };
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason,
+            abort,
+            budget,
+        })
+        .await;
+    let exit_success = observed_status.is_some_and(|status| status.success());
+    LauncherOutcome {
+        timed_out,
+        wait_failed,
+        exit_success,
+        proof,
     }
 }
 
@@ -2307,6 +2360,45 @@ mod tests {
     }
 
     #[test]
+    fn generic_auth_wording_does_not_claim_vendor_auth_lock() {
+        for message in [
+            "authentication required",
+            "login required",
+            "credentials required",
+            "credential required",
+        ] {
+            assert!(!explicit_no_credential_auth_refusal(message), "{message}");
+            let auth_refusal = explicit_no_credential_auth_refusal(message);
+            assert_eq!(
+                classify_probe_refusal(Refusal::ProbeFailed, auth_refusal),
+                RealStatus::Unverified,
+                "{message}"
+            );
+            assert_eq!(
+                classify_probe_refusal(Refusal::CapabilityUnproven, auth_refusal),
+                RealStatus::Unverified,
+                "{message}"
+            );
+        }
+        for message in [
+            "vendor auth required",
+            "vendor auth required: no credential accepted",
+            "missing credentials",
+            "no credentials",
+        ] {
+            assert!(explicit_no_credential_auth_refusal(message), "{message}");
+            assert_eq!(
+                classify_probe_refusal(
+                    Refusal::ProbeFailed,
+                    explicit_no_credential_auth_refusal(message)
+                ),
+                RealStatus::VendorAuthLocked,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
     fn vendor_auth_lock_requires_a_clean_reclaim_projection() {
         let dirty = ReclaimProofReport::unverified();
         assert_eq!(downgrade_for_unclean_reclaim(RealStatus::VendorAuthLocked, Some(&dirty)), RealStatus::Unverified);
@@ -2317,6 +2409,87 @@ mod tests {
             ..ReclaimProofReport::unverified()
         };
         assert_eq!(downgrade_for_unclean_reclaim(RealStatus::VendorAuthLocked, Some(&clean)), RealStatus::VendorAuthLocked);
+    }
+
+    #[cfg(all(unix, feature = "tier2"))]
+    async fn run_launcher_fixture(
+        command: &str,
+        timeout: Duration,
+        budget: ReclaimBudget,
+    ) -> LauncherOutcome {
+        let dir = tempfile::tempdir().expect("launcher fixture dir");
+        let args = [OsString::from("-c"), OsString::from(command)];
+        let spec = SpawnSpec {
+            program: Path::new("/bin/sh"),
+            args: &args,
+            cwd: dir.path(),
+            env: &[],
+            stdin: StdioMode::Piped,
+            stdout: StdioMode::Piped,
+            stderr: StdioMode::Null,
+        };
+        let spawned = Supervisor::new().spawn(spec).await.expect("spawn fixture");
+        let (tree, stdio) = spawned.into_parts();
+        drop(stdio);
+        observe_and_reclaim_tree(tree, timeout, budget).await
+    }
+
+    #[cfg(all(unix, feature = "tier2"))]
+    #[tokio::test]
+    async fn launcher_reclaims_after_leader_exit_without_prior_reap() {
+        let budget = ReclaimBudget {
+            term_grace: Duration::from_millis(100),
+            kill_grace: Duration::from_millis(100),
+            poll: Duration::from_millis(2),
+        };
+        let outcome = run_launcher_fixture("exit 0", Duration::from_secs(2), budget).await;
+        assert!(!outcome.timed_out);
+        assert!(!outcome.wait_failed);
+        assert!(outcome.exit_success);
+        assert_eq!(
+            outcome.proof.leader_exit,
+            agents_hub_core::supervise::LeaderExit::Exited
+        );
+        assert_eq!(outcome.proof.reason, ReclaimReason::Shutdown);
+        assert_eq!(outcome.proof.abort, AbortObservation::NotRequested);
+        assert!(matches!(
+            outcome.proof.cleanup,
+            agents_hub_core::supervise::Cleanup::Done { .. }
+        ));
+        assert!(matches!(
+            outcome.proof.tree_exit,
+            agents_hub_core::supervise::TreeExit::Gone
+                | agents_hub_core::supervise::TreeExit::ZombiesOnly
+        ));
+    }
+
+    #[cfg(all(unix, feature = "tier2"))]
+    #[tokio::test]
+    async fn launcher_timeout_reclaims_with_deadline_reason_and_abort() {
+        let budget = ReclaimBudget {
+            term_grace: Duration::from_millis(100),
+            kill_grace: Duration::from_millis(100),
+            poll: Duration::from_millis(2),
+        };
+        let outcome =
+            run_launcher_fixture("exec /bin/sleep 30", Duration::from_millis(80), budget).await;
+        assert!(outcome.timed_out);
+        assert!(!outcome.wait_failed);
+        assert!(!outcome.exit_success);
+        assert_eq!(outcome.proof.reason, ReclaimReason::Timeout);
+        assert_eq!(outcome.proof.abort, AbortObservation::Requested);
+        assert_eq!(
+            outcome.proof.leader_exit,
+            agents_hub_core::supervise::LeaderExit::Exited
+        );
+        assert!(matches!(
+            outcome.proof.cleanup,
+            agents_hub_core::supervise::Cleanup::Done { .. }
+        ));
+        assert_eq!(
+            outcome.proof.tree_exit,
+            agents_hub_core::supervise::TreeExit::Gone
+        );
     }
 
     #[cfg(feature = "tier2")]
