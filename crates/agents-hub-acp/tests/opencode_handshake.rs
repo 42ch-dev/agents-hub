@@ -208,6 +208,12 @@ async fn partial_initialize_frame_times_out_at_initialize_stage() {
         refusal.message
     );
     assert!(
+        refusal.message.contains("first_byte_ms=")
+            && refusal.message.contains("initialize_ms=none"),
+        "stage timings missing: {}",
+        refusal.message
+    );
+    assert!(
         elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
         "initialize timeout elapsed {elapsed:?}"
     );
@@ -233,6 +239,12 @@ async fn delayed_session_new_times_out_at_session_new_stage() {
     assert!(
         refusal.message.contains("session/new"),
         "unexpected message: {}",
+        refusal.message
+    );
+    assert!(
+        refusal.message.contains("initialize_ms=")
+            && refusal.message.contains("session_new_ms=none"),
+        "stage timings missing: {}",
         refusal.message
     );
     assert!(
@@ -316,6 +328,117 @@ fn fixture_env() -> Vec<(String, std::ffi::OsString)> {
         .collect()
 }
 
+fn private_probe_env(home: &Path) -> Vec<(String, std::ffi::OsString)> {
+    let mut env = fixture_env();
+    env.push(("HOME".to_owned(), home.as_os_str().to_owned()));
+    env.push(("PATH".to_owned(), "/usr/bin:/bin:/opt/homebrew/bin".into()));
+    env.push(("TMPDIR".to_owned(), home.join("tmp").into_os_string()));
+    env.push((
+        "XDG_CACHE_HOME".to_owned(),
+        home.join(".cache").into_os_string(),
+    ));
+    env.push((
+        "XDG_CONFIG_HOME".to_owned(),
+        home.join(".config").into_os_string(),
+    ));
+    env.push((
+        "XDG_DATA_HOME".to_owned(),
+        home.join(".local/share").into_os_string(),
+    ));
+    env.push(("LANG".to_owned(), "en_US.UTF-8".into()));
+    env.push(("LC_ALL".to_owned(), "en_US.UTF-8".into()));
+    env.push(("TERM".to_owned(), "dumb".into()));
+    env
+}
+
+fn private_home_root() -> (TempDir, PathBuf) {
+    let root = tempfile::tempdir().expect("private home root");
+    let home = root.path().join("home");
+    for dir in [
+        "bin",
+        ".local/bin",
+        ".local/share",
+        ".cache",
+        ".config",
+        "tmp",
+    ] {
+        fs::create_dir_all(home.join(dir)).expect("private home dir");
+    }
+    write_rc(&home);
+    (root, home)
+}
+
+fn host_command(command: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(command))
+        .find(|candidate| candidate.is_file())
+}
+
+fn prepare_private_home(command: &str) -> (TempDir, PathBuf) {
+    let (root, home) = private_home_root();
+    if let Some(host) = host_command(command) {
+        let link = home.join(".local/bin").join(command);
+        std::os::unix::fs::symlink(host, link).expect("tool symlink");
+    }
+    (root, home)
+}
+
+struct PrivateEnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl PrivateEnvGuard {
+    fn set(home: &Path) -> Self {
+        const KEYS: [&str; 9] = [
+            "HOME",
+            "PATH",
+            "TMPDIR",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "LANG",
+            "LC_ALL",
+            "TERM",
+        ];
+        let saved = KEYS
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        let path = format!(
+            "{}:/usr/bin:/bin:/opt/homebrew/bin",
+            home.join(".local/bin").display()
+        );
+        // SAFETY: callers hold FIXTURE_LOCK while private environment variables are live.
+        unsafe {
+            std::env::set_var("HOME", home);
+            std::env::set_var("PATH", path);
+            std::env::set_var("TMPDIR", home.join("tmp"));
+            std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+            std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
+            std::env::set_var("LANG", "en_US.UTF-8");
+            std::env::set_var("LC_ALL", "en_US.UTF-8");
+            std::env::set_var("TERM", "dumb");
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for PrivateEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold FIXTURE_LOCK while private environment variables are restored.
+        unsafe {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
 fn bounded_text(bytes: &[u8]) -> String {
     let mut text = String::from_utf8_lossy(bytes)
         .chars()
@@ -357,18 +480,26 @@ struct DiagnosisTarget {
     runtime: RuntimeHandle,
 }
 
-async fn discover_diagnosis_target(tool: &str) -> Result<DiagnosisTarget, DiagnosisFailure> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+async fn discover_diagnosis_target(
+    tool: &str,
+    args: &[&str],
+    home: &Path,
+) -> Result<DiagnosisTarget, DiagnosisFailure> {
     let env = ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
-        home,
+        home: home.to_path_buf(),
         uid: current_uid(),
         deadline: Duration::from_secs(5),
         env: HashMap::new(),
     };
     let registry = RuntimeRegistry::new();
+    let args_json = args
+        .iter()
+        .map(|arg| format!("\"{arg}\""))
+        .collect::<Vec<_>>()
+        .join(",");
     let manifest = Manifest::parse(&format!(
-        r#"{{"version":1,"entries":[{{"id":"{tool}","command":"{tool}","transport":{{"acp":{{"args":["acp"]}}}}}}]}}"#
+        r#"{{"version":1,"entries":[{{"id":"{tool}","command":"{tool}","transport":{{"acp":{{"args":[{args_json}]}}}}}}]}}"#
     )).expect("diagnosis manifest");
     let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
     let verdict = report
@@ -402,8 +533,13 @@ impl VersionProbe {
 }
 
 async fn version_probe(program: &Path) -> VersionProbe {
+    let (_root, home) = private_home_root();
+    version_probe_in(program, &home).await
+}
+
+async fn version_probe_in(program: &Path, home: &Path) -> VersionProbe {
     let started = Instant::now();
-    let env = fixture_env();
+    let env = private_probe_env(home);
     let cwd = std::env::temp_dir();
     let args = [std::ffi::OsString::from("--version")];
     let spec = agents_hub_core::supervise::SpawnSpec {
@@ -558,17 +694,28 @@ async fn direct_probe_observed(
     tool: &str,
     run: &str,
 ) -> (String, Option<u32>, Option<Vec<(u32, String, u32)>>) {
+    let (_root, home) = private_home_root();
+    direct_probe_observed_in(program, args, tool, run, &home).await
+}
+
+async fn direct_probe_observed_in(
+    program: &Path,
+    args: &[std::ffi::OsString],
+    tool: &str,
+    run: &str,
+    home: &Path,
+) -> (String, Option<u32>, Option<Vec<(u32, String, u32)>>) {
     let started = Instant::now();
     let startup_deadline = started + Duration::from_secs(2);
     let total_deadline = started + Duration::from_secs(10);
-    let cwd = std::env::temp_dir();
+    let cwd = home.to_path_buf();
     let trace = Arc::new(DirectTrace {
         result: Mutex::new(DirectResult::default()),
         started,
         first_byte_timed_out: Mutex::new(false),
         observed_eof: Mutex::new(false),
     });
-    let env = fixture_env();
+    let env = private_probe_env(home);
     let spec = agents_hub_core::supervise::SpawnSpec {
         program,
         args,
@@ -669,7 +816,7 @@ async fn direct_probe_observed(
                     Duration::from_secs(5)
                         .min(total_deadline.saturating_duration_since(Instant::now())),
                     connection
-                        .send_request(NewSessionRequest::new(std::env::temp_dir()))
+                        .send_request(NewSessionRequest::new(cwd.clone()))
                         .block_task(),
                 )
                 .await;
@@ -1094,45 +1241,123 @@ async fn diagnosis_total_bound_includes_slow_shutdown() {
     );
 }
 
-#[tokio::test]
-#[ignore = "live local no-prompt handshake probe; run with --ignored --nocapture"]
-async fn live_opencode_and_kimi_diagnosis() {
-    for tool in ["opencode", "kimi"] {
-        let target = match discover_diagnosis_target(tool).await {
+fn assert_bounded_handshake_outcome(tool: &str, mode: &str, run: &str, outcome: &str) {
+    let bounded_timeout = [
+        "TIMEOUT:startup",
+        "TIMEOUT:initialize",
+        "TIMEOUT:session/new",
+    ]
+    .iter()
+    .any(|stage| outcome.contains(stage));
+    // Private HOME has no agy credentials, so session/new honestly reports auth-required.
+    let agy_without_credentials =
+        tool == "agy" && (outcome == "PROTOCOL_ERROR" || outcome == "PROTOCOL_ERROR:session/new");
+    assert!(
+        outcome == "OK" || outcome == "timeout" || bounded_timeout || agy_without_credentials,
+        "tool={tool} mode={mode} run={run} unexpected bounded outcome: {outcome}"
+    );
+    assert!(
+        !outcome.contains("reclaim=") && !outcome.contains("shutdown"),
+        "tool={tool} mode={mode} run={run} reclaim overran: {outcome}"
+    );
+}
+
+async fn live_probe_tool(tool: &str, args: &[&str]) {
+    let (_version_root, version_home) = prepare_private_home(tool);
+    let verified = {
+        let _env = PrivateEnvGuard::set(&version_home);
+        let target = match discover_diagnosis_target(tool, args, &version_home).await {
             Ok(target) => target,
             Err(failure) => {
                 println!("LIVE tool={tool} result={}", failure.as_str());
-                continue;
+                return;
             }
         };
         target
             .registry
             .revalidate(&target.runtime)
             .expect("runtime trust revalidation");
-        let verified = target
+        target
             .registry
             .resolve(&target.runtime)
-            .expect("verified runtime");
-        let args: Vec<std::ffi::OsString> =
-            verified.args.iter().map(std::ffi::OsString::from).collect();
-        let version = version_probe(&verified.canonical).await;
+            .expect("verified runtime")
+    };
+    let version = version_probe_in(&verified.canonical, &version_home).await;
+    println!(
+        "LIVE tool={tool} version={:?} version_status={:?} version_ms={} reclaim={:?}",
+        version.text,
+        version.status,
+        version.elapsed.as_millis(),
+        version.proof
+    );
+    for cold in 1..=3 {
+        let run = format!("cold{cold}");
+        let (_direct_root, direct_home) = prepare_private_home(tool);
+        let direct = {
+            let _env = PrivateEnvGuard::set(&direct_home);
+            match discover_diagnosis_target(tool, args, &direct_home).await {
+                Ok(target) => {
+                    target
+                        .registry
+                        .revalidate(&target.runtime)
+                        .expect("runtime trust revalidation");
+                    let verified = target
+                        .registry
+                        .resolve(&target.runtime)
+                        .expect("verified runtime");
+                    let os_args: Vec<std::ffi::OsString> =
+                        verified.args.iter().map(std::ffi::OsString::from).collect();
+                    direct_probe_observed_in(
+                        &verified.canonical,
+                        &os_args,
+                        tool,
+                        &run,
+                        &direct_home,
+                    )
+                    .await
+                    .0
+                }
+                Err(failure) => {
+                    println!(
+                        "LIVE tool={tool} mode=direct run={run} result={}",
+                        failure.as_str()
+                    );
+                    return;
+                }
+            }
+        };
+        let (_supervised_root, supervised_home) = prepare_private_home(tool);
+        let supervised = {
+            let _env = PrivateEnvGuard::set(&supervised_home);
+            match discover_diagnosis_target(tool, args, &supervised_home).await {
+                Ok(target) => {
+                    target
+                        .registry
+                        .revalidate(&target.runtime)
+                        .expect("runtime trust revalidation");
+                    supervised_probe(&target, tool, &run).await
+                }
+                Err(failure) => {
+                    println!(
+                        "LIVE tool={tool} mode=supervised run={run} result={}",
+                        failure.as_str()
+                    );
+                    return;
+                }
+            }
+        };
+        assert_bounded_handshake_outcome(tool, "direct", &run, &direct);
+        assert_bounded_handshake_outcome(tool, "supervised", &run, &supervised);
         println!(
-            "LIVE tool={tool} version={:?} version_status={:?} version_ms={} reclaim={:?}",
-            version.text,
-            version.status,
-            version.elapsed.as_millis(),
-            version.proof
+            "LIVE tool={tool} mode=comparison run={run} direct={direct} supervised={supervised}"
         );
-        for run in ["cold", "warm", "warm"] {
-            target
-                .registry
-                .revalidate(&target.runtime)
-                .expect("runtime trust revalidation");
-            let direct = direct_probe(&verified.canonical, &args, tool, run).await;
-            let supervised = supervised_probe(&target, tool, run).await;
-            println!(
-                "LIVE tool={tool} mode=comparison run={run} direct={direct} supervised={supervised}"
-            );
-        }
     }
+}
+
+#[tokio::test]
+#[ignore = "live local no-prompt handshake probe; run with --ignored --nocapture"]
+async fn live_opencode_and_agy_cold_handshake_diagnosis() {
+    let _guard = fixture_lock();
+    live_probe_tool("opencode", &["acp"]).await;
+    live_probe_tool("agy", &["acp", "--process-per-session"]).await;
 }

@@ -1,8 +1,9 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -88,18 +89,109 @@ fn close_outcome(close: Result<agents_hub_core::supervise::ReclaimProof, Refused
     }
 }
 
-async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
+fn private_home(command: &str) -> (TempDir, PathBuf) {
+    let root = TempDir::new().expect("private probe root");
+    let home = root.path().join("home");
+    for dir in [
+        "bin",
+        ".local/bin",
+        ".local/share",
+        ".cache",
+        ".config",
+        "tmp",
+    ] {
+        fs::create_dir_all(home.join(dir)).expect("private probe dir");
+    }
+    let posix = "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n";
+    for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
+        fs::write(home.join(name), posix).expect("rc file");
+    }
+    fs::create_dir_all(home.join(".config/fish")).expect("fish config dir");
+    fs::write(
+        home.join(".config/fish/config.fish"),
+        "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
+    )
+    .expect("fish config");
+    let host_path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(host) = std::env::split_paths(&host_path)
+        .map(|dir| dir.join(command))
+        .find(|candidate| candidate.is_file())
+    {
+        std::os::unix::fs::symlink(host, home.join(".local/bin").join(command))
+            .expect("tool symlink");
+    }
+    (root, home)
+}
+
+struct ProbeEnvGuard {
+    saved: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl ProbeEnvGuard {
+    fn set(home: &Path) -> Self {
+        const KEYS: [&str; 9] = [
+            "HOME",
+            "PATH",
+            "TMPDIR",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "LANG",
+            "LC_ALL",
+            "TERM",
+        ];
+        let saved = KEYS
+            .iter()
+            .map(|key| (*key, std::env::var_os(key)))
+            .collect();
+        let path = format!(
+            "{}:{}:/usr/bin:/bin:/opt/homebrew/bin",
+            home.join(".local/bin").display(),
+            home.join("bin").display()
+        );
+        // SAFETY: callers hold FIXTURE_LOCK while private probe environment variables are live.
+        unsafe {
+            std::env::set_var("HOME", home);
+            std::env::set_var("PATH", path);
+            std::env::set_var("TMPDIR", home.join("tmp"));
+            std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
+            std::env::set_var("XDG_CONFIG_HOME", home.join(".config"));
+            std::env::set_var("XDG_DATA_HOME", home.join(".local/share"));
+            std::env::set_var("LANG", "en_US.UTF-8");
+            std::env::set_var("LC_ALL", "en_US.UTF-8");
+            std::env::set_var("TERM", "dumb");
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for ProbeEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: callers hold FIXTURE_LOCK while private probe environment variables are restored.
+        unsafe {
+            for (key, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) -> Outcome {
     let manifest = manifest_for(tool, command, args);
     let registry = RuntimeRegistry::new();
     let env = ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
-        home: PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into())),
+        home: home.to_path_buf(),
         uid: current_uid(),
         deadline: DISCOVERY_DEADLINE,
         env: HashMap::new(),
     };
     let cwd = TempDir::new().expect("probe cwd");
     let started = Instant::now();
+    let _env = ProbeEnvGuard::set(home);
     let probe = async {
         let discovery_started = Instant::now();
         let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
@@ -193,11 +285,16 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
 
 #[tokio::test]
 async fn absent_binary_is_not_installed_and_recorded() {
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let started = Instant::now();
-    let outcome = probe_tool(
+    let (_root, home) = private_home("agents-hub-acp-probe-absent-binary-4f3c");
+    let outcome = probe_tool_in(
         "missing-probe-target",
         "agents-hub-acp-probe-absent-binary-4f3c",
         &["acp"],
+        &home,
     )
     .await;
     assert_eq!(outcome, Outcome::NotInstalled);
@@ -234,6 +331,10 @@ async fn refused_handshake_returns_failure_classification() {
     let command = "agents-hub-acp-refusal-fixture-4f3c";
     let home = root.path().join("home");
     fs::create_dir_all(home.join("bin")).expect("probe bin");
+    fs::create_dir_all(home.join("tmp")).expect("probe tmp");
+    fs::create_dir_all(home.join(".cache")).expect("probe cache");
+    fs::create_dir_all(home.join(".config")).expect("probe config");
+    fs::create_dir_all(home.join(".local/share")).expect("probe data");
     for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
         fs::write(home.join(name), "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n").expect("rc file");
     }
@@ -247,29 +348,13 @@ async fn refused_handshake_returns_failure_classification() {
     fs::write(&program, "#!/bin/sh\nread -r line\nexit 0\n").expect("refusal wrapper");
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("executable");
-    let old_home = std::env::var_os("HOME");
-    let old_path = std::env::var_os("PATH");
-    let probe_path = std::env::join_paths([
-        home.join("bin"),
-        PathBuf::from("/usr/bin"),
-        PathBuf::from("/bin"),
-    ])
-    .expect("fixture PATH");
     // SAFETY: this file's serial guard covers the fixture environment.
     unsafe {
-        std::env::set_var("HOME", &home);
-        std::env::set_var("PATH", probe_path);
         std::env::set_var("FIXTURE_PLAN", "version 2");
     }
-    let outcome = probe_tool("refusal-fixture", command, &[]).await;
+    let outcome = probe_tool_in("refusal-fixture", command, &[], &home).await;
     unsafe {
         std::env::remove_var("FIXTURE_PLAN");
-        if let Some(value) = old_home {
-            std::env::set_var("HOME", value);
-        }
-        if let Some(value) = old_path {
-            std::env::set_var("PATH", value);
-        }
     }
     assert!(
         matches!(
@@ -285,7 +370,21 @@ async fn refused_handshake_returns_failure_classification() {
 #[tokio::test]
 #[ignore = "live local no-prompt ACP handshake probes; run with --ignored --nocapture"]
 async fn live_five_harness_acp_handshakes() {
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     for (tool, args) in HARNESSES {
-        let _ = probe_tool(tool, tool, args).await;
+        let (_root, home) = private_home(tool);
+        let outcome = probe_tool_in(tool, tool, args, &home).await;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::NotInstalled
+                    | Outcome::HandshakeReclaimed
+                    | Outcome::HandshakeFailed(Refusal::Timeout)
+                    | Outcome::HandshakeFailed(Refusal::ProtocolError)
+            ),
+            "tool={tool} unexpected live probe outcome: {outcome:?}"
+        );
     }
 }
