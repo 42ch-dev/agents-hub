@@ -287,18 +287,21 @@ backtraces() {
     backtrace "$p" "$bound"
   done
   skipped=0
+  exhausted=0
   total=$(echo $helpers | wc -w)
   for p in $helpers; do
     [ "$skipped" -lt "$GDB_HELPERS" ] || break
     if [ "$(date +%s)" -ge "$end" ]; then
-      say "gdb: ${GDB_BUDGET}s backtrace budget exhausted; remaining pids have no backtrace"
+      exhausted=1
+      say "gdb: ${GDB_BUDGET}s backtrace budget exhausted after ${skipped} of ${total} helper pids; remaining pids have no backtrace"
       break
     fi
     skipped=$(( skipped + 1 ))
     backtrace "$p"
   done
-  [ "$total" -le "$GDB_HELPERS" ] ||
-    say "gdb: ${total} helper pids, backtraces for the first ${GDB_HELPERS} (cargo/test pids take priority)"
+  if [ "$exhausted" -eq 0 ] && [ "$total" -gt "$GDB_HELPERS" ]; then
+    say "gdb: ${total} helper pids, backtraces for the first ${skipped} (cargo/test pids take priority)"
+  fi
 }
 
 # One bounded proc file read folded onto one line. A denied or absent file

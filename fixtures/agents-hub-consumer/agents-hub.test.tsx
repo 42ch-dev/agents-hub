@@ -23,7 +23,7 @@ test("opaque discovery and real-driver PureReasoning refusal", async () => {
   const discovery = await hub.discover();
   const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted").slice(0, 2);
   const refusals = [];
-  expect(Object.keys(discovery).sort()).toEqual(["detected", "notInstalled", "probeFailed", "runtimes", "untrusted"]);
+  expect(Object.keys(discovery).sort()).toEqual(["adaptations", "detected", "notInstalled", "probeFailed", "runtimes", "untrusted"]);
   for (const runtime of discovery.runtimes) {
     expect(Object.keys(runtime).sort()).toEqual(["entry", "handle"]);
   }

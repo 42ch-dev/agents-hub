@@ -511,19 +511,19 @@ jobs:
             { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
       # A path dependency is never a shared build: `nsh check`/`nsh test` build the
       # fixture's own workspace with CARGO_TARGET_DIR at
-      # `fixtures/agents-hub-consumer/target`, so that directory — not
-      # `~/.nsh/builds`, which only registry and nightly nshms use — is where the
-      # minutes go. The fixture target and `~/.cache/nsh` stay mode-keyed; Cargo
-      # registry/git use one mode-less entry because both commands resolve the same
-      # locked dependencies. The fixture's `.nsh/` is deliberately not cached: it
-      # holds the generated declarations, and restoring them could make a type
-      # check pass against the previous run. The build key binds the mode (the two
-      # legs only ever restore their own command's entry), the bytes this job
-      # proved (version and archive digest), the Rust compiler that will build the
-      # nshm, the fixture's manifest and lock, and the workspace lock — never Rust
-      # sources, which Cargo fingerprints itself. A lock-only change still finds
-      # the previous entry through the prefix restore below, which stops before
-      # that last segment.
+      # `fixtures/agents-hub-consumer/.nsh/rust/target` (nsh 0.10), so that
+      # directory — not `~/.nsh/builds`, which only registry and nightly nshms use —
+      # is where the minutes go. The target directory and `~/.cache/nsh` stay
+      # mode-keyed; Cargo registry/git use one mode-less entry because both commands
+      # resolve the same locked dependencies. `.nsh/` also holds the generated TS
+      # declarations, so only its Rust target subdirectory is cached: restoring the
+      # declarations could make a type check pass against the previous run. The
+      # build key binds the mode (the two legs only ever restore their own command's
+      # entry), the bytes this job proved (version and archive digest), the Rust
+      # compiler that will build the nshm, the fixture's manifest and lock, and the
+      # workspace lock — never Rust sources, which Cargo fingerprints itself. A
+      # lock-only change still finds the previous entry through the prefix restore
+      # below, which stops before that last segment.
       - name: Restore Native Shell Cargo cache
         id: nsh-cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -539,7 +539,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            fixtures/agents-hub-consumer/target
+            fixtures/agents-hub-consumer/.nsh/rust/target
             ~/.cache/nsh
           key: ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('fixtures/agents-hub-consumer/nsh.json', 'fixtures/agents-hub-consumer/nsh.lock', 'Cargo.lock') }}
           # The prefix ends after the same mode, version, digest and compiler
@@ -549,6 +549,17 @@ jobs:
           # manifest/lock segment may differ.
           restore-keys: |
             ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
+      # `nsh test` does not build the `required-features` fixture binary; the
+      # latency harness discovers it as a sibling of the running host binary in
+      # `.nsh/rust/target/debug/`. Build it and place it in that directory first.
+      - name: Build the latency fixture helper
+        if: matrix.mode == 'test'
+        run: |
+          set -euo pipefail
+          cargo build --locked -p agents-hub-nshm --features fixture --bin nshm-latency-fixture
+          mkdir -p fixtures/agents-hub-consumer/.nsh/rust/target/debug
+          install -m 755 target/debug/nshm-latency-fixture \
+            fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture
       # Each leg executes only the command it is named for.
       - name: Run the consumer fixture
         env:
@@ -569,7 +580,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            fixtures/agents-hub-consumer/target
+            fixtures/agents-hub-consumer/.nsh/rust/target
             ~/.cache/nsh
           key: ${{ steps.nsh-cache.outputs.cache-primary-key }}
       - name: Save Native Shell Cargo cache

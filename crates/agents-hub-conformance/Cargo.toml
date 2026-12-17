@@ -8,7 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-agents-hub = { path = "../agents-hub", optional = true, default-features = false }
+agents-hub = { path = "../agents-hub", default-features = false }
 agents-hub-loopback = { path = "../agents-hub-loopback", optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -17,13 +17,12 @@ tempfile.workspace = true
 
 [features]
 default = ["acp", "codex", "dsh", "omp-rpc", "pi-rpc"]
-acp = ["dep:agents-hub", "agents-hub/acp"]
-codex = ["dep:agents-hub", "agents-hub/codex"]
-# Reserved driver fixture stays disabled until its feature-gated driver crate lands.
-claude = []
-dsh = ["dep:agents-hub", "agents-hub/dsh"]
-omp-rpc = ["dep:agents-hub", "agents-hub/omp-rpc"]
-pi-rpc = ["dep:agents-hub", "agents-hub/pi-rpc"]
+acp = ["agents-hub/acp"]
+codex = ["agents-hub/codex"]
+claude = ["agents-hub/claude"]
+dsh = ["agents-hub/dsh"]
+omp-rpc = ["agents-hub/omp-rpc"]
+pi-rpc = ["agents-hub/pi-rpc"]
 real-binaries = []
 tier2 = ["real-binaries", "dep:agents-hub-loopback"]
 
