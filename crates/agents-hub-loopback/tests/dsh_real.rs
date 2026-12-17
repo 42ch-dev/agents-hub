@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use agents_hub_core::supervise::{Cleanup, TreeExit};
 use agents_hub_core::{
-    DenyAll, FrameSink, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    DenyAll, FrameSink, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions,
+    StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -197,7 +197,11 @@ async fn confirms_missing_provider_adapter(runtime: &DshRuntime, attempt_dir: &P
         "method": "initialize",
         "params": {"cwd": "/tmp", "provider": "loopback", "model": "loopback-model"}
     });
-    if stdin.write_all(format!("{request}\n").as_bytes()).await.is_err() {
+    if stdin
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .is_err()
+    {
         return false;
     }
     drop(stdin);
@@ -238,7 +242,7 @@ async fn runtime_open(
     runtime: &DshRuntime,
     server: &LoopbackServer,
     label: &str,
-) -> io::Result<(Box<agents_hub_native::DshSession>, PathBuf)> {
+) -> io::Result<(Box<agents_hub_native::DshSession>, PathBuf, PrivateHome)> {
     let home = PrivateHome::new(label)?;
     let dir = home.0.path().join("run");
     fs::create_dir_all(&dir)?;
@@ -260,8 +264,7 @@ async fn runtime_open(
         )
         .await
         .expect("real DSH open");
-    std::mem::forget(home);
-    Ok((session, dir))
+    Ok((session, dir, home))
 }
 
 async fn private_home_assertions(dir: &Path) {
@@ -303,7 +306,7 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
     };
     let server = LoopbackServer::bind().await.expect("bind loopback");
     let before = server.requests().get().len();
-    let (session, dir) = runtime_open(&runtime, &server, "turn")
+    let (session, dir, home) = runtime_open(&runtime, &server, "turn")
         .await
         .expect("private turn home");
     let recorder = Recorder::default();
@@ -330,7 +333,7 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
                 .expect("clean close after unsupported runtime");
             assert_clean_proof(&proof);
             server.shutdown().await;
-            let _ = fs::remove_dir_all(&dir);
+            drop(home);
             eprintln!(
                 "UNSUPPORTED_RUNTIME: dsh {} rejected initialize with -32603 no adapter registered for provider \"loopback\"; generated profile verified, zero provider requests, no turn accepted",
                 runtime.version
@@ -360,7 +363,7 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
     let proof = session.close().await.expect("clean close");
     assert_clean_proof(&proof);
     server.shutdown().await;
-    let _ = fs::remove_dir_all(&dir);
+    drop(home);
     println!(
         "REAL_DSH_LOOPBACK version={} turn=pass close=clean",
         runtime.version
@@ -372,7 +375,7 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
         scope: RequestScope::new(Protocol::OpenAi, Operation::ChatCompletions),
         action: FaultAction::NeverRespond,
     });
-    let (session, dir) = runtime_open(&runtime, &server, "cancel")
+    let (session, _dir, home) = runtime_open(&runtime, &server, "cancel")
         .await
         .expect("private cancel home");
     let recorder = Arc::new(Recorder::default());
@@ -420,7 +423,7 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
         .expect("cached reclaim proof");
     assert_clean_proof(&proof_after_close);
     server.shutdown().await;
-    let _ = fs::remove_dir_all(&dir);
+    drop(home);
     println!(
         "REAL_DSH_LOOPBACK version={} cancel=pass reclaim=clean",
         runtime.version
