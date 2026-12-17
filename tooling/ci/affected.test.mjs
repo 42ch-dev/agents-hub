@@ -539,7 +539,7 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
 
   // Build and Cargo entries own disjoint paths, and each save writes back the
   // exact key its own restore computed.
-  const buildPaths = ['fixtures/agents-hub-consumer/.nsh/rust/target', '~/.cache/nsh'];
+  const buildPaths = ['fixtures/agents-hub-consumer/target', '~/.cache/nsh'];
   for (const path of buildPaths) {
     assert.ok(restore.includes(path), `restore path ${path}`);
     assert.ok(save.includes(path), `save path ${path}`);
@@ -588,7 +588,7 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
 
   // Each leg executes only the command it is named for, and an unknown mode is
   // a failure rather than a silent pass. The test leg first runs one test to
-  // initialize a fresh `.nsh/rust` workspace, then builds the latency helper
+  // initialize a fresh target workspace, then builds the latency helper
   // into its target, then runs the full suite including latency.
   const run = step('Run the consumer fixture');
   assert.ok(run.includes('cd fixtures/agents-hub-consumer'));

@@ -21,7 +21,7 @@ test("opaque discovery and real-driver PureReasoning refusal", async () => {
   const app = await open("./App.tsx");
   const hub = await AgentsHub.open();
   const discovery = await hub.discover();
-  const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted").slice(0, 2);
+  const real = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-scripted" && runtime.entry !== "fixture-latency-process").slice(0, 2);
   const refusals = [];
   expect(Object.keys(discovery).sort()).toEqual(["adaptations", "detected", "notInstalled", "probeFailed", "runtimes", "untrusted"]);
   for (const runtime of discovery.runtimes) {
@@ -100,7 +100,7 @@ test("scripted permission callback decides and real callbacks refuse", async () 
   const hub = await AgentsHub.open();
   const discovery = await hub.discover();
   const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
-  const real = discovery.runtimes.find((runtime) => runtime.entry !== "fixture-scripted");
+  const real = discovery.runtimes.find((runtime) => runtime.entry !== "fixture-scripted" && runtime.entry !== "fixture-latency-process");
   await app.fake("agents-hub", "script", ["permission"]);
   expect(hub.capabilities(fixture).permissionPolicy).toBe(true);
   const allow = await hub.openSession(fixture, { profile: "agentic", policy: () => ({ allow: true }) });
