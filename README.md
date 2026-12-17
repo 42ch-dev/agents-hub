@@ -6,7 +6,8 @@ Aggregated SDK for agents harness runtimes.
 
 ## Status
 
-Early-stage. The kernel prototype is complete; no release has been published
+Early-stage. The workspace is structured as two publishable crates (`agents-hub`
+and `agents-hub-nshm`) with feature-gated drivers; no crate has been published
 yet. `agents-hub` is licensed under Apache-2.0. Current kernel contracts and
 invariants are described in the
 [kernel spec](.agents/specs/architecture/agents-hub-kernel.md), and the license
@@ -15,11 +16,13 @@ decision is recorded in the
 
 ## Workspace
 
-- `crates/agents-hub-core` — core contracts, manifest/discovery runtime and supervision
-- `crates/agents-hub-nshm` — opaque Native Shell module boundary for streaming, cancel and reclaim
-- `crates/agents-hub-acp` — official ACP driver (feature-gated)
-- `crates/agents-hub-native` — feature-gated native SDK (`claude-codes`, `codex-codes`, `deepseek-harness-sdk`) and `omp --mode rpc` drivers
-- `crates/agents-hub-conformance` — black-box conformance suite with eight checks
+- `crates/agents-hub` — publishable kernel: core contracts, manifest/discovery runtime, supervision, and feature-gated ACP (`acp`) and native (`claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`) drivers; `all-drivers` enables every driver
+- `crates/agents-hub-nshm` — publishable opaque Native Shell module boundary for streaming, cancel and reclaim, forwarding driver features to `agents-hub`
+- `crates/agents-hub-fixtures` — internal deterministic fixture binaries and fixture-driven driver tests
+- `crates/agents-hub-conformance` — internal black-box conformance suite with eight checks
+- `crates/agents-hub-loopback` — internal loopback real-binary test harness
+
+Internal crates are marked `publish = false`.
 
 Consumer examples and fixtures:
 
@@ -30,7 +33,7 @@ Consumer examples and fixtures:
 Run from the repository root:
 
 ```sh
-cargo check --workspace
+cargo check --locked --workspace
 bash scripts/killing-experiment-loc-report.sh
 ```
 
@@ -41,8 +44,8 @@ Run a prototype or fixture from its directory with `nsh check` and
 
 - `.mstarc` — Morning Star harness layout declaration
 - `.agents/` — harness rules (`AGENTS.md`), ADR corpus, specs, knowledge, and skills
-- `NOTICE` — project attribution and extraction records
-- `LICENSE` — Apache-2.0
+- `NOTICE` — project attribution and extraction records; also packaged with each publishable crate
+- `LICENSE` — Apache-2.0; also packaged with each publishable crate
 
 ## License
 

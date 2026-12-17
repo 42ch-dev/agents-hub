@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = true
+description = "Capability-typed local harness kernel: verified runtimes, headless sessions and optional ACP/native drivers"
+keywords = ["agents", "harness", "acp", "cli", "tokio"]
+categories = ["concurrency", "development-tools"]
+include = ["src/**", "harnesses.json", "LICENSE", "NOTICE", "Cargo.toml"]
 
 [dependencies]
 serde.workspace = true
