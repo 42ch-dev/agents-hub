@@ -25,7 +25,7 @@ Describes the current public conformance contracts of `agents-hub-conformance`: 
 ## Where it lives
 
 - `crates/agents-hub-conformance/src/lib.rs`, `src/real.rs`, `src/driver.rs`, `src/checks.rs`, `src/bin/agents-hub-conformance/main.rs`
-- `crates/agents-hub-conformance/tests/conformance.rs`, `tests/real_conformance.rs`
+- `crates/agents-hub-conformance/tests/conformance.rs`
 - Optional test/conformance-only loopback crate: `crates/agents-hub-loopback/` (never a production dependency of core/native/ACP/NSHM)
 - Raw matrix/evidence: `.mstar/iterations/<iteration>/evidence/`; reusable lessons: `.agents/knowledge/architecture-patterns/real-process-driver-verification.md`
 
