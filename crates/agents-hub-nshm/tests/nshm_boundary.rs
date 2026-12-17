@@ -98,13 +98,28 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
         (scripted.status.as_str(), scripted.reason.as_str()),
         ("ready", "none")
     );
+    let expected: Vec<(String, String)> = manifest
+        .probe_commands()
+        .into_iter()
+        .map(|(entry_id, spelling)| (spelling, entry_id))
+        .collect();
+    let observed: Vec<(String, String)> = view
+        .spellings
+        .iter()
+        .map(|row| (row.spelling.clone(), row.entry.clone()))
+        .collect();
+    assert_eq!(observed, expected);
+    assert!(view
+        .spellings
+        .iter()
+        .any(|row| row.spelling == "claude-code" && row.entry == "claude"));
     AgentsHub::close(instance).await.expect("close hub");
 }
 
 #[test]
 fn discovery_view_documents_detection_only_spellings() {
     let declarations = declarations().declarations;
-    for field in ["detected: (string)[]", "notInstalled: (string)[]", "probeFailed: (string)[]", "untrusted: (string)[]", "adaptations: (AdaptationView)[]"] {
+    for field in ["detected: (string)[]", "notInstalled: (string)[]", "probeFailed: (string)[]", "untrusted: (string)[]", "adaptations: (AdaptationView)[]", "spellings: (SpellingView)[]"] {
         assert!(declarations.contains(field), "missing discovery field {field}:\n{declarations}");
     }
 }

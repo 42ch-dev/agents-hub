@@ -1,12 +1,20 @@
 import { expect, open, test } from "nsh/test";
 import {
   CATALOG_UNSUPPORTED_COPY,
+  NOT_PROVIDED_DESTINATION,
+  ZERO_COST_GUARD_COPY,
   adaptationControls,
   adaptationCopy,
+  adaptationFor,
+  bucketRows,
   capabilityPills,
   catalogDestinations,
   catalogReadonlyCopy,
+  destinationDisplay,
   loopbackDefaults,
+  probeMode,
+  resolveSpelling,
+  zeroCostBlock,
 } from "./src/workbench";
 
 async function launch() {
@@ -352,4 +360,179 @@ test("catalog destinations and readonly copy follow the pinned contract", () => 
   });
   expect(catalogReadonlyCopy("fixture_managed_destination")).toBe("Read-only: fixture_managed_destination");
   expect(catalogReadonlyCopy("runtime_managed_destination")).toBe("Read-only: runtime_managed_destination");
+  expect(destinationDisplay("", false)).toBe(NOT_PROVIDED_DESTINATION);
+  expect(destinationDisplay("", true)).toBe("");
+  expect(destinationDisplay("https://a.invalid/v1", false)).toBe("https://a.invalid/v1");
+});
+
+test("bucket aliases resolve through spellings without reordering", () => {
+  const discovery = {
+    runtimes: [],
+    notInstalled: ["claude-code", "vela"],
+    probeFailed: [],
+    untrusted: [],
+    detected: [],
+    adaptations: [
+      { entry: "claude", status: "unadapted", reason: "not_installed" },
+      { entry: "vela", status: "unadapted", reason: "no_headless_transport" },
+    ],
+    spellings: [
+      { spelling: "claude", entry: "claude" },
+      { spelling: "claude-code", entry: "claude" },
+      { spelling: "vela", entry: "vela" },
+    ],
+  };
+  expect(resolveSpelling(discovery, "claude-code")).toBe("claude");
+  expect(resolveSpelling(discovery, "unknown")).toBe("unknown");
+  expect(adaptationFor(discovery, "claude-code")).toEqual({
+    entry: "claude",
+    status: "unadapted",
+    reason: "not_installed",
+  });
+  const rows = bucketRows(discovery, "notInstalled");
+  expect(rows.map((row) => row.spelling)).toEqual(["claude-code", "vela"]);
+  expect(rows[0].entry).toBe("claude");
+  expect(rows[0].adaptation?.reason).toBe("not_installed");
+  expect(rows[1].adaptation?.reason).toBe("no_headless_transport");
+});
+
+test("zero-cost blocking matrix and probe retry mode", () => {
+  const local = loopbackDefaults();
+  const remote = { ...local, baseUrl: "https://api.example.com/v1" };
+  expect(zeroCostBlock("real", "codex", "agentic", remote)).toBeNull();
+  expect(zeroCostBlock("loopback", "fixture-scripted", "agentic", remote)).toBeNull();
+  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", local)).toBeNull();
+  expect(zeroCostBlock("loopback", "omp", "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
+  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", remote)).toBe(ZERO_COST_GUARD_COPY);
+  expect(zeroCostBlock("loopback", "codex", "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
+  expect(zeroCostBlock("loopback", null, "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
+  expect(probeMode("probe_failed", false)).toBe("retry");
+  expect(probeMode("probe_failed", true)).toBe("probe");
+  expect(probeMode("partial", true)).toBe("probe");
+  expect(probeMode("partial", false)).toBe("disabled");
+  expect(probeMode("unadapted", false)).toBe("disabled");
+  expect(probeMode("ready", false)).toBe("disabled");
+});
+
+test("zero-cost mode clears real selection and only keeps fixture or local omp", async () => {
+  const app = await launch();
+  if (app.shows("id:runtime-codex")) {
+    await app.press("id:runtime-codex");
+    await app.waitFor("id:cap-permissionPolicy", { timeout: 5_000 });
+  }
+  await app.press("id:mode-loopback");
+  await app.waitUntil(
+    () => app.texts().some((text) => text.startsWith("fixture-scripted · ")),
+    { timeout: 5_000 },
+  );
+  const texts = app.texts();
+  expect(texts).toContain(ZERO_COST_GUARD_COPY);
+  if (app.shows("id:runtime-codex")) expect(app.enabled("id:runtime-codex")).toBe(false);
+  expect(app.enabled("id:open-session")).toBe(true);
+  if (app.shows("id:runtime-omp")) {
+    await app.press("id:runtime-omp");
+    expect(app.value("id:consent-baseUrl")).toBe("http://127.0.0.1:43117/v1");
+    expect(app.enabled("id:profile-agentic")).toBe(false);
+    expect(app.enabled("id:open-session")).toBe(true);
+  } else {
+    console.log("OMP_LOOPBACK_SKIPPED reason=omp-not-discovered");
+  }
+});
+
+test("customize drafts revert on toggle-off and rejected refresh", async () => {
+  const app = await launch();
+  await app.press("id:mode-loopback");
+  await app.press("id:runtime-fixture-scripted");
+  await app.waitFor("id:catalog-source", { timeout: 15_000 });
+  await app.fake("agents-hub", "script", ["catalog customizable"]);
+  await app.press("id:catalog-refresh");
+  await app.waitUntil(() => app.enabled("id:catalog-customize"), { timeout: 15_000 });
+  await app.press("id:catalog-customize");
+  await app.clear("id:consent-modelId");
+  await app.type("id:consent-modelId", "draft-model");
+  await app.clear("id:consent-baseUrl");
+  await app.type("id:consent-baseUrl", "http://127.0.0.1:49999/v1");
+  expect(app.value("id:consent-modelId")).toBe("draft-model");
+
+  await app.press("id:catalog-customize");
+  expect(app.value("id:consent-modelId")).toBe("fixture-model");
+  expect(app.value("id:consent-baseUrl")).toBe("https://fixture.invalid");
+  expect(app.enabled("id:consent-modelId")).toBe(false);
+
+  await app.press("id:catalog-customize");
+  await app.clear("id:consent-baseUrl");
+  await app.type("id:consent-baseUrl", "https://override.invalid/v1");
+  expect(app.value("id:consent-baseUrl")).toBe("https://override.invalid/v1");
+  await app.fake("agents-hub", "script", ["catalog unsupported"]);
+  await app.press("id:catalog-refresh");
+  await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
+  expect(app.value("id:consent-modelId")).toBe("fixture-model");
+  expect(app.value("id:consent-baseUrl")).toBe("https://fixture.invalid");
+  expect(app.enabled("id:catalog-customize")).toBe(false);
+  expect(app.enabled("id:consent-baseUrl")).toBe(false);
+});
+
+test("null catalog fields display not provided and loopback preset stays concrete", async () => {
+  const app = await launch();
+  if (app.shows("id:runtime-codex")) {
+    await app.press("id:runtime-codex");
+    await app.waitFor("id:catalog-source", { timeout: 15_000 });
+    expect(app.value("id:consent-api")).toBe(NOT_PROVIDED_DESTINATION);
+    expect(app.value("id:consent-baseUrl")).toBe(NOT_PROVIDED_DESTINATION);
+    expect(app.value("id:consent-baseUrl")).not.toContain("127.0.0.1");
+  } else {
+    console.log("CODEX_DISPLAY_SKIPPED reason=codex-not-discovered");
+  }
+  await app.press("id:mode-loopback");
+  if (app.shows("id:runtime-omp")) {
+    await app.press("id:runtime-omp");
+    expect(app.value("id:consent-baseUrl")).toBe("http://127.0.0.1:43117/v1");
+    expect(app.value("id:consent-api")).toBe("openai-completions");
+  } else {
+    console.log("OMP_PRESET_SKIPPED reason=omp-not-discovered");
+  }
+});
+
+test("bucket rows enter inspection state without a runtime handle", async () => {
+  const app = await launch();
+  await app.press("id:mode-loopback");
+  await app.press("id:runtime-fixture-scripted");
+  await app.waitFor("id:catalog-source", { timeout: 15_000 });
+  if (app.shows("id:bucket-row-notInstalled-vela")) {
+    await app.press("id:bucket-row-notInstalled-vela");
+    const texts = app.texts();
+    expect(texts).toContain("vela · inspection only (no runtime handle)");
+    expect(app.shows("id:selected-adaptation")).toBe(true);
+    expect(app.shows("id:catalog-source")).toBe(false);
+    expect(app.enabled("id:open-session")).toBe(false);
+    expect(app.enabled("id:probe-button")).toBe(false);
+    expect(app.enabled("id:catalog-refresh")).toBe(false);
+    expect(app.enabled("id:consent-provider")).toBe(false);
+    expect(texts).toContain(
+      "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
+    );
+  } else {
+    console.log("VELA_INSPECTION_SKIPPED reason=vela-not-in-notInstalled");
+  }
+  if (app.shows("id:bucket-row-detected-ollama")) {
+    await app.press("id:bucket-row-detected-ollama");
+    expect(app.texts()).toContain("Model server: this entry serves models and is not an agent runtime.");
+    expect(app.enabled("id:probe-button")).toBe(false);
+    expect(app.enabled("id:open-session")).toBe(false);
+    expect(app.enabled("id:catalog-refresh")).toBe(false);
+  } else {
+    console.log("OLLAMA_INSPECTION_SKIPPED reason=ollama-not-detected");
+  }
+});
+
+test("alias spelling row renders the mapped adaptation tag", async () => {
+  const app = await launch();
+  if (app.shows("id:bucket-row-notInstalled-claude-code")) {
+    expect(app.shows("id:adaptation-claude-code")).toBe(true);
+    await app.press("id:bucket-row-notInstalled-claude-code");
+    expect(app.texts()).toContain("claude-code · inspection only (no runtime handle)");
+    expect(app.shows("id:selected-adaptation")).toBe(true);
+  } else {
+    console.log("CLAUDE_ALIAS_SKIPPED reason=claude-code-not-in-notInstalled");
+  }
 });

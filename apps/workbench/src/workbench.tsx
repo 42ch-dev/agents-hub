@@ -33,6 +33,12 @@ type SessionInfo = {
   policy: PolicyChoice;
 };
 
+type Selection = {
+  entry: string;
+  spelling: string;
+  handle: string | null;
+};
+
 const COLORS = {
   background: "#f5f5f7",
   panel: "#ffffff",
@@ -458,13 +464,42 @@ function realDefaults(): DestinationView {
   return {
     provider: "",
     modelId: "",
-    api: "openai-completions",
+    api: "",
     baseUrl: "",
   };
 }
 
 export const CATALOG_UNSUPPORTED_COPY =
   "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; a no-policy session may still be available.";
+
+export const NOT_PROVIDED_DESTINATION = "Not provided / runtime-managed";
+
+export const ZERO_COST_GUARD_COPY =
+  "Zero-cost mode only runs fixture-scripted flows and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for real agentic sessions.";
+
+export function destinationDisplay(value: string, editable: boolean): string {
+  if (!editable && value === "") return NOT_PROVIDED_DESTINATION;
+  return value;
+}
+
+function isLoopbackUrl(url: string): boolean {
+  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(url.trim());
+}
+
+export function zeroCostBlock(
+  mode: ExecutionMode,
+  entry: string | null,
+  profile: Profile,
+  consent: DestinationView,
+): string | null {
+  if (mode !== "loopback") return null;
+  if (entry === null) return ZERO_COST_GUARD_COPY;
+  if (isFixtureEntry(entry)) return null;
+  if (entry === "omp" && profile === "pure_reasoning" && isLoopbackUrl(consent.baseUrl)) {
+    return null;
+  }
+  return ZERO_COST_GUARD_COPY;
+}
 
 function catalogDestination(providerId: string, model: ModelView): DestinationView {
   return {
@@ -498,7 +533,9 @@ function isFixtureEntry(entry: string): boolean {
 function allowedRuntimes(mode: ExecutionMode, discovery: DiscoveryView | null): RuntimeView[] {
   if (!discovery) return [];
   if (mode === "real") return discovery.runtimes.filter((runtime) => !isFixtureEntry(runtime.entry));
-  const list = discovery.runtimes.filter((runtime) => runtime.entry !== "fixture-latency-process");
+  const list = discovery.runtimes.filter(
+    (runtime) => runtime.entry === "fixture-scripted" || runtime.entry === "omp",
+  );
   return [...list].sort((a, b) => {
     if (a.entry === "fixture-scripted" && b.entry !== "fixture-scripted") return -1;
     if (b.entry === "fixture-scripted" && a.entry !== "fixture-scripted") return 1;
@@ -580,8 +617,40 @@ export function adaptationControls(status: string | null): AdaptationControls {
   return { probe: false, session: false, policyCallbacks: false };
 }
 
-function adaptationFor(discovery: DiscoveryView | null, entry: string): AdaptationView | null {
+export function resolveSpelling(discovery: DiscoveryView | null, spelling: string): string {
+  return discovery?.spellings?.find((row) => row.spelling === spelling)?.entry ?? spelling;
+}
+
+export function adaptationFor(discovery: DiscoveryView | null, spelling: string): AdaptationView | null {
+  const entry = resolveSpelling(discovery, spelling);
   return discovery?.adaptations.find((item) => item.entry === entry) ?? null;
+}
+
+export type BucketRow = {
+  spelling: string;
+  entry: string;
+  adaptation: AdaptationView | null;
+};
+
+export function bucketRows(
+  discovery: DiscoveryView | null,
+  bucket: "detected" | "notInstalled" | "untrusted" | "probeFailed",
+): BucketRow[] {
+  if (!discovery) return [];
+  return discovery[bucket].map((spelling) => ({
+    spelling,
+    entry: resolveSpelling(discovery, spelling),
+    adaptation: adaptationFor(discovery, spelling),
+  }));
+}
+
+export function probeMode(
+  status: string | null,
+  hasHandle: boolean,
+): "probe" | "retry" | "disabled" {
+  if (!adaptationControls(status).probe) return "disabled";
+  if (hasHandle) return "probe";
+  return normalizeAdaptationStatus(status) === "probe_failed" ? "retry" : "disabled";
 }
 
 function toRefusal(error: unknown): RefusalView {
@@ -686,22 +755,41 @@ function AdaptationLegend() {
   );
 }
 
-function AdaptationEntryRow(props: { entry: string; adaptation: AdaptationView | null }) {
+function AdaptationEntryRow(props: {
+  bucket: BucketName;
+  row: BucketRow;
+  selected: boolean;
+  disabled: boolean;
+  onPress: () => void;
+}) {
   return (
-    <View style={styles.entryRow}>
-      <View style={styles.row}>
-        <Text style={styles.body}>{props.entry}</Text>
-        <View style={styles.spacer} />
-        <If when={props.adaptation}>
-          {(adaptation) => <AdaptationTag status={adaptation().status} testID={`adaptation-${props.entry}`} />}
+    <Button
+      testID={`bucket-row-${props.bucket}-${props.row.spelling}`}
+      onPress={props.onPress}
+      disabled={props.disabled}
+      selected={props.selected}
+      style={[styles.runtimeRow, props.selected && styles.runtimeRowSelected]}
+      disabledStyle={styles.disabledStyle}
+    >
+      <View style={styles.entryRow}>
+        <Text style={styles.body}>{props.row.spelling}</Text>
+        <If when={props.row.adaptation}>
+          {(adaptation) => (
+            <Text style={styles.muted}>
+              {adaptationCopy(adaptation().status, adaptation().reason)}
+            </Text>
+          )}
         </If>
       </View>
-      <If when={props.adaptation}>
+      <If when={props.row.adaptation}>
         {(adaptation) => (
-          <Text style={styles.muted}>{adaptationCopy(adaptation().status, adaptation().reason)}</Text>
+          <AdaptationTag
+            status={adaptation().status}
+            testID={`adaptation-${props.row.spelling}`}
+          />
         )}
       </If>
-    </View>
+    </Button>
   );
 }
 
@@ -799,7 +887,7 @@ function createStore() {
   const discovery = signal<DiscoveryView | null>(null);
   const discovering = signal(false);
   const discoveryError = signal<RefusalView | null>(null);
-  const selectedHandle = signal<string | null>(null);
+  const selection = signal<Selection | null>(null);
   const capabilities = signal<CapabilityView | null>(null);
   const capabilityError = signal<RefusalView | null>(null);
   const probing = signal(false);
@@ -808,6 +896,7 @@ function createStore() {
   const profile = signal<Profile>("agentic");
   const policyChoice = signal<PolicyChoice>("none");
   const consent = signal<DestinationView>(realDefaults());
+  const override = signal<DestinationView | null>(null);
   const catalog = signal<ModelCatalogView | null>(null);
   const catalogRefusal = signal<RefusalView | null>(null);
   const catalogLoading = signal(false);
@@ -826,7 +915,7 @@ function createStore() {
   const frames = signal<FrameView[]>([]);
   const prompt = signal('{"ok":true}');
 
-  const setSelectedHandle = selectedHandle.set;
+  const setSelection = selection.set;
   const setCapabilities = capabilities.set;
   const setCapabilityError = capabilityError.set;
   const setProbe = probe.set;
@@ -845,6 +934,7 @@ function createStore() {
   const setSessionOpen = sessionOpen.set;
   const setSessionInfo = sessionInfo.set;
   const setConsent = consent.set;
+  const setOverride = override.set;
   const setCatalog = catalog.set;
   const setCatalogRefusal = catalogRefusal.set;
   const setCatalogLoading = catalogLoading.set;
@@ -858,31 +948,67 @@ function createStore() {
   let disposed = false;
   let catalogToken = 0;
 
+  function effectiveConsent(): DestinationView {
+    return override() ?? consent();
+  }
+
+  function inputsEditable(): boolean {
+    return catalog()?.customizable === true && customize();
+  }
+
+  function selected(): Selection | null {
+    return selection();
+  }
+
   function selectedRuntime(): RuntimeView | null {
     const current = discovery();
-    const handle = selectedHandle();
+    const handle = selection()?.handle;
     if (!current || !handle) return null;
     return current.runtimes.find((runtime) => runtime.handle === handle) ?? null;
   }
 
-  function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
+  function resetTarget(nextMode: ExecutionMode) {
     catalogToken += 1;
-    setSelectedHandle(runtime?.handle ?? null);
     setProbe(null);
     setProbeRefusal(null);
     setCatalog(null);
     setCatalogRefusal(null);
     setCatalogLoading(false);
     setCustomize(false);
+    setOverride(null);
+    setCapabilities(null);
+    setCapabilityError(null);
+    setConsent(nextMode === "loopback" ? loopbackDefaults() : realDefaults());
+  }
+
+  function selectInspection(spelling: string) {
+    if (sessionOpen() || opening()) return;
+    const current = discovery();
+    const entry = resolveSpelling(current, spelling);
+    resetTarget(mode());
+    setSelection({ entry, spelling, handle: null });
+    if (mode() === "loopback" && entry === "fixture-scripted") setConsent(fixtureConsent());
+    if (!adaptationControls(adaptationFor(current, spelling)?.status ?? null).policyCallbacks) {
+      policyChoice.set("none");
+    }
+  }
+
+  function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
+    resetTarget(nextMode);
     if (!runtime) {
-      setCapabilities(null);
-      setCapabilityError(null);
-      setConsent(nextMode === "real" ? realDefaults() : loopbackDefaults());
+      setSelection(null);
       return;
     }
+    setSelection({ entry: runtime.entry, spelling: runtime.entry, handle: runtime.handle });
     const adaptation = adaptationFor(discovery(), runtime.entry);
     if (!adaptationControls(adaptation?.status ?? null).policyCallbacks) {
       policyChoice.set("none");
+    }
+    if (nextMode === "loopback" && runtime.entry === "omp") {
+      profile.set("pure_reasoning");
+      setConsent(loopbackDefaults());
+    } else if (nextMode === "loopback" && runtime.entry === "fixture-scripted") {
+      setConsent(fixtureConsent());
     }
     if (hub) {
       try {
@@ -892,11 +1018,6 @@ function createStore() {
         setCapabilities(null);
         setCapabilityError(toRefusal(error));
       }
-    }
-    if (nextMode === "loopback") {
-      setConsent(runtime.entry === "fixture-scripted" ? fixtureConsent() : loopbackDefaults());
-    } else {
-      setConsent(realDefaults());
     }
     if (hub) void loadCatalog(runtime, nextMode);
   }
@@ -910,11 +1031,13 @@ function createStore() {
     setCatalogRefusal(null);
     setCatalog(null);
     if (refresh) setCustomize(false);
+    setOverride(null);
     try {
       const result = await hub.listModels(runtime);
       if (disposed || token !== catalogToken) return;
       setCatalog(result);
       setCustomize(false);
+      setOverride(null);
       if (nextMode === "loopback") {
         setConsent(runtime.entry === "fixture-scripted" ? fixtureConsent() : loopbackDefaults());
       } else {
@@ -925,6 +1048,14 @@ function createStore() {
       setCatalog(null);
       setCatalogRefusal(toRefusal(error));
       setCustomize(false);
+      setOverride(null);
+      if (nextMode === "loopback" && runtime.entry === "fixture-scripted") {
+        setConsent(fixtureConsent());
+      } else if (nextMode === "loopback") {
+        setConsent(loopbackDefaults());
+      } else {
+        setConsent(realDefaults());
+      }
     } finally {
       if (!disposed && token === catalogToken) setCatalogLoading(false);
     }
@@ -939,6 +1070,19 @@ function createStore() {
   function selectCatalogDestination(destination: DestinationView) {
     if (sessionOpen() || opening()) return;
     setConsent(destination);
+    setOverride(null);
+    setCustomize(false);
+  }
+
+  function toggleCustomize() {
+    if (catalog()?.customizable !== true || sessionOpen() || opening()) return;
+    setCustomize(!customize());
+    setOverride(null);
+  }
+
+  function editDestination(field: keyof DestinationView, value: string) {
+    if (!inputsEditable()) return;
+    setOverride({ ...effectiveConsent(), [field]: value });
   }
 
   function chooseMode(next: ExecutionMode) {
@@ -970,7 +1114,22 @@ function createStore() {
       if (disposed) return;
       setDiscovery(result);
       const list = allowedRuntimes(mode(), result);
-      const currentHandle = selectedHandle();
+      const currentSelection = selection();
+      if (currentSelection && !currentSelection.handle) {
+        const spelling = currentSelection.spelling;
+        const stillInBucket = (
+          ["detected", "notInstalled", "untrusted", "probeFailed"] as const
+        ).some((bucket) => result[bucket].includes(spelling));
+        if (stillInBucket) {
+          selectInspection(spelling);
+          return;
+        }
+        const mapped = resolveSpelling(result, spelling);
+        const promoted = list.find((runtime) => runtime.entry === mapped) ?? list[0] ?? null;
+        selectRuntime(promoted, mode());
+        return;
+      }
+      const currentHandle = currentSelection?.handle ?? null;
       const nextRuntime =
         list.find((runtime) => runtime.handle === currentHandle) ?? list[0] ?? null;
       selectRuntime(nextRuntime, mode());
@@ -982,8 +1141,16 @@ function createStore() {
   }
 
   async function runProbe() {
+    if (probing() || discovering()) return;
+    const active = selection();
     const runtime = selectedRuntime();
-    if (!hub || !runtime || probing()) return;
+    const modeForInspection =
+      active && !runtime ? probeMode(adaptationFor(discovery(), active.spelling)?.status ?? null, false) : "disabled";
+    if (!runtime) {
+      if (modeForInspection === "retry") await discover();
+      return;
+    }
+    if (!hub || probing()) return;
     setProbing(true);
     setProbe(null);
     setProbeRefusal(null);
@@ -1000,6 +1167,14 @@ function createStore() {
   async function openSession() {
     const runtime = selectedRuntime();
     if (!hub || !runtime || sessionOpen() || opening()) return;
+    if (!adaptationControls(adaptationFor(discovery(), runtime.entry)?.status ?? null).session) {
+      return;
+    }
+    const blocked = zeroCostBlock(mode(), runtime.entry, profile(), effectiveConsent());
+    if (blocked) {
+      setOpenRefusal({ code: "UNSUPPORTED", message: blocked });
+      return;
+    }
     setOpening(true);
     setOpenRefusal(null);
     setTurnRefusal(null);
@@ -1039,9 +1214,19 @@ function createStore() {
     if (!hub || !session || sending()) return;
     const info = sessionInfo();
     const requestedProfile = info?.profile ?? profile();
+    const blocked = zeroCostBlock(
+      mode(),
+      info?.entry ?? selected()?.entry ?? null,
+      requestedProfile,
+      effectiveConsent(),
+    );
+    if (blocked) {
+      setTurnRefusal({ code: "UNSUPPORTED", message: blocked });
+      return;
+    }
     const request: TurnRequestView = { profile: requestedProfile, prompt: prompt() };
     if (requestedProfile === "pure_reasoning") {
-      request.consent = consent();
+      request.consent = effectiveConsent();
       request.outputSchema = { type: "object" };
     }
     setSending(true);
@@ -1115,7 +1300,7 @@ function createStore() {
     discovery,
     discovering,
     discoveryError,
-    selectedHandle,
+    selection,
     capabilities,
     capabilityError,
     probing,
@@ -1124,6 +1309,7 @@ function createStore() {
     profile,
     policyChoice,
     consent,
+    override,
     catalog,
     catalogRefusal,
     catalogLoading,
@@ -1141,8 +1327,14 @@ function createStore() {
     reclaim,
     frames,
     prompt,
+    effectiveConsent,
+    inputsEditable,
+    selected,
     selectedRuntime,
     selectRuntime,
+    selectInspection,
+    toggleCustomize,
+    editDestination,
     chooseMode,
     discover,
     refreshCatalog,
@@ -1159,13 +1351,14 @@ function createStore() {
 
 export function App() {
   const store = createStore();
-  const selected = () => store.selectedRuntime();
+  const selected = () => store.selected();
+  const selectedRuntime = () => store.selectedRuntime();
   const currentMode = () => store.mode();
 
   function selectedAdaptationRow(): AdaptationView | null {
-    const runtime = selected();
-    if (!runtime) return null;
-    return adaptationFor(store.discovery(), runtime.entry);
+    const current = selected();
+    if (!current) return null;
+    return adaptationFor(store.discovery(), current.spelling);
   }
 
   function selectedControls(): AdaptationControls {
@@ -1173,7 +1366,15 @@ export function App() {
   }
 
   function inputsEditable(): boolean {
-    return store.catalog()?.customizable === true && store.customize();
+    return store.inputsEditable();
+  }
+
+  function probeState(): "probe" | "retry" | "disabled" {
+    return probeMode(selectedAdaptationRow()?.status ?? null, selectedRuntime() !== null);
+  }
+
+  function zeroCostProfileLocked(): boolean {
+    return currentMode() === "loopback" && selected()?.entry === "omp";
   }
 
   effect(() => {
@@ -1181,19 +1382,9 @@ export function App() {
     return () => store.dispose();
   });
 
-  function bucketNames(name: "detected" | "notInstalled" | "untrusted" | "probeFailed"): string[] {
-    const current = store.discovery();
-    if (!current) return [];
-    switch (name) {
-      case "detected":
-        return current.detected;
-      case "notInstalled":
-        return current.notInstalled;
-      case "untrusted":
-        return current.untrusted;
-      case "probeFailed":
-        return current.probeFailed;
-    }
+  function bucketRowSelected(spelling: string): boolean {
+    const current = selected();
+    return current !== null && current.handle === null && current.spelling === spelling;
   }
 
   function policyNote(): string {
@@ -1263,11 +1454,14 @@ export function App() {
                         store.sessionOpen() ||
                         store.opening() ||
                         (store.mode() === "real" && isFixtureEntry(item.entry)) ||
+                        (store.mode() === "loopback" &&
+                          item.entry !== "fixture-scripted" &&
+                          item.entry !== "omp") ||
                         item.entry === "fixture-latency-process"
                       }
                       style={[
                         styles.runtimeRow,
-                        store.selectedHandle() === item.handle && styles.runtimeRowSelected,
+                        selected()?.handle === item.handle && styles.runtimeRowSelected,
                       ]}
                       disabledStyle={styles.disabledStyle}
                     >
@@ -1291,53 +1485,77 @@ export function App() {
             </If>
           </Bucket>
 
-          <Bucket name="detected" count={bucketNames("detected").length}>
+          <Bucket name="detected" count={bucketRows(store.discovery(), "detected").length}>
             <If
-              when={bucketNames("detected").length > 0}
+              when={bucketRows(store.discovery(), "detected").length > 0}
               else={<EmptyBucket />}
             >
-              <Each of={bucketNames("detected")} key="index">
-                {(entry) => (
-                  <AdaptationEntryRow entry={entry()} adaptation={adaptationFor(store.discovery(), entry())} />
+              <Each of={bucketRows(store.discovery(), "detected")} key={(row) => row.spelling}>
+                {(row) => (
+                  <AdaptationEntryRow
+                    bucket="detected"
+                    row={row()}
+                    selected={bucketRowSelected(row().spelling)}
+                    disabled={store.sessionOpen() || store.opening()}
+                    onPress={() => store.selectInspection(row().spelling)}
+                  />
                 )}
               </Each>
             </If>
           </Bucket>
 
-          <Bucket name="notInstalled" count={bucketNames("notInstalled").length}>
+          <Bucket name="notInstalled" count={bucketRows(store.discovery(), "notInstalled").length}>
             <If
-              when={bucketNames("notInstalled").length > 0}
+              when={bucketRows(store.discovery(), "notInstalled").length > 0}
               else={<EmptyBucket />}
             >
-              <Each of={bucketNames("notInstalled")} key="index">
-                {(entry) => (
-                  <AdaptationEntryRow entry={entry()} adaptation={adaptationFor(store.discovery(), entry())} />
+              <Each of={bucketRows(store.discovery(), "notInstalled")} key={(row) => row.spelling}>
+                {(row) => (
+                  <AdaptationEntryRow
+                    bucket="notInstalled"
+                    row={row()}
+                    selected={bucketRowSelected(row().spelling)}
+                    disabled={store.sessionOpen() || store.opening()}
+                    onPress={() => store.selectInspection(row().spelling)}
+                  />
                 )}
               </Each>
             </If>
           </Bucket>
 
-          <Bucket name="untrusted" count={bucketNames("untrusted").length}>
+          <Bucket name="untrusted" count={bucketRows(store.discovery(), "untrusted").length}>
             <If
-              when={bucketNames("untrusted").length > 0}
+              when={bucketRows(store.discovery(), "untrusted").length > 0}
               else={<EmptyBucket />}
             >
-              <Each of={bucketNames("untrusted")} key="index">
-                {(entry) => (
-                  <AdaptationEntryRow entry={entry()} adaptation={adaptationFor(store.discovery(), entry())} />
+              <Each of={bucketRows(store.discovery(), "untrusted")} key={(row) => row.spelling}>
+                {(row) => (
+                  <AdaptationEntryRow
+                    bucket="untrusted"
+                    row={row()}
+                    selected={bucketRowSelected(row().spelling)}
+                    disabled={store.sessionOpen() || store.opening()}
+                    onPress={() => store.selectInspection(row().spelling)}
+                  />
                 )}
               </Each>
             </If>
           </Bucket>
 
-          <Bucket name="probeFailed" count={bucketNames("probeFailed").length}>
+          <Bucket name="probeFailed" count={bucketRows(store.discovery(), "probeFailed").length}>
             <If
-              when={bucketNames("probeFailed").length > 0}
+              when={bucketRows(store.discovery(), "probeFailed").length > 0}
               else={<EmptyBucket />}
             >
-              <Each of={bucketNames("probeFailed")} key="index">
-                {(entry) => (
-                  <AdaptationEntryRow entry={entry()} adaptation={adaptationFor(store.discovery(), entry())} />
+              <Each of={bucketRows(store.discovery(), "probeFailed")} key={(row) => row.spelling}>
+                {(row) => (
+                  <AdaptationEntryRow
+                    bucket="probeFailed"
+                    row={row()}
+                    selected={bucketRowSelected(row().spelling)}
+                    disabled={store.sessionOpen() || store.opening()}
+                    onPress={() => store.selectInspection(row().spelling)}
+                  />
                 )}
               </Each>
             </If>
@@ -1384,7 +1602,7 @@ export function App() {
             <Text style={styles.muted}>
               {currentMode() === "real"
                 ? "Real discovered runtimes only. PureReasoning needs consent; agentic uses the runtime's own policy."
-                : "Zero-cost: built-in fixture-scripted plus local 127.0.0.1 loopback SSE helper for real omp testing."}
+                : "Zero-cost: built-in fixture-scripted plus local omp pure_reasoning with the 127.0.0.1 loopback SSE helper."}
             </Text>
             <View style={styles.infoBox}>
               <Text style={styles.muted}>
@@ -1429,6 +1647,9 @@ export function App() {
               </Text>
             </View>
             <If when={currentMode() === "loopback"}>
+              <View testID="zero-cost-guard" style={styles.warningBox}>
+                <Text style={styles.warningText}>{ZERO_COST_GUARD_COPY}</Text>
+              </View>
               <Text testID="fixture-plan-note" style={styles.muted}>
                 fixture-scripted plans are installed by nsh test via app.fake("agents-hub", "script", [...]); nsh dev leaves the plan unset and shows an INTERNAL refusal. Use real omp + the loopback helper for interactive zero-cost turns.
               </Text>
@@ -1453,13 +1674,13 @@ export function App() {
                   label="Customize"
                   selected={store.customize()}
                   disabled={store.catalog()?.customizable !== true || store.sessionOpen() || store.opening()}
-                  onPress={() => store.customize.update((value) => !value)}
+                  onPress={() => store.toggleCustomize()}
                 />
                 <Button
                   testID="catalog-refresh"
                   onPress={() => void store.refreshCatalog()}
                   disabled={
-                    !selected() ||
+                    !selectedRuntime() ||
                     store.catalogLoading() ||
                     !selectedControls().session ||
                     store.sessionOpen() ||
@@ -1479,12 +1700,9 @@ export function App() {
                 <Text style={styles.label}>Provider</Text>
                 <Input
                   testID="consent-provider"
-                  value={store.consent().provider}
+                  value={store.effectiveConsent().provider}
                   readonly={!inputsEditable()}
-                  onChange={(event) => {
-                    if (!inputsEditable()) return;
-                    store.consent.update((current) => ({ ...current, provider: event.value }));
-                  }}
+                  onChange={(event) => store.editDestination("provider", event.value)}
                   placeholder="provider"
                   style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
                 />
@@ -1493,12 +1711,9 @@ export function App() {
                 <Text style={styles.label}>Model ID</Text>
                 <Input
                   testID="consent-modelId"
-                  value={store.consent().modelId}
+                  value={store.effectiveConsent().modelId}
                   readonly={!inputsEditable()}
-                  onChange={(event) => {
-                    if (!inputsEditable()) return;
-                    store.consent.update((current) => ({ ...current, modelId: event.value }));
-                  }}
+                  onChange={(event) => store.editDestination("modelId", event.value)}
                   placeholder="model-id"
                   style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
                 />
@@ -1509,13 +1724,10 @@ export function App() {
                 <Text style={styles.label}>API</Text>
                 <Input
                   testID="consent-api"
-                  value={store.consent().api}
+                  value={destinationDisplay(store.effectiveConsent().api, inputsEditable())}
                   readonly={!inputsEditable()}
-                  onChange={(event) => {
-                    if (!inputsEditable()) return;
-                    store.consent.update((current) => ({ ...current, api: event.value }));
-                  }}
-                  placeholder="openai-completions"
+                  onChange={(event) => store.editDestination("api", event.value)}
+                  placeholder={NOT_PROVIDED_DESTINATION}
                   style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
                 />
               </View>
@@ -1523,13 +1735,10 @@ export function App() {
                 <Text style={styles.label}>Base URL</Text>
                 <Input
                   testID="consent-baseUrl"
-                  value={store.consent().baseUrl}
+                  value={destinationDisplay(store.effectiveConsent().baseUrl, inputsEditable())}
                   readonly={!inputsEditable()}
-                  onChange={(event) => {
-                    if (!inputsEditable()) return;
-                    store.consent.update((current) => ({ ...current, baseUrl: event.value }));
-                  }}
-                  placeholder="http://127.0.0.1:43117/v1"
+                  onChange={(event) => store.editDestination("baseUrl", event.value)}
+                  placeholder={NOT_PROVIDED_DESTINATION}
                   style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
                 />
               </View>
@@ -1547,18 +1756,25 @@ export function App() {
                             {(model) => {
                               const entry = model();
                               const destination = catalogDestination(item.id, entry);
+                              const effective = store.effectiveConsent();
                               const selectedModel =
-                                store.consent().provider === destination.provider &&
-                                store.consent().modelId === destination.modelId &&
-                                store.consent().api === destination.api &&
-                                store.consent().baseUrl === destination.baseUrl;
+                                effective.provider === destination.provider &&
+                                effective.modelId === destination.modelId &&
+                                effective.api === destination.api &&
+                                effective.baseUrl === destination.baseUrl;
                               const detail = `${entry.modelId}${entry.api ? ` · ${entry.api}` : ""}${entry.baseUrl ? ` · ${entry.baseUrl}` : ""}`;
+                              const loopbackLocalOnly =
+                                currentMode() === "loopback" && selected()?.entry !== "fixture-scripted";
                               return (
                                 <ToggleButton
                                   testID={`catalog-model-${item.id}-${entry.modelId}`}
                                   label={detail}
                                   selected={selectedModel}
-                                  disabled={store.sessionOpen() || store.opening()}
+                                  disabled={
+                                    store.sessionOpen() ||
+                                    store.opening() ||
+                                    (loopbackLocalOnly && !isLoopbackUrl(destination.baseUrl))
+                                  }
                                   onPress={() => store.selectCatalogDestination(destination)}
                                 />
                               );
@@ -1576,8 +1792,13 @@ export function App() {
                   <If when={current().customizable}>
                     <Text style={styles.muted}>
                       {store.customize()
-                        ? "Customize enabled: editing the four destination fields above overrides the catalog entry."
+                        ? "Customize enabled: editing the four destination fields above overrides the catalog entry until Customize is turned off, the selection changes or Refresh runs."
                         : "Customizable catalog: toggle Customize to override Provider, Model ID, API and Base URL."}
+                    </Text>
+                  </If>
+                  <If when={currentMode() === "loopback" && selected()?.entry !== "fixture-scripted"}>
+                    <Text testID="loopback-catalog-note" style={styles.muted}>
+                      Zero-cost mode keeps local omp on the loopback destination; non-local catalog entries are disabled. Customize accepts only a 127.0.0.1/localhost URL.
                     </Text>
                   </If>
                 </View>
@@ -1616,9 +1837,11 @@ export function App() {
               <View>
                 <Text style={styles.sectionTitle}>Runtime Inspector</Text>
                 <If when={selected()} else={<Text style={styles.muted}>No runtime selected</Text>}>
-                  {(runtime) => (
+                  {(current) => (
                     <Text testID="selected-runtime" style={styles.body}>
-                      {`${runtime().entry} · ${handlePrefix(runtime().handle)}`}
+                      {current().handle
+                        ? `${current().entry} · ${handlePrefix(current().handle ?? "")}`
+                        : `${current().spelling} · inspection only (no runtime handle)`}
                     </Text>
                   )}
                 </If>
@@ -1626,12 +1849,17 @@ export function App() {
               <Button
                 testID="probe-button"
                 onPress={() => void store.runProbe()}
-                disabled={!selected() || store.probing() || !selectedControls().probe}
+                disabled={
+                  !selected() ||
+                  store.probing() ||
+                  store.discovering() ||
+                  probeState() === "disabled"
+                }
                 style={styles.primaryButton}
                 disabledStyle={styles.disabledStyle}
               >
                 <Text style={styles.primaryButtonText}>
-                  {store.probing() ? "Probing…" : "Probe"}
+                  {store.probing() ? "Probing…" : probeState() === "retry" ? "Retry Probe" : "Probe"}
                 </Text>
               </Button>
             </View>
@@ -1650,7 +1878,13 @@ export function App() {
             </If>
             <If
               when={store.capabilities()}
-              else={<Text style={styles.muted}>Select a runtime to inspect capabilities.</Text>}
+              else={
+                <Text style={styles.muted}>
+                  {selectedRuntime()
+                    ? "Select a runtime to inspect capabilities."
+                    : "Inspection only: no runtime handle; Probe, Open Session and the catalog follow the adaptation status."}
+                </Text>
+              }
             >
               {(caps) => <Pills specs={capabilityPills(caps())} />}
             </If>
@@ -1696,7 +1930,7 @@ export function App() {
                   testID="profile-agentic"
                   label="agentic"
                   selected={store.profile() === "agentic"}
-                  disabled={store.sessionOpen() || store.opening()}
+                  disabled={store.sessionOpen() || store.opening() || zeroCostProfileLocked()}
                   onPress={() => store.profile.set("agentic")}
                 />
                 <ToggleButton
@@ -1719,12 +1953,30 @@ export function App() {
                 </Text>
               </View>
             </If>
+            <If when={selectedRuntime() !== null && zeroCostBlock(currentMode(), selected()?.entry ?? null, store.profile(), store.effectiveConsent()) !== null}>
+              <View testID="zero-cost-session-note" style={styles.warningBox}>
+                <Text style={styles.warningText}>
+                  {zeroCostBlock(currentMode(), selected()?.entry ?? null, store.profile(), store.effectiveConsent())}
+                </Text>
+              </View>
+            </If>
 
             <View style={styles.row}>
               <Button
                 testID="open-session"
                 onPress={() => void store.openSession()}
-                disabled={!selected() || store.sessionOpen() || store.opening() || !selectedControls().session}
+                disabled={
+                  !selectedRuntime() ||
+                  store.sessionOpen() ||
+                  store.opening() ||
+                  !selectedControls().session ||
+                  zeroCostBlock(
+                    currentMode(),
+                    selected()?.entry ?? null,
+                    store.profile(),
+                    store.effectiveConsent(),
+                  ) !== null
+                }
                 style={styles.primaryButton}
                 disabledStyle={styles.disabledStyle}
               >
@@ -1783,7 +2035,16 @@ export function App() {
               <Button
                 testID="send-button"
                 onPress={() => void store.sendPrompt()}
-                disabled={!store.sessionOpen() || store.sending()}
+                disabled={
+                  !store.sessionOpen() ||
+                  store.sending() ||
+                  zeroCostBlock(
+                    currentMode(),
+                    store.sessionInfo()?.entry ?? selected()?.entry ?? null,
+                    store.sessionInfo()?.profile ?? store.profile(),
+                    store.effectiveConsent(),
+                  ) !== null
+                }
                 style={styles.primaryButton}
                 disabledStyle={styles.disabledStyle}
               >
