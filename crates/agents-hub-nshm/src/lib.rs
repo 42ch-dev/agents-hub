@@ -176,6 +176,16 @@ pub struct AdaptationView {
     pub reason: String,
 }
 
+/// One discovery spelling and its manifest entry.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct SpellingView {
+    /// Original discovery spelling.
+    pub spelling: String,
+    /// Manifest entry identifier.
+    pub entry: String,
+}
+
 fn classify(
     entry: &str,
     transport: Option<&Transport>,
@@ -261,6 +271,8 @@ pub struct DiscoveryView {
     pub detected: Vec<String>,
     /// One adaptation verdict per manifest entry, in manifest order.
     pub adaptations: Vec<AdaptationView>,
+    /// Discovery spellings in report order, mapped to manifest entries.
+    pub spellings: Vec<SpellingView>,
 }
 
 /// Negotiated handshake facts without host runtime details.
@@ -1544,6 +1556,16 @@ impl AgentsHub {
         };
         let report =
             Discovery::run(&manifest, &probe_env, &Supervisor::new(), &backend.registry).await;
+        let spellings: Vec<SpellingView> = report
+            .candidates
+            .iter()
+            .filter_map(|(spelling, _)| {
+                manifest.normalize(spelling).map(|entry| SpellingView {
+                    spelling: spelling.clone(),
+                    entry: entry.id.clone(),
+                })
+            })
+            .collect();
         let mut view = DiscoveryView {
             runtimes: Vec::new(),
             not_installed: Vec::new(),
@@ -1551,6 +1573,7 @@ impl AgentsHub {
             untrusted: Vec::new(),
             detected: Vec::new(),
             adaptations: Vec::new(),
+            spellings,
         };
         let verdicts = collapse_verdicts(&manifest, &report.candidates);
         let mut handles = std::collections::BTreeSet::new();
@@ -3245,11 +3268,19 @@ mod tests {
             untrusted: Vec::new(),
             detected: Vec::new(),
             adaptations,
+            spellings: vec![SpellingView {
+                spelling: "claude-code".to_owned(),
+                entry: "claude".to_owned(),
+            }],
         };
         let json = nsh_core::element::to_json(&view).expect("serialize discovery view");
         let encoded = serde_json::to_string(&json).expect("json text");
         let items = json["adaptations"].as_array().expect("adaptations array");
         assert_eq!(items.len(), manifest.entries.len() + 1);
+        assert_eq!(
+            json["spellings"],
+            json!([{ "spelling": "claude-code", "entry": "claude" }])
+        );
         for item in items {
             let object = item.as_object().expect("adaptation object");
             assert_eq!(object.len(), 3, "unexpected adaptation fields: {object:?}");
