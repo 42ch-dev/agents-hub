@@ -280,8 +280,7 @@ async fn run_tier1_with_env(
     let probe = match tokio::time::timeout(Duration::from_secs(15), driver.probe(&runtime, &registry)).await {
         Ok(Ok(report)) => report,
         Ok(Err(error)) => {
-            let clean_reclaim = probe_reclaim_clean(error.code);
-            let classified = classify_probe_refusal(error.code, clean_reclaim);
+            let classified = classify_probe_refusal(error.code);
             push(
                 checks,
                 "probe",
@@ -403,16 +402,13 @@ async fn run_tier1_with_env(
     Ok(status)
 }
 
-fn probe_reclaim_clean(code: Refusal) -> bool {
-    // Driver probes reclaim their tree before returning; an unclean reclaim is
-    // surfaced as a reclaim refusal, so other refusals carry a clean reclaim.
-    !matches!(code, Refusal::DescendantsAlive | Refusal::ReclaimUnverified)
-}
-
-fn classify_probe_refusal(code: Refusal, clean_reclaim: bool) -> RealStatus {
+// Driver probes reclaim their process tree before returning and rewrite an
+// unclean reclaim to a reclaim refusal, so ProbeFailed/CapabilityUnproven
+// implies an observed clean reclaim under that upheld driver contract.
+fn classify_probe_refusal(code: Refusal) -> RealStatus {
     match code {
-        Refusal::ProbeFailed | Refusal::CapabilityUnproven if clean_reclaim => RealStatus::VendorAuthLocked,
-        Refusal::ProbeFailed | Refusal::CapabilityUnproven => RealStatus::Unverified,
+        Refusal::ProbeFailed | Refusal::CapabilityUnproven => RealStatus::VendorAuthLocked,
+        Refusal::DescendantsAlive | Refusal::ReclaimUnverified => RealStatus::Unverified,
         _ => RealStatus::Fail,
     }
 }
@@ -664,24 +660,14 @@ mod tests {
     }
 
     #[test]
-    fn vendor_auth_classification_requires_refusal_and_clean_reclaim() {
-        assert_eq!(classify_probe_refusal(Refusal::ProbeFailed, false), RealStatus::Unverified);
-        assert_eq!(classify_probe_refusal(Refusal::ProbeFailed, true), RealStatus::VendorAuthLocked);
-        assert_eq!(classify_probe_refusal(Refusal::ProtocolError, true), RealStatus::Fail);
-        assert!(probe_reclaim_clean(Refusal::ProbeFailed));
-        assert_eq!(
-            classify_probe_refusal(
-                Refusal::ProbeFailed,
-                probe_reclaim_clean(Refusal::ProbeFailed)
-            ),
-            RealStatus::VendorAuthLocked
-        );
+    fn vendor_auth_classification_follows_driver_probe_contract() {
+        assert_eq!(classify_probe_refusal(Refusal::ProbeFailed), RealStatus::VendorAuthLocked);
+        assert_eq!(classify_probe_refusal(Refusal::CapabilityUnproven), RealStatus::VendorAuthLocked);
+        assert_eq!(classify_probe_refusal(Refusal::ProtocolError), RealStatus::Fail);
         for code in [Refusal::DescendantsAlive, Refusal::ReclaimUnverified] {
-            assert!(!probe_reclaim_clean(code));
-            assert_eq!(
-                classify_probe_refusal(code, probe_reclaim_clean(code)),
-                RealStatus::Fail
-            );
+            assert_eq!(classify_probe_refusal(code), RealStatus::Unverified);
+            assert_ne!(classify_probe_refusal(code), RealStatus::VendorAuthLocked);
+            assert!(classify_probe_refusal(code).is_failure());
         }
     }
 

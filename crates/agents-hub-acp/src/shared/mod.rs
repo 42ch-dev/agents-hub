@@ -108,7 +108,13 @@ impl Deadlines {
         if timed_out {
             message.push_str("; reclaim not verified");
         }
-        primary.code = Refusal::ReclaimUnverified;
+        primary.code = if timed_out {
+            Refusal::Timeout
+        } else if matches!(proof.tree_exit, TreeExit::Alive { .. }) {
+            Refusal::DescendantsAlive
+        } else {
+            Refusal::ReclaimUnverified
+        };
         primary.message = message;
         primary
     }
@@ -963,7 +969,9 @@ impl Session for AcpSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agents_hub_core::supervise::{Cleanup, TreeExit};
+    use agents_hub_core::supervise::{
+        AbortObservation, Cleanup, LeaderExit, ReclaimReason, TreeExit,
+    };
 
     #[test]
     fn handshake_latency_excludes_pre_connect_spawn_window() {
@@ -997,9 +1005,6 @@ mod tests {
 
     #[test]
     fn unclean_reclaim_proof_is_structured_reclaim_unverified() {
-        use agents_hub_core::supervise::{
-            AbortObservation, LeaderExit, ReclaimProof, ReclaimReason,
-        };
         let proof = ReclaimProof {
             pgid: None,
             reason: ReclaimReason::Shutdown,
@@ -1026,7 +1031,7 @@ mod tests {
             .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
             .expect("past instant");
         let refusal = expired.cleanup_error(refused(Refusal::Timeout, "handshake timed out"), &proof);
-        assert_eq!(refusal.code, Refusal::ReclaimUnverified);
+        assert_eq!(refusal.code, Refusal::Timeout);
         assert!(
             refusal.message.contains("TIMEOUT:shutdown")
                 && refusal.message.contains("reclaim not verified"),
@@ -1075,6 +1080,118 @@ mod tests {
         assert!(
             !refusal.message.contains("reclaim not verified"),
             "cleanup proof was lost: {}",
+            refusal.message
+        );
+    }
+
+    #[test]
+    fn unclean_probe_reclaim_maps_surviving_tree_to_descendants_alive() {
+        let deadlines = Deadlines::new();
+        let proof = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Alive { survivors: vec![] },
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: true,
+            },
+        };
+        let refusal = deadlines.cleanup_error(
+            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully"),
+            &proof,
+        );
+        assert_eq!(refusal.code, Refusal::DescendantsAlive);
+        assert_ne!(refusal.code, Refusal::ProbeFailed);
+        assert!(
+            refusal.message.contains("ACP process exited unsuccessfully"),
+            "primary message lost: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("reclaim=DescendantsAlive"),
+            "reclaim class lost: {}",
+            refusal.message
+        );
+    }
+
+    #[test]
+    fn non_surviving_unclean_reclaim_maps_to_reclaim_unverified() {
+        let deadlines = Deadlines::new();
+        let proof = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "cleanup could not be proven".to_owned(),
+            },
+        };
+        let refusal = deadlines.cleanup_error(
+            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully"),
+            &proof,
+        );
+        assert_eq!(refusal.code, Refusal::ReclaimUnverified);
+        assert_ne!(refusal.code, Refusal::ProbeFailed);
+        assert!(
+            refusal.message.contains("reclaim=Unverified"),
+            "reclaim class lost: {}",
+            refusal.message
+        );
+    }
+
+    #[test]
+    fn clean_probe_reclaim_preserves_primary_refusal_code() {
+        let deadlines = Deadlines::new();
+        let proof = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::Exited,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        };
+        let refusal = deadlines.cleanup_error(
+            refused(Refusal::CapabilityUnproven, "capability not proven"),
+            &proof,
+        );
+        assert_eq!(refusal.code, Refusal::CapabilityUnproven);
+        assert_eq!(refusal.message, "capability not proven");
+    }
+
+    #[test]
+    fn timed_out_unclean_reclaim_keeps_timeout_rewrite() {
+        let now = Instant::now();
+        let mut deadlines = Deadlines::new();
+        deadlines.started = now
+            .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
+            .expect("past instant");
+        let proof = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "reclaim deadline elapsed".to_owned(),
+            },
+        };
+        let refusal = deadlines.cleanup_error(
+            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully"),
+            &proof,
+        );
+        assert_eq!(refusal.code, Refusal::Timeout);
+        assert!(
+            refusal.message.contains("TIMEOUT:shutdown"),
+            "unexpected message: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("reclaim not verified"),
+            "unclean proof was lost: {}",
             refusal.message
         );
     }
