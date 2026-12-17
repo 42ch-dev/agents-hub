@@ -872,7 +872,7 @@ async fn direct_probe_observed_in(
     } else if let agents_hub::supervise::LeaderState::Exited(status) = tree.leader() {
         if !status.success() {
             "PROBE_FAILED:nonzero-exit".to_owned()
-        } else if observed_eof {
+        } else if observed_eof || result.classification.is_empty() {
             format!("PROTOCOL_ERROR:clean-eof:{stage}")
         } else {
             result.classification.clone()
