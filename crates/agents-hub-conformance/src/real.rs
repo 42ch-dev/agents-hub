@@ -637,4 +637,3 @@ mod tests {
         assert_eq!(downgrade_for_unclean_reclaim(RealStatus::VendorAuthLocked, Some(&clean)), RealStatus::VendorAuthLocked);
     }
 }
-
