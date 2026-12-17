@@ -6,3 +6,5 @@ pub(crate) mod claude;
 pub(crate) mod dsh;
 #[cfg(feature = "omp-rpc")]
 pub(crate) mod omp_rpc;
+#[cfg(feature = "pi-rpc")]
+pub(crate) mod pi_rpc;

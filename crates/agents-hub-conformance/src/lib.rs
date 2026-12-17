@@ -371,6 +371,9 @@ fn fixture_binary_path() -> Result<PathBuf, ()> {
 }
 
 fn prepare(config: ConformanceConfig) -> Prepared {
+    if config.driver == DriverId::PiRpc {
+        return Prepared::Invalid("driver_fixture_mismatch");
+    }
     match config.fixture {
         FixtureKind::Acp => {
             if config.driver != DriverId::Acp {

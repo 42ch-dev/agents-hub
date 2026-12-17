@@ -1,0 +1,322 @@
+//! Deterministic fixture for the supervised Pi-compatible JSONL RPC driver.
+//!
+//! Scenario selection is read from `fixture-scenario` in the working directory.
+//! The fixture never reads credentials or contacts a provider.
+
+#![cfg(feature = "fixture")]
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::process::{Child, Command, Stdio};
+
+use serde_json::{Value, json};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let cwd = std::env::current_dir().expect("fixture cwd");
+    let scenario = fs::read_to_string(cwd.join("fixture-scenario"))
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_else(|_| "positive".to_owned());
+    let _ = fs::write(cwd.join("fixture-args.json"), json!(args).to_string());
+    let mut env = serde_json::Map::new();
+    for (key, value) in std::env::vars_os() {
+        env.insert(
+            key.to_string_lossy().into_owned(),
+            Value::String(value.to_string_lossy().into_owned()),
+        );
+    }
+    let _ = fs::write(cwd.join("fixture-env.json"), Value::Object(env).to_string());
+
+    let mut pids = vec![std::process::id()];
+    let child: Option<Child> = if matches!(scenario.as_str(), "cancel" | "child") {
+        Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    } else {
+        None
+    };
+    if let Some(child) = child.as_ref() {
+        pids.push(child.id());
+    }
+    let _ = fs::write(
+        cwd.join("fixture-pids"),
+        pids.iter().map(u32::to_string).collect::<Vec<_>>().join("\n"),
+    );
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    if scenario == "malformed-handshake" {
+        let _ = out.write_all(b"not-json\n");
+        let _ = out.flush();
+    }
+    if scenario == "oversized-line" {
+        let padding = "a".repeat(1024 * 1024 + 16);
+        let line = json!({"type": "pad", "data": padding}).to_string();
+        let _ = out.write_all(line.as_bytes());
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
+    }
+    if scenario == "closed-handshake" {
+        let _ = out.flush();
+        close_stdout();
+        hang();
+    }
+
+    let stdin = io::stdin();
+    let mut cancel_mode = false;
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(object) = parsed.as_object() else {
+            continue;
+        };
+        let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = object.get("id").cloned().unwrap_or(Value::Null);
+        match kind {
+            "get_state" => match scenario.as_str() {
+                "malformed-handshake" | "oversized-line" | "hang-handshake" => {}
+                "wrong-id" => send_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": "wrong",
+                        "command": "get_state",
+                        "success": true,
+                        "data": {}
+                    }),
+                ),
+                "success-false" => send_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "get_state",
+                        "success": false,
+                        "error": "refused"
+                    }),
+                ),
+                "state-missing" => send_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "get_state",
+                        "success": true
+                    }),
+                ),
+                _ => send_line(
+                    &mut out,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "command": "get_state",
+                        "success": true,
+                        "data": {"sessionId": "fixture", "isStreaming": false}
+                    }),
+                ),
+            },
+            "prompt" => {
+                let message = object.get("message").and_then(Value::as_str).unwrap_or("");
+                append_line(
+                    &cwd.join("fixture-prompts.log"),
+                    &json!({"message": message}).to_string(),
+                );
+                match scenario.as_str() {
+                    "prompt-refused" => send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "prompt",
+                            "success": false,
+                            "error": "refused"
+                        }),
+                    ),
+                    "wrong-prompt-id" => send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": "wrong",
+                            "command": "prompt",
+                            "success": true,
+                            "data": {"disposition": "started"}
+                        }),
+                    ),
+                    "missing-settled" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                        );
+                        let _ = out.flush();
+                        close_stdout();
+                        hang();
+                    }
+                    "malformed-event" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {"type": "text_delta"}
+                            }),
+                        );
+                    }
+                    "handled" => send_line(
+                        &mut out,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "command": "prompt",
+                            "success": true,
+                            "data": {"disposition": "handled"}
+                        }),
+                    ),
+                    "cancel" => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {
+                                    "type": "text_delta",
+                                    "contentIndex": 0,
+                                    "delta": "cancel-ready"
+                                }
+                            }),
+                        );
+                        cancel_mode = true;
+                    }
+                    _ => {
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "command": "prompt",
+                                "success": true,
+                                "data": {"disposition": "started"}
+                            }),
+                        );
+                        send_line(&mut out, &json!({"type": "agent_start"}));
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "Hello "}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 1, "delta": "think"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({
+                                "type": "message_update",
+                                "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "world"}
+                            }),
+                        );
+                        send_line(
+                            &mut out,
+                            &json!({"type": "agent_end", "messages": [], "willRetry": false}),
+                        );
+                        send_line(&mut out, &json!({"type": "agent_settled", "aborted": false}));
+                    }
+                }
+            }
+            "abort" => {
+                send_line(
+                    &mut out,
+                    &json!({"type": "response", "id": id, "command": "abort", "success": true}),
+                );
+                if cancel_mode {
+                    cancel_mode = false;
+                    send_line(&mut out, &json!({"type": "agent_settled", "aborted": true}));
+                }
+            }
+            _ => send_line(
+                &mut out,
+                &json!({
+                    "type": "response",
+                    "id": id,
+                    "command": kind,
+                    "success": false,
+                    "error": "unknown command"
+                }),
+            ),
+        }
+    }
+    let _ = fs::write(cwd.join("fixture-eof"), "eof\n");
+    let _ = out.flush();
+    close_stdout();
+    let _ = child;
+    hang();
+}
+
+fn close_stdout() {
+    unsafe extern "C" {
+        fn close(fd: i32) -> i32;
+    }
+    unsafe {
+        close(1);
+    }
+}
+
+fn hang() -> ! {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+fn send_line(out: &mut impl Write, value: &Value) {
+    let _ = out.write_all(value.to_string().as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
+fn append_line(path: &std::path::Path, line: &str) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.write_all(b"\n");
+    }
+}

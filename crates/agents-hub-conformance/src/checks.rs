@@ -131,6 +131,7 @@ fn driver_name(driver: DriverId) -> &'static str {
         DriverId::Claude => "claude",
         DriverId::Dsh => "dsh",
         DriverId::OmpRpc => "omp_rpc",
+        DriverId::PiRpc => "pi_rpc",
     }
 }
 

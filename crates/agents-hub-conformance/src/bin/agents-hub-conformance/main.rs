@@ -132,6 +132,7 @@ fn parse_driver(value: &str) -> DriverId {
         "codex" => DriverId::Codex,
         "dsh" => DriverId::Dsh,
         "omp-rpc" | "omp_rpc" | "omprpc" => DriverId::OmpRpc,
+        "pi-rpc" | "pi_rpc" | "pirpc" => DriverId::PiRpc,
         other => {
             eprintln!("unknown driver: {other}");
             std::process::exit(2);
@@ -155,7 +156,7 @@ fn parse_args(args: &[String]) -> ConformanceConfig {
         match flag {
             "--help" | "-h" => {
                 println!(
-                    "usage: agents-hub-conformance [--fixture acp|codex|claude|dsh|omp-rpc] [--driver acp|codex|dsh|omp-rpc] [--stream-frames N] [--deadline-ms N]"
+                    "usage: agents-hub-conformance [--fixture acp|codex|claude|dsh|omp-rpc] [--driver acp|codex|dsh|omp-rpc|pi-rpc] [--stream-frames N] [--deadline-ms N]"
                 );
                 std::process::exit(0);
             }

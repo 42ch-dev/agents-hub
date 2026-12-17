@@ -261,6 +261,22 @@ fn builtin_executable_anchors_match_pinned_recipes() {
             "acp",
             &["--mode", "acp", "--no-session"][..],
         ),
+        (
+            "pi",
+            "pi",
+            &[][..],
+            "rpc",
+            "pi-rpc",
+            &["--mode", "rpc", "--no-session"][..],
+        ),
+        (
+            "pig",
+            "pig",
+            &[][..],
+            "rpc",
+            "pi-rpc",
+            &["--mode", "rpc", "--no-session"][..],
+        ),
     ];
     let mut canonical = std::collections::BTreeSet::new();
     let mut aliases = std::collections::BTreeSet::<String>::new();
@@ -341,6 +357,10 @@ fn expected_transport(kind: &str, recipe: &str, args: &[&str]) -> Transport {
             args,
         },
         ("rpc", "omp-rpc") => Transport::Rpc {
+            protocol: recipe.to_owned(),
+            args,
+        },
+        ("rpc", "pi-rpc") => Transport::Rpc {
             protocol: recipe.to_owned(),
             args,
         },
