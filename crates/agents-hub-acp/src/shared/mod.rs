@@ -110,6 +110,8 @@ impl Deadlines {
         }
         primary.code = if timed_out {
             Refusal::Timeout
+        } else if matches!(proof.tree_exit, TreeExit::Alive { .. }) {
+            Refusal::DescendantsAlive
         } else {
             Refusal::ReclaimUnverified
         };
@@ -1046,7 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn unclean_probe_reclaim_replaces_probe_refusal_with_reclaim_unverified() {
+    fn unclean_probe_reclaim_maps_surviving_tree_to_descendants_alive() {
         let deadlines = Deadlines::new();
         let proof = ReclaimProof {
             pgid: Some(42),
@@ -1062,7 +1064,7 @@ mod tests {
             refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully"),
             &proof,
         );
-        assert_eq!(refusal.code, Refusal::ReclaimUnverified);
+        assert_eq!(refusal.code, Refusal::DescendantsAlive);
         assert_ne!(refusal.code, Refusal::ProbeFailed);
         assert!(
             refusal.message.contains("ACP process exited unsuccessfully"),
@@ -1071,6 +1073,32 @@ mod tests {
         );
         assert!(
             refusal.message.contains("reclaim=DescendantsAlive"),
+            "reclaim class lost: {}",
+            refusal.message
+        );
+    }
+
+    #[test]
+    fn non_surviving_unclean_reclaim_maps_to_reclaim_unverified() {
+        let deadlines = Deadlines::new();
+        let proof = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "cleanup could not be proven".to_owned(),
+            },
+        };
+        let refusal = deadlines.cleanup_error(
+            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully"),
+            &proof,
+        );
+        assert_eq!(refusal.code, Refusal::ReclaimUnverified);
+        assert_ne!(refusal.code, Refusal::ProbeFailed);
+        assert!(
+            refusal.message.contains("reclaim=Unverified"),
             "reclaim class lost: {}",
             refusal.message
         );
