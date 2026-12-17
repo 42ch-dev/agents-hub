@@ -65,7 +65,7 @@ impl Backend {
         let drivers = self.drivers.lock().expect("driver registry poisoned");
         drivers
             .iter()
-            .find(|(candidate, _)| candidate == transport)
+            .find(|(candidate, _)| same_transport(candidate, transport))
             .map(|(_, driver)| driver.clone())
             .ok_or(Refusal::Unsupported.into())
     }
@@ -102,6 +102,16 @@ impl Backend {
     }
 }
 
+/// Compares driver identity: the variant plus `sdk` / `protocol`; launch `args` are not identity.
+fn same_transport(a: &Transport, b: &Transport) -> bool {
+    match (a, b) {
+        (Transport::Acp { .. }, Transport::Acp { .. }) => true,
+        (Transport::NativeSdk { sdk: x, .. }, Transport::NativeSdk { sdk: y, .. }) => x == y,
+        (Transport::Rpc { protocol: x, .. }, Transport::Rpc { protocol: y, .. }) => x == y,
+        _ => false,
+    }
+}
+
 static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLock::new(|| {
     let backend = Backend::new();
     #[cfg(feature = "acp")]
@@ -114,6 +124,8 @@ static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLoc
     backend.add_driver(Arc::new(agents_hub_native::DshDriver::default()));
     #[cfg(feature = "omp-rpc")]
     backend.add_driver(Arc::new(agents_hub_native::OmpRpcDriver::new()));
+    #[cfg(feature = "pi-rpc")]
+    backend.add_driver(Arc::new(agents_hub_native::PiRpcDriver::default()));
     #[cfg(feature = "fixture")]
     backend.add_driver(Arc::new(fixture::ScriptedDriver));
     Mutex::new(Some(backend))
@@ -147,6 +159,83 @@ fn nshm_capabilities(mut capabilities: Capabilities, scripted: bool) -> Capabili
     capabilities
 }
 
+const MODEL_SERVER_ENTRIES: &[&str] = &["ollama"];
+// shortcut: local entry lists because the manifest has no kind field; upgrade to a manifest field when a third kind appears.
+const DETECTION_ONLY_ENTRIES: &[&str] = &["crush", "dsh-tui"];
+
+/// Adaptation facts for one manifest entry; no host details.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct AdaptationView {
+    /// Manifest entry identifier.
+    pub entry: String,
+    /// Adaptation status literal.
+    pub status: String,
+    /// Stable machine-readable reason key.
+    pub reason: String,
+}
+
+fn classify(
+    entry: &str,
+    transport: Option<&Transport>,
+    discovered: &Discovered,
+    backend: &Backend,
+) -> AdaptationView {
+    let view = |status: &str, reason: &str| AdaptationView {
+        entry: entry.to_owned(),
+        status: status.to_owned(),
+        reason: reason.to_owned(),
+    };
+    if matches!(discovered, Discovered::ProbeFailed(_)) {
+        return view("probe_failed", "discovery_probe_failed");
+    }
+    if matches!(discovered, Discovered::UntrustedFile(_)) {
+        return view("probe_failed", "untrusted_file");
+    }
+    let Some(transport) = transport else {
+        if MODEL_SERVER_ENTRIES.contains(&entry) {
+            return view("model_server", "model_server");
+        }
+        if DETECTION_ONLY_ENTRIES.contains(&entry) {
+            return view("detection_only", "no_headless_transport");
+        }
+        return view("unadapted", "no_headless_transport");
+    };
+    let Ok(driver) = backend.driver(transport) else {
+        return view("unadapted", "driver_not_registered");
+    };
+    if matches!(discovered, Discovered::NotInstalled) {
+        return view("unadapted", "not_installed");
+    }
+    let scripted = scripted_transport(transport);
+    if nshm_capabilities(driver.declared(), scripted).permission_policy {
+        view("ready", "none")
+    } else {
+        view("partial", "js_permission_callbacks_unsupported")
+    }
+}
+/// Collapses per-spelling discovery verdicts into one verdict per manifest entry.
+/// A verified alias outranks any non-verified verdict for the same entry.
+fn collapse_verdicts(
+    manifest: &agents_hub_core::manifest::Manifest,
+    candidates: &[(String, Discovered)],
+) -> BTreeMap<String, Discovered> {
+    let mut verdicts: BTreeMap<String, Discovered> = BTreeMap::new();
+    for (command, discovered) in candidates {
+        if let Some(entry) = manifest.normalize(command) {
+            verdicts
+                .entry(entry.id.clone())
+                .and_modify(|current| {
+                    if matches!(discovered, Discovered::Verified(_)) {
+                        *current = discovered.clone();
+                    }
+                })
+                .or_insert_with(|| discovered.clone());
+        }
+    }
+    verdicts
+}
+
 /// Options accepted by the asynchronous factory.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
@@ -169,6 +258,8 @@ pub struct DiscoveryView {
     pub untrusted: Vec<String>,
     /// Command or alias spellings detected without a verified transport.
     pub detected: Vec<String>,
+    /// One adaptation verdict per manifest entry, in manifest order.
+    pub adaptations: Vec<AdaptationView>,
 }
 
 /// Negotiated handshake facts without host runtime details.
@@ -1143,7 +1234,9 @@ impl AgentsHub {
             probe_failed: Vec::new(),
             untrusted: Vec::new(),
             detected: Vec::new(),
+            adaptations: Vec::new(),
         };
+        let verdicts = collapse_verdicts(&manifest, &report.candidates);
         let mut handles = std::collections::BTreeSet::new();
         for (command, discovered) in report.candidates {
             match discovered {
@@ -1170,6 +1263,18 @@ impl AgentsHub {
                 Discovered::Detected => view.detected.push(command),
             }
         }
+        for entry in &manifest.entries {
+            let discovered = verdicts
+                .get(&entry.id)
+                .cloned()
+                .unwrap_or(Discovered::NotInstalled);
+            view.adaptations.push(classify(
+                &entry.id,
+                entry.transport.as_ref(),
+                &discovered,
+                &backend,
+            ));
+        }
         #[cfg(feature = "fixture")]
         {
             let executable = std::env::current_exe()
@@ -1188,19 +1293,32 @@ impl AgentsHub {
             .map_err(refusal_to_js_error)?;
             let handle = backend.registry.issue(verified);
             let token = handle.as_str().to_owned();
-            backend.register(token.clone(), transport);
+            backend.register(token.clone(), transport.clone());
             view.runtimes.push(RuntimeView {
                 handle: token,
                 entry: "fixture-scripted".to_owned(),
             });
+            view.adaptations.push(classify(
+                "fixture-scripted",
+                Some(&transport),
+                &Discovered::Verified(handle),
+                &backend,
+            ));
             if let Some(verified) = fixture_process::optional_fixture(&executable) {
                 let handle = backend.registry.issue(verified);
                 let token = handle.as_str().to_owned();
-                backend.register(token.clone(), fixture_process::fixture_transport());
+                let transport = fixture_process::fixture_transport();
+                backend.register(token.clone(), transport.clone());
                 view.runtimes.push(RuntimeView {
                     handle: token,
                     entry: "fixture-latency-process".to_owned(),
                 });
+                view.adaptations.push(classify(
+                    "fixture-latency-process",
+                    Some(&transport),
+                    &Discovered::Verified(handle),
+                    &backend,
+                ));
             }
         }
         Ok(view)
@@ -2199,15 +2317,63 @@ mod tests {
             .await;
     }
 
-    #[cfg(feature = "claude")]
+    fn manifest_transport(id: &str) -> Transport {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.transport.clone())
+            .unwrap_or_else(|| panic!("{id} manifest transport"))
+    }
+
+    fn native_sdk_with_args(transport: &Transport, args: Vec<String>) -> Transport {
+        let Transport::NativeSdk { sdk, .. } = transport.clone() else {
+            panic!("expected native sdk transport, got {transport:?}");
+        };
+        Transport::NativeSdk { sdk, args }
+    }
+
+    #[cfg(feature = "codex")]
     #[test]
-    fn claude_feature_registers_claude_driver() {
-        let driver = agents_hub_native::ClaudeDriver;
+    fn codex_manifest_transport_resolves_to_codex_driver() {
+        let transport = manifest_transport("codex");
         let backend = backend().expect("backend");
         assert_eq!(
             backend
-                .driver(&driver.transport())
-                .expect("claude driver")
+                .driver(&transport)
+                .expect("registered codex driver")
+                .id(),
+            DriverId::Codex
+        );
+        let variant =
+            native_sdk_with_args(&transport, vec!["--model".to_owned(), "gpt-5".to_owned()]);
+        assert_eq!(
+            backend
+                .driver(&variant)
+                .expect("codex driver with different args")
+                .id(),
+            DriverId::Codex
+        );
+    }
+
+    #[cfg(feature = "claude")]
+    #[test]
+    fn claude_manifest_transport_resolves_to_claude_driver() {
+        let transport = manifest_transport("claude");
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend
+                .driver(&transport)
+                .expect("registered claude driver")
+                .id(),
+            DriverId::Claude
+        );
+        let variant = native_sdk_with_args(&transport, vec!["--different".to_owned()]);
+        assert_eq!(
+            backend
+                .driver(&variant)
+                .expect("claude driver with different args")
                 .id(),
             DriverId::Claude
         );
@@ -2215,13 +2381,22 @@ mod tests {
 
     #[cfg(feature = "dsh")]
     #[test]
-    fn dsh_feature_registers_dsh_driver() {
-        let driver = agents_hub_native::DshDriver::default();
+    fn dsh_manifest_transport_resolves_to_dsh_driver() {
+        let transport = manifest_transport("dsh");
         let backend = backend().expect("backend");
         assert_eq!(
             backend
-                .driver(&driver.transport())
-                .expect("dsh driver")
+                .driver(&transport)
+                .expect("registered dsh driver")
+                .id(),
+            DriverId::Dsh
+        );
+        let variant =
+            native_sdk_with_args(&transport, vec!["--profile".to_owned(), "sdk".to_owned()]);
+        assert_eq!(
+            backend
+                .driver(&variant)
+                .expect("dsh driver with different args")
                 .id(),
             DriverId::Dsh
         );
@@ -2263,13 +2438,156 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(feature = "claude", feature = "dsh", feature = "omp-rpc")))]
+    #[test]
+    fn same_transport_matches_variant_and_identity_ignoring_args() {
+        use agents_hub_core::Sdk;
+        let acp = Transport::Acp {
+            args: vec!["acp".to_owned()],
+        };
+        let native = Transport::NativeSdk {
+            sdk: Sdk::Dsh,
+            args: vec!["--profile".to_owned(), "sdk".to_owned()],
+        };
+        let rpc = Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: vec!["--mode".to_owned(), "rpc".to_owned()],
+        };
+
+        // 9-pair matrix: matching variants compare identity, cross-variant pairs never match.
+        assert!(same_transport(&acp, &acp));
+        assert!(!same_transport(&acp, &native));
+        assert!(!same_transport(&acp, &rpc));
+        assert!(!same_transport(&native, &acp));
+        assert!(same_transport(&native, &native));
+        assert!(!same_transport(&native, &rpc));
+        assert!(!same_transport(&rpc, &acp));
+        assert!(!same_transport(&rpc, &native));
+        assert!(same_transport(&rpc, &rpc));
+
+        // Launch args are not identity.
+        assert!(same_transport(
+            &acp,
+            &Transport::Acp { args: Vec::new() }
+        ));
+        assert!(same_transport(
+            &native,
+            &Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            }
+        ));
+        assert!(same_transport(
+            &rpc,
+            &Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            }
+        ));
+
+        // Identity fields still distinguish drivers within one variant.
+        assert!(!same_transport(
+            &native,
+            &Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: vec!["--profile".to_owned(), "sdk".to_owned()],
+            }
+        ));
+        assert!(!same_transport(
+            &rpc,
+            &Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: vec!["--mode".to_owned(), "rpc".to_owned()],
+            }
+        ));
+    }
+
+    #[cfg(feature = "acp")]
+    #[test]
+    fn every_acp_manifest_entry_resolves_to_acp_driver() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let acp_entries: Vec<_> = manifest
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.transport, Some(Transport::Acp { .. })))
+            .collect();
+        assert!(!acp_entries.is_empty(), "manifest has no ACP entries");
+        let backend = backend().expect("backend");
+        let mut resolved = 0;
+        for entry in &acp_entries {
+            let transport = entry.transport.as_ref().expect("acp transport");
+            assert_eq!(
+                backend
+                    .driver(transport)
+                    .unwrap_or_else(|error| panic!("{} is unsupported: {error}", entry.id))
+                    .id(),
+                DriverId::Acp,
+                "entry {}",
+                entry.id
+            );
+            resolved += 1;
+        }
+        assert_eq!(resolved, acp_entries.len());
+    }
+
+    #[cfg(feature = "pi-rpc")]
+    #[test]
+    fn pi_manifest_transport_resolves_to_pi_rpc_driver() {
+        let transport = manifest_transport("pi");
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend
+                .driver(&transport)
+                .expect("registered pi rpc driver")
+                .id(),
+            DriverId::PiRpc
+        );
+        assert_eq!(
+            backend
+                .driver(&Transport::Rpc {
+                    protocol: "pi-rpc".to_owned(),
+                    args: Vec::new(),
+                })
+                .expect("pi rpc driver with different args")
+                .id(),
+            DriverId::PiRpc
+        );
+    }
+
+    #[cfg(not(feature = "pi-rpc"))]
+    #[test]
+    fn pi_manifest_transport_is_unsupported_without_pi_rpc_feature() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "pi")
+            .expect("pi manifest entry");
+        let transport = entry.transport.clone().expect("pi transport");
+        let backend = backend().expect("backend");
+        let error = backend
+            .driver(&transport)
+            .err()
+            .expect("pi-rpc must be unsupported with the feature off");
+        assert_eq!(error.code, Refusal::Unsupported);
+    }
+
+    #[cfg(not(any(
+        feature = "claude",
+        feature = "codex",
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "pi-rpc"
+    )))]
     #[test]
     fn native_drivers_are_absent_without_their_features() {
         let backend = backend().expect("backend");
         for transport in [
             Transport::NativeSdk {
                 sdk: agents_hub_core::Sdk::Claude,
+                args: Vec::new(),
+            },
+            Transport::NativeSdk {
+                sdk: agents_hub_core::Sdk::Codex,
                 args: Vec::new(),
             },
             Transport::NativeSdk {
@@ -2280,12 +2598,317 @@ mod tests {
                 protocol: "omp-rpc".to_owned(),
                 args: Vec::new(),
             },
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
         ] {
             assert!(
                 backend.driver(&transport).is_err(),
                 "unexpected driver: {transport:?}"
             );
         }
+    }
+
+    fn classify_backend(manifest: &agents_hub_core::manifest::Manifest) -> Backend {
+        let backend = Backend::new();
+        let state = Arc::new(BoundaryState {
+            opened: AtomicUsize::new(0),
+            policy_denied: AtomicBool::new(false),
+            closes: AtomicUsize::new(0),
+        });
+        let add = |transport: Transport| {
+            backend.add_driver(Arc::new(BoundaryDriver {
+                transport,
+                state: state.clone(),
+            }));
+        };
+        for entry in &manifest.entries {
+            if let Some(transport) = &entry.transport {
+                if backend.driver(transport).is_err() {
+                    add(transport.clone());
+                }
+            }
+        }
+        add(Transport::Rpc {
+            protocol: "agents-hub-fixture".to_owned(),
+            args: Vec::new(),
+        });
+        backend
+    }
+
+    #[test]
+    fn classify_precedence_covers_nine_rows() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let entry = |id: &str| {
+            manifest
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .unwrap_or_else(|| panic!("missing manifest entry {id}"))
+        };
+        let backend = classify_backend(&manifest);
+        let verified = || Discovered::Verified(agents_hub_core::RuntimeHandle::mint());
+        let leak = "/tmp/host-home --profile sdk --mode rpc";
+        let check = |id: &str,
+                     transport: Option<&Transport>,
+                     discovered: &Discovered,
+                     backend: &Backend,
+                     expected: (&str, &str)| {
+            let view = classify(id, transport, discovered, backend);
+            assert_eq!(
+                (
+                    view.entry.as_str(),
+                    view.status.as_str(),
+                    view.reason.as_str()
+                ),
+                (id, expected.0, expected.1),
+                "entry {id}"
+            );
+        };
+
+        // Row 1: probe failed payload is never forwarded.
+        check(
+            "opencode",
+            entry("opencode").transport.as_ref(),
+            &Discovered::ProbeFailed(leak.to_owned()),
+            &backend,
+            ("probe_failed", "discovery_probe_failed"),
+        );
+        // Row 2: untrusted file payload is never forwarded.
+        check(
+            "kimi",
+            entry("kimi").transport.as_ref(),
+            &Discovered::UntrustedFile(leak.to_owned()),
+            &backend,
+            ("probe_failed", "untrusted_file"),
+        );
+        // Row 3: model server entry without a transport.
+        check(
+            "ollama",
+            entry("ollama").transport.as_ref(),
+            &Discovered::Detected,
+            &backend,
+            ("model_server", "model_server"),
+        );
+        // Row 4: detection-only entries without a transport.
+        for id in ["crush", "dsh-tui"] {
+            check(
+                id,
+                entry(id).transport.as_ref(),
+                &Discovered::Detected,
+                &backend,
+                ("detection_only", "no_headless_transport"),
+            );
+        }
+        // Row 5: any other transport-less entry.
+        check(
+            "vela",
+            entry("vela").transport.as_ref(),
+            &Discovered::Detected,
+            &backend,
+            ("unadapted", "no_headless_transport"),
+        );
+        // Row 6: missing driver wins over every verdict.
+        let empty = Backend::new();
+        check(
+            "pi",
+            entry("pi").transport.as_ref(),
+            &verified(),
+            &empty,
+            ("unadapted", "driver_not_registered"),
+        );
+        check(
+            "pi",
+            entry("pi").transport.as_ref(),
+            &Discovered::NotInstalled,
+            &empty,
+            ("unadapted", "driver_not_registered"),
+        );
+        // Row 7: not installed with a registered driver.
+        for id in ["opencode", "claude"] {
+            check(
+                id,
+                entry(id).transport.as_ref(),
+                &Discovered::NotInstalled,
+                &backend,
+                ("unadapted", "not_installed"),
+            );
+        }
+        // Row 8: only the scripted fixture transport keeps permission callbacks.
+        let fixture = Transport::Rpc {
+            protocol: "agents-hub-fixture".to_owned(),
+            args: Vec::new(),
+        };
+        #[cfg(feature = "fixture")]
+        check(
+            "fixture-scripted",
+            Some(&fixture),
+            &verified(),
+            &backend,
+            ("ready", "none"),
+        );
+        #[cfg(not(feature = "fixture"))]
+        check(
+            "fixture-scripted",
+            Some(&fixture),
+            &verified(),
+            &backend,
+            ("partial", "js_permission_callbacks_unsupported"),
+        );
+        // Row 9: every non-scripted transport is partial through NSHM.
+        for id in ["opencode", "kimi", "agy", "dsh", "omp", "pi", "claude"] {
+            check(
+                id,
+                entry(id).transport.as_ref(),
+                &verified(),
+                &backend,
+                ("partial", "js_permission_callbacks_unsupported"),
+            );
+        }
+    }
+
+    #[test]
+    fn verified_alias_verdict_outranks_non_verified_verdicts() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let backend = classify_backend(&manifest);
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "claude")
+            .expect("claude manifest entry");
+        let candidates = |primary: Discovered| -> Vec<(String, Discovered)> {
+            manifest
+                .probe_commands()
+                .into_iter()
+                .filter(|(id, _)| id == &entry.id)
+                .map(|(_, command)| {
+                    let verdict = if Some(command.as_str()) == entry.command.as_deref() {
+                        primary.clone()
+                    } else {
+                        Discovered::Verified(agents_hub_core::RuntimeHandle::mint())
+                    };
+                    (command, verdict)
+                })
+                .collect()
+        };
+        for primary in [
+            Discovered::NotInstalled,
+            Discovered::UntrustedFile("/tmp/secret".to_owned()),
+            Discovered::ProbeFailed("probe failed".to_owned()),
+        ] {
+            let candidates = candidates(primary.clone());
+            assert!(candidates.len() > 1, "claude must probe at least one alias");
+            let verdicts = collapse_verdicts(&manifest, &candidates);
+            let discovered = verdicts.get(&entry.id).expect("claude verdict");
+            let view = classify(&entry.id, entry.transport.as_ref(), discovered, &backend);
+            assert_eq!(
+                (view.status.as_str(), view.reason.as_str()),
+                ("partial", "js_permission_callbacks_unsupported"),
+                "primary {primary:?} masked verified alias"
+            );
+        }
+        let candidates: Vec<(String, Discovered)> = manifest
+            .probe_commands()
+            .into_iter()
+            .filter(|(id, _)| id == &entry.id)
+            .map(|(_, command)| {
+                let verdict = if Some(command.as_str()) == entry.command.as_deref() {
+                    Discovered::Verified(agents_hub_core::RuntimeHandle::mint())
+                } else {
+                    Discovered::NotInstalled
+                };
+                (command, verdict)
+            })
+            .collect();
+        let verdicts = collapse_verdicts(&manifest, &candidates);
+        assert!(
+            matches!(verdicts.get(&entry.id), Some(Discovered::Verified(_))),
+            "verified primary must survive later uninstalled aliases"
+        );
+    }
+
+    #[test]
+    fn adaptations_serialize_without_host_details() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let backend = classify_backend(&manifest);
+        let host_dir = tempfile::tempdir().expect("tempdir");
+        let host_token = host_dir.path().display().to_string();
+        let leak = format!("{host_token}/secret --profile sdk --mode rpc");
+        let mut adaptations = Vec::new();
+        for entry in &manifest.entries {
+            let discovered = match entry.id.as_str() {
+                "opencode" => Discovered::ProbeFailed(leak.clone()),
+                "kimi" => Discovered::UntrustedFile(leak.clone()),
+                _ if entry.transport.is_some() => {
+                    Discovered::Verified(agents_hub_core::RuntimeHandle::mint())
+                }
+                _ => Discovered::Detected,
+            };
+            adaptations.push(classify(
+                &entry.id,
+                entry.transport.as_ref(),
+                &discovered,
+                &backend,
+            ));
+        }
+        let fixture = Transport::Rpc {
+            protocol: "agents-hub-fixture".to_owned(),
+            args: Vec::new(),
+        };
+        adaptations.push(classify(
+            "fixture-scripted",
+            Some(&fixture),
+            &Discovered::Verified(agents_hub_core::RuntimeHandle::mint()),
+            &backend,
+        ));
+        let view = DiscoveryView {
+            runtimes: Vec::new(),
+            not_installed: Vec::new(),
+            probe_failed: Vec::new(),
+            untrusted: Vec::new(),
+            detected: Vec::new(),
+            adaptations,
+        };
+        let json = nsh_core::element::to_json(&view).expect("serialize discovery view");
+        let encoded = serde_json::to_string(&json).expect("json text");
+        let items = json["adaptations"].as_array().expect("adaptations array");
+        assert_eq!(items.len(), manifest.entries.len() + 1);
+        for item in items {
+            let object = item.as_object().expect("adaptation object");
+            assert_eq!(object.len(), 3, "unexpected adaptation fields: {object:?}");
+            assert!(object.contains_key("entry"));
+            assert!(object.contains_key("status"));
+            assert!(object.contains_key("reason"));
+        }
+        for forbidden in ["/", "--mode", "profile", "--profile", &host_token] {
+            assert!(
+                !encoded.contains(forbidden),
+                "adaptations leak {forbidden:?}: {encoded}"
+            );
+        }
+        assert_eq!(
+            items
+                .iter()
+                .find(|item| item["entry"] == "opencode")
+                .expect("opencode adaptation"),
+            &json!({
+                "entry": "opencode",
+                "status": "probe_failed",
+                "reason": "discovery_probe_failed",
+            })
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|item| item["entry"] == "kimi")
+                .expect("kimi adaptation"),
+            &json!({
+                "entry": "kimi",
+                "status": "probe_failed",
+                "reason": "untrusted_file",
+            })
+        );
     }
 
     #[test]
