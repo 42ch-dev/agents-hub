@@ -427,10 +427,10 @@ test('the embedded fallback classifies with the same allowlist', (t) => {
     assert.equal(result.stdout, 'false\n');
   }
 
-  // A Git failure must not produce a verdict at all.
+  // A head that cannot be fetched runs every lane instead of failing the job.
   result = runFallback('0'.repeat(40));
-  assert.notEqual(result.status, 0);
-  assert.equal(result.stdout, '');
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'false\n');
 
   const empty = join(s.root, 'empty-bin');
   mkdirSync(empty);

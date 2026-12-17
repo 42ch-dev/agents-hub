@@ -93,6 +93,17 @@ jobs:
               bash <<'FALLBACK'
               # >>> docs-only fallback
               set -euo pipefail
+              # A fork pull request's head commit is not in the base clone;
+              # fetch it by SHA, and run every lane if it is still absent.
+              if git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+                :
+              elif command -v git >/dev/null 2>&1; then
+                git fetch --quiet --no-tags origin "$HEAD_SHA" >/dev/null 2>&1 || true
+                if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+                  printf 'false\n'
+                  exit 0
+                fi
+              fi
               base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
               [ -n "$base" ]
               paths=$(mktemp)

@@ -31,7 +31,9 @@
 # "key=value", "key: value", "key": "value" and "key"="value" form. A quoted
 # value (single or double quotes, also when backslash-escaped) is masked through
 # its closing quote whatever it contains, spaces and angle brackets included; an
-# unquoted value is masked up to the next delimiter. A URL whose path contains
+# unquoted value is masked up to the next delimiter, except authorization and
+# authorisation labels whose multi-token Basic/Digest value is masked through
+# the end of the line. A URL whose path contains
 # "@" is over-redacted (safe direction). It is NOT a general secret scanner:
 # unlabelled, encoded or re-formatted secrets in test output are not detected.
 #
@@ -95,6 +97,12 @@ function sensitive(label,   parts, n, k, w) {
   }
   return 0
 }
+function auth_label(label,   parts, n, k) {
+  n = split(label, parts, /[_.-]+/)
+  for (k = 1; k <= n; k++)
+    if (parts[k] == "authorization" || parts[k] == "authorisation") return 1
+  return 0
+}
 function mask_key(s,   pos, n, seg, st, len, t, e1, e2, i, end, tail, lab) {
   # Scan forward only: a masked key is never revisited, so the value class may
   # accept any character (angle brackets included) without the replacement
@@ -122,6 +130,12 @@ function mask_key(s,   pos, n, seg, st, len, t, e1, e2, i, end, tail, lab) {
     }
     end = st + i - 1
     while (substr(s, end + 1, 1) == " " || substr(s, end + 1, 1) == "\t") end++
+    if (auth_label(lab)) {
+      # Scheme plus credentials (Basic/Digest/etc.) continue past the first word.
+      s = substr(s, 1, end) "<redacted>"
+      pos = end + 11
+      continue
+    }
     if (substr(s, end + 1, 1) == "\\" && (substr(s, end + 2, 1) == "\"" || substr(s, end + 2, 1) == "'")) end += 2
     else if (substr(s, end + 1, 1) == "\"" || substr(s, end + 1, 1) == "'") end++
     tail = st + len

@@ -95,10 +95,18 @@ run_sup "$mask_dir" /bin/sh -c '
   echo "DB_PASSWORD=db-password-value"
   echo "tokenizer_salt=not-a-secret-here"
   echo "Authorization: Bearer s3cr3t-bearer-value"
+  echo "Authorization: Basic dXNlcjpwYXNz"
+  echo "authorization: Digest username=\"digest-user\", response=\"deadbeef\""
   echo "token=s3cr3t-token-value"
   echo "kept db.example.test"' >"$mask_dir/console" 2>&1
 check "masking: console hides URL userinfo" lacks "$mask_dir/console" s3cr3t-url-pass
 check "masking: console hides bearer tokens" lacks "$mask_dir/console" s3cr3t-bearer-value
+check "masking: Basic authorization credentials stay out of console and log" \
+  bash -c '! grep -q "dXNlcjpwYXNz" "$1" && ! grep -q "dXNlcjpwYXNz" "$2" && grep -q "Authorization: <redacted>" "$2"' \
+  _ "$mask_dir/console" "$mask_dir/command.log"
+check "masking: Digest authorization credentials stay out of console and log" \
+  bash -c '! grep -q "digest-user" "$1" && ! grep -q "deadbeef" "$1" && ! grep -q "digest-user" "$2" && ! grep -q "deadbeef" "$2" && grep -q "authorization: <redacted>" "$2"' \
+  _ "$mask_dir/console" "$mask_dir/command.log"
 check "masking: console hides labelled token values" lacks "$mask_dir/console" s3cr3t-token-value
 check "masking: console hides a URL userinfo without a password" lacks "$mask_dir/console" s3cr3t-bare-token
 check "masking: console hides a quoted JSON token value" lacks "$mask_dir/console" s3cr3t-json-value
