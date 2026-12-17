@@ -443,9 +443,10 @@ async fn run_peer_child(peer: &str) {
                     code: Refusal::ProtocolError,
                     message,
                 } if requests == 0 => {
-                    // ACP open_session reclaims its own tree before returning a
-                    // pre-turn refusal; typed ProtocolError with zero loopback
-                    // traffic is the positive prerequisite-incompatibility path.
+                    // ACP open_session returns typed ProtocolError only when its
+                    // reclaim proof was clean (unclean cleanup is
+                    // Refusal::ReclaimUnverified and falls through to failure);
+                    // zero loopback traffic is the positive prerequisite path.
                     let reason = format!("ACP open refused: ProtocolError: {message}");
                     emit(json!({
                         "peer": peer, "version": version, "status": "UNSUPPORTED_RUNTIME",
