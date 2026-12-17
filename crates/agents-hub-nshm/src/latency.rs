@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use agents_hub_core::{Refusal, Refused};
+use agents_hub::{Refusal, Refused};
 use nsh_core::element::JsObject;
 
 #[derive(Debug, Clone, Copy, JsObject)]

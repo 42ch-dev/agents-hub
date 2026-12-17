@@ -18,16 +18,16 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use agents_hub_core::supervise::{
+use agents_hub::supervise::{
     AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
     TreeExit,
 };
-use agents_hub_core::{
+use agents_hub::{
     DenyAll, Destination, Driver, FrameSink, PureReasoning, Refusal, Refused, RuntimeRegistry,
     SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use agents_hub_loopback::LoopbackServer;
-use agents_hub_native::{OmpRpcDriver, OmpRpcSession};
+use agents_hub::{OmpRpcDriver, OmpRpcSession};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -805,7 +805,7 @@ struct SupervisedOutput {
 
 async fn supervise_wait(
     mut child: tokio::process::Child,
-    tree: agents_hub_core::supervise::TreeGuard,
+    tree: agents_hub::supervise::TreeGuard,
     budget: Duration,
 ) -> (SupervisedOutput, ReclaimProof) {
     use tokio::io::{AsyncRead, AsyncReadExt};

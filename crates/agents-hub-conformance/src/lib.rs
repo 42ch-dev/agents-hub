@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agents_hub_core::supervise::{
+use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, TreeExit,
 };
-use agents_hub_core::{DriverId, Refusal};
+use agents_hub::{DriverId, Refusal};
 use serde::{Deserialize, Serialize};
 
 mod checks;
@@ -242,7 +242,7 @@ pub async fn run_real(request: RealConformanceRequest) -> RealConformanceReport 
 #[doc(hidden)]
 pub async fn run_real_with_env(
     request: RealConformanceRequest,
-    env: agents_hub_core::discovery::ProbeEnv,
+    env: agents_hub::discovery::ProbeEnv,
     cwd: PathBuf,
 ) -> RealConformanceReport {
     real::run_with_env(request, env, cwd).await
@@ -406,7 +406,7 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                 return match fixture_binary_path() {
                     Ok(binary) => Prepared::Ready(Suite {
                         config,
-                        driver: ActiveDriver::Acp(agents_hub_acp::AcpDriver::new()),
+                        driver: ActiveDriver::Acp(agents_hub::AcpDriver::new()),
                         binary,
                     }),
                     Err(()) => Prepared::Missing("acp"),
@@ -426,7 +426,7 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                 return match fixture_binary_path() {
                     Ok(binary) => Prepared::Ready(Suite {
                         config,
-                        driver: ActiveDriver::Codex(agents_hub_native::CodexDriver),
+                        driver: ActiveDriver::Codex(agents_hub::CodexDriver),
                         binary,
                     }),
                     Err(()) => Prepared::Missing("codex"),
@@ -456,8 +456,8 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                 return match fixture_binary_path() {
                     Ok(binary) => Prepared::Ready(Suite {
                         config,
-                        driver: ActiveDriver::Dsh(agents_hub_native::DshDriver::with_timeouts(
-                            agents_hub_native::DshTimeouts {
+                        driver: ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
+                            agents_hub::DshTimeouts {
                                 admission: config.deadline.max(Duration::from_secs(1)),
                                 request: Duration::from_secs(10),
                             },
@@ -482,8 +482,8 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                     Ok(binary) => Prepared::Ready(Suite {
                         config,
                         driver: ActiveDriver::OmpRpc(
-                            agents_hub_native::OmpRpcDriver::with_timeouts(
-                                agents_hub_native::OmpRpcTimeouts {
+                            agents_hub::OmpRpcDriver::with_timeouts(
+                                agents_hub::OmpRpcTimeouts {
                                     command: Duration::from_secs(5),
                                     ready: Duration::from_secs(5),
                                     result: Duration::from_secs(10),

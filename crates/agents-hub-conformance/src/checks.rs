@@ -6,13 +6,13 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
-use agents_hub_core::manifest::Manifest;
-use agents_hub_core::supervise::{
+use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
+use agents_hub::manifest::Manifest;
+use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
-use agents_hub_core::{
+use agents_hub::{
     AgenticSession, Capabilities, DenyAll, Destination, DriverId, FrameSink, McpServer,
     McpTransport, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
     SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
@@ -1003,8 +1003,8 @@ fn timeout_target(suite: &Suite) -> Result<Suite, &'static str> {
                 Ok(sub_suite(
                     suite,
                     FixtureKind::Dsh,
-                    ActiveDriver::Dsh(agents_hub_native::DshDriver::with_timeouts(
-                        agents_hub_native::DshTimeouts {
+                    ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
+                        agents_hub::DshTimeouts {
                             admission: deadline.max(Duration::from_secs(1)),
                             request: deadline,
                         },
@@ -1023,8 +1023,8 @@ fn timeout_target(suite: &Suite) -> Result<Suite, &'static str> {
                 Ok(sub_suite(
                     suite,
                     FixtureKind::OmpRpc,
-                    ActiveDriver::OmpRpc(agents_hub_native::OmpRpcDriver::with_timeouts(
-                        agents_hub_native::OmpRpcTimeouts {
+                    ActiveDriver::OmpRpc(agents_hub::OmpRpcDriver::with_timeouts(
+                        agents_hub::OmpRpcTimeouts {
                             command: Duration::from_secs(5),
                             ready: Duration::from_secs(5),
                             result: deadline,
@@ -1513,7 +1513,7 @@ async fn omp_zero_tool_seal(
     let omp_suite = sub_suite(
         suite,
         FixtureKind::OmpRpc,
-        ActiveDriver::OmpRpc(agents_hub_native::OmpRpcDriver::new()),
+        ActiveDriver::OmpRpc(agents_hub::OmpRpcDriver::new()),
         suite.config.deadline,
     );
     let mut evidence = vec![
@@ -1892,8 +1892,8 @@ async fn dsh_mcp_injection(
     let dsh_suite = sub_suite(
         suite,
         FixtureKind::Dsh,
-        ActiveDriver::Dsh(agents_hub_native::DshDriver::with_timeouts(
-            agents_hub_native::DshTimeouts { admission, request },
+        ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
+            agents_hub::DshTimeouts { admission, request },
         )),
         deadline,
     );

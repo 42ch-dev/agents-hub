@@ -1,0 +1,640 @@
+//! Deterministic Codex app-server fixture using the SDK's wire types.
+
+use std::fs;
+use std::io::Write;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+use codex_codes::protocol::methods;
+use codex_codes::{
+    AgentMessageDeltaNotification, AskForApproval, CommandExecutionRequestApprovalParams,
+    CommandExecutionRequestApprovalResponse, CommandExecutionStatus, ItemCompletedNotification,
+    ItemStartedNotification, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    ReasoningSummaryTextDeltaNotification, RequestId, Thread, ThreadItemPayload, ThreadStartParams,
+    ThreadStartResponse, ThreadTokenUsage, ThreadTokenUsageUpdatedNotification,
+    TokenUsageBreakdown, Turn, TurnCompletedNotification, TurnInterruptParams,
+    TurnInterruptResponse, TurnStartParams, TurnStartResponse, TurnStartedNotification, TurnStatus,
+};
+
+fn main() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(run());
+}
+
+async fn run() {
+    let plan = std::env::var("FIXTURE_PLAN").unwrap_or_else(|_| "echo 1 1".to_owned());
+    let plan_file = std::env::var("FIXTURE_PLAN_FILE").ok();
+    let pid_file = std::env::var("FIXTURE_PID_FILE").ok();
+    let requests_file = std::env::var("FIXTURE_REQUESTS_FILE").ok();
+    if let Some(path) = &pid_file {
+        std::fs::write(path, format!("{}\n", std::process::id())).expect("write fixture pid");
+    }
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<String>();
+    let (output_tx, mut output_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let writer = Arc::new(tokio::sync::Mutex::new(output_tx));
+    let input = tokio::spawn(async move {
+        let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) => break,
+                Ok(_) => {
+                    if input_tx.send(line.trim_end().to_owned()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let output = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(bytes) = output_rx.recv().await {
+            if stdout.write_all(&bytes).await.is_err() {
+                break;
+            }
+            if stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut thread_id = String::new();
+    let mut turn_count = 0_u64;
+    let mut active: Option<(String, String, mpsc::UnboundedSender<serde_json::Value>)> = None;
+    let children = Arc::new(tokio::sync::Mutex::new(Vec::<Child>::new()));
+    while let Some(line) = input_rx.recv().await {
+        let message: JsonRpcMessage = serde_json::from_str(&line).expect("fixture JSON-RPC");
+        let request = match message {
+            JsonRpcMessage::Request(request) => request,
+            JsonRpcMessage::Response(response) => {
+                if let Some((_, _, replies)) = &active {
+                    let _ = replies.send(response.result);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        match request.method.as_str() {
+            methods::MODEL_LIST => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                tokio::time::sleep(handshake_delay(&plan, methods::MODEL_LIST)).await;
+                respond(
+                    &writer,
+                    &request.id,
+                    &codex_codes::ModelListResponse::default(),
+                )
+                .await;
+            }
+            methods::INITIALIZE => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                respond(
+                    &writer,
+                    &request.id,
+                    &serde_json::json!({
+                        "codexHome": "/fixture",
+                        "platformFamily": "unix",
+                        "platformOs": "macos",
+                        "userAgent": "codex-fixture"
+                    }),
+                )
+                .await;
+                notify(&writer, methods::INITIALIZED, &serde_json::json!({})).await;
+            }
+            methods::THREAD_START => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                tokio::time::sleep(handshake_delay(&plan, methods::THREAD_START)).await;
+                let params: ThreadStartParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("thread/start params");
+                thread_id = format!("thread-{}", std::process::id());
+                if plan == "empty-thread-id" {
+                    thread_id.clear();
+                }
+                let thread = Thread {
+                    id: thread_id.clone(),
+                    cli_version: "fixture".to_owned(),
+                    cwd: serde_json::json!(params.cwd.unwrap_or_default()),
+                    model_provider: "fixture".to_owned(),
+                    model: Some("fixture-model".to_owned()),
+                    ..Default::default()
+                };
+                let response = ThreadStartResponse {
+                    approval_policy: AskForApproval::OnRequest,
+                    cwd: codex_codes::AbsolutePathBuf(thread.cwd.to_string()),
+                    model: "fixture-model".to_owned(),
+                    model_provider: "fixture".to_owned(),
+                    sandbox: serde_json::json!({"type": "read-only"}),
+                    thread,
+                    approvals_reviewer: serde_json::Value::Null,
+                    disabled_plugin_ids: Vec::new(),
+                    instruction_sources: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                };
+                if plan == "malformed-thread-start" {
+                    respond(&writer, &request.id, &serde_json::json!({"thread": null})).await;
+                } else {
+                    respond(&writer, &request.id, &response).await;
+                }
+            }
+            methods::TURN_START => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                let _params: TurnStartParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("turn/start params");
+                let turn_index = turn_count;
+                turn_count += 1;
+                let turn_id = format!("turn-{}-{turn_index}", std::process::id());
+                if let Some(path) = &plan_file {
+                    std::fs::write(path, "started").expect("write turn readiness");
+                }
+                let turn = Turn {
+                    id: turn_id.clone(),
+                    status: TurnStatus::InProgress,
+                    items: Vec::new(),
+                    error: None,
+                    client_turn_id: None,
+                    completed_at: None,
+                    duration_ms: None,
+                    items_view: None,
+                    root_turn_id: None,
+                    started_at: None,
+                };
+                respond(
+                    &writer,
+                    &request.id,
+                    &TurnStartResponse { turn: turn.clone() },
+                )
+                .await;
+                notify(
+                    &writer,
+                    methods::TURN_STARTED,
+                    &TurnStartedNotification {
+                        thread_id: thread_id.clone(),
+                        turn,
+                    },
+                )
+                .await;
+                let (reply_tx, mut reply_rx) = mpsc::unbounded_channel::<serde_json::Value>();
+                active = Some((thread_id.clone(), turn_id.clone(), reply_tx));
+                let plan = plan.clone();
+                let plan_writer = writer.clone();
+                let plan_thread_id = thread_id.clone();
+                let pid_file = pid_file.clone();
+                let plan_file = plan_file.clone();
+                let children = children.clone();
+                tokio::spawn(async move {
+                    run_plan(
+                        &plan,
+                        &plan_writer,
+                        &plan_thread_id,
+                        &turn_id,
+                        pid_file.as_deref(),
+                        plan_file.as_deref(),
+                        turn_index,
+                        &mut reply_rx,
+                        &children,
+                    )
+                    .await;
+                });
+            }
+            methods::TURN_INTERRUPT => {
+                let _params: TurnInterruptParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("turn/interrupt params");
+                if let Some((_, _, replies)) = active.take() {
+                    let _ = replies.send(serde_json::Value::Null);
+                }
+                if plan == "silent-interrupt" {
+                    std::future::pending::<()>().await;
+                }
+                respond(&writer, &request.id, &TurnInterruptResponse::default()).await;
+            }
+            _ => error_response(&writer, &request.id, -32601, "method not supported").await,
+        }
+    }
+    input.abort();
+    output.abort();
+}
+
+fn record_request(path: Option<&str>, method: &str, id: &RequestId) {
+    let Some(path) = path else {
+        return;
+    };
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open fixture request log");
+    writeln!(file, "{method} {id}").expect("record fixture request");
+}
+
+fn handshake_delay(plan: &str, method: &str) -> Duration {
+    let delayed = (plan == "delayed-handshake" && method == methods::MODEL_LIST)
+        || (plan == "delayed-thread-start" && method == methods::THREAD_START);
+    let timeout = (plan == "model-list-timeout" && method == methods::MODEL_LIST)
+        || (plan == "thread-start-timeout" && method == methods::THREAD_START);
+    if timeout {
+        Duration::from_secs(6)
+    } else if delayed {
+        Duration::from_millis(100)
+    } else {
+        Duration::ZERO
+    }
+}
+
+async fn run_plan(
+    plan: &str,
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    thread_id: &str,
+    turn_id: &str,
+    pid_file: Option<&str>,
+    plan_file: Option<&str>,
+    turn_index: u64,
+    replies: &mut mpsc::UnboundedReceiver<serde_json::Value>,
+    children: &Arc<tokio::sync::Mutex<Vec<Child>>>,
+) {
+    let mut parts = plan.split_whitespace();
+    let name = parts.next().unwrap_or("echo");
+    match name {
+        "cancel-then-echo" => {
+            if turn_index == 0 {
+                let _ = replies.recv().await;
+                complete(writer, thread_id, turn_id, TurnStatus::Interrupted).await;
+            } else {
+                notify(
+                    writer,
+                    methods::AGENT_MESSAGE_DELTA,
+                    &AgentMessageDeltaNotification {
+                        delta: "second-turn".to_owned(),
+                        item_id: "item-second".to_owned(),
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    },
+                )
+                .await;
+                complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+            }
+        }
+        "cancel-double" | "cancel-drain-timeout" => {
+            if turn_index == 0 {
+                let _ = replies.recv().await;
+                if name == "cancel-double" {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    complete(writer, thread_id, turn_id, TurnStatus::Interrupted).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } else {
+                notify(
+                    writer,
+                    methods::AGENT_MESSAGE_DELTA,
+                    &AgentMessageDeltaNotification {
+                        delta: "second-turn".to_owned(),
+                        item_id: "item-second".to_owned(),
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    },
+                )
+                .await;
+                match tokio::time::timeout(Duration::from_millis(300), replies.recv()).await {
+                    Ok(_) => {
+                        complete(writer, thread_id, turn_id, TurnStatus::Interrupted).await;
+                    }
+                    Err(_) => {
+                        complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+                    }
+                }
+            }
+        }
+        "echo" => {
+            let frames = parts
+                .next()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(1);
+            let bytes = parts
+                .next()
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(1);
+            emit_items(writer, thread_id, turn_id).await;
+            for index in 0..frames {
+                if index % 2 == 0 {
+                    notify(
+                        writer,
+                        methods::AGENT_MESSAGE_DELTA,
+                        &AgentMessageDeltaNotification {
+                            delta: "x".repeat(bytes),
+                            item_id: format!("item-{index}"),
+                            thread_id: thread_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                        },
+                    )
+                    .await;
+                } else {
+                    notify(
+                        writer,
+                        methods::REASONING_DELTA,
+                        &ReasoningSummaryTextDeltaNotification {
+                            delta: "r".repeat(bytes),
+                            item_id: format!("item-{index}"),
+                            summary_index: 0,
+                            thread_id: thread_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                        },
+                    )
+                    .await;
+                }
+            }
+            notify(
+                writer,
+                methods::THREAD_TOKEN_USAGE_UPDATED,
+                &ThreadTokenUsageUpdatedNotification {
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    token_usage: ThreadTokenUsage {
+                        last: TokenUsageBreakdown {
+                            input_tokens: 2,
+                            output_tokens: frames as i64,
+                            ..Default::default()
+                        },
+                        total: TokenUsageBreakdown {
+                            input_tokens: 2,
+                            output_tokens: frames as i64,
+                            ..Default::default()
+                        },
+                        model_context_window: None,
+                    },
+                },
+            )
+            .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "permission" => {
+            let item_id = "command-item".to_owned();
+            let payload = ThreadItemPayload::CommandExecution {
+                aggregated_output: None,
+                command: "fixture-command".to_owned(),
+                command_actions: Vec::new(),
+                cwd: serde_json::json!("/fixture"),
+                duration_ms: None,
+                exit_code: None,
+                id: item_id.clone(),
+                plugin_id: None,
+                process_id: None,
+                script_path: None,
+                source: None,
+                status: CommandExecutionStatus::InProgress,
+            };
+            notify(
+                writer,
+                methods::ITEM_STARTED,
+                &ItemStartedNotification {
+                    item: payload.clone().into(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    started_at_ms: 0,
+                },
+            )
+            .await;
+            let request = JsonRpcRequest {
+                id: RequestId::String("approval-1".to_owned()),
+                method: methods::CMD_EXEC_APPROVAL.to_owned(),
+                params: Some(
+                    serde_json::to_value(CommandExecutionRequestApprovalParams {
+                        command: Some("fixture-command".to_owned()),
+                        item_id: item_id.clone(),
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        ..Default::default()
+                    })
+                    .expect("approval params"),
+                ),
+            };
+            let response = match read(writer, request, replies).await {
+                Some(value) => {
+                    serde_json::from_value::<CommandExecutionRequestApprovalResponse>(value)
+                        .expect("approval response")
+                }
+                None => CommandExecutionRequestApprovalResponse::decline(),
+            };
+            let accepted =
+                response.decision == codex_codes::CommandExecutionApprovalDecision::Accept;
+            let mut completed_payload = payload;
+            if let ThreadItemPayload::CommandExecution {
+                status,
+                exit_code,
+                aggregated_output,
+                ..
+            } = &mut completed_payload
+            {
+                *status = if accepted {
+                    CommandExecutionStatus::Completed
+                } else {
+                    CommandExecutionStatus::Declined
+                };
+                *exit_code = Some(if accepted { 0 } else { 1 });
+                *aggregated_output =
+                    Some(if accepted { "approved" } else { "declined" }.to_owned());
+            }
+            notify(
+                writer,
+                methods::ITEM_COMPLETED,
+                &ItemCompletedNotification {
+                    item: completed_payload.into(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    completed_at_ms: 1,
+                    content_token_count: None,
+                },
+            )
+            .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+        }
+        "hang" | "hang-ignore-cancel" => {
+            let _ = replies.recv().await;
+            if plan == "hang" {
+                complete(writer, thread_id, turn_id, TurnStatus::Interrupted).await;
+            }
+        }
+        "child" => {
+            let seconds = parts.next().unwrap_or("30");
+            let child = Command::new("/bin/sleep")
+                .arg(seconds)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("fixture child");
+            if let Some(path) = pid_file {
+                let _ = std::fs::write(path, format!("{}\n{}\n", std::process::id(), child.id()));
+            }
+            children.lock().await.push(child);
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
+            if let Some(path) = plan_file {
+                let _ = std::fs::write(path, "survivor-ready");
+            }
+            std::future::pending::<()>().await;
+        }
+        "ignore-term" => std::future::pending::<()>().await,
+        "protocol-error" => {
+            send_bytes(writer, b"{not-json}\n".to_vec()).await;
+            std::future::pending::<()>().await;
+        }
+        _ => panic!("unknown FIXTURE_PLAN: {plan}"),
+    }
+}
+
+async fn read(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    request: JsonRpcRequest,
+    replies: &mut mpsc::UnboundedReceiver<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let mut bytes = serde_json::to_vec(&request).expect("serialize approval request");
+    bytes.push(b'\n');
+    send_bytes(writer, bytes).await;
+    replies.recv().await
+}
+
+async fn emit_items(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    thread_id: &str,
+    turn_id: &str,
+) {
+    let payload = ThreadItemPayload::CommandExecution {
+        aggregated_output: Some("done".to_owned()),
+        command: "fixture-command".to_owned(),
+        command_actions: Vec::new(),
+        cwd: serde_json::json!("/fixture"),
+        duration_ms: None,
+        exit_code: Some(0),
+        id: "command-item".to_owned(),
+        plugin_id: None,
+        process_id: None,
+        script_path: None,
+        source: None,
+        status: CommandExecutionStatus::Completed,
+    };
+    notify(
+        writer,
+        methods::ITEM_STARTED,
+        &ItemStartedNotification {
+            item: payload.clone().into(),
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            started_at_ms: 0,
+        },
+    )
+    .await;
+    notify(
+        writer,
+        methods::ITEM_COMPLETED,
+        &ItemCompletedNotification {
+            item: payload.into(),
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            completed_at_ms: 1,
+            content_token_count: None,
+        },
+    )
+    .await;
+}
+
+async fn respond(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    id: &RequestId,
+    result: &impl serde::Serialize,
+) {
+    let response = JsonRpcResponse {
+        id: id.clone(),
+        result: serde_json::to_value(result).expect("serialize response"),
+    };
+    send_message(writer, &response).await;
+}
+
+async fn notify(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    method: &str,
+    params: &impl serde::Serialize,
+) {
+    let notification = JsonRpcNotification {
+        method: method.to_owned(),
+        params: Some(serde_json::to_value(params).expect("serialize notification")),
+    };
+    send_message(writer, &notification).await;
+}
+
+async fn send_message(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    message: &impl serde::Serialize,
+) {
+    let mut bytes = serde_json::to_vec(message).expect("serialize message");
+    bytes.push(b'\n');
+    send_bytes(writer, bytes).await;
+}
+
+async fn send_bytes(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    bytes: Vec<u8>,
+) {
+    writer
+        .lock()
+        .await
+        .send(bytes)
+        .expect("fixture output closed");
+}
+
+async fn complete(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    thread_id: &str,
+    turn_id: &str,
+    status: TurnStatus,
+) {
+    notify(
+        writer,
+        methods::TURN_COMPLETED,
+        &TurnCompletedNotification {
+            thread_id: thread_id.to_owned(),
+            turn: Turn {
+                id: turn_id.to_owned(),
+                status,
+                items: Vec::new(),
+                error: None,
+                client_turn_id: None,
+                completed_at: None,
+                duration_ms: None,
+                items_view: None,
+                root_turn_id: None,
+                started_at: None,
+            },
+        },
+    )
+    .await;
+}
+
+async fn error_response(
+    writer: &Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Vec<u8>>>>,
+    id: &RequestId,
+    code: i64,
+    message: &str,
+) {
+    send_message(
+        writer,
+        &codex_codes::JsonRpcError {
+            id: id.clone(),
+            error: codex_codes::JsonRpcErrorData {
+                code,
+                message: message.to_owned(),
+                data: None,
+            },
+        },
+    )
+    .await;
+}

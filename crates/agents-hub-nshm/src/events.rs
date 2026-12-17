@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use agents_hub_core::TurnFrame;
+use agents_hub::TurnFrame;
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropEnum, PropError, TsTypes};
 #[cfg(test)]
 use serde_json::json;

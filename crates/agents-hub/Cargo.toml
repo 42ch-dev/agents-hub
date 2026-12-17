@@ -1,0 +1,38 @@
+[package]
+name = "agents-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+tokio = { workspace = true, features = ["macros"] }
+getrandom = "0.3"
+agent-client-protocol = { version = "=5.9.0", default-features = false, optional = true }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
+claude-codes = { version = "=2.1.349", default-features = false, features = ["async-client"], optional = true }
+codex-codes = { version = "0.169", default-features = false, features = ["async-client"], optional = true }
+deepseek-harness-sdk = { version = "=0.2.4", default-features = false, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[features]
+default = []
+acp = ["dep:agent-client-protocol", "dep:tokio-util"]
+claude = ["dep:claude-codes"]
+codex = ["dep:codex-codes"]
+dsh = ["dep:deepseek-harness-sdk"]
+omp-rpc = []
+pi-rpc = []
+all-drivers = ["acp", "claude", "codex", "dsh", "omp-rpc", "pi-rpc"]
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

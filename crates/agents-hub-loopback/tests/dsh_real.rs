@@ -10,15 +10,15 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agents_hub_core::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
-use agents_hub_core::{
+use agents_hub::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
+use agents_hub::{
     DenyAll, FrameSink, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions,
     StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
 };
-use agents_hub_native::{DshApi, DshDriver, DshModelConfig};
+use agents_hub::{DshApi, DshDriver, DshModelConfig};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -227,7 +227,7 @@ fn attempt_directory(dir: &Path) -> PathBuf {
         .expect("private attempt directory")
 }
 
-fn assert_clean_proof(proof: &agents_hub_core::supervise::ReclaimProof) {
+fn assert_clean_proof(proof: &agents_hub::supervise::ReclaimProof) {
     assert!(
         matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
         "tree not reclaimed: {proof:?}"
@@ -242,7 +242,7 @@ async fn runtime_open(
     runtime: &DshRuntime,
     server: &LoopbackServer,
     label: &str,
-) -> io::Result<(Box<agents_hub_native::DshSession>, PathBuf, PrivateHome)> {
+) -> io::Result<(Box<agents_hub::DshSession>, PathBuf, PrivateHome)> {
     let home = PrivateHome::new(label)?;
     let dir = home.0.path().join("run");
     fs::create_dir_all(&dir)?;

@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::time::Duration;
 
 use agents_hub_conformance::{CheckStatus, ConformanceConfig, FixtureKind, run};
-use agents_hub_core::DriverId;
+use agents_hub::DriverId;
 
 #[cfg(feature = "real-binaries")]
 #[derive(Default)]

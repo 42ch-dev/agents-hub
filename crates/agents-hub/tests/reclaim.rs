@@ -1,0 +1,614 @@
+#![cfg(unix)]
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use agents_hub::supervise::{
+    AbortObservation, Cleanup, LeaderExit, LeaderState, ReclaimBudget, ReclaimClass, ReclaimProof,
+    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, SpawnedTree, Supervisor, Survivor,
+    TreeExit,
+};
+use tempfile::TempDir;
+
+const LEADER_EXITS_CHILD_IGNORES_TERM: &str =
+    "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 &\n: > ready\nexit 0\n";
+const TERM_IGNORING_LEADER: &str = "#!/bin/sh\ntrap '' TERM\n: > ready\nexec /bin/sleep 30\n";
+const STDIN_READER: &str = "#!/bin/sh\nread -r line || true\nexec /bin/sleep 30\n";
+
+async fn wait_ready(dir: &TempDir) {
+    let marker = dir.path().join("ready");
+    for _ in 0..400 {
+        if marker.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("staged script never reached its trap");
+}
+
+fn stage(dir: &TempDir, name: &str, script: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    fs::write(&path, script).unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&path, permissions).unwrap();
+    path
+}
+
+fn fast_budget() -> ReclaimBudget {
+    ReclaimBudget {
+        term_grace: Duration::from_millis(15),
+        kill_grace: Duration::from_millis(500),
+        poll: Duration::from_millis(2),
+    }
+}
+
+fn request(reason: ReclaimReason, abort: AbortObservation) -> ReclaimRequest {
+    ReclaimRequest {
+        reason,
+        abort,
+        budget: fast_budget(),
+    }
+}
+
+async fn spawn_script(dir: &TempDir, script: &Path) -> SpawnedTree {
+    let no_args: [OsString; 0] = [];
+    let no_env: [(String, OsString); 0] = [];
+    let spec = SpawnSpec {
+        program: script,
+        args: &no_args,
+        cwd: dir.path(),
+        env: &no_env,
+        stdin: StdioMode::Piped,
+        stdout: StdioMode::Piped,
+        stderr: StdioMode::Null,
+    };
+    Supervisor::new().spawn(spec).await.expect("spawn script")
+}
+
+#[tokio::test]
+async fn four_facts_are_separate_fields_of_one_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "leader.sh", TERM_IGNORING_LEADER);
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+
+    let proof = tree
+        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::Requested))
+        .await;
+
+    assert_eq!(proof.pgid, Some(id.pgid));
+    assert_eq!(proof.reason, ReclaimReason::Shutdown);
+    assert_eq!(proof.abort, AbortObservation::Requested);
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: true
+        }
+    );
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
+}
+
+#[test]
+fn cancelled_precedence_retains_survivor_evidence() {
+    let survivor = Survivor {
+        pid: 4242,
+        ppid: 4241,
+        comm: "/bin/sleep".to_string(),
+    };
+    let proof = ReclaimProof {
+        pgid: Some(4241),
+        reason: ReclaimReason::Cancelled,
+        leader_exit: LeaderExit::Exited,
+        tree_exit: TreeExit::Alive {
+            survivors: vec![survivor.clone()],
+        },
+        abort: AbortObservation::Requested,
+        cleanup: Cleanup::Failed {
+            detail: "live members remain".to_string(),
+        },
+    };
+
+    assert_eq!(proof.class(), ReclaimClass::Cancelled);
+    match &proof.tree_exit {
+        TreeExit::Alive { survivors } => assert_eq!(survivors, &[survivor]),
+        other => panic!("survivor evidence was not kept: {other:?}"),
+    }
+
+    let timeout = ReclaimProof {
+        reason: ReclaimReason::Timeout,
+        ..proof.clone()
+    };
+    assert_eq!(timeout.class(), ReclaimClass::Timeout);
+    assert!(matches!(
+        &timeout.tree_exit,
+        TreeExit::Alive { survivors } if survivors.len() == 1
+    ));
+
+    let mut shutdown = proof.clone();
+    shutdown.reason = ReclaimReason::Shutdown;
+    assert_eq!(shutdown.class(), ReclaimClass::DescendantsAlive);
+
+    let unverified = ReclaimProof {
+        reason: ReclaimReason::Shutdown,
+        tree_exit: TreeExit::Unverified,
+        ..proof.clone()
+    };
+    assert_eq!(unverified.class(), ReclaimClass::Unverified);
+
+    assert_eq!(
+        serde_json::to_value(&proof.tree_exit).unwrap()["state"],
+        "alive"
+    );
+    assert_eq!(
+        serde_json::to_value(&proof.cleanup).unwrap()["state"],
+        "failed"
+    );
+
+    let defaults = ReclaimBudget::default();
+    assert_eq!(defaults.term_grace, Duration::from_secs(2));
+    assert_eq!(defaults.kill_grace, Duration::from_millis(500));
+    assert_eq!(defaults.poll, Duration::from_millis(1));
+}
+
+#[tokio::test]
+async fn live_cancel_keeps_class_when_child_ignores_term() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "orpaner.sh", LEADER_EXITS_CHILD_IGNORES_TERM);
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+
+    let proof = tree
+        .reclaim(request(ReclaimReason::Cancelled, AbortObservation::Observed))
+        .await;
+
+    assert_eq!(proof.pgid, Some(id.pgid));
+    assert_eq!(proof.class(), ReclaimClass::Cancelled);
+    assert_eq!(proof.abort, AbortObservation::Observed);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: true
+        }
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+}
+
+#[tokio::test]
+async fn deadline_reclaim_is_classified_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "stubborn.sh", TERM_IGNORING_LEADER);
+    let spawned = spawn_script(&dir, &script).await;
+    let (tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+
+    let proof = tree
+        .reclaim(request(ReclaimReason::Timeout, AbortObservation::Requested))
+        .await;
+
+    assert_eq!(proof.class(), ReclaimClass::Timeout);
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: true
+        }
+    );
+}
+
+#[tokio::test]
+async fn term_ignoring_leader_escalates_to_kill() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "stubborn.sh", TERM_IGNORING_LEADER);
+    let spawned = spawn_script(&dir, &script).await;
+    let (tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+
+    let proof = tree
+        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+        .await;
+
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: true
+        }
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+}
+
+#[tokio::test]
+async fn leader_observation_keeps_status_and_leader_waitable_for_reclaim() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(
+        &dir,
+        "observed.sh",
+        "#!/bin/sh\n: > ready\n/bin/sleep 30 &\nexit 0\n",
+    );
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (mut tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+
+    let observed = loop {
+        match tree.leader() {
+            LeaderState::Alive => tokio::time::sleep(Duration::from_millis(5)).await,
+            state => break state,
+        }
+    };
+    assert!(matches!(observed, LeaderState::Exited(_)));
+    assert_eq!(tree.leader(), observed);
+    let group = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &id.pid.to_string()])
+        .output()
+        .unwrap();
+    assert!(group.status.success());
+    let stat = String::from_utf8_lossy(&group.stdout);
+    assert!(stat.starts_with('Z'), "observed leader was reaped: {stat}");
+
+    let proof = tree
+        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+        .await;
+
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
+}
+
+#[tokio::test]
+async fn closing_stdin_is_not_reap_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "reader.sh", STDIN_READER);
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (mut tree, stdio) = spawned.into_parts();
+
+    drop(stdio);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(tree.leader(), LeaderState::Alive);
+    assert_eq!(tree.leader(), LeaderState::Alive);
+
+    let proof = tree
+        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+        .await;
+
+    assert_eq!(proof.pgid, Some(id.pgid));
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert_ne!(proof.leader_exit, LeaderExit::Gone);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+}
+
+#[tokio::test]
+async fn tree_guard_reclaims_handed_over_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "guard.sh", TERM_IGNORING_LEADER);
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (mut child, guard) = spawned.hand_over();
+    assert_eq!(guard.id, id);
+    wait_ready(&dir).await;
+
+    let proof = guard
+        .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+        .await;
+
+    assert_eq!(proof.pgid, Some(id.pgid));
+    assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
+    assert_eq!(proof.cleanup, Cleanup::Done {
+        escalated_to_kill: true,
+    });
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    // The owner still reaps the leader after the guard reclaimed the group.
+    let _ = child.wait().await.expect("owned handle still waits leader");
+}
+
+#[tokio::test]
+async fn fast_path_reaps_exited_leader_without_signaling_or_escalating() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "exit.sh", "#!/bin/sh\n: > ready\nexit 0\n");
+    let spawned = spawn_script(&dir, &script).await;
+    let (mut tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+    loop {
+        match tree.leader() {
+            LeaderState::Exited(_) => break,
+            _ => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: ReclaimBudget::default(),
+        })
+        .await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "fast path should not wait out the 2 s TERM grace"
+    );
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn alive_survivor_after_leader_exit_still_signals_the_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "orpaner.sh", LEADER_EXITS_CHILD_IGNORES_TERM);
+    let spawned = spawn_script(&dir, &script).await;
+    let (mut tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+    loop {
+        match tree.leader() {
+            LeaderState::Exited(_) => break,
+            _ => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+
+    let proof = tree
+        .reclaim(request(ReclaimReason::Cancelled, AbortObservation::Observed))
+        .await;
+
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: true
+        }
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+}
+
+#[tokio::test]
+async fn already_exited_group_reclaims_cleanly_without_owned_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "exit.sh", "#!/bin/sh\n: > ready\nexit 0\n");
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (mut child, guard) = spawned.hand_over();
+    wait_ready(&dir).await;
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+
+    let started = std::time::Instant::now();
+    let proof = guard
+        .reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: ReclaimBudget::default(),
+        })
+        .await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "already-exited group should not wait out the 2 s TERM grace"
+    );
+    assert_eq!(proof.pgid, Some(id.pgid));
+    assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_probe_child() {
+    if std::env::var_os("AGENTS_HUB_SANDBOX_PROBE_CHILD").is_none() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        // A direct binary avoids /bin/sh, which traps when process-info is denied.
+        let args = [OsString::from("30")];
+        let no_env: [(String, OsString); 0] = [];
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: Path::new("/bin/sleep"),
+                args: &args,
+                cwd: dir.path(),
+                env: &no_env,
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .expect("spawn sleep");
+        let (tree, _stdio) = spawned.into_parts();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let proof = tree
+            .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+            .await;
+        assert_eq!(proof.tree_exit, TreeExit::Unverified);
+        assert_eq!(proof.class(), ReclaimClass::Unverified);
+        assert!(matches!(proof.cleanup, Cleanup::Failed { .. }));
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_denied_observation_is_unverified() {
+    if std::env::var_os("AGENTS_HUB_SANDBOX_PROBE_CHILD").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg("(version 1)(allow default)(deny process-info*)")
+        .arg(&exe)
+        .args(["--exact", "sandbox_probe_child", "--nocapture"])
+        .env("AGENTS_HUB_SANDBOX_PROBE_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "sandboxed reclaim probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn process_table() -> String {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pgid=,stat=,pid=,ppid=,comm="])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn hundred_cycles_leave_no_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel_script = stage(&dir, "cancel.sh", LEADER_EXITS_CHILD_IGNORES_TERM);
+    let timeout_script = stage(&dir, "timeout.sh", TERM_IGNORING_LEADER);
+    let kill_script = stage(&dir, "kill.sh", TERM_IGNORING_LEADER);
+
+    let before_processes = process_table().lines().count();
+    let ready = dir.path().join("ready");
+    let mut pgids = HashSet::new();
+    let mut reasons = BTreeMap::new();
+    let mut classes = BTreeMap::new();
+    let mut tree_exits = BTreeMap::new();
+    let mut escalated_to_kill = 0u32;
+    for cycle in 0..100u32 {
+        let (script, reason) = if cycle < 34 {
+            (&cancel_script, ReclaimReason::Cancelled)
+        } else if cycle < 67 {
+            (&timeout_script, ReclaimReason::Timeout)
+        } else {
+            (&kill_script, ReclaimReason::Shutdown)
+        };
+        let _ = fs::remove_file(&ready);
+        let spawned = spawn_script(&dir, script).await;
+        let id = spawned.id();
+        pgids.insert(id.pgid);
+        let (tree, _stdio) = spawned.into_parts();
+        wait_ready(&dir).await;
+        let proof = tree
+            .reclaim(ReclaimRequest {
+                reason,
+                abort: AbortObservation::NotRequested,
+                budget: fast_budget(),
+            })
+            .await;
+        assert!(
+            matches!(&proof.cleanup, Cleanup::Done { .. }),
+            "cycle {cycle}: {:?}",
+            proof.cleanup
+        );
+        assert!(
+            matches!(&proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
+            "cycle {cycle}: {:?}",
+            proof.tree_exit
+        );
+        *reasons.entry(format!("{reason:?}")).or_insert(0u32) += 1;
+        *classes.entry(format!("{:?}", proof.class())).or_insert(0u32) += 1;
+        let tree_label = match &proof.tree_exit {
+            TreeExit::Gone => "Gone",
+            TreeExit::ZombiesOnly => "ZombiesOnly",
+            _ => unreachable!("asserted above"),
+        };
+        *tree_exits.entry(tree_label).or_insert(0u32) += 1;
+        if let Cleanup::Done {
+            escalated_to_kill: true,
+        } = &proof.cleanup
+        {
+            escalated_to_kill += 1;
+        }
+    }
+
+    let after_table = process_table();
+    let after_processes = after_table.lines().count();
+    let mut zombie_members = 0u32;
+    let mut survivors = Vec::new();
+    for line in after_table.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pgid), Some(stat)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(pgid) = pgid.parse::<u32>() else {
+            continue;
+        };
+        if pgids.contains(&pgid) {
+            if stat.starts_with('Z') {
+                zombie_members += 1;
+            } else {
+                survivors.push(line.to_string());
+            }
+        }
+    }
+    assert!(
+        survivors.is_empty(),
+        "live members of reclaimed pgids remain: {survivors:?}"
+    );
+    eprintln!(
+        "RECLAIM_100_CYCLES cycles=100 reasons={reasons:?} classes={classes:?} tree_exits={tree_exits:?} escalated_to_kill={escalated_to_kill} before_processes={before_processes} after_processes={after_processes} reclaimed_pgids={} live_members=0 zombie_members={zombie_members}",
+        pgids.len()
+    );
+}

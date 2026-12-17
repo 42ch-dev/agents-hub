@@ -12,16 +12,16 @@ use std::io::{Seek, SeekFrom, Write as _};
 #[cfg(feature = "tier2")]
 use std::sync::{Arc, Mutex};
 
-use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
-use agents_hub_core::supervise::Supervisor;
-use agents_hub_core::{DenyAll, Refusal, SessionOptions, Transport};
+use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
+use agents_hub::supervise::Supervisor;
+use agents_hub::{DenyAll, Refusal, SessionOptions, Transport};
 #[cfg(feature = "tier2")]
-use agents_hub_core::supervise::{
+use agents_hub::supervise::{
     AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimReason, ReclaimRequest,
     ReclaimProof, SpawnSpec, StdioMode,
 };
 #[cfg(feature = "tier2")]
-use agents_hub_core::{
+use agents_hub::{
     Destination, FrameSink, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry, Session,
     StopReason, TurnFrame, TurnRequest,
 };
@@ -240,9 +240,9 @@ async fn run_tier1_with_env(
     let driver = match &transport {
         Transport::Acp { .. } => active_acp().ok_or(Refusal::Unsupported)?,
         Transport::NativeSdk { sdk, .. } => match sdk {
-            agents_hub_core::Sdk::Codex => active_codex().ok_or(Refusal::Unsupported)?,
-            agents_hub_core::Sdk::Dsh => active_dsh().ok_or(Refusal::Unsupported)?,
-            agents_hub_core::Sdk::Claude | agents_hub_core::Sdk::OmpRpc => {
+            agents_hub::Sdk::Codex => active_codex().ok_or(Refusal::Unsupported)?,
+            agents_hub::Sdk::Dsh => active_dsh().ok_or(Refusal::Unsupported)?,
+            agents_hub::Sdk::Claude | agents_hub::Sdk::OmpRpc => {
                 return Err(Refusal::Unsupported);
             }
         },
@@ -255,7 +255,7 @@ async fn run_tier1_with_env(
         Transport::Rpc { .. } => return Err(Refusal::Unsupported),
     };
 
-    let registry = agents_hub_core::RuntimeRegistry::new();
+    let registry = agents_hub::RuntimeRegistry::new();
     let discovery = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
     if !discovery
         .answers
@@ -1660,7 +1660,7 @@ fn tier2_driver_for(entry: &str) -> Option<ActiveDriver> {
         "omp" => {
             #[cfg(feature = "omp-rpc")]
             {
-                Some(ActiveDriver::OmpRpc(agents_hub_native::OmpRpcDriver::new()))
+                Some(ActiveDriver::OmpRpc(agents_hub::OmpRpcDriver::new()))
             }
             #[cfg(not(feature = "omp-rpc"))]
             {
@@ -2160,7 +2160,7 @@ fn redact_token(token: &str) -> String {
 
 #[cfg(feature = "acp")]
 fn active_acp() -> Option<ActiveDriver> {
-    Some(ActiveDriver::Acp(agents_hub_acp::AcpDriver::new()))
+    Some(ActiveDriver::Acp(agents_hub::AcpDriver::new()))
 }
 
 #[cfg(not(feature = "acp"))]
@@ -2170,7 +2170,7 @@ fn active_acp() -> Option<ActiveDriver> {
 
 #[cfg(feature = "codex")]
 fn active_codex() -> Option<ActiveDriver> {
-    Some(ActiveDriver::Codex(agents_hub_native::CodexDriver))
+    Some(ActiveDriver::Codex(agents_hub::CodexDriver))
 }
 
 #[cfg(not(feature = "codex"))]
@@ -2180,8 +2180,8 @@ fn active_codex() -> Option<ActiveDriver> {
 
 #[cfg(feature = "dsh")]
 fn active_dsh() -> Option<ActiveDriver> {
-    Some(ActiveDriver::Dsh(agents_hub_native::DshDriver::with_timeouts(
-        agents_hub_native::DshTimeouts {
+    Some(ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
+        agents_hub::DshTimeouts {
             admission: Duration::from_secs(5),
             request: Duration::from_secs(10),
         },
@@ -2196,8 +2196,8 @@ fn active_dsh() -> Option<ActiveDriver> {
 #[cfg(feature = "omp-rpc")]
 fn active_omp() -> Option<ActiveDriver> {
     Some(ActiveDriver::OmpRpc(
-        agents_hub_native::OmpRpcDriver::with_timeouts(
-            agents_hub_native::OmpRpcTimeouts {
+        agents_hub::OmpRpcDriver::with_timeouts(
+            agents_hub::OmpRpcTimeouts {
                 command: Duration::from_secs(5),
                 ready: Duration::from_secs(5),
                 result: Duration::from_secs(10),
@@ -2213,7 +2213,7 @@ fn active_omp() -> Option<ActiveDriver> {
 
 #[cfg(feature = "pi-rpc")]
 fn active_pi() -> Option<ActiveDriver> {
-    Some(ActiveDriver::PiRpc(agents_hub_native::PiRpcDriver::new()))
+    Some(ActiveDriver::PiRpc(agents_hub::PiRpcDriver::new()))
 }
 
 #[cfg(not(feature = "pi-rpc"))]
@@ -2446,18 +2446,18 @@ mod tests {
         assert!(outcome.exit_success);
         assert_eq!(
             outcome.proof.leader_exit,
-            agents_hub_core::supervise::LeaderExit::Exited
+            agents_hub::supervise::LeaderExit::Exited
         );
         assert_eq!(outcome.proof.reason, ReclaimReason::Shutdown);
         assert_eq!(outcome.proof.abort, AbortObservation::NotRequested);
         assert!(matches!(
             outcome.proof.cleanup,
-            agents_hub_core::supervise::Cleanup::Done { .. }
+            agents_hub::supervise::Cleanup::Done { .. }
         ));
         assert!(matches!(
             outcome.proof.tree_exit,
-            agents_hub_core::supervise::TreeExit::Gone
-                | agents_hub_core::supervise::TreeExit::ZombiesOnly
+            agents_hub::supervise::TreeExit::Gone
+                | agents_hub::supervise::TreeExit::ZombiesOnly
         ));
     }
 
@@ -2478,15 +2478,15 @@ mod tests {
         assert_eq!(outcome.proof.abort, AbortObservation::NotRequested);
         assert_eq!(
             outcome.proof.leader_exit,
-            agents_hub_core::supervise::LeaderExit::Exited
+            agents_hub::supervise::LeaderExit::Exited
         );
         assert!(matches!(
             outcome.proof.cleanup,
-            agents_hub_core::supervise::Cleanup::Done { .. }
+            agents_hub::supervise::Cleanup::Done { .. }
         ));
         assert_eq!(
             outcome.proof.tree_exit,
-            agents_hub_core::supervise::TreeExit::Gone
+            agents_hub::supervise::TreeExit::Gone
         );
     }
 

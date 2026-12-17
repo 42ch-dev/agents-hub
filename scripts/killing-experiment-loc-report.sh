@@ -6,7 +6,7 @@ cd "$ROOT"
 
 GLUE_LIMIT=500
 SHARED_THRESHOLD=30
-DRIVER_CRATES=(crates/agents-hub-acp crates/agents-hub-native)
+DRIVER_CRATES=(crates/agents-hub/src/acp crates/agents-hub/src/native)
 
 # Physical lines without blank lines and `//` comment lines.
 count_lines() {
@@ -52,7 +52,7 @@ pure_total=0
 agentic_total=0
 for crate in "${DRIVER_CRATES[@]}"; do
   for role in shared pure agentic; do
-    role_dir="$crate/src/$role"
+    role_dir="$crate/$role"
     count=0
     if [[ -d "$role_dir" ]]; then
       files=()
@@ -90,8 +90,8 @@ fi
 echo "DRIVER_TOTALS shared=$shared_total pure=$pure_total agentic=$agentic_total"
 echo "SHARED_RATIO ${ratio}% (threshold ${SHARED_THRESHOLD}%) $ratio_verdict"
 
-# No `fn` items outside src/{shared,pure,agentic}/ in driver library sources.
-# Fixture binaries under src/bin/ are separate crates and are not driver logic.
+# No `fn` items outside src/{acp,native}/{shared,pure,agentic}/ in driver library sources.
+# Fixture binaries live in crates/agents-hub-fixtures and are not driver logic.
 fn_violations=()
 for crate in "${DRIVER_CRATES[@]}"; do
   while IFS= read -r file; do
@@ -99,8 +99,9 @@ for crate in "${DRIVER_CRATES[@]}"; do
       fn_violations+=("$file")
       echo "FN_OUTSIDE_DIRS $file"
     fi
-  done < <(find "$crate/src" -type f -name '*.rs' \
-    -not -path "*/src/shared/*" -not -path "*/src/pure/*" -not -path "*/src/agentic/*" \
+  done < <(find "$crate" -type f -name '*.rs' \
+    -not -path "*/acp/shared/*" -not -path "*/acp/pure/*" -not -path "*/acp/agentic/*" \
+    -not -path "*/native/shared/*" -not -path "*/native/pure/*" -not -path "*/native/agentic/*" \
     -not -path "*/src/bin/*" | sort)
 done
 if (( ${#fn_violations[@]} > 0 )); then

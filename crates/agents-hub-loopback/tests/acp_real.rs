@@ -15,12 +15,12 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agents_hub_acp::AcpDriver;
-use agents_hub_core::supervise::{
+use agents_hub::AcpDriver;
+use agents_hub::supervise::{
     AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
     Supervisor, TreeExit,
 };
-use agents_hub_core::{
+use agents_hub::{
     DenyAll, FrameSink, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
     StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
@@ -305,7 +305,7 @@ fn assert_child_environment() {
 
 fn manifest_args(peer: &str) -> Result<Vec<String>, String> {
     let manifest: Value =
-        serde_json::from_str(include_str!("../../agents-hub-core/harnesses.json"))
+        serde_json::from_str(include_str!("../../agents-hub/harnesses.json"))
             .map_err(|_| "invalid audited manifest".to_owned())?;
     let entry = manifest["entries"]
         .as_array()
@@ -714,7 +714,7 @@ struct SupervisedOutput {
 
 async fn supervise_wait(
     mut child: tokio::process::Child,
-    tree: agents_hub_core::supervise::TreeGuard,
+    tree: agents_hub::supervise::TreeGuard,
     budget: Duration,
 ) -> (SupervisedOutput, ReclaimProof) {
     use tokio::io::{AsyncRead, AsyncReadExt};

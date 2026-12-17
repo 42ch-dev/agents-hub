@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
-use agents_hub_core::supervise::{
+use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
+use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, Supervisor, TreeExit,
 };
-use agents_hub_core::{
+use agents_hub::{
     Capabilities, Destination, Driver, DriverId, FrameSink, PermissionDecision, PermissionRequest,
     ProbeReport, PureReasoning, Refusal, Refused, RuntimeRegistry, Session as DriverSession,
     SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
@@ -77,7 +77,7 @@ impl Backend {
             .push((driver.transport(), driver));
     }
 
-    fn runtime_handle(&self, token: &str) -> Result<agents_hub_core::RuntimeHandle, Refused> {
+    fn runtime_handle(&self, token: &str) -> Result<agents_hub::RuntimeHandle, Refused> {
         self.registry
             .list()
             .into_iter()
@@ -105,15 +105,15 @@ impl Backend {
 static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLock::new(|| {
     let backend = Backend::new();
     #[cfg(feature = "acp")]
-    backend.add_driver(Arc::new(agents_hub_acp::AcpDriver::new()));
+    backend.add_driver(Arc::new(agents_hub::AcpDriver::new()));
     #[cfg(feature = "codex")]
-    backend.add_driver(Arc::new(agents_hub_native::CodexDriver));
+    backend.add_driver(Arc::new(agents_hub::CodexDriver));
     #[cfg(feature = "claude")]
-    backend.add_driver(Arc::new(agents_hub_native::ClaudeDriver));
+    backend.add_driver(Arc::new(agents_hub::ClaudeDriver));
     #[cfg(feature = "dsh")]
-    backend.add_driver(Arc::new(agents_hub_native::DshDriver::default()));
+    backend.add_driver(Arc::new(agents_hub::DshDriver::default()));
     #[cfg(feature = "omp-rpc")]
-    backend.add_driver(Arc::new(agents_hub_native::OmpRpcDriver::new()));
+    backend.add_driver(Arc::new(agents_hub::OmpRpcDriver::new()));
     #[cfg(feature = "fixture")]
     backend.add_driver(Arc::new(fixture::ScriptedDriver));
     Mutex::new(Some(backend))
@@ -311,11 +311,11 @@ pub struct ReclaimProofView {
 impl From<ReclaimProof> for ReclaimProofView {
     fn from(proof: ReclaimProof) -> Self {
         let class = match proof.class() {
-            agents_hub_core::supervise::ReclaimClass::Reclaimed => "reclaimed",
-            agents_hub_core::supervise::ReclaimClass::Cancelled => "cancelled",
-            agents_hub_core::supervise::ReclaimClass::Timeout => "timeout",
-            agents_hub_core::supervise::ReclaimClass::DescendantsAlive => "descendants_alive",
-            agents_hub_core::supervise::ReclaimClass::Unverified => "unverified",
+            agents_hub::supervise::ReclaimClass::Reclaimed => "reclaimed",
+            agents_hub::supervise::ReclaimClass::Cancelled => "cancelled",
+            agents_hub::supervise::ReclaimClass::Timeout => "timeout",
+            agents_hub::supervise::ReclaimClass::DescendantsAlive => "descendants_alive",
+            agents_hub::supervise::ReclaimClass::Unverified => "unverified",
         };
         let (tree_exit, survivors) = match &proof.tree_exit {
             TreeExit::Gone => ("gone", 0),
@@ -568,7 +568,7 @@ pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
 
 /// Converts a kernel refusal into a JavaScript error with its stable code.
 #[must_use]
-pub fn refusal_to_js_error(refused: agents_hub_core::Refused) -> JsError {
+pub fn refusal_to_js_error(refused: agents_hub::Refused) -> JsError {
     JsError::Error(refused.message).with_code(refused.code.as_str())
 }
 
@@ -892,7 +892,7 @@ impl Session {
         this.with(|value| {
             let _session = value.session.as_ref();
             #[cfg(feature = "omp-rpc")]
-            if let Some(driver) = _session.as_any().downcast_ref::<agents_hub_native::OmpRpcSession>() {
+            if let Some(driver) = _session.as_any().downcast_ref::<agents_hub::OmpRpcSession>() {
                 let observation = driver.rpc_writes();
                 return Some(RpcWriteView {
                     writes: observation.writes(),
@@ -1179,7 +1179,7 @@ impl AgentsHub {
                 protocol: "agents-hub-fixture".to_owned(),
                 args: Vec::new(),
             };
-            let verified = agents_hub_core::VerifiedRuntime::verify(
+            let verified = agents_hub::VerifiedRuntime::verify(
                 "fixture-scripted".to_owned(),
                 transport.clone(),
                 &executable,
@@ -1287,7 +1287,7 @@ impl AgentsHub {
         let driver = backend.driver(&transport).map_err(refusal_to_js_error)?;
         let required = match contract.profile.as_str() {
             "pure_reasoning" if contract.policy.is_none() => PureReasoning::required_capabilities(),
-            "agentic" => agents_hub_core::AgenticSession::required_capabilities(),
+            "agentic" => agents_hub::AgenticSession::required_capabilities(),
             #[cfg(feature = "fixture")]
             "latency" if contract.policy.is_none() => Capabilities {
                 streaming: true,
@@ -1315,7 +1315,7 @@ impl AgentsHub {
                 &runtime,
                 &backend.registry,
                 SessionOptions {
-                    policy: agents_hub_core::DenyAll::policy(),
+                    policy: agents_hub::DenyAll::policy(),
                     cwd,
                 },
             )
@@ -1379,7 +1379,7 @@ fn current_uid() -> u32 {
 #[cfg(feature = "fixture")]
 mod fixture {
     use super::*;
-    use agents_hub_core::{Attestation, SessionSeal};
+    use agents_hub::{Attestation, SessionSeal};
     use tokio::sync::Notify;
 
     #[derive(Debug, Clone)]
@@ -1610,7 +1610,7 @@ mod fixture {
         }
         async fn probe(
             &self,
-            runtime: &agents_hub_core::RuntimeHandle,
+            runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
         ) -> Result<ProbeReport, Refused> {
             Ok(ProbeReport {
@@ -1622,7 +1622,7 @@ mod fixture {
         }
         async fn open(
             &self,
-            _runtime: &agents_hub_core::RuntimeHandle,
+            _runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
             _options: SessionOptions,
         ) -> Result<Box<dyn DriverSession>, Refused> {
@@ -1859,7 +1859,7 @@ mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agents_hub_core::Attestation;
+    use agents_hub::Attestation;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -1925,7 +1925,7 @@ mod tests {
             let (tree_exit, cleanup) = if self.state.survivors {
                 (
                     TreeExit::Alive {
-                        survivors: vec![agents_hub_core::supervise::Survivor {
+                        survivors: vec![agents_hub::supervise::Survivor {
                             pid: 4242,
                             ppid: 1,
                             comm: "fixture".to_owned(),
@@ -2202,7 +2202,7 @@ mod tests {
     #[cfg(feature = "claude")]
     #[test]
     fn claude_feature_registers_claude_driver() {
-        let driver = agents_hub_native::ClaudeDriver;
+        let driver = agents_hub::ClaudeDriver;
         let backend = backend().expect("backend");
         assert_eq!(
             backend
@@ -2216,7 +2216,7 @@ mod tests {
     #[cfg(feature = "dsh")]
     #[test]
     fn dsh_feature_registers_dsh_driver() {
-        let driver = agents_hub_native::DshDriver::default();
+        let driver = agents_hub::DshDriver::default();
         let backend = backend().expect("backend");
         assert_eq!(
             backend
@@ -2230,7 +2230,7 @@ mod tests {
     #[cfg(feature = "omp-rpc")]
     #[test]
     fn omp_rpc_feature_registers_omp_rpc_driver() {
-        let driver = agents_hub_native::OmpRpcDriver::new();
+        let driver = agents_hub::OmpRpcDriver::new();
         let backend = backend().expect("backend");
         assert_eq!(
             backend
@@ -2251,7 +2251,7 @@ mod tests {
             .find(|entry| entry.id == "omp")
             .expect("omp manifest entry");
         let transport = entry.transport.clone().expect("omp transport");
-        let driver = agents_hub_native::OmpRpcDriver::new();
+        let driver = agents_hub::OmpRpcDriver::new();
         assert_eq!(transport, driver.transport());
         let backend = backend().expect("backend");
         assert_eq!(
@@ -2269,11 +2269,11 @@ mod tests {
         let backend = backend().expect("backend");
         for transport in [
             Transport::NativeSdk {
-                sdk: agents_hub_core::Sdk::Claude,
+                sdk: agents_hub::Sdk::Claude,
                 args: Vec::new(),
             },
             Transport::NativeSdk {
-                sdk: agents_hub_core::Sdk::Dsh,
+                sdk: agents_hub::Sdk::Dsh,
                 args: Vec::new(),
             },
             Transport::Rpc {
@@ -2684,7 +2684,7 @@ mod tests {
         }
         async fn probe(
             &self,
-            runtime: &agents_hub_core::RuntimeHandle,
+            runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
         ) -> Result<ProbeReport, Refused> {
             Ok(ProbeReport {
@@ -2696,7 +2696,7 @@ mod tests {
         }
         async fn open(
             &self,
-            _runtime: &agents_hub_core::RuntimeHandle,
+            _runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
             options: SessionOptions,
         ) -> Result<Box<dyn DriverSession>, Refused> {
@@ -2733,7 +2733,7 @@ mod tests {
                 ..Capabilities::default()
             }
         }
-        async fn attest(&self) -> Result<agents_hub_core::Attestation, Refused> {
+        async fn attest(&self) -> Result<agents_hub::Attestation, Refused> {
             Err(Refusal::Unsupported.into())
         }
         async fn turn(
@@ -2785,7 +2785,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("script mode");
         }
-        let verified = agents_hub_core::VerifiedRuntime::verify(
+        let verified = agents_hub::VerifiedRuntime::verify(
             "boundary".to_owned(),
             transport.clone(),
             &script,
@@ -2870,7 +2870,7 @@ mod omp_nshm_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    use agents_hub_core::VerifiedRuntime;
+    use agents_hub::VerifiedRuntime;
 
     const MODEL: &str = r#"{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}"#;
     const OTHER_MODEL: &str = r#"{"provider":"loopback","id":"other-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}"#;

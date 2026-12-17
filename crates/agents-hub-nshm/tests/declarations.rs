@@ -1,4 +1,4 @@
-use agents_hub_core::Refusal;
+use agents_hub::Refusal;
 use nsh_core::element::description::{ExportKind, SetDescription};
 
 fn declarations() -> SetDescription {

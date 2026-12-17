@@ -1,0 +1,1198 @@
+//! Official Agent Client Protocol driver over a host-owned process tree.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::process::ChildStdout;
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    AgentCapabilities, CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest,
+    PromptRequest, RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate,
+    StopReason as AcpStopReason, TextContent, ToolCallContent, ToolCallUpdate,
+};
+use agent_client_protocol::{
+    Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
+    on_receive_request,
+};
+use crate::supervise::{
+    AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest, SpawnSpec,
+    StdioMode, Supervisor, TreeStdio,
+};
+use crate::{
+    Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest,
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+use crate::acp::agentic::permission_response;
+
+const STARTUP_BUDGET: Duration = Duration::from_secs(2);
+const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
+const SESSION_BUDGET: Duration = Duration::from_secs(5);
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+struct Deadlines {
+    started: Instant,
+    latency_started: Instant,
+}
+
+impl Deadlines {
+    fn new() -> Self {
+        let started = Instant::now();
+        Self {
+            started,
+            latency_started: started,
+        }
+    }
+
+    fn startup_deadline(&self) -> Instant {
+        self.started + STARTUP_BUDGET
+    }
+
+    fn total_deadline(&self) -> Instant {
+        self.started + HANDSHAKE_BUDGET
+    }
+
+    fn mark_handshake_start(&mut self) {
+        self.latency_started = Instant::now();
+    }
+
+    fn handshake_latency(&self) -> Duration {
+        self.latency_started.elapsed()
+    }
+
+    fn remaining(&self, stage: HandshakeStage, bound: Duration) -> Duration {
+        let deadline = match stage {
+            HandshakeStage::Startup => self.startup_deadline(),
+            HandshakeStage::Initialize | HandshakeStage::SessionNew => self.total_deadline(),
+        };
+        bound.min(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn shutdown_request(&self) -> ReclaimRequest {
+        ReclaimRequest {
+            reason: crate::supervise::ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: ReclaimBudget::default(),
+        }
+    }
+
+    fn cleanup_error(&self, mut primary: Refused, proof: &ReclaimProof) -> Refused {
+        use crate::supervise::{Cleanup, TreeExit};
+        let reclaimed = matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly)
+            && matches!(proof.cleanup, Cleanup::Done { .. });
+        let timed_out = Instant::now() >= self.total_deadline();
+        if reclaimed {
+            if timed_out {
+                primary.message = format!("{}; TIMEOUT:shutdown", primary.message);
+                primary.code = Refusal::Timeout;
+            }
+            return primary;
+        }
+        let mut message = if timed_out {
+            format!("{}; TIMEOUT:shutdown", primary.message)
+        } else {
+            format!("{}; reclaim={:?}", primary.message, proof.class())
+        };
+        if timed_out {
+            message.push_str("; reclaim not verified");
+        }
+        primary.code = if timed_out {
+            Refusal::Timeout
+        } else if matches!(proof.tree_exit, TreeExit::Alive { .. }) {
+            Refusal::DescendantsAlive
+        } else {
+            Refusal::ReclaimUnverified
+        };
+        primary.message = message;
+        primary
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandshakeStage {
+    Startup,
+    Initialize,
+    SessionNew,
+}
+
+impl HandshakeStage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Initialize => "initialize",
+            Self::SessionNew => "session/new",
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Startup => 0,
+            Self::Initialize => 1,
+            Self::SessionNew => 2,
+        }
+    }
+
+    const fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Initialize,
+            2 => Self::SessionNew,
+            _ => Self::Startup,
+        }
+    }
+}
+
+const UNSET_MS: u64 = u64::MAX;
+
+struct HandshakeTrace {
+    started: Instant,
+    stage: AtomicU8,
+    first_byte: AtomicBool,
+    startup_timed_out: AtomicBool,
+    first_byte_ms: AtomicU64,
+    initialize_ms: AtomicU64,
+    session_new_ms: AtomicU64,
+}
+
+impl HandshakeTrace {
+    fn new(started: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            started,
+            stage: AtomicU8::new(HandshakeStage::Startup.code()),
+            first_byte: AtomicBool::new(false),
+            startup_timed_out: AtomicBool::new(false),
+            first_byte_ms: AtomicU64::new(UNSET_MS),
+            initialize_ms: AtomicU64::new(UNSET_MS),
+            session_new_ms: AtomicU64::new(UNSET_MS),
+        })
+    }
+
+    fn stage(&self) -> HandshakeStage {
+        HandshakeStage::from_code(self.stage.load(Ordering::SeqCst))
+    }
+
+    fn set_stage(&self, stage: HandshakeStage) {
+        self.stage.store(stage.code(), Ordering::SeqCst);
+    }
+
+    fn mark_first_byte(&self) {
+        self.record_ms(&self.first_byte_ms);
+        if !self.first_byte.swap(true, Ordering::SeqCst) && self.stage() == HandshakeStage::Startup
+        {
+            self.set_stage(HandshakeStage::Initialize);
+        }
+    }
+
+    fn mark_stage(&self, stage: HandshakeStage) {
+        match stage {
+            HandshakeStage::Startup => self.record_ms(&self.first_byte_ms),
+            HandshakeStage::Initialize => self.record_ms(&self.initialize_ms),
+            HandshakeStage::SessionNew => self.record_ms(&self.session_new_ms),
+        }
+    }
+
+    fn record_ms(&self, slot: &AtomicU64) {
+        let _ = slot.compare_exchange(
+            UNSET_MS,
+            self.started
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(UNSET_MS - 1),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn summary(&self) -> String {
+        let stamp = |value: u64| {
+            if value == UNSET_MS {
+                "none".to_owned()
+            } else {
+                format!("{value}ms")
+            }
+        };
+        format!(
+            "first_byte_ms={} initialize_ms={} session_new_ms={} total_ms={}ms",
+            stamp(self.first_byte_ms.load(Ordering::SeqCst)),
+            stamp(self.initialize_ms.load(Ordering::SeqCst)),
+            stamp(self.session_new_ms.load(Ordering::SeqCst)),
+            self.started.elapsed().as_millis(),
+        )
+    }
+
+    fn timeout(&self, stage: HandshakeStage) -> Refused {
+        refused(
+            Refusal::Timeout,
+            format!(
+                "ACP handshake timed out during {} ({})",
+                stage.as_str(),
+                self.summary()
+            ),
+        )
+    }
+
+    fn mark_startup_timeout(&self) {
+        self.startup_timed_out.store(true, Ordering::SeqCst);
+    }
+
+    fn startup_timed_out(&self) -> bool {
+        self.startup_timed_out.load(Ordering::SeqCst)
+    }
+
+    fn classify_error(&self, error: AcpError) -> Refused {
+        if self.startup_timed_out() {
+            self.timeout(HandshakeStage::Startup)
+        } else {
+            map_acp_error(error)
+        }
+    }
+}
+
+struct FirstByteReader {
+    inner: ChildStdout,
+    trace: Arc<HandshakeTrace>,
+    startup: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl FirstByteReader {
+    fn with_startup(inner: ChildStdout, trace: Arc<HandshakeTrace>, startup: Instant) -> Self {
+        Self {
+            inner,
+            trace,
+            startup: Some(Box::pin(tokio::time::sleep_until(startup.into()))),
+        }
+    }
+}
+
+impl AsyncRead for FirstByteReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Some(startup) = self.startup.as_mut() {
+            if startup.as_mut().poll(cx).is_ready() {
+                self.trace.mark_startup_timeout();
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "ACP first byte exceeded startup bound",
+                )));
+            }
+        }
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            self.startup = None;
+            self.trace.startup_timed_out.store(false, Ordering::SeqCst);
+        }
+        if let Poll::Ready(Ok(())) = &poll {
+            if buf.filled().len() > before {
+                self.trace.mark_first_byte();
+                self.startup = None;
+            }
+        }
+        poll
+    }
+}
+
+async fn wait_handshake<T>(
+    ready_rx: &mut oneshot::Receiver<Result<T, Refused>>,
+    trace: &HandshakeTrace,
+    deadlines: &Deadlines,
+) -> Result<T, Refused> {
+    match tokio::time::timeout_at(deadlines.total_deadline().into(), ready_rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => {
+            if trace.startup_timed_out() {
+                Err(trace.timeout(HandshakeStage::Startup))
+            } else {
+                Err(refused(
+                    Refusal::ProtocolError,
+                    "ACP connection ended during handshake",
+                ))
+            }
+        }
+        Err(_) => Err(trace.timeout(trace.stage())),
+    }
+}
+
+/// Capabilities this driver can prove before a session is opened.
+fn declared_capabilities() -> Capabilities {
+    Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: false,
+        destination_attestation: false,
+        permission_policy: true,
+        mcp_injection: false,
+        resume: false,
+    }
+}
+
+fn refused(code: Refusal, message: impl Into<String>) -> Refused {
+    Refused {
+        code,
+        message: message.into(),
+        source: None,
+    }
+}
+
+fn map_acp_error(error: AcpError) -> Refused {
+    let code = if error.code == ErrorCode::REQUEST_CANCELLED {
+        Refusal::Cancelled
+    } else {
+        Refusal::ProtocolError
+    };
+    Refused {
+        code,
+        // Peer text may echo request or credential material.
+        message: "ACP peer returned an error".to_owned(),
+        source: Some(Box::new(error)),
+    }
+}
+
+fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
+    Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: false,
+        destination_attestation: false,
+        permission_policy: true,
+        mcp_injection: false,
+        resume: capabilities.load_session,
+    }
+}
+
+fn map_stop(reason: AcpStopReason) -> StopReason {
+    match reason {
+        AcpStopReason::EndTurn => StopReason::EndTurn,
+        AcpStopReason::MaxTurnRequests => StopReason::MaxTurns,
+        AcpStopReason::Cancelled => StopReason::Cancelled,
+        _ => StopReason::Refused(Refusal::Unsupported),
+    }
+}
+
+fn content_text(content: &ContentBlock) -> Option<String> {
+    match content {
+        ContentBlock::Text(text) => Some(text.text.clone()),
+        _ => None,
+    }
+}
+
+fn tool_update_output(update: &ToolCallUpdate) -> String {
+    if let Some(output) = &update.fields.raw_output {
+        return output.to_string();
+    }
+    if let Some(content) = &update.fields.content {
+        let joined = content
+            .iter()
+            .filter_map(|entry| match entry {
+                ToolCallContent::Content(content) => content_text(&content.content),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        if !joined.is_empty() {
+            return joined;
+        }
+    }
+    String::new()
+}
+
+fn map_update(update: &SessionUpdate) -> Option<TurnFrame> {
+    match update {
+        SessionUpdate::AgentMessageChunk(chunk) => {
+            content_text(&chunk.content).map(|delta| TurnFrame::Text { delta })
+        }
+        SessionUpdate::AgentThoughtChunk(chunk) => {
+            content_text(&chunk.content).map(|delta| TurnFrame::Thought { delta })
+        }
+        SessionUpdate::ToolCall(call) => Some(TurnFrame::ToolCall {
+            id: call.tool_call_id.0.to_string(),
+            name: call.name.clone().unwrap_or_else(|| call.title.clone()),
+            input: call.raw_input.clone().unwrap_or_default(),
+        }),
+        SessionUpdate::ToolCallUpdate(update) => Some(TurnFrame::ToolCallUpdate {
+            id: update.tool_call_id.0.to_string(),
+            output: tool_update_output(update),
+        }),
+        SessionUpdate::Plan(plan) => Some(TurnFrame::Status {
+            message: plan
+                .entries
+                .iter()
+                .map(|entry| entry.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }),
+        _ => None,
+    }
+}
+
+enum TurnEvent {
+    Frame(TurnFrame),
+    Done(Result<TurnOutcome, Refused>),
+}
+
+struct SessionShared {
+    session: Mutex<Option<SessionId>>,
+    turn: Mutex<Option<(u64, mpsc::UnboundedSender<TurnEvent>)>>,
+    next_turn: AtomicU64,
+    active: watch::Sender<bool>,
+}
+
+fn map_notification(
+    notification: &SessionNotification,
+    shared: &SessionShared,
+) -> Option<TurnFrame> {
+    let expected = shared.session.lock().ok()?.clone()?;
+    if notification.session_id != expected {
+        return None;
+    }
+    map_update(&notification.update)
+}
+
+async fn spawn_acp(
+    supervisor: &Supervisor,
+    runtime: &RuntimeHandle,
+    registry: &RuntimeRegistry,
+    cwd: &Path,
+) -> Result<(ProcessTree, TreeStdio, RuntimeHandle), Refused> {
+    registry.revalidate(runtime)?;
+    let verified = registry.resolve(runtime)?;
+    let Transport::Acp { args } = &verified.transport else {
+        return Err(refused(
+            Refusal::Unsupported,
+            "runtime transport is not ACP",
+        ));
+    };
+    let program = verified.canonical.clone();
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    const ENV_ALLOWLIST: &[&str] = &[
+        "PATH",
+        "HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "TMPDIR",
+        "SHELL",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "FIXTURE_PLAN",
+        "FIXTURE_PID_FILE",
+    ];
+    let env: Vec<(String, OsString)> = std::env::vars_os()
+        .filter(|(key, _)| key.to_str().is_some_and(|key| ENV_ALLOWLIST.contains(&key)))
+        .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
+        .collect();
+    let spec = SpawnSpec {
+        program: &program,
+        args: &os_args,
+        cwd,
+        env: &env,
+        stdin: StdioMode::Piped,
+        stdout: StdioMode::Piped,
+        stderr: StdioMode::Null,
+    };
+    let spawned = supervisor.spawn(spec).await?;
+    let (tree, stdio) = spawned.into_parts();
+    Ok((tree, stdio, runtime.clone()))
+}
+
+/// The ACP driver implementing the foundation driver contract.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AcpDriver {
+    supervisor: Supervisor,
+}
+
+impl AcpDriver {
+    /// Creates an ACP driver backed by the host supervisor.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            supervisor: Supervisor::new(),
+        }
+    }
+
+    /// Opens a session returning the concrete session with its reclaim handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when the runtime cannot be resolved, spawned or handshaken.
+    pub async fn open_session(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<AcpSession, Refused> {
+        let declared = declared_capabilities();
+        let deadlines = Deadlines::new();
+        let (mut tree, stdio, runtime_handle) =
+            spawn_acp(&self.supervisor, runtime, registry, &options.cwd).await?;
+
+        let active = watch::channel(false).0;
+        let shared = Arc::new(SessionShared {
+            session: Mutex::new(None),
+            turn: Mutex::new(None),
+            next_turn: AtomicU64::new(0),
+            active: active.clone(),
+        });
+        let trace = HandshakeTrace::new(deadlines.started);
+        let (ready_tx, mut ready_rx) =
+            oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
+
+        let policy = options.policy.clone();
+        let cwd = options.cwd.clone();
+        let notify_shared = shared.clone();
+        let init_shared = shared.clone();
+        let task_trace = trace.clone();
+        let builder = Client
+            .v1()
+            .name("agents-hub")
+            .on_receive_notification(
+                async move |notification: SessionNotification, _cx| {
+                    if let Some(frame) = map_notification(&notification, &notify_shared) {
+                        let slot = notify_shared.turn.lock().expect("turn slot lock");
+                        if let Some((_, tx)) = slot.as_ref() {
+                            let _ = tx.send(TurnEvent::Frame(frame));
+                        }
+                    }
+                    Ok(())
+                },
+                on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |request: RequestPermissionRequest, responder, _cx| {
+                    responder.respond(permission_response(&request, &policy).await)
+                },
+                on_receive_request!(),
+            );
+        let transport = ByteStreams::new(
+            stdio.stdin.compat_write(),
+            FirstByteReader::with_startup(
+                stdio.stdout,
+                trace.clone(),
+                deadlines.startup_deadline(),
+            )
+            .compat(),
+        );
+        let join = tokio::spawn(async move {
+            let result = builder
+                .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+                    let init = match tokio::time::timeout(
+                        deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+                        connection
+                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .block_task(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(response)) => response,
+                        Ok(Err(error)) => {
+                            let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            let _ =
+                                ready_tx.send(Err(task_trace.timeout(HandshakeStage::Initialize)));
+                            return Ok(());
+                        }
+                    };
+                    task_trace.mark_stage(HandshakeStage::Initialize);
+                    let negotiated = declared.narrow(observed_from_agent(&init.agent_capabilities));
+                    task_trace.set_stage(HandshakeStage::SessionNew);
+                    let new_session = match tokio::time::timeout(
+                        deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                        connection
+                            .send_request(NewSessionRequest::new(cwd))
+                            .block_task(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(response)) => response,
+                        Ok(Err(error)) => {
+                            let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                            return Ok(());
+                        }
+                        Err(_) => {
+                            let _ =
+                                ready_tx.send(Err(task_trace.timeout(HandshakeStage::SessionNew)));
+                            return Ok(());
+                        }
+                    };
+                    task_trace.mark_stage(HandshakeStage::SessionNew);
+                    *init_shared.session.lock().expect("session slot lock") =
+                        Some(new_session.session_id.clone());
+                    let _ =
+                        ready_tx.send(Ok((connection.clone(), new_session.session_id, negotiated)));
+
+                    connection.incoming_closed().await;
+                    Ok(())
+                })
+                .await;
+            let _ = result;
+        });
+        let handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
+        match handshake {
+            Ok((connection, session_id, negotiated)) => Ok(AcpSession {
+                id: SessionHandle::mint(),
+                negotiated,
+                connection,
+                session_id,
+                shared,
+                process: Mutex::new(Some(tree)),
+                connection_task: Mutex::new(Some(join)),
+
+                runtime: runtime_handle,
+                closed: AtomicBool::new(false),
+                close_proof: Mutex::new(None),
+            }),
+            Err(mut refusal) => {
+                if let crate::supervise::LeaderState::Exited(status) = tree.leader() {
+                    if !status.success() {
+                        refusal =
+                            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
+                    } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out()
+                    {
+                        refusal = refused(
+                            Refusal::ProtocolError,
+                            "ACP process closed before handshake completed",
+                        );
+                    }
+                }
+
+                join.abort();
+                let proof = tree.reclaim(deadlines.shutdown_request()).await;
+                Err(deadlines.cleanup_error(refusal, &proof))
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Driver for AcpDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Acp
+    }
+
+    fn transport(&self) -> Transport {
+        Transport::Acp { args: Vec::new() }
+    }
+
+    fn declared(&self) -> Capabilities {
+        declared_capabilities()
+    }
+
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        let declared = declared_capabilities();
+        let mut deadlines = Deadlines::new();
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let (mut tree, stdio, runtime_handle) =
+            spawn_acp(&self.supervisor, runtime, registry, &cwd).await?;
+
+        let policy = DenyAll::policy();
+        let trace = HandshakeTrace::new(deadlines.started);
+        let (ready_tx, mut ready_rx) =
+            oneshot::channel::<Result<(Duration, Capabilities), Refused>>();
+        let builder = Client
+            .v1()
+            .name("agents-hub")
+            .on_receive_notification(
+                async move |_notification: SessionNotification, _cx| Ok(()),
+                on_receive_notification!(),
+            )
+            .on_receive_request(
+                async move |request: RequestPermissionRequest, responder, _cx| {
+                    responder.respond(permission_response(&request, &policy).await)
+                },
+                on_receive_request!(),
+            );
+        let transport = ByteStreams::new(
+            stdio.stdin.compat_write(),
+            FirstByteReader::with_startup(
+                stdio.stdout,
+                trace.clone(),
+                deadlines.startup_deadline(),
+            )
+            .compat(),
+        );
+        deadlines.mark_handshake_start();
+        let task_trace = trace.clone();
+        let join = tokio::spawn(async move {
+            let result = builder
+                .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
+                    let outcome = match tokio::time::timeout(
+                        deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+                        connection
+                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .block_task(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(init)) => {
+                            task_trace.mark_stage(HandshakeStage::Initialize);
+                            Ok((
+                                deadlines.handshake_latency(),
+                                declared.narrow(observed_from_agent(&init.agent_capabilities)),
+                            ))
+                        }
+                        Ok(Err(error)) => Err(task_trace.classify_error(error)),
+                        Err(_) => Err(task_trace.timeout(HandshakeStage::Initialize)),
+                    };
+                    let _ = ready_tx.send(outcome);
+                    Ok(())
+                })
+                .await;
+            let _ = result;
+        });
+        let mut handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
+        if let Err(refusal) = &mut handshake {
+            if let crate::supervise::LeaderState::Exited(status) = tree.leader() {
+                if !status.success() {
+                    *refusal = refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
+                } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out() {
+                    *refusal = refused(
+                        Refusal::ProtocolError,
+                        "ACP process closed before handshake completed",
+                    );
+                }
+            }
+        }
+        join.abort();
+        let proof = tree.reclaim(deadlines.shutdown_request()).await;
+        let handshake = match handshake {
+            Ok(value) => {
+                if !matches!(
+                    proof.cleanup,
+                    crate::supervise::Cleanup::Done { .. }
+                ) || !matches!(
+                    proof.tree_exit,
+                    crate::supervise::TreeExit::Gone
+                        | crate::supervise::TreeExit::ZombiesOnly
+                ) {
+                    Err(deadlines.cleanup_error(
+                        refused(
+                            Refusal::DescendantsAlive,
+                            format!("ACP probe reclaim={:?}", proof.class()),
+                        ),
+                        &proof,
+                    ))
+                } else {
+                    Ok(value)
+                }
+            }
+            Err(refusal) => Err(deadlines.cleanup_error(refusal, &proof)),
+        };
+        let (handshake, negotiated) = handshake?;
+        Ok(ProbeReport {
+            runtime: runtime_handle,
+            driver: DriverId::Acp,
+            negotiated,
+            handshake,
+        })
+    }
+
+    async fn open(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        Ok(Box::new(
+            self.open_session(runtime, registry, options).await?,
+        ))
+    }
+}
+
+/// A live ACP session with an explicit reclaim handle.
+pub struct AcpSession {
+    id: SessionHandle,
+    negotiated: Capabilities,
+    connection: ConnectionTo<Agent>,
+    session_id: SessionId,
+    shared: Arc<SessionShared>,
+    process: Mutex<Option<ProcessTree>>,
+    connection_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+
+    runtime: RuntimeHandle,
+    closed: AtomicBool,
+    close_proof: Mutex<Option<ReclaimProof>>,
+}
+
+impl AcpSession {
+    /// Returns the runtime handle this session was opened on.
+    #[must_use]
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.runtime
+    }
+
+    /// Reclaims the process tree and returns the supervisor's proof.
+    pub async fn reclaim(&self, request: ReclaimRequest) -> Result<ReclaimProof, Refused> {
+        if let Some(proof) = self.close_proof.lock().expect("close proof lock").as_ref() {
+            return Ok(proof.clone());
+        }
+        let tree = self.process.lock().expect("process lock").take();
+        let proof = match tree {
+            Some(tree) => tree.reclaim(request).await,
+            None => return Err(Refusal::HandleClosed.into()),
+        };
+        *self.close_proof.lock().expect("close proof lock") = Some(proof.clone());
+        if let Some(handle) = self.connection_task.lock().expect("task lock").take() {
+            handle.abort();
+        }
+
+        Ok(proof)
+    }
+}
+
+#[async_trait::async_trait]
+impl Session for AcpSession {
+    fn id(&self) -> SessionHandle {
+        self.id.clone()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.negotiated
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        crate::acp::pure::attest().await
+    }
+
+    async fn turn(
+        &self,
+        request: TurnRequest,
+        sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        let prompt = match request {
+            TurnRequest::PureReasoning(pure) => crate::acp::pure::prepare_pure(pure).await?,
+            TurnRequest::Agentic { prompt } => prompt,
+            TurnRequest::OneShot(task) => task.prompt,
+        };
+        let turn_id = self.shared.next_turn.fetch_add(1, Ordering::SeqCst) + 1;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        {
+            let mut slot = self.shared.turn.lock().expect("turn slot lock");
+            if slot.is_some() {
+                return Err(refused(
+                    Refusal::InvalidInput,
+                    "a turn is already in progress",
+                ));
+            }
+            *slot = Some((turn_id, tx.clone()));
+        }
+        self.shared.active.send_replace(true);
+        let shared = self.shared.clone();
+        let connection = self.connection.clone();
+        let session_id = self.session_id.clone();
+        tokio::spawn(async move {
+            let result = connection
+                .send_request(PromptRequest::new(
+                    session_id,
+                    vec![ContentBlock::Text(TextContent::new(prompt))],
+                ))
+                .block_task()
+                .await
+                .map(|response| TurnOutcome {
+                    stop: map_stop(response.stop_reason),
+                    usage: None,
+                })
+                .map_err(map_acp_error);
+            {
+                let mut slot = shared.turn.lock().expect("turn slot lock");
+                if slot.as_ref().is_some_and(|(id, _)| *id == turn_id) {
+                    *slot = None;
+                }
+            }
+            shared.active.send_replace(false);
+            let _ = tx.send(TurnEvent::Done(result));
+        });
+        loop {
+            match rx.recv().await {
+                Some(TurnEvent::Frame(frame)) => sink.push(frame)?,
+                Some(TurnEvent::Done(result)) => return result,
+                None => {
+                    return Err(refused(
+                        Refusal::ProtocolError,
+                        "turn event channel closed before the outcome",
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        self.connection
+            .send_notification_to(Agent, CancelNotification::new(self.session_id.clone()))
+            .map_err(map_acp_error)?;
+        let mut active = self.shared.active.subscribe();
+        if *active.borrow() {
+            let _ = active.wait_for(|active| !*active).await;
+        }
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        self.closed.store(true, Ordering::SeqCst);
+        self.reclaim(ReclaimRequest {
+            reason: crate::supervise::ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: crate::supervise::ReclaimBudget::default(),
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervise::{
+        AbortObservation, Cleanup, LeaderExit, ReclaimReason, TreeExit,
+    };
+
+    #[test]
+    fn handshake_latency_excludes_pre_connect_spawn_window() {
+        let now = Instant::now();
+        let mut deadlines = Deadlines::new();
+        deadlines.started = now
+            .checked_sub(Duration::from_secs(4))
+            .expect("past instant");
+        deadlines.latency_started = deadlines.started;
+        deadlines.mark_handshake_start();
+        assert!(deadlines.handshake_latency() < Duration::from_secs(1));
+        assert_eq!(
+            deadlines.total_deadline(),
+            deadlines.started + HANDSHAKE_BUDGET
+        );
+        assert!(deadlines.total_deadline() < now + HANDSHAKE_BUDGET);
+    }
+
+    #[test]
+    fn expired_handshake_cleanup_budget_is_nonzero_and_bounded() {
+        let now = Instant::now();
+        let mut deadlines = Deadlines::new();
+        deadlines.started = now
+            .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
+            .expect("past instant");
+        let request = deadlines.shutdown_request();
+        assert_eq!(request.budget, ReclaimBudget::default());
+        assert!(request.budget.term_grace > Duration::ZERO);
+        assert!(request.budget.kill_grace > Duration::ZERO);
+    }
+
+    #[test]
+    fn unclean_reclaim_proof_is_structured_reclaim_unverified() {
+        let proof = ReclaimProof {
+            pgid: None,
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "cleanup failed".to_owned(),
+            },
+        };
+        let deadlines = Deadlines::new();
+        let refusal =
+            deadlines.cleanup_error(refused(Refusal::ProtocolError, "peer refused"), &proof);
+        assert_eq!(refusal.code, Refusal::ReclaimUnverified);
+        assert!(
+            refusal.message.contains("peer refused") && refusal.message.contains("reclaim="),
+            "unexpected message: {}",
+            refusal.message
+        );
+
+        let now = Instant::now();
+        let mut expired = Deadlines::new();
+        expired.started = now
+            .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
+            .expect("past instant");
+        let refusal = expired.cleanup_error(refused(Refusal::Timeout, "handshake timed out"), &proof);
+        assert_eq!(refusal.code, Refusal::Timeout);
+        assert!(
+            refusal.message.contains("TIMEOUT:shutdown")
+                && refusal.message.contains("reclaim not verified"),
+            "unexpected message: {}",
+            refusal.message
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn expired_handshake_cleanup_succeeds_and_reports_shutdown_overrun() {
+        let now = Instant::now();
+        let mut deadlines = Deadlines::new();
+        deadlines.started = now
+            .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
+            .expect("past instant");
+        let args = [OsString::from("30")];
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: Path::new("/bin/sleep"),
+                args: &args,
+                cwd: Path::new("/"),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .expect("spawn sleep");
+        let (tree, stdio) = spawned.into_parts();
+        drop(stdio);
+        let proof = tree.reclaim(deadlines.shutdown_request()).await;
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:#?}");
+        assert!(
+            matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
+            "{proof:#?}"
+        );
+        let refusal =
+            deadlines.cleanup_error(refused(Refusal::Timeout, "handshake timed out"), &proof);
+        assert_eq!(refusal.code, Refusal::Timeout);
+        assert!(
+            refusal.message.contains("TIMEOUT:shutdown"),
+            "unexpected message: {}",
+            refusal.message
+        );
+        assert!(
+            !refusal.message.contains("reclaim not verified"),
+            "cleanup proof was lost: {}",
+            refusal.message
+        );
+    }
+
+    #[test]
+    fn unclean_probe_reclaim_maps_surviving_tree_to_descendants_alive() {
+        let deadlines = Deadlines::new();
+        let proof = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Alive { survivors: vec![] },
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: true,
+            },
+        };
+        let refusal = deadlines.cleanup_error(
+            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully"),
+            &proof,
+        );
+        assert_eq!(refusal.code, Refusal::DescendantsAlive);
+        assert_ne!(refusal.code, Refusal::ProbeFailed);
+        assert!(
+            refusal.message.contains("ACP process exited unsuccessfully"),
+            "primary message lost: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("reclaim=DescendantsAlive"),
+            "reclaim class lost: {}",
+            refusal.message
+        );
+    }
+
+    #[test]
+    fn non_surviving_unclean_reclaim_maps_to_reclaim_unverified() {
+        let deadlines = Deadlines::new();
+        let proof = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "cleanup could not be proven".to_owned(),
+            },
+        };
+        let refusal = deadlines.cleanup_error(
+            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully"),
+            &proof,
+        );
+        assert_eq!(refusal.code, Refusal::ReclaimUnverified);
+        assert_ne!(refusal.code, Refusal::ProbeFailed);
+        assert!(
+            refusal.message.contains("reclaim=Unverified"),
+            "reclaim class lost: {}",
+            refusal.message
+        );
+    }
+
+    #[test]
+    fn clean_probe_reclaim_preserves_primary_refusal_code() {
+        let deadlines = Deadlines::new();
+        let proof = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::Exited,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        };
+        let refusal = deadlines.cleanup_error(
+            refused(Refusal::CapabilityUnproven, "capability not proven"),
+            &proof,
+        );
+        assert_eq!(refusal.code, Refusal::CapabilityUnproven);
+        assert_eq!(refusal.message, "capability not proven");
+    }
+
+    #[test]
+    fn timed_out_unclean_reclaim_keeps_timeout_rewrite() {
+        let now = Instant::now();
+        let mut deadlines = Deadlines::new();
+        deadlines.started = now
+            .checked_sub(HANDSHAKE_BUDGET + Duration::from_secs(1))
+            .expect("past instant");
+        let proof = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "reclaim deadline elapsed".to_owned(),
+            },
+        };
+        let refusal = deadlines.cleanup_error(
+            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully"),
+            &proof,
+        );
+        assert_eq!(refusal.code, Refusal::Timeout);
+        assert!(
+            refusal.message.contains("TIMEOUT:shutdown"),
+            "unexpected message: {}",
+            refusal.message
+        );
+        assert!(
+            refusal.message.contains("reclaim not verified"),
+            "unclean proof was lost: {}",
+            refusal.message
+        );
+    }
+}

@@ -9,8 +9,8 @@ use agents_hub_conformance::{
 use agents_hub_conformance::{
     ConformanceTier, RealConformanceReport, RealConformanceRequest, RealStatus,
 };
-use agents_hub_core::DriverId;
-use agents_hub_core::supervise::ReclaimClass;
+use agents_hub::DriverId;
+use agents_hub::supervise::ReclaimClass;
 
 fn use_built_binary() {
     static ONCE: Once = Once::new();
@@ -191,7 +191,7 @@ async fn disabled_feature_skips_and_invalid_mismatch_fails() {
         assert_eq!(
             result.status,
             CheckStatus::Fail {
-                code: agents_hub_core::Refusal::Unsupported
+                code: agents_hub::Refusal::Unsupported
             }
         );
     }
@@ -207,7 +207,7 @@ async fn disabled_feature_skips_and_invalid_mismatch_fails() {
             assert_eq!(
                 result.status,
                 CheckStatus::Fail {
-                    code: agents_hub_core::Refusal::InvalidInput
+                    code: agents_hub::Refusal::InvalidInput
                 }
             );
         }
@@ -333,7 +333,7 @@ async fn local_acp_process_probe_and_reclaim_pass() {
     let target = bin.join("hermes");
     symlink(binary, &target).expect("link ACP fixture");
     let uid = std::fs::metadata(&home).expect("home metadata").uid();
-    let env = agents_hub_core::discovery::ProbeEnv {
+    let env = agents_hub::discovery::ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
         home,
         uid,
@@ -413,7 +413,7 @@ int main(void) {{
         String::from_utf8_lossy(&compiled.stderr)
     );
     let uid = std::fs::metadata(&home).expect("home metadata").uid();
-    let env = agents_hub_core::discovery::ProbeEnv {
+    let env = agents_hub::discovery::ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
         home,
         uid,

@@ -1,0 +1,636 @@
+//! Deterministic fixture for the supervised `omp --mode rpc` PureReasoning driver.
+//!
+//! Scenario selection is read by the fixture from `fixture-scenario` in the
+//! caller directory beside its private run directory. The shipped driver never
+//! reads or copies that test input. The fixture never reads credentials or
+//! contacts a provider.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+static NEXT_CHUNK_ID: AtomicU64 = AtomicU64::new(1);
+
+struct Consent {
+    provider: String,
+    model_id: String,
+    api: String,
+    base_url: String,
+}
+
+fn main() {
+    run();
+}
+
+fn run() {
+    let args: Vec<String> = std::env::args().collect();
+    let cwd = std::env::current_dir().expect("fixture cwd");
+    let scenario_path = {
+        let local = cwd.join("fixture-scenario");
+        if local.exists() {
+            local
+        } else {
+            cwd.parent()
+                .map(|parent| parent.join("fixture-scenario"))
+                .unwrap_or(local)
+        }
+    };
+    let scenario = fs::read_to_string(scenario_path)
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_else(|_| "positive".to_owned());
+    write_json(&cwd.join("fixture-args.json"), &json!(args));
+    let mut env_map = Map::new();
+    for (key, value) in std::env::vars_os() {
+        env_map.insert(
+            key.to_string_lossy().into_owned(),
+            Value::String(value.to_string_lossy().into_owned()),
+        );
+    }
+    write_json(&cwd.join("fixture-env.json"), &Value::Object(env_map));
+
+    let mut pids = vec![std::process::id()];
+    let child: Option<Child> = if matches!(scenario.as_str(), "cancel" | "child") {
+        Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    } else {
+        None
+    };
+    if let Some(child) = child.as_ref() {
+        pids.push(child.id());
+    }
+    let pids_text = pids
+        .iter()
+        .map(|pid| pid.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = fs::write(cwd.join("fixture-pids"), format!("{pids_text}\n"));
+
+    if scenario == "timeout-ready" {
+        hang();
+    }
+    if scenario == "eof" {
+        // Close the read end of the driver's pipe without exiting, so reclaim
+        // observes a live process tree rather than an already-exited group.
+        unsafe extern "C" {
+            fn close(fd: i32) -> i32;
+        }
+        unsafe {
+            close(1);
+        }
+        hang();
+    }
+
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    if scenario == "unexpected-ready" {
+        send_line(
+            &mut out,
+            &json!({"type": "ready", "supportedProtocolVersions": [2]}),
+        );
+        send_line(
+            &mut out,
+            &json!({"type": "ready", "supportedProtocolVersions": [2]}),
+        );
+    } else {
+        send_frame(
+            &mut out,
+            &scenario,
+            &json!({"type": "ready", "supportedProtocolVersions": [2]}),
+        );
+    }
+    if scenario == "malformed" {
+        let _ = out.write_all(b"not-json\n");
+        let _ = out.flush();
+        hang();
+    }
+    if scenario == "oversized-line" {
+        let padding = "a".repeat(1024 * 1024 + 16);
+        let line = json!({"type": "pad", "data": padding}).to_string();
+        let _ = out.write_all(line.as_bytes());
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
+        hang();
+    }
+
+    let consent = parse_consent(&args, &cwd);
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        let line = match lines.next() {
+            Some(Ok(line)) => line,
+            // Stay alive after stdin EOF so the supervisor reclaim ladder sees a
+            // live process tree instead of a gap where the leader already exited.
+            _ => hang(),
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(parsed) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(object) = parsed.as_object() else {
+            continue;
+        };
+        let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+        let id = object.get("id").cloned().unwrap_or(Value::Null);
+        match kind {
+            "negotiate_protocol" => match scenario.as_str() {
+                "wrong-id" => send_frame(
+                    &mut out,
+                    &scenario,
+                    &json!({"type": "response", "id": "wrong-id", "success": true}),
+                ),
+                "unexpected-response" => send_frame(
+                    &mut out,
+                    &scenario,
+                    &json!({
+                        "type": "prompt_result",
+                        "id": id,
+                        "status": "completed",
+                        "sessionSettled": true
+                    }),
+                ),
+                "success-false" => send_frame(
+                    &mut out,
+                    &scenario,
+                    &json!({"type": "response", "id": id, "success": false}),
+                ),
+                _ => {
+                    send_frame(
+                        &mut out,
+                        &scenario,
+                        &json!({"type": "response", "id": id, "success": true, "data": {}}),
+                    );
+                    if scenario == "fallback" {
+                        send_frame(
+                            &mut out,
+                            &scenario,
+                            &json!({"type": "retry_fallback_applied"}),
+                        );
+                    }
+                }
+            },
+            "set_fast_mode" | "set_auto_compaction" => {
+                if scenario == "timeout-command" {
+                    continue;
+                }
+                send_frame(
+                    &mut out,
+                    &scenario,
+                    &json!({
+                        "type": "response",
+                        "id": id,
+                        "success": true,
+                        "data": {"enabled": false}
+                    }),
+                );
+            }
+            "clear_context" => send_frame(
+                &mut out,
+                &scenario,
+                &json!({"type": "response", "id": id, "success": true, "data": {}}),
+            ),
+            "get_state" => {
+                let response = if scenario == "state-missing" {
+                    json!({"type": "response", "id": id, "success": true})
+                } else {
+                    json!({
+                        "type": "response",
+                        "id": id,
+                        "success": true,
+                        "data": state_for(&scenario, &consent)
+                    })
+                };
+                send_frame(&mut out, &scenario, &response);
+            }
+            "get_available_models" => {
+                let response = json!({
+                    "type": "response",
+                    "id": id,
+                    "success": true,
+                    "data": models_for(&scenario, &consent)
+                });
+                send_frame(&mut out, &scenario, &response);
+                if scenario == "stalled-write" {
+                    write_json(&cwd.join("fixture-prelude-done"), &json!({}));
+                    hang();
+                }
+            }
+            "prompt" => {
+                append_line(&cwd.join("fixture-prompts.log"), &line);
+                // Keep the run dir observable briefly so zero/one-write tests can
+                // inspect it before failure reclaim removes the directory.
+                std::thread::sleep(Duration::from_millis(25));
+                match scenario.as_str() {
+                    "cancel" => hang(),
+                    "timeout-result" => {
+                        send_frame(
+                            &mut out,
+                            &scenario,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "success": true,
+                                "data": {"agentInvoked": true}
+                            }),
+                        );
+                        hang();
+                    }
+                    "prompt-rejected" => send_frame(
+                        &mut out,
+                        &scenario,
+                        &json!({"type": "response", "id": id, "success": false}),
+                    ),
+                    "agent-not-invoked" => send_frame(
+                        &mut out,
+                        &scenario,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "success": true,
+                            "data": {"agentInvoked": false}
+                        }),
+                    ),
+                    _ => {
+                        send_frame(
+                            &mut out,
+                            &scenario,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "success": true,
+                                "data": {"agentInvoked": true}
+                            }),
+                        );
+                        match scenario.as_str() {
+                            "assistant-mismatch" => {
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &message_end(&consent.provider, "other-model", None, None),
+                                );
+                                send_prompt_result(&mut out, &scenario, &id, true);
+                            }
+                            "assistant-upstream-mismatch" => {
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &message_end(
+                                        &consent.provider,
+                                        &consent.model_id,
+                                        Some("other-provider"),
+                                        None,
+                                    ),
+                                );
+                                send_prompt_result(&mut out, &scenario, &id, true);
+                            }
+                            "assistant-missing" => {
+                                send_prompt_result(&mut out, &scenario, &id, true);
+                            }
+                            "result-failed" => {
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &message_end(&consent.provider, &consent.model_id, None, None),
+                                );
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &json!({
+                                        "type": "prompt_result",
+                                        "id": id,
+                                        "status": "failed",
+                                        "sessionSettled": true
+                                    }),
+                                );
+                            }
+                            "result-unsettled" => {
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &message_end(&consent.provider, &consent.model_id, None, None),
+                                );
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &json!({
+                                        "type": "prompt_result",
+                                        "id": id,
+                                        "status": "completed",
+                                        "sessionSettled": false
+                                    }),
+                                );
+                            }
+                            _ => {
+                                send_frame(
+                                    &mut out,
+                                    &scenario,
+                                    &message_end(&consent.provider, &consent.model_id, None, None),
+                                );
+                                send_prompt_result(&mut out, &scenario, &id, true);
+                            }
+                        }
+                    }
+                }
+            }
+            "get_last_assistant_text" => {
+                if scenario == "last-text-missing" {
+                    send_frame(
+                        &mut out,
+                        &scenario,
+                        &json!({"type": "response", "id": id, "success": true, "data": {}}),
+                    );
+                } else {
+                    send_frame(
+                        &mut out,
+                        &scenario,
+                        &json!({
+                            "type": "response",
+                            "id": id,
+                            "success": true,
+                            "data": {"text": "assistant-ok"}
+                        }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hang() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn send_prompt_result(out: &mut impl Write, scenario: &str, id: &Value, settled: bool) {
+    send_frame(
+        out,
+        scenario,
+        &json!({
+            "type": "prompt_result",
+            "id": id,
+            "status": "completed",
+            "sessionSettled": settled
+        }),
+    );
+}
+
+fn message_end(
+    provider: &str,
+    model: &str,
+    upstream_provider: Option<&str>,
+    upstream_model: Option<&str>,
+) -> Value {
+    let mut message = Map::new();
+    message.insert("role".to_owned(), Value::String("assistant".to_owned()));
+    message.insert("provider".to_owned(), Value::String(provider.to_owned()));
+    message.insert("model".to_owned(), Value::String(model.to_owned()));
+    if let Some(value) = upstream_provider {
+        message.insert(
+            "upstreamProvider".to_owned(),
+            Value::String(value.to_owned()),
+        );
+    }
+    if let Some(value) = upstream_model {
+        message.insert("upstreamModel".to_owned(), Value::String(value.to_owned()));
+    }
+    json!({"type": "message_end", "message": Value::Object(message)})
+}
+
+fn model_json(consent: &Consent) -> Value {
+    json!({
+        "provider": consent.provider,
+        "id": consent.model_id,
+        "api": consent.api,
+        "baseUrl": consent.base_url
+    })
+}
+
+fn model_with(
+    consent: &Consent,
+    id: Option<&str>,
+    api: Option<&str>,
+    base_url: Option<&str>,
+) -> Value {
+    json!({
+        "provider": consent.provider,
+        "id": id.unwrap_or(&consent.model_id),
+        "api": api.unwrap_or(&consent.api),
+        "baseUrl": base_url.unwrap_or(&consent.base_url)
+    })
+}
+
+fn state_for(scenario: &str, consent: &Consent) -> Value {
+    let mut state = json!({
+        "systemPrompt": [],
+        "dumpTools": [],
+        "messageCount": 0,
+        "model": model_json(consent)
+    });
+    let object = state.as_object_mut().expect("state object");
+    match scenario {
+        "system-prompt-missing" => {
+            object.remove("systemPrompt");
+        }
+        "system-prompt-nonempty" => {
+            object.insert(
+                "systemPrompt".to_owned(),
+                json!([{"type": "text", "text": "ambient"}]),
+            );
+        }
+        "tools-missing" => {
+            object.remove("dumpTools");
+        }
+        "tools-nonempty" => {
+            object.insert("dumpTools".to_owned(), json!([{"name": "bash"}]));
+        }
+        "history-missing" => {
+            object.remove("messageCount");
+        }
+        "history-nonempty" => {
+            object.insert("messageCount".to_owned(), json!(1));
+        }
+        "model-missing" => {
+            object.remove("model");
+        }
+        "model-unreadable" => {
+            object.insert(
+                "model".to_owned(),
+                json!({
+                    "provider": "",
+                    "id": consent.model_id,
+                    "api": consent.api,
+                    "baseUrl": "not a URL"
+                }),
+            );
+        }
+        "model-invalid-url" => {
+            object.insert(
+                "model".to_owned(),
+                model_with(consent, None, None, Some("https://:443")),
+            );
+        }
+        "destination-changed" => {
+            object.insert(
+                "model".to_owned(),
+                model_with(consent, Some("other-model"), None, None),
+            );
+        }
+        "upstream-changed" => {
+            object.insert(
+                "model".to_owned(),
+                model_with(consent, None, Some("other-api"), None),
+            );
+        }
+        _ => {}
+    }
+    state
+}
+
+fn models_for(scenario: &str, consent: &Consent) -> Value {
+    match scenario {
+        "models-missing" => json!({}),
+        "models-empty" => json!({"models": []}),
+        "models-two" => json!({"models": [model_json(consent), model_json(consent)]}),
+        "models-unreadable" => json!({"models": [{
+            "provider": consent.provider,
+            "id": consent.model_id,
+            "baseUrl": consent.base_url
+        }]}),
+        "models-invalid-url" => {
+            json!({"models": [model_with(consent, None, None, Some("https://:443"))]})
+        }
+        "model-list-differs" | "destination-changed" => {
+            json!({"models": [model_with(consent, Some("other-model"), None, None)]})
+        }
+        "upstream-changed" => {
+            json!({"models": [model_with(consent, None, Some("other-api"), None)]})
+        }
+        _ => json!({"models": [model_json(consent)]}),
+    }
+}
+
+fn parse_consent(args: &[String], cwd: &std::path::Path) -> Consent {
+    let mut provider = "loopback".to_owned();
+    let mut model_id = "synthetic-model".to_owned();
+    let mut api = "openai-completions".to_owned();
+    let mut base_url = "http://127.0.0.1:43117/v1".to_owned();
+    if let Some(position) = args.iter().position(|arg| arg == "--model") {
+        if let Some(value) = args.get(position + 1) {
+            if let Some((head, tail)) = value.split_once('/') {
+                provider = head.to_owned();
+                model_id = tail.to_owned();
+            }
+        }
+    }
+    if let Ok(overlay) = fs::read_to_string(cwd.join("overlay.yml")) {
+        for line in overlay.lines() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("api: ") {
+                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
+                    api = value;
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("baseUrl: ") {
+                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
+                    base_url = value;
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("model: ") {
+                if let Ok(value) = serde_json::from_str::<String>(rest.trim()) {
+                    model_id = value;
+                }
+            }
+        }
+    }
+    Consent {
+        provider,
+        model_id,
+        api,
+        base_url,
+    }
+}
+
+fn send_frame(out: &mut impl Write, scenario: &str, value: &Value) {
+    let text = value.to_string();
+    if scenario == "positive-chunked" {
+        let bytes = text.as_bytes();
+        let split = bytes.len() / 2;
+        let chunk_id = format!("chunk-{}", NEXT_CHUNK_ID.fetch_add(1, Ordering::Relaxed));
+        let total = bytes.len();
+        send_line(
+            out,
+            &json!({
+                "type": "rpc_chunk",
+                "chunkId": chunk_id,
+                "index": 0,
+                "count": 2,
+                "byteLength": total,
+                "data": encode_base64(&bytes[..split])
+            }),
+        );
+        send_line(
+            out,
+            &json!({
+                "type": "rpc_chunk",
+                "chunkId": chunk_id,
+                "index": 1,
+                "count": 2,
+                "byteLength": total,
+                "data": encode_base64(&bytes[split..])
+            }),
+        );
+        return;
+    }
+    send_line(out, value);
+}
+
+fn send_line(out: &mut impl Write, value: &Value) {
+    let _ = out.write_all(value.to_string().as_bytes());
+    let _ = out.write_all(b"\n");
+    let _ = out.flush();
+}
+
+fn append_line(path: &std::path::Path, line: &str) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.write_all(b"\n");
+        let _ = file.flush();
+    }
+}
+
+fn write_json(path: &std::path::Path, value: &Value) {
+    let _ = fs::write(path, value.to_string());
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(ALPHABET[(b0 >> 2) as usize] as char);
+        out.push(ALPHABET[(((b0 & 0b11) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(((b1 & 0b1111) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(b2 & 0b111111) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
