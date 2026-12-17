@@ -292,11 +292,13 @@ jobs:
           cache-on-failure: true
       # The supervisor's deadline diagnostics attach gdb to every cargo/test
       # process to name the blocked thread; without it a timeout reports no
-      # stack. Installed after the cache restore so it cannot perturb the key.
-      - name: Install gdb
+      # stack. Tests also invoke /bin/zsh, which the Ubuntu runner lacks, so zsh
+      # keeps shell classification identical to dev hosts. Installed after the
+      # cache restore so it cannot perturb the key.
+      - name: Install gdb and zsh
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq gdb
+          sudo apt-get install -y -qq gdb zsh
       # Installed after the cache restore so nothing it adds can influence a
       # cache key. The pin has to satisfy .config/nextest.toml's required
       # version, which the runner enforces.
