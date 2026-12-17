@@ -7,6 +7,34 @@ import type { PureReasoningConsent } from "./src/pure-reasoning";
 const acpEntries: Record<string, boolean> = { opencode: true, kimi: true, agy: true };
 const nativeEntries: Record<string, boolean> = { codex: true, claude: true, dsh: true };
 
+type DiscoverySnapshot = {
+  runtimes: { entry: string; handle: string }[];
+  notInstalled: string[];
+  probeFailed: string[];
+  untrusted: string[];
+  detected: string[];
+};
+
+function ompRuntimeOrExplicitSkip(discovery: DiscoverySnapshot, label: string) {
+  const runtime = discovery.runtimes.find((candidate) => candidate.entry === "omp");
+  if (runtime) return runtime;
+  const failureClasses = [
+    discovery.probeFailed.includes("omp") ? "PROBE_FAILED" : null,
+    discovery.untrusted.includes("omp") ? "UNTRUSTED_FILE" : null,
+    discovery.detected.includes("omp") ? "DETECTED" : null,
+  ].filter((value): value is string => value !== null);
+  if (failureClasses.length > 0) {
+    const classification = failureClasses.join("+");
+    console.log(`${label} DISCOVERY_FAILED classification=${classification}`);
+    throw new Error(`${label} discovery failed for omp: ${classification}`);
+  }
+  if (discovery.notInstalled.includes("omp")) {
+    return null;
+  }
+  console.log(`${label} DISCOVERY_FAILED classification=ABSENT_FROM_ALL_LISTS`);
+  throw new Error(`${label} omp is absent from every discovery list; expected explicit NOT_INSTALLED`);
+}
+
 async function discovered() {
   const hub = await AgentsHub.open();
   const discovery = await hub.discover();
@@ -96,9 +124,9 @@ test("matching scripted attestation writes exactly one prompt", async () => {
 test("installed omp RPC runs loopback positive turn and full refusal matrix", async () => {
   await open("./App.tsx");
   const { hub, discovery } = await discovered();
-  const runtime = discovery.runtimes.find((candidate) => candidate.entry === "omp");
+  const runtime = ompRuntimeOrExplicitSkip(discovery, "OMP_REAL_RUNTIME");
   if (!runtime) {
-    console.log("OMP_LOOPBACK SKIPPED_NO_RUNTIME");
+    console.log("OMP_LOOPBACK SKIPPED_NO_RUNTIME classification=NOT_INSTALLED");
     await hub.close();
     return;
   }
@@ -179,9 +207,9 @@ test("installed omp RPC runs loopback positive turn and full refusal matrix", as
 test("installed omp RPC early-exit launch returns the original refusal and clean close proof", async () => {
   const app = await open("./App.tsx");
   const { hub, discovery } = await discovered();
-  const runtime = discovery.runtimes.find((candidate) => candidate.entry === "omp");
+  const runtime = ompRuntimeOrExplicitSkip(discovery, "OMP_EARLY_EXIT");
   if (!runtime) {
-    console.log("OMP_EARLY_EXIT SKIPPED_NO_RUNTIME");
+    console.log("OMP_EARLY_EXIT SKIPPED_NO_RUNTIME classification=NOT_INSTALLED");
     await hub.close();
     return;
   }

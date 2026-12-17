@@ -331,7 +331,15 @@ fn fixture_env() -> Vec<(String, std::ffi::OsString)> {
 fn private_probe_env(home: &Path) -> Vec<(String, std::ffi::OsString)> {
     let mut env = fixture_env();
     env.push(("HOME".to_owned(), home.as_os_str().to_owned()));
-    env.push(("PATH".to_owned(), "/usr/bin:/bin:/opt/homebrew/bin".into()));
+    env.push((
+        "PATH".to_owned(),
+        format!(
+            "{}:{}:/usr/bin:/bin:/opt/homebrew/bin",
+            home.join(".local/bin").display(),
+            home.join("bin").display()
+        )
+        .into(),
+    ));
     env.push(("TMPDIR".to_owned(), home.join("tmp").into_os_string()));
     env.push((
         "XDG_CACHE_HOME".to_owned(),
@@ -406,8 +414,9 @@ impl PrivateEnvGuard {
             .map(|key| (*key, std::env::var_os(key)))
             .collect();
         let path = format!(
-            "{}:/usr/bin:/bin:/opt/homebrew/bin",
-            home.join(".local/bin").display()
+            "{}:{}:/usr/bin:/bin:/opt/homebrew/bin",
+            home.join(".local/bin").display(),
+            home.join("bin").display()
         );
         // SAFETY: callers hold FIXTURE_LOCK while private environment variables are live.
         unsafe {
