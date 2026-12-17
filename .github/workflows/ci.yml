@@ -198,8 +198,15 @@ jobs:
         run: |
           set -euo pipefail
           cargo check --locked -p agents-hub --no-default-features --all-targets
-          if cargo tree --locked -p agents-hub --no-default-features -e normal |
-            grep -E 'agent-client-protocol|tokio-util|claude-codes|codex-codes|deepseek-harness-sdk'; then
+          tree="$(cargo tree --locked -p agents-hub --no-default-features -e normal)"
+          status=0
+          matches="$(grep -E 'agent-client-protocol|tokio-util|claude-codes|codex-codes|deepseek-harness-sdk' <<<"$tree")" || status=$?
+          if [ "$status" -gt 1 ]; then
+            echo "::error::failed to inspect the core-only agents-hub dependency tree"
+            exit 1
+          fi
+          if [ "$status" -eq 0 ]; then
+            printf '%s\n' "$matches"
             echo "::error::core-only agents-hub resolved a driver SDK dependency"
             exit 1
           fi
@@ -307,7 +314,7 @@ jobs:
         id: affected
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base_sha }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ steps.prepare-merge.outputs.sha }}
         run: |
           set -uo pipefail

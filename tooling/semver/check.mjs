@@ -204,7 +204,11 @@ export function checkManifests(rootDir) {
         errors.push(`agents-hub: \`fixture\` is a test-only feature and must not ship in the published crate`);
       }
       const source = readFileSync(join(rootDir, 'crates', crate, 'Cargo.toml'), 'utf8');
-      if (/^\s*\[\[\s*bin\s*\]\]\s*$/m.test(source)) {
+      if (
+        source
+          .split('\n')
+          .some((line) => /^\s*\[\[\s*bin\s*\]\]\s*$/.test(stripComment(line)))
+      ) {
         errors.push(`agents-hub: a \`[[bin]]\` target must not ship in the published crate`);
       }
     }

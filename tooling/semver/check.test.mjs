@@ -270,6 +270,20 @@ test('rejects a [[bin]] target on agents-hub', () => {
   assert.ok(checkManifests(root).some((e) => e.includes('agents-hub') && e.includes('[[bin]]')));
 });
 
+test('rejects a commented [[bin]] header on agents-hub', () => {
+  const root = fixture(cleanFixture);
+  crateToml(root, 'agents-hub', {
+    extra: '\n[[bin]] # fixture\nname = "probe"\npath = "src/bin/probe.rs"\n',
+  });
+  assert.ok(checkManifests(root).some((e) => e.includes('agents-hub') && e.includes('[[bin]]')));
+});
+
+test('ignores a commented-out [[bin]] header on agents-hub', () => {
+  const root = fixture(cleanFixture);
+  crateToml(root, 'agents-hub', { extra: '\n# [[bin]]\n' });
+  assert.deepEqual(checkManifests(root), []);
+});
+
 test('accepts a [[bin]] target on agents-hub-nshm', () => {
   const root = fixture(cleanFixture);
   crateToml(root, 'agents-hub-nshm', {
