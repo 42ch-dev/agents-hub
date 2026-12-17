@@ -1066,21 +1066,55 @@ async fn diagnosis_classifies_failed_and_absent_discovery_without_launch() {
         &format!("echo launched > '{}'", marker.display()),
         0o755,
     );
-    let manifest = Manifest::parse(r#"{"version":1,"entries":[{"id":"failing-discovery","command":"failing-discovery","transport":{"acp":{"args":[]}}}]}"#).expect("manifest");
+    // An embedded NUL survives manifest parsing but makes every shell script
+    // argument unspawnable, so all batches fail deterministically instead of
+    // racing a zero deadline against a shell that exits cleanly.
+    let failing = Manifest::parse(
+        r#"{"version":1,"entries":[{"id":"failing-discovery","command":"failing-discovery\u0000","transport":{"acp":{"args":[]}}}]}"#,
+    )
+    .expect("manifest");
+    assert!(
+        failing.entries[0]
+            .command
+            .as_deref()
+            .is_some_and(|command| command.ends_with('\0')),
+        "embedded NUL survives manifest parsing"
+    );
     let env = ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
-        home,
+        home: home.clone(),
         uid: current_uid(),
-        deadline: Duration::ZERO,
+        deadline: Duration::from_secs(5),
         env: HashMap::new(),
     };
     let registry = RuntimeRegistry::new();
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&failing, &env, &Supervisor::new(), &registry).await;
+    assert_eq!(report.candidates.len(), 1, "{report:#?}");
+    assert_eq!(report.candidates[0].0, "failing-discovery\0");
     assert!(
         matches!(report.candidates[0].1, Discovered::ProbeFailed(_)),
         "{report:#?}"
     );
-    assert!(!marker.exists());
+    assert!(
+        !marker.exists(),
+        "failed discovery must not launch the candidate"
+    );
+
+    let absent = Manifest::parse(
+        r#"{"version":1,"entries":[{"id":"absent-discovery","command":"absent-discovery","transport":{"acp":{"args":[]}}}]}"#,
+    )
+    .expect("manifest");
+    let report = Discovery::run(&absent, &env, &Supervisor::new(), &registry).await;
+    assert_eq!(report.candidates.len(), 1, "{report:#?}");
+    assert_eq!(report.candidates[0].0, "absent-discovery");
+    assert!(
+        matches!(report.candidates[0].1, Discovered::NotInstalled),
+        "{report:#?}"
+    );
+    assert!(
+        !marker.exists(),
+        "absent discovery must not launch anything"
+    );
 }
 
 async fn diagnosis_probe_outcome(program: &Path, run: &str) -> String {

@@ -570,6 +570,20 @@ jobs:
               mkdir -p fixtures/agents-hub-consumer/.nsh/rust/target/debug
               install -m 755 target/debug/nshm-latency-fixture \
                 fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture
+              printf 'nshm helper installed: %s\n' \
+                "$PWD/fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture"
+              runners=()
+              while IFS= read -r -d '' runner; do
+                runners+=("$runner")
+              done < <(find fixtures/agents-hub-consumer -type f \
+                -name 'nsh-app-agents-hub-nshm-*' -perm -100 -print0)
+              printf 'nshm runners found: %d\n' "${#runners[@]}"
+              for runner in "${runners[@]}"; do
+                runner_dir=$(dirname "$runner")
+                install -m 755 target/debug/nshm-latency-fixture "$runner_dir/nshm-latency-fixture"
+                printf 'nshm runner: %s\n' "$runner"
+                printf 'nshm helper installed: %s\n' "$runner_dir/nshm-latency-fixture"
+              done
               cd fixtures/agents-hub-consumer
               nsh test
               ;;
