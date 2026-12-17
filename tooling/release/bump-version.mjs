@@ -1,0 +1,266 @@
+#!/usr/bin/env node
+/**
+ * Bump the workspace version: `[workspace.package] version` in `Cargo.toml`,
+ * every workspace member `[[package]]` version in `Cargo.lock`, every
+ * `[workspace.dependencies]` path-dependency requirement in the root manifest, and
+ * every inline `version = "..."` requirement on a path dependency between members.
+ *
+ * Member manifests take their own version from `version.workspace = true`, but a
+ * path dependency (`{ path = "crates/agents-hub", version = "0.1.0" }` in the
+ * root manifest, or `{ path = "../agents-hub", version = "0.1.0" }` inline in a
+ * member) still carries a number whose `^` requirement would reject the bumped
+ * version.
+ *
+ * The plain move is forward-only. `--prerelease` is the one backward step it
+ * allows: it walks a stable workspace version to a prerelease of the same core
+ * (`0.2.0 -> 0.2.0-alpha.1`), which is the cut an agent prepares.
+ *
+ * CLI: node tooling/release/bump-version.mjs <X.Y.Z[-pre]> [--prerelease]
+ *
+ * @module tooling/release/bump-version
+ */
+
+import { readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  parseVersion,
+  readWorkspaceVersion,
+  repoRoot,
+  resolveNextVersion,
+  tableBody,
+  workspacePackageSection,
+} from "./next-version.mjs";
+
+/**
+ * @param {string} contents Cargo.toml
+ * @returns {string[]} Member directories relative to the workspace root.
+ */
+export function parseWorkspaceMembers(contents) {
+  const body = tableBody(contents, "workspace").match(/^members\s*=\s*\[([\s\S]*?)\]/m)?.[1];
+  if (body === undefined) {
+    throw new Error("Cargo.toml: missing [workspace].members array");
+  }
+  const paths = [...body.replace(/#.*$/gm, "").matchAll(/"([^"]+)"/g)].map(([, path]) => path);
+  if (paths.some((path) => /[*?[\]]/.test(path))) {
+    throw new Error("Cargo.toml: workspace members must be explicit paths, not globs");
+  }
+  return paths;
+}
+
+/**
+ * @param {string} contents A member Cargo.toml.
+ * @returns {string}
+ */
+export function parsePackageName(contents) {
+  const name = tableBody(contents, "package").match(/^name\s*=\s*"([^"]+)"/m)?.[1];
+  if (!name) {
+    throw new Error("Cargo.toml: missing [package].name");
+  }
+  return name;
+}
+
+/**
+ * @param {string} contents Cargo.toml
+ * @param {string} version
+ * @returns {string}
+ */
+export function replaceWorkspaceVersion(contents, version) {
+  const section = workspacePackageSection(contents);
+  const pattern = /^version\s*=\s*"[^"]*"/m;
+  // Match, not changed-string: a first release keeps the same version text.
+  if (!pattern.test(section)) {
+    throw new Error('Cargo.toml: missing version = "..." in [workspace.package]');
+  }
+  return contents.replace(section, () => section.replace(pattern, `version = "${version}"`));
+}
+
+/**
+ * @param {string} contents Cargo.lock
+ * @param {string} packageName
+ * @param {string} version
+ * @returns {string}
+ */
+export function replaceLockVersion(contents, packageName, version) {
+  const escaped = packageName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(
+    `(\\[\\[package\\]\\]\\nname = "${escaped}"\\nversion = ")[^"]+(")`,
+  );
+  if (!pattern.test(contents)) {
+    throw new Error(`Cargo.lock: missing [[package]] entry for ${packageName}`);
+  }
+  return contents.replace(pattern, `$1${version}$2`);
+}
+
+/**
+ * Rewrite the `version` requirement of every inline dependency on a workspace
+ * member. A dependency counts as internal when its `path` resolves to a member
+ * directory, or when its name is a member package name. External dependencies
+ * carry no `path` and are left alone.
+ *
+ * shortcut: only single-line inline tables are rewritten; a member dependency
+ * spread over several lines is left as is.
+ *
+ * @param {string} contents A member Cargo.toml.
+ * @param {{ dir: string; name: string }} self
+ * @param {{ dir: string; name: string }[]} members
+ * @param {string} version
+ * @returns {string}
+ */
+export function replacePathDependencyVersions(contents, baseDir, members, version) {
+  const internalDirs = new Set(members.map((member) => resolve(member.dir)));
+  return contents.replace(
+    /^(\s*)([A-Za-z0-9_-]+)\s*=\s*\{([^}]*)\}(.*)$/gm,
+    (line, indent, name, body, tail) => {
+      const path = body.match(/(?:^|,)\s*path\s*=\s*"([^"]+)"/)?.[1];
+      // A path is what makes a dependency internal; a bare name that happens to
+      // match a member is an external crate with the same name.
+      if (path === undefined) {
+        return line;
+      }
+      const internal = internalDirs.has(resolve(baseDir, path));
+      if (!internal) {
+        return line;
+      }
+      const requirement = /(^|,)(\s*version\s*=\s*)"[^"]*"/;
+      if (!requirement.test(body)) {
+        return line;
+      }
+      return `${indent}${name} = {${body.replace(requirement, `$1$2"${version}"`)}}${tail}`;
+    },
+  );
+}
+
+/**
+ * Rewrite the `version` requirement of every inline dependency on a workspace
+ * member in a member manifest.
+ *
+ * @param {string} contents A member Cargo.toml.
+ * @param {{ dir: string; name: string }} self
+ * @param {{ dir: string; name: string }[]} members
+ * @param {string} version
+ * @returns {string}
+ */
+export function replaceMemberDependencyVersions(contents, self, members, version) {
+  return replacePathDependencyVersions(contents, self.dir, members, version);
+}
+
+/**
+ * Rewrite the `version` requirement of every `[workspace.dependencies]` entry
+ * that points at a workspace member, so `agents-hub = { path = ..., version }`
+ * inherited by members moves with the workspace version.
+ *
+ * @param {string} contents Root Cargo.toml.
+ * @param {string} root Workspace root directory.
+ * @param {{ dir: string; name: string }[]} members
+ * @param {string} version
+ * @returns {string}
+ */
+export function replaceWorkspaceDependencyVersions(contents, root, members, version) {
+  if (!contents.includes("[workspace.dependencies]\n")) {
+    return contents;
+  }
+  const section = tableBody(contents, "workspace.dependencies");
+  const updated = replacePathDependencyVersions(section, root, members, version);
+  return updated === section ? contents : contents.replace(section, () => updated);
+}
+
+/**
+ * The one spelling a version may be written as: no surrounding whitespace, no
+ * build metadata, no reordered prerelease identifiers. Every rewrite below uses
+ * this string, so what was validated is exactly what lands in the manifests.
+ *
+ * @param {string} text
+ * @returns {string | null}
+ */
+export function canonicalVersion(text) {
+  if (typeof text !== "string" || text === "" || text !== text.trim()) {
+    return null;
+  }
+  const parsed = parseVersion(text);
+  if (parsed === null) {
+    return null;
+  }
+  const core = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+  return parsed.prerelease === null ? core : `${core}-${parsed.prerelease.join(".")}`;
+}
+
+
+/**
+ * @param {string} root
+ * @param {string} target
+ * @param {{ prerelease?: boolean }} [options]
+ * @returns {{ current: string; members: string[]; version: string }}
+ */
+export function bumpVersion(root, target, { prerelease = false } = {}) {
+  const current = readWorkspaceVersion(root);
+  const version = canonicalVersion(target);
+  if (version === null) {
+    throw new Error(`Invalid or noncanonical version: ${JSON.stringify(target)}`);
+  }
+  // One rule with next-version: forward-only, except the same-core prerelease move.
+  if (resolveNextVersion(current, version, root, { prerelease }) !== version) {
+    throw new Error(`Refusing to bump ${current} to ${version}.`);
+  }
+  // Every read and validation that can refuse the bump happens before the first
+  // write, so a rejected bump leaves the Cargo manifests as they were.
+  const cargoPath = join(root, "Cargo.toml");
+  const cargo = readFileSync(cargoPath, "utf8");
+  const manifests = parseWorkspaceMembers(cargo).map((memberPath) => {
+    const dir = join(root, memberPath);
+    const contents = readFileSync(join(dir, "Cargo.toml"), "utf8");
+    return { dir, contents, name: parsePackageName(contents) };
+  });
+  const members = manifests.map((manifest) => manifest.name);
+
+  const lockPath = join(root, "Cargo.lock");
+  let lock = readFileSync(lockPath, "utf8");
+  for (const member of members) {
+    lock = replaceLockVersion(lock, member, version);
+  }
+  const updatedManifests = manifests.map((manifest) => ({
+    dir: manifest.dir,
+    contents: replaceMemberDependencyVersions(manifest.contents, manifest, manifests, version),
+    original: manifest.contents,
+  }));
+  const updatedCargo = replaceWorkspaceDependencyVersions(
+    replaceWorkspaceVersion(cargo, version),
+    root,
+    manifests,
+    version,
+  );
+
+  for (const manifest of updatedManifests) {
+    if (manifest.contents !== manifest.original) {
+      writeFileSync(join(manifest.dir, "Cargo.toml"), manifest.contents, "utf8");
+    }
+  }
+  writeFileSync(cargoPath, updatedCargo, "utf8");
+  writeFileSync(lockPath, lock, "utf8");
+  return { current, members, version };
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const argv = process.argv.slice(2);
+  const flags = argv.filter((arg) => arg.startsWith("-"));
+  const positional = argv.filter((arg) => !arg.startsWith("-"));
+  const unknown = flags.filter((flag) => flag !== "--prerelease");
+  if (positional.length !== 1 || unknown.length > 0) {
+    console.error(
+      `Usage: node tooling/release/bump-version.mjs <X.Y.Z[-pre]> [--prerelease]` +
+        (unknown.length > 0 ? `\nunknown argument: ${unknown[0]}` : ""),
+    );
+    process.exit(1);
+  }
+  try {
+    const { current, members, version } = bumpVersion(repoRoot(), positional[0], {
+      prerelease: flags.includes("--prerelease"),
+    });
+    console.log(
+      `Bumped workspace version ${current} -> ${version} (${members.length} lock entries: ${members.join(", ")}).`,
+    );
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
+}
