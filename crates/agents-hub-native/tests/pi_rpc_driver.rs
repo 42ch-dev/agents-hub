@@ -536,3 +536,110 @@ async fn turn_refusals_and_capabilities_stay_honest() {
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
 }
+
+const LIVE_PROBE_BUDGET: Duration = Duration::from_secs(20);
+
+async fn live_probe_tool(tool: &str) -> String {
+    let host_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+    let env = ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home: host_home,
+        uid: current_uid(),
+        deadline: Duration::from_secs(5),
+        env: HashMap::new(),
+    };
+    let manifest = Manifest::parse(&format!(
+        r#"{{"version":1,"entries":[{{"id":"{tool}","command":"{tool}","transport":{{"rpc":{{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}}}}]}}"#
+    ))
+    .expect("live pi rpc manifest");
+    let registry = RuntimeRegistry::new();
+    let discovery_started = std::time::Instant::now();
+    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let discovery_ms = discovery_started.elapsed().as_millis();
+    let verdict = report
+        .candidates
+        .into_iter()
+        .find_map(|(candidate, verdict)| (candidate == tool).then_some(verdict));
+    match verdict {
+        Some(Discovered::NotInstalled) | None => {
+            format!("discovery_ms={discovery_ms} NOT_INSTALLED skipped=not_installed")
+        }
+        Some(Discovered::Detected) => {
+            format!("discovery_ms={discovery_ms} DETECTED skipped=no_transport")
+        }
+        Some(Discovered::UntrustedFile(detail)) => {
+            format!("discovery_ms={discovery_ms} UNTRUSTED_FILE detail={detail}")
+        }
+        Some(Discovered::ProbeFailed(detail)) => {
+            format!("discovery_ms={discovery_ms} PROBE_FAILED detail={detail}")
+        }
+        Some(Discovered::Verified(runtime)) => {
+            let cwd = TempDir::new().expect("live probe cwd");
+            let driver = PiRpcDriver::new();
+            let open_started = std::time::Instant::now();
+            match driver
+                .open(
+                    &runtime,
+                    &registry,
+                    SessionOptions {
+                        policy: DenyAll::policy(),
+                        cwd: cwd.path().to_path_buf(),
+                    },
+                )
+                .await
+            {
+                Ok(session) => {
+                    let handshake_ms = open_started.elapsed().as_millis();
+                    let close_started = std::time::Instant::now();
+                    let close = session.close().await;
+                    let shutdown_ms = close_started.elapsed().as_millis();
+                    match close {
+                        Ok(proof) => format!(
+                            "discovery_ms={discovery_ms} HANDSHAKE_RECLAIMED handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} proof_class={:?} cleanup={:?} tree_exit={:?} leader_exit={:?}",
+                            proof.class(),
+                            proof.cleanup,
+                            proof.tree_exit,
+                            proof.leader_exit
+                        ),
+                        Err(refusal) => format!(
+                            "discovery_ms={discovery_ms} RECLAIM_FAILED handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} code={} detail={}",
+                            refusal.code.as_str(),
+                            refusal.message
+                        ),
+                    }
+                }
+                Err(refusal) => format!(
+                    "discovery_ms={discovery_ms} HANDSHAKE_FAILED handshake_ms={} code={} detail={}",
+                    open_started.elapsed().as_millis(),
+                    refusal.code.as_str(),
+                    refusal.message
+                ),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "live local no-prompt Pi/PiG RPC probe; run with --ignored --nocapture"]
+async fn live_admitted_pi_and_pig_rpc_handshakes() {
+    for tool in ["pi", "pig"] {
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(LIVE_PROBE_BUDGET, live_probe_tool(tool)).await;
+        match outcome {
+            Ok(detail) => println!(
+                "PI_RPC tool={tool} elapsed_ms={} result={detail}",
+                started.elapsed().as_millis()
+            ),
+            Err(_) => println!(
+                "PI_RPC tool={tool} elapsed_ms={} result=TIMEOUT budget_ms={}",
+                started.elapsed().as_millis(),
+                LIVE_PROBE_BUDGET.as_millis()
+            ),
+        }
+        assert!(
+            started.elapsed() < LIVE_PROBE_BUDGET + Duration::from_secs(1),
+            "{tool} exceeded its probe bound: {:?}",
+            started.elapsed()
+        );
+    }
+}

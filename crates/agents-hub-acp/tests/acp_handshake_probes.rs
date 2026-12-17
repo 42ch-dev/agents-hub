@@ -25,6 +25,13 @@ const HARNESSES: [(&str, &[&str]); 5] = [
     ("omp", &["acp"]),
 ];
 
+/// Pinned local ACP recipes for the three herdr entries admitted in `harnesses.json`.
+const ADMITTED_HARNESSES: [(&str, &[&str]); 3] = [
+    ("mastracode", &["--acp"]),
+    ("command-code", &["acp"]),
+    ("prime-agent", &["--mode", "acp", "--no-session"]),
+];
+
 const DISCOVERY_DEADLINE: Duration = Duration::from_secs(5);
 /// Per-command bound around discovery + handshake; the driver adds 2s/5s/5s/10s stage bounds.
 const TOOL_BUDGET: Duration = Duration::from_secs(20);
@@ -88,12 +95,25 @@ fn close_outcome(close: Result<agents_hub_core::supervise::ReclaimProof, Refused
     }
 }
 
+fn process_home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()))
+}
+
 async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
+    probe_tool_with_home(tool, command, args, process_home()).await
+}
+
+async fn probe_tool_with_home(
+    tool: &str,
+    command: &str,
+    args: &[&str],
+    discovery_home: PathBuf,
+) -> Outcome {
     let manifest = manifest_for(tool, command, args);
     let registry = RuntimeRegistry::new();
     let env = ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
-        home: PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into())),
+        home: discovery_home,
         uid: current_uid(),
         deadline: DISCOVERY_DEADLINE,
         env: HashMap::new(),
@@ -133,9 +153,23 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
                         let close_started = Instant::now();
                         let close = session.close().await;
                         let shutdown_ms = close_started.elapsed().as_millis();
+                        let proof = match &close {
+                            Ok(proof) => format!(
+                                "proof_class={:?} cleanup={:?} tree_exit={:?} leader_exit={:?}",
+                                proof.class(),
+                                proof.cleanup,
+                                proof.tree_exit,
+                                proof.leader_exit
+                            ),
+                            Err(refusal) => format!(
+                                "reclaim_error_code={} detail={}",
+                                refusal.code.as_str(),
+                                refusal.message
+                            ),
+                        };
                         let outcome = close_outcome(close);
                         println!(
-                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={}",
+                            "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} result={} {proof}",
                             wire(&outcome)
                         );
                         outcome
@@ -189,6 +223,58 @@ async fn probe_tool(tool: &str, command: &str, args: &[&str]) -> Outcome {
             Outcome::Timeout
         }
     }
+}
+
+/// Private HOME/XDG environment guard for recognized CLI probes.
+struct PrivateHomeGuard {
+    _root: TempDir,
+    old: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl PrivateHomeGuard {
+    fn new() -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new().expect("private probe home");
+        let home = root.path().join("home");
+        let config = home.join(".config");
+        let data = home.join(".local/share");
+        for dir in [&home, &config, &data] {
+            fs::create_dir_all(dir).expect("private probe directory");
+        }
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))
+            .expect("private probe home mode");
+        let old = ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"]
+            .into_iter()
+            .map(|name| (name, std::env::var_os(name)))
+            .collect();
+        // SAFETY: callers hold FIXTURE_LOCK while the guard is alive.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            std::env::set_var("XDG_CONFIG_HOME", &config);
+            std::env::set_var("XDG_DATA_HOME", &data);
+        }
+        Self { _root: root, old }
+    }
+}
+
+impl Drop for PrivateHomeGuard {
+    fn drop(&mut self) {
+        // SAFETY: restored under the same serial guard as `new`.
+        unsafe {
+            for (name, value) in &self.old {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+async fn probe_admitted_tool(tool: &str, args: &[&str]) -> Outcome {
+    let discovery_home = process_home();
+    let _private = PrivateHomeGuard::new();
+    probe_tool_with_home(tool, tool, args, discovery_home).await
 }
 
 #[tokio::test]
@@ -282,10 +368,43 @@ async fn refused_handshake_returns_failure_classification() {
     );
 }
 
+#[test]
+fn admitted_probe_recipes_match_manifest() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    for (tool, args) in ADMITTED_HARNESSES {
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == tool)
+            .unwrap_or_else(|| panic!("{tool} manifest entry missing"));
+        assert_eq!(
+            entry.transport,
+            Some(agents_hub_core::Transport::Acp {
+                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+            }),
+            "{tool} manifest transport drifted from probe recipe"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "live local no-prompt ACP handshake probes; run with --ignored --nocapture"]
 async fn live_five_harness_acp_handshakes() {
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     for (tool, args) in HARNESSES {
         let _ = probe_tool(tool, tool, args).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "live local no-prompt ACP probe for admitted entries; run with --ignored --nocapture"]
+async fn live_admitted_harness_acp_handshakes() {
+    let _guard = FIXTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for (tool, args) in ADMITTED_HARNESSES {
+        let _ = probe_admitted_tool(tool, args).await;
     }
 }
