@@ -151,18 +151,28 @@ impl HandshakeStage {
     }
 }
 
+const UNSET_MS: u64 = u64::MAX;
+
 struct HandshakeTrace {
+    started: Instant,
     stage: AtomicU8,
     first_byte: AtomicBool,
     startup_timed_out: AtomicBool,
+    first_byte_ms: AtomicU64,
+    initialize_ms: AtomicU64,
+    session_new_ms: AtomicU64,
 }
 
 impl HandshakeTrace {
-    fn new() -> Arc<Self> {
+    fn new(started: Instant) -> Arc<Self> {
         Arc::new(Self {
+            started,
             stage: AtomicU8::new(HandshakeStage::Startup.code()),
             first_byte: AtomicBool::new(false),
             startup_timed_out: AtomicBool::new(false),
+            first_byte_ms: AtomicU64::new(UNSET_MS),
+            initialize_ms: AtomicU64::new(UNSET_MS),
+            session_new_ms: AtomicU64::new(UNSET_MS),
         })
     }
 
@@ -175,10 +185,60 @@ impl HandshakeTrace {
     }
 
     fn mark_first_byte(&self) {
+        self.record_ms(&self.first_byte_ms);
         if !self.first_byte.swap(true, Ordering::SeqCst) && self.stage() == HandshakeStage::Startup
         {
             self.set_stage(HandshakeStage::Initialize);
         }
+    }
+
+    fn mark_stage(&self, stage: HandshakeStage) {
+        match stage {
+            HandshakeStage::Startup => self.record_ms(&self.first_byte_ms),
+            HandshakeStage::Initialize => self.record_ms(&self.initialize_ms),
+            HandshakeStage::SessionNew => self.record_ms(&self.session_new_ms),
+        }
+    }
+
+    fn record_ms(&self, slot: &AtomicU64) {
+        let _ = slot.compare_exchange(
+            UNSET_MS,
+            self.started
+                .elapsed()
+                .as_millis()
+                .try_into()
+                .unwrap_or(UNSET_MS - 1),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn summary(&self) -> String {
+        let stamp = |value: u64| {
+            if value == UNSET_MS {
+                "none".to_owned()
+            } else {
+                format!("{value}ms")
+            }
+        };
+        format!(
+            "first_byte_ms={} initialize_ms={} session_new_ms={} total_ms={}ms",
+            stamp(self.first_byte_ms.load(Ordering::SeqCst)),
+            stamp(self.initialize_ms.load(Ordering::SeqCst)),
+            stamp(self.session_new_ms.load(Ordering::SeqCst)),
+            self.started.elapsed().as_millis(),
+        )
+    }
+
+    fn timeout(&self, stage: HandshakeStage) -> Refused {
+        refused(
+            Refusal::Timeout,
+            format!(
+                "ACP handshake timed out during {} ({})",
+                stage.as_str(),
+                self.summary()
+            ),
+        )
     }
 
     fn mark_startup_timeout(&self) {
@@ -191,7 +251,7 @@ impl HandshakeTrace {
 
     fn classify_error(&self, error: AcpError) -> Refused {
         if self.startup_timed_out() {
-            stage_timeout(HandshakeStage::Startup)
+            self.timeout(HandshakeStage::Startup)
         } else {
             map_acp_error(error)
         }
@@ -245,13 +305,6 @@ impl AsyncRead for FirstByteReader {
     }
 }
 
-fn stage_timeout(stage: HandshakeStage) -> Refused {
-    refused(
-        Refusal::Timeout,
-        format!("ACP handshake timed out during {}", stage.as_str()),
-    )
-}
-
 async fn wait_handshake<T>(
     ready_rx: &mut oneshot::Receiver<Result<T, Refused>>,
     trace: &HandshakeTrace,
@@ -261,7 +314,7 @@ async fn wait_handshake<T>(
         Ok(Ok(result)) => result,
         Ok(Err(_)) => {
             if trace.startup_timed_out() {
-                Err(stage_timeout(HandshakeStage::Startup))
+                Err(trace.timeout(HandshakeStage::Startup))
             } else {
                 Err(refused(
                     Refusal::ProtocolError,
@@ -269,7 +322,7 @@ async fn wait_handshake<T>(
                 ))
             }
         }
-        Err(_) => Err(stage_timeout(trace.stage())),
+        Err(_) => Err(trace.timeout(trace.stage())),
     }
 }
 
@@ -495,7 +548,7 @@ impl AcpDriver {
             next_turn: AtomicU64::new(0),
             active: active.clone(),
         });
-        let trace = HandshakeTrace::new();
+        let trace = HandshakeTrace::new(deadlines.started);
         let (ready_tx, mut ready_rx) =
             oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
 
@@ -551,10 +604,12 @@ impl AcpDriver {
                             return Ok(());
                         }
                         Err(_) => {
-                            let _ = ready_tx.send(Err(stage_timeout(HandshakeStage::Initialize)));
+                            let _ =
+                                ready_tx.send(Err(task_trace.timeout(HandshakeStage::Initialize)));
                             return Ok(());
                         }
                     };
+                    task_trace.mark_stage(HandshakeStage::Initialize);
                     let negotiated = declared.narrow(observed_from_agent(&init.agent_capabilities));
                     task_trace.set_stage(HandshakeStage::SessionNew);
                     let new_session = match tokio::time::timeout(
@@ -571,10 +626,12 @@ impl AcpDriver {
                             return Ok(());
                         }
                         Err(_) => {
-                            let _ = ready_tx.send(Err(stage_timeout(HandshakeStage::SessionNew)));
+                            let _ =
+                                ready_tx.send(Err(task_trace.timeout(HandshakeStage::SessionNew)));
                             return Ok(());
                         }
                     };
+                    task_trace.mark_stage(HandshakeStage::SessionNew);
                     *init_shared.session.lock().expect("session slot lock") =
                         Some(new_session.session_id.clone());
                     let _ =
@@ -649,7 +706,7 @@ impl Driver for AcpDriver {
             spawn_acp(&self.supervisor, runtime, registry, &cwd).await?;
 
         let policy = DenyAll::policy();
-        let trace = HandshakeTrace::new();
+        let trace = HandshakeTrace::new(deadlines.started);
         let (ready_tx, mut ready_rx) =
             oneshot::channel::<Result<(Duration, Capabilities), Refused>>();
         let builder = Client
@@ -687,12 +744,15 @@ impl Driver for AcpDriver {
                     )
                     .await
                     {
-                        Ok(Ok(init)) => Ok((
-                            deadlines.handshake_latency(),
-                            declared.narrow(observed_from_agent(&init.agent_capabilities)),
-                        )),
+                        Ok(Ok(init)) => {
+                            task_trace.mark_stage(HandshakeStage::Initialize);
+                            Ok((
+                                deadlines.handshake_latency(),
+                                declared.narrow(observed_from_agent(&init.agent_capabilities)),
+                            ))
+                        }
                         Ok(Err(error)) => Err(task_trace.classify_error(error)),
-                        Err(_) => Err(stage_timeout(HandshakeStage::Initialize)),
+                        Err(_) => Err(task_trace.timeout(HandshakeStage::Initialize)),
                     };
                     let _ = ready_tx.send(outcome);
                     Ok(())
