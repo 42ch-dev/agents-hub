@@ -228,10 +228,10 @@ pub struct RealConformanceReport {
     pub duration_ms: u128,
 }
 
-/// Runs one real-binary Tier-1 or unavailable Tier-2 request.
+/// Runs one real-binary Tier-1 or Tier-2 request.
 ///
-/// Tier-2 remains explicitly unavailable until the loopback crate provides its
-/// public API; it never inherits a Tier-1 pass.
+/// Tier-2 is available only with the `tier2` feature and requires a real
+/// loopback turn, cancellation and clean reclaim; it never inherits a Tier-1 pass.
 #[cfg(feature = "real-binaries")]
 pub async fn run_real(request: RealConformanceRequest) -> RealConformanceReport {
     real::run(request).await
@@ -251,7 +251,17 @@ pub async fn run_real_with_env(
 /// Runs a real-binary Tier-2 request, available only with the `tier2` feature.
 #[cfg(all(feature = "real-binaries", feature = "tier2"))]
 pub async fn run_real_tier2(request: RealConformanceRequest) -> RealConformanceReport {
-    real::run(request).await
+    real::run_tier2(request).await
+}
+
+/// Internal Tier-2 child entry; only valid inside a parent-created private root.
+#[cfg(all(feature = "real-binaries", feature = "tier2"))]
+#[doc(hidden)]
+pub async fn run_real_tier2_internal(
+    request: RealConformanceRequest,
+    private_root: PathBuf,
+) -> RealConformanceReport {
+    real::run_tier2_internal(request, private_root).await
 }
 
 /// Redacted wire state of a reclaim tree.

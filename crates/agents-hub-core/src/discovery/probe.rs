@@ -14,6 +14,10 @@ use crate::supervise::{
     AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, Supervisor,
 };
 
+#[cfg(test)]
+static FORCE_OBSERVATION_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// A shell dialect with a supported batch-probe script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProbeShell {
@@ -237,15 +241,29 @@ async fn run_batch(
             detail: format!("probe exceeded deadline {:?}", env.deadline),
         });
     }
-    let status = loop {
-        match process.leader() {
-            LeaderState::Exited(status) => break status,
+    let (status, observation_failure) = loop {
+        let state = {
+            #[cfg(test)]
+            {
+                if FORCE_OBSERVATION_FAILURE.load(std::sync::atomic::Ordering::SeqCst) {
+                    LeaderState::ObservationFailed
+                } else {
+                    process.leader()
+                }
+            }
+            #[cfg(not(test))]
+            {
+                process.leader()
+            }
+        };
+        match state {
+            LeaderState::Exited(status) => break (Some(status), None),
             LeaderState::Alive => tokio::time::sleep(Duration::from_millis(5)).await,
             LeaderState::AlreadyReaped => {
-                return ShellAnswer::Failed(ProbeFailure {
-                    shell,
-                    detail: "probe leader could not be observed".to_owned(),
-                });
+                break (None, Some("probe leader was already reaped".to_owned()));
+            }
+            LeaderState::ObservationFailed => {
+                break (None, Some("probe leader could not be observed".to_owned()));
             }
         }
     };
@@ -256,6 +274,16 @@ async fn run_batch(
             budget: ReclaimBudget::default(),
         })
         .await;
+    if let Some(observation_failure) = observation_failure {
+        return ShellAnswer::Failed(ProbeFailure {
+            shell,
+            detail: format!(
+                "{observation_failure}; reclaim cleanup={:?} proof={proof:?}",
+                proof.class()
+            ),
+        });
+    }
+    let status = status.expect("exited status is present when observation succeeded");
     let read_error = read_result
         .expect("deadline handled above")
         .err()
@@ -642,6 +670,121 @@ mod tests {
         .expect_err("non-zero exit after BEGIN must fail the probe");
         assert_eq!(failure.shell, ProbeShell::Bash);
         assert!(failure.detail.contains("probe exited"), "{failure:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_batch_observation_failure_reclaims_descendants_and_stays_failed() {
+        struct ForceGuard;
+        impl ForceGuard {
+            fn new() -> Self {
+                FORCE_OBSERVATION_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
+                Self
+            }
+        }
+        impl Drop for ForceGuard {
+            fn drop(&mut self) {
+                FORCE_OBSERVATION_FAILURE.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("probe temp dir");
+        let program = dir.path().join("probe-shell.sh");
+        fs::write(
+            &program,
+            "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 </dev/null >/dev/null 2>&1 &\necho $! > child.pid\n: > ready\nexit 0\n",
+        )
+        .expect("write probe shell");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).expect("chmod probe shell");
+        let env = ProbeEnv {
+            shell: PathBuf::from("/bin/sh"),
+            home: dir.path().to_path_buf(),
+            uid: current_uid(),
+            deadline: Duration::from_secs(5),
+            env: HashMap::new(),
+        };
+        let _guard = ForceGuard::new();
+        let answer = run_batch(
+            ProbeShell::Sh,
+            true,
+            &program,
+            &commands(),
+            &env,
+            &Supervisor::new(),
+        )
+        .await;
+        let child = fs::read_to_string(dir.path().join("child.pid"))
+            .expect("child pid recorded")
+            .trim()
+            .parse::<u32>()
+            .expect("numeric child pid");
+        let alive = match observe_descendant_alive(child) {
+            Ok(alive) => alive,
+            Err(detail) => {
+                let _ = rustix::process::kill_process(
+                    rustix::process::Pid::from_raw(child as i32).expect("valid child pid"),
+                    rustix::process::Signal::KILL,
+                );
+                panic!("{detail}");
+            }
+        };
+        if alive {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_raw(child as i32).expect("valid child pid"),
+                rustix::process::Signal::KILL,
+            );
+            panic!("observation-failure path left a surviving descendant pid {child}");
+        }
+        match answer {
+            ShellAnswer::Failed(failure) => {
+                assert!(
+                    failure.detail.contains("probe leader could not be observed"),
+                    "{failure:?}"
+                );
+                assert!(failure.detail.contains("reclaim cleanup="), "{failure:?}");
+                assert!(failure.detail.contains("proof="), "{failure:?}");
+            }
+            ShellAnswer::Clean(probe) => panic!("observation failure must not succeed: {probe:?}"),
+        }
+    }
+
+    fn observe_descendant_alive(pid: u32) -> Result<bool, String> {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .map_err(|error| format!("failed to invoke /bin/ps for descendant {pid}: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() {
+            let stat = stdout.trim();
+            if stat.is_empty() {
+                return Err(format!(
+                    "/bin/ps reported success without state for descendant {pid}"
+                ));
+            }
+            return Ok(!stat.starts_with('Z'));
+        }
+        let no_such_process = matches!(
+            rustix::process::test_kill_process(
+                rustix::process::Pid::from_raw(pid as i32).expect("valid child pid")
+            ),
+            Err(rustix::io::Errno::SRCH)
+        );
+        if no_such_process {
+            return Ok(false);
+        }
+        Err(format!(
+            "failed to observe descendant {pid} via /bin/ps: status={} stdout={:?} stderr={:?}",
+            output.status, stdout, stderr
+        ))
+    }
+
+    #[test]
+    fn observe_descendant_alive_requires_ps_and_distinguishes_live_and_missing_pids() {
+        assert!(
+            observe_descendant_alive(std::process::id()).expect("/bin/ps must observe current test process")
+        );
+        assert!(!observe_descendant_alive(999_999).expect("/bin/ps must classify missing pid as absent"));
     }
 
     #[test]
