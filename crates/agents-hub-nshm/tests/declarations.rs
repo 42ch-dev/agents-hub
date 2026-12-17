@@ -19,6 +19,16 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         ["AgentsHub", "Session"]
     );
     let dts = set.declarations;
+    assert!(
+        !dts.contains("detected:"),
+        "discovery view must drop the detected bucket:\n{dts}"
+    );
+    for field in ["entry: string;", "status: string;", "reason: string;"] {
+        assert!(
+            dts.contains(field),
+            "missing adaptation view field {field}:\n{dts}"
+        );
+    }
     for word in [
         "command",
         "shell",
