@@ -1,0 +1,27 @@
+[package]
+name = "agents-hub-loopback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+real-binaries = []
+
+[dependencies]
+serde_json = "1"
+tokio = { workspace = true, features = ["net", "io-util", "macros"] }
+
+[[bin]]
+name = "omp-loopback-wrapper"
+path = "tests/support/omp_loopback_wrapper.rs"
+required-features = ["real-binaries"]
+
+[dev-dependencies]
+agents-hub-acp = { path = "../agents-hub-acp" }
+agents-hub-core = { path = "../agents-hub-core" }
+agents-hub-native = { path = "../agents-hub-native", features = ["dsh", "fixture", "omp-rpc"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
