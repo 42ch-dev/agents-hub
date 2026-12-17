@@ -22,7 +22,7 @@ use agents_hub_core::supervise::{
 };
 use agents_hub_core::{
     DenyAll, FrameSink, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
-    StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -373,7 +373,7 @@ async fn open_session(
     .await
     .map_err(|_| "ACP open budget elapsed".to_owned())?
     .map(|session| Box::new(session) as Box<dyn Session>)
-    .map_err(|error| format!("ACP open refused: {:?}", error.code))
+    .map_err(|error| format!("ACP open refused: {:?}: {}", error.code, error.message))
 }
 
 fn emit(payload: Value) {
@@ -414,17 +414,24 @@ async fn run_peer_child(peer: &str) {
     let session = match open_session(&home, peer, &server.base_url()).await {
         Ok(session) => session,
         Err(error) => {
-            emit(json!({
-                "peer": peer, "version": version, "status": "UNSUPPORTED_RUNTIME",
-                "reason": error, "requests": server.requests().get().len(), "turn": "not_run",
-                "cancel": "not_run", "reclaim": "not_claimed"
-            }));
+            let requests = server.requests().get().len();
             server.shutdown().await;
-            return;
+            let cleanup_failed = error.contains("reclaim=") || error.contains("TIMEOUT");
+            if requests == 0 && error.starts_with("ACP open refused:") && !cleanup_failed {
+                // AcpDriver::open_session only returns the primary refusal here
+                // after its cleanup_error verified clean tree reclaim.
+                emit(json!({
+                    "peer": peer, "version": version, "status": "UNSUPPORTED_RUNTIME",
+                    "reason": error, "requests": requests, "turn": "not_run",
+                    "cancel": "not_run", "reclaim": "clean"
+                }));
+                return;
+            }
+            panic!("ACP peer {peer} open failed after {requests} loopback requests: {error}");
         }
     };
     let recorder = Recorder::default();
-    let outcome = match timeout(
+    let outcome = timeout(
         TURN_BUDGET,
         session.turn(
             TurnRequest::Agentic {
@@ -433,41 +440,58 @@ async fn run_peer_child(peer: &str) {
             &recorder,
         ),
     )
-    .await
-    {
-        Ok(Ok(outcome)) if outcome.stop == StopReason::EndTurn => outcome,
-        other => {
-            let detail = match other {
-                Ok(Ok(outcome)) => format!("unexpected stop {:?}", outcome.stop),
-                Ok(Err(error)) => format!("turn refused: {:?}", error.code),
-                Err(_) => "turn budget elapsed".to_owned(),
-            };
-            let proof = session.close().await.ok();
-            let requests = server.requests().get().len();
-            server.shutdown().await;
-            if requests == 0 || detail.contains("turn budget") {
-                emit(json!({
-                    "peer": peer, "version": version, "status": "UNSUPPORTED_RUNTIME",
-                    "reason": detail, "requests": requests, "turn": "not_run",
-                    "cancel": "not_run", "reclaim": if proof.is_some_and(|proof| matches!(proof.cleanup, Cleanup::Done { .. })) { "clean" } else { "failed" }
-                }));
-                return;
+    .await;
+    let detail = match &outcome {
+        Ok(Ok(outcome)) if outcome.stop == StopReason::EndTurn => None,
+        Ok(Ok(outcome)) => Some(format!("unexpected stop {:?}", outcome.stop)),
+        Ok(Err(error)) => Some(format!("turn refused: {:?}", error.code)),
+        Err(_) => Some("turn budget elapsed".to_owned()),
+    };
+    let timed_out = matches!(outcome, Err(_));
+    let close_result = session.close().await;
+    let requests = server.requests().get().len();
+    if let Some(detail) = detail {
+        let proof = match close_result {
+            Ok(proof) => {
+                assert_clean(&proof);
+                proof
             }
-            panic!("ACP peer {peer} failed after loopback requests: {detail}");
+            Err(error) => {
+                server.shutdown().await;
+                panic!("ACP peer {peer} close failed after turn failure: {error:?}");
+            }
+        };
+        server.shutdown().await;
+        if requests == 0 && !timed_out {
+            emit(json!({
+                "peer": peer, "version": version, "status": "UNSUPPORTED_RUNTIME",
+                "reason": detail, "requests": requests, "turn": "not_run",
+                "cancel": "not_run", "reclaim": "clean"
+            }));
+            return;
+        }
+        panic!("ACP peer {peer} failed after loopback requests/cleanup: {detail}; proof={proof:?}");
+    }
+    let proof = match close_result {
+        Ok(proof) => {
+            assert_clean(&proof);
+            proof
+        }
+        Err(error) => {
+            server.shutdown().await;
+            panic!("clean ACP close after turn failed: {error:?}");
         }
     };
-    let _ = outcome;
-    assert!(
-        recorder
-            .0
-            .lock()
-            .expect("recorder")
-            .iter()
-            .any(|frame| matches!(frame, TurnFrame::Text { delta } if delta.contains("loopback"))),
-        "ACP peer {peer} produced no loopback text frame"
-    );
-    let proof = session.close().await.expect("clean ACP close after turn");
-    assert_clean(&proof);
+    let has_text = recorder
+        .0
+        .lock()
+        .expect("recorder")
+        .iter()
+        .any(|frame| matches!(frame, TurnFrame::Text { delta } if delta.contains("loopback")));
+    if !has_text {
+        server.shutdown().await;
+        panic!("ACP peer {peer} produced no loopback text frame; proof={proof:?}");
+    }
     server.shutdown().await;
 
     let server = LoopbackServer::bind()
@@ -479,11 +503,13 @@ async fn run_peer_child(peer: &str) {
         action: FaultAction::NeverRespond,
     });
     let cancel_home = PrivateHome::from_environment();
-    let session: Arc<dyn Session> = Arc::from(
-        open_session(&cancel_home, peer, &server.base_url())
-            .await
-            .expect("ACP reopen for cancel"),
-    );
+    let session: Arc<dyn Session> = match open_session(&cancel_home, peer, &server.base_url()).await {
+        Ok(session) => Arc::from(session),
+        Err(error) => {
+            server.shutdown().await;
+            panic!("ACP reopen for cancel failed: {error}");
+        }
+    };
     let recorder = Arc::new(Recorder::default());
     let sink: Arc<dyn FrameSink> = recorder.clone();
     let turn = {
@@ -499,30 +525,60 @@ async fn run_peer_child(peer: &str) {
                 .await
         })
     };
-    server.wait_for_requests(before + 1).await;
-    let started = Instant::now();
-    timeout(Duration::from_secs(10), session.cancel())
-        .await
-        .expect("cancel budget")
-        .expect("real ACP cancel");
-    let cancel_ms = started.elapsed().as_millis();
-    let outcome = timeout(TURN_BUDGET, turn)
-        .await
-        .expect("turn join")
-        .expect("turn task")
-        .expect("cancelled ACP turn");
-    assert_eq!(
-        outcome.stop,
-        StopReason::Cancelled,
-        "ACP peer {peer} cancellation"
-    );
-    let proof = session.close().await.expect("clean ACP close after cancel");
-    assert_clean(&proof);
-    server.shutdown().await;
-    emit(json!({
-        "peer": peer, "version": version, "status": "pass",
-        "turn": "pass", "cancel": "pass", "reclaim": "clean", "cancel_ms": cancel_ms
-    }));
+    let cancel_work: Result<(u128, TurnOutcome), String> = async {
+        timeout(Duration::from_secs(15), server.wait_for_requests(before + 1))
+            .await
+            .map_err(|_| "loopback request did not arrive before cancel".to_owned())?;
+        let started = Instant::now();
+        timeout(Duration::from_secs(10), session.cancel())
+            .await
+            .map_err(|_| "cancel budget elapsed".to_owned())?
+            .map_err(|error| format!("cancel refused: {:?}", error.code))?;
+        let cancel_ms = started.elapsed().as_millis();
+        let outcome = timeout(TURN_BUDGET, turn)
+            .await
+            .map_err(|_| "turn join budget elapsed".to_owned())?
+            .map_err(|_| "turn task failed".to_owned())?
+            .map_err(|error| format!("cancelled turn refused: {:?}", error.code))?;
+        Ok((cancel_ms, outcome))
+    }
+    .await;
+    let close_result = session.close().await;
+    match cancel_work {
+        Ok((cancel_ms, outcome)) => {
+            let proof = match close_result {
+                Ok(proof) => {
+                    assert_clean(&proof);
+                    proof
+                }
+                Err(error) => {
+                    server.shutdown().await;
+                    panic!("clean ACP close after cancel failed: {error:?}");
+                }
+            };
+            server.shutdown().await;
+            assert_eq!(
+                outcome.stop,
+                StopReason::Cancelled,
+                "ACP peer {peer} cancellation; proof={proof:?}"
+            );
+            emit(json!({
+                "peer": peer, "version": version, "status": "pass",
+                "turn": "pass", "cancel": "pass", "reclaim": "clean", "cancel_ms": cancel_ms
+            }));
+        }
+        Err(detail) => {
+            match close_result {
+                Ok(proof) => assert_clean(&proof),
+                Err(error) => {
+                    server.shutdown().await;
+                    panic!("ACP peer {peer} cancel cleanup failed: {error:?} after {detail}");
+                }
+            }
+            server.shutdown().await;
+            panic!("ACP peer {peer} cancel failed: {detail}");
+        }
+    }
 }
 
 fn sanitized_launcher(home: &PrivateHome, peer: &str) -> Command {
@@ -555,24 +611,23 @@ async fn run_peer_parent(peer: &str, expectation: &str) {
         .await
         .expect("spawn sanitized ACP child");
     let (child, tree) = spawned.hand_over();
-    let output = timeout(Duration::from_secs(120), child.wait_with_output())
-        .await
-        .expect("ACP child budget")
-        .expect("wait ACP child");
-    let proof = tree
-        .reclaim(ReclaimRequest {
-            reason: ReclaimReason::Shutdown,
-            abort: AbortObservation::NotRequested,
-            budget: RECLAIM_BUDGET,
-        })
-        .await;
+    let (output, proof) = supervise_wait(child, tree, Duration::from_secs(120)).await;
     assert_clean(&proof);
+    assert!(
+        !output.timed_out,
+        "ACP child {peer} timed out after clean reclaim: {proof:?}"
+    );
+    assert!(
+        output.wait_error.is_none(),
+        "ACP child {peer} wait error after clean reclaim: {:?} {proof:?}",
+        output.wait_error
+    );
+    let status = output.status.expect("ACP child exit status");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "ACP child {peer} failed: status={:?} stderr={}",
-        output.status,
+        status.success(),
+        "ACP child {peer} failed: status={status:?} stderr={}",
         stderr.chars().take(500).collect::<String>()
     );
     let marker = stdout
@@ -599,10 +654,110 @@ async fn run_peer_parent(peer: &str, expectation: &str) {
             "unexpected ACP status {status}"
         );
         if status == "pass" {
+            assert_eq!(result["turn"], "pass");
+            assert_eq!(result["cancel"], "pass");
             assert_eq!(result["reclaim"], "clean");
+        } else if status == "UNSUPPORTED_RUNTIME" {
+            assert_eq!(
+                result["requests"], 0,
+                "unsupported ACP peer {peer} had provider traffic: {result}"
+            );
+            assert_eq!(result["turn"], "not_run");
+            assert_eq!(result["cancel"], "not_run");
+            assert_eq!(
+                result["reclaim"], "clean",
+                "unsupported ACP peer {peer} cleanup not proven: {result}"
+            );
+        } else {
+            assert_eq!(result["requests"], 0);
         }
     }
     println!("ACP_LOOPBACK peer={peer} {result}");
+}
+
+struct SupervisedOutput {
+    status: Option<std::process::ExitStatus>,
+    timed_out: bool,
+    wait_error: Option<String>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+async fn supervise_wait(
+    mut child: tokio::process::Child,
+    tree: agents_hub_core::supervise::TreeGuard,
+    budget: Duration,
+) -> (SupervisedOutput, ReclaimProof) {
+    use tokio::io::{AsyncRead, AsyncReadExt};
+    async fn drain<R: AsyncRead + Unpin>(mut reader: Option<R>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let Some(reader) = reader.as_mut() else {
+            return bytes;
+        };
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+            }
+        }
+        bytes
+    }
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut stdout_task = tokio::spawn(drain(stdout_pipe));
+    let mut stderr_task = tokio::spawn(drain(stderr_pipe));
+    let wait_outcome = timeout(budget, child.wait()).await;
+    let timed_out = wait_outcome.is_err();
+    let (status, wait_error) = match wait_outcome {
+        Ok(Ok(status)) => (Some(status), None),
+        Ok(Err(error)) => (None, Some(error.to_string())),
+        Err(_) => (None, None),
+    };
+    let abnormal = timed_out || wait_error.is_some();
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason: if abnormal {
+                ReclaimReason::Timeout
+            } else {
+                ReclaimReason::Shutdown
+            },
+            abort: if abnormal {
+                AbortObservation::Requested
+            } else {
+                AbortObservation::NotRequested
+            },
+            budget: RECLAIM_BUDGET,
+        })
+        .await;
+    if abnormal {
+        let _ = child.start_kill();
+        let _ = timeout(Duration::from_secs(5), child.wait()).await;
+    }
+    let stdout = match timeout(Duration::from_secs(5), &mut stdout_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            stdout_task.abort();
+            Vec::new()
+        }
+    };
+    let stderr = match timeout(Duration::from_secs(5), &mut stderr_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            stderr_task.abort();
+            Vec::new()
+        }
+    };
+    (
+        SupervisedOutput {
+            status,
+            timed_out,
+            wait_error,
+            stdout,
+            stderr,
+        },
+        proof,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

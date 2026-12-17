@@ -428,15 +428,24 @@ impl CodexProcess {
 
 async fn initialize(home: &PrivateHome) -> Result<CodexProcess, String> {
     let mut process = CodexProcess::start(home).await?;
-    process
-        .request(
-            "initialize",
-            json!({"clientInfo": {"name": "agents-hub-loopback", "version": "1"}}),
-        )
-        .await?;
-    process
-        .send(json!({"jsonrpc": "2.0", "method": "initialized"}))
-        .await?;
+    let result: Result<(), String> = async {
+        process
+            .request(
+                "initialize",
+                json!({"clientInfo": {"name": "agents-hub-loopback", "version": "1"}}),
+            )
+            .await?;
+        process
+            .send(json!({"jsonrpc": "2.0", "method": "initialized"}))
+            .await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        let proof = process.finish(ReclaimReason::Shutdown).await;
+        assert_clean(&proof);
+        return Err(format!("{error}; reclaim={proof:?}"));
+    }
     Ok(process)
 }
 
@@ -447,54 +456,61 @@ async fn turn_exchange(
     wait_for: Option<(&LoopbackServer, usize)>,
 ) -> Result<(ReclaimProof, Option<Duration>), String> {
     let mut process = initialize(home).await?;
-    let thread = process
-        .request(
-            "thread/start",
-            json!({"cwd": home.root.path(), "approvalPolicy": "never"}),
-        )
-        .await?;
-    let thread_id = thread["thread"]["id"]
-        .as_str()
-        .ok_or("Codex thread id missing")?
-        .to_owned();
-    let turn = process
-        .request(
-            "turn/start",
-            json!({
-                "threadId": thread_id,
-                "input": [{"type": "text", "text": prompt}]
-            }),
-        )
-        .await?;
-    let turn_id = turn["turn"]["id"]
-        .as_str()
-        .ok_or("Codex turn id missing")?
-        .to_owned();
-    let started = Instant::now();
-    if cancel {
-        if let Some((server, before)) = wait_for {
-            timeout(
-                Duration::from_secs(15),
-                server.wait_for_requests(before + 1),
+    let result: Result<Option<Duration>, String> = async {
+        let thread = process
+            .request(
+                "thread/start",
+                json!({"cwd": home.root.path(), "approvalPolicy": "never"}),
             )
-            .await
-            .map_err(|_| "loopback model request did not arrive before cancel".to_owned())?;
-        }
-        process
-            .send(json!({
-                "jsonrpc": "2.0",
-                "id": process.next_id,
-                "method": "turn/interrupt",
-                "params": {"threadId": thread_id, "turnId": turn_id}
-            }))
             .await?;
-        process.next_id += 1;
+        let thread_id = thread["thread"]["id"]
+            .as_str()
+            .ok_or("Codex thread id missing")?
+            .to_owned();
+        let turn = process
+            .request(
+                "turn/start",
+                json!({
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": prompt}]
+                }),
+            )
+            .await?;
+        let turn_id = turn["turn"]["id"]
+            .as_str()
+            .ok_or("Codex turn id missing")?
+            .to_owned();
+        let started = Instant::now();
+        if cancel {
+            if let Some((server, before)) = wait_for {
+                timeout(
+                    Duration::from_secs(15),
+                    server.wait_for_requests(before + 1),
+                )
+                .await
+                .map_err(|_| "loopback model request did not arrive before cancel".to_owned())?;
+            }
+            process
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": process.next_id,
+                    "method": "turn/interrupt",
+                    "params": {"threadId": thread_id, "turnId": turn_id}
+                }))
+                .await?;
+            process.next_id += 1;
+        }
+        let expected = if cancel { "interrupted" } else { "completed" };
+        process.wait_turn_completed(expected).await?;
+        Ok(cancel.then(|| started.elapsed()))
     }
-    let expected = if cancel { "interrupted" } else { "completed" };
-    process.wait_turn_completed(expected).await?;
-    let cancel_elapsed = cancel.then(|| started.elapsed());
+    .await;
     let proof = process.finish(ReclaimReason::Shutdown).await;
-    Ok((proof, cancel_elapsed))
+    assert_clean(&proof);
+    match result {
+        Ok(cancel_elapsed) => Ok((proof, cancel_elapsed)),
+        Err(error) => Err(format!("{error}; reclaim={proof:?}")),
+    }
 }
 
 async fn run_codex_child() {
@@ -511,20 +527,7 @@ async fn run_codex_child() {
     home.configure(&server.base_url())
         .expect("private Codex config");
     assert_private(&home);
-    let outcome = timeout(
-        TURN_BUDGET,
-        turn_exchange(&home, "Reply with the word loopback", false, None),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        let paths: Vec<_> = server
-            .requests()
-            .get()
-            .iter()
-            .map(|request| request.path.clone())
-            .collect();
-        panic!("Codex turn outer budget requests={paths:?}")
-    });
+    let outcome = turn_exchange(&home, "Reply with the word loopback", false, None).await;
     assert!(
         server
             .requests()
@@ -555,12 +558,8 @@ async fn run_codex_child() {
         scope: RequestScope::new(Protocol::OpenAi, Operation::Responses),
         action: FaultAction::NeverRespond,
     });
-    let outcome = timeout(
-        TURN_BUDGET,
-        turn_exchange(&home, "cancel-loopback", true, Some((&server, before))),
-    )
-    .await
-    .expect("Codex cancel outer budget");
+    let outcome =
+        turn_exchange(&home, "cancel-loopback", true, Some((&server, before))).await;
     let (proof, cancel_elapsed) = match outcome {
         Ok(value) => value,
         Err(error) => {
@@ -602,6 +601,91 @@ fn sanitized_launcher(home: &PrivateHome) -> Command {
     command
 }
 
+struct SupervisedOutput {
+    status: Option<std::process::ExitStatus>,
+    timed_out: bool,
+    wait_error: Option<String>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+async fn supervise_wait(
+    mut child: tokio::process::Child,
+    tree: agents_hub_core::supervise::TreeGuard,
+    budget: Duration,
+) -> (SupervisedOutput, ReclaimProof) {
+    use tokio::io::{AsyncRead, AsyncReadExt};
+    async fn drain<R: AsyncRead + Unpin>(mut reader: Option<R>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let Some(reader) = reader.as_mut() else {
+            return bytes;
+        };
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+            }
+        }
+        bytes
+    }
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut stdout_task = tokio::spawn(drain(stdout_pipe));
+    let mut stderr_task = tokio::spawn(drain(stderr_pipe));
+    let wait_outcome = timeout(budget, child.wait()).await;
+    let timed_out = wait_outcome.is_err();
+    let (status, wait_error) = match wait_outcome {
+        Ok(Ok(status)) => (Some(status), None),
+        Ok(Err(error)) => (None, Some(error.to_string())),
+        Err(_) => (None, None),
+    };
+    let abnormal = timed_out || wait_error.is_some();
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason: if abnormal {
+                ReclaimReason::Timeout
+            } else {
+                ReclaimReason::Shutdown
+            },
+            abort: if abnormal {
+                AbortObservation::Requested
+            } else {
+                AbortObservation::NotRequested
+            },
+            budget: RECLAIM_BUDGET,
+        })
+        .await;
+    if abnormal {
+        let _ = child.start_kill();
+        let _ = timeout(Duration::from_secs(5), child.wait()).await;
+    }
+    let stdout = match timeout(Duration::from_secs(5), &mut stdout_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            stdout_task.abort();
+            Vec::new()
+        }
+    };
+    let stderr = match timeout(Duration::from_secs(5), &mut stderr_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            stderr_task.abort();
+            Vec::new()
+        }
+    };
+    (
+        SupervisedOutput {
+            status,
+            timed_out,
+            wait_error,
+            stdout,
+            stderr,
+        },
+        proof,
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_codex_responses_turn_cancel_and_reclaim_use_private_home() {
     if std::env::var_os(CHILD_MARKER).is_some() {
@@ -625,24 +709,23 @@ async fn real_codex_responses_turn_cancel_and_reclaim_use_private_home() {
         .await
         .expect("spawn sanitized Codex child");
     let (child, tree) = spawned.hand_over();
-    let output = timeout(Duration::from_secs(120), child.wait_with_output())
-        .await
-        .expect("Codex child budget")
-        .expect("wait Codex child");
-    let proof = tree
-        .reclaim(ReclaimRequest {
-            reason: ReclaimReason::Shutdown,
-            abort: AbortObservation::NotRequested,
-            budget: RECLAIM_BUDGET,
-        })
-        .await;
+    let (output, proof) = supervise_wait(child, tree, Duration::from_secs(120)).await;
     assert_clean(&proof);
+    assert!(
+        !output.timed_out,
+        "Codex child timed out after clean reclaim: {proof:?}"
+    );
+    assert!(
+        output.wait_error.is_none(),
+        "Codex child wait error after clean reclaim: {:?} {proof:?}",
+        output.wait_error
+    );
+    let status = output.status.expect("Codex child exit status");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "sanitized Codex child failed: status={:?} stderr={}",
-        output.status,
+        status.success(),
+        "sanitized Codex child failed: status={status:?} stderr={}",
         stderr.chars().take(500).collect::<String>()
     );
     assert!(

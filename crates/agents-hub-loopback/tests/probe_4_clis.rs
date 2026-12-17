@@ -118,50 +118,45 @@ async fn run(mut command: Command, budget: Duration) -> io::Result<(bool, String
     let mut child = command.spawn().map_err(|error| io::Error::new(error.kind(), format!("spawn failed: {error}")))?;
     #[cfg(unix)]
     let pid = child.id();
-    // Keep stdout/stderr draining concurrently so a chatty child cannot fill a
-    // pipe and hide its exit behind the timeout.
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let collect = async move {
-        use tokio::io::{AsyncRead, AsyncReadExt};
-        async fn drain<R: AsyncRead + Unpin>(mut reader: R) -> Vec<u8> {
-            let mut bytes = Vec::new();
-            let mut buffer = [0_u8; 4096];
-            loop {
-                match reader.read(&mut buffer).await {
-                    Ok(0) => break,
-                    Ok(read) => {
-                        let keep = read.min(MAX_CAPTURE_BYTES - bytes.len());
-                        bytes.extend_from_slice(&buffer[..keep]);
-                    }
-                    Err(_) => break,
+    // Keep stdout/stderr draining concurrently and bound child exit in the same
+    // deadline so a pipe-closing child cannot outlive the probe budget.
+    use tokio::io::{AsyncRead, AsyncReadExt};
+    async fn drain<R: AsyncRead + Unpin>(mut reader: Option<R>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let Some(reader) = reader.as_mut() else { return bytes; };
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    let keep = read.min(MAX_CAPTURE_BYTES - bytes.len());
+                    bytes.extend_from_slice(&buffer[..keep]);
                 }
+                Err(_) => break,
             }
-            bytes
         }
-        let (stdout_result, stderr_result) = tokio::join!(
-            async move {
-                match stdout { Some(stdout) => drain(stdout).await, None => Vec::new() }
-            },
-            async move {
-                match stderr { Some(stderr) => drain(stderr).await, None => Vec::new() }
-            }
-        );
-        Ok::<_, io::Error>((stdout_result, stderr_result))
+        bytes
+    }
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_fut = drain(stdout_pipe);
+    let stderr_fut = drain(stderr_pipe);
+    let collect = async {
+        let (stdout, stderr, status) = tokio::join!(stdout_fut, stderr_fut, child.wait());
+        (stdout, stderr, status)
     };
     match timeout(budget, collect).await {
-        Ok(Ok((stdout, stderr))) => {
-            child.wait().await?;
+        Ok((stdout, stderr, status)) => {
+            status?;
             Ok((false, String::from_utf8_lossy(&stdout).into_owned(), String::from_utf8_lossy(&stderr).into_owned()))
         }
-        Ok(Err(error)) => Err(error),
         Err(_) => {
             #[cfg(unix)]
             if let Some(pid) = pid {
                 let _ = std::process::Command::new("/bin/kill").args(["-KILL", &format!("-{pid}")]).status();
             }
             let _ = child.start_kill();
-            let _ = child.wait().await;
+            let _ = timeout(Duration::from_secs(5), child.wait()).await;
             Ok((true, String::new(), String::new()))
         }
     }
@@ -296,6 +291,12 @@ fn redact(input: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounded_four_cli_probe_records_acceptance_and_pivot() {
+    if !cfg!(target_os = "macos") {
+        println!("UNVERIFIED_ISOLATION: non-macOS real-binary probe requires outbound network confinement; no subprocess launched and rows excluded from pivot");
+        println!("PROBE_JSON {}", json!({"accepted": 0, "isolation": "UNVERIFIED_ISOLATION", "clis": {}}));
+        println!("PIVOT_VERDICT unverified-isolation");
+        return;
+    }
     let server = LoopbackServer::bind().await.expect("bind loopback fixture");
     let mut reports = Vec::new();
     for cli in ["omp", "codex", "dsh", "opencode"] {

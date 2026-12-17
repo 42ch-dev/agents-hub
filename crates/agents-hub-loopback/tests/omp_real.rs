@@ -743,24 +743,23 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
         .await
         .expect("spawn sanitized omp child");
     let (child, tree) = spawned.hand_over();
-    let output = timeout(CHILD_BUDGET, child.wait_with_output())
-        .await
-        .expect("omp child budget")
-        .expect("wait omp child");
-    let proof = tree
-        .reclaim(ReclaimRequest {
-            reason: ReclaimReason::Shutdown,
-            abort: AbortObservation::NotRequested,
-            budget: RECLAIM_BUDGET,
-        })
-        .await;
+    let (output, proof) = supervise_wait(child, tree, CHILD_BUDGET).await;
     assert_clean(&proof);
+    assert!(
+        !output.timed_out,
+        "sanitized omp child timed out after clean reclaim: {proof:?}"
+    );
+    assert!(
+        output.wait_error.is_none(),
+        "sanitized omp child wait error after clean reclaim: {:?} {proof:?}",
+        output.wait_error
+    );
+    let status = output.status.expect("omp child exit status");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "sanitized omp child failed: status={:?} stderr={}",
-        output.status,
+        status.success(),
+        "sanitized omp child failed: status={status:?} stderr={}",
         stderr.chars().take(500).collect::<String>()
     );
     assert!(
@@ -796,6 +795,91 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
 
 const LAUNCHER_TIMEOUT: Duration = Duration::from_secs(600);
 
+struct SupervisedOutput {
+    status: Option<std::process::ExitStatus>,
+    timed_out: bool,
+    wait_error: Option<String>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+async fn supervise_wait(
+    mut child: tokio::process::Child,
+    tree: agents_hub_core::supervise::TreeGuard,
+    budget: Duration,
+) -> (SupervisedOutput, ReclaimProof) {
+    use tokio::io::{AsyncRead, AsyncReadExt};
+    async fn drain<R: AsyncRead + Unpin>(mut reader: Option<R>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let Some(reader) = reader.as_mut() else {
+            return bytes;
+        };
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
+            }
+        }
+        bytes
+    }
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let mut stdout_task = tokio::spawn(drain(stdout_pipe));
+    let mut stderr_task = tokio::spawn(drain(stderr_pipe));
+    let wait_outcome = timeout(budget, child.wait()).await;
+    let timed_out = wait_outcome.is_err();
+    let (status, wait_error) = match wait_outcome {
+        Ok(Ok(status)) => (Some(status), None),
+        Ok(Err(error)) => (None, Some(error.to_string())),
+        Err(_) => (None, None),
+    };
+    let abnormal = timed_out || wait_error.is_some();
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason: if abnormal {
+                ReclaimReason::Timeout
+            } else {
+                ReclaimReason::Shutdown
+            },
+            abort: if abnormal {
+                AbortObservation::Requested
+            } else {
+                AbortObservation::NotRequested
+            },
+            budget: RECLAIM_BUDGET,
+        })
+        .await;
+    if abnormal {
+        let _ = child.start_kill();
+        let _ = timeout(Duration::from_secs(5), child.wait()).await;
+    }
+    let stdout = match timeout(Duration::from_secs(5), &mut stdout_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            stdout_task.abort();
+            Vec::new()
+        }
+    };
+    let stderr = match timeout(Duration::from_secs(5), &mut stderr_task).await {
+        Ok(Ok(bytes)) => bytes,
+        _ => {
+            stderr_task.abort();
+            Vec::new()
+        }
+    };
+    (
+        SupervisedOutput {
+            status,
+            timed_out,
+            wait_error,
+            stdout,
+            stderr,
+        },
+        proof,
+    )
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     let real_omp = find_program("omp").expect("SKIPPED_NO_RUNTIME: omp is absent");
@@ -815,6 +899,8 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     let cache = private_dir(&root.path().join("cache")).expect("cache");
     let bin = private_dir(&home.join("bin")).expect("bin");
     let (_wrapper_script, wrapper_log) = wrapper(&home, &real_omp).expect("mind-viewer wrapper");
+    write_private(&home.join("omp-runtime/confined"), "1\n")
+        .expect("confinement marker for wrapper");
     let installed_wrapper = bin.join("omp");
     // Host discovery follows shebang interpreters, so NSHM's PATH enrichment
     // requires a real executable here rather than a shell script wrapper.
@@ -880,9 +966,12 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     for (key, _) in &env {
         assert!(allowed.contains(key), "launcher env not allowlisted: {key}");
     }
-    // The omp wrapper applies the loopback-only sandbox profile once; nesting
-    // a second sandbox-exec around nsh would make sandbox_apply fail.
-    let mut command = Command::new(&nsh);
+    // Apply one loopback-only sandbox at the nsh process root so the test
+    // runner, cargo/rustc and all descendants inherit network confinement. The
+    // wrapper sees the `confined` marker and avoids nesting sandbox-exec.
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command.args(["-p", SANDBOX_PROFILE]);
+    command.arg(&nsh);
     command.args(["test", "--release"]);
     command.current_dir(&example);
     command.env_clear();
@@ -892,19 +981,31 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
-    let output = timeout(LAUNCHER_TIMEOUT, command.output())
+    let spawned = Supervisor::new()
+        .spawn_command(command)
         .await
-        .unwrap_or_else(|_| panic!("mind-viewer launcher exceeded {LAUNCHER_TIMEOUT:?}"))
-        .expect("run mind-viewer nsh test");
+        .expect("spawn supervised mind-viewer nsh launcher");
+    let (child, tree) = spawned.hand_over();
+    let (output, proof) = supervise_wait(child, tree, LAUNCHER_TIMEOUT).await;
+    assert_clean(&proof);
+    assert!(
+        !output.timed_out,
+        "mind-viewer launcher exceeded {LAUNCHER_TIMEOUT:?} after clean reclaim: {proof:?}"
+    );
+    assert!(
+        output.wait_error.is_none(),
+        "mind-viewer launcher wait error after clean reclaim: {:?} {proof:?}",
+        output.wait_error
+    );
     let output_text = format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+    let status = output.status.expect("launcher exit status");
     assert!(
-        output.status.success(),
-        "mind-viewer nsh test failed: status={:?} output={} wrapper={}",
-        output.status,
+        status.success(),
+        "mind-viewer nsh test failed: status={status:?} output={} wrapper={}",
         output_text.chars().take(2000).collect::<String>(),
         {
             let wrapper_text = fs::read_to_string(&wrapper_log).unwrap_or_default();
