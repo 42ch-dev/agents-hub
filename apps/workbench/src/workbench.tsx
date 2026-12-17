@@ -6,6 +6,8 @@ import type {
   DestinationView,
   DiscoveryView,
   FrameView,
+  ModelCatalogView,
+  ModelView,
   ProbeView,
   ReclaimProofView,
   RefusalView,
@@ -324,6 +326,9 @@ const styles = {
     placeholderColor: COLORS.muted,
     fontSize: 12,
   } satisfies InputStyle,
+  readOnlyInput: {
+    backgroundColor: COLORS.neutralSoft,
+  } satisfies InputStyle,
   promptInput: {
     height: 64,
     paddingHorizontal: 8,
@@ -431,7 +436,7 @@ function envString(key: string): string {
   return typeof value === "string" ? value : "";
 }
 
-function loopbackDefaults(): DestinationView {
+export function loopbackDefaults(): DestinationView {
   return {
     provider: "loopback",
     modelId: envString("AGENTS_HUB_LOOPBACK_MODEL") || "synthetic-model",
@@ -456,6 +461,34 @@ function realDefaults(): DestinationView {
     api: "openai-completions",
     baseUrl: "",
   };
+}
+
+export const CATALOG_UNSUPPORTED_COPY =
+  "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; a no-policy session may still be available.";
+
+function catalogDestination(providerId: string, model: ModelView): DestinationView {
+  return {
+    provider: providerId,
+    modelId: model.modelId,
+    api: model.api ?? "",
+    baseUrl: model.baseUrl ?? "",
+  };
+}
+
+export function catalogDestinations(
+  catalog: ModelCatalogView,
+): { provider: string; model: ModelView; destination: DestinationView }[] {
+  return catalog.providers.flatMap((provider) =>
+    provider.models.map((model) => ({
+      provider: provider.id,
+      model,
+      destination: catalogDestination(provider.id, model),
+    })),
+  );
+}
+
+export function catalogReadonlyCopy(readonlyReason: string | null): string {
+  return `Read-only: ${readonlyReason ?? ""}`;
 }
 
 function isFixtureEntry(entry: string): boolean {
@@ -775,6 +808,10 @@ function createStore() {
   const profile = signal<Profile>("agentic");
   const policyChoice = signal<PolicyChoice>("none");
   const consent = signal<DestinationView>(realDefaults());
+  const catalog = signal<ModelCatalogView | null>(null);
+  const catalogRefusal = signal<RefusalView | null>(null);
+  const catalogLoading = signal(false);
+  const customize = signal(false);
   const sessionOpen = signal(false);
   const sessionInfo = signal<SessionInfo | null>(null);
   const opening = signal(false);
@@ -807,6 +844,11 @@ function createStore() {
   const setFrames = frames.set;
   const setSessionOpen = sessionOpen.set;
   const setSessionInfo = sessionInfo.set;
+  const setConsent = consent.set;
+  const setCatalog = catalog.set;
+  const setCatalogRefusal = catalogRefusal.set;
+  const setCatalogLoading = catalogLoading.set;
+  const setCustomize = customize.set;
   const setSending = sending.set;
   const setCancelling = cancelling.set;
   const setClosing = closing.set;
@@ -814,6 +856,7 @@ function createStore() {
   let hub: AgentsHub | null = null;
   let session: Session | null = null;
   let disposed = false;
+  let catalogToken = 0;
 
   function selectedRuntime(): RuntimeView | null {
     const current = discovery();
@@ -823,13 +866,18 @@ function createStore() {
   }
 
   function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
+    catalogToken += 1;
     setSelectedHandle(runtime?.handle ?? null);
     setProbe(null);
     setProbeRefusal(null);
+    setCatalog(null);
+    setCatalogRefusal(null);
+    setCatalogLoading(false);
+    setCustomize(false);
     if (!runtime) {
       setCapabilities(null);
       setCapabilityError(null);
-      consent.set(nextMode === "real" ? realDefaults() : loopbackDefaults());
+      setConsent(nextMode === "real" ? realDefaults() : loopbackDefaults());
       return;
     }
     const adaptation = adaptationFor(discovery(), runtime.entry);
@@ -846,10 +894,51 @@ function createStore() {
       }
     }
     if (nextMode === "loopback") {
-      consent.set(runtime.entry === "fixture-scripted" ? fixtureConsent() : loopbackDefaults());
+      setConsent(runtime.entry === "fixture-scripted" ? fixtureConsent() : loopbackDefaults());
     } else {
-      consent.set(realDefaults());
+      setConsent(realDefaults());
     }
+    if (hub) void loadCatalog(runtime, nextMode);
+  }
+
+  async function loadCatalog(runtime: RuntimeView, nextMode: ExecutionMode, refresh = false) {
+    if (!hub) return;
+    const adaptation = adaptationFor(discovery(), runtime.entry);
+    if (!adaptationControls(adaptation?.status ?? null).session) return;
+    const token = ++catalogToken;
+    setCatalogLoading(true);
+    setCatalogRefusal(null);
+    setCatalog(null);
+    if (refresh) setCustomize(false);
+    try {
+      const result = await hub.listModels(runtime);
+      if (disposed || token !== catalogToken) return;
+      setCatalog(result);
+      setCustomize(false);
+      if (nextMode === "loopback") {
+        setConsent(runtime.entry === "fixture-scripted" ? fixtureConsent() : loopbackDefaults());
+      } else {
+        setConsent(catalogDestinations(result)[0]?.destination ?? realDefaults());
+      }
+    } catch (error) {
+      if (disposed || token !== catalogToken) return;
+      setCatalog(null);
+      setCatalogRefusal(toRefusal(error));
+      setCustomize(false);
+    } finally {
+      if (!disposed && token === catalogToken) setCatalogLoading(false);
+    }
+  }
+
+  async function refreshCatalog() {
+    const runtime = selectedRuntime();
+    if (!hub || !runtime || catalogLoading() || sessionOpen() || opening()) return;
+    await loadCatalog(runtime, mode(), true);
+  }
+
+  function selectCatalogDestination(destination: DestinationView) {
+    if (sessionOpen() || opening()) return;
+    setConsent(destination);
   }
 
   function chooseMode(next: ExecutionMode) {
@@ -1035,6 +1124,10 @@ function createStore() {
     profile,
     policyChoice,
     consent,
+    catalog,
+    catalogRefusal,
+    catalogLoading,
+    customize,
     sessionOpen,
     sessionInfo,
     opening,
@@ -1052,6 +1145,8 @@ function createStore() {
     selectRuntime,
     chooseMode,
     discover,
+    refreshCatalog,
+    selectCatalogDestination,
     runProbe,
     openSession,
     sendPrompt,
@@ -1075,6 +1170,10 @@ export function App() {
 
   function selectedControls(): AdaptationControls {
     return adaptationControls(selectedAdaptationRow()?.status ?? null);
+  }
+
+  function inputsEditable(): boolean {
+    return store.catalog()?.customizable === true && store.customize();
   }
 
   effect(() => {
@@ -1287,58 +1386,6 @@ export function App() {
                 ? "Real discovered runtimes only. PureReasoning needs consent; agentic uses the runtime's own policy."
                 : "Zero-cost: built-in fixture-scripted plus local 127.0.0.1 loopback SSE helper for real omp testing."}
             </Text>
-            <View style={styles.fieldRow}>
-              <View style={styles.field}>
-                <Text style={styles.label}>Provider</Text>
-                <Input
-                  testID="consent-provider"
-                  value={store.consent().provider}
-                  onChange={(event) =>
-                    store.consent.update((current) => ({ ...current, provider: event.value }))
-                  }
-                  placeholder="provider"
-                  style={styles.input}
-                />
-              </View>
-              <View style={styles.field}>
-                <Text style={styles.label}>Model ID</Text>
-                <Input
-                  testID="consent-modelId"
-                  value={store.consent().modelId}
-                  onChange={(event) =>
-                    store.consent.update((current) => ({ ...current, modelId: event.value }))
-                  }
-                  placeholder="model-id"
-                  style={styles.input}
-                />
-              </View>
-            </View>
-            <View style={styles.fieldRow}>
-              <View style={styles.field}>
-                <Text style={styles.label}>API</Text>
-                <Input
-                  testID="consent-api"
-                  value={store.consent().api}
-                  onChange={(event) =>
-                    store.consent.update((current) => ({ ...current, api: event.value }))
-                  }
-                  placeholder="openai-completions"
-                  style={styles.input}
-                />
-              </View>
-              <View style={styles.field}>
-                <Text style={styles.label}>Base URL</Text>
-                <Input
-                  testID="consent-baseUrl"
-                  value={store.consent().baseUrl}
-                  onChange={(event) =>
-                    store.consent.update((current) => ({ ...current, baseUrl: event.value }))
-                  }
-                  placeholder="http://127.0.0.1:43117/v1"
-                  style={styles.input}
-                />
-              </View>
-            </View>
             <View style={styles.infoBox}>
               <Text style={styles.muted}>
                 {`Loopback helper defaults: ${envString("AGENTS_HUB_LOOPBACK_BASE_URL") || "http://127.0.0.1:43117/v1"} · model ${envString("AGENTS_HUB_LOOPBACK_MODEL") || "synthetic-model"} · start with: bun scripts/loopback-server.ts`}
@@ -1384,6 +1431,182 @@ export function App() {
             <If when={currentMode() === "loopback"}>
               <Text testID="fixture-plan-note" style={styles.muted}>
                 fixture-scripted plans are installed by nsh test via app.fake("agents-hub", "script", [...]); nsh dev leaves the plan unset and shows an INTERNAL refusal. Use real omp + the loopback helper for interactive zero-cost turns.
+              </Text>
+            </If>
+          </View>
+
+          <View testID="catalog-card" style={styles.card}>
+            <View style={styles.headerRow}>
+              <View>
+                <Text style={styles.sectionTitle}>Provider & Model</Text>
+                <If when={store.catalog()}>
+                  {(current) => (
+                    <Text testID="catalog-source" style={styles.muted}>
+                      {`source: ${current().source}`}
+                    </Text>
+                  )}
+                </If>
+              </View>
+              <View style={styles.row}>
+                <ToggleButton
+                  testID="catalog-customize"
+                  label="Customize"
+                  selected={store.customize()}
+                  disabled={store.catalog()?.customizable !== true || store.sessionOpen() || store.opening()}
+                  onPress={() => store.customize.update((value) => !value)}
+                />
+                <Button
+                  testID="catalog-refresh"
+                  onPress={() => void store.refreshCatalog()}
+                  disabled={
+                    !selected() ||
+                    store.catalogLoading() ||
+                    !selectedControls().session ||
+                    store.sessionOpen() ||
+                    store.opening()
+                  }
+                  style={styles.button}
+                  disabledStyle={styles.disabledStyle}
+                >
+                  <Text style={styles.buttonText}>
+                    {store.catalogLoading() ? "Refreshing…" : "Refresh"}
+                  </Text>
+                </Button>
+              </View>
+            </View>
+            <View style={styles.fieldRow}>
+              <View style={styles.field}>
+                <Text style={styles.label}>Provider</Text>
+                <Input
+                  testID="consent-provider"
+                  value={store.consent().provider}
+                  readonly={!inputsEditable()}
+                  onChange={(event) => {
+                    if (!inputsEditable()) return;
+                    store.consent.update((current) => ({ ...current, provider: event.value }));
+                  }}
+                  placeholder="provider"
+                  style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
+                />
+              </View>
+              <View style={styles.field}>
+                <Text style={styles.label}>Model ID</Text>
+                <Input
+                  testID="consent-modelId"
+                  value={store.consent().modelId}
+                  readonly={!inputsEditable()}
+                  onChange={(event) => {
+                    if (!inputsEditable()) return;
+                    store.consent.update((current) => ({ ...current, modelId: event.value }));
+                  }}
+                  placeholder="model-id"
+                  style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
+                />
+              </View>
+            </View>
+            <View style={styles.fieldRow}>
+              <View style={styles.field}>
+                <Text style={styles.label}>API</Text>
+                <Input
+                  testID="consent-api"
+                  value={store.consent().api}
+                  readonly={!inputsEditable()}
+                  onChange={(event) => {
+                    if (!inputsEditable()) return;
+                    store.consent.update((current) => ({ ...current, api: event.value }));
+                  }}
+                  placeholder="openai-completions"
+                  style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
+                />
+              </View>
+              <View style={styles.field}>
+                <Text style={styles.label}>Base URL</Text>
+                <Input
+                  testID="consent-baseUrl"
+                  value={store.consent().baseUrl}
+                  readonly={!inputsEditable()}
+                  onChange={(event) => {
+                    if (!inputsEditable()) return;
+                    store.consent.update((current) => ({ ...current, baseUrl: event.value }));
+                  }}
+                  placeholder="http://127.0.0.1:43117/v1"
+                  style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
+                />
+              </View>
+            </View>
+            <If when={store.catalog()}>
+              {(current) => (
+                <View style={styles.entryRow}>
+                  <Each of={current().providers} key={(provider) => provider.id}>
+                    {(provider) => {
+                      const item = provider();
+                      return (
+                        <View style={styles.entryRow}>
+                          <Text style={styles.label}>{`provider: ${item.id}`}</Text>
+                          <Each of={item.models} key={(model) => model.modelId}>
+                            {(model) => {
+                              const entry = model();
+                              const destination = catalogDestination(item.id, entry);
+                              const selectedModel =
+                                store.consent().provider === destination.provider &&
+                                store.consent().modelId === destination.modelId &&
+                                store.consent().api === destination.api &&
+                                store.consent().baseUrl === destination.baseUrl;
+                              const detail = `${entry.modelId}${entry.api ? ` · ${entry.api}` : ""}${entry.baseUrl ? ` · ${entry.baseUrl}` : ""}`;
+                              return (
+                                <ToggleButton
+                                  testID={`catalog-model-${item.id}-${entry.modelId}`}
+                                  label={detail}
+                                  selected={selectedModel}
+                                  disabled={store.sessionOpen() || store.opening()}
+                                  onPress={() => store.selectCatalogDestination(destination)}
+                                />
+                              );
+                            }}
+                          </Each>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                  <If when={!current().customizable}>
+                    <Text testID="catalog-readonly" style={styles.muted}>
+                      {catalogReadonlyCopy(current().readonlyReason ?? null)}
+                    </Text>
+                  </If>
+                  <If when={current().customizable}>
+                    <Text style={styles.muted}>
+                      {store.customize()
+                        ? "Customize enabled: editing the four destination fields above overrides the catalog entry."
+                        : "Customizable catalog: toggle Customize to override Provider, Model ID, API and Base URL."}
+                    </Text>
+                  </If>
+                </View>
+              )}
+            </If>
+            <If when={store.catalogLoading()}>
+              <Text style={styles.muted}>Loading model catalog…</Text>
+            </If>
+            <If when={store.catalogRefusal()}>
+              {(refusal) => {
+                const current = refusal();
+                return current.code === "UNSUPPORTED" ? (
+                  <View testID="catalog-unsupported" style={styles.warningBox}>
+                    <Text style={styles.warningText}>{CATALOG_UNSUPPORTED_COPY}</Text>
+                  </View>
+                ) : (
+                  <RefusalCard title="Model catalog refused" refusal={current} testID="catalog-refusal" />
+                );
+              }}
+            </If>
+            <If when={!selected()}>
+              <Text style={styles.muted}>Select a runtime to read its model catalog.</Text>
+            </If>
+            <If when={selected() && !selectedControls().session}>
+              <Text testID="catalog-disabled-note" style={styles.muted}>
+                {adaptationCopy(
+                  selectedAdaptationRow()?.status ?? "unadapted",
+                  selectedAdaptationRow()?.reason ?? "",
+                )}
               </Text>
             </If>
           </View>

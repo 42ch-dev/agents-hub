@@ -1,5 +1,13 @@
 import { expect, open, test } from "nsh/test";
-import { adaptationControls, adaptationCopy, capabilityPills } from "./src/workbench";
+import {
+  CATALOG_UNSUPPORTED_COPY,
+  adaptationControls,
+  adaptationCopy,
+  capabilityPills,
+  catalogDestinations,
+  catalogReadonlyCopy,
+  loopbackDefaults,
+} from "./src/workbench";
 
 async function launch() {
   const app = await open("./App.tsx", { width: 1280, height: 900, platform: "macos" });
@@ -218,4 +226,130 @@ test("adaptation controls and agentic pill stay separated from permissionPolicy"
   expect(adaptationCopy("probe_failed", "discovery_probe_failed")).toBe(
     "Probe failed: capabilities are unconfirmed. Probe again.",
   );
+});
+
+test("model catalog populates from hub.listModels with Refresh and gated Customize", async () => {
+  const app = await launch();
+  await app.press("id:mode-loopback");
+  await app.press("id:runtime-fixture-scripted");
+  await app.waitFor("id:catalog-source", { timeout: 15_000 });
+  expect(app.texts()).toContain("source: fixture");
+  expect(app.value("id:consent-provider")).toBe("fixture");
+  expect(app.value("id:consent-modelId")).toBe("fixture-model");
+  expect(app.value("id:consent-api")).toBe("fixture");
+  expect(app.value("id:consent-baseUrl")).toBe("https://fixture.invalid");
+  expect(app.texts()).toContain("Read-only: fixture_managed_destination");
+  expect(app.enabled("id:catalog-customize")).toBe(false);
+  expect(app.enabled("id:consent-provider")).toBe(false);
+  expect(app.enabled("id:consent-modelId")).toBe(false);
+  expect(app.enabled("id:consent-api")).toBe(false);
+  expect(app.enabled("id:consent-baseUrl")).toBe(false);
+
+  await app.fake("agents-hub", "script", ["catalog customizable"]);
+  await app.press("id:catalog-refresh");
+  await app.waitUntil(() => app.enabled("id:catalog-customize"), { timeout: 15_000 });
+  expect(app.texts()).not.toContain("Read-only: fixture_managed_destination");
+  expect(app.enabled("id:consent-provider")).toBe(false);
+
+  await app.press("id:catalog-customize");
+  expect(app.enabled("id:consent-provider")).toBe(true);
+  expect(app.enabled("id:consent-modelId")).toBe(true);
+  expect(app.enabled("id:consent-api")).toBe(true);
+  expect(app.enabled("id:consent-baseUrl")).toBe(true);
+  await app.clear("id:consent-modelId");
+  await app.type("id:consent-modelId", "override-model");
+  await app.clear("id:consent-baseUrl");
+  await app.type("id:consent-baseUrl", "http://127.0.0.1:49999/v1");
+  expect(app.value("id:consent-modelId")).toBe("override-model");
+  expect(app.value("id:consent-baseUrl")).toBe("http://127.0.0.1:49999/v1");
+
+  await app.press("id:catalog-refresh");
+  await app.waitUntil(
+    () =>
+      app.enabled("id:catalog-customize") &&
+      !app.enabled("id:consent-modelId") &&
+      app.value("id:consent-modelId") === "fixture-model",
+    { timeout: 15_000 },
+  );
+  expect(app.value("id:consent-baseUrl")).toBe("https://fixture.invalid");
+});
+
+test("unsupported model catalog shows explicit reason and disables Customize without changing pills", async () => {
+  const app = await launch();
+  await app.press("id:mode-loopback");
+  await app.press("id:runtime-fixture-scripted");
+  await app.waitFor("id:catalog-source", { timeout: 15_000 });
+  expect(app.texts()).toContain("agentic ✓");
+  expect(app.texts()).toContain("permissionPolicy ✓");
+
+  await app.fake("agents-hub", "script", ["catalog unsupported"]);
+  await app.press("id:catalog-refresh");
+  await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
+  const texts = app.texts();
+  expect(texts).toContain(CATALOG_UNSUPPORTED_COPY);
+  expect(texts).toContain("agentic ✓");
+  expect(texts).toContain("permissionPolicy ✓");
+  expect(app.enabled("id:catalog-customize")).toBe(false);
+  expect(app.enabled("id:consent-provider")).toBe(false);
+  expect(app.shows("id:catalog-source")).toBe(false);
+});
+
+test("loopback defaults and fixture-scripted flow stay zero-cost with read-only catalog", async () => {
+  expect(loopbackDefaults()).toEqual({
+    provider: "loopback",
+    modelId: "synthetic-model",
+    api: "openai-completions",
+    baseUrl: "http://127.0.0.1:43117/v1",
+  });
+  const app = await launch();
+  await app.press("id:mode-loopback");
+  await app.press("id:runtime-fixture-scripted");
+  await app.waitFor("id:catalog-model-fixture-fixture-model", { timeout: 15_000 });
+  expect(app.value("id:consent-provider")).toBe("fixture");
+  expect(app.value("id:consent-modelId")).toBe("fixture-model");
+  expect(app.texts()).toContain("Read-only: fixture_managed_destination");
+  expect(app.enabled("id:consent-provider")).toBe(false);
+  expect(app.enabled("id:catalog-customize")).toBe(false);
+
+  await app.press("id:profile-pure_reasoning");
+  await app.fake("agents-hub", "script", ["structured-events"]);
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.press("id:send-button");
+  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
+  expect(app.texts()).toContain("stop.reason: end_turn");
+  await app.press("id:close-session");
+  await app.waitFor("id:reclaim-proof", { timeout: 15_000 });
+});
+
+test("catalog destinations and readonly copy follow the pinned contract", () => {
+  const destinations = catalogDestinations({
+    providers: [
+      {
+        id: "alpha",
+        models: [
+          { modelId: "org/model-a", api: "openai-completions", baseUrl: "https://a.invalid/v1" },
+          { modelId: "model-b", api: null, baseUrl: null },
+        ],
+      },
+    ],
+    source: "fixture",
+    customizable: true,
+    readonlyReason: null,
+  });
+  expect(destinations.length).toBe(2);
+  expect(destinations[0].destination).toEqual({
+    provider: "alpha",
+    modelId: "org/model-a",
+    api: "openai-completions",
+    baseUrl: "https://a.invalid/v1",
+  });
+  expect(destinations[1].destination).toEqual({
+    provider: "alpha",
+    modelId: "model-b",
+    api: "",
+    baseUrl: "",
+  });
+  expect(catalogReadonlyCopy("fixture_managed_destination")).toBe("Read-only: fixture_managed_destination");
+  expect(catalogReadonlyCopy("runtime_managed_destination")).toBe("Read-only: runtime_managed_destination");
 });
