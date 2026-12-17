@@ -116,7 +116,7 @@ async function settle(turns = 8) {
 test("auto-discovery renders compact single-row legend and tooltip copy", async () => {
   const app = await launch();
   const texts = app.texts();
-  for (const bucket of ["runtimes", "detected", "notInstalled", "untrusted", "probeFailed"]) {
+  for (const bucket of ["runtimes", "notInstalled", "untrusted", "probeFailed"]) {
     expect(texts).toContain(bucket);
   }
   expect(texts).toContain("fixture-scripted");
@@ -134,9 +134,16 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(texts.some((text) => text.includes("No-policy agentic turns still run with DenyAll."))).toBe(false);
   expect(texts.some((text) => text.startsWith("Real discovered runtimes only."))).toBe(false);
 
-  const legendTags = ["ready", "partial", "unadapted", "detection_only", "model_server", "probe_failed"];
-  for (const tag of ["Ready", "Partial", "Unadapted", "Detection-only", "Model server", "Probe failed"]) {
+  const legendTags = ["ready", "partial", "unadapted", "probe_failed"];
+  for (const tag of ["Ready", "Partial", "Unadapted", "Probe failed"]) {
     expect(texts).toContain(tag);
+  }
+  for (const removed of ["Detection-only", "Model server"]) {
+    expect(texts).not.toContain(removed);
+  }
+  for (const removed of ["detection_only", "model_server"]) {
+    expect(app.shows(`id:legend-tag-${removed}`)).toBe(false);
+    expect(app.shows(`id:legend-tooltip-${removed}`)).toBe(false);
   }
   const legendTop = app.layout("id:legend-tag-ready")!.y;
   for (const status of legendTags) {
@@ -151,9 +158,6 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
     "Fully adapted: every declared capability is available, including JS permission callbacks.",
     "Not installed on this host.",
     "No headless driver is registered for this runtime in this build.",
-    "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
-    "Detection-only: the CLI exposes no headless protocol, so no session or model catalog is available.",
-    "Model server: this entry serves models and is not an agent runtime.",
     "The runtime file failed trust checks.",
     "Probe failed: capabilities are unconfirmed. Probe again.",
   ]) {
@@ -167,11 +171,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   const unadaptedTip = await tooltipTexts(app, "id:legend-tooltip-unadapted");
   expect(unadaptedTip).toContain("not_installed: Not installed on this host.");
   expect(unadaptedTip).toContain("driver_not_registered: No headless driver is registered for this runtime in this build.");
-  expect(unadaptedTip).toContain("no_headless_transport: Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.");
-  const detectionTip = await tooltipTexts(app, "id:legend-tooltip-detection_only");
-  expect(detectionTip).toContain("Detection-only: the CLI exposes no headless protocol, so no session or model catalog is available.");
-  const modelServerTip = await tooltipTexts(app, "id:legend-tooltip-model_server");
-  expect(modelServerTip).toContain("Model server: this entry serves models and is not an agent runtime.");
+  expect(unadaptedTip.some((text) => text.includes("no_headless_transport"))).toBe(false);
   const probeTip = await tooltipTexts(app, "id:legend-tooltip-probe_failed");
   expect(probeTip).toContain("untrusted_file: The runtime file failed trust checks.");
   expect(probeTip).toContain("discovery_probe_failed: Probe failed: capabilities are unconfirmed. Probe again.");
@@ -184,9 +184,9 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(policyTip.some((text) => text.includes("No-policy agentic turns still run with DenyAll."))).toBe(true);
 
   expect(app.shows("id:adaptation-fixture-scripted")).toBe(true);
-  expect(app.shows("id:adaptation-vela")).toBe(true);
-  expect(app.shows("id:adaptation-crush")).toBe(true);
-  expect(app.shows("id:adaptation-ollama")).toBe(true);
+  expect(app.shows("id:adaptation-hermes")).toBe(true);
+  expect(app.shows("id:adaptation-devin")).toBe(true);
+  expect(app.shows("id:adaptation-grok")).toBe(true);
 
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
@@ -334,19 +334,14 @@ test("adaptation controls and agentic pill stay separated from permissionPolicy"
   expect(adaptationControls("probe_failed").session).toBe(false);
   expect(adaptationControls("probe_failed").policyCallbacks).toBe(false);
 
-  for (const status of ["unadapted", "detection_only", "model_server"]) {
-    expect(adaptationControls(status).probe).toBe(false);
-    expect(adaptationControls(status).session).toBe(false);
-    expect(adaptationControls(status).policyCallbacks).toBe(false);
-  }
+  expect(adaptationControls("unadapted").probe).toBe(false);
+  expect(adaptationControls("unadapted").session).toBe(false);
+  expect(adaptationControls("unadapted").policyCallbacks).toBe(false);
   expect(adaptationControls(null).session).toBe(false);
 
   expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
   expect(adaptationCopy("unadapted", "driver_not_registered")).toBe(
     "No headless driver is registered for this runtime in this build.",
-  );
-  expect(adaptationCopy("unadapted", "no_headless_transport")).toBe(
-    "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
   );
   expect(adaptationCopy("probe_failed", "untrusted_file")).toBe("The runtime file failed trust checks.");
   expect(adaptationCopy("probe_failed", "discovery_probe_failed")).toBe(
@@ -368,17 +363,6 @@ test("adaptation legend groups keep every reason copy intact", () => {
       reason: "driver_not_registered",
       copy: "No headless driver is registered for this runtime in this build.",
     },
-    {
-      status: "unadapted",
-      reason: "no_headless_transport",
-      copy: "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
-    },
-    {
-      status: "detection_only",
-      reason: "no_headless_transport",
-      copy: "Detection-only: the CLI exposes no headless protocol, so no session or model catalog is available.",
-    },
-    { status: "model_server", reason: "model_server", copy: "Model server: this entry serves models and is not an agent runtime." },
     { status: "probe_failed", reason: "untrusted_file", copy: "The runtime file failed trust checks." },
     {
       status: "probe_failed",
@@ -386,7 +370,7 @@ test("adaptation legend groups keep every reason copy intact", () => {
       copy: "Probe failed: capabilities are unconfirmed. Probe again.",
     },
   ] as const;
-  expect(Object.keys(ADAPTATION_LEGEND_GROUPS).length).toBe(6);
+  expect(Object.keys(ADAPTATION_LEGEND_GROUPS).length).toBe(4);
   for (const row of expected) {
     const group = ADAPTATION_LEGEND_GROUPS[row.status].find((item) => item.reason === row.reason);
     expect(group?.copy).toBe(row.copy);
@@ -526,18 +510,17 @@ test("catalog destinations and readonly copy follow the pinned contract", () => 
 test("bucket aliases resolve through spellings without reordering", () => {
   const discovery = {
     runtimes: [],
-    notInstalled: ["claude-code", "vela"],
+    notInstalled: ["claude-code", "hermes"],
     probeFailed: [],
     untrusted: [],
-    detected: [],
     adaptations: [
       { entry: "claude", status: "unadapted", reason: "not_installed" },
-      { entry: "vela", status: "unadapted", reason: "no_headless_transport" },
+      { entry: "hermes", status: "unadapted", reason: "not_installed" },
     ],
     spellings: [
       { spelling: "claude", entry: "claude" },
       { spelling: "claude-code", entry: "claude" },
-      { spelling: "vela", entry: "vela" },
+      { spelling: "hermes", entry: "hermes" },
     ],
   };
   expect(resolveSpelling(discovery, "claude-code")).toBe("claude");
@@ -548,10 +531,11 @@ test("bucket aliases resolve through spellings without reordering", () => {
     reason: "not_installed",
   });
   const rows = bucketRows(discovery, "notInstalled");
-  expect(rows.map((row) => row.spelling)).toEqual(["claude-code", "vela"]);
+  expect(rows.map((row) => row.spelling)).toEqual(["claude-code", "hermes"]);
   expect(rows[0].entry).toBe("claude");
   expect(rows[0].adaptation?.reason).toBe("not_installed");
-  expect(rows[1].adaptation?.reason).toBe("no_headless_transport");
+  expect(rows[1].entry).toBe("hermes");
+  expect(rows[1].adaptation?.reason).toBe("not_installed");
 });
 
 test("zero-cost blocking matrix and probe retry mode", () => {
@@ -578,7 +562,6 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    detected: [],
     adaptations: [
       { entry: "codex", status: "partial", reason: "js_permission_callbacks_unsupported" },
       { entry: "fixture-scripted", status: "ready", reason: "none" },
@@ -633,7 +616,6 @@ test("partial runtime keeps no-policy agentic controls and surfaces probe refusa
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    detected: [],
     adaptations: [
       { entry: "omp", status: "partial", reason: "js_permission_callbacks_unsupported" },
     ],
@@ -705,7 +687,6 @@ test("null catalog fields display not provided and loopback preset stays concret
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    detected: [],
     adaptations: [
       { entry: "codex", status: "partial", reason: "js_permission_callbacks_unsupported" },
       { entry: "fixture-scripted", status: "ready", reason: "none" },
@@ -750,61 +731,58 @@ test("null catalog fields display not provided and loopback preset stays concret
 test("bucket rows enter inspection state without a runtime handle", async () => {
   const discovery: DiscoveryView = {
     runtimes: [FIXTURE_RUNTIME],
-    notInstalled: ["vela"],
-    probeFailed: [],
+    notInstalled: ["grok"],
+    probeFailed: ["hermes"],
     untrusted: [],
-    detected: ["ollama"],
     adaptations: [
       { entry: "fixture-scripted", status: "ready", reason: "none" },
-      { entry: "vela", status: "unadapted", reason: "no_headless_transport" },
-      { entry: "ollama", status: "model_server", reason: "model_server" },
+      { entry: "grok", status: "unadapted", reason: "not_installed" },
+      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed" },
     ],
     spellings: [
       { spelling: "fixture-scripted", entry: "fixture-scripted" },
-      { spelling: "vela", entry: "vela" },
-      { spelling: "ollama", entry: "ollama" },
+      { spelling: "grok", entry: "grok" },
+      { spelling: "hermes", entry: "hermes" },
     ],
   };
   const store = createStore(async () => fakeHub(discovery));
   await store.discover();
   await settle();
 
-  store.selectInspection("vela");
-  expect(store.selected()).toEqual({ entry: "vela", spelling: "vela", handle: null });
+  store.selectInspection("grok");
+  expect(store.selected()).toEqual({ entry: "grok", spelling: "grok", handle: null });
   expect(store.selectedRuntime()).toBe(null);
   expect(store.capabilities()).toBe(null);
   expect(store.catalog()).toBe(null);
   expect(store.probe()).toBe(null);
   expect(store.probeRefusal()).toBe(null);
-  expect(adaptationFor(store.discovery(), "vela")).toEqual({
-    entry: "vela",
+  expect(adaptationFor(store.discovery(), "grok")).toEqual({
+    entry: "grok",
     status: "unadapted",
-    reason: "no_headless_transport",
+    reason: "not_installed",
   });
-  expect(adaptationCopy("unadapted", "no_headless_transport")).toBe(
-    "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
-  );
+  expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
   expect(adaptationControls("unadapted")).toEqual({
     probe: false,
     session: false,
     policyCallbacks: false,
   });
 
-  store.selectInspection("ollama");
-  expect(store.selected()).toEqual({ entry: "ollama", spelling: "ollama", handle: null });
+  store.selectInspection("hermes");
+  expect(store.selected()).toEqual({ entry: "hermes", spelling: "hermes", handle: null });
   expect(store.selectedRuntime()).toBe(null);
   expect(store.capabilities()).toBe(null);
   expect(store.catalog()).toBe(null);
-  expect(adaptationFor(store.discovery(), "ollama")).toEqual({
-    entry: "ollama",
-    status: "model_server",
-    reason: "model_server",
+  expect(adaptationFor(store.discovery(), "hermes")).toEqual({
+    entry: "hermes",
+    status: "probe_failed",
+    reason: "discovery_probe_failed",
   });
-  expect(adaptationCopy("model_server", "model_server")).toBe(
-    "Model server: this entry serves models and is not an agent runtime.",
+  expect(adaptationCopy("probe_failed", "discovery_probe_failed")).toBe(
+    "Probe failed: capabilities are unconfirmed. Probe again.",
   );
-  expect(adaptationControls("model_server")).toEqual({
-    probe: false,
+  expect(adaptationControls("probe_failed")).toEqual({
+    probe: true,
     session: false,
     policyCallbacks: false,
   });
@@ -815,19 +793,18 @@ test("stale probe completions cannot repopulate inspection selection", async () 
   const runtime = { handle: "rt_0123456789abcdef0123456789abcdef", entry: "omp" };
   const discovery: DiscoveryView = {
     runtimes: [runtime],
-    notInstalled: [],
-    probeFailed: ["vela"],
+    notInstalled: ["grok"],
+    probeFailed: ["hermes"],
     untrusted: [],
-    detected: ["ollama"],
     adaptations: [
       { entry: "omp", status: "ready", reason: "" },
-      { entry: "ollama", status: "detection_only", reason: "no_headless_transport" },
-      { entry: "vela", status: "probe_failed", reason: "discovery_probe_failed" },
+      { entry: "grok", status: "unadapted", reason: "not_installed" },
+      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed" },
     ],
     spellings: [
       { spelling: "omp", entry: "omp" },
-      { spelling: "ollama", entry: "ollama" },
-      { spelling: "vela", entry: "vela" },
+      { spelling: "grok", entry: "grok" },
+      { spelling: "hermes", entry: "hermes" },
     ],
   };
   const capabilities = {
@@ -869,7 +846,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
   const successRun = store.runProbe();
   expect(store.probing()).toBe(true);
   expect(pending.length).toBe(1);
-  store.selectInspection("ollama");
+  store.selectInspection("grok");
   expect(store.selection()?.handle).toBe(null);
   expect(store.probing()).toBe(false);
   expect(store.probe()).toBe(null);
@@ -890,7 +867,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
   const rejectionRun = store.runProbe();
   expect(store.probing()).toBe(true);
   expect(pending.length).toBe(2);
-  store.selectInspection("ollama");
+  store.selectInspection("grok");
   pending[1].reject(new Error("stale probe refusal"));
   await rejectionRun;
   expect(store.probe()).toBe(null);
@@ -900,7 +877,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
   store.selectRuntime(runtime, "real");
   const staleRun = store.runProbe();
   expect(pending.length).toBe(3);
-  store.selectInspection("ollama");
+  store.selectInspection("grok");
   store.selectRuntime(runtime, "real");
   const currentRun = store.runProbe();
   expect(pending.length).toBe(4);
@@ -913,12 +890,12 @@ test("stale probe completions cannot repopulate inspection selection", async () 
   expect(store.probing()).toBe(false);
   expect(store.probe()?.runtime.handle).toBe(runtime.handle);
 
-  store.selectInspection("vela");
+  store.selectInspection("hermes");
   expect(store.selection()?.handle).toBe(null);
   expect(store.probing()).toBe(false);
   expect(store.probe()).toBe(null);
   expect(store.probeRefusal()).toBe(null);
-  const status = adaptationFor(store.discovery(), "vela")?.status ?? null;
+  const status = adaptationFor(store.discovery(), "hermes")?.status ?? null;
   expect(probeMode(status, store.selectedRuntime() !== null)).toBe("retry");
   const probesBefore = probeCalls;
   const discoversBefore = discoverCalls;
@@ -934,7 +911,6 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
     notInstalled: ["claude-code"],
     probeFailed: [],
     untrusted: [],
-    detected: [],
     adaptations: [
       { entry: "fixture-scripted", status: "ready", reason: "none" },
       { entry: "claude", status: "unadapted", reason: "not_installed" },
@@ -971,7 +947,6 @@ test("refused session close keeps the session open and retry succeeds", async ()
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    detected: [],
     adaptations: [{ entry: "fixture-scripted", status: "ready", reason: "none" }],
     spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
   };

@@ -24,7 +24,7 @@ import type { JSX } from "nsh/jsx-runtime";
 type ExecutionMode = "real" | "loopback";
 type Profile = "agentic" | "pure_reasoning";
 type PolicyChoice = "none" | "allowOnce" | "denyAll";
-type BucketName = "runtimes" | "detected" | "notInstalled" | "untrusted" | "probeFailed";
+type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed";
 
 type SessionInfo = {
   entry: string;
@@ -594,7 +594,7 @@ function handlePrefix(handle: string): string {
   return handle.length > 11 ? `${handle.slice(0, 11)}…` : handle;
 }
 
-type AdaptationStatus = "ready" | "partial" | "unadapted" | "detection_only" | "model_server" | "probe_failed";
+type AdaptationStatus = "ready" | "partial" | "unadapted" | "probe_failed";
 type AdaptationTone = "good" | "warn" | "bad";
 export type AdaptationControls = { probe: boolean; session: boolean; policyCallbacks: boolean };
 
@@ -602,8 +602,6 @@ const ADAPTATION_ORDER: AdaptationStatus[] = [
   "ready",
   "partial",
   "unadapted",
-  "detection_only",
-  "model_server",
   "probe_failed",
 ];
 
@@ -611,8 +609,6 @@ const ADAPTATION_META: Record<AdaptationStatus, { label: string; tone: Adaptatio
   ready: { label: "Ready", tone: "good" },
   partial: { label: "Partial", tone: "warn" },
   unadapted: { label: "Unadapted", tone: "bad" },
-  detection_only: { label: "Detection-only", tone: "bad" },
-  model_server: { label: "Model server", tone: "warn" },
   probe_failed: { label: "Probe failed", tone: "bad" },
 };
 
@@ -628,19 +624,15 @@ export function adaptationCopy(status: string, reason: string): string {
     case "partial":
       return "No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.";
     case "unadapted":
-      if (reason === "not_installed") return "Not installed on this host.";
-      if (reason === "driver_not_registered") return "No headless driver is registered for this runtime in this build.";
-      return "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.";
-    case "detection_only":
-      return "Detection-only: the CLI exposes no headless protocol, so no session or model catalog is available.";
-    case "model_server":
-      return "Model server: this entry serves models and is not an agent runtime.";
+      return reason === "not_installed"
+        ? "Not installed on this host."
+        : "No headless driver is registered for this runtime in this build.";
     case "probe_failed":
       return reason === "untrusted_file"
         ? "The runtime file failed trust checks."
         : "Probe failed: capabilities are unconfirmed. Probe again.";
     default:
-      return "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.";
+      return "No headless driver is registered for this runtime in this build.";
   }
 }
 
@@ -655,12 +647,7 @@ export const ADAPTATION_LEGEND_GROUPS: Record<AdaptationStatus, { reason: string
   unadapted: [
     { reason: "not_installed", copy: adaptationCopy("unadapted", "not_installed") },
     { reason: "driver_not_registered", copy: adaptationCopy("unadapted", "driver_not_registered") },
-    { reason: "no_headless_transport", copy: adaptationCopy("unadapted", "no_headless_transport") },
   ],
-  detection_only: [
-    { reason: "no_headless_transport", copy: adaptationCopy("detection_only", "no_headless_transport") },
-  ],
-  model_server: [{ reason: "model_server", copy: adaptationCopy("model_server", "model_server") }],
   probe_failed: [
     { reason: "untrusted_file", copy: adaptationCopy("probe_failed", "untrusted_file") },
     { reason: "discovery_probe_failed", copy: adaptationCopy("probe_failed", "discovery_probe_failed") },
@@ -729,7 +716,7 @@ export type BucketRow = {
 
 export function bucketRows(
   discovery: DiscoveryView | null,
-  bucket: "detected" | "notInstalled" | "untrusted" | "probeFailed",
+  bucket: "notInstalled" | "untrusted" | "probeFailed",
 ): BucketRow[] {
   if (!discovery) return [];
   return discovery[bucket].map((spelling) => ({
@@ -1248,7 +1235,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
       if (currentSelection && !currentSelection.handle) {
         const spelling = currentSelection.spelling;
         const stillInBucket = (
-          ["detected", "notInstalled", "untrusted", "probeFailed"] as const
+          ["notInstalled", "untrusted", "probeFailed"] as const
         ).some((bucket) => result[bucket].includes(spelling));
         if (stillInBucket) {
           selectInspection(spelling);
@@ -1625,7 +1612,7 @@ export function App() {
           {store.discovering()
             ? "Discovering runtimes…"
             : store.discovery()
-              ? `Discovered ${String(store.discovery()!.runtimes.length)} verified · ${String(store.discovery()!.notInstalled.length)} not installed · ${String(store.discovery()!.untrusted.length)} untrusted · ${String(store.discovery()!.probeFailed.length)} probe failed · ${String(store.discovery()!.detected.length)} detected`
+              ? `Discovered ${String(store.discovery()!.runtimes.length)} verified · ${String(store.discovery()!.notInstalled.length)} not installed · ${String(store.discovery()!.untrusted.length)} untrusted · ${String(store.discovery()!.probeFailed.length)} probe failed`
               : "Waiting for discovery"}
         </Text>
         <If when={store.discoveryError()}>
@@ -1680,25 +1667,6 @@ export function App() {
                     </Button>
                   );
                 }}
-              </Each>
-            </If>
-          </Bucket>
-
-          <Bucket name="detected" count={bucketRows(store.discovery(), "detected").length}>
-            <If
-              when={bucketRows(store.discovery(), "detected").length > 0}
-              else={<EmptyBucket />}
-            >
-              <Each of={bucketRows(store.discovery(), "detected")} key={(row) => row.spelling}>
-                {(row) => (
-                  <AdaptationEntryRow
-                    bucket="detected"
-                    row={row()}
-                    selected={bucketRowSelected(row().spelling)}
-                    disabled={store.sessionOpen() || store.opening()}
-                    onPress={() => store.selectInspection(row().spelling)}
-                  />
-                )}
               </Each>
             </If>
           </Bucket>

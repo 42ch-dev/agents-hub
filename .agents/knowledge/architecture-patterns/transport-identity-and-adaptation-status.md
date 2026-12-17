@@ -20,20 +20,21 @@ tags:
 
 ## Context
 
-Manifest entries describe launch configuration (for example ACP arguments such as `acp` or `--mode acp --no-session`), while drivers return their own `Transport` value. Treating the full `Transport` value—including `args`—as driver identity causes every entry whose launch arguments differ from the driver's default transport to fail lookup with `UNSUPPORTED`. Discovery buckets alone also cannot tell a UI whether an entry is runnable with reduced capabilities, genuinely unadapted, detection-only, a model server, or probe-failed.
+Manifest entries describe launch configuration (for example ACP arguments such as `acp` or `--mode acp --no-session`), while drivers return their own `Transport` value. Treating the full `Transport` value—including `args`—as driver identity causes every entry whose launch arguments differ from the driver's default transport to fail lookup with `UNSUPPORTED`. Discovery buckets alone also cannot tell a UI whether an entry is runnable with reduced capabilities, genuinely unadapted, or probe-failed.
 
 ## Guidance
 
-- Compare driver identity by transport variant plus its identity field: `Acp` by variant only, `NativeSdk` by `sdk`, and `Rpc` by `protocol`. Ignore `args`; they are launch parameters, not identity.
+- Compare driver identity by transport variant plus its identity field: `Acp` by variant only, `NativeSdk` by `sdk`, and `Rpc` by `protocol`. Ignore `args`; they are launch parameters, not identity. Keep this rule in the core `AgentsHub` facade (`crates/agents-hub/src/hub.rs`, `same_transport`); the NSHM wrapper delegates to it.
 - Keep the manifest as the source of launch arguments and do not rewrite drivers or manifest entries to make equality pass.
+- Keep the manifest strictly headless-only with required `Entry.transport: Transport`; remove dead transport-less entries instead of classifying them as detection-only or model servers.
 - When exposing adaptation state over an opaque module boundary, derive one small record per manifest entry (`entry`, `status`, `reason`) from discovery verdicts plus registrable driver availability, using fixed string vocabularies and first-match precedence:
-  - probe failure/untrusted file → `probe_failed` (keep the existing five discovery buckets unchanged, including `untrusted`);
-  - transport-less model server → `model_server`; transport-less detection-only → `detection_only`; other transport-less → `unadapted`. The manifest has no kind field yet, so `model_server` and `detection_only` are recognized by the hardcoded entry-id lists `MODEL_SERVER_ENTRIES` and `DETECTION_ONLY_ENTRIES` in `crates/agents-hub-nshm/src/lib.rs`: adding a transport-less model-server or detection-only entry to `harnesses.json` also requires adding its id to the matching list. Replace the lists with a manifest kind field when a third transport-less class appears;
-  - transport present but driver missing/unregistered → `unadapted`;
-  - not installed → `unadapted`;
-  - verified with full projected capabilities → `ready`; verified with platform-limited callbacks → `partial` with a stable reason such as `js_permission_callbacks_unsupported`.
+  - `ProbeFailed` → `probe_failed` / `discovery_probe_failed`; `UntrustedFile` → `probe_failed` / `untrusted_file` (keep the four discovery buckets `runtimes`, `notInstalled`, `untrusted`, `probeFailed`; untrusted stays in `untrusted`);
+  - driver lookup miss → `unadapted` / `driver_not_registered`;
+  - not installed → `unadapted` / `not_installed`;
+  - corrected `permission_policy` → `ready` / `none`;
+  - otherwise → `partial` / `js_permission_callbacks_unsupported`.
 - Keep `partial` runnable for no-policy sessions and visually distinct from non-executable states. Never forward raw failure payloads, paths, credentials, process IDs, or launch commands into DTOs.
-- Derive counts and test cases from the manifest rather than literal numbers, and include a feature-gated test that resolves real manifest entries through the actual backend so removing a driver registration fails a test.
+- Derive counts and test cases from the manifest rather than literal numbers, and include a feature-gated test that resolves real manifest entries through the core `AgentsHub` facade so removing a driver registration fails a test.
 
 ## Why This Matters
 
@@ -41,7 +42,7 @@ Launch arguments change for product reasons while driver identity stays stable; 
 
 ## When to Apply
 
-- Adding or changing a driver transport, manifest entry, or backend driver registry.
+- Adding or changing a driver transport, manifest entry, or core driver registry.
 - Building NSHM discovery, capability, or adaptation views consumed by a workbench or other app.
 - Reviewing a test suite that asserts transport lookup or manifest coverage.
 
