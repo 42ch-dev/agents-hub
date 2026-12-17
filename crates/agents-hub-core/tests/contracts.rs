@@ -661,6 +661,14 @@ fn one_shot_and_wire_contracts_keep_their_shapes() {
         serde_json::from_value(json!("dsh")).expect("driver id")
     );
     assert_eq!(
+        DriverId::PiRpc,
+        serde_json::from_value(json!("pi_rpc")).expect("driver id")
+    );
+    assert_eq!(
+        serde_json::to_value(DriverId::PiRpc).expect("serialize pi rpc driver id"),
+        json!("pi_rpc")
+    );
+    assert_eq!(
         Sdk::Dsh,
         serde_json::from_value(json!("dsh")).expect("sdk")
     );

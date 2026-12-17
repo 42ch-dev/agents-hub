@@ -37,7 +37,8 @@ claude = ["dep:claude-codes", "dep:agents-hub-core", "dep:async-trait", "dep:tok
 codex = ["dep:codex-codes", "dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
 dsh = ["dep:deepseek-harness-sdk", "dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
 omp-rpc = ["dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
-fixture = ["claude", "codex", "dsh", "omp-rpc"]
+pi-rpc = ["dep:agents-hub-core", "dep:async-trait", "dep:tokio", "dep:serde", "dep:serde_json"]
+fixture = ["claude", "codex", "dsh", "omp-rpc", "pi-rpc"]
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -62,3 +63,8 @@ required-features = ["fixture"]
 name = "dsh-fixture"
 path = "src/bin/dsh_fixture.rs"
 required-features = ["dsh", "fixture"]
+
+[[bin]]
+name = "pi-rpc-fixture"
+path = "src/bin/pi_rpc_fixture.rs"
+required-features = ["fixture"]

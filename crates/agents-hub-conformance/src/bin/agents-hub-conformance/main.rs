@@ -1,9 +1,121 @@
 mod fixture_server;
 
+#[cfg(feature = "real-binaries")]
+use std::io::Write as _;
 use std::time::Duration;
 
 use agents_hub_conformance::{CheckStatus, ConformanceConfig, FixtureKind, run};
 use agents_hub_core::DriverId;
+
+#[cfg(feature = "real-binaries")]
+#[derive(Default)]
+struct RealArgs {
+    entry: Option<String>,
+    tier: Option<agents_hub_conformance::ConformanceTier>,
+    timeout_ms: Option<u64>,
+    output: Option<std::path::PathBuf>,
+}
+
+#[cfg(feature = "real-binaries")]
+fn parse_real_args(args: &[String]) -> Option<RealArgs> {
+    if !args.iter().any(|arg| arg == "--real") {
+        return None;
+    }
+    let mut parsed = RealArgs::default();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--real" => {}
+            "--entry" => {
+                index += 1;
+                parsed.entry = Some(args.get(index).cloned().unwrap_or_else(|| {
+                    eprintln!("missing value for --entry");
+                    std::process::exit(2);
+                }));
+            }
+            "--tier" => {
+                index += 1;
+                parsed.tier = Some(match args.get(index).map(String::as_str) {
+                    Some("tier1") => agents_hub_conformance::ConformanceTier::Tier1,
+                    Some("tier2") => agents_hub_conformance::ConformanceTier::Tier2,
+                    _ => {
+                        eprintln!("invalid --tier: expected tier1 or tier2");
+                        std::process::exit(2);
+                    }
+                });
+            }
+            "--timeout-ms" => {
+                index += 1;
+                parsed.timeout_ms = Some(args.get(index).and_then(|value| value.parse().ok()).unwrap_or_else(|| {
+                    eprintln!("invalid --timeout-ms");
+                    std::process::exit(2);
+                }));
+            }
+            "--output" => {
+                index += 1;
+                parsed.output = Some(std::path::PathBuf::from(args.get(index).cloned().unwrap_or_else(|| {
+                    eprintln!("missing value for --output");
+                    std::process::exit(2);
+                })));
+            }
+            "--help" | "-h" => {
+                println!("usage: agents-hub-conformance --real --entry ID [--tier tier1|tier2] [--timeout-ms N] [--output FILE]");
+                std::process::exit(0);
+            }
+            other => {
+                eprintln!("unknown real argument: {other}");
+                std::process::exit(2);
+            }
+        }
+        index += 1;
+    }
+    if parsed.entry.is_none() {
+        eprintln!("missing value for --entry");
+        eprintln!("usage: agents-hub-conformance --real --entry ID [--tier tier1|tier2] [--timeout-ms N] [--output FILE]");
+        std::process::exit(2);
+    }
+    Some(parsed)
+}
+
+#[cfg(feature = "real-binaries")]
+fn run_real_cli(args: RealArgs) -> ! {
+    use agents_hub_conformance::{RealConformanceRequest, run_real};
+    #[cfg(feature = "tier2")]
+    use agents_hub_conformance::run_real_tier2;
+    let request = RealConformanceRequest {
+        entry: args.entry.expect("--entry is required for --real"),
+        tier: args.tier.unwrap_or(agents_hub_conformance::ConformanceTier::Tier1),
+        timeout: Duration::from_millis(args.timeout_ms.unwrap_or(30_000)),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let report = if request.tier == agents_hub_conformance::ConformanceTier::Tier2 {
+        #[cfg(feature = "tier2")]
+        {
+            runtime.block_on(run_real_tier2(request))
+        }
+        #[cfg(not(feature = "tier2"))]
+        {
+            runtime.block_on(run_real(request))
+        }
+    } else {
+        runtime.block_on(run_real(request))
+    };
+    let failed = report.status.is_failure();
+    let json = serde_json::to_string(&report).expect("serialize real report");
+    if let Some(path) = args.output {
+        let mut file = std::fs::File::create(path).expect("create report output");
+        writeln!(file, "{json}").expect("write report output");
+    } else {
+        println!("{json}");
+    }
+    if failed {
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
 
 fn parse_fixture(value: &str) -> FixtureKind {
     match value.trim().to_ascii_lowercase().as_str() {
@@ -25,6 +137,7 @@ fn parse_driver(value: &str) -> DriverId {
         "codex" => DriverId::Codex,
         "dsh" => DriverId::Dsh,
         "omp-rpc" | "omp_rpc" | "omprpc" => DriverId::OmpRpc,
+        "pi-rpc" | "pi_rpc" | "pirpc" => DriverId::PiRpc,
         other => {
             eprintln!("unknown driver: {other}");
             std::process::exit(2);
@@ -48,7 +161,7 @@ fn parse_args(args: &[String]) -> ConformanceConfig {
         match flag {
             "--help" | "-h" => {
                 println!(
-                    "usage: agents-hub-conformance [--fixture acp|codex|claude|dsh|omp-rpc] [--driver acp|codex|dsh|omp-rpc] [--stream-frames N] [--deadline-ms N]"
+                    "usage: agents-hub-conformance [--fixture acp|codex|claude|dsh|omp-rpc] [--driver acp|codex|dsh|omp-rpc|pi-rpc] [--stream-frames N] [--deadline-ms N]"
                 );
                 std::process::exit(0);
             }
@@ -94,12 +207,20 @@ fn parse_args(args: &[String]) -> ConformanceConfig {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "real-binaries")]
+    if let Some(real) = parse_real_args(&args) {
+        run_real_cli(real);
+    }
     if let Some(position) = args.iter().position(|arg| arg == "--internal-fixture") {
         fixture_server::run(&args[position + 1..]);
         return;
     }
     // Public DSH and omp-rpc drivers launch the verified fixture binary with
     // their own protocol arguments; serve the matching deterministic fixture.
+    if args.first().map(String::as_str) == Some("acp") {
+        fixture_server::run(&["acp".to_owned()]);
+        return;
+    }
     if args.windows(2).any(|pair| pair == ["--profile", "sdk"]) {
         fixture_server::run(&["dsh".to_owned()]);
         return;

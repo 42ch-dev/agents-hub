@@ -1,0 +1,904 @@
+#![cfg(all(feature = "pi-rpc", feature = "fixture", unix))]
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
+use agents_hub_core::manifest::Manifest;
+use agents_hub_core::supervise::{Cleanup, ReclaimClass, Supervisor, TreeExit};
+use agents_hub_core::{
+    Capabilities, DenyAll, Destination, Driver, DriverId, FrameSink, PureReasoning, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason, Transport,
+    TurnFrame, TurnRequest,
+};
+use agents_hub_native::{PiRpcDriver, PiRpcTimeouts};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_env() -> MutexGuard<'static, ()> {
+    ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct Fixture {
+    _root: TempDir,
+    home: PathBuf,
+    run_counter: Mutex<u32>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("temporary fixture");
+        let home = root.path().join("home");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).expect("fixture bin");
+        fs::write(
+            home.join(".zshrc"),
+            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
+        )
+        .expect("zshrc");
+        fs::write(
+            home.join(".bashrc"),
+            "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n",
+        )
+        .expect("bashrc");
+        fs::write(home.join(".bash_profile"), ". \"$HOME/.bashrc\"\n").expect("bash profile");
+        fs::write(home.join(".profile"), ". \"$HOME/.bashrc\"\n").expect("profile");
+        fs::create_dir_all(home.join(".config/fish")).expect("fish config");
+        fs::write(
+            home.join(".config/fish/config.fish"),
+            "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
+        )
+        .expect("fish config");
+        let executable = bin.join("pi");
+        fs::copy(env!("CARGO_BIN_EXE_pi-rpc-fixture"), &executable)
+            .expect("copy fixture binary");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("fixture executable mode");
+        Self {
+            _root: root,
+            home,
+            run_counter: Mutex::new(0),
+        }
+    }
+
+    fn env(&self) -> ProbeEnv {
+        ProbeEnv {
+            shell: PathBuf::from("/bin/zsh"),
+            home: self.home.clone(),
+            uid: current_uid(),
+            deadline: Duration::from_secs(5),
+            env: HashMap::new(),
+        }
+    }
+
+    async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
+        let manifest = Manifest::parse(
+            r#"{"version":1,"entries":[{"id":"pi","command":"pi","transport":{"rpc":{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}]}"#,
+        )
+        .expect("fixture manifest");
+        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        report
+            .candidates
+            .into_iter()
+            .find_map(|(_, verdict)| match verdict {
+                Discovered::Verified(handle) => Some(handle),
+                other => panic!("fixture discovery failed: {other:?}"),
+            })
+            .expect("verified fixture runtime")
+    }
+
+    fn run_dir(&self, scenario: &str) -> PathBuf {
+        let index = {
+            let mut counter = self.run_counter.lock().expect("run counter");
+            *counter += 1;
+            *counter
+        };
+        let dir = self.home.join(format!("run-{index}-{scenario}"));
+        fs::create_dir_all(&dir).expect("run dir");
+        fs::write(dir.join("fixture-scenario"), scenario).expect("scenario");
+        dir
+    }
+
+    async fn open_in(
+        &self,
+        driver: PiRpcDriver,
+        registry: &RuntimeRegistry,
+        runtime: &RuntimeHandle,
+        dir: PathBuf,
+    ) -> Result<Box<dyn Session>, Refused> {
+        driver
+            .open(
+                runtime,
+                registry,
+                SessionOptions {
+                    policy: DenyAll::policy(),
+                    cwd: dir,
+                },
+            )
+            .await
+    }
+
+    async fn open(
+        &self,
+        registry: &RuntimeRegistry,
+        runtime: &RuntimeHandle,
+        scenario: &str,
+    ) -> (Box<dyn Session>, PathBuf) {
+        let dir = self.run_dir(scenario);
+        let session = self
+            .open_in(PiRpcDriver::new(), registry, runtime, dir.clone())
+            .await
+            .expect("open pi RPC session");
+        (session, dir)
+    }
+}
+
+unsafe extern "C" {
+    fn geteuid() -> u32;
+}
+fn current_uid() -> u32 {
+    unsafe { geteuid() }
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<TurnFrame>>);
+
+impl Recorder {
+    fn frames(&self) -> Vec<TurnFrame> {
+        self.0.lock().expect("recorder lock").clone()
+    }
+}
+
+impl FrameSink for Recorder {
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        self.0.lock().expect("recorder lock").push(frame);
+        Ok(())
+    }
+}
+
+fn group_members(pgid: u32) -> Vec<u32> {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pgid=,stat=,pid="])
+        .output()
+        .expect("ps");
+    assert!(output.status.success(), "process enumeration failed: {output:?}");
+    let listing = String::from_utf8(output.stdout).expect("ps utf8");
+    let mut members = Vec::new();
+    for line in listing.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.split_whitespace();
+        let group: u32 = fields
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("invalid ps line: {line:?}"));
+        let stat = fields
+            .next()
+            .unwrap_or_else(|| panic!("invalid ps line: {line:?}"));
+        let pid: u32 = fields
+            .next()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("invalid ps line: {line:?}"));
+        if group == pgid && !stat.starts_with('Z') {
+            members.push(pid);
+        }
+    }
+    members
+}
+
+fn read_pids(dir: &Path) -> Vec<u32> {
+    fs::read_to_string(dir.join("fixture-pids"))
+        .expect("fixture pids")
+        .split_whitespace()
+        .map(|value| value.parse().expect("pid"))
+        .collect()
+}
+
+fn child_pids(dir: &Path) -> (u32, u32) {
+    let pids = read_pids(dir);
+    assert_eq!(
+        pids.len(),
+        2,
+        "fixture must report distinct leader and descendant pids: {pids:?}"
+    );
+    assert_ne!(pids[0], pids[1], "leader and descendant pids must differ");
+    (pids[0], pids[1])
+}
+
+fn assert_no_private_home(dir: &Path) {
+    let canonical = fs::canonicalize(dir).expect("canonical caller dir");
+    assert!(
+        fs::read_dir(&canonical)
+            .expect("caller dir")
+            .flatten()
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".pi-rpc-home-")),
+        "private HOME survived reclaim in {}",
+        canonical.display()
+    );
+}
+
+fn read_args(dir: &Path) -> Vec<String> {
+    let value: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("fixture-args.json")).expect("args"))
+            .expect("args json");
+    value
+        .as_array()
+        .expect("args array")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn read_env(dir: &Path) -> HashMap<String, String> {
+    let value: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("fixture-env.json")).expect("env"))
+            .expect("env json");
+    value
+        .as_object()
+        .expect("env object")
+        .iter()
+        .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+        .collect()
+}
+
+fn prompt_messages(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("fixture-prompts.log"))
+        .map(|content| {
+            content
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| {
+                    let value: Value = serde_json::from_str(line).expect("prompt record");
+                    value
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn assert_clean_proof(proof: &agents_hub_core::supervise::ReclaimProof) {
+    assert!(
+        matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
+        "tree was not reclaimed: {proof:?}"
+    );
+    assert!(
+        matches!(proof.cleanup, Cleanup::Done { .. }),
+        "cleanup failed: {proof:?}"
+    );
+    if let Some(pgid) = proof.pgid {
+        assert!(
+            group_members(pgid).is_empty(),
+            "process group {pgid} still has members: {:?}",
+            group_members(pgid)
+        );
+    }
+}
+
+async fn wait_for_frames(recorder: &Arc<Recorder>, count: usize) {
+    for _ in 0..1000 {
+        if recorder.frames().len() >= count {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture never emitted {count} frames");
+}
+
+#[tokio::test]
+async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let driver = PiRpcDriver::new();
+    assert_eq!(driver.id(), DriverId::PiRpc);
+    assert_eq!(
+        driver.transport(),
+        Transport::Rpc {
+            protocol: "pi-rpc".to_owned(),
+            args: vec![
+                "--mode".to_owned(),
+                "rpc".to_owned(),
+                "--no-session".to_owned()
+            ],
+        }
+    );
+    assert_eq!(
+        driver.declared(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: false,
+            mcp_injection: false,
+            resume: false,
+        }
+    );
+    let report = driver
+        .probe(&runtime, &registry)
+        .await
+        .expect("probe handshake");
+    assert_eq!(report.driver, DriverId::PiRpc);
+    assert_eq!(report.runtime, runtime);
+    assert_eq!(report.negotiated, driver.declared());
+
+    let wrong = agents_hub_core::VerifiedRuntime::verify(
+        "wrong".to_owned(),
+        Transport::Acp { args: Vec::new() },
+        &fixture.home.join("bin/pi"),
+        Vec::new(),
+    )
+    .expect("verified fixture");
+    let wrong_runtime = registry.issue(wrong);
+    let error = driver
+        .probe(&wrong_runtime, &registry)
+        .await
+        .expect_err("wrong transport");
+    assert_eq!(error.code, Refusal::Unsupported);
+}
+
+#[tokio::test]
+async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_file_args() {
+    let _env = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let recorder = Arc::new(Recorder::default());
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "Hello @file.txt".to_owned(),
+            },
+            recorder.as_ref(),
+        )
+        .await
+        .expect("positive turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert!(outcome.usage.is_none());
+    assert_eq!(
+        recorder.frames(),
+        vec![
+            TurnFrame::Text {
+                delta: "Hello ".to_owned()
+            },
+            TurnFrame::Thought {
+                delta: "think".to_owned()
+            },
+            TurnFrame::Text {
+                delta: "world".to_owned()
+            },
+        ]
+    );
+    let args = read_args(&dir);
+    assert_eq!(
+        &args[1..],
+        &["--mode", "rpc", "--no-session"][..],
+        "prompt must never be passed as an argv argument"
+    );
+    assert_eq!(prompt_messages(&dir), vec!["Hello @file.txt".to_owned()]);
+    let env = read_env(&dir);
+    let canonical_dir = fs::canonicalize(&dir).expect("canonical caller dir");
+    let expected_home = fs::read_dir(&canonical_dir)
+        .expect("caller dir")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(".pi-rpc-home-"))
+        })
+        .expect("private home")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(fs::canonicalize(env.get("HOME").expect("home")).expect("canonical home"), expected_home);
+    assert_ne!(env.get("HOME").map(String::as_str), Some(dir.to_string_lossy().as_ref()));
+    for key in env.keys() {
+        assert!(
+            matches!(key.as_str(), "PATH" | "TMPDIR" | "LANG" | "LC_ALL" | "HOME"),
+            "unexpected environment variable forwarded: {key}"
+        );
+    }
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert!(dir.join("fixture-eof").exists(), "stdin EOF was not observed");
+}
+
+#[tokio::test]
+async fn abort_cancels_active_turn_and_close_reclaims_child_group() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
+    let session_arc: Arc<dyn Session> = Arc::from(session);
+    let recorder = Arc::new(Recorder::default());
+    let turn = {
+        let session = session_arc.clone();
+        let recorder = recorder.clone();
+        tokio::spawn(async move {
+            session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "cancel".to_owned(),
+                    },
+                    recorder.as_ref(),
+                )
+                .await
+        })
+    };
+    wait_for_frames(&recorder, 1).await;
+    session_arc.cancel().await.expect("cancel");
+    let outcome = turn.await.expect("turn join").expect("cancelled turn outcome");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    assert_eq!(
+        recorder.frames(),
+        vec![TurnFrame::Text {
+            delta: "cancel-ready".to_owned()
+        }]
+    );
+    assert_eq!(prompt_messages(&dir), vec!["cancel".to_owned()]);
+    let (leader, child) = child_pids(&dir);
+    let members = group_members(leader);
+    assert!(
+        members.contains(&leader) && members.contains(&child),
+        "descendant was not observed before reclaim: {members:?}"
+    );
+    let proof = session_arc.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert!(
+        group_members(leader).is_empty(),
+        "child {child} survived reclaim"
+    );
+    assert!(dir.join("fixture-eof").exists(), "stdin EOF was not observed");
+    assert_no_private_home(&dir);
+}
+
+#[tokio::test]
+async fn close_reclaims_child_process_group_and_is_idempotent() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "child").await;
+    let (leader, child) = child_pids(&dir);
+    let members = group_members(leader);
+    assert!(
+        members.contains(&leader) && members.contains(&child),
+        "descendant was not observed before reclaim: {members:?}"
+    );
+    let proof = session.close().await.expect("first close");
+    assert_clean_proof(&proof);
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
+    assert!(
+        group_members(leader).is_empty(),
+        "child {child} survived reclaim"
+    );
+    assert!(dir.join("fixture-eof").exists(), "stdin EOF was not observed");
+    assert_no_private_home(&dir);
+    assert_eq!(session.close().await.expect("idempotent close"), proof);
+}
+
+#[tokio::test]
+async fn handshake_and_protocol_refusals_map_to_protocol_error() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    for scenario in [
+        "malformed-handshake",
+        "oversized-line",
+        "wrong-id",
+        "success-false",
+        "state-missing",
+        "state-streaming-string",
+        "state-streaming-true",
+        "closed-handshake",
+    ] {
+        let dir = fixture.run_dir(scenario);
+        let error = fixture
+            .open_in(PiRpcDriver::new(), &registry, &runtime, dir)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{scenario} should refuse"));
+        assert_eq!(error.code, Refusal::ProtocolError, "{scenario}");
+    }
+    let dir = fixture.run_dir("invalid-cwd");
+    let error = fixture
+        .open_in(
+            PiRpcDriver::new(),
+            &registry,
+            &runtime,
+            dir.join("missing"),
+        )
+        .await
+        .err()
+        .expect("missing cwd must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
+
+    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
+        handshake: Duration::from_millis(100),
+        command: Duration::from_secs(1),
+        result: Duration::from_secs(1),
+    });
+    let dir = fixture.run_dir("hang-handshake");
+    let error = fixture
+        .open_in(driver, &registry, &runtime, dir)
+        .await
+        .err()
+        .expect("hung handshake must time out");
+    assert_eq!(error.code, Refusal::Timeout);
+}
+
+#[tokio::test]
+async fn turn_refusals_and_capabilities_stay_honest() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    for scenario in [
+        "prompt-refused",
+        "wrong-prompt-id",
+        "missing-settled",
+        "malformed-event",
+        "duplicate-ack",
+        "unsolicited-abort-response",
+    ] {
+        let (session, _dir) = fixture.open(&registry, &runtime, scenario).await;
+        let recorder = Recorder::default();
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &recorder,
+            )
+            .await
+            .expect_err(scenario);
+        assert_eq!(error.code, Refusal::ProtocolError, "{scenario}");
+        let proof = session.close().await.expect("close after failure");
+        assert_clean_proof(&proof);
+    }
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let error = session.attest().await.expect_err("attestation unsupported");
+    assert_eq!(error.code, Refusal::Unsupported);
+    let pure = PureReasoning::new(
+        Destination {
+            provider: "loopback".to_owned(),
+            model_id: "synthetic-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "http://127.0.0.1:43117/v1".to_owned(),
+        },
+        "{\"prompt\":\"hello\"}".to_owned(),
+        json!({"type": "object"}),
+    )
+    .expect("pure request");
+    let error = session
+        .turn(TurnRequest::PureReasoning(pure), &Recorder::default())
+        .await
+        .expect_err("pure reasoning unsupported");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(prompt_messages(&dir).is_empty());
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+}
+
+#[tokio::test]
+async fn handled_prompt_succeeds_only_as_first_disposition() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "handled").await;
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "handled".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("standalone handled disposition");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert!(recorder.frames().is_empty());
+    let (leader, _) = {
+        let pids = read_pids(&dir);
+        assert_eq!(pids.len(), 1);
+        (pids[0], pids[0])
+    };
+    let proof = session.close().await.expect("close after handled");
+    assert_clean_proof(&proof);
+    assert!(group_members(leader).is_empty());
+    assert_no_private_home(&dir);
+
+    let (session, dir) = fixture.open(&registry, &runtime, "duplicate-ack").await;
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "duplicate".to_owned(),
+            },
+            &Recorder::default(),
+        )
+        .await
+        .expect_err("second prompt acknowledgement must be refused");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    let leader = read_pids(&dir)[0];
+    let proof = session.close().await.expect("close after duplicate ack");
+    assert_clean_proof(&proof);
+    assert!(group_members(leader).is_empty());
+    assert_no_private_home(&dir);
+}
+
+#[tokio::test]
+async fn wrong_id_abort_response_is_rejected_and_reclaimed() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "cancel-wrong-abort-id").await;
+    let session_arc: Arc<dyn Session> = Arc::from(session);
+    let recorder = Arc::new(Recorder::default());
+    let turn = {
+        let session = session_arc.clone();
+        let recorder = recorder.clone();
+        tokio::spawn(async move {
+            session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "cancel-wrong-id".to_owned(),
+                    },
+                    recorder.as_ref(),
+                )
+                .await
+        })
+    };
+    wait_for_frames(&recorder, 1).await;
+    let cancel_error = session_arc.cancel().await.expect_err("wrong abort id must fail");
+    assert_eq!(cancel_error.code, Refusal::ProtocolError);
+    let turn_error = turn
+        .await
+        .expect("turn join")
+        .expect_err("turn must fail on uncorrelated abort response");
+    assert_eq!(turn_error.code, Refusal::ProtocolError);
+    let leader = read_pids(&dir)[0];
+    let proof = session_arc.close().await.expect("close after wrong abort id");
+    assert_clean_proof(&proof);
+    assert!(group_members(leader).is_empty());
+    assert_no_private_home(&dir);
+}
+
+#[tokio::test]
+async fn late_abort_reply_survives_consecutive_cancel_turns() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "cancel-late-reply").await;
+    let session_arc: Arc<dyn Session> = Arc::from(session);
+    for (prompt, expected_delta) in [("turn-a", "cancel-ready-a"), ("turn-b", "cancel-ready-b")] {
+        let recorder = Arc::new(Recorder::default());
+        let turn = {
+            let session = session_arc.clone();
+            let recorder = recorder.clone();
+            let prompt = prompt.to_owned();
+            tokio::spawn(async move {
+                session
+                    .turn(TurnRequest::Agentic { prompt }, recorder.as_ref())
+                    .await
+            })
+        };
+        wait_for_frames(&recorder, 1).await;
+        session_arc
+            .cancel()
+            .await
+            .unwrap_or_else(|error| panic!("{prompt} cancel failed: {error:?}"));
+        let outcome = turn
+            .await
+            .expect("turn join")
+            .unwrap_or_else(|error| panic!("{prompt} turn failed: {error:?}"));
+        assert_eq!(outcome.stop, StopReason::Cancelled, "{prompt}");
+        assert_eq!(
+            recorder.frames(),
+            vec![TurnFrame::Text {
+                delta: expected_delta.to_owned()
+            }],
+            "{prompt}"
+        );
+    }
+    let leader = read_pids(&dir)[0];
+    let proof = session_arc.close().await.expect("close after consecutive cancels");
+    assert_clean_proof(&proof);
+    assert!(group_members(leader).is_empty());
+    assert_no_private_home(&dir);
+}
+
+#[tokio::test]
+async fn duplicate_abort_reply_is_rejected_and_reclaimed() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture
+        .open(&registry, &runtime, "cancel-duplicate-abort-reply")
+        .await;
+    let session_arc: Arc<dyn Session> = Arc::from(session);
+    let recorder = Arc::new(Recorder::default());
+    let turn = {
+        let session = session_arc.clone();
+        let recorder = recorder.clone();
+        tokio::spawn(async move {
+            session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "cancel-duplicate".to_owned(),
+                    },
+                    recorder.as_ref(),
+                )
+                .await
+        })
+    };
+    wait_for_frames(&recorder, 1).await;
+    let cancel_error = session_arc
+        .cancel()
+        .await
+        .expect_err("duplicate abort reply must fail");
+    assert_eq!(cancel_error.code, Refusal::ProtocolError);
+    let turn_error = turn
+        .await
+        .expect("turn join")
+        .expect_err("turn must fail on duplicate abort reply");
+    assert_eq!(turn_error.code, Refusal::ProtocolError);
+    let leader = read_pids(&dir)[0];
+    let proof = session_arc.close().await.expect("close after duplicate abort reply");
+    assert_clean_proof(&proof);
+    assert!(group_members(leader).is_empty());
+    assert_no_private_home(&dir);
+}
+
+#[tokio::test]
+async fn interrupted_close_retains_inflight_proof_across_retry() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "stalled-child").await;
+    let (leader, child) = child_pids(&dir);
+    let members = group_members(leader);
+    assert!(
+        members.contains(&leader) && members.contains(&child),
+        "descendant was not observed before reclaim: {members:?}"
+    );
+    let interrupted =
+        tokio::time::timeout(Duration::from_millis(50), session.close()).await;
+    assert!(interrupted.is_err(), "close should still be waiting on stdout EOF");
+    let proof = session.close().await.expect("retry close awaits retained proof");
+    assert_clean_proof(&proof);
+    assert!(proof.pgid.is_some(), "retry must not synthesize a skipped proof");
+    assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+    let retained = session
+        .as_any()
+        .downcast_ref::<agents_hub_native::PiRpcSession>()
+        .expect("pi rpc session")
+        .reclaim_proof()
+        .await;
+    assert_eq!(retained, Some(proof.clone()));
+    assert!(
+        group_members(leader).is_empty(),
+        "child {child} survived reclaim"
+    );
+    assert!(dir.join("fixture-eof").exists(), "stdin EOF was not observed");
+    assert_no_private_home(&dir);
+}
+
+const LIVE_PROBE_BUDGET: Duration = Duration::from_secs(20);
+
+async fn live_probe_tool(tool: &str) -> String {
+    let host_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+    let env = ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home: host_home,
+        uid: current_uid(),
+        deadline: Duration::from_secs(5),
+        env: HashMap::new(),
+    };
+    let manifest = Manifest::parse(&format!(
+        r#"{{"version":1,"entries":[{{"id":"{tool}","command":"{tool}","transport":{{"rpc":{{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}}}}]}}"#
+    ))
+    .expect("live pi rpc manifest");
+    let registry = RuntimeRegistry::new();
+    let discovery_started = std::time::Instant::now();
+    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let discovery_ms = discovery_started.elapsed().as_millis();
+    let verdict = report
+        .candidates
+        .into_iter()
+        .find_map(|(candidate, verdict)| (candidate == tool).then_some(verdict));
+    match verdict {
+        Some(Discovered::NotInstalled) | None => {
+            format!("discovery_ms={discovery_ms} NOT_INSTALLED skipped=not_installed")
+        }
+        Some(Discovered::Detected) => {
+            format!("discovery_ms={discovery_ms} DETECTED skipped=no_transport")
+        }
+        Some(Discovered::UntrustedFile(detail)) => {
+            format!("discovery_ms={discovery_ms} UNTRUSTED_FILE detail={detail}")
+        }
+        Some(Discovered::ProbeFailed(detail)) => {
+            format!("discovery_ms={discovery_ms} PROBE_FAILED detail={detail}")
+        }
+        Some(Discovered::Verified(runtime)) => {
+            let cwd = TempDir::new().expect("live probe cwd");
+            let driver = PiRpcDriver::new();
+            let open_started = std::time::Instant::now();
+            match driver
+                .open(
+                    &runtime,
+                    &registry,
+                    SessionOptions {
+                        policy: DenyAll::policy(),
+                        cwd: cwd.path().to_path_buf(),
+                    },
+                )
+                .await
+            {
+                Ok(session) => {
+                    let handshake_ms = open_started.elapsed().as_millis();
+                    let close_started = std::time::Instant::now();
+                    let close = session.close().await;
+                    let shutdown_ms = close_started.elapsed().as_millis();
+                    match close {
+                        Ok(proof) => format!(
+                            "discovery_ms={discovery_ms} HANDSHAKE_RECLAIMED handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} proof_class={:?} cleanup={:?} tree_exit={:?} leader_exit={:?}",
+                            proof.class(),
+                            proof.cleanup,
+                            proof.tree_exit,
+                            proof.leader_exit
+                        ),
+                        Err(refusal) => format!(
+                            "discovery_ms={discovery_ms} RECLAIM_FAILED handshake_ms={handshake_ms} shutdown_ms={shutdown_ms} code={} detail={}",
+                            refusal.code.as_str(),
+                            refusal.message
+                        ),
+                    }
+                }
+                Err(refusal) => format!(
+                    "discovery_ms={discovery_ms} HANDSHAKE_FAILED handshake_ms={} code={} detail={}",
+                    open_started.elapsed().as_millis(),
+                    refusal.code.as_str(),
+                    refusal.message
+                ),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "live local no-prompt Pi/PiG RPC probe; run with --ignored --nocapture"]
+async fn live_admitted_pi_rpc_handshake() {
+    for tool in ["pi"] {
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(LIVE_PROBE_BUDGET, live_probe_tool(tool)).await;
+        match outcome {
+            Ok(detail) => println!(
+                "PI_RPC tool={tool} elapsed_ms={} result={detail}",
+                started.elapsed().as_millis()
+            ),
+            Err(_) => println!(
+                "PI_RPC tool={tool} elapsed_ms={} result=TIMEOUT budget_ms={}",
+                started.elapsed().as_millis(),
+                LIVE_PROBE_BUDGET.as_millis()
+            ),
+        }
+        assert!(
+            started.elapsed() < LIVE_PROBE_BUDGET + Duration::from_secs(1),
+            "{tool} exceeded its probe bound: {:?}",
+            started.elapsed()
+        );
+    }
+}
