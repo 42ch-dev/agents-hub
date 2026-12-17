@@ -387,14 +387,15 @@ describe("next-version", () => {
 });
 
 describe("release workflow", () => {
-  it("shares the release concurrency group only for release-labelled PRs", () => {
+  it("shares release-main only for merged release-labelled PRs", () => {
     const workflow = readFileSync(
       join(SCRIPT_DIR, "../../.github/workflows/release.yml"),
       "utf8",
     );
+    // Unmerged labelled closes take the run-unique noop group, never release-main.
     assert.match(
       workflow,
-      /group: \$\{\{ contains\(github\.event\.pull_request\.labels\.\*\.name, 'release'\) && 'release-main' \|\| format\('release-noop-\{0\}', github\.run_id\) \}\}/,
+      /group: \$\{\{ github\.event\.pull_request\.merged == true && contains\(github\.event\.pull_request\.labels\.\*\.name, 'release'\) && 'release-main' \|\| format\('release-noop-\{0\}', github\.run_id\) \}\}/,
     );
     assert.match(workflow, /^\s+cancel-in-progress: false$/m);
     assert.doesNotMatch(workflow, /^\s+group:\s*release-main\s*$/m);
