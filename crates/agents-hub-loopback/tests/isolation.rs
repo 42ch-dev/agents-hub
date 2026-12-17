@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use agents_hub_native::{DshApi, DshDriver, DshModelConfig};
+use agents_hub::{DshApi, DshDriver, DshModelConfig};
 use tempfile::TempDir;
 use tokio::process::Command;
 
@@ -188,11 +188,7 @@ fn loopback_only_configuration_rejects_non_loopback_provider_endpoints() {
             base_url: base_url.to_owned(),
         })
         .expect_err("non-loopback endpoint must be refused before spawn");
-        assert_eq!(
-            error.code,
-            agents_hub_core::Refusal::InvalidInput,
-            "{base_url}"
-        );
+        assert_eq!(error.code, agents_hub::Refusal::InvalidInput, "{base_url}");
     }
 }
 

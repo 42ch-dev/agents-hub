@@ -1,0 +1,635 @@
+//! Execution profiles and the asynchronous headless-driver boundary.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use super::handles::{RuntimeHandle, RuntimeRegistry, SessionHandle};
+use super::refusal::{Refusal, Refused};
+
+/// The consent-bound destination of a pure reasoning turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Destination {
+    /// Provider identifier supplied by the caller.
+    pub provider: String,
+    /// Exact model identifier selected by the caller.
+    pub model_id: String,
+    /// API protocol used by the destination.
+    pub api: String,
+    /// Upstream base URL authorized by the caller.
+    pub base_url: String,
+}
+
+impl Destination {
+    /// Returns true when any field is blank after trimming.
+    #[must_use]
+    pub fn has_blank_field(&self) -> bool {
+        [&self.provider, &self.model_id, &self.api, &self.base_url]
+            .iter()
+            .any(|field| field.trim().is_empty())
+    }
+
+    /// Checks for non-blank fields and a base URL shaped as `scheme://host`.
+    #[must_use]
+    pub fn is_readable(&self) -> bool {
+        if self.has_blank_field() {
+            return false;
+        }
+        match self.base_url.trim().split_once("://") {
+            Some((scheme, rest)) => {
+                !scheme.is_empty() && rest.split('/').next().is_some_and(|host| !host.is_empty())
+            }
+            None => false,
+        }
+    }
+}
+
+/// The session facts of the seal; an unreported value is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSeal {
+    /// Reported system-prompt length; only `Some(0)` passes.
+    pub system_prompt_len: Option<usize>,
+    /// Reported tool count; only `Some(0)` passes.
+    pub tools_len: Option<usize>,
+    /// Reported history length; only `Some(0)` passes.
+    pub message_count: Option<u64>,
+    /// Reported session model; it must be present and readable.
+    pub model: Option<Destination>,
+}
+
+/// Pre-prompt evidence reported by a driver, with no assumed defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attestation {
+    /// Reported session state, or `None` when the harness omitted it.
+    pub session: Option<SessionSeal>,
+    /// Reported model list, or `None` when the harness omitted it.
+    pub models: Option<Vec<Destination>>,
+}
+
+impl Attestation {
+    /// Checks consent and all eight seal steps, returning the first failing code.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CONSENT_MISSING` or the seal code corresponding to the first
+    /// missing, non-empty, unreadable or mismatched observation.
+    pub fn check_prelude(&self, consent: &Destination) -> Result<(), Refused> {
+        if consent.has_blank_field() {
+            return Err(Refusal::ConsentMissing.into());
+        }
+        let seal = self.session.as_ref().ok_or(Refusal::PreludeStateMissing)?;
+        if seal.system_prompt_len != Some(0) {
+            return Err(Refusal::SealSystemPromptNotEmpty.into());
+        }
+        if seal.tools_len != Some(0) {
+            return Err(Refusal::SealToolsNotEmpty.into());
+        }
+        if seal.message_count != Some(0) {
+            return Err(Refusal::SealHistoryNotEmpty.into());
+        }
+        let model = seal
+            .model
+            .as_ref()
+            .filter(|model| model.is_readable())
+            .ok_or(Refusal::PreludeModelUnreadable)?;
+        let models = self
+            .models
+            .as_ref()
+            .ok_or(Refusal::PreludeModelListNotPinned)?;
+        if models.len() != 1 || models[0] != *model {
+            return Err(Refusal::PreludeModelListNotPinned.into());
+        }
+        if model.provider != consent.provider || model.model_id != consent.model_id {
+            return Err(Refusal::DestinationChanged.into());
+        }
+        if model.api != consent.api || model.base_url != consent.base_url {
+            return Err(Refusal::UpstreamChanged.into());
+        }
+        Ok(())
+    }
+}
+
+/// A sealed zero-tool, zero-context reasoning turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PureReasoning {
+    /// The destination explicitly authorized by the caller.
+    pub destination: Destination,
+    /// The serialized JSON object sent as the prompt.
+    pub prompt: String,
+    /// The JSON Schema required for the response.
+    pub output_schema: serde_json::Value,
+}
+
+impl PureReasoning {
+    /// Validates consent and the single-object prompt before constructing a turn.
+    ///
+    /// # Errors
+    ///
+    /// Returns `CONSENT_MISSING` for an empty destination field and `INVALID_INPUT`
+    /// when the prompt is not exactly one JSON object.
+    pub fn new(
+        destination: Destination,
+        prompt: String,
+        output_schema: serde_json::Value,
+    ) -> Result<Self, Refused> {
+        if destination.has_blank_field() {
+            return Err(Refused::from(Refusal::ConsentMissing));
+        }
+        let parsed: serde_json::Value =
+            serde_json::from_str(&prompt).map_err(|_| Refused::from(Refusal::InvalidInput))?;
+        if !parsed.is_object() {
+            return Err(Refused::from(Refusal::InvalidInput));
+        }
+        Ok(Self {
+            destination,
+            prompt,
+            output_schema,
+        })
+    }
+
+    /// Returns the capabilities required to prove this contract.
+    #[must_use]
+    pub const fn required_capabilities() -> super::Capabilities {
+        super::Capabilities {
+            streaming: true,
+            cancel: false,
+            zero_tool_seal: true,
+            destination_attestation: true,
+            permission_policy: false,
+            mcp_injection: false,
+            resume: false,
+        }
+    }
+}
+
+/// The caller's decision for one tool permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDecision {
+    /// Permit this request once without changing future decisions.
+    AllowOnce,
+    /// Deny this request.
+    Deny,
+}
+
+/// The tool details presented to the caller's permission policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
+    /// Tool identifier supplied by the session.
+    pub tool: String,
+    /// Human-readable summary of the requested tool call.
+    pub summary: String,
+}
+
+/// A caller-owned policy invoked for every tool permission request.
+pub type PermissionPolicy = Arc<dyn Fn(PermissionRequest) -> PermissionPolicyCall + Send + Sync>;
+
+/// A posted permission request whose decision is awaited by a driver.
+#[must_use = "a permission call does nothing unless awaited"]
+pub struct PermissionPolicyCall {
+    immediate: Option<PermissionDecision>,
+    receiver: Option<tokio::sync::oneshot::Receiver<PermissionDecision>>,
+}
+
+impl PermissionPolicyCall {
+    /// Creates an already answered permission call.
+    pub fn resolved(decision: PermissionDecision) -> Self {
+        Self {
+            immediate: Some(decision),
+            receiver: None,
+        }
+    }
+
+    /// Returns the sender for an asynchronously answered permission call.
+    pub fn channel() -> (tokio::sync::oneshot::Sender<PermissionDecision>, Self) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        (
+            sender,
+            Self {
+                immediate: None,
+                receiver: Some(receiver),
+            },
+        )
+    }
+
+    /// Waits for the decision without blocking either thread.
+    pub async fn wait(self) -> PermissionDecision {
+        if let Some(decision) = self.immediate {
+            return decision;
+        }
+        self.receiver
+            .expect("permission receiver")
+            .await
+            .unwrap_or(PermissionDecision::Deny)
+    }
+}
+
+/// The default policy, which denies every permission request.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DenyAll;
+
+impl DenyAll {
+    /// Returns a policy that always denies.
+    #[must_use]
+    pub fn policy() -> PermissionPolicy {
+        Arc::new(|_| PermissionPolicyCall::resolved(PermissionDecision::Deny))
+    }
+}
+
+/// Transport used to start an MCP server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpTransport {
+    /// A local MCP command and its arguments.
+    Stdio { command: String, args: Vec<String> },
+    /// A remote MCP endpoint.
+    Http { url: String },
+}
+
+/// One MCP server requested for an agentic session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServer {
+    /// Caller-visible server name.
+    pub name: String,
+    /// Transport used to reach the server.
+    pub transport: McpTransport,
+}
+
+/// Resource bounds applied to a resident agentic session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionBounds {
+    /// Maximum number of turns before the session stops.
+    pub max_turns: u32,
+    /// Maximum idle interval before the session stops.
+    pub idle: Duration,
+    /// Maximum retained working-set size.
+    pub working_set: usize,
+}
+
+impl Default for SessionBounds {
+    fn default() -> Self {
+        Self {
+            max_turns: 16,
+            idle: Duration::from_secs(300),
+            working_set: 8,
+        }
+    }
+}
+
+/// A resident multi-turn session with an injectable permission policy.
+pub struct AgenticSession {
+    /// Caller policy used for every permission request.
+    policy: PermissionPolicy,
+    /// MCP servers requested for the session; always empty while MCP is refused.
+    mcp_servers: Vec<McpServer>,
+    /// Bounds applied to the session.
+    bounds: SessionBounds,
+}
+
+impl AgenticSession {
+    /// Creates an agentic session and refuses unproven MCP injection.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNSUPPORTED` when any MCP server is requested.
+    pub fn new(policy: PermissionPolicy, mcp_servers: Vec<McpServer>) -> Result<Self, Refused> {
+        if !mcp_servers.is_empty() {
+            return Err(Refused::from(Refusal::Unsupported));
+        }
+        Ok(Self {
+            policy,
+            mcp_servers,
+            bounds: SessionBounds::default(),
+        })
+    }
+
+    /// Replaces the resource bounds applied to the session.
+    #[must_use]
+    pub fn with_bounds(mut self, bounds: SessionBounds) -> Self {
+        self.bounds = bounds;
+        self
+    }
+
+    /// Returns the caller policy used for every permission request.
+    #[must_use]
+    pub fn policy(&self) -> &PermissionPolicy {
+        &self.policy
+    }
+
+    /// Returns the MCP servers requested for the session.
+    #[must_use]
+    pub fn mcp_servers(&self) -> &[McpServer] {
+        &self.mcp_servers
+    }
+
+    /// Returns the bounds applied to the session.
+    #[must_use]
+    pub const fn bounds(&self) -> &SessionBounds {
+        &self.bounds
+    }
+
+    /// Returns the capabilities required to prove this contract.
+    #[must_use]
+    pub const fn required_capabilities() -> super::Capabilities {
+        super::Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: true,
+            mcp_injection: false,
+            resume: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for AgenticSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgenticSession")
+            .field("policy", &"<caller policy>")
+            .field("mcp_servers", &self.mcp_servers)
+            .field("bounds", &self.bounds)
+            .finish()
+    }
+}
+
+/// A bounded stateless structured-execution request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneShotTask {
+    /// Prompt supplied to the task.
+    pub prompt: String,
+    /// JSON Schema required for the result.
+    pub output_schema: serde_json::Value,
+    /// Deadline applied by the caller around the turn.
+    pub deadline: Duration,
+}
+
+impl OneShotTask {
+    /// Returns the capabilities required to prove this contract.
+    #[must_use]
+    pub const fn required_capabilities() -> super::Capabilities {
+        super::Capabilities {
+            streaming: true,
+            cancel: false,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: false,
+            mcp_injection: false,
+            resume: false,
+        }
+    }
+}
+
+/// A request that starts exactly one turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnRequest {
+    /// A sealed reasoning turn.
+    PureReasoning(PureReasoning),
+    /// An agentic prompt using the session's permission policy.
+    Agentic { prompt: String },
+    /// A stateless structured task.
+    OneShot(OneShotTask),
+}
+
+/// One streamed frame emitted during a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TurnFrame {
+    /// Incremental user-visible text.
+    Text { delta: String },
+    /// Incremental model reasoning text.
+    Thought { delta: String },
+    /// A tool invocation started by the model.
+    ToolCall {
+        /// Caller-visible call identifier.
+        id: String,
+        /// Tool identifier.
+        name: String,
+        /// Structured tool input.
+        input: serde_json::Value,
+    },
+    /// New output from an existing tool call.
+    ToolCallUpdate {
+        /// Identifier of the original call.
+        id: String,
+        /// New tool output.
+        output: String,
+    },
+    /// A human-readable session status update.
+    Status { message: String },
+}
+
+/// The reason a turn stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// The model finished its turn normally.
+    EndTurn,
+    /// The session reached its turn bound.
+    MaxTurns,
+    /// Cancellation settled the turn.
+    Cancelled,
+    /// A deterministic refusal settled the turn.
+    Refused(Refusal),
+}
+
+/// Token usage reported for a completed turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usage {
+    /// Number of input tokens consumed.
+    pub input_tokens: u64,
+    /// Number of output tokens produced.
+    pub output_tokens: u64,
+}
+
+/// The single final outcome of a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnOutcome {
+    /// Why the turn stopped.
+    pub stop: StopReason,
+    /// Usage when the transport reported it.
+    pub usage: Option<Usage>,
+}
+
+/// Destination for frames produced by one turn.
+pub trait FrameSink: Send + Sync {
+    /// Returns this sink as a type-erased value when the implementation supports it.
+    fn as_any(&self) -> &dyn std::any::Any {
+        &()
+    }
+
+    /// Delivers one frame, preserving its order relative to other frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Refused` when the consumer can no longer accept frames.
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused>;
+}
+
+/// A concrete headless driver implementation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverId {
+    /// Agent Client Protocol driver.
+    Acp,
+    /// Native Claude Code SDK driver.
+    Claude,
+    /// Native Codex SDK driver.
+    Codex,
+    /// Native DeepSeek Harness SDK driver.
+    Dsh,
+    /// oh-my-pi RPC PureReasoning driver.
+    OmpRpc,
+    /// Pi-compatible JSONL RPC driver.
+    PiRpc,
+}
+
+/// Native SDK implementations supported by the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sdk {
+    /// Claude Code native SDK.
+    Claude,
+    /// Codex native SDK.
+    Codex,
+    /// DeepSeek Harness native SDK.
+    Dsh,
+    /// oh-my-pi RPC transport.
+    OmpRpc,
+}
+
+/// A closed list of headless transports, with no PTY or TUI recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Transport {
+    /// Agent Client Protocol over stdio.
+    Acp {
+        /// Additional transport arguments.
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// An in-process native SDK.
+    NativeSdk {
+        /// SDK selected for this transport.
+        sdk: Sdk,
+        /// Additional runtime arguments.
+        #[serde(default)]
+        args: Vec<String>,
+    },
+    /// A versioned native RPC protocol.
+    Rpc {
+        /// RPC protocol identifier.
+        protocol: String,
+        /// Additional runtime arguments.
+        #[serde(default)]
+        args: Vec<String>,
+    },
+}
+
+/// Observations produced by a driver handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeReport {
+    /// Runtime that completed the handshake.
+    pub runtime: RuntimeHandle,
+    /// Driver that performed the handshake.
+    pub driver: DriverId,
+    /// Declared capabilities intersected with observations.
+    pub negotiated: super::Capabilities,
+    /// Time spent completing the handshake.
+    pub handshake: Duration,
+}
+
+/// Caller-owned options used to open a driver session.
+pub struct SessionOptions {
+    /// Policy for every tool permission request.
+    pub policy: PermissionPolicy,
+    /// Working directory owned by the caller.
+    pub cwd: PathBuf,
+}
+
+impl std::fmt::Debug for SessionOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionOptions")
+            .field("policy", &"<caller policy>")
+            .field("cwd", &self.cwd)
+            .finish()
+    }
+}
+
+/// A headless driver that probes and opens verified runtimes.
+#[async_trait]
+pub trait Driver: Send + Sync {
+    /// Returns the concrete driver identifier.
+    fn id(&self) -> DriverId;
+    /// Returns the transport variant served by this driver.
+    fn transport(&self) -> Transport;
+    /// Returns capabilities proven before any session is opened.
+    fn declared(&self) -> super::Capabilities;
+    /// Performs a handshake without sending a model prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when probing fails.
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused>;
+    /// Opens a session for a verified runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when the session cannot be opened.
+    async fn open(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused>;
+}
+
+/// A live headless session owned by one driver.
+#[async_trait]
+pub trait Session: Send + Sync {
+    /// Returns this session as a type-erased value for opt-in observation seams.
+    fn as_any(&self) -> &dyn std::any::Any {
+        &()
+    }
+
+    /// Returns this session's opaque handle.
+    fn id(&self) -> SessionHandle;
+    /// Returns declared capabilities intersected with observed capabilities.
+    fn capabilities(&self) -> super::Capabilities;
+    /// Collects prelude evidence without sending a prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNSUPPORTED` when required capabilities are false, or another
+    /// deterministic refusal when attestation cannot be collected.
+    async fn attest(&self) -> Result<Attestation, Refused>;
+    /// Streams one turn and resolves with exactly one outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when the turn fails before completion.
+    async fn turn(
+        &self,
+        request: TurnRequest,
+        sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused>;
+    /// Requests protocol-level cancellation and waits for the turn to settle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when cancellation cannot be confirmed.
+    async fn cancel(&self) -> Result<(), Refused>;
+    /// Shuts down the protocol after the process tree has been reclaimed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when protocol shutdown fails.
+    async fn close(&self) -> Result<super::supervise::ReclaimProof, Refused>;
+}

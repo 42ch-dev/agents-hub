@@ -1,0 +1,460 @@
+//! Opaque handles and the kernel-private registry of verified runtimes.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use super::contracts::Transport;
+use super::refusal::{Refusal, Refused};
+
+macro_rules! opaque_handle {
+    ($name:ident, $prefix:literal, $description:literal) => {
+        #[doc = $description]
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub struct $name(String);
+
+        impl $name {
+            /// Returns the opaque token without exposing its underlying runtime.
+            #[must_use]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            pub fn mint() -> Self {
+                let mut bytes = [0_u8; 16];
+                getrandom::fill(&mut bytes)
+                    .expect("operating system randomness is required for opaque handles");
+                let mut token = String::with_capacity($prefix.len() + 32);
+                token.push_str($prefix);
+                for byte in bytes {
+                    use std::fmt::Write as _;
+                    write!(token, "{byte:02x}").expect("writing to a string cannot fail");
+                }
+                Self(token)
+            }
+        }
+    };
+}
+
+opaque_handle!(
+    RuntimeHandle,
+    "rt_",
+    "An opaque runtime token issued by discovery."
+);
+opaque_handle!(
+    SessionHandle,
+    "ses_",
+    "An opaque session token bound to one runtime."
+);
+opaque_handle!(TurnHandle, "turn_", "An opaque token identifying one turn.");
+
+/// The file identity observed when a runtime was verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    /// Device identifier of the filesystem containing the file.
+    pub dev: u64,
+    /// Inode identifier within the device.
+    pub ino: u64,
+    /// File size in bytes.
+    pub size: u64,
+    /// Modification time in whole seconds since the Unix epoch.
+    pub mtime_secs: i64,
+    /// Nanosecond component of the modification time.
+    pub mtime_nanos: u32,
+}
+
+impl FileId {
+    #[cfg(unix)]
+    fn observe(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.size(),
+            mtime_secs: metadata.mtime(),
+            mtime_nanos: u32::try_from(metadata.mtime_nsec())
+                .expect("file modification nanoseconds fit in u32"),
+        })
+    }
+
+    #[cfg(not(unix))]
+    fn observe(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        let modified = metadata.modified().ok()?;
+        let duration = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(Self {
+            dev: 0,
+            ino: 0,
+            size: metadata.len(),
+            mtime_secs: i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+            mtime_nanos: duration.subsec_nanos(),
+        })
+    }
+}
+
+/// A verified executable with metadata readable by the Rust driver boundary.
+///
+/// The canonical path is never exposed over the NSHM/JS boundary, where only
+/// opaque handles cross; Rust drivers read verified metadata from the registry.
+/// External crates cannot construct this type: verification is the only source.
+#[non_exhaustive]
+pub struct VerifiedRuntime {
+    /// The opaque token issued to callers.
+    pub handle: RuntimeHandle,
+    /// The manifest entry identifier.
+    pub entry_id: String,
+    /// The transport used to communicate with the executable.
+    pub transport: Transport,
+    /// The verified canonical path, readable only within the Rust driver boundary.
+    pub canonical: PathBuf,
+    /// Arguments belonging to the verified runtime recipe.
+    pub args: Vec<String>,
+    /// The executable identity observed during verification.
+    pub file_id: FileId,
+}
+
+#[cfg(unix)]
+fn is_trusted(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let mode = metadata.mode();
+    let owner = metadata.uid();
+    metadata.is_file()
+        && mode & 0o111 != 0
+        && mode & 0o022 == 0
+        && (owner == 0 || owner == rustix::process::geteuid().as_raw())
+}
+
+#[cfg(not(unix))]
+fn is_trusted(metadata: &fs::Metadata) -> bool {
+    metadata.is_file()
+}
+
+impl VerifiedRuntime {
+    /// Verifies an executable and returns sealed runtime metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNTRUSTED_FILE` when the path cannot be canonicalized or is not a
+    /// trusted regular executable.
+    pub fn verify(
+        entry_id: String,
+        transport: Transport,
+        path: &Path,
+        args: Vec<String>,
+    ) -> Result<Self, Refused> {
+        let canonical =
+            fs::canonicalize(path).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
+        let metadata =
+            fs::metadata(&canonical).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
+        if !is_trusted(&metadata) {
+            return Err(Refused::from(Refusal::UntrustedFile));
+        }
+        let file_id =
+            FileId::observe(&canonical).ok_or_else(|| Refused::from(Refusal::UntrustedFile))?;
+        Ok(Self {
+            handle: RuntimeHandle::mint(),
+            entry_id,
+            transport,
+            canonical,
+            args,
+            file_id,
+        })
+    }
+}
+
+impl fmt::Debug for VerifiedRuntime {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerifiedRuntime")
+            .field("handle", &self.handle)
+            .field("entry_id", &self.entry_id)
+            .field("transport", &self.transport)
+            .field("file_id", &self.file_id)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct RegistryState {
+    runtimes: BTreeMap<String, Arc<VerifiedRuntime>>,
+}
+
+/// Issues and resolves runtime handles; handles are opaque across the NSHM/JS
+/// boundary, while Rust drivers resolve verified metadata from this registry.
+#[derive(Default, Clone)]
+pub struct RuntimeRegistry(Arc<Mutex<RegistryState>>);
+
+impl RuntimeRegistry {
+    /// Creates an empty runtime registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a verified runtime under its issued handle.
+    pub fn issue(&self, runtime: VerifiedRuntime) -> RuntimeHandle {
+        let handle = runtime.handle.clone();
+        self.0
+            .lock()
+            .expect("runtime registry lock poisoned")
+            .runtimes
+            .insert(handle.as_str().to_owned(), Arc::new(runtime));
+        handle
+    }
+
+    /// Resolves a handle, refusing tokens that were never issued or were invalidated.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNKNOWN_RUNTIME` when the handle is not registered.
+    pub fn resolve(&self, handle: &RuntimeHandle) -> Result<Arc<VerifiedRuntime>, Refused> {
+        self.0
+            .lock()
+            .expect("runtime registry lock poisoned")
+            .runtimes
+            .get(handle.as_str())
+            .cloned()
+            .ok_or_else(|| Refused::from(Refusal::UnknownRuntime))
+    }
+
+    /// Checks that the registered file still has its verified identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNKNOWN_RUNTIME` for an unknown handle or `UNTRUSTED_FILE` when the
+    /// canonical path or file identity no longer matches verification.
+    pub fn revalidate(&self, handle: &RuntimeHandle) -> Result<(), Refused> {
+        let runtime = self.resolve(handle)?;
+        let canonical = fs::canonicalize(&runtime.canonical)
+            .map_err(|_| Refused::from(Refusal::UntrustedFile))?;
+        let metadata =
+            fs::metadata(&canonical).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
+        if canonical != runtime.canonical
+            || !is_trusted(&metadata)
+            || FileId::observe(&canonical) != Some(runtime.file_id)
+        {
+            return Err(Refused::from(Refusal::UntrustedFile));
+        }
+        Ok(())
+    }
+
+    /// Removes a handle so it can no longer be resolved.
+    pub fn invalidate(&self, handle: &RuntimeHandle) {
+        self.0
+            .lock()
+            .expect("runtime registry lock poisoned")
+            .runtimes
+            .remove(handle.as_str());
+    }
+
+    /// Returns the registered handles in token order.
+    #[must_use]
+    pub fn list(&self) -> Vec<RuntimeHandle> {
+        self.0
+            .lock()
+            .expect("runtime registry lock poisoned")
+            .runtimes
+            .keys()
+            .map(|token| RuntimeHandle(token.clone()))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RuntimeHandle, SessionHandle, TurnHandle};
+
+    #[test]
+    fn registry_resolves_revalidates_and_invalidates_issued_handles() {
+        use std::fs;
+
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::{RuntimeRegistry, VerifiedRuntime};
+
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let executable = directory.path().join("fixture");
+        fs::write(&executable, b"#!/bin/sh\n").expect("write fixture executable");
+        #[cfg(unix)]
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("mark fixture executable");
+        let canonical = fs::canonicalize(&executable).expect("canonicalize fixture");
+        let registry = RuntimeRegistry::new();
+        let handle = registry.issue(
+            VerifiedRuntime::verify(
+                "fixture".into(),
+                super::Transport::Rpc {
+                    protocol: "fixture".into(),
+                    args: vec![],
+                },
+                &executable,
+                vec![],
+            )
+            .expect("verify fixture"),
+        );
+        assert_eq!(
+            registry
+                .resolve(&handle)
+                .expect("resolve issued handle")
+                .file_id,
+            super::FileId::observe(&canonical).expect("observe fixture")
+        );
+        assert_eq!(registry.list(), vec![handle.clone()]);
+        assert!(std::ptr::eq(
+            &*registry.resolve(&handle).expect("resolve issued handle"),
+            &*registry.resolve(&handle).expect("resolve issued handle"),
+        ));
+        assert_eq!(
+            registry
+                .resolve(&handle)
+                .expect("resolve issued handle")
+                .canonical,
+            canonical
+        );
+        registry
+            .revalidate(&handle)
+            .expect("unchanged fixture is trusted");
+        fs::write(&executable, b"#!/bin/sh\n# changed\n").expect("replace fixture contents");
+        assert_eq!(
+            registry
+                .revalidate(&handle)
+                .expect_err("changed fixture")
+                .code,
+            super::Refusal::UntrustedFile
+        );
+        registry.invalidate(&handle);
+        assert_eq!(
+            registry
+                .resolve(&handle)
+                .expect_err("invalidated handle")
+                .code,
+            super::Refusal::UnknownRuntime
+        );
+    }
+
+    #[test]
+    fn verify_refuses_untrusted_files() {
+        use std::fs;
+
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::{Refusal, Transport, VerifiedRuntime};
+
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let plain = directory.path().join("plain");
+        fs::write(&plain, b"#!/bin/sh\n").expect("write fixture");
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                VerifiedRuntime::verify(
+                    "fixture".into(),
+                    Transport::Rpc {
+                        protocol: "fixture".into(),
+                        args: vec![],
+                    },
+                    &plain,
+                    vec![],
+                )
+                .expect_err("non-executable file")
+                .code,
+                Refusal::UntrustedFile
+            );
+            fs::set_permissions(&plain, fs::Permissions::from_mode(0o775))
+                .expect("mark fixture writable");
+            assert_eq!(
+                VerifiedRuntime::verify(
+                    "fixture".into(),
+                    Transport::Rpc {
+                        protocol: "fixture".into(),
+                        args: vec![],
+                    },
+                    &plain,
+                    vec![],
+                )
+                .expect_err("group-writable file")
+                .code,
+                Refusal::UntrustedFile
+            );
+        }
+        assert_eq!(
+            VerifiedRuntime::verify(
+                "fixture".into(),
+                Transport::Rpc {
+                    protocol: "fixture".into(),
+                    args: vec![],
+                },
+                &directory.path().join("absent"),
+                vec![],
+            )
+            .expect_err("missing file")
+            .code,
+            Refusal::UntrustedFile
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revalidate_refuses_untrusted_mode_after_registration() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::{Refusal, RuntimeRegistry, Transport, VerifiedRuntime};
+
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let executable = directory.path().join("fixture");
+        fs::write(&executable, b"#!/bin/sh\n").expect("write fixture executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("mark fixture executable");
+        let registry = RuntimeRegistry::new();
+        let handle = registry.issue(
+            VerifiedRuntime::verify(
+                "fixture".into(),
+                Transport::Rpc {
+                    protocol: "fixture".into(),
+                    args: vec![],
+                },
+                &executable,
+                vec![],
+            )
+            .expect("verify fixture"),
+        );
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o775))
+            .expect("make fixture group-writable");
+        assert_eq!(
+            registry
+                .revalidate(&handle)
+                .expect_err("group-writable fixture")
+                .code,
+            Refusal::UntrustedFile
+        );
+    }
+
+    #[test]
+    fn minted_handles_have_the_pinned_opaque_shape() {
+        for (prefix, token) in [
+            ("rt_", RuntimeHandle::mint().as_str().to_owned()),
+            ("ses_", SessionHandle::mint().as_str().to_owned()),
+            ("turn_", TurnHandle::mint().as_str().to_owned()),
+        ] {
+            assert!(token.starts_with(prefix));
+            assert_eq!(token.len(), prefix.len() + 32);
+            assert!(
+                token[prefix.len()..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            );
+        }
+        assert_ne!(RuntimeHandle::mint(), RuntimeHandle::mint());
+        assert_ne!(SessionHandle::mint(), SessionHandle::mint());
+        assert_ne!(TurnHandle::mint(), TurnHandle::mint());
+    }
+}

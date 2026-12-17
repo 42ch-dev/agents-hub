@@ -7,8 +7,7 @@
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
-const SANDBOX_PROFILE: &str =
-    "(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip \"localhost:*\"))";
+const SANDBOX_PROFILE: &str = "(version 1) (allow default) (deny network-outbound) (allow network-outbound (remote ip \"localhost:*\"))";
 
 fn main() {
     let exe = std::env::current_exe().expect("wrapper current_exe");
@@ -26,7 +25,10 @@ fn main() {
         Command::new("/usr/bin/python3")
     } else {
         let mut sandboxed = Command::new("/usr/bin/sandbox-exec");
-        sandboxed.arg("-p").arg(SANDBOX_PROFILE).arg("/usr/bin/python3");
+        sandboxed
+            .arg("-p")
+            .arg(SANDBOX_PROFILE)
+            .arg("/usr/bin/python3");
         sandboxed
     };
     let error = command

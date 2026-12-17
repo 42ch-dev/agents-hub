@@ -1,0 +1,21 @@
+[package]
+name = "agents-hub-fixtures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Deterministic peer fixtures and fixture-driven driver tests for agents-hub"
+
+[dependencies]
+agents-hub = { path = "../agents-hub", features = ["all-drivers"] }
+agent-client-protocol = { version = "=5.9.0", default-features = false, features = ["stdio"] }
+codex-codes = { version = "0.169", default-features = false, features = ["async-client"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+
+[dev-dependencies]
+tempfile.workspace = true

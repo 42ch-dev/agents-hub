@@ -1,0 +1,608 @@
+//! Supervised Claude Code driver using `claude-codes` CLI protocol types.
+//!
+//! The command is built by `ClaudeCliBuilder::build_command`, spawned by the
+//! kernel supervisor with a cleared environment, and handed to `AsyncClient`.
+//! Capabilities stay limited to what the fixture proves: streaming and
+//! interrupt cancellation.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
+    ReclaimRequest, Supervisor, TreeExit, TreeGuard,
+};
+use crate::{
+    Attestation, Capabilities, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, StopReason,
+    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
+};
+use async_trait::async_trait;
+use claude_codes::client_async::ResponseStream;
+use claude_codes::io::ResultSubtype;
+use claude_codes::{
+    AsyncClient, ClaudeCliBuilder, ClaudeOutput, ContentBlock, Error as ClaudeError,
+    ToolResultContent,
+};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
+const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
+const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
+const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
+    term_grace: Duration::from_millis(500),
+    kill_grace: Duration::from_millis(500),
+    poll: Duration::from_millis(10),
+};
+
+/// Driver for the supervised Claude Code CLI stream protocol.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ClaudeDriver;
+
+fn declared_capabilities() -> Capabilities {
+    Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: false,
+        destination_attestation: false,
+        permission_policy: false,
+        mcp_injection: false,
+        resume: false,
+    }
+}
+
+fn validate_transport(transport: &Transport) -> Result<(), Refused> {
+    if matches!(
+        transport,
+        Transport::NativeSdk {
+            sdk: Sdk::Claude,
+            ..
+        }
+    ) {
+        Ok(())
+    } else {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+struct Connected {
+    client: AsyncClient,
+    tree: TreeGuard,
+}
+
+async fn spawn_connected(verified: &VerifiedRuntime, cwd: &Path) -> Result<Connected, Refused> {
+    let builder = ClaudeCliBuilder::new()
+        .command(verified.canonical.clone())
+        .working_directory(cwd);
+    let mut command = builder.build_command().map_err(sdk_error)?;
+    // Keep the child isolated from the caller's credentials and environment.
+    command.env_clear();
+
+    let spawned = Supervisor::new()
+        .spawn_command(command)
+        .await
+        .map_err(|error| Refused {
+            code: error.code,
+            message: "claude runtime failed to start".to_owned(),
+            source: Some(Box::new(error)),
+        })?;
+    let (child, tree) = spawned.hand_over();
+    let client = match AsyncClient::new(child) {
+        Ok(client) => client,
+        Err(error) => {
+            let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+            let primary = sdk_error(error);
+            return Err(match ensure_reclaimed(proof) {
+                Ok(()) => primary,
+                Err(reclaim) => Refused {
+                    source: Some(Box::new(primary)),
+                    ..reclaim
+                },
+            });
+        }
+    };
+    Ok(Connected { client, tree })
+}
+
+#[async_trait]
+impl Driver for ClaudeDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Claude
+    }
+
+    fn transport(&self) -> Transport {
+        Transport::NativeSdk {
+            sdk: Sdk::Claude,
+            args: Vec::new(),
+        }
+    }
+
+    fn declared(&self) -> Capabilities {
+        declared_capabilities()
+    }
+
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        let started = Instant::now();
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        validate_transport(&verified.transport)?;
+        let mut connected = spawn_connected(&verified, &std::env::temp_dir()).await?;
+        let evidence = tokio::time::timeout(
+            Duration::from_secs(2),
+            probe_protocol_evidence(&mut connected.client),
+        )
+        .await;
+        let proof = reclaim_tree(connected.tree, ReclaimReason::Shutdown).await;
+        drop(connected.client);
+        ensure_reclaimed(proof)?;
+        let negotiated = match evidence {
+            Ok(Ok(())) => self.declared(),
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(Refused::from(Refusal::CapabilityUnproven)),
+        };
+        Ok(ProbeReport {
+            runtime: runtime.clone(),
+            driver: self.id(),
+            negotiated,
+            handshake: started.elapsed(),
+        })
+    }
+
+    async fn open(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        validate_transport(&verified.transport)?;
+        let cwd = std::fs::canonicalize(&options.cwd)
+            .map_err(|_| Refused::from(Refusal::InvalidInput))?;
+        if !cwd.is_dir() {
+            return Err(Refusal::InvalidInput.into());
+        }
+        let connected = spawn_connected(&verified, &cwd).await?;
+        Ok(Box::new(ClaudeSession {
+            client: AsyncMutex::new(connected.client),
+            tree: AsyncMutex::new(Some(connected.tree)),
+            handle: SessionHandle::mint(),
+            capabilities: self.declared(),
+            closed: AtomicBool::new(false),
+            active_turn: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            turning: AsyncMutex::new(()),
+            cancel_notify: Arc::new(Notify::new()),
+            close_notify: Arc::new(Notify::new()),
+            close_proof: AsyncMutex::new(None),
+        }))
+    }
+}
+
+enum StreamPhase {
+    Done(Result<TurnOutcome, Refused>),
+    Cancelled,
+    Closed,
+}
+
+fn cancelled_outcome() -> TurnOutcome {
+    TurnOutcome {
+        stop: StopReason::Cancelled,
+        usage: None,
+    }
+}
+
+fn process_output(
+    output: ClaudeOutput,
+    sink: &dyn FrameSink,
+    usage: &mut Option<Usage>,
+) -> Result<Option<TurnOutcome>, Refused> {
+    match output {
+        ClaudeOutput::Assistant(message) => {
+            if let Some(reported) = &message.message.usage {
+                *usage = Some(Usage {
+                    input_tokens: u64::from(reported.input_tokens),
+                    output_tokens: u64::from(reported.output_tokens),
+                });
+            }
+            for block in &message.message.content {
+                match block {
+                    ContentBlock::Text(text) if !text.text.is_empty() => {
+                        sink.push(TurnFrame::Text {
+                            delta: text.text.clone(),
+                        })?;
+                    }
+                    ContentBlock::Thinking(thinking) if !thinking.thinking.is_empty() => {
+                        sink.push(TurnFrame::Thought {
+                            delta: thinking.thinking.clone(),
+                        })?;
+                    }
+                    ContentBlock::ToolUse(tool) => sink.push(TurnFrame::ToolCall {
+                        id: tool.id.clone(),
+                        name: tool.name.clone(),
+                        input: tool.input.clone(),
+                    })?,
+                    ContentBlock::ServerToolUse(tool) => sink.push(TurnFrame::ToolCall {
+                        id: tool.id.clone(),
+                        name: tool.name.clone(),
+                        input: tool.input.clone(),
+                    })?,
+                    _ => {}
+                }
+            }
+            Ok(None)
+        }
+        ClaudeOutput::User(message) => {
+            for block in &message.message.content {
+                if let ContentBlock::ToolResult(result) = block {
+                    let output = match &result.content {
+                        Some(ToolResultContent::Text(text)) => text.clone(),
+                        Some(ToolResultContent::Structured(blocks)) => {
+                            serde_json::Value::Array(blocks.clone()).to_string()
+                        }
+                        None => String::new(),
+                    };
+                    sink.push(TurnFrame::ToolCallUpdate {
+                        id: result.tool_use_id.clone(),
+                        output,
+                    })?;
+                }
+            }
+            Ok(None)
+        }
+        ClaudeOutput::Result(result) => {
+            if let Some(reported) = &result.usage {
+                *usage = Some(Usage {
+                    input_tokens: u64::from(reported.input_tokens),
+                    output_tokens: u64::from(reported.output_tokens),
+                });
+            }
+            let stop = if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
+                StopReason::EndTurn
+            } else {
+                StopReason::Refused(Refusal::ProtocolError)
+            };
+            Ok(Some(TurnOutcome {
+                stop,
+                usage: *usage,
+            }))
+        }
+        ClaudeOutput::Error(_) => Err(Refusal::ProtocolError.into()),
+        _ => Ok(None),
+    }
+}
+
+async fn drain_stream(
+    stream: &mut ResponseStream<'_>,
+    sink: &dyn FrameSink,
+    cancel_requested: &AtomicBool,
+    cancel_notify: &Notify,
+    closed: &AtomicBool,
+    close_notify: &Notify,
+) -> StreamPhase {
+    let mut usage = None;
+    loop {
+        if closed.load(Ordering::Acquire) {
+            return StreamPhase::Closed;
+        }
+        if cancel_requested.load(Ordering::Acquire) {
+            return StreamPhase::Cancelled;
+        }
+        let next = tokio::select! {
+            biased;
+            () = async {
+                loop {
+                    close_notify.notified().await;
+                    if closed.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            } => return StreamPhase::Closed,
+            () = async {
+                loop {
+                    cancel_notify.notified().await;
+                    if cancel_requested.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            } => return StreamPhase::Cancelled,
+            next = stream.next() => next,
+        };
+        match next {
+            Some(Ok(output)) => match process_output(output, sink, &mut usage) {
+                Ok(Some(outcome)) => return StreamPhase::Done(Ok(outcome)),
+                Ok(None) => {}
+                Err(error) => return StreamPhase::Done(Err(error)),
+            },
+            Some(Err(error)) => return StreamPhase::Done(Err(sdk_error(error))),
+            None => return StreamPhase::Done(Err(Refusal::ProtocolError.into())),
+        }
+    }
+}
+
+async fn drain_until_result(client: &mut AsyncClient) -> Result<(), Refused> {
+    loop {
+        match client.receive().await {
+            Ok(ClaudeOutput::Result(_)) => return Ok(()),
+            Ok(_) => {}
+            // Connection loss before a terminal result is not confirmation.
+            Err(error) => return Err(sdk_error(error)),
+        }
+    }
+}
+
+async fn reclaim_tree(tree: TreeGuard, reason: ReclaimReason) -> ReclaimProof {
+    match tokio::time::timeout(
+        RECLAIM_DEADLINE,
+        tree.reclaim(ReclaimRequest {
+            reason,
+            abort: AbortObservation::NotRequested,
+            budget: RECLAIM_BUDGET,
+        }),
+    )
+    .await
+    {
+        Ok(proof) => proof,
+        Err(_) => ReclaimProof {
+            pgid: None,
+            reason,
+            leader_exit: LeaderExit::NotObserved,
+            tree_exit: TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "reclaim deadline elapsed".to_owned(),
+            },
+        },
+    }
+}
+
+fn ensure_reclaimed(proof: ReclaimProof) -> Result<(), Refused> {
+    match (&proof.tree_exit, &proof.cleanup) {
+        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
+        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
+        _ => Err(Refusal::ReclaimUnverified.into()),
+    }
+}
+
+fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
+    match error.code {
+        Refusal::Timeout => ReclaimReason::Timeout,
+        Refusal::Cancelled => ReclaimReason::Cancelled,
+        _ => ReclaimReason::Shutdown,
+    }
+}
+
+async fn probe_protocol_evidence(client: &mut AsyncClient) -> Result<(), Refused> {
+    loop {
+        match client.receive().await {
+            Ok(ClaudeOutput::System(message)) if message.is_init() => return Ok(()),
+            Ok(_) => {}
+            Err(ClaudeError::ConnectionClosed) => {
+                return Err(Refused::from(Refusal::CapabilityUnproven));
+            }
+            Err(error) => return Err(sdk_error(error)),
+        }
+    }
+}
+
+pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
+    let code = match &error {
+        ClaudeError::BinaryNotFound { .. } => Refusal::NotInstalled,
+        ClaudeError::Timeout => Refusal::Timeout,
+        _ => Refusal::ProtocolError,
+    };
+    Refused {
+        code,
+        message: match code {
+            Refusal::NotInstalled => "claude runtime is not installed".to_owned(),
+            Refusal::Timeout => "claude protocol deadline elapsed".to_owned(),
+            _ => "claude protocol failed".to_owned(),
+        },
+        source: Some(Box::new(error)),
+    }
+}
+
+/// A resident supervised Claude CLI session.
+pub struct ClaudeSession {
+    client: AsyncMutex<AsyncClient>,
+    tree: AsyncMutex<Option<TreeGuard>>,
+    handle: SessionHandle,
+    capabilities: Capabilities,
+    closed: AtomicBool,
+    active_turn: AtomicBool,
+    cancel_requested: AtomicBool,
+    cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
+    turning: AsyncMutex<()>,
+    cancel_notify: Arc<Notify>,
+    close_notify: Arc<Notify>,
+    close_proof: AsyncMutex<Option<ReclaimProof>>,
+}
+
+impl ClaudeSession {
+    /// Returns the final reclaim proof after [`Session::close`] or a failed turn.
+    pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
+        self.close_proof.lock().await.clone()
+    }
+
+    async fn run_turn(&self, prompt: &str, sink: &dyn FrameSink) -> Result<TurnOutcome, Refused> {
+        let mut client = self.client.lock().await;
+        let mut stream = client.query_stream(prompt).await.map_err(sdk_error)?;
+        let phase = drain_stream(
+            &mut stream,
+            sink,
+            &self.cancel_requested,
+            &self.cancel_notify,
+            &self.closed,
+            &self.close_notify,
+        )
+        .await;
+        match phase {
+            StreamPhase::Done(result) => result,
+            StreamPhase::Closed => Ok(cancelled_outcome()),
+            StreamPhase::Cancelled => {
+                if self.closed.load(Ordering::Acquire) {
+                    return Ok(cancelled_outcome());
+                }
+                let interrupted = tokio::time::timeout(CANCEL_DRAIN_BUDGET, async {
+                    client.interrupt().await.map_err(sdk_error)?;
+                    drain_until_result(&mut client).await
+                })
+                .await;
+                match interrupted {
+                    Ok(Ok(())) => Ok(cancelled_outcome()),
+                    Err(_) => {
+                        self.closed.store(true, Ordering::Release);
+                        self.close_notify.notify_one();
+                        Err(Refused::from(Refusal::Timeout))
+                    }
+                    Ok(Err(error)) => Err(error),
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Session for ClaudeSession {
+    fn id(&self) -> SessionHandle {
+        self.handle.clone()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        request: TurnRequest,
+        sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        let _turning = self.turning.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        let prompt = match request {
+            TurnRequest::Agentic { prompt } => prompt,
+            TurnRequest::OneShot(task) => task.prompt,
+            TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
+        };
+        self.cancel_requested.store(false, Ordering::Release);
+        *self.cancel_complete.lock().await = None;
+        self.active_turn.store(true, Ordering::Release);
+        let result = self.run_turn(&prompt, sink).await;
+        let was_cancelled = self.cancel_requested.load(Ordering::Acquire);
+        match result {
+            Ok(outcome) => {
+                let cancel_result = if was_cancelled && outcome.stop != StopReason::Cancelled {
+                    Err(Refusal::InvalidInput)
+                } else {
+                    Ok(())
+                };
+                *self.cancel_complete.lock().await = Some(cancel_result);
+                self.active_turn.store(false, Ordering::Release);
+                self.cancel_requested.store(false, Ordering::Release);
+                Ok(outcome)
+            }
+            Err(error) => {
+                self.closed.store(true, Ordering::Release);
+                self.close_notify.notify_one();
+                let tree = self.tree.lock().await.take();
+                let proof = match tree {
+                    Some(tree) => reclaim_tree(tree, reclaim_reason_for(&error)).await,
+                    None => {
+                        *self.cancel_complete.lock().await = Some(Err(error.code));
+                        self.active_turn.store(false, Ordering::Release);
+                        self.cancel_requested.store(false, Ordering::Release);
+                        return Err(error);
+                    }
+                };
+                *self.close_proof.lock().await = Some(proof.clone());
+                let result = ensure_reclaimed(proof);
+                let cancel_result = match &result {
+                    Ok(()) => Err(error.code),
+                    Err(reclaim) => Err(reclaim.code),
+                };
+                *self.cancel_complete.lock().await = Some(cancel_result);
+                self.active_turn.store(false, Ordering::Release);
+                self.cancel_requested.store(false, Ordering::Release);
+                result?;
+                Err(error)
+            }
+        }
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Refusal::HandleClosed.into());
+        }
+        if !self.active_turn.load(Ordering::Acquire) {
+            return Err(Refusal::InvalidInput.into());
+        }
+        if self.cancel_requested.swap(true, Ordering::AcqRel) {
+            return Err(Refusal::InvalidInput.into());
+        }
+        self.cancel_notify.notify_one();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(result) = *self.cancel_complete.lock().await {
+                return result.map_err(Refused::from);
+            }
+            if !self.active_turn.load(Ordering::Acquire) {
+                return Err(Refusal::HandleClosed.into());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(Refusal::Timeout.into());
+            }
+            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+        }
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
+        self.closed.store(true, Ordering::Release);
+        self.cancel_requested.store(true, Ordering::Release);
+        self.cancel_notify.notify_one();
+        self.close_notify.notify_one();
+        let _turning = tokio::time::timeout(CLOSE_LOCK_BUDGET, self.turning.lock())
+            .await
+            .map_err(|_| Refused::from(Refusal::Timeout))?;
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
+        let tree = self.tree.lock().await.take();
+        let Some(tree) = tree else {
+            return Ok(ReclaimProof {
+                pgid: None,
+                reason: ReclaimReason::Shutdown,
+                leader_exit: LeaderExit::NotObserved,
+                tree_exit: TreeExit::Gone,
+                abort: AbortObservation::NotRequested,
+                cleanup: Cleanup::Skipped,
+            });
+        };
+        let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+        *self.close_proof.lock().await = Some(proof.clone());
+        ensure_reclaimed(proof.clone())?;
+        Ok(proof)
+    }
+}

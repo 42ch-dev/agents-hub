@@ -1,0 +1,858 @@
+//! Nonce-framed, single-batch shell discovery and executable trust checks.
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncReadExt;
+
+use crate::FileId;
+use crate::supervise::{
+    AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, Supervisor,
+};
+
+#[cfg(test)]
+static FORCE_OBSERVATION_FAILURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A shell dialect with a supported batch-probe script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeShell {
+    /// Zsh.
+    Zsh,
+    /// Bash.
+    Bash,
+    /// Fish.
+    Fish,
+    /// POSIX system shell.
+    Sh,
+}
+
+/// Caller-owned identity and timing for a discovery batch.
+#[derive(Debug, Clone)]
+pub struct ProbeEnv {
+    /// Absolute login-shell executable.
+    pub shell: PathBuf,
+    /// Isolated HOME used for shell startup files.
+    pub home: PathBuf,
+    /// Current user id used by the file trust rules.
+    pub uid: u32,
+    /// Maximum duration of the shell batch.
+    pub deadline: Duration,
+    /// Caller environment overrides used for PATH enrichment.
+    pub env: HashMap<String, String>,
+}
+
+/// One shell attempt, including the `/bin/sh` fallback.
+#[derive(Debug, Clone)]
+pub enum ShellAnswer {
+    /// A clean, nonce-framed batch.
+    Clean(BatchProbe),
+    /// A failed shell attempt and its diagnostic.
+    Failed(ProbeFailure),
+}
+
+/// Verified framing from one batch.
+#[derive(Debug, Clone)]
+pub struct BatchProbe {
+    /// Shell that actually ran.
+    pub shell: ProbeShell,
+    /// Whether this was the `/bin/sh -c` fallback.
+    pub fallback: bool,
+    /// Wall time including shell cleanup.
+    pub elapsed: Duration,
+    /// Command names paired with absolute paths reported by the shell.
+    pub found: Vec<(String, PathBuf)>,
+}
+
+/// A diagnostic that prevents treating absence as `NOT_INSTALLED`.
+#[derive(Debug, Clone)]
+pub struct ProbeFailure {
+    /// Requested shell dialect.
+    pub shell: ProbeShell,
+    /// Human-readable failure detail.
+    pub detail: String,
+}
+
+impl ProbeShell {
+    fn from_path(path: &Path) -> Option<Self> {
+        match path.file_name()?.to_str()? {
+            "zsh" => Some(Self::Zsh),
+            "bash" => Some(Self::Bash),
+            "fish" => Some(Self::Fish),
+            "sh" => Some(Self::Sh),
+            _ => None,
+        }
+    }
+
+    const ALL: [Self; 3] = [Self::Zsh, Self::Bash, Self::Fish];
+}
+
+impl ProbeShell {
+    fn login_args(script: &str) -> Vec<OsString> {
+        vec!["-lic".into(), script.into()]
+    }
+}
+
+pub(super) struct Frame {
+    pub(super) begin: String,
+    end: String,
+}
+
+impl Frame {
+    pub(super) fn random() -> Result<Self, ProbeFailure> {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).map_err(|error| ProbeFailure {
+            shell: ProbeShell::Sh,
+            detail: format!("nonce generation failed: {error}"),
+        })?;
+        let mut nonce = String::with_capacity(32);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            write!(&mut nonce, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        Ok(Self {
+            begin: format!("__AGENTS_HUB_{nonce}_BEGIN__"),
+            end: format!("__AGENTS_HUB_{nonce}_END__"),
+        })
+    }
+}
+
+/// Runs one login-shell batch and, when needed, a POSIX fallback batch.
+pub(crate) async fn probe(
+    commands: &[String],
+    env: &ProbeEnv,
+    supervisor: &Supervisor,
+) -> Vec<ShellAnswer> {
+    let requested = ProbeShell::from_path(&env.shell);
+    let mut answers = Vec::new();
+    for shell in ProbeShell::ALL {
+        let resolved = resolve_shell(shell);
+        let Some(program) = resolved else {
+            answers.push(ShellAnswer::Failed(ProbeFailure {
+                shell,
+                detail: "shell unavailable; using /bin/sh fallback".to_owned(),
+            }));
+            continue;
+        };
+        match trusted_file(&program, env.uid) {
+            Ok(_) => {
+                answers.push(run_batch(shell, false, &program, commands, env, supervisor).await)
+            }
+            Err(detail) => answers.push(ShellAnswer::Failed(ProbeFailure {
+                shell,
+                detail: format!(
+                    "shell is not a trusted executable: {detail}; using /bin/sh fallback"
+                ),
+            })),
+        }
+    }
+    if requested.is_none() {
+        answers.push(ShellAnswer::Failed(ProbeFailure {
+            shell: ProbeShell::Sh,
+            detail: "login shell is not a supported probe dialect; using /bin/sh fallback"
+                .to_owned(),
+        }));
+    }
+
+    let needs_fallback = answers
+        .iter()
+        .any(|answer| matches!(answer, ShellAnswer::Failed(_)));
+    if needs_fallback {
+        answers.push(
+            run_batch(
+                ProbeShell::Sh,
+                true,
+                Path::new("/bin/sh"),
+                commands,
+                env,
+                supervisor,
+            )
+            .await,
+        );
+    }
+    answers
+}
+
+async fn run_batch(
+    shell: ProbeShell,
+    fallback: bool,
+    program: &Path,
+    commands: &[String],
+    env: &ProbeEnv,
+    supervisor: &Supervisor,
+) -> ShellAnswer {
+    let started = Instant::now();
+    let frame = match Frame::random() {
+        Ok(frame) => frame,
+        Err(failure) => return ShellAnswer::Failed(failure),
+    };
+    let script = script_for(shell, commands, &frame);
+    let args: Vec<OsString> = if fallback {
+        vec!["-c".into(), script.into()]
+    } else {
+        ProbeShell::login_args(&script)
+    };
+    let home = env.home.to_string_lossy().into_owned();
+    let environment = [
+        ("HOME".to_owned(), OsString::from(home)),
+        ("PATH".to_owned(), OsString::from("/usr/bin:/bin")),
+        ("TERM".to_owned(), OsString::from("dumb")),
+        ("LANG".to_owned(), OsString::from("en_US.UTF-8")),
+    ];
+    let tree = match supervisor
+        .spawn(crate::supervise::SpawnSpec {
+            program,
+            args: &args,
+            cwd: &env.home,
+            env: &environment,
+            stdin: crate::supervise::StdioMode::Piped,
+            stdout: crate::supervise::StdioMode::Piped,
+            stderr: crate::supervise::StdioMode::Null,
+        })
+        .await
+    {
+        Ok(tree) => tree,
+        Err(error) => {
+            return ShellAnswer::Failed(ProbeFailure {
+                shell,
+                detail: error.to_string(),
+            });
+        }
+    };
+    let (mut process, mut pipes) = tree.into_parts();
+    drop(pipes.stdin);
+    let mut output = Vec::new();
+    let mut read = Box::pin(pipes.stdout.read_to_end(&mut output));
+    let read_result = tokio::time::timeout(env.deadline, &mut read).await;
+    if read_result.is_err() {
+        process
+            .reclaim(ReclaimRequest {
+                reason: ReclaimReason::Timeout,
+                abort: AbortObservation::NotRequested,
+                budget: ReclaimBudget::default(),
+            })
+            .await;
+        return ShellAnswer::Failed(ProbeFailure {
+            shell,
+            detail: format!("probe exceeded deadline {:?}", env.deadline),
+        });
+    }
+    let (status, observation_failure) = loop {
+        let state = {
+            #[cfg(test)]
+            {
+                if FORCE_OBSERVATION_FAILURE.load(std::sync::atomic::Ordering::SeqCst) {
+                    LeaderState::ObservationFailed
+                } else {
+                    process.leader()
+                }
+            }
+            #[cfg(not(test))]
+            {
+                process.leader()
+            }
+        };
+        match state {
+            LeaderState::Exited(status) => break (Some(status), None),
+            LeaderState::Alive => tokio::time::sleep(Duration::from_millis(5)).await,
+            LeaderState::AlreadyReaped => {
+                break (None, Some("probe leader was already reaped".to_owned()));
+            }
+            LeaderState::ObservationFailed => {
+                break (None, Some("probe leader could not be observed".to_owned()));
+            }
+        }
+    };
+    let proof = process
+        .reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: ReclaimBudget::default(),
+        })
+        .await;
+    if let Some(observation_failure) = observation_failure {
+        return ShellAnswer::Failed(ProbeFailure {
+            shell,
+            detail: format!(
+                "{observation_failure}; reclaim cleanup={:?} proof={proof:?}",
+                proof.class()
+            ),
+        });
+    }
+    let status = status.expect("exited status is present when observation succeeded");
+    let read_error = read_result
+        .expect("deadline handled above")
+        .err()
+        .map(|error| error.to_string());
+    let cleanup_error = (proof.class() != crate::supervise::ReclaimClass::Reclaimed)
+        .then(|| format!("probe cleanup failed: {proof:?}"));
+    match finish_batch(
+        shell,
+        &status,
+        read_error,
+        cleanup_error,
+        &output,
+        &frame,
+        commands,
+    ) {
+        Ok(found) => ShellAnswer::Clean(BatchProbe {
+            shell,
+            fallback,
+            elapsed: started.elapsed(),
+            found,
+        }),
+        Err(failure) => ShellAnswer::Failed(failure),
+    }
+}
+
+fn finish_batch(
+    shell: ProbeShell,
+    status: &std::process::ExitStatus,
+    read_error: Option<String>,
+    cleanup_error: Option<String>,
+    output: &[u8],
+    frame: &Frame,
+    commands: &[String],
+) -> Result<Vec<(String, PathBuf)>, ProbeFailure> {
+    if !status.success() {
+        return Err(ProbeFailure {
+            shell,
+            detail: format!("probe exited with {status}"),
+        });
+    }
+    if let Some(error) = read_error {
+        return Err(ProbeFailure {
+            shell,
+            detail: format!("probe output failed: {error}"),
+        });
+    }
+    if let Some(detail) = cleanup_error {
+        return Err(ProbeFailure { shell, detail });
+    }
+    parse_frame(output, frame, commands).map_err(|detail| ProbeFailure { shell, detail })
+}
+
+fn script_for(shell: ProbeShell, commands: &[String], frame: &Frame) -> String {
+    let mut script = String::new();
+    push_line(
+        &mut script,
+        &format!("printf '%s\\n' {}", quote(&frame.begin)),
+    );
+    if shell == ProbeShell::Fish {
+        push_line(
+            &mut script,
+            &format!(
+                "for c in {}",
+                commands
+                    .iter()
+                    .map(|command| quote(command))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        );
+    }
+    for command in commands {
+        let quoted = quote(command);
+        match shell {
+            ProbeShell::Fish => {
+                push_line(&mut script, "set -l p (command -v $c 2>/dev/null)");
+                push_line(
+                    &mut script,
+                    "string match -q '/*' -- $p; and printf '%s\\t%s\\n' $c $p",
+                );
+            }
+            ProbeShell::Zsh | ProbeShell::Bash | ProbeShell::Sh => {
+                push_line(
+                    &mut script,
+                    &format!("unalias -- {quoted} 2>/dev/null; command -v {quoted} 2>/dev/null"),
+                );
+                push_line(
+                    &mut script,
+                    &format!(
+                        "p=$(command -v {quoted} 2>/dev/null); rc=$?; if [ \"$rc\" -eq 0 ]; then case \"$p\" in /*) printf '%s\\t%s\\n' {quoted} \"$p\";; esac; fi"
+                    ),
+                );
+            }
+        }
+    }
+    if shell == ProbeShell::Fish {
+        push_line(&mut script, "end");
+    }
+    push_line(
+        &mut script,
+        &format!("printf '%s\\n' {}", quote(&frame.end)),
+    );
+    script
+}
+
+fn push_line(script: &mut String, line: &str) {
+    script.push_str(line);
+    script.push('\n');
+}
+
+fn parse_frame(
+    output: &[u8],
+    frame: &Frame,
+    commands: &[String],
+) -> Result<Vec<(String, PathBuf)>, String> {
+    let output =
+        std::str::from_utf8(output).map_err(|error| format!("non-UTF-8 output: {error}"))?;
+    let begin = output.lines().filter(|line| *line == frame.begin).count();
+    let end = output.lines().filter(|line| *line == frame.end).count();
+    if begin != 1 || end != 1 {
+        return Err(format!(
+            "invalid sentinel framing: begin={begin}, end={end}"
+        ));
+    }
+    let body = output
+        .split_once(frame.begin.as_str())
+        .and_then(|(_, rest)| rest.split_once(frame.end.as_str()))
+        .map(|(body, _)| body)
+        .ok_or("invalid sentinel order")?;
+    let mut found = Vec::new();
+    for line in body.lines() {
+        let Some((command, path)) = line.split_once('\t') else {
+            continue;
+        };
+        if commands.iter().any(|expected| expected == command) && Path::new(path).is_absolute() {
+            found.push((command.to_owned(), PathBuf::from(path)));
+        }
+    }
+    Ok(found)
+}
+
+fn resolve_shell(shell: ProbeShell) -> Option<PathBuf> {
+    let name = match shell {
+        ProbeShell::Zsh => "zsh",
+        ProbeShell::Bash => "bash",
+        ProbeShell::Fish => "fish",
+        ProbeShell::Sh => "sh",
+    };
+    let path = PathBuf::from(format!("/usr/bin/{name}"));
+
+    if path.exists() {
+        return Some(path);
+    }
+    if name == "zsh" {
+        return Some(PathBuf::from("/bin/zsh"));
+    }
+    None
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Applies the runtime-probe file rules and bounded shebang chain validation.
+pub(crate) fn trusted_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
+    let mut current = path.to_path_buf();
+    for depth in 0..4 {
+        let metadata = fs::metadata(&current).map_err(|error| error.to_string())?;
+        validate_mode(&metadata, uid)?;
+        let canonical = fs::canonicalize(&current).map_err(|error| error.to_string())?;
+        if !canonical.is_file() {
+            return Err("not a regular file".to_owned());
+        }
+        use std::os::unix::fs::MetadataExt;
+        let identity = FileId {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.size(),
+            mtime_secs: metadata.mtime(),
+            mtime_nanos: u32::try_from(metadata.mtime_nsec())
+                .map_err(|_| "invalid mtime".to_owned())?,
+        };
+        let interpreter = shebang_interpreter(&canonical)?;
+        let Some(interpreter) = interpreter else {
+            return Ok((canonical, identity));
+        };
+        if depth == 3 {
+            return Err("shebang interpreter chain exceeds four files".to_owned());
+        }
+        current = interpreter;
+    }
+    Err("shebang interpreter chain exceeds four files".to_owned())
+}
+
+fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    if metadata.mode() & 0o111 == 0 {
+        return Err("not executable".to_owned());
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err("group or other writable".to_owned());
+    }
+    validate_owner(metadata.uid(), uid)
+}
+
+fn validate_owner(owner: u32, caller: u32) -> Result<(), String> {
+    if owner != 0 && owner != caller {
+        return Err("foreign owner".to_owned());
+    }
+    Ok(())
+}
+
+fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut prefix = [0_u8; 2];
+    if file.read_exact(&mut prefix).is_err() {
+        return Ok(None);
+    }
+    if prefix != *b"#!" {
+        return Ok(None);
+    }
+    let mut line = String::new();
+    file.take(4096)
+        .read_to_string(&mut line)
+        .map_err(|error| error.to_string())?;
+    let interpreter = line.split_whitespace().next().ok_or("empty shebang")?;
+    if !Path::new(interpreter).is_absolute() {
+        return Err("shebang interpreter is not absolute".to_owned());
+    }
+    Ok(Some(PathBuf::from(interpreter)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::*;
+
+    fn frame() -> Frame {
+        Frame {
+            begin: "__AGENTS_HUB_TEST_BEGIN__".to_owned(),
+            end: "__AGENTS_HUB_TEST_END__".to_owned(),
+        }
+    }
+
+    fn commands() -> Vec<String> {
+        vec!["ke-shell".to_owned()]
+    }
+
+    #[test]
+    fn trusted_file_rejects_non_regular_non_executable_and_writable_files() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path();
+        assert!(
+            trusted_file(root, current_uid())
+                .expect_err("directory")
+                .contains("not a regular file")
+        );
+
+        let executable = root.join("executable");
+        fs::write(&executable, b"#!/bin/sh\nexit 0\n").expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).expect("set mode");
+        assert!(
+            trusted_file(&executable, current_uid())
+                .expect_err("non-executable")
+                .contains("not executable")
+        );
+        for mode in [0o755, 0o775, 0o757] {
+            fs::set_permissions(&executable, fs::Permissions::from_mode(mode)).expect("set mode");
+            let result = trusted_file(&executable, current_uid());
+            if mode == 0o755 {
+                assert!(result.is_ok(), "{result:?}");
+                if current_uid() != 0 {
+                    assert!(
+                        trusted_file(&executable, current_uid() + 1)
+                            .expect_err("wrong owner")
+                            .contains("foreign owner")
+                    );
+                }
+            } else {
+                assert!(
+                    result
+                        .expect_err("writable file")
+                        .contains("group or other writable")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ownership_predicate_accepts_root_and_rejects_foreign_nonroot() {
+        assert!(validate_owner(0, 1001).is_ok(), "root owner is trusted");
+        assert!(
+            validate_owner(1001, 1001).is_ok(),
+            "equal nonroot owner is trusted"
+        );
+        assert!(
+            validate_owner(1001, 1002)
+                .expect_err("unequal nonroot owner")
+                .contains("foreign owner")
+        );
+    }
+
+    #[test]
+    fn trusted_file_ownership_is_independent_of_the_runner() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().expect("temporary directory");
+        let executable = root.path().join("executable");
+        fs::write(&executable, b"exit 0\n").expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("set mode");
+        let owner = fs::metadata(&executable).expect("metadata").uid();
+        assert!(
+            trusted_file(&executable, owner).is_ok(),
+            "same owner is trusted"
+        );
+        let other = if owner == 0 { 1 } else { owner + 1 };
+        if owner == 0 {
+            assert!(
+                trusted_file(&executable, other).is_ok(),
+                "root-owned executable is trusted"
+            );
+        } else {
+            assert!(
+                trusted_file(&executable, other)
+                    .expect_err("unequal nonroot owner")
+                    .contains("foreign owner")
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_file_rejects_shebang_chains_longer_than_four_files() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path();
+        for index in 0..5 {
+            let path = root.join(format!("interpreter-{index}"));
+            let body = if index == 4 {
+                "#!/bin/sh\nexit 0\n".to_owned()
+            } else {
+                format!(
+                    "#!{}\n",
+                    root.join(format!("interpreter-{}", index + 1)).display()
+                )
+            };
+            fs::write(&path, body).expect("write interpreter");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("set mode");
+        }
+        let error = trusted_file(&root.join("interpreter-0"), current_uid())
+            .expect_err("five-file shebang chain");
+        assert!(error.contains("chain exceeds four files"), "{error}");
+    }
+
+    #[test]
+    fn trusted_file_uses_the_retargeted_canonical_file() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        for path in [&first, &second] {
+            fs::write(path, b"exit 0\n").expect("write executable");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("set mode");
+        }
+        let link = temp.path().join("runtime");
+        symlink(&first, &link).expect("runtime symlink");
+        assert_eq!(
+            trusted_file(&link, current_uid()).expect("first target").0,
+            fs::canonicalize(first).expect("canonical first")
+        );
+        fs::remove_file(&link).expect("remove symlink");
+        symlink(&second, &link).expect("retarget symlink");
+        assert_eq!(
+            trusted_file(&link, current_uid()).expect("second target").0,
+            fs::canonicalize(second).expect("canonical second")
+        );
+    }
+
+    fn current_uid() -> u32 {
+        use rustix::process::geteuid;
+        geteuid().as_raw()
+    }
+
+    #[test]
+    fn finish_batch_accepts_cleanly_framed_output() {
+        let frame = frame();
+        let output = format!(
+            "{}\nke-shell\t/usr/bin/ke-shell\n{}\n",
+            frame.begin, frame.end
+        );
+        let found = finish_batch(
+            ProbeShell::Bash,
+            &std::process::ExitStatus::from_raw(0),
+            None,
+            None,
+            output.as_bytes(),
+            &frame,
+            &commands(),
+        )
+        .expect("clean batch");
+        assert_eq!(
+            found,
+            vec![("ke-shell".to_owned(), PathBuf::from("/usr/bin/ke-shell"))]
+        );
+    }
+
+    #[test]
+    fn finish_batch_fails_when_shell_exits_nonzero_after_begin() {
+        let frame = frame();
+        let output = format!("{}\n", frame.begin);
+        let failure = finish_batch(
+            ProbeShell::Bash,
+            &std::process::ExitStatus::from_raw(1 << 8),
+            None,
+            None,
+            output.as_bytes(),
+            &frame,
+            &commands(),
+        )
+        .expect_err("non-zero exit after BEGIN must fail the probe");
+        assert_eq!(failure.shell, ProbeShell::Bash);
+        assert!(failure.detail.contains("probe exited"), "{failure:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_batch_observation_failure_reclaims_descendants_and_stays_failed() {
+        struct ForceGuard;
+        impl ForceGuard {
+            fn new() -> Self {
+                FORCE_OBSERVATION_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
+                Self
+            }
+        }
+        impl Drop for ForceGuard {
+            fn drop(&mut self) {
+                FORCE_OBSERVATION_FAILURE.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("probe temp dir");
+        let program = dir.path().join("probe-shell.sh");
+        fs::write(
+            &program,
+            "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 </dev/null >/dev/null 2>&1 &\necho $! > child.pid\n: > ready\nexit 0\n",
+        )
+        .expect("write probe shell");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("chmod probe shell");
+        let env = ProbeEnv {
+            shell: PathBuf::from("/bin/sh"),
+            home: dir.path().to_path_buf(),
+            uid: current_uid(),
+            deadline: Duration::from_secs(5),
+            env: HashMap::new(),
+        };
+        let _guard = ForceGuard::new();
+        let answer = run_batch(
+            ProbeShell::Sh,
+            true,
+            &program,
+            &commands(),
+            &env,
+            &Supervisor::new(),
+        )
+        .await;
+        let child = fs::read_to_string(dir.path().join("child.pid"))
+            .expect("child pid recorded")
+            .trim()
+            .parse::<u32>()
+            .expect("numeric child pid");
+        let alive = match observe_descendant_alive(child) {
+            Ok(alive) => alive,
+            Err(detail) => {
+                let _ = rustix::process::kill_process(
+                    rustix::process::Pid::from_raw(child as i32).expect("valid child pid"),
+                    rustix::process::Signal::KILL,
+                );
+                panic!("{detail}");
+            }
+        };
+        if alive {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_raw(child as i32).expect("valid child pid"),
+                rustix::process::Signal::KILL,
+            );
+            panic!("observation-failure path left a surviving descendant pid {child}");
+        }
+        match answer {
+            ShellAnswer::Failed(failure) => {
+                assert!(
+                    failure
+                        .detail
+                        .contains("probe leader could not be observed"),
+                    "{failure:?}"
+                );
+                assert!(failure.detail.contains("reclaim cleanup="), "{failure:?}");
+                assert!(failure.detail.contains("proof="), "{failure:?}");
+            }
+            ShellAnswer::Clean(probe) => panic!("observation failure must not succeed: {probe:?}"),
+        }
+    }
+
+    fn observe_descendant_alive(pid: u32) -> Result<bool, String> {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .map_err(|error| format!("failed to invoke /bin/ps for descendant {pid}: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() {
+            let stat = stdout.trim();
+            if stat.is_empty() {
+                return Err(format!(
+                    "/bin/ps reported success without state for descendant {pid}"
+                ));
+            }
+            return Ok(!stat.starts_with('Z'));
+        }
+        let no_such_process = matches!(
+            rustix::process::test_kill_process(
+                rustix::process::Pid::from_raw(pid as i32).expect("valid child pid")
+            ),
+            Err(rustix::io::Errno::SRCH)
+        );
+        if no_such_process {
+            return Ok(false);
+        }
+        Err(format!(
+            "failed to observe descendant {pid} via /bin/ps: status={} stdout={:?} stderr={:?}",
+            output.status, stdout, stderr
+        ))
+    }
+
+    #[test]
+    fn observe_descendant_alive_requires_ps_and_distinguishes_live_and_missing_pids() {
+        assert!(
+            observe_descendant_alive(std::process::id())
+                .expect("/bin/ps must observe current test process")
+        );
+        assert!(
+            !observe_descendant_alive(999_999)
+                .expect("/bin/ps must classify missing pid as absent")
+        );
+    }
+
+    #[test]
+    fn finish_batch_fails_when_end_sentinel_is_missing() {
+        let frame = frame();
+        let output = format!("{}\nke-shell\t/usr/bin/ke-shell\n", frame.begin);
+        let failure = finish_batch(
+            ProbeShell::Zsh,
+            &std::process::ExitStatus::from_raw(0),
+            None,
+            None,
+            output.as_bytes(),
+            &frame,
+            &commands(),
+        )
+        .expect_err("missing END sentinel must fail the probe");
+        assert_eq!(failure.shell, ProbeShell::Zsh);
+        assert!(
+            failure.detail.contains("invalid sentinel framing"),
+            "{failure:?}"
+        );
+    }
+}

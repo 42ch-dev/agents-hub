@@ -5,7 +5,7 @@
     feature = "omp-rpc",
     feature = "pi-rpc"
 ))]
-use agents_hub_core::Driver;
+use agents_hub::Driver;
 #[cfg(not(any(
     feature = "acp",
     feature = "codex",
@@ -13,8 +13,8 @@ use agents_hub_core::Driver;
     feature = "omp-rpc",
     feature = "pi-rpc"
 )))]
-use agents_hub_core::Refusal;
-use agents_hub_core::{
+use agents_hub::Refusal;
+use agents_hub::{
     Capabilities, ProbeReport, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
 };
 
@@ -22,16 +22,16 @@ use agents_hub_core::{
 #[derive(Clone)]
 pub(crate) enum ActiveDriver {
     #[cfg(feature = "acp")]
-    Acp(agents_hub_acp::AcpDriver),
+    Acp(agents_hub::AcpDriver),
     #[cfg(feature = "codex")]
-    Codex(agents_hub_native::CodexDriver),
+    Codex(agents_hub::CodexDriver),
     #[cfg(feature = "dsh")]
-    Dsh(agents_hub_native::DshDriver),
+    Dsh(agents_hub::DshDriver),
     #[cfg(feature = "omp-rpc")]
-    OmpRpc(agents_hub_native::OmpRpcDriver),
+    OmpRpc(agents_hub::OmpRpcDriver),
     #[cfg(feature = "pi-rpc")]
     #[allow(dead_code)]
-    PiRpc(agents_hub_native::PiRpcDriver),
+    PiRpc(agents_hub::PiRpcDriver),
     #[cfg(not(any(
         feature = "acp",
         feature = "codex",

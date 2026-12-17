@@ -1,24 +1,26 @@
 [package]
 name = "agents-hub-nshm"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-publish = false
-keywords = ["nshm"]
+repository.workspace = true
+publish = true
+description = "Opaque Native Shell (nsh) module boundary for agents-hub streaming, cancel and reclaim"
+keywords = ["nshm", "agents", "native-shell", "harness"]
+include = ["src/**", "LICENSE", "NOTICE", "Cargo.toml"]
 
 [features]
 default = []
-acp = ["dep:agents-hub-acp"]
-claude = ["dep:agents-hub-native", "agents-hub-native/claude"]
-codex = ["dep:agents-hub-native", "agents-hub-native/codex"]
-dsh = ["dep:agents-hub-native", "agents-hub-native/dsh"]
-omp-rpc = ["dep:agents-hub-native", "agents-hub-native/omp-rpc"]
-fixture = ["agents-hub-native/fixture"]
+acp = ["agents-hub/acp"]
+claude = ["agents-hub/claude"]
+codex = ["agents-hub/codex"]
+dsh = ["agents-hub/dsh"]
+omp-rpc = ["agents-hub/omp-rpc"]
+fixture = []
 
 [dependencies]
-agents-hub-core = { path = "../agents-hub-core" }
-agents-hub-acp = { path = "../agents-hub-acp", optional = true, default-features = false }
-agents-hub-native = { path = "../agents-hub-native", optional = true, default-features = false }
+agents-hub.workspace = true
 async-trait.workspace = true
 nsh-core = "0.10"
 serde_json.workspace = true

@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use agents_hub_core::supervise::{
+use agents_hub::supervise::{
     AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
     SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
-use agents_hub_core::{
+use agents_hub::{
     Capabilities, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused, RuntimeHandle,
     RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport, TurnFrame,
     TurnOutcome, TurnRequest, VerifiedRuntime,
@@ -100,7 +100,7 @@ impl Session for LatencySession {
         LatencyDriver.declared()
     }
 
-    async fn attest(&self) -> Result<agents_hub_core::Attestation, Refused> {
+    async fn attest(&self) -> Result<agents_hub::Attestation, Refused> {
         Err(Refusal::Unsupported.into())
     }
 
@@ -287,10 +287,10 @@ async fn reclaim(session: &LatencySession) -> ReclaimProof {
         return ReclaimProof {
             pgid: None,
             reason: ReclaimReason::Shutdown,
-            leader_exit: agents_hub_core::supervise::LeaderExit::NotObserved,
+            leader_exit: agents_hub::supervise::LeaderExit::NotObserved,
             tree_exit: TreeExit::Gone,
             abort: AbortObservation::NotRequested,
-            cleanup: agents_hub_core::supervise::Cleanup::Skipped,
+            cleanup: agents_hub::supervise::Cleanup::Skipped,
         };
     };
     tree.reclaim(ReclaimRequest {

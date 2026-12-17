@@ -7,7 +7,7 @@ Describes the current public conformance contracts of `agents-hub-conformance`: 
 ## Current state
 
 - **Legacy contract preserved.** `run(ConformanceConfig) -> ConformanceReport`, `FixtureKind`, `CheckName::ALL` order, `CheckStatus::{Pass, Fail { code }, Skip { reason }}`, `CheckResult`, `ConformanceReport { results, reclaim }` and `ReclaimProofReport` remain the default black-box API. The default binary writes one JSON line to stdout and exits nonzero on any `Fail`; legacy `Skip` is never reinterpreted as pass.
-- **Feature-gated real API.** `run_real(RealConformanceRequest) -> RealConformanceReport` is behind non-default `real-binaries`; `run_real_tier2` additionally requires `tier2` (which also enables `real-binaries`). `tier2` links the optional test/conformance-only `agents-hub-loopback` dependency; core, native, ACP and NSHM production graphs never depend on it. `RealConformanceRequest { entry, tier, timeout }` uses manifest entry identity, never host paths. `ConformanceTier` serializes as `tier1`/`tier2`.
+- **Feature-gated real API.** `run_real(RealConformanceRequest) -> RealConformanceReport` is behind non-default `real-binaries`; `run_real_tier2` additionally requires `tier2` (which also enables `real-binaries`). `tier2` links the optional test/conformance-only `agents-hub-loopback` dependency; the `agents-hub` and `agents-hub-nshm` production graphs never depend on it. `RealConformanceRequest { entry, tier, timeout }` uses manifest entry identity, never host paths. `ConformanceTier` serializes as `tier1`/`tier2`.
 - **Report schema.** `RealConformanceReport` carries the crate-declared `schema_version`, `entry`, `tier`, `status`, `checks[{name,status,code,evidence}]`, optional `reclaim` and `duration_ms`. `RealStatus` values are `pass`, `fail`, `skipped_missing_binary`, `vendor_auth_locked`, `unsupported`, `unverified`. Reports omit host paths, commands, PIDs, raw stderr and credentials.
 - **Tier-1** requires real discovery, a real driver probe handshake and close/reclaim evidence. Probe refusals keep the original refusal code; `vendor_auth_locked` is emitted only when explicit no-credential vendor-auth refusal evidence plus a clean reclaim observation exist. `ProbeFailed`/`CapabilityUnproven` without that evidence are `unverified`; `DescendantsAlive`/`ReclaimUnverified` and ordinary failures are never `vendor_auth_locked`. Open-handshake `Timeout` stays `Timeout`/`unverified` with no unproven `reclaim=clean` claim. Installed-but-discovery-missing rows fail rather than silently skipping.
 - **Tier-2** requires a real loopback E2E turn, per-call cancel `<= 20 ms` on the driver call, `Cleanup::Done`, `TreeExit::Gone | ZombiesOnly`, zero survivors and clean reclaim proof. A row exceeding the cancel bound still closes/reclaims with proof but reports `fail`/`CANCEL_LATENCY`, never pass; a p95 measurement elsewhere never substitutes for the per-call bound. Cancel phase starts with no carried reclaim proof; a failed/timed-out cancel close cannot retain an earlier turn's clean proof.
@@ -17,7 +17,7 @@ Describes the current public conformance contracts of `agents-hub-conformance`: 
 ## Invariants
 
 - Legacy eight-check API, ordering, JSON shape and exit behavior remain byte-compatible; new behavior lives only in the real runner.
-- Loopback remains test/conformance-only through the optional `tier2` dependency and is absent from core/native/ACP/NSHM production builds.
+- Loopback remains test/conformance-only through the optional `tier2` dependency and is absent from `agents-hub` and `agents-hub-nshm` production builds.
 - Evidence classes stay separate: real Tier-1/Tier-2, honest `vendor_auth_locked`/`unsupported`/unverified rows, and test/fixture evidence are never conflated.
 - Reclaim honesty: only a verified clean reclaim proof may accompany a pass or unsupported classification; unclean timeout/close paths never claim clean reclaim.
 - Private configuration writes target only fresh private temporary paths; no host config copy or credential read is permitted.
@@ -26,11 +26,11 @@ Describes the current public conformance contracts of `agents-hub-conformance`: 
 
 - `crates/agents-hub-conformance/src/lib.rs`, `src/real.rs`, `src/driver.rs`, `src/checks.rs`, `src/bin/agents-hub-conformance/main.rs`
 - `crates/agents-hub-conformance/tests/conformance.rs`
-- Optional test/conformance-only loopback crate: `crates/agents-hub-loopback/` (never a production dependency of core/native/ACP/NSHM)
+- Optional test/conformance-only loopback crate: `crates/agents-hub-loopback/` (never a production dependency of `agents-hub` or `agents-hub-nshm`)
 - Raw matrix/evidence: `.mstar/iterations/<iteration>/evidence/`; reusable lessons: `.agents/knowledge/architecture-patterns/real-process-driver-verification.md`
 
 ## Change obligations
 
 - Any change to real report fields, `RealStatus` values, classification rules, cancellation bound or feature wiring updates this page and the conformance tests in the same change.
-- Changes to loopback dependency placement keep a proof that core/native/ACP/NSHM production graphs remain loopback-free.
+- Changes to loopback dependency placement keep a proof that `agents-hub` and `agents-hub-nshm` production graphs remain loopback-free.
 - Changes to timeout/reclaim/private-environment handling add a regression test covering the failure path, not only the happy path.

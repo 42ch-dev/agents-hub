@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use agents_hub_core::TurnFrame;
+use agents_hub::TurnFrame;
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropEnum, PropError, TsTypes};
 #[cfg(test)]
 use serde_json::json;
@@ -76,12 +76,13 @@ impl FrameView {
     pub(crate) fn budget_bytes(&self) -> usize {
         match self {
             Self::Text { delta, .. } | Self::Thought { delta, .. } => delta.len(),
-            Self::ToolCall { id, name, input, .. } => {
-                id.len().saturating_add(name.len()).saturating_add(value_bytes(input))
-            }
-            Self::ToolCallUpdate { id, output, .. } => {
-                id.len().saturating_add(output.len())
-            }
+            Self::ToolCall {
+                id, name, input, ..
+            } => id
+                .len()
+                .saturating_add(name.len())
+                .saturating_add(value_bytes(input)),
+            Self::ToolCallUpdate { id, output, .. } => id.len().saturating_add(output.len()),
             Self::Status { .. } => 8,
         }
     }
@@ -447,15 +448,11 @@ fn unsafe_text(value: &str) -> bool {
             return true;
         }
     }
-    if ["sk-", "ghp_", "github_pat_", "xoxb-", "AKIA"]
+    ["sk-", "ghp_", "github_pat_", "xoxb-", "AKIA"]
         .iter()
         .any(|prefix| credential_suffix(value, prefix))
         || contains_ignore_ascii_case(value, "pid=")
         || contains_ignore_ascii_case(value, "pid:")
-    {
-        return true;
-    }
-    false
 }
 
 fn credential_suffix(value: &str, prefix: &str) -> bool {
