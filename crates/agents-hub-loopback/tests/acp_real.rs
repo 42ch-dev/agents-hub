@@ -447,7 +447,6 @@ async fn run_peer_child(peer: &str) {
         Ok(Err(error)) => Some(format!("turn refused: {:?}", error.code)),
         Err(_) => Some("turn budget elapsed".to_owned()),
     };
-    let timed_out = matches!(outcome, Err(_));
     let close_result = session.close().await;
     let requests = server.requests().get().len();
     if let Some(detail) = detail {
@@ -462,15 +461,11 @@ async fn run_peer_child(peer: &str) {
             }
         };
         server.shutdown().await;
-        if requests == 0 && !timed_out {
-            emit(json!({
-                "peer": peer, "version": version, "status": "UNSUPPORTED_RUNTIME",
-                "reason": detail, "requests": requests, "turn": "not_run",
-                "cancel": "not_run", "reclaim": "clean"
-            }));
-            return;
-        }
-        panic!("ACP peer {peer} failed after loopback requests/cleanup: {detail}; proof={proof:?}");
+        // Only AcpDriver::open_session refusals (positive pre-turn prerequisite
+        // evidence) classify as UNSUPPORTED_RUNTIME; any opened session whose
+        // turn stops unexpectedly, refuses, or times out fails after its clean
+        // close/reclaim proof is verified above.
+        panic!("ACP peer {peer} failed after {requests} loopback requests: {detail}; proof={proof:?}");
     }
     let proof = match close_result {
         Ok(proof) => {
