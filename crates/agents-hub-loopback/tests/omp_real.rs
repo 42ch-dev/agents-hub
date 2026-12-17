@@ -7,7 +7,7 @@
 //! real omp cannot produce under the sealed launch) while keeping the driver's
 //! own sealed argv logged and unchanged at the transport boundary.
 
-#![cfg(all(feature = "real-binaries", unix))]
+#![cfg(all(feature = "real-binaries", target_os = "macos"))]
 
 use std::ffi::OsString;
 use std::fs;
@@ -338,7 +338,8 @@ fn assert_clean(proof: &ReclaimProof) {
 
 fn assert_sealed_launch(log: &Path) {
     let entries = invocations(log);
-    let invocation = entries.last().expect("wrapper invocation");
+    assert_eq!(entries.len(), 1, "wrapper log is stale or missing: {entries:?}");
+    let invocation = &entries[0];
     let args: Vec<String> = invocation["argv"]
         .as_array()
         .expect("argv array")
@@ -378,14 +379,27 @@ fn assert_sealed_launch(log: &Path) {
     assert_eq!(args, expected);
     assert!(!args.iter().any(|arg| arg.contains("--api-key")));
     let env = invocation["env"].as_object().expect("env object");
-    for key in env.keys() {
-        let upper = key.to_ascii_uppercase();
-        assert!(
-            !upper.contains("KEY") && !upper.contains("TOKEN") && !upper.contains("SECRET")
-                && !upper.contains("PROXY") && !upper.contains("SSH"),
-            "wrapper received credential-shaped environment key: {key}"
-        );
-    }
+    // /bin/sh and macOS python/sandbox add a small fixed set of platform vars;
+    // everything else must be exactly the production driver allowlist.
+    let platform: std::collections::BTreeSet<&str> = [
+        "PWD",
+        "SHLVL",
+        "_",
+        "CPATH",
+        "LIBRARY_PATH",
+        "MANPATH",
+        "SDKROOT",
+    ]
+    .into_iter()
+    .collect();
+    let actual: std::collections::BTreeSet<&str> = env
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !platform.contains(key) && !key.starts_with("__CF_"))
+        .collect();
+    let expected_env: std::collections::BTreeSet<&str> =
+        ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL"].into_iter().collect();
+    assert_eq!(actual, expected_env, "wrapper env allowlist drift");
     let logged_home = env
         .get("HOME")
         .and_then(Value::as_str)
@@ -406,7 +420,8 @@ async fn run_case(
     case: &str,
     expected: Refusal,
 ) {
-    let (executable, log) = wrapper(scratch, real_omp).expect("omp wrapper");
+    let case_root = private_dir(&scratch.join(format!("{label}-{case}"))).expect("case root");
+    let (executable, log) = wrapper(&case_root, real_omp).expect("omp wrapper");
     let registry = RuntimeRegistry::new();
     let runtime = registry.issue(
         VerifiedRuntime::verify(
@@ -421,7 +436,7 @@ async fn run_case(
         .expect("verified omp wrapper"),
     );
     let driver = OmpRpcDriver::new();
-    let cwd = private_dir(&scratch.join(format!("{label}-{case}-work"))).expect("case cwd");
+    let cwd = private_dir(&case_root.join("work")).expect("case cwd");
     let session = driver
         .open(
             &runtime,
@@ -434,7 +449,7 @@ async fn run_case(
         .await
         .expect("open omp session");
     let base_url = if case == "model-unreadable" {
-        "https://:443".to_owned()
+        "http://127.0.0.1:99999/v1".to_owned()
     } else {
         format!("{}/__omp_case__/{case}", server.base_url())
     };
@@ -500,7 +515,8 @@ async fn run_case(
 }
 
 async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) {
-    let (executable, log) = wrapper(scratch, real_omp).expect("omp wrapper");
+    let positive_root = private_dir(&scratch.join("positive")).expect("positive root");
+    let (executable, log) = wrapper(&positive_root, real_omp).expect("omp wrapper");
     let registry = RuntimeRegistry::new();
     let runtime = registry.issue(
         VerifiedRuntime::verify(
@@ -515,7 +531,7 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
         .expect("verified omp wrapper"),
     );
     let driver = OmpRpcDriver::new();
-    let cwd = private_dir(&scratch.join("positive-work")).expect("positive cwd");
+    let cwd = private_dir(&positive_root.join("work")).expect("positive cwd");
     let session = driver
         .open(
             &runtime,
@@ -586,9 +602,10 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
         .iter()
         .filter(|request| request.path == "/v1/chat/completions")
         .collect();
-    assert!(
-        !chat_requests.is_empty(),
-        "loopback chat completions request missing: {requests:?}"
+    assert_eq!(
+        chat_requests.len(),
+        1,
+        "positive turn must make exactly one chat completions request: {requests:?}"
     );
     assert!(
         requests.iter().all(|request| !request.path.contains("__omp_case__")),
@@ -705,16 +722,7 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
         run_omp_child().await;
         return;
     }
-    if !cfg!(target_os = "macos") {
-        eprintln!(
-            "UNVERIFIED_ISOLATION: omp loopback matrix requires macOS sandbox-exec network confinement"
-        );
-        return;
-    }
-    let Some(omp) = find_program("omp") else {
-        eprintln!("SKIPPED_NO_RUNTIME: omp is absent");
-        return;
-    };
+    let omp = find_program("omp").expect("SKIPPED_NO_RUNTIME: omp is absent");
     let home = PrivateHome::new("omp-child").expect("private omp home");
     let version = timeout(
         Duration::from_secs(10),
@@ -784,5 +792,189 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
     println!(
         "REAL_OMP_LOOPBACK version={version} positive=pass refusals=8 refusalPromptWrites=0 refusalFrames=0"
     );
+}
+
+const LAUNCHER_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
+    let real_omp = find_program("omp").expect("SKIPPED_NO_RUNTIME: omp is absent");
+    let nsh = find_program("nsh").expect("SKIPPED_NO_RUNTIME: nsh is absent");
+    let host_home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .expect("host HOME for build toolchain hints");
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("examples/mind-viewer-pure-reasoning");
+    let root = TempDir::new().expect("mind-viewer private root");
+    set_mode(root.path(), true).expect("root mode");
+    let home = private_dir(&root.path().join("home")).expect("home");
+    let tmp = private_dir(&root.path().join("tmp")).expect("tmp");
+    let config = private_dir(&root.path().join("config")).expect("config");
+    let data = private_dir(&root.path().join("data")).expect("data");
+    let cache = private_dir(&root.path().join("cache")).expect("cache");
+    let bin = private_dir(&home.join("bin")).expect("bin");
+    let (_wrapper_script, wrapper_log) = wrapper(&home, &real_omp).expect("mind-viewer wrapper");
+    let installed_wrapper = bin.join("omp");
+    // Host discovery follows shebang interpreters, so NSHM's PATH enrichment
+    // requires a real executable here rather than a shell script wrapper.
+    fs::copy(env!("CARGO_BIN_EXE_omp-loopback-wrapper"), &installed_wrapper)
+        .expect("install wrapper binary");
+    fs::set_permissions(&installed_wrapper, fs::Permissions::from_mode(0o755))
+        .expect("wrapper binary mode");
+
+    let server = LoopbackServer::bind().await.expect("bind loopback server");
+    let host_path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+    let mut env: Vec<(&str, OsString)> = vec![
+        ("HOME", home.into_os_string()),
+        ("TMPDIR", tmp.into_os_string()),
+        ("XDG_CONFIG_HOME", config.into_os_string()),
+        ("XDG_DATA_HOME", data.into_os_string()),
+        ("XDG_CACHE_HOME", cache.into_os_string()),
+        ("USER", OsString::from("loopback")),
+        ("LANG", OsString::from("C")),
+        ("LC_ALL", OsString::from("C")),
+        ("LC_CTYPE", OsString::from("C")),
+        ("TERM", OsString::from("dumb")),
+        ("SHELL", OsString::from("/bin/sh")),
+        ("PATH", host_path),
+        (
+            "AGENTS_HUB_LOOPBACK_BASE_URL",
+            OsString::from(server.base_url()),
+        ),
+        ("AGENTS_HUB_LOOPBACK_MODEL", OsString::from("loopback-model")),
+        ("CARGO_NET_OFFLINE", OsString::from("true")),
+    ];
+    for (key, subdir) in [
+        ("CARGO_HOME", ".cargo"),
+        ("RUSTUP_HOME", ".rustup"),
+        ("NSH_HOME", ".nsh"),
+    ] {
+        let hint = std::env::var_os(key)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| host_home.join(subdir));
+        if hint.is_dir() {
+            env.push((key, hint.into_os_string()));
+        }
+    }
+    let allowed = [
+        "HOME",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "SHELL",
+        "PATH",
+        "AGENTS_HUB_LOOPBACK_BASE_URL",
+        "AGENTS_HUB_LOOPBACK_MODEL",
+        "CARGO_NET_OFFLINE",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "NSH_HOME",
+    ];
+    for (key, _) in &env {
+        assert!(allowed.contains(key), "launcher env not allowlisted: {key}");
+    }
+    // The omp wrapper applies the loopback-only sandbox profile once; nesting
+    // a second sandbox-exec around nsh would make sandbox_apply fail.
+    let mut command = Command::new(&nsh);
+    command.args(["test", "--release"]);
+    command.current_dir(&example);
+    command.env_clear();
+    for (key, value) in &env {
+        command.env(key, value);
+    }
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped());
+    command.stderr(Stdio::piped());
+    let output = timeout(LAUNCHER_TIMEOUT, command.output())
+        .await
+        .unwrap_or_else(|_| panic!("mind-viewer launcher exceeded {LAUNCHER_TIMEOUT:?}"))
+        .expect("run mind-viewer nsh test");
+    let output_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.success(),
+        "mind-viewer nsh test failed: status={:?} output={} wrapper={}",
+        output.status,
+        output_text.chars().take(2000).collect::<String>(),
+        {
+            let wrapper_text = fs::read_to_string(&wrapper_log).unwrap_or_default();
+            format!(
+                "installed={} mode={:?} log={}",
+                installed_wrapper.is_file(),
+                fs::metadata(&installed_wrapper).map(|meta| format!("{:o}", meta.permissions().mode())),
+                wrapper_text.chars().take(1200).collect::<String>()
+            )
+        }
+    );
+    assert!(
+        !output_text.contains("SKIPPED_NO_LOOPBACK_HOOK") && !output_text.contains("SKIPPED_NO_RUNTIME"),
+        "mind-viewer launcher did not execute the real loopback branch: {output_text}"
+    );
+    assert!(
+        output_text.contains("OMP_LOOPBACK_POSITIVE promptWrites=1"),
+        "mind-viewer positive marker missing: {output_text}"
+    );
+    for (case, code) in [
+        ("state-missing", "PRELUDE_STATE_MISSING"),
+        ("system-prompt", "SEAL_SYSTEM_PROMPT_NOT_EMPTY"),
+        ("tools", "SEAL_TOOLS_NOT_EMPTY"),
+        ("history", "SEAL_HISTORY_NOT_EMPTY"),
+        ("model-unreadable", "PRELUDE_MODEL_UNREADABLE"),
+        ("model-list-not-pinned", "PRELUDE_MODEL_LIST_NOT_PINNED"),
+        ("destination-changed", "DESTINATION_CHANGED"),
+        ("upstream-changed", "UPSTREAM_CHANGED"),
+    ] {
+        let marker = format!("OMP_LOOPBACK_REFUSAL case={case} code={code} promptWrites=0");
+        assert!(output_text.contains(&marker), "mind-viewer refusal marker missing {marker}: {output_text}");
+    }
+    assert!(
+        output_text.contains("OMP_LOOPBACK_MATRIX positive=pass refusals=8 refusalPromptWrites=0 refusalFrames=0"),
+        "mind-viewer matrix marker missing: {output_text}"
+    );
+    assert_eq!(
+        output_text.lines().filter(|line| line.starts_with("OMP_LOOPBACK_REFUSAL ")).count(),
+        8,
+        "mind-viewer refusal marker count: {output_text}"
+    );
+    let requests = server.requests().get().to_vec();
+    let positive_chat = requests
+        .iter()
+        .filter(|request| request.path == "/v1/chat/completions")
+        .count();
+    assert_eq!(
+        positive_chat, 1,
+        "mind-viewer positive turn chat completion count: {requests:?}"
+    );
+    assert!(
+        requests.iter().all(|request| {
+            !(request.path.contains("__omp_case__") && request.path.ends_with("/chat/completions"))
+        }),
+        "mind-viewer refusal turn reached loopback chat completions: {requests:?}"
+    );
+    let wrapper_entries = invocations(&wrapper_log);
+    assert!(
+        wrapper_entries.len() >= 9,
+        "mind-viewer wrapper invocations missing: {}",
+        wrapper_entries.len()
+    );
+    for line in output_text.lines().filter(|line| line.starts_with("OMP_LOOPBACK_") || line.starts_with("✓ ") || line.starts_with("✓ pure")) {
+        println!("{line}");
+    }
+    println!(
+        "REAL_OMP_MIND_VIEWER_LOOPBACK positive=pass refusals=8 requests={} wrapperInvocations={}",
+        requests.len(),
+        wrapper_entries.len()
+    );
+    server.shutdown().await;
 }
 

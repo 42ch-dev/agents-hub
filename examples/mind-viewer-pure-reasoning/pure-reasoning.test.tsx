@@ -147,7 +147,7 @@ test("installed omp RPC runs loopback positive turn and full refusal matrix", as
         const { session } = real;
         const frames: FrameView[] = [];
         let refusal = null;
-        const consent = caseName === "model-unreadable" ? { ...baseConsent, baseUrl: "https://:443" } : loopbackConsent(caseName);
+        const consent = caseName === "model-unreadable" ? { ...baseConsent, baseUrl: "http://127.0.0.1:99999/v1" } : loopbackConsent(caseName);
         try {
           await turnPureReasoning(session, '{"ok":true}', (frame) => {
             frames.push(frame);
