@@ -21,8 +21,8 @@ use agents_hub::supervise::{
     Supervisor, TreeExit,
 };
 use agents_hub::{
-    DenyAll, FrameSink, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
-    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    FrameSink, PermissionMode, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -381,7 +381,7 @@ async fn open_session(
             &handle,
             &registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: home.root.clone(),
             },
         ),

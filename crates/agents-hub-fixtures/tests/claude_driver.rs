@@ -13,7 +13,7 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
 use agents_hub::{
-    Capabilities, DenyAll, Destination, Driver, DriverId, FrameSink, PureReasoning, Refusal,
+    Capabilities, Destination, Driver, DriverId, FrameSink, PermissionMode, PureReasoning, Refusal,
     Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport,
     TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
@@ -121,7 +121,7 @@ impl Fixture {
                 runtime,
                 registry,
                 SessionOptions {
-                    policy: DenyAll::policy(),
+                    permission_mode: PermissionMode::DenyAll,
                     cwd: dir.clone(),
                 },
             )
@@ -501,7 +501,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
                 &missing_handle,
                 &registry,
                 SessionOptions {
-                    policy: DenyAll::policy(),
+                    permission_mode: PermissionMode::DenyAll,
                     cwd: fixture.home.clone(),
                 },
             )
@@ -522,7 +522,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
                 &runtime,
                 &registry,
                 SessionOptions {
-                    policy: DenyAll::policy(),
+                    permission_mode: PermissionMode::DenyAll,
                     cwd: fixture.home.clone(),
                 },
             )

@@ -23,8 +23,9 @@ use agents_hub::supervise::{
     Supervisor, TreeExit,
 };
 use agents_hub::{
-    DenyAll, Destination, Driver, FrameSink, PureReasoning, Refusal, Refused, RuntimeRegistry,
-    SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    Destination, Driver, FrameSink, PermissionMode, PureReasoning, Refusal, Refused,
+    RuntimeRegistry, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
+    VerifiedRuntime,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession};
 use agents_hub_loopback::LoopbackServer;
@@ -446,7 +447,7 @@ async fn run_case(
             &runtime,
             &registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: cwd.clone(),
             },
         )
@@ -548,7 +549,7 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
             &runtime,
             &registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: cwd.clone(),
             },
         )

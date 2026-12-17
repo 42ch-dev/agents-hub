@@ -12,9 +12,9 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::Supervisor;
 use agents_hub::{
-    Capabilities, CatalogSource, DenyAll, Driver, DriverId, FrameSink, ModelInfo,
-    PermissionDecision, PermissionRequest, ProviderInfo, Refusal, Refused, RuntimeRegistry,
-    Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, readonly_reason,
+    Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelInfo, PermissionMode,
+    ProviderInfo, Refusal, Refused, RuntimeRegistry, Session, SessionOptions, StopReason,
+    Transport, TurnFrame, TurnRequest, readonly_reason,
 };
 use tempfile::TempDir;
 
@@ -96,14 +96,14 @@ impl Fixture {
         &self,
         registry: &RuntimeRegistry,
         runtime: &agents_hub::RuntimeHandle,
-        policy: Option<agents_hub::PermissionPolicy>,
+        mode: Option<PermissionMode>,
     ) -> Box<dyn Session> {
         CodexDriver
             .open(
                 runtime,
                 registry,
                 SessionOptions {
-                    policy: policy.unwrap_or_else(DenyAll::policy),
+                    permission_mode: mode.unwrap_or(PermissionMode::DenyAll),
                     cwd: self.home.clone(),
                 },
             )
@@ -242,7 +242,7 @@ async fn open_handshake(fixture: &Fixture) -> Result<Box<dyn Session>, Refused> 
             &runtime,
             &registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: fixture.home.clone(),
             },
         )
@@ -716,21 +716,17 @@ async fn echo_streams_text_thoughts_tools_and_usage() {
 }
 
 #[tokio::test]
-async fn permission_policy_controls_approval_answer() {
+async fn permission_mode_controls_approval_answer() {
     let _lock = lock_env();
-    for (decision, expected) in [
-        (PermissionDecision::AllowOnce, "approved"),
-        (PermissionDecision::Deny, "declined"),
+    for (mode, expected) in [
+        (PermissionMode::AllowAll, "approved"),
+        (PermissionMode::DenyAll, "declined"),
     ] {
         let fixture = Fixture::new("permission");
         let _env = FixtureEnv::set(&fixture, "permission");
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
-        let policy = Arc::new(move |request: PermissionRequest| {
-            assert_eq!(request.tool, "commandExecution");
-            agents_hub::PermissionPolicyCall::resolved(decision)
-        });
-        let session = fixture.open(&registry, &runtime, Some(policy)).await;
+        let session = fixture.open(&registry, &runtime, Some(mode)).await;
         let recorder = Recorder::default();
         session
             .turn(

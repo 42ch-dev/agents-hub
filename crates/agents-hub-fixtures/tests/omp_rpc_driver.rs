@@ -15,7 +15,7 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, CatalogSource, DenyAll, Destination, Driver, DriverId, FrameSink, ModelInfo,
+    Capabilities, CatalogSource, Destination, Driver, DriverId, FrameSink, ModelInfo, PermissionMode,
     ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
     SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
 };
@@ -151,7 +151,7 @@ impl Fixture {
                 runtime,
                 registry,
                 SessionOptions {
-                    policy: DenyAll::policy(),
+                    permission_mode: PermissionMode::DenyAll,
                     cwd: dir.clone(),
                 },
             )
@@ -1236,7 +1236,7 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
             &runtime,
             &registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: caller.clone(),
             },
         )
@@ -1247,7 +1247,7 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
             &runtime,
             &registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: caller.clone(),
             },
         )
@@ -1335,7 +1335,7 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
             &runtime,
             &registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: failing.clone(),
             },
         )

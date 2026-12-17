@@ -1,13 +1,11 @@
 //! Opaque session streaming, cancellation and frame delivery for Native Shell.
 
-#[cfg(feature = "fixture")]
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::{
-    Destination, FrameSink, PermissionDecision, PermissionRequest, PureReasoning, Refusal,
-    Refused, Session as DriverSession, TurnFrame, TurnRequest,
+    Destination, FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession, TurnFrame,
+    TurnRequest,
 };
 use nsh_core::element::{Callback, Instance, JsError, class};
 #[cfg(feature = "fixture")]
@@ -20,8 +18,6 @@ use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_T
 use crate::latency;
 #[cfg(feature = "fixture")]
 use crate::latency::LatencyTurnView;
-#[cfg(feature = "fixture")]
-use crate::views::{PermissionDecisionView, PermissionRequestView};
 use crate::views::{ReclaimProofView, TurnOutcomeView, TurnRequestView, refusal_to_js_error};
 struct CancelState {
     handle: tokio::task::JoinHandle<Result<(), Refused>>,
@@ -44,14 +40,7 @@ pub struct Session {
     cancel: Arc<AsyncMutex<Option<CancelState>>>,
     late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
     #[cfg(feature = "fixture")]
-    scripted: Option<Rc<ScriptedTurn>>,
-    #[cfg(feature = "fixture")]
     latency: Arc<latency::LatencyState>,
-}
-
-#[cfg(feature = "fixture")]
-struct ScriptedTurn {
-    policy: Option<Callback<PermissionRequestView, PermissionDecisionView>>,
 }
 
 /// Fixture-only counts of flushed RPC writes and their prompt subset.
@@ -71,23 +60,6 @@ impl Session {
             session: Arc::from(session),
             cancel: Arc::new(AsyncMutex::new(None)),
             late_cancel_error: Arc::new(AsyncMutex::new(None)),
-            #[cfg(feature = "fixture")]
-            scripted: None,
-            #[cfg(feature = "fixture")]
-            latency: Arc::new(latency::LatencyState::default()),
-        }
-    }
-
-    #[cfg(feature = "fixture")]
-    pub(crate) fn scripted(
-        session: Box<dyn DriverSession>,
-        policy: Option<Callback<PermissionRequestView, PermissionDecisionView>>,
-    ) -> Self {
-        Self {
-            session: Arc::from(session),
-            cancel: Arc::new(AsyncMutex::new(None)),
-            late_cancel_error: Arc::new(AsyncMutex::new(None)),
-            scripted: Some(Rc::new(ScriptedTurn { policy })),
             #[cfg(feature = "fixture")]
             latency: Arc::new(latency::LatencyState::default()),
         }
@@ -164,14 +136,6 @@ impl Session {
         }
         let session = this.with(|value| value.session.clone());
         let request = Self::prepare_turn(&session, request).await?;
-        #[cfg(feature = "fixture")]
-        let mut permissions = this
-            .with(|value| value.scripted.clone())
-            .filter(|_| matches!(request, TurnRequest::Agentic { .. }))
-            .map(|_| {
-                let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-                (sender, receiver)
-            });
         let (sender, mut receiver) = mpsc::unbounded_channel();
         #[cfg(feature = "fixture")]
         let sink = JsFrameSink {
@@ -180,7 +144,6 @@ impl Session {
             budget: Mutex::new(FrameBudget::default()),
             #[cfg(feature = "fixture")]
             latency: this.with(|value| value.latency.frame_state()),
-            permissions: permissions.as_ref().map(|(sender, _)| sender.clone()),
         };
         #[cfg(not(feature = "fixture"))]
         let sink = JsFrameSink {
@@ -209,38 +172,6 @@ impl Session {
                         this.with(|value| value.latency.post_enqueued());
                     }
                     return mapped;
-                }
-                permission = async {
-                    #[cfg(feature = "fixture")]
-                    match permissions.as_mut() {
-                        Some((_, receiver)) => receiver.recv().await,
-                        None => std::future::pending().await,
-                    }
-                    #[cfg(not(feature = "fixture"))]
-                    std::future::pending::<Option<(PermissionRequest, tokio::sync::oneshot::Sender<PermissionDecision>)>>().await
-                } => {
-                    let Some((request, answer)) = permission else { continue; };
-                    #[cfg(not(feature = "fixture"))]
-                    let _ = request;
-                    #[cfg(feature = "fixture")]
-                    let scripted = this.with(|value| value.scripted.as_ref().cloned());
-                    #[cfg(feature = "fixture")]
-                    let decision = if let Some(policy) = scripted.as_ref().and_then(|scripted| scripted.policy.as_ref()) {
-                        let decision = policy.call_async(PermissionRequestView {
-                            tool: request.tool,
-                            summary: request.summary,
-                        }).await.map_err(|message| refusal_to_js_error(Refused {
-                            code: Refusal::Internal,
-                            message,
-                            source: None,
-                        }))?;
-                        if decision.allow { PermissionDecision::AllowOnce } else { PermissionDecision::Deny }
-                    } else {
-                        PermissionDecision::Deny
-                    };
-                    #[cfg(not(feature = "fixture"))]
-                    let decision = PermissionDecision::Deny;
-                    let _ = answer.send(decision);
                 }
                 frame = receiver.recv() => {
                     let Some(frame) = frame else {
@@ -437,27 +368,6 @@ pub(crate) struct JsFrameSink {
     pub(crate) budget: Mutex<FrameBudget>,
     #[cfg(feature = "fixture")]
     pub(crate) latency: Option<Arc<latency::FrameMeasurement>>,
-    #[cfg(feature = "fixture")]
-    pub(crate) permissions: Option<
-        tokio::sync::mpsc::UnboundedSender<(
-            PermissionRequest,
-            tokio::sync::oneshot::Sender<PermissionDecision>,
-        )>,
-    >,
-}
-
-#[cfg(feature = "fixture")]
-impl JsFrameSink {
-    pub(crate) fn permission_sender(
-        &self,
-    ) -> Option<
-        &tokio::sync::mpsc::UnboundedSender<(
-            PermissionRequest,
-            tokio::sync::oneshot::Sender<PermissionDecision>,
-        )>,
-    > {
-        self.permissions.as_ref()
-    }
 }
 
 impl FrameSink for JsFrameSink {

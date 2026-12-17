@@ -19,7 +19,7 @@ use agents_hub::supervise::{
     AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode,
 };
-use agents_hub::{DenyAll, Refusal, SessionOptions, Transport};
+use agents_hub::{PermissionMode, Refusal, SessionOptions, Transport};
 #[cfg(feature = "tier2")]
 use agents_hub::{
     Destination, FrameSink, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry, Session,
@@ -401,7 +401,7 @@ async fn run_tier1_with_env(
             &runtime,
             &registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd,
             },
         )
@@ -1751,7 +1751,7 @@ async fn run_positive_phase(
             runtime,
             registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: cwd.to_path_buf(),
             },
         ),
@@ -1930,7 +1930,7 @@ async fn run_cancel_phase(
             runtime,
             registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: cwd.to_path_buf(),
             },
         ),

@@ -155,6 +155,37 @@ fn discovery_view_documents_opaque_buckets() {
 }
 
 #[test]
+fn contract_view_carries_static_permission_mode_without_callbacks() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<agents_hub_nshm::ContractView>();
+    assert_send_sync::<agents_hub_nshm::PermissionMode>();
+    let declarations = declarations().declarations;
+    assert!(declarations.contains("export type PermissionMode = \"denyAll\" | \"allowAll\";"));
+    assert!(declarations.contains("permissionMode?: PermissionMode | null;"));
+    for removed in ["PolicyCallback", "PermissionRequestView", "PermissionDecisionView"] {
+        assert!(!declarations.contains(removed));
+    }
+    let absent: agents_hub_nshm::ContractView =
+        nsh_core::element::from_json(&serde_json::json!({"profile": "agentic"}))
+            .expect("absent mode");
+    assert!(absent.permission_mode.is_none());
+    let allow: agents_hub_nshm::ContractView = nsh_core::element::from_json(
+        &serde_json::json!({"profile": "agentic", "permissionMode": "allowAll"}),
+    )
+    .expect("allow all");
+    assert_eq!(
+        allow.permission_mode,
+        Some(agents_hub_nshm::PermissionMode::AllowAll)
+    );
+    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
+        &serde_json::json!({"profile": "agentic", "permissionMode": "bogus"}),
+    )
+    .expect_err("unknown permission mode must fail");
+    assert!(error.0.contains("permissionMode"), "unexpected: {}", error.0);
+    assert!(error.0.contains("one of"), "unexpected: {}", error.0);
+}
+
+#[test]
 fn runtime_tokens_are_opaque_and_shape_checked() {
     for token in [
         "rt_00000000000000000000000000000000",

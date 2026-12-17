@@ -12,7 +12,7 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimClass, Supervisor, TreeExit};
 use agents_hub::{
-    Capabilities, DenyAll, Destination, Driver, DriverId, FrameSink, PureReasoning, Refusal,
+    Capabilities, Destination, Driver, DriverId, FrameSink, PermissionMode, PureReasoning, Refusal,
     Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason, Transport,
     TurnFrame, TurnRequest,
 };
@@ -121,7 +121,7 @@ impl Fixture {
                 runtime,
                 registry,
                 SessionOptions {
-                    policy: DenyAll::policy(),
+                    permission_mode: PermissionMode::DenyAll,
                     cwd: dir,
                 },
             )
@@ -883,7 +883,7 @@ async fn live_probe_tool(tool: &str) -> String {
                     &runtime,
                     &registry,
                     SessionOptions {
-                        policy: DenyAll::policy(),
+                        permission_mode: PermissionMode::DenyAll,
                         cwd: cwd.path().to_path_buf(),
                     },
                 )

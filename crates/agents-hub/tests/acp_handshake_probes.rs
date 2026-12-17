@@ -15,7 +15,7 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::Supervisor;
 use agents_hub::supervise::{Cleanup, TreeExit};
-use agents_hub::{DenyAll, Refusal, Refused, RuntimeRegistry, Session, SessionOptions};
+use agents_hub::{PermissionMode, Refusal, Refused, RuntimeRegistry, Session, SessionOptions};
 use tempfile::TempDir;
 
 static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
@@ -227,7 +227,7 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
                 let driver = AcpDriver::new();
                 let handshake_started = Instant::now();
                 let options = SessionOptions {
-                    policy: DenyAll::policy(),
+                    permission_mode: PermissionMode::DenyAll,
                     cwd: cwd.path().to_path_buf(),
                 };
                 match driver.open_session(&runtime, &registry, options).await {

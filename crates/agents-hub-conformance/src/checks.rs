@@ -13,8 +13,8 @@ use agents_hub::supervise::{
     ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub::{
-    AgenticSession, Capabilities, DenyAll, Destination, DriverId, FrameSink, McpServer,
-    McpTransport, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    AgenticSession, Capabilities, Destination, DriverId, FrameSink, McpServer, McpTransport,
+    PermissionMode, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
     SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use serde_json::json;
@@ -272,7 +272,7 @@ async fn open_fixture(
             &runtime,
             &registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: temp.path().to_path_buf(),
             },
         )
@@ -293,7 +293,7 @@ async fn open_scenario(
             &runtime,
             &registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: temp.path().to_path_buf(),
             },
         )
@@ -1743,7 +1743,7 @@ fn fixture_destination() -> Destination {
 }
 
 fn mcp_unsupported_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
-    let empty = AgenticSession::new(DenyAll::policy(), Vec::new()).map_err(|error| error.code)?;
+    let empty = AgenticSession::new(Vec::new()).map_err(|error| error.code)?;
     if !empty.mcp_servers().is_empty() {
         return Err(Refusal::ProtocolError);
     }
@@ -1754,7 +1754,7 @@ fn mcp_unsupported_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
             args: Vec::new(),
         },
     };
-    match AgenticSession::new(DenyAll::policy(), vec![stdio]) {
+    match AgenticSession::new(vec![stdio]) {
         Err(error) if error.code == Refusal::Unsupported => {}
         _ => return Err(Refusal::ProtocolError),
     }
@@ -1764,7 +1764,7 @@ fn mcp_unsupported_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
             url: "https://fixture.invalid/mcp".to_owned(),
         },
     };
-    match AgenticSession::new(DenyAll::policy(), vec![http]) {
+    match AgenticSession::new(vec![http]) {
         Err(error) if error.code == Refusal::Unsupported => {}
         _ => return Err(Refusal::ProtocolError),
     }

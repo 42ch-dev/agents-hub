@@ -1,10 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use agents_hub::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
+};
 use agents_hub::{
-    AgentsHub, Capabilities, DenyAll, Driver, DriverId, ModelCatalog, ProbeReport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, Transport,
-    same_transport,
+    AgentsHub, Attestation, Capabilities, Driver, DriverId, FrameSink, ModelCatalog, PermissionMode,
+    ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle,
+    SessionOptions, StopReason, Transport, TurnOutcome, TurnRequest, same_transport,
 };
 
 struct StubDriver {
@@ -390,7 +393,7 @@ async fn registered_runtime_delegates_to_its_driver() {
         hub.open_session(
             &handle,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: hub.cwd().to_path_buf(),
             },
         )
@@ -408,6 +411,150 @@ async fn registered_runtime_delegates_to_its_driver() {
             .code,
         Refusal::UnknownRuntime
     );
+}
+
+
+struct UnmanagedDriver {
+    transport: Transport,
+    declared: Capabilities,
+    opened: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Driver for UnmanagedDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Claude
+    }
+
+    fn transport(&self) -> Transport {
+        self.transport.clone()
+    }
+
+    fn declared(&self) -> Capabilities {
+        self.declared
+    }
+
+    async fn probe(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(UnmanagedSession))
+    }
+}
+
+struct UnmanagedSession;
+
+#[async_trait::async_trait]
+impl Session for UnmanagedSession {
+    fn id(&self) -> SessionHandle {
+        SessionHandle::mint()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn turn(
+        &self,
+        _request: TurnRequest,
+        _sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        Ok(TurnOutcome {
+            stop: StopReason::EndTurn,
+            usage: None,
+        })
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        Ok(())
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        Ok(ReclaimProof {
+            pgid: None,
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::Gone,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Skipped,
+        })
+    }
+}
+
+fn unmanaged_hub() -> (AgentsHub, RuntimeHandle, Arc<AtomicUsize>) {
+    let transport = Transport::NativeSdk {
+        sdk: Sdk::Claude,
+        args: Vec::new(),
+    };
+    let opened = Arc::new(AtomicUsize::new(0));
+    let driver = Arc::new(UnmanagedDriver {
+        transport: transport.clone(),
+        declared: Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: false,
+            ..Capabilities::default()
+        },
+        opened: Arc::clone(&opened),
+    });
+    let hub = AgentsHub::with_drivers(vec![driver], std::env::temp_dir());
+    let handle = issued_handle(&hub, transport.clone());
+    hub.register_runtime(&handle, transport);
+    (hub, handle, opened)
+}
+
+#[tokio::test]
+async fn allow_all_requires_permission_policy() {
+    let (hub, handle, opened) = unmanaged_hub();
+    let refused = hub
+        .open_session(
+            &handle,
+            SessionOptions {
+                permission_mode: PermissionMode::AllowAll,
+                cwd: hub.cwd().to_path_buf(),
+            },
+        )
+        .await
+        .err()
+        .expect("allow all needs a driver that routes permission requests");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn deny_all_opens_agentic_on_unmanaged_drivers() {
+    let (hub, handle, opened) = unmanaged_hub();
+    let session = hub
+        .open_session(
+            &handle,
+            SessionOptions {
+                permission_mode: PermissionMode::DenyAll,
+                cwd: hub.cwd().to_path_buf(),
+            },
+        )
+        .await
+        .expect("deny all opens on unmanaged drivers");
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    session.close().await.expect("close");
 }
 
 #[tokio::test]
@@ -434,7 +581,7 @@ async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
     hub.registry().invalidate(&handle);
     let before = calls.load(Ordering::SeqCst);
     let options = SessionOptions {
-        policy: DenyAll::policy(),
+        permission_mode: PermissionMode::DenyAll,
         cwd: hub.cwd().to_path_buf(),
     };
     assert_eq!(

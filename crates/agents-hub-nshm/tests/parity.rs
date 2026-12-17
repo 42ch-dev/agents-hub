@@ -808,6 +808,11 @@ const REFUSAL_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::Refusal, Internal, "INTERNAL"),
 ];
 
+const PERMISSION_MODE_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::PermissionMode, DenyAll, "denyAll"),
+    string_member!(agents_hub::PermissionMode, AllowAll, "allowAll"),
+];
+
 const PAIRS: &[Pair] = &[
     Pair::dto(
         "RuntimeHandle",
@@ -1134,6 +1139,7 @@ const PAIRS: &[Pair] = &[
             method_plain_field!(agents_hub::supervise::ReclaimProof, class, "class: string"),
         ],
     ),
+    Pair::string_union("PermissionMode", "PermissionMode", PERMISSION_MODE_MEMBERS),
     Pair::dto(
         "ContractView",
         "ContractView",
@@ -1141,8 +1147,8 @@ const PAIRS: &[Pair] = &[
             field!(agents_hub_nshm::ContractView, profile, "profile: string"),
             field!(
                 agents_hub_nshm::ContractView,
-                policy,
-                "policy?: (value: PermissionRequestView) => PermissionDecisionView | null"
+                permission_mode,
+                "permissionMode?: PermissionMode | null"
             ),
         ],
     ),
@@ -1163,27 +1169,6 @@ const PAIRS: &[Pair] = &[
                 "outputSchema?: unknown | null"
             ),
         ],
-    ),
-    Pair::dto(
-        "PermissionRequestView",
-        "PermissionRequestView",
-        &[
-            field!(agents_hub_nshm::PermissionRequestView, tool, "tool: string"),
-            field!(
-                agents_hub_nshm::PermissionRequestView,
-                summary,
-                "summary: string"
-            ),
-        ],
-    ),
-    Pair::dto(
-        "PermissionDecisionView",
-        "PermissionDecisionView",
-        &[field!(
-            agents_hub_nshm::PermissionDecisionView,
-            allow,
-            "allow: boolean"
-        )],
     ),
     Pair::method(
         "AgentsHub::discover",
@@ -1313,23 +1298,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("Sdk", "Rust-only native SDK identifier"),
     ("DriverId", "Rust-only driver identifier"),
     ("AgenticSession", "Rust-only resident session contract"),
-    ("DenyAll", "Rust-only default permission policy"),
-    (
-        "PermissionDecision",
-        "Rust-only driver permission decision enum",
-    ),
-    (
-        "PermissionPolicy",
-        "Rust-only caller permission policy alias",
-    ),
-    (
-        "PermissionPolicyCall",
-        "Rust-only posted permission decision handle",
-    ),
-    (
-        "PermissionRequest",
-        "Rust-only driver permission request record",
-    ),
     ("Usage", "Rust-only turn token usage"),
     ("Transport", "Rust-only driver transport recipe"),
     ("AcpDriver", "feature-gated ACP driver"),
@@ -1738,7 +1706,6 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::AgenticSession>();
     let _ = TypeId::of::<agents_hub::Attestation>();
     let _ = TypeId::of::<agents_hub::CatalogSource>();
-    let _ = TypeId::of::<agents_hub::DenyAll>();
     let _ = TypeId::of::<agents_hub::Destination>();
     let _ = TypeId::of::<agents_hub::DriverId>();
     let _ = TypeId::of::<agents_hub::McpServer>();
@@ -1746,9 +1713,7 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::ModelCatalog>();
     let _ = TypeId::of::<agents_hub::ModelInfo>();
     let _ = TypeId::of::<agents_hub::OneShotTask>();
-    let _ = TypeId::of::<agents_hub::PermissionDecision>();
-    let _ = TypeId::of::<agents_hub::PermissionPolicyCall>();
-    let _ = TypeId::of::<agents_hub::PermissionRequest>();
+    let _ = TypeId::of::<agents_hub::PermissionMode>();
     let _ = TypeId::of::<agents_hub::ProbeReport>();
     let _ = TypeId::of::<agents_hub::ProviderInfo>();
     let _ = TypeId::of::<agents_hub::PureReasoning>();
@@ -1780,7 +1745,6 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::supervise::AbortObservation>();
     let _ = TypeId::of::<agents_hub::supervise::LeaderExit>();
     let _ = TypeId::of::<agents_hub::supervise::ReclaimReason>();
-    let _ = std::any::type_name::<agents_hub::PermissionPolicy>();
     let _ = std::any::type_name::<dyn agents_hub::Driver>();
     let _ = std::any::type_name::<dyn agents_hub::Session>();
     let _ = std::any::type_name::<dyn agents_hub::FrameSink>();
@@ -1812,8 +1776,12 @@ fn rust_names_exist() {
     let _ = agents_hub::AgentsHub::open_session;
     let _ = std::any::type_name::<agents_hub_nshm::ContractView>();
     let _ = std::any::type_name::<agents_hub_nshm::TurnRequestView>();
-    let _ = std::any::type_name::<agents_hub_nshm::PermissionRequestView>();
-    let _ = std::any::type_name::<agents_hub_nshm::PermissionDecisionView>();
+    let _ = agents_hub_nshm::PermissionMode::DenyAll;
+    let _ = agents_hub_nshm::PermissionMode::AllowAll;
+    let _: fn(agents_hub_nshm::PermissionMode) -> agents_hub::PermissionMode =
+        agents_hub::PermissionMode::from;
+    let _: fn(agents_hub::PermissionMode) -> agents_hub_nshm::PermissionMode =
+        agents_hub_nshm::PermissionMode::from;
     #[cfg(feature = "acp")]
     {
         let _ = TypeId::of::<agents_hub::AcpDriver>();
@@ -2043,20 +2011,13 @@ fn rust_projection_sources_are_anchored() {
     // NSHM input views -> their generated declarations
     let _ = |view: &agents_hub_nshm::ContractView| {
         let _: &String = &view.profile;
-        let _ = &view.policy;
+        let _: &Option<agents_hub_nshm::PermissionMode> = &view.permission_mode;
     };
     let _ = |view: &agents_hub_nshm::TurnRequestView| {
         let _: &String = &view.profile;
         let _: &Option<agents_hub_nshm::DestinationView> = &view.consent;
         let _: &String = &view.prompt;
         let _: &Option<serde_json::Value> = &view.output_schema;
-    };
-    let _ = |view: &agents_hub_nshm::PermissionRequestView| {
-        let _: &String = &view.tool;
-        let _: &String = &view.summary;
-    };
-    let _ = |view: &agents_hub_nshm::PermissionDecisionView| {
-        let _: bool = view.allow;
     };
     let _ = |view: &agents_hub_nshm::OpenOptions| {
         let _: &Option<String> = &view.cwd;

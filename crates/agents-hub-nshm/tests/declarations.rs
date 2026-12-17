@@ -72,9 +72,19 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "missing capability field:\n{dts}"
     );
     assert!(
-        dts.contains("policy?: (value: PermissionRequestView) => PermissionDecisionView | null;"),
-        "missing input-only permission callback declaration:\n{dts}"
+        dts.contains("export type PermissionMode = \"denyAll\" | \"allowAll\";"),
+        "missing PermissionMode union declaration:\n{dts}"
     );
+    assert!(
+        dts.contains("permissionMode?: PermissionMode | null;"),
+        "missing ContractView permission mode field:\n{dts}"
+    );
+    for removed in ["PolicyCallback", "PermissionRequestView", "PermissionDecisionView"] {
+        assert!(
+            !dts.contains(removed),
+            "removed permission callback type {removed} remains:\n{dts}"
+        );
+    }
     assert!(
         dts.contains("adaptations: (AdaptationView)[]"),
         "missing discovery adaptation declaration:\n{dts}"

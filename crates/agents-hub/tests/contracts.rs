@@ -4,11 +4,10 @@ use std::error::Error;
 use std::time::Duration;
 
 use agents_hub::{
-    AgenticSession, Attestation, Capabilities, CatalogSource, DenyAll, Destination, DriverId,
-    McpServer, McpTransport, ModelCatalog, ModelInfo, OneShotTask, PermissionDecision,
-    PermissionRequest, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Sdk, SessionBounds, SessionHandle, SessionSeal, Transport, TurnFrame,
-    TurnHandle, readonly_reason,
+    AgenticSession, Attestation, Capabilities, CatalogSource, Destination, DriverId, McpServer,
+    McpTransport, ModelCatalog, ModelInfo, OneShotTask, PermissionMode, ProviderInfo, PureReasoning,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionBounds, SessionHandle,
+    SessionSeal, Transport, TurnFrame, TurnHandle, readonly_reason,
 };
 use serde_json::json;
 
@@ -521,18 +520,16 @@ fn pure_reasoning_validates_consent_and_single_object_prompt() {
     );
 }
 
-#[tokio::test]
-async fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
-    let policy = DenyAll::policy();
-    let request = PermissionRequest {
-        tool: "fixture".to_owned(),
-        summary: "fixture request".to_owned(),
-    };
-    assert_eq!(
-        policy(request.clone()).wait().await,
-        PermissionDecision::Deny
-    );
-    let session = AgenticSession::new(policy.clone(), Vec::new()).expect("empty MCP list");
+#[test]
+fn permission_mode_defaults_to_deny_all() {
+    let mode = PermissionMode::default();
+    assert_eq!(mode, PermissionMode::DenyAll);
+    assert_ne!(mode, PermissionMode::AllowAll);
+}
+
+#[test]
+fn agentic_session_requires_streaming_and_cancel_only() {
+    let session = AgenticSession::new(Vec::new()).expect("empty MCP list");
     assert_eq!(
         *session.bounds(),
         SessionBounds {
@@ -543,15 +540,10 @@ async fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
     );
     assert!(session.mcp_servers().is_empty());
     assert_eq!(
-        session.policy()(request).wait().await,
-        PermissionDecision::Deny
-    );
-    assert_eq!(
         AgenticSession::required_capabilities(),
         Capabilities {
             streaming: true,
             cancel: true,
-            permission_policy: true,
             ..Capabilities::default()
         }
     );
@@ -563,7 +555,7 @@ async fn agentic_session_refuses_mcp_and_defaults_to_deny_all() {
         },
     };
     assert_eq!(
-        AgenticSession::new(policy, vec![server]).unwrap_err().code,
+        AgenticSession::new(vec![server]).unwrap_err().code,
         Refusal::Unsupported,
     );
 }
@@ -575,7 +567,7 @@ fn agentic_session_bounds_are_configurable() {
         idle: Duration::from_secs(15),
         working_set: 2,
     };
-    let session = AgenticSession::new(DenyAll::policy(), Vec::new())
+    let session = AgenticSession::new(Vec::new())
         .expect("empty MCP list")
         .with_bounds(bounds);
     assert_eq!(*session.bounds(), bounds);

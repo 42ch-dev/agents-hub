@@ -11,9 +11,9 @@ use crate::supervise::{
 };
 #[cfg(feature = "codex")]
 use crate::{
-    Attestation, Capabilities, CatalogSource, DenyAll, Driver, DriverId, FrameSink, ModelCatalog,
-    ModelInfo, OneShotTask, PermissionPolicy, ProbeReport, ProviderInfo, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
+    Attestation, Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelCatalog, ModelInfo,
+    OneShotTask, PermissionMode, ProbeReport, ProviderInfo, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
     TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
@@ -77,7 +77,13 @@ impl Driver for CodexDriver {
         registry: &RuntimeRegistry,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
-        let connected = spawn_connected(runtime, registry, &std::env::temp_dir(), None).await?;
+        let connected = spawn_connected(
+            runtime,
+            registry,
+            &std::env::temp_dir(),
+            PermissionMode::DenyAll,
+        )
+        .await?;
         let proof = connected.reclaim(ReclaimReason::Shutdown).await;
         ensure_reclaimed(proof)?;
         Ok(ProbeReport {
@@ -103,12 +109,12 @@ impl Driver for CodexDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let connected =
-            spawn_connected(runtime, registry, &options.cwd, Some(options.policy)).await?;
+            spawn_connected(runtime, registry, &options.cwd, options.permission_mode).await?;
         Ok(Box::new(CodexSession {
             client: AsyncMutex::new(connected.client),
             thread_id: connected.thread_id,
             tree: AsyncMutex::new(Some(connected.tree)),
-            policy: connected.policy,
+            mode: connected.mode,
             handle: SessionHandle::mint(),
             capabilities: self.declared(),
             closed: AtomicBool::new(false),
@@ -129,7 +135,7 @@ pub struct Connected {
     client: AsyncClient,
     thread_id: String,
     tree: TreeGuard,
-    policy: PermissionPolicy,
+    mode: PermissionMode,
 }
 
 impl Connected {
@@ -197,12 +203,11 @@ pub(crate) async fn spawn_connected(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     cwd: &Path,
-    policy: Option<PermissionPolicy>,
+    mode: PermissionMode,
 ) -> Result<Connected, Refused> {
     let reclaim_file = fixture_reclaim_file(None);
     let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None).await?;
 
-    let policy = policy.unwrap_or_else(DenyAll::policy);
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
         tokio::time::timeout(
             HANDSHAKE_REQUEST_BUDGET,
@@ -258,7 +263,7 @@ pub(crate) async fn spawn_connected(
             client: client.into_inner(),
             thread_id,
             tree,
-            policy,
+            mode,
         }),
         Ok(Err(error)) => {
             Err(
@@ -698,7 +703,7 @@ pub struct CodexSession {
     client: AsyncMutex<AsyncClient>,
     thread_id: String,
     tree: AsyncMutex<Option<TreeGuard>>,
-    policy: PermissionPolicy,
+    mode: PermissionMode,
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
@@ -782,7 +787,7 @@ impl Session for CodexSession {
                 Close,
             }
             let phase = tokio::select! {
-                result = stream_turn(&mut client, &self.policy, sink) => Phase::Done(result),
+                result = stream_turn(&mut client, self.mode, sink) => Phase::Done(result),
                 () = self.close_notify.notified() => Phase::Close,
                 () = async {
                     loop {
@@ -809,7 +814,7 @@ impl Session for CodexSession {
                                 })
                                 .await
                                 .map_err(sdk_error)?;
-                            stream_turn(&mut client, &self.policy, sink).await
+                            stream_turn(&mut client, self.mode, sink).await
                         };
                         tokio::select! {
                             result = tokio::time::timeout(CANCEL_DRAIN_BUDGET, interrupt) => {
@@ -915,7 +920,7 @@ fn cancelled_outcome() -> TurnOutcome {
 
 async fn stream_turn(
     client: &mut AsyncClient,
-    policy: &PermissionPolicy,
+    mode: PermissionMode,
     sink: &dyn FrameSink,
 ) -> Result<TurnOutcome, Refused> {
     let mut usage = None;
@@ -925,7 +930,7 @@ async fn stream_turn(
         };
         match message {
             ServerMessage::Request { id, request } => {
-                respond_request(client, id, request, policy).await?
+                respond_request(client, id, request, mode).await?
             }
             ServerMessage::Notification(notification) => {
                 if let Notification::ThreadTokenUsageUpdated(update) = &notification {

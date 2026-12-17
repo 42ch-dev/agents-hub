@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use agents_hub::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
 use agents_hub::{
-    DenyAll, FrameSink, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions,
-    StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    FrameSink, PermissionMode, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use agents_hub::{DshApi, DshDriver, DshModelConfig};
 use agents_hub_loopback::{
@@ -257,7 +257,7 @@ async fn runtime_open(
             &runtime.handle,
             &runtime.registry,
             SessionOptions {
-                policy: DenyAll::policy(),
+                permission_mode: PermissionMode::DenyAll,
                 cwd: dir.clone(),
             },
         )

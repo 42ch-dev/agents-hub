@@ -9,7 +9,10 @@ use crate::handles::{RuntimeHandle, RuntimeRegistry};
 use crate::manifest::Manifest;
 use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
-use crate::{Capabilities, Driver, ModelCatalog, ProbeReport, Session, SessionOptions, Transport};
+use crate::{
+    Capabilities, Driver, ModelCatalog, PermissionMode, ProbeReport, Session, SessionOptions,
+    Transport,
+};
 
 /// One hub over a runtime registry, a verified-handle transport map and an ordered driver set.
 #[derive(Clone)]
@@ -204,7 +207,8 @@ impl AgentsHub {
     /// Opens a driver session for a registered runtime.
     ///
     /// # Errors
-    /// Returns the driver's deterministic refusal or `UNKNOWN_RUNTIME`.
+    /// Returns `UNSUPPORTED` when `AllowAll` needs a driver that routes permission requests,
+    /// `UNKNOWN_RUNTIME` for an unregistered token, or the driver's deterministic refusal.
     pub async fn open_session(
         &self,
         runtime: &RuntimeHandle,
@@ -212,6 +216,10 @@ impl AgentsHub {
     ) -> Result<Box<dyn Session>, Refused> {
         let transport = self.runtime_transport(runtime.as_str())?;
         let driver = self.driver(&transport)?;
+        if options.permission_mode == PermissionMode::AllowAll && !driver.declared().permission_policy
+        {
+            return Err(Refusal::Unsupported.into());
+        }
         driver.open(runtime, &self.registry, options).await
     }
 }
