@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub_core::manifest::Manifest;
-use agents_hub_core::supervise::{Cleanup, ReclaimClass, ReclaimReason, Supervisor, TreeExit};
+use agents_hub_core::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
+};
 use agents_hub_core::{
     Capabilities, DenyAll, Destination, Driver, DriverId, FrameSink, PureReasoning, Refusal,
     Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason, Transport,
@@ -36,6 +38,20 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::build(Some(env!("CARGO_BIN_EXE_omp-rpc-fixture")))
+    }
+
+    fn with_launcher(script: &str) -> Self {
+        let fixture = Self::build(None);
+        let executable = fixture.home.join("bin").join("omp");
+        fs::write(&executable, script).expect("launcher script");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("launcher executable mode");
+        fixture
+    }
+
+    fn build(binary: Option<&str>) -> Self {
         let root = tempfile::tempdir().expect("temporary fixture");
         let home = root.path().join("home");
         let bin = home.join("bin");
@@ -58,11 +74,13 @@ impl Fixture {
             "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
         )
         .expect("fish config");
-        let executable = bin.join("omp");
-        fs::copy(env!("CARGO_BIN_EXE_omp-rpc-fixture"), &executable).expect("copy fixture binary");
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
-            .expect("fixture executable mode");
+        if let Some(binary) = binary {
+            let executable = bin.join("omp");
+            fs::copy(binary, &executable).expect("copy fixture binary");
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+                .expect("fixture executable mode");
+        }
         Self {
             _root: root,
             home,
@@ -1189,4 +1207,75 @@ async fn cancel_between_turns_is_invalid_input() {
         Refusal::InvalidInput
     );
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+fn assert_early_exit_proof(proof: &agents_hub_core::supervise::ReclaimProof) {
+    assert_eq!(proof.reason, ReclaimReason::Shutdown);
+    assert_eq!(proof.abort, AbortObservation::NotRequested);
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert!(
+        matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
+        "exited leader must not leave live descendants: {proof:?}"
+    );
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
+    assert_clean_proof(proof);
+}
+
+async fn early_exit_turn(session: &dyn Session, consent_api: &str) -> (Refused, Recorder) {
+    let recorder = Recorder::default();
+    let request = PureReasoning::new(
+        Destination {
+            provider: "loopback".to_owned(),
+            model_id: "synthetic-model".to_owned(),
+            api: consent_api.to_owned(),
+            base_url: "http://127.0.0.1:43117/v1".to_owned(),
+        },
+        r#"{"ok":true}"#.to_owned(),
+        json!({"type": "object"}),
+    )
+    .expect("pure reasoning request");
+    let error = session
+        .turn(TurnRequest::PureReasoning(request), &recorder)
+        .await
+        .expect_err("early-exit launch must refuse");
+    (error, recorder)
+}
+
+#[tokio::test]
+async fn fixture_early_exit_before_ready_returns_original_refusal_and_clean_close_proof() {
+    let fixture = Fixture::with_launcher("#!/bin/sh\nexit 1\n");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "early-exit").await;
+    let (error, recorder) = early_exit_turn(session.as_ref(), "openai-completions").await;
+    assert_eq!(
+        error.code,
+        Refusal::ProtocolError,
+        "original launch refusal"
+    );
+    assert!(recorder.frames().is_empty());
+    let rpc = session
+        .as_any()
+        .downcast_ref::<OmpRpcSession>()
+        .expect("concrete omp RPC session");
+    assert_eq!(rpc.rpc_writes().writes(), 0, "early exit wrote no RPC line");
+    assert_eq!(rpc.rpc_writes().prompts(), 0);
+    assert!(
+        run_dirs(&dir).is_empty(),
+        "failed launch must clean its run dir"
+    );
+    let proof = rpc
+        .reclaim_proof()
+        .await
+        .expect("proof retained after failed launch");
+    assert_early_exit_proof(&proof);
+    let closed = session.close().await.expect("close after failed launch");
+    assert_eq!(closed, proof);
+    assert_eq!(session.close().await.expect("idempotent close"), proof);
 }
