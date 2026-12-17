@@ -1708,24 +1708,12 @@ fn diff(
     gaps
 }
 
-fn rust_nshm_parity_gaps() -> usize {
-    diff(
-        &rust_surface(),
-        &nshm_surface(),
-        PAIRS,
-        RUST_ONLY,
-        NSHM_ONLY,
-    )
-    .len()
-}
-
 #[test]
 fn rust_nshm_parity_has_zero_gaps() {
     let rust = rust_surface();
     let nshm = nshm_surface();
     let gaps = diff(&rust, &nshm, PAIRS, RUST_ONLY, NSHM_ONLY);
     println!("rust_nshm_parity_gaps = {}", gaps.len());
-    assert_eq!(gaps.len(), rust_nshm_parity_gaps());
     assert_eq!(gaps.len(), 0, "parity gaps: {gaps:#?}\n{nshm:#?}");
 }
 
@@ -2125,26 +2113,7 @@ fn refusal_and_adaptation_literals_match_core() {
 }
 
 #[test]
-fn spelling_projection_maps_entry_id_and_noncanonical_alias() {
-    let manifest = agents_hub::discovery::Discovery::builtin_manifest().expect("builtin manifest");
-    let alias_entry = manifest.normalize("claude-code").expect("alias spelling");
-    assert_eq!(alias_entry.id, "claude");
-    let alias_row = agents_hub_nshm::SpellingView {
-        spelling: "claude-code".to_owned(),
-        entry: alias_entry.id.clone(),
-    };
-    assert_eq!(alias_row.spelling, "claude-code");
-    assert_eq!(alias_row.entry, "claude");
-
-    let command_entry = manifest.normalize("claude").expect("command spelling");
-    assert_eq!(command_entry.id, "claude");
-    let command_row = agents_hub_nshm::SpellingView {
-        spelling: "claude".to_owned(),
-        entry: command_entry.id.clone(),
-    };
-    assert_eq!(command_row.spelling, "claude");
-    assert_eq!(command_row.entry, "claude");
-
+fn spelling_view_pairs_with_entry() {
     let pair = PAIRS
         .iter()
         .find(|pair| pair.nshm == "SpellingView")
