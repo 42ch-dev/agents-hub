@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -15,7 +15,7 @@ use agents_hub_core::supervise::{
 use tempfile::TempDir;
 
 const LEADER_EXITS_CHILD_IGNORES_TERM: &str =
-    "#!/bin/sh\ntrap '' TERM\n: > ready\n/bin/sleep 30 &\nexit 0\n";
+    "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 &\n: > ready\nexit 0\n";
 const TERM_IGNORING_LEADER: &str = "#!/bin/sh\ntrap '' TERM\n: > ready\nexec /bin/sleep 30\n";
 const STDIN_READER: &str = "#!/bin/sh\nread -r line || true\nexec /bin/sleep 30\n";
 
@@ -511,6 +511,15 @@ fn sandbox_denied_observation_is_unverified() {
     );
 }
 
+fn process_table() -> String {
+    let output = std::process::Command::new("/bin/ps")
+        .args(["-axo", "pgid=,stat=,pid=,ppid=,comm="])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 #[tokio::test]
 async fn hundred_cycles_leave_no_orphans() {
     let dir = tempfile::tempdir().unwrap();
@@ -518,7 +527,13 @@ async fn hundred_cycles_leave_no_orphans() {
     let timeout_script = stage(&dir, "timeout.sh", TERM_IGNORING_LEADER);
     let kill_script = stage(&dir, "kill.sh", TERM_IGNORING_LEADER);
 
+    let before_processes = process_table().lines().count();
+    let ready = dir.path().join("ready");
     let mut pgids = HashSet::new();
+    let mut reasons = BTreeMap::new();
+    let mut classes = BTreeMap::new();
+    let mut tree_exits = BTreeMap::new();
+    let mut escalated_to_kill = 0u32;
     for cycle in 0..100u32 {
         let (script, reason) = if cycle < 34 {
             (&cancel_script, ReclaimReason::Cancelled)
@@ -527,10 +542,12 @@ async fn hundred_cycles_leave_no_orphans() {
         } else {
             (&kill_script, ReclaimReason::Shutdown)
         };
+        let _ = fs::remove_file(&ready);
         let spawned = spawn_script(&dir, script).await;
         let id = spawned.id();
         pgids.insert(id.pgid);
         let (tree, _stdio) = spawned.into_parts();
+        wait_ready(&dir).await;
         let proof = tree
             .reclaim(ReclaimRequest {
                 reason,
@@ -539,24 +556,36 @@ async fn hundred_cycles_leave_no_orphans() {
             })
             .await;
         assert!(
-            matches!(proof.cleanup, Cleanup::Done { .. }),
+            matches!(&proof.cleanup, Cleanup::Done { .. }),
             "cycle {cycle}: {:?}",
             proof.cleanup
         );
         assert!(
-            matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
+            matches!(&proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
             "cycle {cycle}: {:?}",
             proof.tree_exit
         );
+        *reasons.entry(format!("{reason:?}")).or_insert(0u32) += 1;
+        *classes.entry(format!("{:?}", proof.class())).or_insert(0u32) += 1;
+        let tree_label = match &proof.tree_exit {
+            TreeExit::Gone => "Gone",
+            TreeExit::ZombiesOnly => "ZombiesOnly",
+            _ => unreachable!("asserted above"),
+        };
+        *tree_exits.entry(tree_label).or_insert(0u32) += 1;
+        if let Cleanup::Done {
+            escalated_to_kill: true,
+        } = &proof.cleanup
+        {
+            escalated_to_kill += 1;
+        }
     }
 
-    let output = std::process::Command::new("/bin/ps")
-        .args(["-axo", "pgid=,stat=,pid=,ppid=,comm="])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
+    let after_table = process_table();
+    let after_processes = after_table.lines().count();
+    let mut zombie_members = 0u32;
+    let mut survivors = Vec::new();
+    for line in after_table.lines() {
         let mut fields = line.split_whitespace();
         let (Some(pgid), Some(stat)) = (fields.next(), fields.next()) else {
             continue;
@@ -564,8 +593,20 @@ async fn hundred_cycles_leave_no_orphans() {
         let Ok(pgid) = pgid.parse::<u32>() else {
             continue;
         };
-        if pgids.contains(&pgid) && !stat.starts_with('Z') {
-            panic!("live member of reclaimed pgid {pgid} remains: {line}");
+        if pgids.contains(&pgid) {
+            if stat.starts_with('Z') {
+                zombie_members += 1;
+            } else {
+                survivors.push(line.to_string());
+            }
         }
     }
+    assert!(
+        survivors.is_empty(),
+        "live members of reclaimed pgids remain: {survivors:?}"
+    );
+    eprintln!(
+        "RECLAIM_100_CYCLES cycles=100 reasons={reasons:?} classes={classes:?} tree_exits={tree_exits:?} escalated_to_kill={escalated_to_kill} before_processes={before_processes} after_processes={after_processes} reclaimed_pgids={} live_members=0 zombie_members={zombie_members}",
+        pgids.len()
+    );
 }
