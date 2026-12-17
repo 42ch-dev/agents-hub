@@ -1,5 +1,7 @@
 import { expect, open, test } from "nsh/test";
+import type { App } from "nsh/test";
 import {
+  ADAPTATION_LEGEND_GROUPS,
   CATALOG_UNSUPPORTED_COPY,
   NOT_PROVIDED_DESTINATION,
   ZERO_COST_GUARD_COPY,
@@ -23,7 +25,13 @@ async function launch() {
   return app;
 }
 
-test("auto-discovery renders all five buckets with opaque handle prefixes and capabilities", async () => {
+async function tooltipTexts(app: App, selector: string): Promise<string[]> {
+  await app.hover(selector);
+  await app.wait(300);
+  return app.texts();
+}
+
+test("auto-discovery renders compact single-row legend and tooltip copy", async () => {
   const app = await launch();
   const texts = app.texts();
   for (const bucket of ["runtimes", "detected", "notInstalled", "untrusted", "probeFailed"]) {
@@ -33,24 +41,66 @@ test("auto-discovery renders all five buckets with opaque handle prefixes and ca
   expect(texts.some((text) => /^rt_[0-9a-f]{8}…$/.test(text))).toBe(true);
   expect(texts.some((text) => /^rt_[0-9a-f]{32}$/.test(text))).toBe(false);
   expect(app.enabled("id:runtime-fixture-scripted")).toBe(false);
-  expect(texts.some((text) => text.includes("nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED)"))).toBe(true);
-  expect(texts.some((text) => text.includes("No-policy agentic turns still run with DenyAll."))).toBe(true);
+  expect(texts.some((text) => text.startsWith("Loopback helper defaults:"))).toBe(false);
 
   expect(app.shows("id:adaptation-legend")).toBe(true);
+  expect(app.layout("id:adaptation-legend")!.height).toBeLessThan(100);
+  expect(app.shows("id:mode-hint")).toBe(true);
+  expect(app.shows("id:policy-hint")).toBe(true);
+  expect(app.shows("id:loopback-helper-defaults")).toBe(false);
+  expect(texts.some((text) => text.includes("nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED)"))).toBe(false);
+  expect(texts.some((text) => text.includes("No-policy agentic turns still run with DenyAll."))).toBe(false);
+  expect(texts.some((text) => text.startsWith("Real discovered runtimes only."))).toBe(false);
+
+  const legendTags = ["ready", "partial", "unadapted", "detection_only", "model_server", "probe_failed"];
   for (const tag of ["Ready", "Partial", "Unadapted", "Detection-only", "Model server", "Probe failed"]) {
     expect(texts).toContain(tag);
   }
+  const legendTop = app.layout("id:legend-tag-ready")!.y;
+  for (const status of legendTags) {
+    expect(app.shows(`id:legend-tag-${status}`)).toBe(true);
+    expect(app.count(`id:legend-tag-${status}`)).toBe(1);
+    expect(app.shows(`id:legend-hint-${status}`)).toBe(true);
+    expect(Math.abs(app.layout(`id:legend-tag-${status}`)!.y - legendTop) <= 1).toBe(true);
+  }
+  expect(texts).toContain("No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.");
+  expect(app.accessibility("id:selected-adaptation")?.name).toBe("Partial");
   for (const copy of [
     "Fully adapted: every declared capability is available, including JS permission callbacks.",
-    "No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.",
+    "Not installed on this host.",
+    "No headless driver is registered for this runtime in this build.",
     "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
     "Detection-only: the CLI exposes no headless protocol, so no session or model catalog is available.",
     "Model server: this entry serves models and is not an agent runtime.",
     "The runtime file failed trust checks.",
     "Probe failed: capabilities are unconfirmed. Probe again.",
   ]) {
-    expect(texts).toContain(copy);
+    expect(texts).not.toContain(copy);
   }
+
+  const readyTip = await tooltipTexts(app, "id:legend-tooltip-ready");
+  expect(readyTip).toContain("Fully adapted: every declared capability is available, including JS permission callbacks.");
+  const partialTip = await tooltipTexts(app, "id:legend-tooltip-partial");
+  expect(partialTip).toContain("No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.");
+  const unadaptedTip = await tooltipTexts(app, "id:legend-tooltip-unadapted");
+  expect(unadaptedTip).toContain("not_installed: Not installed on this host.");
+  expect(unadaptedTip).toContain("driver_not_registered: No headless driver is registered for this runtime in this build.");
+  expect(unadaptedTip).toContain("no_headless_transport: Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.");
+  const detectionTip = await tooltipTexts(app, "id:legend-tooltip-detection_only");
+  expect(detectionTip).toContain("Detection-only: the CLI exposes no headless protocol, so no session or model catalog is available.");
+  const modelServerTip = await tooltipTexts(app, "id:legend-tooltip-model_server");
+  expect(modelServerTip).toContain("Model server: this entry serves models and is not an agent runtime.");
+  const probeTip = await tooltipTexts(app, "id:legend-tooltip-probe_failed");
+  expect(probeTip).toContain("untrusted_file: The runtime file failed trust checks.");
+  expect(probeTip).toContain("discovery_probe_failed: Probe failed: capabilities are unconfirmed. Probe again.");
+
+  const modeTip = await tooltipTexts(app, "id:mode-hint");
+  expect(modeTip).toContain("Real discovered runtimes only. PureReasoning needs consent; agentic uses the runtime's own policy.");
+  expect(modeTip.some((text) => text.includes("Loopback helper defaults: http://127.0.0.1:43117/v1 · model synthetic-model · start with: bun scripts/loopback-server.ts"))).toBe(true);
+  const policyTip = await tooltipTexts(app, "id:policy-hint");
+  expect(policyTip.some((text) => text.includes("nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED)"))).toBe(true);
+  expect(policyTip.some((text) => text.includes("No-policy agentic turns still run with DenyAll."))).toBe(true);
+
   expect(app.shows("id:adaptation-fixture-scripted")).toBe(true);
   expect(app.shows("id:adaptation-vela")).toBe(true);
   expect(app.shows("id:adaptation-crush")).toBe(true);
@@ -60,6 +110,10 @@ test("auto-discovery renders all five buckets with opaque handle prefixes and ca
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:cap-permissionPolicy");
   expect(app.shows("id:selected-adaptation")).toBe(true);
+  expect(app.accessibility("id:selected-adaptation")?.name).toBe("Ready");
+  expect(app.texts()).toContain("Fully adapted: every declared capability is available, including JS permission callbacks.");
+  expect(app.shows("id:loopback-helper-defaults")).toBe(true);
+  expect(app.texts().some((text) => text.includes("Loopback helper defaults: http://127.0.0.1:43117/v1 · model synthetic-model · start with: bun scripts/loopback-server.ts"))).toBe(true);
   expect(app.enabled("id:policy-allowOnce")).toBe(true);
   expect(app.enabled("id:policy-none")).toBe(true);
   const loopbackTexts = app.texts();
@@ -183,6 +237,10 @@ test("streaming frames, pure_reasoning refusal cards and probe refusal render st
     expect(app.enabled("id:policy-allowOnce")).toBe(false);
     expect(app.enabled("id:policy-denyAll")).toBe(false);
     expect(app.enabled("id:open-session")).toBe(true);
+    const ompPolicyTip = await tooltipTexts(app, "id:policy-hint");
+    expect(ompPolicyTip.some((text) => text.includes("nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED)"))).toBe(true);
+    const disabledPolicyTip = await tooltipTexts(app, "id:policy-allowOnce");
+    expect(disabledPolicyTip).toContain("No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.");
     await app.press("id:probe-button");
     await app.waitFor("id:probe-refusal", { timeout: 15_000 });
     expect(app.texts()).toContain("CONSENT_MISSING");
@@ -234,6 +292,46 @@ test("adaptation controls and agentic pill stay separated from permissionPolicy"
   expect(adaptationCopy("probe_failed", "discovery_probe_failed")).toBe(
     "Probe failed: capabilities are unconfirmed. Probe again.",
   );
+});
+
+test("adaptation legend groups keep every reason copy intact", () => {
+  const expected = [
+    { status: "ready", reason: "none", copy: "Fully adapted: every declared capability is available, including JS permission callbacks." },
+    {
+      status: "partial",
+      reason: "js_permission_callbacks_unsupported",
+      copy: "No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.",
+    },
+    { status: "unadapted", reason: "not_installed", copy: "Not installed on this host." },
+    {
+      status: "unadapted",
+      reason: "driver_not_registered",
+      copy: "No headless driver is registered for this runtime in this build.",
+    },
+    {
+      status: "unadapted",
+      reason: "no_headless_transport",
+      copy: "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
+    },
+    {
+      status: "detection_only",
+      reason: "no_headless_transport",
+      copy: "Detection-only: the CLI exposes no headless protocol, so no session or model catalog is available.",
+    },
+    { status: "model_server", reason: "model_server", copy: "Model server: this entry serves models and is not an agent runtime." },
+    { status: "probe_failed", reason: "untrusted_file", copy: "The runtime file failed trust checks." },
+    {
+      status: "probe_failed",
+      reason: "discovery_probe_failed",
+      copy: "Probe failed: capabilities are unconfirmed. Probe again.",
+    },
+  ] as const;
+  expect(Object.keys(ADAPTATION_LEGEND_GROUPS).length).toBe(6);
+  for (const row of expected) {
+    const group = ADAPTATION_LEGEND_GROUPS[row.status].find((item) => item.reason === row.reason);
+    expect(group?.copy).toBe(row.copy);
+    expect(group?.copy).toBe(adaptationCopy(row.status, row.reason));
+  }
 });
 
 test("model catalog populates from hub.listModels with Refresh and gated Customize", async () => {
@@ -511,6 +609,12 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
     expect(texts).toContain(
       "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.",
     );
+    const rowTip = await tooltipTexts(app, "id:adaptation-tooltip-vela");
+    expect(rowTip).toContain("Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.");
+    const openTip = await tooltipTexts(app, "id:open-session");
+    expect(openTip).toContain("Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.");
+    const probeTip = await tooltipTexts(app, "id:probe-button");
+    expect(probeTip).toContain("Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.");
   } else {
     console.log("VELA_INSPECTION_SKIPPED reason=vela-not-in-notInstalled");
   }

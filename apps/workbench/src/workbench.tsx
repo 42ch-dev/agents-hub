@@ -17,7 +17,7 @@ import type {
   TurnRequestView,
 } from "agents-hub";
 import { Scroll, Text, View, effect, signal } from "nsh";
-import { Button, Input } from "nsh/base";
+import { Button, Input, Tooltip } from "nsh/base";
 import type { InputStyle, TextStyle, ViewStyle } from "nsh";
 import type { JSX } from "nsh/jsx-runtime";
 
@@ -142,6 +142,53 @@ const styles = {
     alignItems: "center",
     gap: 6,
   } satisfies ViewStyle,
+  legendRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  } satisfies ViewStyle,
+  legendItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+  } satisfies ViewStyle,
+  hintBadge: {
+    width: 13,
+    height: 13,
+    borderRadius: 7,
+    backgroundColor: COLORS.neutralSoft,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    alignItems: "center",
+    justifyContent: "center",
+  } satisfies ViewStyle,
+  hintText: {
+    fontSize: 9,
+    fontWeight: "bold",
+    color: COLORS.muted,
+  } satisfies TextStyle,
+  tooltip: {
+    maxWidth: 360,
+    backgroundColor: COLORS.panel,
+    borderWidth: 1,
+    borderColor: COLORS.border,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+  } satisfies ViewStyle,
+  tooltipContent: {
+    gap: 4,
+    maxWidth: 340,
+  } satisfies ViewStyle,
+  tooltipTitle: {
+    fontSize: 11,
+    fontWeight: "bold",
+    color: COLORS.text,
+  } satisfies TextStyle,
+  tooltipText: {
+    fontSize: 11,
+    color: COLORS.text,
+  } satisfies TextStyle,
   spacer: {
     flex: 1,
   } satisfies ViewStyle,
@@ -569,18 +616,6 @@ const ADAPTATION_META: Record<AdaptationStatus, { label: string; tone: Adaptatio
   probe_failed: { label: "Probe failed", tone: "bad" },
 };
 
-const ADAPTATION_LEGEND_ROWS: { status: AdaptationStatus; reason: string }[] = [
-  { status: "ready", reason: "none" },
-  { status: "partial", reason: "js_permission_callbacks_unsupported" },
-  { status: "unadapted", reason: "not_installed" },
-  { status: "unadapted", reason: "driver_not_registered" },
-  { status: "unadapted", reason: "no_headless_transport" },
-  { status: "detection_only", reason: "no_headless_transport" },
-  { status: "model_server", reason: "model_server" },
-  { status: "probe_failed", reason: "untrusted_file" },
-  { status: "probe_failed", reason: "discovery_probe_failed" },
-];
-
 function normalizeAdaptationStatus(status: string | null | undefined): AdaptationStatus | null {
   if (!status) return null;
   return status in ADAPTATION_META ? (status as AdaptationStatus) : "unadapted";
@@ -607,6 +642,66 @@ export function adaptationCopy(status: string, reason: string): string {
     default:
       return "Not yet adapted: this runtime has no headless driver. Sessions and the model catalog are unavailable.";
   }
+}
+
+export const ADAPTATION_LEGEND_GROUPS: Record<AdaptationStatus, { reason: string; copy: string }[]> = {
+  ready: [{ reason: "none", copy: adaptationCopy("ready", "none") }],
+  partial: [
+    {
+      reason: "js_permission_callbacks_unsupported",
+      copy: adaptationCopy("partial", "js_permission_callbacks_unsupported"),
+    },
+  ],
+  unadapted: [
+    { reason: "not_installed", copy: adaptationCopy("unadapted", "not_installed") },
+    { reason: "driver_not_registered", copy: adaptationCopy("unadapted", "driver_not_registered") },
+    { reason: "no_headless_transport", copy: adaptationCopy("unadapted", "no_headless_transport") },
+  ],
+  detection_only: [
+    { reason: "no_headless_transport", copy: adaptationCopy("detection_only", "no_headless_transport") },
+  ],
+  model_server: [{ reason: "model_server", copy: adaptationCopy("model_server", "model_server") }],
+  probe_failed: [
+    { reason: "untrusted_file", copy: adaptationCopy("probe_failed", "untrusted_file") },
+    { reason: "discovery_probe_failed", copy: adaptationCopy("probe_failed", "discovery_probe_failed") },
+  ],
+};
+
+function executionModeCopy(mode: ExecutionMode): string {
+  return mode === "real"
+    ? "Real discovered runtimes only. PureReasoning needs consent; agentic uses the runtime's own policy."
+    : "Zero-cost: built-in fixture-scripted plus local omp pure_reasoning with the 127.0.0.1 loopback SSE helper.";
+}
+
+function loopbackHelperCopy(): string {
+  return `Loopback helper defaults: ${envString("AGENTS_HUB_LOOPBACK_BASE_URL") || "http://127.0.0.1:43117/v1"} · model ${envString("AGENTS_HUB_LOOPBACK_MODEL") || "synthetic-model"} · start with: bun scripts/loopback-server.ts`;
+}
+
+function CopyTooltip(props: { title: string; lines: string[] }) {
+  return (
+    <Tooltip placement="bottom" delay={150} style={styles.tooltip}>
+      <View style={styles.tooltipContent}>
+        <Text style={styles.tooltipTitle}>{props.title}</Text>
+        <Each of={props.lines} key={(line) => line}>
+          {(line) => <Text style={styles.tooltipText}>{line()}</Text>}
+        </Each>
+      </View>
+    </Tooltip>
+  );
+}
+
+function HintBadge(props: { testID: string; title: string; lines: string[] }) {
+  return (
+    <View
+      testID={props.testID}
+      style={styles.legendItem}
+      tooltip={<CopyTooltip title={props.title} lines={props.lines} />}
+    >
+      <View style={styles.hintBadge}>
+        <Text style={styles.hintText}>!</Text>
+      </View>
+    </View>
+  );
 }
 
 export function adaptationControls(status: string | null): AdaptationControls {
@@ -738,19 +833,40 @@ function AdaptationLegend() {
   return (
     <View testID="adaptation-legend" style={styles.card}>
       <Text style={styles.sectionTitle}>Adaptation status legend</Text>
-      <View style={styles.wrapRow}>
+      <View style={styles.legendRow}>
         <Each of={ADAPTATION_ORDER} key={(status) => status}>
-          {(status) => <AdaptationTag status={status()} testID={`legend-tag-${status()}`} />}
+          {(status) => {
+            const current = status();
+            const meta = ADAPTATION_META[current];
+            const rows = ADAPTATION_LEGEND_GROUPS[current];
+            return (
+              <View
+                testID={`legend-tooltip-${current}`}
+                style={styles.legendItem}
+                tooltip={
+                  <Tooltip placement="bottom" delay={150} style={styles.tooltip}>
+                    <View style={styles.tooltipContent}>
+                      <Text style={styles.tooltipTitle}>{meta.label}</Text>
+                      <Each of={rows} key={(row) => row.reason}>
+                        {(row) => (
+                          <Text style={styles.tooltipText}>
+                            {rows.length > 1 ? `${row().reason}: ${row().copy}` : row().copy}
+                          </Text>
+                        )}
+                      </Each>
+                    </View>
+                  </Tooltip>
+                }
+              >
+                <AdaptationTag status={current} testID={`legend-tag-${current}`} />
+                <View testID={`legend-hint-${current}`} style={styles.hintBadge}>
+                  <Text style={styles.hintText}>!</Text>
+                </View>
+              </View>
+            );
+          }}
         </Each>
       </View>
-      <Each of={ADAPTATION_LEGEND_ROWS} key={(row) => `${row.status}:${row.reason}`}>
-        {(row) => (
-          <View style={styles.entryRow}>
-            <AdaptationTag status={row().status} />
-            <Text style={styles.muted}>{adaptationCopy(row().status, row().reason)}</Text>
-          </View>
-        )}
-      </Each>
     </View>
   );
 }
@@ -771,22 +887,31 @@ function AdaptationEntryRow(props: {
       style={[styles.runtimeRow, props.selected && styles.runtimeRowSelected]}
       disabledStyle={styles.disabledStyle}
     >
-      <View style={styles.entryRow}>
-        <Text style={styles.body}>{props.row.spelling}</Text>
-        <If when={props.row.adaptation}>
-          {(adaptation) => (
-            <Text style={styles.muted}>
-              {adaptationCopy(adaptation().status, adaptation().reason)}
-            </Text>
-          )}
-        </If>
-      </View>
+      <Text style={styles.body}>{props.row.spelling}</Text>
       <If when={props.row.adaptation}>
         {(adaptation) => (
-          <AdaptationTag
-            status={adaptation().status}
-            testID={`adaptation-${props.row.spelling}`}
-          />
+          <View
+            testID={`adaptation-tooltip-${props.row.spelling}`}
+            style={styles.legendItem}
+            tooltip={
+              <Tooltip placement="bottom" delay={150} style={styles.tooltip}>
+                <View style={styles.tooltipContent}>
+                  <Text style={styles.tooltipTitle}>{props.row.spelling}</Text>
+                  <Text style={styles.tooltipText}>
+                    {adaptationCopy(adaptation().status, adaptation().reason)}
+                  </Text>
+                </View>
+              </Tooltip>
+            }
+          >
+            <AdaptationTag
+              status={adaptation().status}
+              testID={`adaptation-${props.row.spelling}`}
+            />
+            <View testID={`adaptation-hint-${props.row.spelling}`} style={styles.hintBadge}>
+              <Text style={styles.hintText}>!</Text>
+            </View>
+          </View>
         )}
       </If>
     </Button>
@@ -827,6 +952,7 @@ function ToggleButton(props: {
   label: string;
   selected: boolean;
   disabled?: boolean;
+  tooltip?: JSX.Element;
   onPress: () => void;
 }) {
   return (
@@ -835,6 +961,7 @@ function ToggleButton(props: {
       onPress={props.onPress}
       disabled={props.disabled}
       selected={props.selected}
+      tooltip={props.tooltip}
       style={[styles.button, props.selected && styles.buttonSelected]}
       disabledStyle={styles.disabledStyle}
     >
@@ -1397,6 +1524,68 @@ export function App() {
     return "nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED).";
   }
 
+  function policyBoundaryText(): string {
+    return `nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED). No-policy agentic turns still run with DenyAll. ${policyNote()}`;
+  }
+
+  function policyTooltipLines(): string[] {
+    const adaptation = selectedAdaptationRow();
+    return [
+      policyBoundaryText(),
+      adaptation
+        ? adaptationCopy(adaptation.status, adaptation.reason)
+        : "Select a runtime to inspect adaptation status.",
+    ];
+  }
+
+  function policyCallbacksTooltip(): JSX.Element {
+    return <CopyTooltip title="Permission policy callbacks unavailable" lines={policyTooltipLines()} />;
+  }
+
+  function selectedAdaptationText(): string {
+    const adaptation = selectedAdaptationRow();
+    return adaptation
+      ? adaptationCopy(adaptation.status, adaptation.reason)
+      : "Select a runtime to inspect adaptation status.";
+  }
+
+  function probeTooltip(): JSX.Element | undefined {
+    if (!selected()) {
+      return <CopyTooltip title="Probe unavailable" lines={["Select a runtime to inspect before probing."]} />;
+    }
+    if (probeState() === "disabled") {
+      return <CopyTooltip title="Probe unavailable" lines={[selectedAdaptationText()]} />;
+    }
+    return undefined;
+  }
+
+  function catalogRefreshTooltip(): JSX.Element | undefined {
+    if (!selected()) {
+      return <CopyTooltip title="Refresh unavailable" lines={["Select a runtime to read its model catalog."]} />;
+    }
+    if (!selectedControls().session || !selectedRuntime()) {
+      return <CopyTooltip title="Refresh unavailable" lines={[selectedAdaptationText()]} />;
+    }
+    return undefined;
+  }
+
+  function openSessionTooltip(): JSX.Element | undefined {
+    const zeroCost =
+      selectedRuntime() !== null
+        ? zeroCostBlock(currentMode(), selected()?.entry ?? null, store.profile(), store.effectiveConsent())
+        : null;
+    if (selected() && zeroCost !== null) {
+      return <CopyTooltip title="Open Session unavailable" lines={[zeroCost]} />;
+    }
+    if (selected() && !selectedControls().session) {
+      return <CopyTooltip title="Open Session unavailable" lines={[selectedAdaptationText()]} />;
+    }
+    if (!selectedRuntime()) {
+      return <CopyTooltip title="Open Session unavailable" lines={["Select a runtime before opening a session."]} />;
+    }
+    return undefined;
+  }
+
   function sessionStatusText(): string {
     if (store.closing()) return "Closing…";
     if (store.sending()) return store.cancelling() ? "Cancelling…" : "Turn active…";
@@ -1581,7 +1770,14 @@ export function App() {
 
           <View testID="mode-card" style={styles.card}>
             <View style={styles.headerRow}>
-              <Text style={styles.sectionTitle}>Execution Mode</Text>
+              <View style={styles.row}>
+                <Text style={styles.sectionTitle}>Execution Mode</Text>
+                <HintBadge
+                  testID="mode-hint"
+                  title="Execution Mode"
+                  lines={[executionModeCopy(currentMode()), loopbackHelperCopy()]}
+                />
+              </View>
               <View style={styles.row}>
                 <ToggleButton
                   testID="mode-real"
@@ -1599,18 +1795,16 @@ export function App() {
                 />
               </View>
             </View>
-            <Text style={styles.muted}>
-              {currentMode() === "real"
-                ? "Real discovered runtimes only. PureReasoning needs consent; agentic uses the runtime's own policy."
-                : "Zero-cost: built-in fixture-scripted plus local omp pure_reasoning with the 127.0.0.1 loopback SSE helper."}
-            </Text>
-            <View style={styles.infoBox}>
-              <Text style={styles.muted}>
-                {`Loopback helper defaults: ${envString("AGENTS_HUB_LOOPBACK_BASE_URL") || "http://127.0.0.1:43117/v1"} · model ${envString("AGENTS_HUB_LOOPBACK_MODEL") || "synthetic-model"} · start with: bun scripts/loopback-server.ts`}
-              </Text>
-            </View>
+            <If when={currentMode() === "loopback"}>
+              <View style={styles.infoBox}>
+                <Text testID="loopback-helper-defaults" style={styles.muted}>
+                  {loopbackHelperCopy()}
+                </Text>
+              </View>
+            </If>
             <View style={styles.row}>
               <Text style={styles.label}>Permission policy</Text>
+              <HintBadge testID="policy-hint" title="Permission policy" lines={policyTooltipLines()} />
               <ToggleButton
                 testID="policy-none"
                 label="none"
@@ -1623,6 +1817,7 @@ export function App() {
                 label="allowOnce"
                 selected={store.policyChoice() === "allowOnce"}
                 disabled={store.sessionOpen() || store.opening() || !selectedControls().policyCallbacks}
+                tooltip={!selectedControls().policyCallbacks ? policyCallbacksTooltip() : undefined}
                 onPress={() => store.policyChoice.set("allowOnce")}
               />
               <ToggleButton
@@ -1630,21 +1825,9 @@ export function App() {
                 label="denyAll"
                 selected={store.policyChoice() === "denyAll"}
                 disabled={store.sessionOpen() || store.opening() || !selectedControls().policyCallbacks}
+                tooltip={!selectedControls().policyCallbacks ? policyCallbacksTooltip() : undefined}
                 onPress={() => store.policyChoice.set("denyAll")}
               />
-            </View>
-            <If when={selectedAdaptationRow()?.status === "partial"}>
-              <Text testID="policy-disabled-note" style={styles.muted}>
-                {adaptationCopy(
-                  "partial",
-                  selectedAdaptationRow()?.reason ?? "js_permission_callbacks_unsupported",
-                )}
-              </Text>
-            </If>
-            <View style={styles.warningBox}>
-              <Text style={styles.warningText}>
-                {`nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED). No-policy agentic turns still run with DenyAll. ${policyNote()}`}
-              </Text>
             </View>
             <If when={currentMode() === "loopback"}>
               <View testID="zero-cost-guard" style={styles.warningBox}>
@@ -1686,6 +1869,7 @@ export function App() {
                     store.sessionOpen() ||
                     store.opening()
                   }
+                  tooltip={catalogRefreshTooltip()}
                   style={styles.button}
                   disabledStyle={styles.disabledStyle}
                 >
@@ -1822,14 +2006,6 @@ export function App() {
             <If when={!selected()}>
               <Text style={styles.muted}>Select a runtime to read its model catalog.</Text>
             </If>
-            <If when={selected() && !selectedControls().session}>
-              <Text testID="catalog-disabled-note" style={styles.muted}>
-                {adaptationCopy(
-                  selectedAdaptationRow()?.status ?? "unadapted",
-                  selectedAdaptationRow()?.reason ?? "",
-                )}
-              </Text>
-            </If>
           </View>
 
           <View testID="inspector-card" style={styles.card}>
@@ -1855,6 +2031,7 @@ export function App() {
                   store.discovering() ||
                   probeState() === "disabled"
                 }
+                tooltip={probeTooltip()}
                 style={styles.primaryButton}
                 disabledStyle={styles.disabledStyle}
               >
@@ -1864,17 +2041,20 @@ export function App() {
               </Button>
             </View>
             <If when={selectedAdaptationRow()}>
-              {(adaptation) => (
-                <View testID="selected-adaptation-box" style={styles.infoBox}>
-                  <View style={styles.row}>
-                    <Text style={styles.label}>adaptation</Text>
-                    <AdaptationTag status={adaptation().status} testID="selected-adaptation" />
-                  </View>
-                  <Text testID="selected-adaptation-copy" style={styles.body}>
-                    {adaptationCopy(adaptation().status, adaptation().reason)}
-                  </Text>
+              <View testID="selected-adaptation-box" style={styles.infoBox}>
+                <View style={styles.row}>
+                  <Text style={styles.label}>adaptation</Text>
+                  <Each
+                    of={[selectedAdaptationRow()?.status ?? "unadapted"]}
+                    key={(status) => status}
+                  >
+                    {(status) => <AdaptationTag status={status()} testID="selected-adaptation" />}
+                  </Each>
                 </View>
-              )}
+                <Text testID="selected-adaptation-copy" style={styles.body}>
+                  {adaptationCopy(selectedAdaptationRow()?.status ?? "", selectedAdaptationRow()?.reason ?? "")}
+                </Text>
+              </View>
             </If>
             <If
               when={store.capabilities()}
@@ -1943,16 +2123,6 @@ export function App() {
               </View>
             </View>
 
-            <If when={selected() && !selectedControls().session}>
-              <View testID="session-disabled-note" style={styles.warningBox}>
-                <Text style={styles.warningText}>
-                  {adaptationCopy(
-                    selectedAdaptationRow()?.status ?? "unadapted",
-                    selectedAdaptationRow()?.reason ?? "",
-                  )}
-                </Text>
-              </View>
-            </If>
             <If when={selectedRuntime() !== null && zeroCostBlock(currentMode(), selected()?.entry ?? null, store.profile(), store.effectiveConsent()) !== null}>
               <View testID="zero-cost-session-note" style={styles.warningBox}>
                 <Text style={styles.warningText}>
@@ -1977,6 +2147,7 @@ export function App() {
                     store.effectiveConsent(),
                   ) !== null
                 }
+                tooltip={openSessionTooltip()}
                 style={styles.primaryButton}
                 disabledStyle={styles.disabledStyle}
               >
