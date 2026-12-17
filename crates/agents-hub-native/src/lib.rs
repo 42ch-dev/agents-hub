@@ -55,6 +55,8 @@ mod lifecycle;
 pub use providers::omp_rpc::OmpRpcTimeouts;
 #[cfg(feature = "omp-rpc")]
 pub use providers::omp_rpc::{OmpRpcDriver, OmpRpcSession};
+#[cfg(all(feature = "omp-rpc", any(test, feature = "fixture")))]
+pub use providers::omp_rpc::OmpRpcCatalogDriver;
 #[cfg(all(feature = "pi-rpc", feature = "fixture"))]
 pub use providers::pi_rpc::PiRpcTimeouts;
 #[cfg(feature = "pi-rpc")]

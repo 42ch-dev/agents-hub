@@ -88,50 +88,73 @@ fn protocol_error(message: impl Into<String>) -> Refused {
     refused(Refusal::ProtocolError, message)
 }
 
-fn readable_catalog_base_url(value: &str) -> bool {
-    if value.trim() != value || value.chars().any(char::is_whitespace) {
+const MAX_CATALOG_NAME_BYTES: usize = 128;
+const MAX_CATALOG_MODEL_BYTES: usize = 256;
+const MAX_CATALOG_URL_BYTES: usize = 2048;
+
+fn safe_catalog_name(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_NAME_BYTES
+        || value.trim() != value
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || value.contains("..")
+    {
         return false;
     }
-    let Some((scheme, rest)) = value.split_once("://") else {
-        return false;
-    };
-    let valid_scheme = scheme
-        .chars()
-        .next()
-        .is_some_and(|ch| ch.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'));
-    if !valid_scheme {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn safe_catalog_model_id(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_MODEL_BYTES
+        || value.trim() != value
+        || value.starts_with('/')
+        || value.starts_with('.')
+        || value.contains("..")
+        || value.contains("://")
+        || value.contains(":/")
+    {
         return false;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/')
+    }) {
         return false;
     }
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((host, suffix)) = bracketed.split_once(']') else {
+    !value.split('/').any(str::is_empty)
+}
+
+fn safe_catalog_authority(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
             return false;
         };
-        if host.is_empty() || host.parse::<std::net::Ipv6Addr>().is_err() {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
             return false;
         }
-        if suffix.is_empty() {
-            return true;
-        }
-        return suffix
-            .strip_prefix(':')
-            .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+        return suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host, Some(port)),
         None => (authority, None),
     };
     if host.is_empty()
-        || host.contains(':')
-        || host
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '[' | ']'))
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
     {
         return false;
     }
@@ -139,6 +162,56 @@ fn readable_catalog_base_url(value: &str) -> bool {
         Some(port) => port.parse::<u16>().is_ok_and(|port| port > 0),
         None => true,
     }
+}
+
+fn safe_catalog_base_url(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_URL_BYTES
+        || value.trim() != value
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\' | '@' | '%'))
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    if !safe_catalog_authority(authority) {
+        return false;
+    }
+    let Some(path) = path else {
+        return true;
+    };
+    if path.is_empty() {
+        return true;
+    }
+    if path.starts_with('/') {
+        return false;
+    }
+    let mut segments = path.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segment == "." || segment == ".." {
+            return false;
+        }
+        if segment.is_empty() && segments.peek().is_some() {
+            return false;
+        }
+        if !segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
@@ -155,10 +228,10 @@ fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
         let model_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
         let api = object.get("api").and_then(Value::as_str).unwrap_or_default();
         let base_url = object.get("baseUrl").and_then(Value::as_str).unwrap_or_default();
-        if provider.trim().is_empty()
-            || model_id.trim().is_empty()
-            || api.trim().is_empty()
-            || !readable_catalog_base_url(base_url)
+        if !safe_catalog_name(provider)
+            || !safe_catalog_model_id(model_id)
+            || !safe_catalog_name(api)
+            || !safe_catalog_base_url(base_url)
         {
             continue;
         }
@@ -220,10 +293,17 @@ impl From<OmpRpcTimeouts> for Timeouts {
 }
 
 /// Driver for the supervised `omp --mode rpc` PureReasoning adapter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct OmpRpcDriver {
     timeouts: Timeouts,
-    catalog_home: Option<PathBuf>,
+}
+
+/// Test-only driver wrapper whose catalog read uses a private HOME.
+#[cfg(any(test, feature = "fixture"))]
+#[derive(Debug, Clone)]
+pub struct OmpRpcCatalogDriver {
+    timeouts: Timeouts,
+    catalog_home: PathBuf,
 }
 
 impl Default for OmpRpcDriver {
@@ -238,7 +318,6 @@ impl OmpRpcDriver {
     pub fn new() -> Self {
         Self {
             timeouts: Timeouts::default(),
-            catalog_home: None,
         }
     }
 
@@ -248,25 +327,35 @@ impl OmpRpcDriver {
     pub fn with_timeouts(timeouts: OmpRpcTimeouts) -> Self {
         Self {
             timeouts: timeouts.into(),
-            catalog_home: None,
         }
     }
 
     /// Creates a test driver whose catalog read uses `home` instead of the ambient `HOME`.
     #[cfg(any(test, feature = "fixture"))]
     #[must_use]
-    pub fn with_catalog_home(home: impl Into<PathBuf>) -> Self {
-        Self {
+    pub fn with_catalog_home(home: impl Into<PathBuf>) -> OmpRpcCatalogDriver {
+        OmpRpcCatalogDriver {
             timeouts: Timeouts::default(),
-            catalog_home: Some(home.into()),
+            catalog_home: home.into(),
         }
     }
+}
 
-    async fn read_catalog(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-    ) -> Result<ModelCatalog, Refused> {
+#[cfg(any(test, feature = "fixture"))]
+impl OmpRpcCatalogDriver {
+    fn base(&self) -> OmpRpcDriver {
+        OmpRpcDriver {
+            timeouts: self.timeouts,
+        }
+    }
+}
+
+async fn read_catalog(
+    runtime: &RuntimeHandle,
+    registry: &RuntimeRegistry,
+    timeouts: Timeouts,
+    catalog_home: Option<&Path>,
+) -> Result<ModelCatalog, Refused> {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         if !matches!(&verified.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
@@ -294,9 +383,7 @@ impl OmpRpcDriver {
                 env.push(((*name).to_owned(), value));
             }
         }
-        let home = self
-            .catalog_home
-            .as_ref()
+        let home = catalog_home
             .map(|home| home.as_os_str().to_owned())
             .or_else(|| std::env::var_os("HOME"));
         if let Some(home) = home {
@@ -347,7 +434,7 @@ impl OmpRpcDriver {
         let result = async {
             handshake(
                 &mut process,
-                self.timeouts,
+                timeouts,
                 &cancel_requested,
                 &cancel_notify,
                 &consent,
@@ -360,7 +447,7 @@ impl OmpRpcDriver {
                 "models",
                 "get_available_models",
                 Map::new(),
-                self.timeouts.command,
+                timeouts.command,
                 &cancel_requested,
                 &cancel_notify,
                 &consent,
@@ -395,7 +482,6 @@ impl OmpRpcDriver {
                 Err(with_reclaim_verdict(error, ensure_reclaimed(proof)))
             }
         }
-    }
 }
 
 fn declared_capabilities() -> Capabilities {
@@ -444,7 +530,7 @@ impl Driver for OmpRpcDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        self.read_catalog(runtime, registry).await
+        read_catalog(runtime, registry, self.timeouts, None).await
     }
 
     async fn open(
@@ -475,6 +561,7 @@ impl Driver for OmpRpcDriver {
             ));
         }
         Ok(Box::new(OmpRpcSession {
+
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
             timeouts: self.timeouts,
@@ -492,6 +579,53 @@ impl Driver for OmpRpcDriver {
             process: AsyncMutex::new(None),
             close_proof: AsyncMutex::new(None),
         }))
+    }
+}
+
+#[cfg(any(test, feature = "fixture"))]
+#[async_trait]
+impl Driver for OmpRpcCatalogDriver {
+    fn id(&self) -> DriverId {
+        self.base().id()
+    }
+
+    fn transport(&self) -> Transport {
+        self.base().transport()
+    }
+
+    fn declared(&self) -> Capabilities {
+        self.base().declared()
+    }
+
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        self.base().probe(runtime, registry).await
+    }
+
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        read_catalog(
+            runtime,
+            registry,
+            self.timeouts,
+            Some(self.catalog_home.as_path()),
+        )
+        .await
+    }
+
+    async fn open(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.base().open(runtime, registry, options).await
     }
 }
 

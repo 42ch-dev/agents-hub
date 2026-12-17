@@ -34,6 +34,7 @@ use crate::agentic::respond_request;
 
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const HANDSHAKE_REQUEST_BUDGET: Duration = Duration::from_secs(5);
+const MAX_MODEL_LIST_PAGES: usize = 16;
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
@@ -161,7 +162,9 @@ async fn spawn_app_client(
         .working_directory(cwd)
         .extra_args(verified.args.iter().cloned());
     let mut command = builder.build_command().map_err(sdk_error)?;
-    apply_fixture_environment(&mut command);
+    if catalog_home.is_none() {
+        apply_fixture_environment(&mut command);
+    }
     if let Some(home) = catalog_home {
         command.env("HOME", home);
     }
@@ -169,16 +172,30 @@ async fn spawn_app_client(
     let spawned = Supervisor::new().spawn_command(command).await?;
 
     let (child, tree) = spawned.hand_over();
+    let reclaim_file: Option<std::path::PathBuf> = {
+        #[cfg(feature = "fixture")]
+        {
+            fixture_reclaim_file(catalog_home)
+        }
+        #[cfg(not(feature = "fixture"))]
+        {
+            let _ = catalog_home;
+            None
+        }
+    };
     let client = match AsyncClient::new(child) {
         Ok(client) => client,
         Err(error) => {
-            return Err(reclaim_handshake_failure(tree, sdk_error(error), || {}).await);
+            return Err(
+                reclaim_handshake_failure(tree, sdk_error(error), reclaim_file.as_deref(), || {})
+                    .await,
+            );
         }
     };
     #[cfg(feature = "fixture")]
     let client = TestClient {
         inner: Some(client),
-        reclaimed: std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from),
+        reclaimed: reclaim_file,
     };
     Ok((client, tree))
 }
@@ -193,6 +210,7 @@ pub(crate) async fn spawn_connected(
     cwd: &Path,
     policy: Option<PermissionPolicy>,
 ) -> Result<Connected, Refused> {
+    let reclaim_file = fixture_reclaim_file(None);
     let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None).await?;
 
     let policy = policy.unwrap_or_else(DenyAll::policy);
@@ -253,9 +271,47 @@ pub(crate) async fn spawn_connected(
             tree,
             policy,
         }),
-        Ok(Err(error)) => Err(reclaim_handshake_failure(tree, error, || drop(client)).await),
-        Err(_) => Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await),
+        Ok(Err(error)) => {
+            Err(reclaim_handshake_failure(
+                tree,
+                error,
+                reclaim_file.as_deref(),
+                || drop(client),
+            )
+            .await)
+        }
+        Err(_) => {
+            Err(
+                reclaim_handshake_failure(
+                    tree,
+                    Refusal::Timeout.into(),
+                    reclaim_file.as_deref(),
+                    || drop(client),
+                )
+                .await,
+            )
+        }
     }
+}
+
+fn safe_catalog_model_id(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 256
+        || value.trim() != value
+        || value.starts_with('/')
+        || value.starts_with('.')
+        || value.contains("..")
+        || value.contains("://")
+        || value.contains(":/")
+    {
+        return false;
+    }
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/')
+    }) {
+        return false;
+    }
+    !value.split('/').any(str::is_empty)
 }
 
 async fn list_codex_models(
@@ -264,6 +320,7 @@ async fn list_codex_models(
     catalog_home: Option<&Path>,
 ) -> Result<ModelCatalog, Refused> {
     let cwd = crate::catalog_dir::CatalogCwd::new()?;
+    let reclaim_file = fixture_reclaim_file(catalog_home);
     let (mut client, tree) =
         spawn_app_client(runtime, registry, cwd.path(), catalog_home).await?;
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
@@ -282,27 +339,77 @@ async fn list_codex_models(
         .map_err(|_| Refused::from(Refusal::Timeout))?
         .map_err(sdk_error)?;
 
-        tokio::time::timeout(
-            HANDSHAKE_REQUEST_BUDGET,
-            client.request::<_, ModelListResponse>(
-                codex_codes::protocol::methods::MODEL_LIST,
-                &ModelListParams::default(),
-            ),
-        )
-        .await
-        .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(sdk_error)
+        let mut models: Vec<ModelInfo> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0_usize;
+        loop {
+            if pages == MAX_MODEL_LIST_PAGES {
+                return Err(Refused {
+                    code: Refusal::ProtocolError,
+                    message: "Codex model/list exceeded the page bound".to_owned(),
+                    source: None,
+                });
+            }
+            pages += 1;
+            let response = tokio::time::timeout(
+                HANDSHAKE_REQUEST_BUDGET,
+                client.request::<_, ModelListResponse>(
+                    codex_codes::protocol::methods::MODEL_LIST,
+                    &ModelListParams {
+                        cursor: cursor.clone(),
+                        ..ModelListParams::default()
+                    },
+                ),
+            )
+            .await
+            .map_err(|_| Refused::from(Refusal::Timeout))?
+            .map_err(sdk_error)?;
+            let ModelListResponse { data, next_cursor } = response;
+            models.extend(
+                data.into_iter()
+                    .filter(|model| !model.hidden && safe_catalog_model_id(&model.id))
+                    .map(|model| ModelInfo {
+                        model_id: model.id,
+                        api: None,
+                        base_url: None,
+                    }),
+            );
+            let Some(next) = next_cursor.filter(|value| !value.is_empty()) else {
+                break;
+            };
+            if cursor.as_deref() == Some(next.as_str()) {
+                return Err(Refused {
+                    code: Refusal::ProtocolError,
+                    message: "Codex model/list repeated its cursor".to_owned(),
+                    source: None,
+                });
+            }
+            cursor = Some(next);
+        }
+        Ok(models)
     })
     .await;
 
-    let response = match result {
-        Ok(Ok(response)) => response,
+    let models = match result {
+        Ok(Ok(models)) => models,
         Ok(Err(error)) => {
-            return Err(reclaim_handshake_failure(tree, error, || drop(client)).await);
+            return Err(reclaim_handshake_failure(
+                tree,
+                error,
+                reclaim_file.as_deref(),
+                || drop(client),
+            )
+            .await);
         }
         Err(_) => {
             return Err(
-                reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await,
+                reclaim_handshake_failure(
+                    tree,
+                    Refusal::Timeout.into(),
+                    reclaim_file.as_deref(),
+                    || drop(client),
+                )
+                .await,
             );
         }
     };
@@ -313,18 +420,12 @@ async fn list_codex_models(
             budget: RECLAIM_BUDGET,
         })
         .await;
+    #[cfg(feature = "fixture")]
+    if let Some(path) = &reclaim_file {
+        let _ = std::fs::write(path, b"reclaimed");
+    }
     drop(client);
     ensure_reclaimed(proof)?;
-    let models = response
-        .data
-        .into_iter()
-        .filter(|model| !model.hidden)
-        .map(|model| ModelInfo {
-            model_id: model.id,
-            api: None,
-            base_url: None,
-        })
-        .collect();
     Ok(ModelCatalog::readonly(
         CatalogSource::CodexModelList,
         vec![ProviderInfo {
@@ -430,13 +531,26 @@ impl Drop for TestClient {
     }
 }
 
+fn fixture_reclaim_file(catalog_home: Option<&Path>) -> Option<std::path::PathBuf> {
+    #[cfg(feature = "fixture")]
+    {
+        catalog_home
+            .map(|home| home.join("fixture-reclaimed"))
+            .or_else(|| std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from))
+    }
+    #[cfg(not(feature = "fixture"))]
+    {
+        let _ = catalog_home;
+        None
+    }
+}
+
 async fn reclaim_handshake_failure(
     tree: TreeGuard,
     cause: Refused,
+    reclaim_file: Option<&Path>,
     before_drop: impl FnOnce(),
 ) -> Refused {
-    #[cfg(feature = "fixture")]
-    let reclaimed = std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from);
     let proof = tree
         .reclaim(ReclaimRequest {
             reason: ReclaimReason::Shutdown,
@@ -445,9 +559,11 @@ async fn reclaim_handshake_failure(
         })
         .await;
     #[cfg(feature = "fixture")]
-    if let Some(path) = reclaimed {
+    if let Some(path) = reclaim_file {
         let _ = std::fs::write(path, b"reclaimed");
     }
+    #[cfg(not(feature = "fixture"))]
+    let _ = reclaim_file;
     before_drop();
     classify_reclaim(proof, cause)
 }

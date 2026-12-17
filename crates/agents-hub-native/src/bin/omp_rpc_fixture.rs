@@ -530,6 +530,20 @@ fn models_for(scenario: &str, consent: &Consent) -> Value {
             {"provider": "alpha", "id": "bad-url", "api": "responses", "baseUrl": "https://:443"},
             {"provider": "gamma", "id": "g1", "api": "openai-completions", "baseUrl": "http://127.0.0.1:43117/v1"}
         ]}),
+        "models-malicious" => json!({"models": [
+            {"provider": "alpha", "id": "safe-model", "api": "openai-completions", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "query-url", "api": "responses", "baseUrl": "https://gateway.example/v1?api_key=secret"},
+            {"provider": "alpha", "id": "fragment-url", "api": "responses", "baseUrl": "https://gateway.example/v1#token=secret"},
+            {"provider": "alpha", "id": "file-url", "api": "responses", "baseUrl": "file://localhost/Users/alice/models"},
+            {"provider": "alpha", "id": "userinfo-url", "api": "responses", "baseUrl": "https://user:pass@gateway.example/v1"},
+            {"provider": "alpha", "id": "/Users/alice/private-model", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "/Users/alice", "id": "path-provider", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "../escape", "id": "traversal-provider", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "credential-api", "api": "api_key=secret", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "beta", "id": "https://gateway.example/v1?api_key=secret", "api": "responses", "baseUrl": "https://beta.example/v1"},
+            {"provider": "beta", "id": "user:pass@gateway.example", "api": "responses", "baseUrl": "https://beta.example/v1"},
+            {"provider": "beta", "id": "llama3:8b", "api": "openai-completions", "baseUrl": "http://[::1]:8080/v1"}
+        ]}),
         "models-missing" => json!({}),
         "models-empty" => json!({"models": []}),
         "models-two" => json!({"models": [model_json(consent), model_json(consent)]}),

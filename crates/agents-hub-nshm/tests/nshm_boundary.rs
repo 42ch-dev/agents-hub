@@ -378,3 +378,95 @@ fn model_catalog_view_serializes_without_host_details() {
         );
     }
 }
+
+#[test]
+fn model_catalog_conversion_filters_unsafe_values() {
+    use agents_hub_core::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo};
+    use agents_hub_nshm::{ModelCatalogView, ModelView};
+
+    let catalog = ModelCatalog::customizable(
+        CatalogSource::OmpRpcAvailableModels,
+        vec![
+            ProviderInfo {
+                id: "safe".to_owned(),
+                models: vec![
+                    ModelInfo {
+                        model_id: "safe-model".to_owned(),
+                        api: Some("openai-completions".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "query".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/v1?api_key=secret".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "fragment".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/v1#token=secret".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "file".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("file://localhost/Users/alice/models".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "userinfo".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://user:pass@gateway.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "/Users/alice/private-model".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "credential-api".to_owned(),
+                        api: Some("api_key=secret".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "traversal".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/../v1".to_owned()),
+                    },
+                ],
+            },
+            ProviderInfo {
+                id: "/Users/alice".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "safe-model".to_owned(),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: Some("https://alpha.example/v1".to_owned()),
+                }],
+            },
+        ],
+    );
+    let view: ModelCatalogView = catalog.into();
+    assert_eq!(view.providers.len(), 1);
+    assert_eq!(view.providers[0].id, "safe");
+    assert_eq!(
+        view.providers[0].models,
+        [ModelView {
+            model_id: "safe-model".to_owned(),
+            api: Some("openai-completions".to_owned()),
+            base_url: Some("https://alpha.example/v1".to_owned()),
+        }]
+    );
+    let text = to_json(&view).to_string();
+    for marker in [
+        "alice",
+        "api_key",
+        "secret",
+        "file://",
+        "user:pass",
+        "gateway.example",
+        "private-model",
+        "../",
+    ] {
+        assert!(
+            !text.contains(marker),
+            "unsafe catalog value leaked ({marker}):\n{text}"
+        );
+    }
+}

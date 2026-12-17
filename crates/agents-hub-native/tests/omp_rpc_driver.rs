@@ -323,6 +323,15 @@ fn assert_clean_proof(proof: &agents_hub_core::supervise::ReclaimProof) {
     }
 }
 
+#[test]
+fn omp_rpc_driver_stays_copy_and_clone() {
+    fn assert_copy<T: Copy + Clone>() {}
+    assert_copy::<OmpRpcDriver>();
+    let driver = OmpRpcDriver::new();
+    let copy = driver;
+    assert_eq!(driver.id(), copy.id());
+}
+
 #[tokio::test]
 async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent() {
     let fixture = Fixture::new();
@@ -479,6 +488,63 @@ async fn catalog_skips_blank_and_unreadable_available_models() {
             },
         ]
     );
+    assert!(!catalog_home.path().join("fixture-prompts.log").exists());
+    assert!(!catalog_home.path().join("models.yml").exists());
+    assert!(!catalog_home.path().join(".omp").exists());
+}
+
+#[tokio::test]
+async fn catalog_skips_unsafe_credentials_paths_and_urls() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(
+        catalog_home.path().join("fixture-scenario"),
+        "models-malicious",
+    )
+    .expect("scenario");
+    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("omp catalog");
+    assert_eq!(
+        catalog.providers,
+        vec![
+            ProviderInfo {
+                id: "alpha".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "safe-model".to_owned(),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: Some("https://alpha.example/v1".to_owned()),
+                }],
+            },
+            ProviderInfo {
+                id: "beta".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "llama3:8b".to_owned(),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: Some("http://[::1]:8080/v1".to_owned()),
+                }],
+            },
+        ]
+    );
+    let text = serde_json::to_string(&catalog).expect("catalog json");
+    for marker in [
+        "alice",
+        "api_key",
+        "secret",
+        "file://",
+        "user:pass",
+        "gateway.example",
+        "private-model",
+        "../",
+    ] {
+        assert!(
+            !text.contains(marker),
+            "unsafe catalog value leaked: {marker}"
+        );
+    }
     assert!(!catalog_home.path().join("fixture-prompts.log").exists());
     assert!(!catalog_home.path().join("models.yml").exists());
     assert!(!catalog_home.path().join(".omp").exists());

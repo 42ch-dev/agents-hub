@@ -575,6 +575,169 @@ pub struct ModelCatalogView {
     pub readonly_reason: Option<String>,
 }
 
+const MAX_CATALOG_NAME_BYTES: usize = 128;
+const MAX_CATALOG_MODEL_BYTES: usize = 256;
+const MAX_CATALOG_URL_BYTES: usize = 2048;
+
+fn safe_catalog_name(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_NAME_BYTES
+        || value.trim() != value
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || value.contains("..")
+    {
+        return false;
+    }
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+}
+
+fn safe_catalog_model_id(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_MODEL_BYTES
+        || value.trim() != value
+        || value.starts_with('/')
+        || value.starts_with('.')
+        || value.contains("..")
+        || value.contains("://")
+        || value.contains(":/")
+    {
+        return false;
+    }
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/')
+    }) {
+        return false;
+    }
+    !value.split('/').any(str::is_empty)
+}
+
+fn safe_catalog_authority(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    {
+        return false;
+    }
+    match port {
+        Some(port) => port.parse::<u16>().is_ok_and(|port| port > 0),
+        None => true,
+    }
+}
+
+fn safe_catalog_base_url(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_URL_BYTES
+        || value.trim() != value
+        || value.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '?' | '#' | '\\' | '@' | '%')
+        })
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    if !safe_catalog_authority(authority) {
+        return false;
+    }
+    let Some(path) = path else {
+        return true;
+    };
+    if path.is_empty() {
+        return true;
+    }
+    if path.starts_with('/') {
+        return false;
+    }
+    let mut segments = path.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segment == "." || segment == ".." {
+            return false;
+        }
+        if segment.is_empty() && segments.peek().is_some() {
+            return false;
+        }
+        if !segment
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+impl ModelView {
+    fn safe_from(model: ModelInfo) -> Option<Self> {
+        if !safe_catalog_model_id(&model.model_id)
+            || model.api.as_deref().is_some_and(|api| !safe_catalog_name(api))
+            || model
+                .base_url
+                .as_deref()
+                .is_some_and(|url| !safe_catalog_base_url(url))
+        {
+            return None;
+        }
+        Some(Self {
+            model_id: model.model_id,
+            api: model.api,
+            base_url: model.base_url,
+        })
+    }
+}
+
+impl ProviderView {
+    fn safe_from(provider: ProviderInfo) -> Option<Self> {
+        if !safe_catalog_name(&provider.id) {
+            return None;
+        }
+        Some(Self {
+            id: provider.id,
+            models: provider
+                .models
+                .into_iter()
+                .filter_map(ModelView::safe_from)
+                .collect(),
+        })
+    }
+}
+
 impl From<ModelCatalog> for ModelCatalogView {
     fn from(catalog: ModelCatalog) -> Self {
         let source = match catalog.source {
@@ -587,30 +750,11 @@ impl From<ModelCatalog> for ModelCatalogView {
             providers: catalog
                 .providers
                 .into_iter()
-                .map(ProviderView::from)
+                .filter_map(ProviderView::safe_from)
                 .collect(),
             source: source.to_owned(),
             customizable: catalog.customizable,
             readonly_reason: catalog.readonly_reason,
-        }
-    }
-}
-
-impl From<ProviderInfo> for ProviderView {
-    fn from(provider: ProviderInfo) -> Self {
-        Self {
-            id: provider.id,
-            models: provider.models.into_iter().map(ModelView::from).collect(),
-        }
-    }
-}
-
-impl From<ModelInfo> for ModelView {
-    fn from(model: ModelInfo) -> Self {
-        Self {
-            model_id: model.model_id,
-            api: model.api,
-            base_url: model.base_url,
         }
     }
 }
