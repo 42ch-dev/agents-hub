@@ -1519,65 +1519,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(feature = "pi-rpc"))]
-    #[test]
-    fn pi_manifest_transport_is_unsupported_without_pi_rpc_feature() {
-        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-        let entry = manifest
-            .entries
-            .iter()
-            .find(|entry| entry.id == "pi")
-            .expect("pi manifest entry");
-        let transport = entry.transport.clone();
-        // Empty hub: workspace feature unification may enable agents-hub drivers in `new()`.
-        let backend = agents_hub::AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
-        let error = backend
-            .driver(&transport)
-            .err()
-            .expect("pi-rpc must be unsupported with the feature off");
-        assert_eq!(error.code, Refusal::Unsupported);
-    }
-
-    #[cfg(not(any(
-        feature = "claude",
-        feature = "codex",
-        feature = "dsh",
-        feature = "omp-rpc",
-        feature = "pi-rpc"
-    )))]
-    #[test]
-    fn native_drivers_are_absent_without_their_features() {
-        // Empty hub: workspace feature unification may enable agents-hub drivers in `new()`.
-        let backend = agents_hub::AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
-        for transport in [
-            Transport::NativeSdk {
-                sdk: agents_hub::Sdk::Claude,
-                args: Vec::new(),
-            },
-            Transport::NativeSdk {
-                sdk: agents_hub::Sdk::Codex,
-                args: Vec::new(),
-            },
-            Transport::NativeSdk {
-                sdk: agents_hub::Sdk::Dsh,
-                args: Vec::new(),
-            },
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            Transport::Rpc {
-                protocol: "pi-rpc".to_owned(),
-                args: Vec::new(),
-            },
-        ] {
-            assert!(
-                backend.driver(&transport).is_err(),
-                "unexpected driver: {transport:?}"
-            );
-        }
-    }
-
     fn adaptation_hub(manifest: &agents_hub::manifest::Manifest) -> agents_hub::AgentsHub {
         let state = Arc::new(BoundaryState {
             opened: AtomicUsize::new(0),

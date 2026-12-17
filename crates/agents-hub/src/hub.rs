@@ -11,13 +11,21 @@ use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{Capabilities, Driver, ModelCatalog, ProbeReport, Session, SessionOptions, Transport};
 
+type DriverEntries = Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>;
+
 /// One hub over a runtime registry, a verified-handle transport map and an ordered driver set.
 #[derive(Clone)]
 pub struct AgentsHub {
     registry: RuntimeRegistry,
     runtimes: Arc<Mutex<BTreeMap<String, Transport>>>,
-    drivers: Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>,
+    drivers: DriverEntries,
     cwd: PathBuf,
+}
+
+impl Default for AgentsHub {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AgentsHub {
