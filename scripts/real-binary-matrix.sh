@@ -101,7 +101,8 @@ if [[ $MODE != dry-run ]]; then
       CONFORMANCE="$ROOT/target/debug/agents-hub-conformance"
     fi
     if [[ -z $CONFORMANCE ]]; then
-      cargo build --locked -p agents-hub-conformance --features tier2
+      # Cargo.lock is untracked, so a clean checkout cannot satisfy --locked.
+      cargo build -p agents-hub-conformance --features tier2
       CONFORMANCE="$ROOT/target/debug/agents-hub-conformance"
     fi
   fi
