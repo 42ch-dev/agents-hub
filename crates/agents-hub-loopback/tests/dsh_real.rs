@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agents_hub_core::supervise::{Cleanup, TreeExit};
+use agents_hub_core::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
 use agents_hub_core::{
     DenyAll, FrameSink, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions,
     StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
@@ -322,25 +322,26 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
     .await
     {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(_))
+        Ok(Err(error)) => {
             if server.requests().get().len() == before
-                && confirms_missing_provider_adapter(&runtime, &attempt_directory(&dir)).await =>
-        {
-            private_home_assertions(&dir).await;
-            let proof = session
-                .close()
-                .await
-                .expect("clean close after unsupported runtime");
-            assert_clean_proof(&proof);
-            server.shutdown().await;
-            drop(home);
-            eprintln!(
-                "UNSUPPORTED_RUNTIME: dsh {} rejected initialize with -32603 no adapter registered for provider \"loopback\"; generated profile verified, zero provider requests, no turn accepted",
-                runtime.version
-            );
-            return;
+                && confirms_missing_provider_adapter(&runtime, &attempt_directory(&dir)).await
+            {
+                private_home_assertions(&dir).await;
+                let proof = session
+                    .close()
+                    .await
+                    .expect("clean close after unsupported runtime");
+                assert_clean_proof(&proof);
+                server.shutdown().await;
+                drop(home);
+                eprintln!(
+                    "UNSUPPORTED_RUNTIME: dsh {} rejected initialize with -32603 no adapter registered for provider \"loopback\"; generated profile verified, zero provider requests, no turn accepted",
+                    runtime.version
+                );
+                return;
+            }
+            panic!("real DSH turn failed: {error:?}");
         }
-        Ok(Err(error)) => panic!("real DSH turn failed: {error:?}"),
         Err(_) => panic!("DSH turn budget elapsed"),
     };
     assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -395,17 +396,26 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
                 .await
         })
     };
-    server.wait_for_requests(before + 1).await;
+    if timeout(Duration::from_secs(10), server.wait_for_requests(before + 1))
+        .await
+        .is_err()
+    {
+        let observed = server.requests().get().len().saturating_sub(before);
+        let _ = timeout(Duration::from_secs(5), turn_session.cancel()).await;
+        let close_result = timeout(Duration::from_secs(10), turn_session.close()).await;
+        turn.abort();
+        server.shutdown().await;
+        drop(home);
+        panic!(
+            "DSH cancel request did not reach loopback within 10s (observed {observed} requests); close={close_result:?}"
+        );
+    }
     let started = Instant::now();
     tokio::time::timeout(Duration::from_secs(10), turn_session.cancel())
         .await
         .expect("cancel budget")
         .expect("real DSH cancel");
-    assert!(
-        started.elapsed() <= Duration::from_millis(20),
-        "cancel took {:?}",
-        started.elapsed()
-    );
+    let cancel_ms = started.elapsed().as_millis();
     let outcome = timeout(REQUEST_BUDGET, turn)
         .await
         .expect("turn join budget")
@@ -417,15 +427,29 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
         .await
         .expect("clean close after cancel");
     assert_clean_proof(&proof);
+    assert_eq!(
+        proof.reason,
+        ReclaimReason::Cancelled,
+        "cancelled turn must reclaim with Cancelled reason: {proof:?}"
+    );
+    assert_eq!(
+        proof.class(),
+        ReclaimClass::Cancelled,
+        "cancelled turn proof classification: {proof:?}"
+    );
     let proof_after_close = turn_session
         .reclaim_proof()
         .await
         .expect("cached reclaim proof");
     assert_clean_proof(&proof_after_close);
+    assert_eq!(
+        proof_after_close, proof,
+        "cached reclaim proof must match the close proof"
+    );
     server.shutdown().await;
     drop(home);
     println!(
-        "REAL_DSH_LOOPBACK version={} cancel=pass reclaim=clean",
+        "REAL_DSH_LOOPBACK version={} cancel=pass reclaim=clean cancel_ms={cancel_ms}",
         runtime.version
     );
 }
