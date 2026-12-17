@@ -236,6 +236,17 @@ pub async fn run_real(request: RealConformanceRequest) -> RealConformanceReport 
     real::run(request).await
 }
 
+/// Runs one real-binary request against an injected discovery environment and working directory.
+#[cfg(feature = "real-binaries")]
+#[doc(hidden)]
+pub async fn run_real_with_env(
+    request: RealConformanceRequest,
+    env: agents_hub_core::discovery::ProbeEnv,
+    cwd: PathBuf,
+) -> RealConformanceReport {
+    real::run_with_env(request, env, cwd).await
+}
+
 /// Runs a real-binary Tier-2 request, available only with the `tier2` feature.
 #[cfg(all(feature = "real-binaries", feature = "tier2"))]
 pub async fn run_real_tier2(request: RealConformanceRequest) -> RealConformanceReport {

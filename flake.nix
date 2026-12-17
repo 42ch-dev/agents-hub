@@ -17,8 +17,6 @@
             coreutils gnugrep findutils curl gnutar gzip xz
           ];
           shellHook = ''
-            export REAL_BINARY_MATRIX=./scripts/real-binary-matrix.json
-            export REAL_BINARY_MODE=container
             export npm_config_userconfig=/dev/null
             export npm_config_globalconfig=/dev/null
             export NPM_CONFIG_USERCONFIG=/dev/null

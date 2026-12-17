@@ -2,14 +2,16 @@
     feature = "acp",
     feature = "codex",
     feature = "dsh",
-    feature = "omp-rpc"
+    feature = "omp-rpc",
+    feature = "pi-rpc"
 ))]
 use agents_hub_core::Driver;
 #[cfg(not(any(
     feature = "acp",
     feature = "codex",
     feature = "dsh",
-    feature = "omp-rpc"
+    feature = "omp-rpc",
+    feature = "pi-rpc"
 )))]
 use agents_hub_core::Refusal;
 use agents_hub_core::{
@@ -27,11 +29,15 @@ pub(crate) enum ActiveDriver {
     Dsh(agents_hub_native::DshDriver),
     #[cfg(feature = "omp-rpc")]
     OmpRpc(agents_hub_native::OmpRpcDriver),
+    #[cfg(feature = "pi-rpc")]
+    #[allow(dead_code)]
+    PiRpc(agents_hub_native::PiRpcDriver),
     #[cfg(not(any(
         feature = "acp",
         feature = "codex",
         feature = "dsh",
-        feature = "omp-rpc"
+        feature = "omp-rpc",
+        feature = "pi-rpc"
     )))]
     Unavailable,
 }
@@ -47,11 +53,14 @@ impl ActiveDriver {
             Self::Dsh(driver) => driver.declared(),
             #[cfg(feature = "omp-rpc")]
             Self::OmpRpc(driver) => driver.declared(),
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.declared(),
             #[cfg(not(any(
                 feature = "acp",
                 feature = "codex",
                 feature = "dsh",
-                feature = "omp-rpc"
+                feature = "omp-rpc",
+                feature = "pi-rpc"
             )))]
             Self::Unavailable => Capabilities::default(),
         }
@@ -71,11 +80,14 @@ impl ActiveDriver {
             Self::Dsh(driver) => driver.probe(_runtime, _registry).await,
             #[cfg(feature = "omp-rpc")]
             Self::OmpRpc(driver) => driver.probe(_runtime, _registry).await,
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.probe(_runtime, _registry).await,
             #[cfg(not(any(
                 feature = "acp",
                 feature = "codex",
                 feature = "dsh",
-                feature = "omp-rpc"
+                feature = "omp-rpc",
+                feature = "pi-rpc"
             )))]
             Self::Unavailable => Err(Refusal::Unsupported.into()),
         }
@@ -96,11 +108,14 @@ impl ActiveDriver {
             Self::Dsh(driver) => driver.open(_runtime, _registry, _options).await,
             #[cfg(feature = "omp-rpc")]
             Self::OmpRpc(driver) => driver.open(_runtime, _registry, _options).await,
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.open(_runtime, _registry, _options).await,
             #[cfg(not(any(
                 feature = "acp",
                 feature = "codex",
                 feature = "dsh",
-                feature = "omp-rpc"
+                feature = "omp-rpc",
+                feature = "pi-rpc"
             )))]
             Self::Unavailable => Err(Refusal::Unsupported.into()),
         }

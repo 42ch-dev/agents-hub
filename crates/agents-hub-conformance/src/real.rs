@@ -18,6 +18,21 @@ use crate::{
 const TIER2_UNAVAILABLE: &str = "loopback API unavailable in this build";
 
 pub(super) async fn run(request: RealConformanceRequest) -> RealConformanceReport {
+    run_inner(request, None).await
+}
+
+pub(super) async fn run_with_env(
+    request: RealConformanceRequest,
+    env: ProbeEnv,
+    cwd: PathBuf,
+) -> RealConformanceReport {
+    run_inner(request, Some((env, cwd))).await
+}
+
+async fn run_inner(
+    request: RealConformanceRequest,
+    injected: Option<(ProbeEnv, PathBuf)>,
+) -> RealConformanceReport {
     let started = Instant::now();
     let mut checks = Vec::new();
     let mut reclaim = None;
@@ -48,10 +63,14 @@ pub(super) async fn run(request: RealConformanceRequest) -> RealConformanceRepor
         );
         status = RealStatus::Unsupported;
     } else {
-        let outcome = tokio::time::timeout(
-            request.timeout,
-            run_tier1(&entry, &mut checks, &mut reclaim),
-        )
+        let outcome = tokio::time::timeout(request.timeout, async {
+            match injected {
+                Some((env, cwd)) => {
+                    run_tier1_with_env(&entry, &mut checks, &mut reclaim, env, cwd).await
+                }
+                None => run_tier1(&entry, &mut checks, &mut reclaim).await,
+            }
+        })
         .await;
         status = match outcome {
             Ok(Ok(status)) => status,
@@ -121,6 +140,32 @@ async fn run_tier1(
     checks: &mut Vec<RealCheckResult>,
     reclaim: &mut Option<ReclaimProofReport>,
 ) -> Result<RealStatus, Refusal> {
+    let temp = TempDir::new().map_err(|_| Refusal::Internal)?;
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).map_err(|_| Refusal::Internal)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| Refusal::Internal)?;
+    }
+    let env = ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home,
+        uid: current_uid(),
+        deadline: Duration::from_secs(5),
+        env: HashMap::new(),
+    };
+    run_tier1_with_env(entry, checks, reclaim, env, temp.path().to_path_buf()).await
+}
+
+async fn run_tier1_with_env(
+    entry: &str,
+    checks: &mut Vec<RealCheckResult>,
+    reclaim: &mut Option<ReclaimProofReport>,
+    env: ProbeEnv,
+    cwd: PathBuf,
+) -> Result<RealStatus, Refusal> {
     let manifest = Discovery::builtin_manifest().map_err(|_| Refusal::InvalidInput)?;
     let selected = manifest
         .normalize(entry)
@@ -138,26 +183,12 @@ async fn run_tier1(
         Transport::Rpc { protocol, .. } if protocol == "omp-rpc" => {
             active_omp().ok_or(Refusal::Unsupported)?
         }
+        Transport::Rpc { protocol, .. } if protocol == "pi-rpc" => {
+            active_pi().ok_or(Refusal::Unsupported)?
+        }
         Transport::Rpc { .. } => return Err(Refusal::Unsupported),
     };
 
-    let _ = driver;
-    let temp = TempDir::new().map_err(|_| Refusal::Internal)?;
-    let home = temp.path().join("home");
-    std::fs::create_dir_all(&home).map_err(|_| Refusal::Internal)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| Refusal::Internal)?;
-    }
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
     let registry = agents_hub_core::RuntimeRegistry::new();
     let discovery = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
     if !discovery
@@ -249,7 +280,8 @@ async fn run_tier1(
     let probe = match tokio::time::timeout(Duration::from_secs(15), driver.probe(&runtime, &registry)).await {
         Ok(Ok(report)) => report,
         Ok(Err(error)) => {
-            let classified = classify_probe_refusal(error.code, false);
+            let clean_reclaim = probe_reclaim_clean(error.code);
+            let classified = classify_probe_refusal(error.code, clean_reclaim);
             push(
                 checks,
                 "probe",
@@ -286,7 +318,7 @@ async fn run_tier1(
         &registry,
         SessionOptions {
             policy: DenyAll::policy(),
-            cwd: temp.path().to_path_buf(),
+            cwd,
         },
     )
     .await
@@ -371,6 +403,12 @@ async fn run_tier1(
     Ok(status)
 }
 
+fn probe_reclaim_clean(code: Refusal) -> bool {
+    // Driver probes reclaim their tree before returning; an unclean reclaim is
+    // surfaced as a reclaim refusal, so other refusals carry a clean reclaim.
+    !matches!(code, Refusal::DescendantsAlive | Refusal::ReclaimUnverified)
+}
+
 fn classify_probe_refusal(code: Refusal, clean_reclaim: bool) -> RealStatus {
     match code {
         Refusal::ProbeFailed | Refusal::CapabilityUnproven if clean_reclaim => RealStatus::VendorAuthLocked,
@@ -433,13 +471,36 @@ fn redact_text(value: &str) -> String {
     if output.contains("token=") || output.contains("api_key=") || output.contains("password=") {
         output = "[credential]".to_owned();
     }
-    if output
-        .split(|character: char| !character.is_ascii_digit())
-        .any(|part| part.len() >= 4 && part.parse::<u64>().is_ok())
-    {
+    output
+        .split_whitespace()
+        .map(redact_token)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn redact_token(token: &str) -> String {
+    if let Some(index) = token.find(['=', ':']) {
+        let key = token[..index]
+            .trim_matches(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "pid"
+                | "pgid"
+                | "ppid"
+                | "sid"
+                | "process_id"
+                | "process_identity"
+                | "leader_pid"
+                | "child_pid"
+        ) {
+            return format!("{}[process-identity]", &token[..=index]);
+        }
+    }
+    if token.len() >= 4 && token.bytes().all(|byte| byte.is_ascii_digit()) {
         return "[process-identity]".to_owned();
     }
-    output
+    token.to_owned()
 }
 
 #[cfg(feature = "acp")]
@@ -492,6 +553,16 @@ fn active_omp() -> Option<ActiveDriver> {
 
 #[cfg(not(feature = "omp-rpc"))]
 fn active_omp() -> Option<ActiveDriver> {
+    None
+}
+
+#[cfg(feature = "pi-rpc")]
+fn active_pi() -> Option<ActiveDriver> {
+    Some(ActiveDriver::PiRpc(agents_hub_native::PiRpcDriver::new()))
+}
+
+#[cfg(not(feature = "pi-rpc"))]
+fn active_pi() -> Option<ActiveDriver> {
     None
 }
 
@@ -559,47 +630,6 @@ mod tests {
         assert!(json.contains("\"tier\":\"tier1\""));
     }
 
-    #[tokio::test]
-    async fn local_acp_process_probe_and_reclaim_pass() {
-        let Ok(binary) = std::env::var("CARGO_BIN_EXE_acp-peer-fixture") else {
-            return;
-        };
-        let root = TempDir::new().expect("temporary root");
-        let home = root.path().join("home");
-        std::fs::create_dir_all(home.join("bin")).expect("private bin");
-        let target = home.join("bin/hermes");
-        std::fs::copy(binary, &target).expect("copy ACP fixture");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
-                .expect("trusted mode");
-        }
-        let env = ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home,
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        };
-        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-        let registry = agents_hub_core::RuntimeRegistry::new();
-        let discovery = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
-        let runtime = discovery.candidates.iter().find_map(|(command, verdict)| {
-            (command == "hermes").then_some(verdict).and_then(|verdict| match verdict {
-                Discovered::Verified(handle) => Some(handle.clone()),
-                _ => None,
-            })
-        });
-        let Some(_runtime) = runtime else {
-            // A host install must not make this local fixture assertion ambiguous.
-            return;
-        };
-        let report = run(request("hermes", ConformanceTier::Tier1)).await;
-        assert_eq!(report.status, RealStatus::Pass, "{report:?}");
-        assert!(report.reclaim.is_some());
-    }
-
     #[cfg(feature = "tier2")]
     #[tokio::test]
     async fn tier2_api_is_explicitly_unavailable() {
@@ -618,10 +648,41 @@ mod tests {
     }
 
     #[test]
+    fn redaction_preserves_metrics_and_redacts_process_identities() {
+        let text = redact_text(
+            "handshake_ms=1234 duration_ms=9876 pid=4321 pgid:5678 leader_pid=2468 9001",
+        );
+        assert!(text.contains("handshake_ms=1234"), "{text}");
+        assert!(text.contains("duration_ms=9876"), "{text}");
+        assert!(text.contains("pid=[process-identity]"), "{text}");
+        assert!(text.contains("pgid:[process-identity]"), "{text}");
+        assert!(text.contains("leader_pid=[process-identity]"), "{text}");
+        assert!(!text.contains("4321"), "{text}");
+        assert!(!text.contains("5678"), "{text}");
+        assert!(!text.contains("2468"), "{text}");
+        assert!(!text.contains("9001"), "{text}");
+    }
+
+    #[test]
     fn vendor_auth_classification_requires_refusal_and_clean_reclaim() {
         assert_eq!(classify_probe_refusal(Refusal::ProbeFailed, false), RealStatus::Unverified);
         assert_eq!(classify_probe_refusal(Refusal::ProbeFailed, true), RealStatus::VendorAuthLocked);
         assert_eq!(classify_probe_refusal(Refusal::ProtocolError, true), RealStatus::Fail);
+        assert!(probe_reclaim_clean(Refusal::ProbeFailed));
+        assert_eq!(
+            classify_probe_refusal(
+                Refusal::ProbeFailed,
+                probe_reclaim_clean(Refusal::ProbeFailed)
+            ),
+            RealStatus::VendorAuthLocked
+        );
+        for code in [Refusal::DescendantsAlive, Refusal::ReclaimUnverified] {
+            assert!(!probe_reclaim_clean(code));
+            assert_eq!(
+                classify_probe_refusal(code, probe_reclaim_clean(code)),
+                RealStatus::Fail
+            );
+        }
     }
 
     #[test]

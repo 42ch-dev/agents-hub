@@ -9,6 +9,7 @@ SUMMARY=""
 CONFORMANCE="${AGENTS_HUB_CONFORMANCE:-}"
 ENTRIES=()
 TIMEOUT_MS=30000
+TMP=""
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 2; }
 usage() {
@@ -35,6 +36,7 @@ done
 
 [[ $MODE == host || $MODE == container || $MODE == dry-run ]] || die "invalid mode: $MODE"
 [[ $TIMEOUT_MS =~ ^[1-9][0-9]*$ ]] || die "--timeout-ms must be positive"
+PROBE_WATCHDOG_SECONDS=$(( (TIMEOUT_MS + 999) / 1000 ))
 command -v jq >/dev/null 2>&1 || die "jq is required"
 [[ -f $MATRIX ]] || die "matrix not found: $MATRIX"
 MATRIX=$(cd -- "$(dirname -- "$MATRIX")" && pwd)/$(basename -- "$MATRIX")
@@ -67,6 +69,7 @@ case $(uname -s) in
 esac
 
 ROWS="$MATRIX"
+trap '[[ $ROWS == "$MATRIX" ]] || rm -f -- "$ROWS"; [[ -z ${TMP:-} ]] || rm -rf -- "$TMP"' EXIT
 if ((${#ENTRIES[@]})); then
   ROWS=$(mktemp)
   : > "$ROWS"
@@ -86,7 +89,9 @@ fi
 if [[ -z $OUTPUT ]]; then
   OUTPUT="$ROOT/.mstar/iterations/003-real-tests-herdr-coverage/evidence/003-real-conformance-$MODE.json"
 fi
-if [[ -z $SUMMARY ]]; then SUMMARY="${OUTPUT%.json}.md"; fi
+if [[ -z $SUMMARY ]]; then
+  if [[ $OUTPUT == *.json ]]; then SUMMARY="${OUTPUT%.json}.md"; else SUMMARY="${OUTPUT}.md"; fi
+fi
 mkdir -p -- "$(dirname -- "$OUTPUT")" "$(dirname -- "$SUMMARY")"
 
 if [[ $MODE != dry-run ]]; then
@@ -104,7 +109,6 @@ if [[ $MODE != dry-run ]]; then
 fi
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/agents-hub-real-matrix.XXXXXX")
-trap '[[ $ROWS == "$MATRIX" ]] || rm -f -- "$ROWS"; rm -rf -- "$TMP"' EXIT
 chmod 700 "$TMP"
 HOME_DIR="$TMP/home"
 mkdir -p "$HOME_DIR"/{.config,.local/share,.cache,.codex,.dsh} "$TMP/bin"
@@ -125,7 +129,7 @@ probe() {
   local output="$TMP/probe.out" rc=0 watchdog
   env -i "${ROW_ENV[@]}" "$command" "$@" >"$output" 2>&1 &
   local pid=$!
-  ( sleep 15; kill -TERM "$pid" 2>/dev/null || true; sleep 1; kill -KILL "$pid" 2>/dev/null || true ) &
+  ( sleep "$PROBE_WATCHDOG_SECONDS"; kill -TERM "$pid" 2>/dev/null || true; sleep 1; kill -KILL "$pid" 2>/dev/null || true ) &
   watchdog=$!
   if wait "$pid"; then rc=0; else rc=$?; fi
   kill "$watchdog" 2>/dev/null || true
@@ -167,7 +171,8 @@ while IFS= read -r row; do
     done
     probe_exit=0
     probe "$(command -v "$command")" "${PROBE_ARGS[@]}" 2>/dev/null || probe_exit=$?
-    if [[ $probe_exit -eq 0 ]] && grep -Fq -- "$version" "$TMP/probe.out"; then
+    if [[ $probe_exit -eq 0 ]] && tr -cs '0-9A-Za-z._+-' '\n' < "$TMP/probe.out" |
+      grep -Fxq -e "$version" -e "v$version"; then
       version_matches=true
     else
       version_matches=false

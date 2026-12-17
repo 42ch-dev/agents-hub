@@ -277,6 +277,58 @@ fn real_binary_exits_nonzero_for_enabled_tier2_request() {
     assert_eq!(report.status, RealStatus::Unsupported);
 }
 
+#[cfg(feature = "real-binaries")]
+#[tokio::test]
+async fn local_acp_process_probe_and_reclaim_pass() {
+    use std::collections::HashMap;
+    use std::os::unix::fs::{symlink, MetadataExt};
+    use std::path::PathBuf;
+
+    let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
+    let root = tempfile::TempDir::new().expect("temporary root");
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).expect("private bin");
+    let target = bin.join("hermes");
+    symlink(binary, &target).expect("link ACP fixture");
+    let uid = std::fs::metadata(&home).expect("home metadata").uid();
+    let env = agents_hub_core::discovery::ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home,
+        uid,
+        deadline: Duration::from_secs(5),
+        env: HashMap::new(),
+    };
+    let report = agents_hub_conformance::run_real_with_env(
+        RealConformanceRequest {
+            entry: "hermes".to_owned(),
+            tier: ConformanceTier::Tier1,
+            timeout: Duration::from_secs(30),
+        },
+        env,
+        root.path().to_path_buf(),
+    )
+    .await;
+    assert_eq!(report.status, RealStatus::Pass, "{report:?}");
+    assert!(report.reclaim.is_some(), "{report:?}");
+    assert!(report.checks.iter().any(|check| check.name == "probe"));
+    assert!(report.checks.iter().any(|check| check.name == "cancel_close"));
+}
+
+#[cfg(feature = "real-binaries")]
+#[test]
+fn real_without_entry_exits_with_usage_error() {
+    let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
+    let output = Command::new(binary)
+        .args(["--real"])
+        .output()
+        .expect("run real binary without entry");
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
+    assert!(stderr.contains("--entry"), "stderr: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+}
+
 #[test]
 fn binary_prints_one_json_report_and_exits_nonzero_on_failure() {
     let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");

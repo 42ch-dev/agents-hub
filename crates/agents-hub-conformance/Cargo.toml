@@ -17,13 +17,14 @@ tokio.workspace = true
 tempfile.workspace = true
 
 [features]
-default = ["acp", "codex", "dsh", "omp-rpc"]
+default = ["acp", "codex", "dsh", "omp-rpc", "pi-rpc"]
 acp = ["dep:agents-hub-acp"]
 codex = ["dep:agents-hub-native", "agents-hub-native/codex"]
 # Reserved driver fixture stays disabled until its feature-gated driver crate lands.
 claude = []
 dsh = ["dep:agents-hub-native", "agents-hub-native/dsh", "agents-hub-native/fixture"]
 omp-rpc = ["dep:agents-hub-native", "agents-hub-native/omp-rpc", "agents-hub-native/fixture"]
+pi-rpc = ["dep:agents-hub-native", "agents-hub-native/pi-rpc", "agents-hub-native/fixture"]
 real-binaries = []
 # Reserved until Track B merges the loopback crate's public API.
 tier2 = ["real-binaries"]

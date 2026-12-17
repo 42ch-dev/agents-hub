@@ -69,6 +69,11 @@ fn parse_real_args(args: &[String]) -> Option<RealArgs> {
         }
         index += 1;
     }
+    if parsed.entry.is_none() {
+        eprintln!("missing value for --entry");
+        eprintln!("usage: agents-hub-conformance --real --entry ID [--tier tier1|tier2] [--timeout-ms N] [--output FILE]");
+        std::process::exit(2);
+    }
     Some(parsed)
 }
 
@@ -212,6 +217,10 @@ fn main() {
     }
     // Public DSH and omp-rpc drivers launch the verified fixture binary with
     // their own protocol arguments; serve the matching deterministic fixture.
+    if args.first().map(String::as_str) == Some("acp") {
+        fixture_server::run(&["acp".to_owned()]);
+        return;
+    }
     if args.windows(2).any(|pair| pair == ["--profile", "sdk"]) {
         fixture_server::run(&["dsh".to_owned()]);
         return;
