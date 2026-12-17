@@ -320,18 +320,375 @@ enum PairKind {
     TaggedUnion,
 }
 
+/// A reviewed Rust source label paired with its NSHM declaration. The label is
+/// derived from the same tokens the typed probe uses, so a wrong source label
+/// cannot pass the table check.
+#[derive(Debug, Clone, Copy)]
+struct FieldPair {
+    rust: &'static str,
+    nshm: &'static str,
+    derived: fn() -> &'static str,
+}
+
+macro_rules! field {
+    ($ty:ty, $field:ident, $nshm:literal) => {
+        FieldPair {
+            rust: stringify!($field),
+            nshm: $nshm,
+            derived: {
+                fn probe(value: &$ty) {
+                    let _ = &value.$field;
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    stringify!($field)
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! qualified_field {
+    ($ty:ty, $owner:ident, $field:ident, $nshm:literal) => {
+        FieldPair {
+            rust: concat!(stringify!($owner), ".", stringify!($field)),
+            nshm: $nshm,
+            derived: {
+                fn probe(value: &$ty) {
+                    let _ = &value.$field;
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    assert!(
+                        std::any::type_name::<$ty>().ends_with(concat!("::", stringify!($owner))),
+                        "Rust owner label does not name the anchored type"
+                    );
+                    concat!(stringify!($owner), ".", stringify!($field))
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! method_field {
+    ($ty:ty, $owner:ident, $method:ident, $nshm:literal) => {
+        FieldPair {
+            rust: concat!(stringify!($owner), "::", stringify!($method)),
+            nshm: $nshm,
+            derived: {
+                fn probe(value: &$ty) {
+                    let _ = value.$method();
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    assert!(
+                        std::any::type_name::<$ty>().ends_with(concat!("::", stringify!($owner))),
+                        "Rust owner label does not name the anchored type"
+                    );
+                    concat!(stringify!($owner), "::", stringify!($method))
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! method_plain_field {
+    ($ty:ty, $method:ident, $nshm:literal) => {
+        FieldPair {
+            rust: stringify!($method),
+            nshm: $nshm,
+            derived: {
+                fn probe(value: &$ty) {
+                    let _ = value.$method();
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    stringify!($method)
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! variant_field {
+    ($ty:ty, $owner:ident, $variant:ident, $nshm:literal) => {
+        FieldPair {
+            rust: concat!(stringify!($owner), "::", stringify!($variant)),
+            nshm: $nshm,
+            derived: {
+                fn probe(_value: &$ty) {
+                    type Ty = $ty;
+                    let _ = Ty::$variant;
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    assert!(
+                        std::any::type_name::<$ty>().ends_with(concat!("::", stringify!($owner))),
+                        "Rust owner label does not name the anchored type"
+                    );
+                    concat!(stringify!($owner), "::", stringify!($variant))
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! variants_field {
+    ($ty:ty, $owner:ident, $a:ident, $b:ident, $c:ident, $d:ident, $nshm:literal) => {
+        FieldPair {
+            rust: concat!(
+                stringify!($a),
+                "/",
+                stringify!($b),
+                "/",
+                stringify!($c),
+                "/",
+                stringify!($d)
+            ),
+            nshm: $nshm,
+            derived: {
+                fn probe(_value: &$ty) {
+                    type Ty = $ty;
+                    let _ = (Ty::$a, Ty::$b, Ty::$c, Ty::$d);
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    assert!(
+                        std::any::type_name::<$ty>().ends_with(concat!("::", stringify!($owner))),
+                        "Rust owner label does not name the anchored type"
+                    );
+                    concat!(
+                        stringify!($a),
+                        "/",
+                        stringify!($b),
+                        "/",
+                        stringify!($c),
+                        "/",
+                        stringify!($d)
+                    )
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! payload_type_field {
+    ($ty:ty, $variant:ident, $binding:ident, $payload:ty, $payload_name:ident, $nshm:literal) => {
+        FieldPair {
+            rust: stringify!($payload_name),
+            nshm: $nshm,
+            derived: {
+                fn probe(value: &$ty) {
+                    type Ty = $ty;
+                    if let Ty::$variant($binding) = value {
+                        let _: &$payload = $binding;
+                    }
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    assert!(
+                        std::any::type_name::<$payload>()
+                            .ends_with(concat!("::", stringify!($payload_name))),
+                        "Rust payload label does not name the anchored type"
+                    );
+                    stringify!($payload_name)
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! nested_field {
+    ($ty:ty, $outer:ident, $nested:ty, $variant:ident, $inner:ident, $nshm:literal) => {
+        FieldPair {
+            rust: concat!(stringify!($outer), ".", stringify!($inner)),
+            nshm: $nshm,
+            derived: {
+                fn probe(value: &$ty) {
+                    type Nested = $nested;
+                    if let Nested::$variant { $inner } = &value.$outer {
+                        let _ = $inner;
+                    }
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    concat!(stringify!($outer), ".", stringify!($inner))
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! paired_fields_field {
+    ($ty:ty, $owner:ident, $a:ident, $b:ident, $nshm:literal) => {
+        FieldPair {
+            rust: concat!(stringify!($a), "/", stringify!($b)),
+            nshm: $nshm,
+            derived: {
+                fn probe(value: &$ty) {
+                    let _ = (&value.$a, &value.$b);
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    assert!(
+                        std::any::type_name::<$ty>().ends_with(concat!("::", stringify!($owner))),
+                        "Rust owner label does not name the anchored type"
+                    );
+                    concat!(stringify!($a), "/", stringify!($b))
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! module_paired_fields_field {
+    ($ty:ty, $module:ident, $owner:ident, $a:ident, $b:ident, $nshm:literal) => {
+        FieldPair {
+            rust: concat!(
+                stringify!($module),
+                "::",
+                stringify!($owner),
+                ".",
+                stringify!($a),
+                "/",
+                stringify!($b)
+            ),
+            nshm: $nshm,
+            derived: {
+                fn probe(value: &$ty) {
+                    let _ = (&value.$a, &value.$b);
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    assert!(
+                        std::any::type_name::<$ty>().ends_with(concat!(
+                            "::",
+                            stringify!($module),
+                            "::",
+                            stringify!($owner)
+                        )),
+                        "Rust module/owner label does not name the anchored type"
+                    );
+                    concat!(
+                        stringify!($module),
+                        "::",
+                        stringify!($owner),
+                        ".",
+                        stringify!($a),
+                        "/",
+                        stringify!($b)
+                    )
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! type_field {
+    ($ty:ty, $name:ident, $nshm:literal) => {
+        FieldPair {
+            rust: stringify!($name),
+            nshm: $nshm,
+            derived: {
+                fn derived() -> &'static str {
+                    assert!(
+                        std::any::type_name::<$ty>().ends_with(concat!("::", stringify!($name))),
+                        "Rust type label does not name the anchored type"
+                    );
+                    stringify!($name)
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! string_member {
+    ($ty:ty, $variant:ident, $nshm:literal) => {
+        FieldPair {
+            rust: stringify!($variant),
+            nshm: $nshm,
+            derived: {
+                fn probe(_value: &$ty) {
+                    type Ty = $ty;
+                    let _ = Ty::$variant;
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    stringify!($variant)
+                }
+                derived
+            },
+        }
+    };
+}
+
+macro_rules! tagged_variant {
+    ($ty:ty, $variant:ident, $kind:literal, $fields:expr) => {
+        TaggedVariant {
+            rust: stringify!($variant),
+            derived: {
+                fn probe(value: &$ty) {
+                    type Ty = $ty;
+                    let _ = matches!(value, Ty::$variant { .. });
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    stringify!($variant)
+                }
+                derived
+            },
+            kind: $kind,
+            fields: $fields,
+        }
+    };
+}
+
+macro_rules! payload_field {
+    ($ty:ty, $variant:ident, $field:ident, $nshm:literal) => {
+        FieldPair {
+            rust: stringify!($field),
+            nshm: $nshm,
+            derived: {
+                fn probe(value: &$ty) {
+                    type Ty = $ty;
+                    if let Ty::$variant { $field, .. } = value {
+                        let _ = $field;
+                    }
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    stringify!($field)
+                }
+                derived
+            },
+        }
+    };
+}
+
 #[derive(Debug, Clone, Copy)]
 struct TaggedVariant {
     rust: &'static str,
+    derived: fn() -> &'static str,
     kind: &'static str,
-    fields: &'static [&'static str],
+    fields: &'static [FieldPair],
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Pair {
     rust: &'static str,
     nshm: &'static str,
-    fields: &'static [(&'static str, &'static str)],
+    fields: &'static [FieldPair],
     variants: &'static [TaggedVariant],
     kind: PairKind,
     signature: Option<&'static str>,
@@ -339,11 +696,7 @@ struct Pair {
 
 impl Pair {
     /// Pairs a Rust projection source with the complete expected NSHM field declarations.
-    const fn dto(
-        rust: &'static str,
-        nshm: &'static str,
-        fields: &'static [(&'static str, &'static str)],
-    ) -> Self {
+    const fn dto(rust: &'static str, nshm: &'static str, fields: &'static [FieldPair]) -> Self {
         Self {
             rust,
             nshm,
@@ -368,7 +721,7 @@ impl Pair {
     const fn string_union(
         rust: &'static str,
         nshm: &'static str,
-        members: &'static [(&'static str, &'static str)],
+        members: &'static [FieldPair],
     ) -> Self {
         Self {
             rust,
@@ -396,31 +749,63 @@ impl Pair {
     }
 }
 
-const REFUSAL_MEMBERS: &[(&str, &str)] = &[
-    ("NotInstalled", "NOT_INSTALLED"),
-    ("ProbeFailed", "PROBE_FAILED"),
-    ("UntrustedFile", "UNTRUSTED_FILE"),
-    ("UnknownRuntime", "UNKNOWN_RUNTIME"),
-    ("Unsupported", "UNSUPPORTED"),
-    ("CapabilityUnproven", "CAPABILITY_UNPROVEN"),
-    ("ConsentMissing", "CONSENT_MISSING"),
-    ("PreludeStateMissing", "PRELUDE_STATE_MISSING"),
-    ("SealSystemPromptNotEmpty", "SEAL_SYSTEM_PROMPT_NOT_EMPTY"),
-    ("SealToolsNotEmpty", "SEAL_TOOLS_NOT_EMPTY"),
-    ("SealHistoryNotEmpty", "SEAL_HISTORY_NOT_EMPTY"),
-    ("PreludeModelUnreadable", "PRELUDE_MODEL_UNREADABLE"),
-    ("PreludeModelListNotPinned", "PRELUDE_MODEL_LIST_NOT_PINNED"),
-    ("DestinationChanged", "DESTINATION_CHANGED"),
-    ("UpstreamChanged", "UPSTREAM_CHANGED"),
-    ("SpawnFailed", "SPAWN_FAILED"),
-    ("ProtocolError", "PROTOCOL_ERROR"),
-    ("Timeout", "TIMEOUT"),
-    ("Cancelled", "CANCELLED"),
-    ("DescendantsAlive", "DESCENDANTS_ALIVE"),
-    ("ReclaimUnverified", "RECLAIM_UNVERIFIED"),
-    ("InvalidInput", "INVALID_INPUT"),
-    ("HandleClosed", "HANDLE_CLOSED"),
-    ("Internal", "INTERNAL"),
+const REFUSAL_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::Refusal, NotInstalled, "NOT_INSTALLED"),
+    string_member!(agents_hub::Refusal, ProbeFailed, "PROBE_FAILED"),
+    string_member!(agents_hub::Refusal, UntrustedFile, "UNTRUSTED_FILE"),
+    string_member!(agents_hub::Refusal, UnknownRuntime, "UNKNOWN_RUNTIME"),
+    string_member!(agents_hub::Refusal, Unsupported, "UNSUPPORTED"),
+    string_member!(
+        agents_hub::Refusal,
+        CapabilityUnproven,
+        "CAPABILITY_UNPROVEN"
+    ),
+    string_member!(agents_hub::Refusal, ConsentMissing, "CONSENT_MISSING"),
+    string_member!(
+        agents_hub::Refusal,
+        PreludeStateMissing,
+        "PRELUDE_STATE_MISSING"
+    ),
+    string_member!(
+        agents_hub::Refusal,
+        SealSystemPromptNotEmpty,
+        "SEAL_SYSTEM_PROMPT_NOT_EMPTY"
+    ),
+    string_member!(
+        agents_hub::Refusal,
+        SealToolsNotEmpty,
+        "SEAL_TOOLS_NOT_EMPTY"
+    ),
+    string_member!(
+        agents_hub::Refusal,
+        SealHistoryNotEmpty,
+        "SEAL_HISTORY_NOT_EMPTY"
+    ),
+    string_member!(
+        agents_hub::Refusal,
+        PreludeModelUnreadable,
+        "PRELUDE_MODEL_UNREADABLE"
+    ),
+    string_member!(
+        agents_hub::Refusal,
+        PreludeModelListNotPinned,
+        "PRELUDE_MODEL_LIST_NOT_PINNED"
+    ),
+    string_member!(
+        agents_hub::Refusal,
+        DestinationChanged,
+        "DESTINATION_CHANGED"
+    ),
+    string_member!(agents_hub::Refusal, UpstreamChanged, "UPSTREAM_CHANGED"),
+    string_member!(agents_hub::Refusal, SpawnFailed, "SPAWN_FAILED"),
+    string_member!(agents_hub::Refusal, ProtocolError, "PROTOCOL_ERROR"),
+    string_member!(agents_hub::Refusal, Timeout, "TIMEOUT"),
+    string_member!(agents_hub::Refusal, Cancelled, "CANCELLED"),
+    string_member!(agents_hub::Refusal, DescendantsAlive, "DESCENDANTS_ALIVE"),
+    string_member!(agents_hub::Refusal, ReclaimUnverified, "RECLAIM_UNVERIFIED"),
+    string_member!(agents_hub::Refusal, InvalidInput, "INVALID_INPUT"),
+    string_member!(agents_hub::Refusal, HandleClosed, "HANDLE_CLOSED"),
+    string_member!(agents_hub::Refusal, Internal, "INTERNAL"),
 ];
 
 const PAIRS: &[Pair] = &[
@@ -428,21 +813,47 @@ const PAIRS: &[Pair] = &[
         "RuntimeHandle",
         "RuntimeView",
         &[
-            ("RuntimeHandle::as_str", "handle: string"),
-            ("VerifiedRuntime.entry_id", "entry: string"),
+            method_field!(
+                agents_hub::RuntimeHandle,
+                RuntimeHandle,
+                as_str,
+                "handle: string"
+            ),
+            qualified_field!(
+                agents_hub::VerifiedRuntime,
+                VerifiedRuntime,
+                entry_id,
+                "entry: string"
+            ),
         ],
     ),
     Pair::dto(
         "Capabilities",
         "CapabilityView",
         &[
-            ("streaming", "streaming: boolean"),
-            ("cancel", "cancel: boolean"),
-            ("zero_tool_seal", "zeroToolSeal: boolean"),
-            ("destination_attestation", "destinationAttestation: boolean"),
-            ("permission_policy", "permissionPolicy: boolean"),
-            ("mcp_injection", "mcpInjection: boolean"),
-            ("resume", "resume: boolean"),
+            field!(agents_hub::Capabilities, streaming, "streaming: boolean"),
+            field!(agents_hub::Capabilities, cancel, "cancel: boolean"),
+            field!(
+                agents_hub::Capabilities,
+                zero_tool_seal,
+                "zeroToolSeal: boolean"
+            ),
+            field!(
+                agents_hub::Capabilities,
+                destination_attestation,
+                "destinationAttestation: boolean"
+            ),
+            field!(
+                agents_hub::Capabilities,
+                permission_policy,
+                "permissionPolicy: boolean"
+            ),
+            field!(
+                agents_hub::Capabilities,
+                mcp_injection,
+                "mcpInjection: boolean"
+            ),
+            field!(agents_hub::Capabilities, resume, "resume: boolean"),
         ],
     ),
     Pair::method(
@@ -460,48 +871,95 @@ const PAIRS: &[Pair] = &[
         "ProbeReport",
         "ProbeView",
         &[
-            ("runtime", "runtime: RuntimeView"),
-            ("driver", "driver: string"),
-            ("negotiated", "negotiated: CapabilityView"),
-            ("handshake", "handshakeMs: number"),
+            field!(agents_hub::ProbeReport, runtime, "runtime: RuntimeView"),
+            field!(agents_hub::ProbeReport, driver, "driver: string"),
+            field!(
+                agents_hub::ProbeReport,
+                negotiated,
+                "negotiated: CapabilityView"
+            ),
+            field!(agents_hub::ProbeReport, handshake, "handshakeMs: number"),
         ],
     ),
     Pair::dto(
         "ModelCatalog",
         "ModelCatalogView",
         &[
-            ("providers", "providers: (ProviderView)[]"),
-            ("source", "source: string"),
-            ("customizable", "customizable: boolean"),
-            ("readonly_reason", "readonlyReason?: string | null"),
+            field!(
+                agents_hub::ModelCatalog,
+                providers,
+                "providers: (ProviderView)[]"
+            ),
+            field!(agents_hub::ModelCatalog, source, "source: string"),
+            field!(
+                agents_hub::ModelCatalog,
+                customizable,
+                "customizable: boolean"
+            ),
+            field!(
+                agents_hub::ModelCatalog,
+                readonly_reason,
+                "readonlyReason?: string | null"
+            ),
         ],
     ),
     Pair::dto(
         "ProviderInfo",
         "ProviderView",
-        &[("id", "id: string"), ("models", "models: (ModelView)[]")],
+        &[
+            field!(agents_hub::ProviderInfo, id, "id: string"),
+            field!(agents_hub::ProviderInfo, models, "models: (ModelView)[]"),
+        ],
     ),
     Pair::dto(
         "ModelInfo",
         "ModelView",
         &[
-            ("model_id", "modelId: string"),
-            ("api", "api?: string | null"),
-            ("base_url", "baseUrl?: string | null"),
+            field!(agents_hub::ModelInfo, model_id, "modelId: string"),
+            field!(agents_hub::ModelInfo, api, "api?: string | null"),
+            field!(agents_hub::ModelInfo, base_url, "baseUrl?: string | null"),
         ],
     ),
     Pair::dto(
         "Discovered",
         "DiscoveryView",
         &[
-            ("Discovered::Verified", "runtimes: (RuntimeView)[]"),
-            ("Discovered::NotInstalled", "notInstalled: (string)[]"),
-            ("Discovered::ProbeFailed", "probeFailed: (string)[]"),
-            ("Discovered::UntrustedFile", "untrusted: (string)[]"),
-            ("Adaptation", "adaptations: (AdaptationView)[]"),
-            (
-                "manifest::Entry.command/aliases",
-                "spellings: (SpellingView)[]",
+            variant_field!(
+                agents_hub::discovery::Discovered,
+                Discovered,
+                Verified,
+                "runtimes: (RuntimeView)[]"
+            ),
+            variant_field!(
+                agents_hub::discovery::Discovered,
+                Discovered,
+                NotInstalled,
+                "notInstalled: (string)[]"
+            ),
+            variant_field!(
+                agents_hub::discovery::Discovered,
+                Discovered,
+                ProbeFailed,
+                "probeFailed: (string)[]"
+            ),
+            variant_field!(
+                agents_hub::discovery::Discovered,
+                Discovered,
+                UntrustedFile,
+                "untrusted: (string)[]"
+            ),
+            type_field!(
+                agents_hub::Adaptation,
+                Adaptation,
+                "adaptations: (AdaptationView)[]"
+            ),
+            module_paired_fields_field!(
+                agents_hub::manifest::Entry,
+                manifest,
+                Entry,
+                command,
+                aliases,
+                "spellings: (SpellingView)[]"
             ),
         ],
     ),
@@ -509,27 +967,33 @@ const PAIRS: &[Pair] = &[
         "Adaptation",
         "AdaptationView",
         &[
-            ("entry", "entry: string"),
-            ("status", "status: string"),
-            ("reason", "reason: string"),
+            field!(agents_hub::Adaptation, entry, "entry: string"),
+            field!(agents_hub::Adaptation, status, "status: string"),
+            field!(agents_hub::Adaptation, reason, "reason: string"),
         ],
     ),
     Pair::dto(
         "Entry",
         "SpellingView",
         &[
-            ("id", "entry: string"),
-            ("command/aliases", "spelling: string"),
+            field!(agents_hub::manifest::Entry, id, "entry: string"),
+            paired_fields_field!(
+                agents_hub::manifest::Entry,
+                Entry,
+                command,
+                aliases,
+                "spelling: string"
+            ),
         ],
     ),
     Pair::dto(
         "Destination",
         "DestinationView",
         &[
-            ("provider", "provider: string"),
-            ("model_id", "modelId: string"),
-            ("api", "api: string"),
-            ("base_url", "baseUrl: string"),
+            field!(agents_hub::Destination, provider, "provider: string"),
+            field!(agents_hub::Destination, model_id, "modelId: string"),
+            field!(agents_hub::Destination, api, "api: string"),
+            field!(agents_hub::Destination, base_url, "baseUrl: string"),
         ],
     ),
     // The frame mapper adds `seq` and narrows Status.message to the fixed vocabulary;
@@ -538,76 +1002,147 @@ const PAIRS: &[Pair] = &[
         "TurnFrame",
         "FrameView",
         &[
-            TaggedVariant {
-                rust: "Text",
-                kind: "text",
-                fields: &["seq: number", "delta: string"],
-            },
-            TaggedVariant {
-                rust: "Thought",
-                kind: "thought",
-                fields: &["seq: number", "delta: string"],
-            },
-            TaggedVariant {
-                rust: "ToolCall",
-                kind: "tool_call",
-                fields: &[
-                    "seq: number",
-                    "id: string",
-                    "name: string",
-                    "input: unknown",
-                ],
-            },
-            TaggedVariant {
-                rust: "ToolCallUpdate",
-                kind: "tool_call_update",
-                fields: &["seq: number", "id: string", "output: string"],
-            },
-            TaggedVariant {
-                rust: "Status",
-                kind: "status",
-                fields: &[
-                    "seq: number",
-                    "message: \"starting\" | \"running\" | \"cancelling\" | \"completed\" | \"failed\"",
-                ],
-            },
+            tagged_variant!(
+                agents_hub::TurnFrame,
+                Text,
+                "text",
+                &[
+                    method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
+                    payload_field!(agents_hub::TurnFrame, Text, delta, "delta: string"),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::TurnFrame,
+                Thought,
+                "thought",
+                &[
+                    method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
+                    payload_field!(agents_hub::TurnFrame, Thought, delta, "delta: string"),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::TurnFrame,
+                ToolCall,
+                "tool_call",
+                &[
+                    method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
+                    payload_field!(agents_hub::TurnFrame, ToolCall, id, "id: string"),
+                    payload_field!(agents_hub::TurnFrame, ToolCall, name, "name: string"),
+                    payload_field!(agents_hub::TurnFrame, ToolCall, input, "input: unknown"),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::TurnFrame,
+                ToolCallUpdate,
+                "tool_call_update",
+                &[
+                    method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
+                    payload_field!(agents_hub::TurnFrame, ToolCallUpdate, id, "id: string"),
+                    payload_field!(
+                        agents_hub::TurnFrame,
+                        ToolCallUpdate,
+                        output,
+                        "output: string"
+                    ),
+                ]
+            ),
+            tagged_variant!(
+                agents_hub::TurnFrame,
+                Status,
+                "status",
+                &[
+                    method_plain_field!(agents_hub_nshm::FrameView, seq, "seq: number"),
+                    payload_field!(
+                        agents_hub::TurnFrame,
+                        Status,
+                        message,
+                        "message: \"starting\" | \"running\" | \"cancelling\" | \"completed\" | \"failed\""
+                    ),
+                ]
+            ),
         ],
     ),
     Pair::dto(
         "StopReason",
         "StopView",
         &[
-            ("EndTurn/MaxTurns/Cancelled/Refused", "reason: string"),
-            ("Refusal", "code?: RefusalCode | null"),
+            variants_field!(
+                agents_hub::StopReason,
+                StopReason,
+                EndTurn,
+                MaxTurns,
+                Cancelled,
+                Refused,
+                "reason: string"
+            ),
+            payload_type_field!(
+                agents_hub::StopReason,
+                Refused,
+                refusal,
+                agents_hub::Refusal,
+                Refusal,
+                "code?: RefusalCode | null"
+            ),
         ],
     ),
     Pair::dto(
         "TurnOutcome",
         "TurnOutcomeView",
-        &[("stop", "stop: StopView")],
+        &[field!(agents_hub::TurnOutcome, stop, "stop: StopView")],
     ),
     Pair::dto(
         "ReclaimProof",
         "ReclaimProofView",
         &[
-            ("reason", "reason: string"),
-            ("leader_exit", "leaderExit: string"),
-            ("tree_exit", "treeExit: string"),
-            ("tree_exit.survivors", "survivors: number"),
-            ("abort", "abort: string"),
-            ("cleanup", "cleanup: string"),
-            ("cleanup.escalated_to_kill", "escalatedToKill: boolean"),
-            ("class", "class: string"),
+            field!(
+                agents_hub::supervise::ReclaimProof,
+                reason,
+                "reason: string"
+            ),
+            field!(
+                agents_hub::supervise::ReclaimProof,
+                leader_exit,
+                "leaderExit: string"
+            ),
+            field!(
+                agents_hub::supervise::ReclaimProof,
+                tree_exit,
+                "treeExit: string"
+            ),
+            nested_field!(
+                agents_hub::supervise::ReclaimProof,
+                tree_exit,
+                agents_hub::supervise::TreeExit,
+                Alive,
+                survivors,
+                "survivors: number"
+            ),
+            field!(agents_hub::supervise::ReclaimProof, abort, "abort: string"),
+            field!(
+                agents_hub::supervise::ReclaimProof,
+                cleanup,
+                "cleanup: string"
+            ),
+            nested_field!(
+                agents_hub::supervise::ReclaimProof,
+                cleanup,
+                agents_hub::supervise::Cleanup,
+                Done,
+                escalated_to_kill,
+                "escalatedToKill: boolean"
+            ),
+            method_plain_field!(agents_hub::supervise::ReclaimProof, class, "class: string"),
         ],
     ),
     Pair::dto(
         "ContractView",
         "ContractView",
         &[
-            ("profile", "profile: string"),
-            (
-                "policy",
-                "policy?: (value: PermissionRequestView) => PermissionDecisionView | null",
+            field!(agents_hub_nshm::ContractView, profile, "profile: string"),
+            field!(
+                agents_hub_nshm::ContractView,
+                policy,
+                "policy?: (value: PermissionRequestView) => PermissionDecisionView | null"
             ),
         ],
     ),
@@ -615,21 +1150,40 @@ const PAIRS: &[Pair] = &[
         "TurnRequestView",
         "TurnRequestView",
         &[
-            ("profile", "profile: string"),
-            ("consent", "consent?: DestinationView | null"),
-            ("prompt", "prompt: string"),
-            ("output_schema", "outputSchema?: unknown | null"),
+            field!(agents_hub_nshm::TurnRequestView, profile, "profile: string"),
+            field!(
+                agents_hub_nshm::TurnRequestView,
+                consent,
+                "consent?: DestinationView | null"
+            ),
+            field!(agents_hub_nshm::TurnRequestView, prompt, "prompt: string"),
+            field!(
+                agents_hub_nshm::TurnRequestView,
+                output_schema,
+                "outputSchema?: unknown | null"
+            ),
         ],
     ),
     Pair::dto(
         "PermissionRequestView",
         "PermissionRequestView",
-        &[("tool", "tool: string"), ("summary", "summary: string")],
+        &[
+            field!(agents_hub_nshm::PermissionRequestView, tool, "tool: string"),
+            field!(
+                agents_hub_nshm::PermissionRequestView,
+                summary,
+                "summary: string"
+            ),
+        ],
     ),
     Pair::dto(
         "PermissionDecisionView",
         "PermissionDecisionView",
-        &[("allow", "allow: boolean")],
+        &[field!(
+            agents_hub_nshm::PermissionDecisionView,
+            allow,
+            "allow: boolean"
+        )],
     ),
     Pair::method(
         "AgentsHub::discover",
@@ -659,7 +1213,11 @@ const PAIRS: &[Pair] = &[
     Pair::dto(
         "AgentsHub::cwd",
         "OpenOptions",
-        &[("cwd", "cwd?: string | null")],
+        &[field!(
+            agents_hub_nshm::OpenOptions,
+            cwd,
+            "cwd?: string | null"
+        )],
     ),
     Pair::method(
         "Session::turn",
@@ -897,6 +1455,7 @@ enum Gap {
     MissingNshm(String),
     MissingRust(String),
     NshmFieldMismatch(String, String, String),
+    UnanchoredRustLabel(String, String, String),
     UnclassifiedRustExport(String),
     UndocumentedNshmSurface(String),
 }
@@ -917,14 +1476,38 @@ fn is_classified_rust(name: &str, pairs: &[Pair], rust_only: &[(&str, &str)]) ->
         })
 }
 
-fn expected_fields(fields: &[(&str, &str)]) -> BTreeMap<String, String> {
+fn expected_fields(fields: &[FieldPair]) -> BTreeMap<String, String> {
     fields
         .iter()
-        .map(|(_, declaration)| {
-            let declaration = normalize_declaration(declaration);
+        .map(|field| {
+            let declaration = normalize_declaration(field.nshm);
             (field_name(&declaration).to_owned(), declaration)
         })
         .collect()
+}
+
+fn field_label_gaps(pair: &Pair) -> Vec<Gap> {
+    let mut gaps = Vec::new();
+    let mut check = |label: &'static str, derived: fn() -> &'static str| {
+        let derived = derived();
+        if label != derived {
+            gaps.push(Gap::UnanchoredRustLabel(
+                pair.nshm.to_owned(),
+                label.to_owned(),
+                derived.to_owned(),
+            ));
+        }
+    };
+    for field in pair.fields {
+        check(field.rust, field.derived);
+    }
+    for variant in pair.variants {
+        check(variant.rust, variant.derived);
+        for field in variant.fields {
+            check(field.rust, field.derived);
+        }
+    }
+    gaps
 }
 
 fn diff_dto(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
@@ -969,7 +1552,7 @@ fn diff_string_union(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
     let expected: Vec<String> = pair
         .fields
         .iter()
-        .map(|(_, member)| (*member).to_owned())
+        .map(|field| field.nshm.to_owned())
         .collect();
     for member in &expected {
         if !actual.contains(member) {
@@ -1016,8 +1599,8 @@ fn diff_tagged_union(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
         let expected: BTreeMap<String, String> = variant
             .fields
             .iter()
-            .map(|declaration| {
-                let declaration = normalize_declaration(declaration);
+            .map(|field| {
+                let declaration = normalize_declaration(field.nshm);
                 (field_name(&declaration).to_owned(), declaration)
             })
             .collect();
@@ -1086,6 +1669,7 @@ fn diff(
         if is_scanned_rust_method(pair.rust) && !rust_exports.contains(pair.rust) {
             gaps.push(Gap::MissingRust(pair.rust.to_owned()));
         }
+        gaps.extend(field_label_gaps(pair));
         match pair.kind {
             PairKind::Dto => diff_dto(pair, nshm, &mut gaps),
             PairKind::StringUnion => diff_string_union(pair, nshm, &mut gaps),
@@ -1505,7 +2089,7 @@ fn refusal_and_adaptation_literals_match_core() {
         .collect();
     let table_variants: Vec<String> = REFUSAL_MEMBERS
         .iter()
-        .map(|(rust, _)| (*rust).to_owned())
+        .map(|member| member.rust.to_owned())
         .collect();
     assert_eq!(
         table_variants, rust_variants,
@@ -1566,11 +2150,45 @@ fn spelling_projection_maps_entry_id_and_noncanonical_alias() {
         .find(|pair| pair.nshm == "SpellingView")
         .expect("SpellingView pair");
     assert_eq!(pair.rust, "Entry");
-    assert!(pair.fields.contains(&("id", "entry: string")));
     assert!(
         pair.fields
-            .contains(&("command/aliases", "spelling: string"))
+            .iter()
+            .any(|field| field.rust == "id" && field.nshm == "entry: string")
     );
+    assert!(
+        pair.fields
+            .iter()
+            .any(|field| { field.rust == "command/aliases" && field.nshm == "spelling: string" })
+    );
+}
+
+#[test]
+fn diff_rejects_an_unanchored_rust_field_label() {
+    const BOGUS: &[FieldPair] = &[FieldPair {
+        rust: "nonexistent",
+        nshm: "zeroToolSeal: boolean",
+        derived: field!(
+            agents_hub::Capabilities,
+            zero_tool_seal,
+            "zeroToolSeal: boolean"
+        )
+        .derived,
+    }];
+    let bogus = Pair::dto("Capabilities", "CapabilityView", BOGUS);
+    let expected = Gap::UnanchoredRustLabel(
+        "CapabilityView".to_owned(),
+        "nonexistent".to_owned(),
+        "zero_tool_seal".to_owned(),
+    );
+    assert_eq!(field_label_gaps(&bogus), vec![expected.clone()]);
+    let gaps = diff(
+        &rust_surface(),
+        &nshm_surface(),
+        &[bogus],
+        RUST_ONLY,
+        NSHM_ONLY,
+    );
+    assert!(gaps.contains(&expected), "unexpected gaps: {gaps:#?}");
 }
 
 #[test]
