@@ -272,6 +272,18 @@ describe("next-version", () => {
     assert.match(result.stderr, /must be greater/);
   });
 
+  it("refuses an equal version in a shallow clone, where tags may be hidden", () => {
+    const source = createTaggedFixture();
+    const clone = mkdtempSync(join(tmpdir(), "agents-hub-release-shallow-"));
+    tempDirs.push(clone);
+    git(clone, ["clone", "--quiet", "--depth", "1", `file://${source}`, "."]);
+
+    const result = run(clone, "next-version.mjs", ["0.1.0"]);
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /shallow clone/);
+  });
+
   it("refuses a lower version once a release tag exists", () => {
     const root = createTaggedFixture("v0.1.0");
     const result = run(root, "next-version.mjs", ["0.0.9"]);
@@ -282,7 +294,15 @@ describe("next-version", () => {
 
   it("rejects non-strict SemVer inputs", () => {
     const root = createFixture();
-    for (const bad of ["0.02.0", "0.2.0-rc.01", "0.2.0-01", "0.2.0-", "0.2.0-alpha..1", "00.2.0"]) {
+    for (const bad of [
+      "0.02.0",
+      "0.2.0-rc.01",
+      "0.2.0-01",
+      "0.2.0-",
+      "0.2.0-alpha..1",
+      "00.2.0",
+      " 0.2.0 ",
+    ]) {
       const result = run(root, "next-version.mjs", [bad]);
       assert.notEqual(result.status, 0, `${bad} should be refused`);
       assert.match(result.stderr, /Invalid SemVer/);
@@ -363,6 +383,21 @@ describe("next-version", () => {
     const result = run(createTaggedFixture(), "next-version.mjs", ["0.1.0", "--major"]);
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /unknown argument: --major/);
+  });
+});
+
+describe("release workflow", () => {
+  it("shares the release concurrency group only for release-labelled PRs", () => {
+    const workflow = readFileSync(
+      join(SCRIPT_DIR, "../../.github/workflows/release.yml"),
+      "utf8",
+    );
+    assert.match(
+      workflow,
+      /group: \$\{\{ contains\(github\.event\.pull_request\.labels\.\*\.name, 'release'\) && 'release-main' \|\| format\('release-noop-\{0\}', github\.run_id\) \}\}/,
+    );
+    assert.match(workflow, /^\s+cancel-in-progress: false$/m);
+    assert.doesNotMatch(workflow, /^\s+group:\s*release-main\s*$/m);
   });
 });
 

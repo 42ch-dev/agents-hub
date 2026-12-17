@@ -11,9 +11,10 @@ on:
     types: [closed]
     branches: [main]
 
-# One release at a time for the whole repository.
+# One release at a time for the whole repository; non-release PR closes get a
+# run-unique group so they cannot replace a pending release run.
 concurrency:
-  group: release-main
+  group: ${{ contains(github.event.pull_request.labels.*.name, 'release') && 'release-main' || format('release-noop-{0}', github.run_id) }}
   cancel-in-progress: false
 
 permissions:

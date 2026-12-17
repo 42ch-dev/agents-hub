@@ -138,14 +138,40 @@ export function patchBump(current) {
 }
 
 /**
- * Whether any `v*` release tag exists. A repository that cannot answer (not a
- * git checkout, git missing) counts as tagged: the strict rule stays the safe
- * default.
+ * @param {string} root
+ */
+function assertNotShallow(root) {
+  // A shallow clone hides tags, so "no v* tag" would be an answer the clone
+  // cannot give. Ask first, and refuse before reading anything else.
+  const shallow = spawnSync("git", ["rev-parse", "--is-shallow-repository"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  if (shallow.status !== 0) {
+    throw new Error(
+      `could not tell whether this clone is shallow (git rev-parse exited ` +
+        `${shallow.status ?? "without a status"}); refusing to rewrite a version whose release ` +
+        "state is unknown",
+    );
+  }
+  if (shallow.stdout.trim() === "true") {
+    throw new Error(
+      "shallow clone: it hides the release tags, so the release state cannot be shown. " +
+        "Fetch the full history and the tags (git fetch --unshallow --tags) before cutting",
+    );
+  }
+}
+
+/**
+ * Whether any `v*` release tag exists. A shallow clone or failed Git probe
+ * throws, and a failing tag list counts as tagged: the strict rule stays the
+ * safe default.
  *
  * @param {string} [root]
  * @returns {boolean}
  */
 export function hasReleaseTag(root = repoRoot()) {
+  assertNotShallow(root);
   const result = spawnSync("git", ["tag", "--list", "v*"], {
     cwd: root,
     encoding: "utf8",
@@ -167,25 +193,7 @@ export function hasReleaseTag(root = repoRoot()) {
  * @returns {boolean}
  */
 export function hasTag(root, tag) {
-  // A shallow clone hides tags, so "no v<current> tag" would be an answer the
-  // clone cannot give. Ask first, and refuse before reading anything else.
-  const shallow = spawnSync("git", ["rev-parse", "--is-shallow-repository"], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  if (shallow.status !== 0) {
-    throw new Error(
-      `could not tell whether this clone is shallow (git rev-parse exited ` +
-        `${shallow.status ?? "without a status"}); refusing to rewrite a version whose release ` +
-        "state is unknown",
-    );
-  }
-  if (shallow.stdout.trim() === "true") {
-    throw new Error(
-      `shallow clone: it hides the release tags, so ${tag} cannot be shown to be unreleased. ` +
-        "Fetch the full history and the tags (git fetch --unshallow --tags) before cutting",
-    );
-  }
+  assertNotShallow(root);
   const result = spawnSync("git", ["tag", "--list", tag], { cwd: root, encoding: "utf8" });
   if (result.status !== 0) {
     throw new Error(
@@ -247,7 +255,7 @@ export function resolveNextVersion(current, input, root = repoRoot(), { prerelea
     }
     return patchBump(current);
   }
-  if (!parseVersion(input)) {
+  if (input !== input.trim() || !parseVersion(input)) {
     throw new Error(`Invalid SemVer: "${input}"`);
   }
   if (prerelease) {
