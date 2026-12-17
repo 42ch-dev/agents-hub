@@ -835,7 +835,13 @@ mod unix {
                 let stat_path = dir_entry.path().join("stat");
                 let stat = match std::fs::read(&stat_path) {
                     Ok(stat) => stat,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            || error.raw_os_error()
+                                == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+                    {
+                        continue;
+                    }
                     Err(error) => {
                         return Err(format!("cannot read {}: {error}", stat_path.display()));
                     }

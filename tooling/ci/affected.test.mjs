@@ -539,7 +539,7 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
 
   // Build and Cargo entries own disjoint paths, and each save writes back the
   // exact key its own restore computed.
-  const buildPaths = ['fixtures/agents-hub-consumer/target', '~/.cache/nsh'];
+  const buildPaths = ['fixtures/agents-hub-consumer/.nsh/rust/target', '~/.cache/nsh'];
   for (const path of buildPaths) {
     assert.ok(restore.includes(path), `restore path ${path}`);
     assert.ok(save.includes(path), `save path ${path}`);
