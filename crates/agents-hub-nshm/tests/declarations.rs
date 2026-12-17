@@ -64,6 +64,10 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("policy?: (value: PermissionRequestView) => PermissionDecisionView | null;"),
         "missing input-only permission callback declaration:\n{dts}"
     );
+    assert!(
+        dts.contains("adaptations: (AdaptationView)[]"),
+        "missing discovery adaptation declaration:\n{dts}"
+    );
 }
 
 #[test]
