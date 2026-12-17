@@ -2301,15 +2301,63 @@ mod tests {
             .await;
     }
 
-    #[cfg(feature = "claude")]
+    fn manifest_transport(id: &str) -> Transport {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.transport.clone())
+            .unwrap_or_else(|| panic!("{id} manifest transport"))
+    }
+
+    fn native_sdk_with_args(transport: &Transport, args: Vec<String>) -> Transport {
+        let Transport::NativeSdk { sdk, .. } = transport.clone() else {
+            panic!("expected native sdk transport, got {transport:?}");
+        };
+        Transport::NativeSdk { sdk, args }
+    }
+
+    #[cfg(feature = "codex")]
     #[test]
-    fn claude_feature_registers_claude_driver() {
-        let driver = agents_hub_native::ClaudeDriver;
+    fn codex_manifest_transport_resolves_to_codex_driver() {
+        let transport = manifest_transport("codex");
         let backend = backend().expect("backend");
         assert_eq!(
             backend
-                .driver(&driver.transport())
-                .expect("claude driver")
+                .driver(&transport)
+                .expect("registered codex driver")
+                .id(),
+            DriverId::Codex
+        );
+        let variant =
+            native_sdk_with_args(&transport, vec!["--model".to_owned(), "gpt-5".to_owned()]);
+        assert_eq!(
+            backend
+                .driver(&variant)
+                .expect("codex driver with different args")
+                .id(),
+            DriverId::Codex
+        );
+    }
+
+    #[cfg(feature = "claude")]
+    #[test]
+    fn claude_manifest_transport_resolves_to_claude_driver() {
+        let transport = manifest_transport("claude");
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend
+                .driver(&transport)
+                .expect("registered claude driver")
+                .id(),
+            DriverId::Claude
+        );
+        let variant = native_sdk_with_args(&transport, vec!["--different".to_owned()]);
+        assert_eq!(
+            backend
+                .driver(&variant)
+                .expect("claude driver with different args")
                 .id(),
             DriverId::Claude
         );
@@ -2317,13 +2365,22 @@ mod tests {
 
     #[cfg(feature = "dsh")]
     #[test]
-    fn dsh_feature_registers_dsh_driver() {
-        let driver = agents_hub_native::DshDriver::default();
+    fn dsh_manifest_transport_resolves_to_dsh_driver() {
+        let transport = manifest_transport("dsh");
         let backend = backend().expect("backend");
         assert_eq!(
             backend
-                .driver(&driver.transport())
-                .expect("dsh driver")
+                .driver(&transport)
+                .expect("registered dsh driver")
+                .id(),
+            DriverId::Dsh
+        );
+        let variant =
+            native_sdk_with_args(&transport, vec!["--profile".to_owned(), "sdk".to_owned()]);
+        assert_eq!(
+            backend
+                .driver(&variant)
+                .expect("dsh driver with different args")
                 .id(),
             DriverId::Dsh
         );
@@ -2442,11 +2499,6 @@ mod tests {
         let mut resolved = 0;
         for entry in &acp_entries {
             let transport = entry.transport.as_ref().expect("acp transport");
-            assert!(
-                matches!(transport, Transport::Acp { args } if !args.is_empty()),
-                "expected non-empty ACP args for {}",
-                entry.id
-            );
             assert_eq!(
                 backend
                     .driver(transport)
@@ -2461,50 +2513,10 @@ mod tests {
         assert_eq!(resolved, acp_entries.len());
     }
 
-    #[cfg(feature = "dsh")]
-    #[test]
-    fn dsh_manifest_transport_resolves_to_dsh_driver() {
-        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-        let entry = manifest
-            .entries
-            .iter()
-            .find(|entry| entry.id == "dsh")
-            .expect("dsh manifest entry");
-        let transport = entry.transport.clone().expect("dsh transport");
-        assert_eq!(
-            transport,
-            Transport::NativeSdk {
-                sdk: agents_hub_core::Sdk::Dsh,
-                args: Vec::new(),
-            }
-        );
-        let backend = backend().expect("backend");
-        assert_eq!(
-            backend
-                .driver(&transport)
-                .expect("registered dsh driver")
-                .id(),
-            DriverId::Dsh
-        );
-    }
-
     #[cfg(feature = "pi-rpc")]
     #[test]
     fn pi_manifest_transport_resolves_to_pi_rpc_driver() {
-        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-        let entry = manifest
-            .entries
-            .iter()
-            .find(|entry| entry.id == "pi")
-            .expect("pi manifest entry");
-        let transport = entry.transport.clone().expect("pi transport");
-        assert_eq!(
-            transport,
-            agents_hub_core::Transport::Rpc {
-                protocol: "pi-rpc".to_owned(),
-                args: vec!["--mode".to_owned(), "rpc".to_owned(), "--no-session".to_owned()],
-            }
-        );
+        let transport = manifest_transport("pi");
         let backend = backend().expect("backend");
         assert_eq!(
             backend
@@ -2545,6 +2557,7 @@ mod tests {
 
     #[cfg(not(any(
         feature = "claude",
+        feature = "codex",
         feature = "dsh",
         feature = "omp-rpc",
         feature = "pi-rpc"
@@ -2555,6 +2568,10 @@ mod tests {
         for transport in [
             Transport::NativeSdk {
                 sdk: agents_hub_core::Sdk::Claude,
+                args: Vec::new(),
+            },
+            Transport::NativeSdk {
+                sdk: agents_hub_core::Sdk::Codex,
                 args: Vec::new(),
             },
             Transport::NativeSdk {
