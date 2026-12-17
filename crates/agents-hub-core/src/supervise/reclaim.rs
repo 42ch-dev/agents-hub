@@ -286,18 +286,23 @@ mod unix {
     }
 
     fn leader_exited_now(pid: u32) -> bool {
+        use rustix::io::Errno;
         use rustix::process::{WaitId, WaitIdOptions, waitid};
 
         let Some(pid) = pid_from_raw(pid) else {
             return false;
         };
-        matches!(
-            waitid(
+        loop {
+            match waitid(
                 WaitId::Pid(pid),
                 WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT | WaitIdOptions::EXITED,
-            ),
-            Ok(Some(_))
-        )
+            ) {
+                Ok(Some(_)) => return true,
+                Ok(None) => return false,
+                Err(Errno::INTR) => continue,
+                Err(_) => return false,
+            }
+        }
     }
 
     fn send(pgid: u32, signal: Signal) -> Result<(), SignalError> {
@@ -383,6 +388,7 @@ mod unix {
         id: crate::supervise::TreeId,
         mut leader: Option<&mut tokio::process::Child>,
         leader_reaped: bool,
+        leader_observation_failed: bool,
         request: ReclaimRequest,
     ) -> ReclaimProof {
         let poll = request.budget.poll.max(Duration::from_millis(1));
@@ -392,7 +398,10 @@ mod unix {
         let mut group_clear = false;
 
         if !leader_reaped {
-            let leader_exited = leader_exited_now(id.pid);
+            // An observation failure leaves the leader owned and unreaped; do not
+            // use a failed observation as evidence that the group is already clear.
+            let leader_exited =
+                !leader_observation_failed && leader_exited_now(id.pid);
             let initial = observe_group(id.pgid, leader_exited);
 
             // Early-exit fast path: an exited leader with no live group members needs no signal.
@@ -908,6 +917,7 @@ pub(crate) async fn run(
     id: crate::supervise::TreeId,
     leader: Option<&mut tokio::process::Child>,
     leader_reaped: bool,
+    _leader_observation_failed: bool,
     request: ReclaimRequest,
 ) -> ReclaimProof {
     use std::time::Instant;
@@ -984,9 +994,10 @@ pub(crate) async fn run(
     id: crate::supervise::TreeId,
     leader: Option<&mut tokio::process::Child>,
     leader_reaped: bool,
+    leader_observation_failed: bool,
     request: ReclaimRequest,
 ) -> ReclaimProof {
-    let _ = (leader, leader_reaped);
+    let _ = (leader, leader_reaped, leader_observation_failed);
     ReclaimProof {
         pgid: Some(id.pgid),
         reason: request.reason,

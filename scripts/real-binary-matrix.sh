@@ -126,10 +126,56 @@ for command in $(jq -r '.runtimes[].command' "$ROWS" | sort -u) node; do
 done
 
 # Build the environment from scratch: provider keys, proxies, SSH agents and
-# vendor cloud tokens cannot cross this boundary.
+# vendor cloud tokens cannot cross this boundary. Host mode uses fixed private
+# and system dirs only. Container mode additionally appends only validated Nix
+# store/profile bin dirs; arbitrary caller PATH entries never cross the boundary.
+CLEAN_PATH="$HOME_DIR/.local/bin:$HOME_DIR/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+PATH_POLICY="fixed private/system dirs only; caller PATH is not inherited"
+if [[ $MODE == container ]]; then
+  PATH_POLICY="fixed private/system dirs plus explicit Nix store/profile bin dirs; arbitrary caller PATH is not inherited"
+  path_has_dir() {
+    case ":$CLEAN_PATH:" in
+      *":$1:"*) return 0 ;;
+    esac
+    return 1
+  }
+  append_path_dir() {
+    if ! path_has_dir "$1"; then
+      CLEAN_PATH="$CLEAN_PATH:$1"
+    fi
+  }
+  is_safe_nix_profile_root() {
+    local root=$1
+    [[ $root =~ ^/nix/(store/[0-9a-z]{32}-[A-Za-z0-9._+-]+|var/nix/profiles/[A-Za-z0-9._+/-]+)$ ]] || return 1
+    [[ $root != *//* && /$root/ != *"/../"* && /$root/ != *"/./"* ]]
+  }
+  is_nix_bin_dir() {
+    local dir=$1
+    [[ $dir != *//* && /$dir/ != *"/../"* && /$dir/ != *"/./"* ]] || return 1
+    [[ $dir =~ ^/nix/store/[0-9a-z]{32}-[A-Za-z0-9._+-]+/bin$ ]] && return 0
+    [[ $dir =~ ^/nix/var/nix/profiles/[A-Za-z0-9._+/-]+/bin$ ]] && return 0
+    [[ $dir == /run/current-system/sw/bin ]]
+  }
+  if [[ -n ${NIX_PROFILES:-} ]]; then
+    read -r -a nix_profile_roots <<< "$NIX_PROFILES"
+    for root in "${nix_profile_roots[@]}"; do
+      if is_safe_nix_profile_root "$root"; then
+        append_path_dir "$root/bin"
+      fi
+    done
+  fi
+  if [[ -n ${PATH:-} ]]; then
+    IFS=: read -r -a inherited_dirs <<< "$PATH"
+    for dir in "${inherited_dirs[@]}"; do
+      if is_nix_bin_dir "$dir"; then
+        append_path_dir "$dir"
+      fi
+    done
+  fi
+fi
 CLEAN_ENV=(
   "HOME=$HOME_DIR" "USER=${USER:-$(id -un)}" "LOGNAME=${USER:-$(id -un)}"
-  "PATH=$HOME_DIR/.local/bin:$HOME_DIR/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin${PATH:+:$PATH}" "LANG=${LANG:-C}" "LC_ALL=${LC_ALL:-C}"
+  "PATH=$CLEAN_PATH" "LANG=${LANG:-C}" "LC_ALL=${LC_ALL:-C}"
   "LC_CTYPE=${LC_CTYPE:-C}" "TERM=${TERM:-dumb}" "SHELL=/bin/sh" "TMPDIR=$TMP"
   "XDG_CONFIG_HOME=$HOME_DIR/.config" "XDG_DATA_HOME=$HOME_DIR/.local/share"
   "XDG_CACHE_HOME=$HOME_DIR/.cache" "CODEX_HOME=$HOME_DIR/.codex" "DSH_HOME=$HOME_DIR/.dsh"
@@ -257,10 +303,10 @@ while IFS= read -r row; do
     "$entry" "$tier" "$status" "${runner_exit:-0}" "$installed"
 done < <(jq -c '.runtimes[]' "$ROWS")
 
-jq -s --arg mode "$MODE" --arg platform "$PLATFORM" --argjson exit_code "$exit_code" \
-  --argjson timeout_ms "$TIMEOUT_MS" \
+jq -s --arg mode "$MODE" --arg platform "$PLATFORM" --arg path_policy "$PATH_POLICY" \
+  --argjson exit_code "$exit_code" --argjson timeout_ms "$TIMEOUT_MS" \
   '{schema_version:1,mode:$mode,platform:$platform,timeout_ms:$timeout_ms,exit_code:$exit_code,
-    environment:"private-home-env-i",credential_mounts:0,
+    environment:"private-home-env-i",path_policy:$path_policy,credential_mounts:0,
     summary:{total:length,pass:map(select(.status=="pass"))|length,
       skipped_missing_binary:map(select(.status=="skipped_missing_binary"))|length,
       unverified:map(select(.status=="unverified"))|length,
@@ -276,7 +322,7 @@ jq -s --arg mode "$MODE" --arg platform "$PLATFORM" --argjson exit_code "$exit_c
   printf '|---|---|---|---|---|---|---|\n'
   jq -r '.results[] | "| \(.entry) | \(.tier) | \(.version) | \(.status) | \(.installed) | \(.version_matches) | \(.exit_code) |"' "$OUTPUT"
   # shellcheck disable=SC2016 # Backticks delimit Markdown inline code.
-  printf '\nEnvironment: private HOME + `env -i` row allowlist. Credential mounts: 0. Missing optional binaries are skips, not passes.\n'
+  printf '\nEnvironment: private HOME + `env -i` row allowlist. Child PATH: %s. Credential mounts: 0. Missing optional binaries are skips, not passes.\n' "$PATH_POLICY"
 } > "$SUMMARY"
 
 printf 'REPORT %s\nSUMMARY %s\nEXIT %s\n' "$OUTPUT" "$SUMMARY" "$exit_code"

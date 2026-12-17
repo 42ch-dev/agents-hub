@@ -1583,7 +1583,7 @@ async fn observe_and_reclaim_tree(
                 observed_status = Some(status);
                 break;
             }
-            LeaderState::AlreadyReaped => {
+            LeaderState::AlreadyReaped | LeaderState::ObservationFailed => {
                 wait_failed = true;
                 break;
             }
@@ -1603,11 +1603,9 @@ async fn observe_and_reclaim_tree(
     } else {
         ReclaimReason::Shutdown
     };
-    let abort = if timed_out {
-        AbortObservation::Requested
-    } else {
-        AbortObservation::NotRequested
-    };
+    // No explicit abort is issued before reclaim: the reclaim ladder itself
+    // performs TERM/KILL, so the caller has not requested an abort action.
+    let abort = AbortObservation::NotRequested;
     let proof = tree
         .reclaim(ReclaimRequest {
             reason,
@@ -2465,7 +2463,7 @@ mod tests {
 
     #[cfg(all(unix, feature = "tier2"))]
     #[tokio::test]
-    async fn launcher_timeout_reclaims_with_deadline_reason_and_abort() {
+    async fn launcher_timeout_reclaims_with_deadline_reason_without_unissued_abort() {
         let budget = ReclaimBudget {
             term_grace: Duration::from_millis(100),
             kill_grace: Duration::from_millis(100),
@@ -2477,7 +2475,7 @@ mod tests {
         assert!(!outcome.wait_failed);
         assert!(!outcome.exit_success);
         assert_eq!(outcome.proof.reason, ReclaimReason::Timeout);
-        assert_eq!(outcome.proof.abort, AbortObservation::Requested);
+        assert_eq!(outcome.proof.abort, AbortObservation::NotRequested);
         assert_eq!(
             outcome.proof.leader_exit,
             agents_hub_core::supervise::LeaderExit::Exited

@@ -241,7 +241,7 @@ async fn run_batch(
         match process.leader() {
             LeaderState::Exited(status) => break status,
             LeaderState::Alive => tokio::time::sleep(Duration::from_millis(5)).await,
-            LeaderState::AlreadyReaped => {
+            LeaderState::AlreadyReaped | LeaderState::ObservationFailed => {
                 return ShellAnswer::Failed(ProbeFailure {
                     shell,
                     detail: "probe leader could not be observed".to_owned(),
