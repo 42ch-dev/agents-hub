@@ -90,8 +90,14 @@ async fn spawn_connected(
         Ok(client) => client,
         Err(error) => {
             let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
-            let _ = ensure_reclaimed(proof);
-            return Err(sdk_error(error));
+            let primary = sdk_error(error);
+            return Err(match ensure_reclaimed(proof) {
+                Ok(()) => primary,
+                Err(reclaim) => Refused {
+                    source: Some(Box::new(primary)),
+                    ..reclaim
+                },
+            });
         }
     };
     Ok(Connected { client, tree })
