@@ -518,6 +518,8 @@ fn state_for(scenario: &str, consent: &Consent) -> Value {
     state
 }
 
+const KEY_48: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV";
+
 fn models_for(scenario: &str, consent: &Consent) -> Value {
     match scenario {
         "models-catalog" => json!({"models": [
@@ -532,6 +534,7 @@ fn models_for(scenario: &str, consent: &Consent) -> Value {
         ]}),
         "models-malicious" => json!({"models": [
             {"provider": "alpha", "id": "safe-model", "api": "openai-completions", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "openai/gpt-5", "api": "openai-completions", "baseUrl": "https://models.example/api/v1"},
             {"provider": "alpha", "id": "query-url", "api": "responses", "baseUrl": "https://gateway.example/v1?api_key=secret"},
             {"provider": "alpha", "id": "fragment-url", "api": "responses", "baseUrl": "https://gateway.example/v1#token=secret"},
             {"provider": "alpha", "id": "file-url", "api": "responses", "baseUrl": "file://localhost/Users/alice/models"},
@@ -540,6 +543,15 @@ fn models_for(scenario: &str, consent: &Consent) -> Value {
             {"provider": "/Users/alice", "id": "path-provider", "api": "responses", "baseUrl": "https://alpha.example/v1"},
             {"provider": "../escape", "id": "traversal-provider", "api": "responses", "baseUrl": "https://alpha.example/v1"},
             {"provider": "alpha", "id": "credential-api", "api": "api_key=secret", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "key-path", "api": "responses", "baseUrl": format!("https://gateway.example/api_key/{KEY_48}/v1")},
+            {"provider": "alpha", "id": "secret-path", "api": "responses", "baseUrl": "https://gateway.example/secret/v1"},
+            {"provider": "alpha", "id": "token-path", "api": "responses", "baseUrl": "https://gateway.example/v1/token"},
+            {"provider": "alpha", "id": KEY_48, "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": format!("sk-proj-{KEY_48}"), "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "prefixed-api", "api": format!("sk-proj-{KEY_48}"), "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.payload", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "api_key", "id": "credential-provider", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": KEY_48, "id": "key-provider", "api": "responses", "baseUrl": "https://alpha.example/v1"},
             {"provider": "beta", "id": "https://gateway.example/v1?api_key=secret", "api": "responses", "baseUrl": "https://beta.example/v1"},
             {"provider": "beta", "id": "user:pass@gateway.example", "api": "responses", "baseUrl": "https://beta.example/v1"},
             {"provider": "beta", "id": "llama3:8b", "api": "openai-completions", "baseUrl": "http://[::1]:8080/v1"}

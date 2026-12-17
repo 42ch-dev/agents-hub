@@ -578,6 +578,94 @@ pub struct ModelCatalogView {
 const MAX_CATALOG_NAME_BYTES: usize = 128;
 const MAX_CATALOG_MODEL_BYTES: usize = 256;
 const MAX_CATALOG_URL_BYTES: usize = 2048;
+const MAX_CATALOG_UNBROKEN_ALNUM: usize = 32;
+
+fn catalog_credential_prefixed(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    [
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "xoxc-",
+        "xoxe-",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || segment.starts_with("AKIA")
+        || segment.starts_with("ASIA")
+        || segment.starts_with("AIza")
+        || segment.starts_with("ya29.")
+        || (segment.starts_with("eyJ") && segment.len() > 16)
+}
+
+fn catalog_credential_word(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if matches!(
+        compact.as_str(),
+        "apikey" | "privatekey" | "accesskey" | "secretkey" | "sessionkey"
+    ) {
+        return true;
+    }
+    let parts: Vec<&str> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| {
+        matches!(
+            *part,
+            "secret"
+                | "password"
+                | "passwd"
+                | "token"
+                | "credential"
+                | "credentials"
+                | "bearer"
+                | "auth"
+                | "authorization"
+        )
+    }) {
+        return true;
+    }
+    parts.windows(2).any(|pair| {
+        matches!(
+            (pair[0], pair[1]),
+            ("api", "key") | ("private", "key") | ("access", "key") | ("secret", "key") | ("session", "key")
+        )
+    })
+}
+
+fn catalog_long_unbroken_alnum(segment: &str) -> bool {
+    let mut run = 0_usize;
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            run += 1;
+            if run >= MAX_CATALOG_UNBROKEN_ALNUM {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+fn catalog_credential_like(segment: &str) -> bool {
+    catalog_credential_prefixed(segment)
+        || catalog_credential_word(segment)
+        || catalog_long_unbroken_alnum(segment)
+}
 
 fn safe_catalog_name(value: &str) -> bool {
     if value.is_empty()
@@ -586,6 +674,7 @@ fn safe_catalog_name(value: &str) -> bool {
         || value.starts_with('.')
         || value.ends_with('.')
         || value.contains("..")
+        || catalog_credential_like(value)
     {
         return false;
     }
@@ -609,6 +698,9 @@ fn safe_catalog_model_id(value: &str) -> bool {
     if !value.bytes().all(|byte| {
         byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/')
     }) {
+        return false;
+    }
+    if value.split(['/', ':']).any(catalog_credential_like) {
         return false;
     }
     !value.split('/').any(str::is_empty)
@@ -697,6 +789,9 @@ fn safe_catalog_base_url(value: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
         {
+            return false;
+        }
+        if catalog_credential_like(segment) {
             return false;
         }
     }

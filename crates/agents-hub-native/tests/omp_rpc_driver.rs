@@ -513,11 +513,18 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
         vec![
             ProviderInfo {
                 id: "alpha".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "safe-model".to_owned(),
-                    api: Some("openai-completions".to_owned()),
-                    base_url: Some("https://alpha.example/v1".to_owned()),
-                }],
+                models: vec![
+                    ModelInfo {
+                        model_id: "safe-model".to_owned(),
+                        api: Some("openai-completions".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "openai/gpt-5".to_owned(),
+                        api: Some("openai-completions".to_owned()),
+                        base_url: Some("https://models.example/api/v1".to_owned()),
+                    },
+                ],
             },
             ProviderInfo {
                 id: "beta".to_owned(),
@@ -539,6 +546,10 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
         "gateway.example",
         "private-model",
         "../",
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
+        "sk-proj-",
+        "eyJ",
+        "token-path",
     ] {
         assert!(
             !text.contains(marker),

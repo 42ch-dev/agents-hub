@@ -156,17 +156,23 @@ async fn run() {
                     )
                     .await;
                 } else if plan == "models-unsafe" {
+                    const KEY_48: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV";
                     respond(
                         &writer,
                         &request.id,
                         &serde_json::json!({
                             "data": [
                                 model_entry("fixture-visible", false),
+                                model_entry("openai/gpt-5", false),
                                 model_entry("/Users/alice/private-model", false),
                                 model_entry("https://gateway.example/v1?api_key=secret", false),
                                 model_entry("file://localhost/Users/alice/models", false),
                                 model_entry("user:pass@gateway.example", false),
                                 model_entry("../../private-model", false),
+                                model_entry(KEY_48, false),
+                                model_entry(&format!("sk-proj-{KEY_48}"), false),
+                                model_entry("org/secret-token", false),
+                                model_entry("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.payload", false),
                                 model_entry("", false),
                                 model_entry("fixture-hidden", true)
                             ]

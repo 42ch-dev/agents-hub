@@ -429,11 +429,18 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
         catalog.providers,
         vec![ProviderInfo {
             id: "codex".to_owned(),
-            models: vec![ModelInfo {
-                model_id: "fixture-visible".to_owned(),
-                api: None,
-                base_url: None,
-            }],
+            models: vec![
+                ModelInfo {
+                    model_id: "fixture-visible".to_owned(),
+                    api: None,
+                    base_url: None,
+                },
+                ModelInfo {
+                    model_id: "openai/gpt-5".to_owned(),
+                    api: None,
+                    base_url: None,
+                },
+            ],
         }]
     );
     let text = serde_json::to_string(&catalog).expect("catalog json");
@@ -445,6 +452,9 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
         "user:pass",
         "gateway.example",
         "private-model",
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
+        "sk-proj-",
+        "eyJ",
     ] {
         assert!(!text.contains(marker), "unsafe catalog value leaked: {marker}");
     }

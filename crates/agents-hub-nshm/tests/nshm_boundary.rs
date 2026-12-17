@@ -384,6 +384,7 @@ fn model_catalog_conversion_filters_unsafe_values() {
     use agents_hub_core::{CatalogSource, ModelCatalog, ModelInfo, ProviderInfo};
     use agents_hub_nshm::{ModelCatalogView, ModelView};
 
+    const KEY_48: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV";
     let catalog = ModelCatalog::customizable(
         CatalogSource::OmpRpcAvailableModels,
         vec![
@@ -394,6 +395,11 @@ fn model_catalog_conversion_filters_unsafe_values() {
                         model_id: "safe-model".to_owned(),
                         api: Some("openai-completions".to_owned()),
                         base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "openai/gpt-5".to_owned(),
+                        api: Some("openai-completions".to_owned()),
+                        base_url: Some("https://models.example/api/v1".to_owned()),
                     },
                     ModelInfo {
                         model_id: "query".to_owned(),
@@ -430,10 +436,136 @@ fn model_catalog_conversion_filters_unsafe_values() {
                         api: Some("responses".to_owned()),
                         base_url: Some("https://alpha.example/../v1".to_owned()),
                     },
+                    ModelInfo {
+                        model_id: "key-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some(format!("https://gateway.example/api_key/{KEY_48}/v1")),
+                    },
+                    ModelInfo {
+                        model_id: "secret-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/secret/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "password-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/v1/password".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "token-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/v1/token".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "auth-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/auth/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "bearer-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/v1/bearer".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "private-key-path".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://gateway.example/private_key/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: KEY_48.to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: format!("sk-proj-{KEY_48}"),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "prefixed-api".to_owned(),
+                        api: Some(format!("sk-proj-{KEY_48}")),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "credential-word-api".to_owned(),
+                        api: Some("secret".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "sk-ant-api03-test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "ghp_test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "gho_test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "ghu_test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "github_pat_test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "xoxb-test".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "AKIASyntheticKey".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "ASIASyntheticKey".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "AIzaSyntheticKey".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "ya29.synthetic".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.payload".to_owned(),
+                        api: Some("responses".to_owned()),
+                        base_url: Some("https://alpha.example/v1".to_owned()),
+                    },
                 ],
             },
             ProviderInfo {
                 id: "/Users/alice".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "safe-model".to_owned(),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: Some("https://alpha.example/v1".to_owned()),
+                }],
+            },
+            ProviderInfo {
+                id: KEY_48.to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "safe-model".to_owned(),
+                    api: Some("openai-completions".to_owned()),
+                    base_url: Some("https://alpha.example/v1".to_owned()),
+                }],
+            },
+            ProviderInfo {
+                id: "api-key".to_owned(),
                 models: vec![ModelInfo {
                     model_id: "safe-model".to_owned(),
                     api: Some("openai-completions".to_owned()),
@@ -447,22 +579,48 @@ fn model_catalog_conversion_filters_unsafe_values() {
     assert_eq!(view.providers[0].id, "safe");
     assert_eq!(
         view.providers[0].models,
-        [ModelView {
-            model_id: "safe-model".to_owned(),
-            api: Some("openai-completions".to_owned()),
-            base_url: Some("https://alpha.example/v1".to_owned()),
-        }]
+        [
+            ModelView {
+                model_id: "safe-model".to_owned(),
+                api: Some("openai-completions".to_owned()),
+                base_url: Some("https://alpha.example/v1".to_owned()),
+            },
+            ModelView {
+                model_id: "openai/gpt-5".to_owned(),
+                api: Some("openai-completions".to_owned()),
+                base_url: Some("https://models.example/api/v1".to_owned()),
+            },
+        ]
     );
     let text = to_json(&view).to_string();
     for marker in [
         "alice",
         "api_key",
+        "api-key",
         "secret",
+        "password",
+        "token",
+        "credential",
+        "bearer",
+        "auth",
+        "private_key",
         "file://",
         "user:pass",
         "gateway.example",
         "private-model",
         "../",
+        KEY_48,
+        "sk-",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "github_pat_",
+        "xoxb-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "ya29.",
+        "eyJ",
     ] {
         assert!(
             !text.contains(marker),
