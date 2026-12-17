@@ -159,6 +159,62 @@ fn nshm_capabilities(mut capabilities: Capabilities, scripted: bool) -> Capabili
     capabilities
 }
 
+const MODEL_SERVER_ENTRIES: &[&str] = &["ollama"];
+// shortcut: local entry lists because the manifest has no kind field; upgrade to a manifest field when a third kind appears.
+const DETECTION_ONLY_ENTRIES: &[&str] = &["crush", "dsh-tui"];
+
+/// Adaptation facts for one manifest entry; no host details.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct AdaptationView {
+    /// Manifest entry identifier.
+    pub entry: String,
+    /// Adaptation status literal.
+    pub status: String,
+    /// Stable machine-readable reason key.
+    pub reason: String,
+}
+
+fn classify(
+    entry: &str,
+    transport: Option<&Transport>,
+    discovered: &Discovered,
+    backend: &Backend,
+) -> AdaptationView {
+    let view = |status: &str, reason: &str| AdaptationView {
+        entry: entry.to_owned(),
+        status: status.to_owned(),
+        reason: reason.to_owned(),
+    };
+    if matches!(discovered, Discovered::ProbeFailed(_)) {
+        return view("probe_failed", "discovery_probe_failed");
+    }
+    if matches!(discovered, Discovered::UntrustedFile(_)) {
+        return view("probe_failed", "untrusted_file");
+    }
+    let Some(transport) = transport else {
+        if MODEL_SERVER_ENTRIES.contains(&entry) {
+            return view("model_server", "model_server");
+        }
+        if DETECTION_ONLY_ENTRIES.contains(&entry) {
+            return view("detection_only", "no_headless_transport");
+        }
+        return view("unadapted", "no_headless_transport");
+    };
+    let Ok(driver) = backend.driver(transport) else {
+        return view("unadapted", "driver_not_registered");
+    };
+    if matches!(discovered, Discovered::NotInstalled) {
+        return view("unadapted", "not_installed");
+    }
+    let scripted = scripted_transport(transport);
+    if nshm_capabilities(driver.declared(), scripted).permission_policy {
+        view("ready", "none")
+    } else {
+        view("partial", "js_permission_callbacks_unsupported")
+    }
+}
+
 /// Options accepted by the asynchronous factory.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
@@ -181,6 +237,8 @@ pub struct DiscoveryView {
     pub untrusted: Vec<String>,
     /// Command or alias spellings detected without a verified transport.
     pub detected: Vec<String>,
+    /// One adaptation verdict per manifest entry, in manifest order.
+    pub adaptations: Vec<AdaptationView>,
 }
 
 /// Negotiated handshake facts without host runtime details.
@@ -1155,13 +1213,20 @@ impl AgentsHub {
             probe_failed: Vec::new(),
             untrusted: Vec::new(),
             detected: Vec::new(),
+            adaptations: Vec::new(),
         };
+        let mut verdicts: BTreeMap<String, Discovered> = BTreeMap::new();
         let mut handles = std::collections::BTreeSet::new();
         for (command, discovered) in report.candidates {
+            let entry = manifest.normalize(&command);
+            if let Some(entry) = entry {
+                verdicts
+                    .entry(entry.id.clone())
+                    .or_insert_with(|| discovered.clone());
+            }
             match discovered {
                 Discovered::Verified(handle) => {
-                    let entry = manifest
-                        .normalize(&command)
+                    let entry = entry
                         .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::Unsupported)))?;
                     let transport = entry
                         .transport
@@ -1182,6 +1247,18 @@ impl AgentsHub {
                 Discovered::Detected => view.detected.push(command),
             }
         }
+        for entry in &manifest.entries {
+            let discovered = verdicts
+                .get(&entry.id)
+                .cloned()
+                .unwrap_or(Discovered::NotInstalled);
+            view.adaptations.push(classify(
+                &entry.id,
+                entry.transport.as_ref(),
+                &discovered,
+                &backend,
+            ));
+        }
         #[cfg(feature = "fixture")]
         {
             let executable = std::env::current_exe()
@@ -1200,19 +1277,32 @@ impl AgentsHub {
             .map_err(refusal_to_js_error)?;
             let handle = backend.registry.issue(verified);
             let token = handle.as_str().to_owned();
-            backend.register(token.clone(), transport);
+            backend.register(token.clone(), transport.clone());
             view.runtimes.push(RuntimeView {
                 handle: token,
                 entry: "fixture-scripted".to_owned(),
             });
+            view.adaptations.push(classify(
+                "fixture-scripted",
+                Some(&transport),
+                &Discovered::Verified(handle),
+                &backend,
+            ));
             if let Some(verified) = fixture_process::optional_fixture(&executable) {
                 let handle = backend.registry.issue(verified);
                 let token = handle.as_str().to_owned();
-                backend.register(token.clone(), fixture_process::fixture_transport());
+                let transport = fixture_process::fixture_transport();
+                backend.register(token.clone(), transport.clone());
                 view.runtimes.push(RuntimeView {
                     handle: token,
                     entry: "fixture-latency-process".to_owned(),
                 });
+                view.adaptations.push(classify(
+                    "fixture-latency-process",
+                    Some(&transport),
+                    &Discovered::Verified(handle),
+                    &backend,
+                ));
             }
         }
         Ok(view)
@@ -2485,6 +2575,247 @@ mod tests {
                 "unexpected driver: {transport:?}"
             );
         }
+    }
+
+    fn classify_backend(manifest: &agents_hub_core::manifest::Manifest) -> Backend {
+        let backend = Backend::new();
+        let state = Arc::new(BoundaryState {
+            opened: AtomicUsize::new(0),
+            policy_denied: AtomicBool::new(false),
+            closes: AtomicUsize::new(0),
+        });
+        let add = |transport: Transport| {
+            backend.add_driver(Arc::new(BoundaryDriver {
+                transport,
+                state: state.clone(),
+            }));
+        };
+        for entry in &manifest.entries {
+            if let Some(transport) = &entry.transport {
+                if backend.driver(transport).is_err() {
+                    add(transport.clone());
+                }
+            }
+        }
+        add(Transport::Rpc {
+            protocol: "agents-hub-fixture".to_owned(),
+            args: Vec::new(),
+        });
+        backend
+    }
+
+    #[test]
+    fn classify_precedence_covers_nine_rows() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let entry = |id: &str| {
+            manifest
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .unwrap_or_else(|| panic!("missing manifest entry {id}"))
+        };
+        let backend = classify_backend(&manifest);
+        let verified = || Discovered::Verified(agents_hub_core::RuntimeHandle::mint());
+        let leak = "/tmp/host-home --profile sdk --mode rpc";
+        let check = |id: &str,
+                     transport: Option<&Transport>,
+                     discovered: &Discovered,
+                     backend: &Backend,
+                     expected: (&str, &str)| {
+            let view = classify(id, transport, discovered, backend);
+            assert_eq!(
+                (
+                    view.entry.as_str(),
+                    view.status.as_str(),
+                    view.reason.as_str()
+                ),
+                (id, expected.0, expected.1),
+                "entry {id}"
+            );
+        };
+
+        // Row 1: probe failed payload is never forwarded.
+        check(
+            "opencode",
+            entry("opencode").transport.as_ref(),
+            &Discovered::ProbeFailed(leak.to_owned()),
+            &backend,
+            ("probe_failed", "discovery_probe_failed"),
+        );
+        // Row 2: untrusted file payload is never forwarded.
+        check(
+            "kimi",
+            entry("kimi").transport.as_ref(),
+            &Discovered::UntrustedFile(leak.to_owned()),
+            &backend,
+            ("probe_failed", "untrusted_file"),
+        );
+        // Row 3: model server entry without a transport.
+        check(
+            "ollama",
+            entry("ollama").transport.as_ref(),
+            &Discovered::Detected,
+            &backend,
+            ("model_server", "model_server"),
+        );
+        // Row 4: detection-only entries without a transport.
+        for id in ["crush", "dsh-tui"] {
+            check(
+                id,
+                entry(id).transport.as_ref(),
+                &Discovered::Detected,
+                &backend,
+                ("detection_only", "no_headless_transport"),
+            );
+        }
+        // Row 5: any other transport-less entry.
+        check(
+            "vela",
+            entry("vela").transport.as_ref(),
+            &Discovered::Detected,
+            &backend,
+            ("unadapted", "no_headless_transport"),
+        );
+        // Row 6: missing driver wins over every verdict.
+        let empty = Backend::new();
+        check(
+            "pi",
+            entry("pi").transport.as_ref(),
+            &verified(),
+            &empty,
+            ("unadapted", "driver_not_registered"),
+        );
+        check(
+            "pi",
+            entry("pi").transport.as_ref(),
+            &Discovered::NotInstalled,
+            &empty,
+            ("unadapted", "driver_not_registered"),
+        );
+        // Row 7: not installed with a registered driver.
+        for id in ["opencode", "claude"] {
+            check(
+                id,
+                entry(id).transport.as_ref(),
+                &Discovered::NotInstalled,
+                &backend,
+                ("unadapted", "not_installed"),
+            );
+        }
+        // Row 8: only the scripted fixture transport keeps permission callbacks.
+        let fixture = Transport::Rpc {
+            protocol: "agents-hub-fixture".to_owned(),
+            args: Vec::new(),
+        };
+        #[cfg(feature = "fixture")]
+        check(
+            "fixture-scripted",
+            Some(&fixture),
+            &verified(),
+            &backend,
+            ("ready", "none"),
+        );
+        #[cfg(not(feature = "fixture"))]
+        check(
+            "fixture-scripted",
+            Some(&fixture),
+            &verified(),
+            &backend,
+            ("partial", "js_permission_callbacks_unsupported"),
+        );
+        // Row 9: every non-scripted transport is partial through NSHM.
+        for id in ["opencode", "kimi", "agy", "dsh", "omp", "pi", "claude"] {
+            check(
+                id,
+                entry(id).transport.as_ref(),
+                &verified(),
+                &backend,
+                ("partial", "js_permission_callbacks_unsupported"),
+            );
+        }
+    }
+
+    #[test]
+    fn adaptations_serialize_without_host_details() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let backend = classify_backend(&manifest);
+        let host_dir = tempfile::tempdir().expect("tempdir");
+        let host_token = host_dir.path().display().to_string();
+        let leak = format!("{host_token}/secret --profile sdk --mode rpc");
+        let mut adaptations = Vec::new();
+        for entry in &manifest.entries {
+            let discovered = match entry.id.as_str() {
+                "opencode" => Discovered::ProbeFailed(leak.clone()),
+                "kimi" => Discovered::UntrustedFile(leak.clone()),
+                _ if entry.transport.is_some() => {
+                    Discovered::Verified(agents_hub_core::RuntimeHandle::mint())
+                }
+                _ => Discovered::Detected,
+            };
+            adaptations.push(classify(
+                &entry.id,
+                entry.transport.as_ref(),
+                &discovered,
+                &backend,
+            ));
+        }
+        let fixture = Transport::Rpc {
+            protocol: "agents-hub-fixture".to_owned(),
+            args: Vec::new(),
+        };
+        adaptations.push(classify(
+            "fixture-scripted",
+            Some(&fixture),
+            &Discovered::Verified(agents_hub_core::RuntimeHandle::mint()),
+            &backend,
+        ));
+        let view = DiscoveryView {
+            runtimes: Vec::new(),
+            not_installed: Vec::new(),
+            probe_failed: Vec::new(),
+            untrusted: Vec::new(),
+            detected: Vec::new(),
+            adaptations,
+        };
+        let json = nsh_core::element::to_json(&view).expect("serialize discovery view");
+        let encoded = serde_json::to_string(&json).expect("json text");
+        let items = json["adaptations"].as_array().expect("adaptations array");
+        assert_eq!(items.len(), manifest.entries.len() + 1);
+        for item in items {
+            let object = item.as_object().expect("adaptation object");
+            assert_eq!(object.len(), 3, "unexpected adaptation fields: {object:?}");
+            assert!(object.contains_key("entry"));
+            assert!(object.contains_key("status"));
+            assert!(object.contains_key("reason"));
+        }
+        for forbidden in ["/", "--mode", "profile", "--profile", &host_token] {
+            assert!(
+                !encoded.contains(forbidden),
+                "adaptations leak {forbidden:?}: {encoded}"
+            );
+        }
+        assert_eq!(
+            items
+                .iter()
+                .find(|item| item["entry"] == "opencode")
+                .expect("opencode adaptation"),
+            &json!({
+                "entry": "opencode",
+                "status": "probe_failed",
+                "reason": "discovery_probe_failed",
+            })
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|item| item["entry"] == "kimi")
+                .expect("kimi adaptation"),
+            &json!({
+                "entry": "kimi",
+                "status": "probe_failed",
+                "reason": "untrusted_file",
+            })
+        );
     }
 
     #[test]

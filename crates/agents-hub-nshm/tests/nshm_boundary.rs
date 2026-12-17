@@ -66,10 +66,44 @@ async fn probe_reports_the_verified_registry_entry_id() {
     AgentsHub::close(instance).await.expect("close hub");
 }
 
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn discover_adaptations_cover_manifest_entries_and_fixture() {
+    use agents_hub_core::discovery::Discovery;
+    use agents_hub_nshm::OpenOptions;
+    use nsh_core::prelude::Instance;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let view = AgentsHub::discover(instance.clone())
+        .await
+        .expect("discover");
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    assert!(view.adaptations.len() > manifest.entries.len());
+    for (entry, adaptation) in manifest.entries.iter().zip(&view.adaptations) {
+        assert_eq!(adaptation.entry, entry.id);
+    }
+    let scripted = view
+        .adaptations
+        .iter()
+        .find(|adaptation| adaptation.entry == "fixture-scripted")
+        .expect("fixture adaptation");
+    assert_eq!(
+        (scripted.status.as_str(), scripted.reason.as_str()),
+        ("ready", "none")
+    );
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
 #[test]
 fn discovery_view_documents_detection_only_spellings() {
     let declarations = declarations().declarations;
-    for field in ["detected: (string)[]", "notInstalled: (string)[]", "probeFailed: (string)[]", "untrusted: (string)[]"] {
+    for field in ["detected: (string)[]", "notInstalled: (string)[]", "probeFailed: (string)[]", "untrusted: (string)[]", "adaptations: (AdaptationView)[]"] {
         assert!(declarations.contains(field), "missing discovery field {field}:\n{declarations}");
     }
 }
