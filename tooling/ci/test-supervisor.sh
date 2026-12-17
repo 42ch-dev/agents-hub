@@ -103,24 +103,23 @@ function mask_key(s,   pos, n, seg, st, len, t, e1, e2, i, end, tail, lab) {
   n = 0
   while (n++ < 1000 && pos <= length(s)) {
     seg = substr(s, pos)
-    if (!match(tolower(seg), /\\?"?[a-z0-9_.-]+\\?"?[[:space:]]*[=:][[:space:]]*(\\?"([^"\\]|\\.)*\\?"|\\?'([^'\\]|\\.)*\\?'|[^[:space:]"',;<>=]+)/) &&
-        !match(tolower(seg), /\\?"?[a-z0-9_.-]+\\?"?[[:space:]]*[=:][[:space:]]*\\?"([^"\\]|\\.)*$/) &&
-        !match(tolower(seg), /\\?"?[a-z0-9_.-]+\\?"?[[:space:]]*[=:][[:space:]]*\\?'([^'\\]|\\.)*$/)) break
+    if (!match(tolower(seg), /\\?"?[a-z0-9_.-]+\\?"?[[:space:]]*[=:][[:space:]]*(\\?"([^"\\]|\\.)*\\?"?|\\?'([^'\\]|\\.)*\\?'?|[^[:space:]"',;<>=]+)/)) break
     st = pos + RSTART - 1
     len = RLENGTH
     t = substr(tolower(seg), RSTART, len)
     lab = t
     sub(/[[:space:]]*[=:].*$/, "", lab)
     gsub(/["\\]/, "", lab)
-    if (!sensitive(lab)) {
-      pos = st + len
-      continue
-    }
     e1 = index(t, "=")
     e2 = index(t, ":")
     i = 0
     if (e1 > 0 && (e2 == 0 || e1 < e2)) i = e1
     else i = e2
+    if (!sensitive(lab)) {
+      # Skip only the label/delimiter so a key inside this value is still seen.
+      pos = st + i
+      continue
+    }
     end = st + i - 1
     while (substr(s, end + 1, 1) == " " || substr(s, end + 1, 1) == "\t") end++
     if (substr(s, end + 1, 1) == "\\" && (substr(s, end + 2, 1) == "\"" || substr(s, end + 2, 1) == "'")) end += 2
