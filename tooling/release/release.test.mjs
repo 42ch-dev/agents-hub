@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -964,11 +973,194 @@ Hand-written curated body.
 /**
  * @param {string} root
  * @param {string[]} args
+ * @returns {string}
  */
-function git(root, args) {
+function gitOutput(root, args) {
   const result = spawnSync("git", args, { cwd: root, encoding: "utf8" });
   assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout;
 }
+
+/**
+ * @param {string} root
+ * @param {string[]} args
+ */
+function git(root, args) {
+  gitOutput(root, args);
+}
+
+/**
+ * Offline fixture for publish-crate.sh: temp git repo, fake cargo/curl, and a
+ * real .crate archive built with tar.
+ *
+ * @param {{ publishedSha?: string, sameAsHead?: boolean }} [options]
+ * @returns {{ root: string, bin: string, log: string, tarball: string, head: string }}
+ */
+function createPublishFixture({ publishedSha, sameAsHead = false } = {}) {
+  const root = createFixture();
+  initRepo(root);
+  const head = gitOutput(root, ["rev-parse", "HEAD"]).trim();
+  const bin = mkdtempSync(join(tmpdir(), "agents-hub-publish-bin-"));
+  tempDirs.push(bin);
+  const log = join(bin, "cargo-publish.log");
+  const staging = join(bin, "staging");
+  const crateDir = join(staging, "agents-hub-0.1.0");
+  mkdirSync(crateDir, { recursive: true });
+  const sha = sameAsHead ? head : publishedSha;
+  if (sha !== undefined) {
+    writeFileSync(
+      join(crateDir, ".cargo_vcs_info.json"),
+      JSON.stringify({ git: { sha1: sha } }),
+    );
+  } else {
+    writeFileSync(join(crateDir, "Cargo.toml"), '[package]\nname = "agents-hub"\n');
+  }
+  const tarball = join(bin, "agents-hub-0.1.0.crate");
+  const archived = spawnSync("tar", ["-czf", tarball, "-C", staging, "agents-hub-0.1.0"], {
+    encoding: "utf8",
+  });
+  assert.equal(archived.status, 0, archived.stderr);
+
+  writeFileSync(
+    join(bin, "cargo"),
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "metadata" ]]; then
+  printf '%s' '{"packages":[{"name":"agents-hub","version":"0.1.0","source":null}]}'
+  exit 0
+fi
+if [[ "\${1:-}" == "publish" ]]; then
+  printf '%s\\n' "$*" >> "\${FAKE_CARGO_PUBLISH_LOG}"
+  if [[ -n "\${FAKE_CARGO_PUBLISH_OUTPUT:-}" ]]; then
+    printf '%s\\n' "\${FAKE_CARGO_PUBLISH_OUTPUT}"
+    exit 101
+  fi
+  exit 0
+fi
+echo "unexpected cargo invocation: $*" >&2
+exit 2
+`,
+  );
+  writeFileSync(
+    join(bin, "curl"),
+    `#!/usr/bin/env bash
+set -euo pipefail
+out=""
+write_out=""
+url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -w) write_out="$2"; shift 2 ;;
+    -A|--max-time) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+case "\${url}" in
+  */download)
+    cp "\${FAKE_CRATE_TARBALL}" "\${out}"
+    ;;
+  https://crates.io/api/v1/crates/*)
+    if [[ -n "\${write_out}" ]]; then
+      printf '%s' "\${FAKE_CRATE_EXISTS_CODE:-404}"
+    fi
+    ;;
+  https://index.crates.io/*)
+    printf '{"name":"agents-hub","vers":"0.1.0","deps":[],"cksum":"0","features":{},"yanked":false}\\n'
+    ;;
+  *)
+    echo "unexpected curl url: \${url}" >&2
+    exit 2
+    ;;
+esac
+`,
+  );
+  for (const name of ["cargo", "curl"]) {
+    chmodSync(join(bin, name), 0o755);
+  }
+  return { root, bin, log, tarball, head };
+}
+
+/**
+ * @param {{ root: string, bin: string, log: string, tarball: string, head: string }} fixture
+ * @param {Record<string, string>} [env]
+ */
+function runPublish(fixture, env = {}) {
+  return spawnSync("bash", [join(SCRIPT_DIR, "publish-crate.sh"), "agents-hub"], {
+    cwd: fixture.root,
+    env: {
+      ...process.env,
+      PATH: `${fixture.bin}:${process.env.PATH}`,
+      CARGO_INDEX_WAIT_ATTEMPTS: "2",
+      CARGO_INDEX_WAIT_SLEEP_SECS: "0",
+      CARGO_PUBLISH_RETRY_SLEEP_SECS: "0",
+      CARGO_PUBLISH_SOURCE_VERIFY_ATTEMPTS: "2",
+      CARGO_PUBLISH_SOURCE_VERIFY_SLEEP_SECS: "0",
+      FAKE_CARGO_PUBLISH_LOG: fixture.log,
+      FAKE_CRATE_TARBALL: fixture.tarball,
+      ...env,
+    },
+    encoding: "utf8",
+  });
+}
+
+describe("publish-crate", () => {
+  it("resumes an existing version when published source matches checkout", () => {
+    const fixture = createPublishFixture({ sameAsHead: true });
+    const result = runPublish(fixture, { FAKE_CRATE_EXISTS_CODE: "200" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /already on crates\.io — skip/);
+    assert.match(
+      result.stdout,
+      new RegExp(`verified agents-hub@0\\.1\\.0 published source ${fixture.head}`),
+    );
+    assert.equal(existsSync(fixture.log), false, "cargo publish must not run");
+  });
+
+  it("refuses an existing version when published source differs from checkout", () => {
+    const publishedSha = "1".repeat(40);
+    const fixture = createPublishFixture({ publishedSha });
+    const result = runPublish(fixture, { FAKE_CRATE_EXISTS_CODE: "200" });
+    assert.notEqual(result.status, 0);
+    assert.match(
+      result.stderr,
+      new RegExp(`published agents-hub@0\\.1\\.0 source ${publishedSha} does not match checkout ${fixture.head}`),
+    );
+    assert.equal(existsSync(fixture.log), false, "cargo publish must not run");
+  });
+
+  it("fails closed when published source proof is missing", () => {
+    const fixture = createPublishFixture({});
+    const result = runPublish(fixture, { FAKE_CRATE_EXISTS_CODE: "200" });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /cannot verify published source/);
+    assert.equal(existsSync(fixture.log), false, "cargo publish must not run");
+  });
+
+  it("verifies source after a duplicate-version publish race", () => {
+    const fixture = createPublishFixture({ sameAsHead: true });
+    const result = runPublish(fixture, {
+      FAKE_CRATE_EXISTS_CODE: "404",
+      FAKE_CARGO_PUBLISH_OUTPUT: "error: crate version `0.1.0` is already uploaded",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /publish race/);
+    assert.match(result.stdout, /verified agents-hub@0\.1\.0/);
+    assert.match(readFileSync(fixture.log, "utf8"), /--registry crates-io/);
+  });
+
+  it("refuses a duplicate-version publish race from a different source", () => {
+    const publishedSha = "2".repeat(40);
+    const fixture = createPublishFixture({ publishedSha });
+    const result = runPublish(fixture, {
+      FAKE_CRATE_EXISTS_CODE: "404",
+      FAKE_CARGO_PUBLISH_OUTPUT: "error: crate version `0.1.0` is already uploaded",
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, new RegExp(`does not match checkout ${fixture.head}`));
+  });
+});
 
 describe("git-cliff", () => {
   // The committed config decides which commits reach a release section; only a
