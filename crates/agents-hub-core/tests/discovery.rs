@@ -441,6 +441,51 @@ async fn discovery_finds_tools_under_env_override_directories() {
     }
 }
 
+#[tokio::test]
+async fn tui_only_and_model_server_entries_stay_detected_without_verification() {
+    let fixture = Fixture::new();
+    fixture.executable("crush", "exit 0");
+    fixture.executable("ollama", "exit 0");
+    let builtin = Discovery::builtin_manifest().expect("builtin manifest");
+    for (id, command) in [("crush", "crush"), ("ollama", "ollama")] {
+        let entry = builtin
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap_or_else(|| panic!("missing classification entry {id}"));
+        assert_eq!(entry.command.as_deref(), Some(command), "{id}");
+        assert_eq!(entry.transport, None, "{id} must remain detection-only");
+    }
+    let manifest = Manifest::parse(
+        r#"{"version":1,"entries":[
+            {"id":"crush","command":"crush","transport":null},
+            {"id":"ollama","command":"ollama","transport":null}
+        ]}"#,
+    )
+    .expect("manifest");
+    let registry = RuntimeRegistry::new();
+    let report = Discovery::run(
+        &manifest,
+        &fixture.env("/bin/zsh"),
+        &Supervisor::new(),
+        &registry,
+    )
+    .await;
+    assert_eq!(answer(&report, "crush"), &Discovered::Detected, "{report:#?}");
+    assert_eq!(answer(&report, "ollama"), &Discovered::Detected, "{report:#?}");
+    assert!(
+        report
+            .candidates
+            .iter()
+            .all(|(_, verdict)| matches!(verdict, Discovered::Detected)),
+        "{report:#?}"
+    );
+    assert!(
+        registry.list().is_empty(),
+        "detection-only entries must not register executable runtimes"
+    );
+}
+
 #[test]
 fn builtin_manifest_matches_step0_candidate_count() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
