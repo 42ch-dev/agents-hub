@@ -69,13 +69,24 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("adaptations: (AdaptationView)[]"),
         "missing discovery adaptation declaration:\n{dts}"
     );
-    for interface in ["ModelCatalogView", "ProviderView", "ModelView"] {
+    assert!(
+        dts.contains("spellings: (SpellingView)[]"),
+        "missing discovery spellings declaration:\n{dts}"
+    );
+    for interface in [
+        "SpellingView",
+        "ModelCatalogView",
+        "ProviderView",
+        "ModelView",
+    ] {
         assert!(
             dts.contains(&format!("export interface {interface} {{")),
             "missing interface {interface}:\n{dts}"
         );
     }
     for field in [
+        "spelling: string;",
+        "entry: string;",
         "providers: (ProviderView)[];",
         "source: string;",
         "customizable: boolean;",
