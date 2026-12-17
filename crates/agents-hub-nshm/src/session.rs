@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::{
-    Destination, FrameSink, PermissionDecision, PermissionRequest, PureReasoning, Refusal,
-    Refused, Session as DriverSession, TurnFrame, TurnRequest,
+    Destination, FrameSink, PermissionDecision, PermissionRequest, PureReasoning, Refusal, Refused,
+    Session as DriverSession, TurnFrame, TurnRequest,
 };
-use nsh_core::element::{Callback, Instance, JsError, class};
 #[cfg(feature = "fixture")]
 use nsh_core::element::JsObject;
+use nsh_core::element::{Callback, Instance, JsError, class};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 

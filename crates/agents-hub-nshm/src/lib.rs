@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+#[cfg(any(feature = "fixture", test))]
+use std::sync::Arc;
+use std::sync::Mutex;
 #[cfg(feature = "fixture")]
 use std::sync::atomic::AtomicU64;
 #[cfg(any(feature = "fixture", test))]
 use std::sync::atomic::Ordering;
-#[cfg(any(feature = "fixture", test))]
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -18,17 +18,14 @@ use agents_hub::discovery::{Discovered, ProbeEnv};
 use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
+use agents_hub::{Capabilities, PureReasoning, Refusal, Refused, SessionOptions, Transport};
 #[cfg(feature = "fixture")]
-use agents_hub::{
-    CatalogSource, Destination, ModelCatalog, ModelInfo, ProviderInfo, StopReason,
-};
+use agents_hub::{CatalogSource, Destination, ModelCatalog, ModelInfo, ProviderInfo, StopReason};
 #[cfg(any(feature = "fixture", test))]
 use agents_hub::{
     Driver, DriverId, FrameSink, PermissionDecision, PermissionRequest, ProbeReport,
-    RuntimeRegistry, Session as DriverSession, SessionHandle, TurnFrame, TurnOutcome,
-    TurnRequest,
+    RuntimeRegistry, Session as DriverSession, SessionHandle, TurnFrame, TurnOutcome, TurnRequest,
 };
-use agents_hub::{Capabilities, PureReasoning, Refusal, Refused, SessionOptions, Transport};
 #[cfg(any(feature = "fixture", test))]
 use async_trait::async_trait;
 use nsh_core::element::{Instance, JsError, Registry, class, native_module};
@@ -49,14 +46,14 @@ mod session;
 mod views;
 #[cfg(test)]
 use events::EventMapper;
+pub use events::{FrameView, StatusMessage};
 #[cfg(test)]
 use session::FrameBudget;
 #[cfg(any(feature = "fixture", test))]
 use session::JsFrameSink;
-pub use events::{FrameView, StatusMessage};
-pub use session::Session;
 #[cfg(feature = "fixture")]
 pub use session::RpcWriteView;
+pub use session::Session;
 pub use views::{
     AdaptationView, CapabilityView, ContractView, DestinationView, DiscoveryView, ModelCatalogView,
     ModelView, OpenOptions, PermissionDecisionView, PermissionRequestView, ProbeView, ProviderView,
@@ -1532,7 +1529,8 @@ mod tests {
             .find(|entry| entry.id == "pi")
             .expect("pi manifest entry");
         let transport = entry.transport.clone();
-        let backend = agents_hub::AgentsHub::new();
+        // Empty hub: workspace feature unification may enable agents-hub drivers in `new()`.
+        let backend = agents_hub::AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
         let error = backend
             .driver(&transport)
             .err()
@@ -1549,7 +1547,8 @@ mod tests {
     )))]
     #[test]
     fn native_drivers_are_absent_without_their_features() {
-        let backend = agents_hub::AgentsHub::new();
+        // Empty hub: workspace feature unification may enable agents-hub drivers in `new()`.
+        let backend = agents_hub::AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
         for transport in [
             Transport::NativeSdk {
                 sdk: agents_hub::Sdk::Claude,
@@ -1656,11 +1655,7 @@ mod tests {
                 (id, expected.0, expected.1),
                 "entry {id}"
             );
-            for removed in [
-                "detection_only",
-                "model_server",
-                "no_headless_transport",
-            ] {
+            for removed in ["detection_only", "model_server", "no_headless_transport"] {
                 assert_ne!(view.status, removed, "removed status leaked for {id}");
                 assert_ne!(view.reason, removed, "removed reason leaked for {id}");
             }

@@ -151,10 +151,7 @@ fn adaptation_literals_match_as_str_and_removed_literals_are_absent() {
         .iter()
         .map(AdaptationStatus::as_str)
         .collect();
-    assert_eq!(
-        statuses,
-        ["ready", "partial", "unadapted", "probe_failed"]
-    );
+    assert_eq!(statuses, ["ready", "partial", "unadapted", "probe_failed"]);
     for status in AdaptationStatus::ALL {
         let json = serde_json::to_value(status).expect("serialize status");
         assert_eq!(json, serde_json::Value::String(status.as_str().to_owned()));
