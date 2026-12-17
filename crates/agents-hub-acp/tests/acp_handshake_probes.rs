@@ -102,14 +102,14 @@ fn private_home(command: &str) -> (TempDir, PathBuf) {
     ] {
         fs::create_dir_all(home.join(dir)).expect("private probe dir");
     }
-    let posix = "export PATH=\"$HOME/bin:/usr/bin:/bin\"\n";
+    let posix = "export PATH=\"$HOME/.local/bin:$HOME/bin:/usr/bin:/bin\"\n";
     for name in [".zshrc", ".bashrc", ".bash_profile", ".profile"] {
         fs::write(home.join(name), posix).expect("rc file");
     }
     fs::create_dir_all(home.join(".config/fish")).expect("fish config dir");
     fs::write(
         home.join(".config/fish/config.fish"),
-        "set -gx PATH \"$HOME/bin\" /usr/bin /bin $PATH\n",
+        "set -gx PATH \"$HOME/.local/bin\" \"$HOME/bin\" /usr/bin /bin $PATH\n",
     )
     .expect("fish config");
     let host_path = std::env::var_os("PATH").unwrap_or_default();
