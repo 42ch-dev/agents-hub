@@ -159,7 +159,7 @@ fn cancelled_precedence_retains_survivor_evidence() {
     let defaults = ReclaimBudget::default();
     assert_eq!(defaults.term_grace, Duration::from_secs(2));
     assert_eq!(defaults.kill_grace, Duration::from_millis(500));
-    assert_eq!(defaults.poll, Duration::from_millis(20));
+    assert_eq!(defaults.poll, Duration::from_millis(1));
 }
 
 #[tokio::test]
@@ -339,6 +339,176 @@ async fn tree_guard_reclaims_handed_over_tree() {
         TreeExit::Gone | TreeExit::ZombiesOnly
     ));
     let _ = child.wait().await;
+}
+
+#[tokio::test]
+async fn fast_path_reaps_exited_leader_without_signaling_or_escalating() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "exit.sh", "#!/bin/sh\n: > ready\nexit 0\n");
+    let spawned = spawn_script(&dir, &script).await;
+    let (mut tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+    loop {
+        match tree.leader() {
+            LeaderState::Exited(_) => break,
+            _ => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+
+    let started = std::time::Instant::now();
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: ReclaimBudget::default(),
+        })
+        .await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "fast path should not wait out the 2 s TERM grace"
+    );
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn alive_survivor_after_leader_exit_still_signals_the_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "orpaner.sh", LEADER_EXITS_CHILD_IGNORES_TERM);
+    let spawned = spawn_script(&dir, &script).await;
+    let (mut tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+    loop {
+        match tree.leader() {
+            LeaderState::Exited(_) => break,
+            _ => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+
+    let proof = tree
+        .reclaim(request(ReclaimReason::Cancelled, AbortObservation::Observed))
+        .await;
+
+    assert_eq!(proof.leader_exit, LeaderExit::Exited);
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: true
+        }
+    );
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+}
+
+#[tokio::test]
+async fn already_exited_group_reclaims_cleanly_without_owned_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "exit.sh", "#!/bin/sh\n: > ready\nexit 0\n");
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (mut child, guard) = spawned.hand_over();
+    wait_ready(&dir).await;
+    let status = child.wait().await.unwrap();
+    assert!(status.success());
+
+    let started = std::time::Instant::now();
+    let proof = guard
+        .reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: ReclaimBudget::default(),
+        })
+        .await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "already-exited group should not wait out the 2 s TERM grace"
+    );
+    assert_eq!(proof.pgid, Some(id.pgid));
+    assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    assert_eq!(
+        proof.cleanup,
+        Cleanup::Done {
+            escalated_to_kill: false
+        }
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_probe_child() {
+    if std::env::var_os("AGENTS_HUB_SANDBOX_PROBE_CHILD").is_none() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        // A direct binary avoids /bin/sh, which traps when process-info is denied.
+        let args = [OsString::from("30")];
+        let no_env: [(String, OsString); 0] = [];
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: Path::new("/bin/sleep"),
+                args: &args,
+                cwd: dir.path(),
+                env: &no_env,
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .expect("spawn sleep");
+        let (tree, _stdio) = spawned.into_parts();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let proof = tree
+            .reclaim(request(ReclaimReason::Shutdown, AbortObservation::NotRequested))
+            .await;
+        assert_eq!(proof.tree_exit, TreeExit::Unverified);
+        assert_eq!(proof.class(), ReclaimClass::Unverified);
+        assert!(matches!(proof.cleanup, Cleanup::Failed { .. }));
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sandbox_denied_observation_is_unverified() {
+    if std::env::var_os("AGENTS_HUB_SANDBOX_PROBE_CHILD").is_some() {
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new("/usr/bin/sandbox-exec")
+        .arg("-p")
+        .arg("(version 1)(allow default)(deny process-info*)")
+        .arg(&exe)
+        .args(["--exact", "sandbox_probe_child", "--nocapture"])
+        .env("AGENTS_HUB_SANDBOX_PROBE_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "sandboxed reclaim probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[tokio::test]
