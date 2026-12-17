@@ -120,6 +120,30 @@ impl Fixture {
     }
 }
 
+async fn open_hub_session(fixture: &Fixture, options: SessionOptions) -> Box<dyn Session> {
+    let transport = Transport::NativeSdk {
+        sdk: agents_hub::Sdk::Codex,
+        args: Vec::new(),
+    };
+    let executable = fixture.home.join("bin/codex");
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "codex".to_owned(),
+        transport.clone(),
+        &executable,
+        Vec::new(),
+    )
+    .expect("verified fixture runtime");
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(CodexDriver) as Arc<dyn Driver>],
+        fixture.home.clone(),
+    );
+    let handle = hub.registry().issue(verified);
+    hub.register_runtime(&handle, transport);
+    hub.open_session(&handle, options)
+        .await
+        .expect("open hub session")
+}
+
 unsafe extern "C" {
     fn geteuid() -> u32;
 }
@@ -1250,6 +1274,115 @@ async fn one_shot_is_unsupported_on_non_codex_drivers() {
             .expect("one-shot must refuse on non-codex drivers");
         assert_eq!(error.code, Refusal::Unsupported, "{id:?}");
     }
+}
+
+#[tokio::test]
+async fn timeout_during_turn_start_reclaims_submitted_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("withhold-turn-start");
+    let _env = FixtureEnv::set(&fixture, "withhold-turn-start");
+    let session = open_hub_session(
+        &fixture,
+        SessionOptions {
+            timeout: Some(Duration::from_millis(400)),
+            ..SessionOptions::new(fixture.home.clone())
+        },
+    )
+    .await;
+    let recorder = Recorder::default();
+    let started = std::time::Instant::now();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "withheld".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect_err("startup timeout must not succeed");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    assert!(
+        fixture.home.join("turn-started").exists(),
+        "turn/start receipt was not recorded before timeout"
+    );
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("turn/start").count(), 1);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+    let second = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "after-timeout".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect_err("startup timeout must close the session");
+    assert_eq!(second.code, Refusal::HandleClosed);
+    session.close().await.expect("idempotent close");
+}
+
+#[tokio::test]
+async fn queued_turn_deadline_does_not_cancel_active_codex_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("slow 600");
+    let _env = FixtureEnv::set(&fixture, "slow 600");
+    let session = Arc::new(
+        open_hub_session(
+            &fixture,
+            SessionOptions {
+                timeout: Some(Duration::from_secs(5)),
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await,
+    );
+    let first_recorder = Arc::new(Recorder::default());
+    let first_sink = Arc::clone(&first_recorder);
+    let first_session = Arc::clone(&session);
+    let first = tokio::spawn(async move {
+        first_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "first".to_owned(),
+                },
+                &*first_sink,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    let second_recorder = Recorder::default();
+    let started = std::time::Instant::now();
+    let error = session
+        .turn(
+            TurnRequest::OneShot(OneShotTask {
+                prompt: "second".to_owned(),
+                output_schema: serde_json::json!({"type": "object"}),
+                deadline: Duration::from_millis(50),
+            }),
+            &second_recorder,
+        )
+        .await
+        .expect_err("queued turn deadline must time out");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(started.elapsed() < Duration::from_millis(400));
+    let outcome = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first turn join budget")
+        .expect("join")
+        .expect("first turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let frames = first_recorder.0.lock().unwrap();
+    assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "slow-turn"));
+    drop(frames);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert!(
+        !requests.contains("turn/interrupt"),
+        "queued deadline interrupted active turn: {requests}"
+    );
+    assert_eq!(requests.matches("turn/start").count(), 1);
+    session.close().await.expect("close");
+    assert_no_group_members(fixture_pid(&fixture)).await;
 }
 
 #[tokio::test]

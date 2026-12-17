@@ -134,6 +134,7 @@ impl Driver for CodexDriver {
             capabilities: self.declared(),
             closed: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            startup: AtomicBool::new(false),
             active_turn: AsyncMutex::new(None),
             cancel_done: Arc::new(Notify::new()),
             cancel_outcome: AsyncMutex::new(None),
@@ -743,6 +744,7 @@ pub struct CodexSession {
     capabilities: Capabilities,
     closed: AtomicBool,
     cancel_requested: AtomicBool,
+    startup: AtomicBool,
     active_turn: AsyncMutex<Option<(String, String)>>,
     cancel_done: Arc<Notify>,
     cancel_outcome: AsyncMutex<Option<Result<(), Refused>>>,
@@ -757,6 +759,38 @@ impl CodexSession {
     /// Returns the final reclaim proof after [`Session::close`].
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
         self.close_proof.lock().await.clone()
+    }
+
+    async fn reclaim_tree(&self) -> Result<ReclaimProof, Refused> {
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
+        let tree = match self.tree.lock().await.take() {
+            Some(tree) => tree,
+            None => return Err(Refusal::HandleClosed.into()),
+        };
+        let proof = tokio::time::timeout(
+            Duration::from_secs(2),
+            tree.reclaim(ReclaimRequest {
+                reason: ReclaimReason::Shutdown,
+                abort: AbortObservation::NotRequested,
+                budget: RECLAIM_BUDGET,
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| ReclaimProof {
+            pgid: None,
+            reason: ReclaimReason::Shutdown,
+            leader_exit: crate::supervise::LeaderExit::NotObserved,
+            tree_exit: crate::supervise::TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: crate::supervise::Cleanup::Failed {
+                detail: "reclaim deadline elapsed".to_owned(),
+            },
+        });
+        *self.close_proof.lock().await = Some(proof.clone());
+        ensure_reclaimed(proof.clone())?;
+        Ok(proof)
     }
 }
 
@@ -797,9 +831,21 @@ impl Session for CodexSession {
                 ..
             }) => (prompt, Some(output_schema)),
         };
+        self.cancel_requested.store(false, Ordering::Release);
+        self.interrupt_expired.store(false, Ordering::Release);
+        *self.cancel_outcome.lock().await = None;
         let mut client = self.client.lock().await;
-        let response = client
-            .turn_start(&TurnStartParams {
+        enum Startup {
+            Done(Result<String, Refused>),
+            Close,
+            Cancel,
+        }
+        let startup = {
+            {
+                let _active = self.active_turn.lock().await;
+                self.startup.store(true, Ordering::Release);
+            }
+            let params = TurnStartParams {
                 thread_id: self.thread_id.clone(),
                 input: vec![UserInput::Text {
                     text: prompt,
@@ -807,14 +853,77 @@ impl Session for CodexSession {
                 }],
                 output_schema: schema,
                 ..Default::default()
-            })
-            .await
-            .map_err(sdk_error)?;
-        let turn_id = response.turn.id;
-        self.cancel_requested.store(false, Ordering::Release);
-        self.interrupt_expired.store(false, Ordering::Release);
-        *self.active_turn.lock().await = Some((self.thread_id.clone(), turn_id.clone()));
-        *self.cancel_outcome.lock().await = None;
+            };
+            let start = client.turn_start(&params);
+            tokio::pin!(start);
+            tokio::select! {
+                result = &mut start => Startup::Done(
+                    result
+                        .map(|response| response.turn.id)
+                        .map_err(sdk_error),
+                ),
+                () = self.close_notify.notified() => Startup::Close,
+                () = async {
+                    loop {
+                        self.cancel_notify.notified().await;
+                        if self.cancel_requested.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                } => Startup::Cancel,
+            }
+        };
+        let turn_id = match startup {
+            Startup::Done(Ok(turn_id)) => {
+                let mut active = self.active_turn.lock().await;
+                *active = Some((self.thread_id.clone(), turn_id.clone()));
+                self.startup.store(false, Ordering::Release);
+                drop(active);
+                turn_id
+            }
+            Startup::Done(Err(refusal)) => {
+                {
+                    let _active = self.active_turn.lock().await;
+                    self.startup.store(false, Ordering::Release);
+                }
+                if self.cancel_requested.load(Ordering::Acquire) {
+                    *self.cancel_outcome.lock().await = Some(Err(Refused {
+                        code: refusal.code,
+                        message: refusal.message.clone(),
+                        source: None,
+                    }));
+                    self.cancel_done.notify_waiters();
+                }
+                return Err(refusal);
+            }
+            Startup::Close => {
+                {
+                    let _active = self.active_turn.lock().await;
+                    self.startup.store(false, Ordering::Release);
+                }
+                drop(client);
+                return Ok(cancelled_outcome());
+            }
+            Startup::Cancel => {
+                {
+                    let _active = self.active_turn.lock().await;
+                    self.startup.store(false, Ordering::Release);
+                }
+                drop(client);
+                self.closed.store(true, Ordering::Release);
+                let cancel_result = match self.reclaim_tree().await {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                    }),
+                };
+                *self.cancel_outcome.lock().await = Some(cancel_result);
+                self.cancel_done.notify_waiters();
+                return Ok(cancelled_outcome());
+            }
+        };
         let result = {
             enum Phase {
                 Done(Result<TurnOutcome, Refused>),
@@ -889,7 +998,10 @@ impl Session for CodexSession {
             return Err(Refusal::HandleClosed.into());
         }
         let active = self.active_turn.lock().await;
-        if active.is_none() || self.cancel_requested.swap(true, Ordering::AcqRel) {
+        if active.is_none() && !self.startup.load(Ordering::Acquire) {
+            return Err(Refusal::InvalidInput.into());
+        }
+        if self.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refusal::InvalidInput.into());
         }
         drop(active);
@@ -914,34 +1026,16 @@ impl Session for CodexSession {
         let _turning = tokio::time::timeout(Duration::from_secs(2), self.turning.lock())
             .await
             .map_err(|_| Refusal::Timeout)?;
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
         self.close_notify.notify_waiters();
         self.close_notify.notify_one();
         *self.active_turn.lock().await = None;
         *self.cancel_outcome.lock().await = Some(Ok(()));
         self.cancel_done.notify_waiters();
-        let tree = self.tree.lock().await.take().ok_or(Refusal::HandleClosed)?;
-        let proof = tokio::time::timeout(
-            Duration::from_secs(2),
-            tree.reclaim(ReclaimRequest {
-                reason: ReclaimReason::Shutdown,
-                abort: AbortObservation::NotRequested,
-                budget: RECLAIM_BUDGET,
-            }),
-        )
-        .await
-        .unwrap_or_else(|_| ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::NotObserved,
-            tree_exit: crate::supervise::TreeExit::Unverified,
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Failed {
-                detail: "reclaim deadline elapsed".to_owned(),
-            },
-        });
-        *self.close_proof.lock().await = Some(proof.clone());
+        let proof = self.reclaim_tree().await?;
         drop(self.client.lock().await);
-        ensure_reclaimed(proof.clone())?;
         Ok(proof)
     }
 }

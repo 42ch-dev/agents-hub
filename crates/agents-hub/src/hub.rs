@@ -227,6 +227,7 @@ impl AgentsHub {
         runtime: &RuntimeHandle,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        let cwd = canonical_cwd(&options.cwd)?;
         let transport = self.runtime_transport(runtime.as_str())?;
         let driver = self.driver(&transport)?;
         if options.profile != SessionProfile::Agentic
@@ -238,11 +239,6 @@ impl AgentsHub {
             .timeout
             .is_some_and(|timeout| timeout.is_zero() || timeout > MAX_TURN_TIMEOUT)
         {
-            return Err(Refusal::InvalidInput.into());
-        }
-        let cwd = std::fs::canonicalize(&options.cwd)
-            .map_err(|_| Refused::from(Refusal::InvalidInput))?;
-        if !cwd.is_dir() {
             return Err(Refusal::InvalidInput.into());
         }
         let declared = driver.declared();
@@ -282,6 +278,7 @@ impl AgentsHub {
         Ok(Box::new(BoundedSession {
             inner: session,
             timeout,
+            admission: tokio::sync::Mutex::new(()),
         }))
     }
 }
@@ -289,6 +286,7 @@ impl AgentsHub {
 struct BoundedSession {
     inner: Box<dyn Session>,
     timeout: Option<Duration>,
+    admission: tokio::sync::Mutex<()>,
 }
 
 #[async_trait::async_trait]
@@ -320,30 +318,49 @@ impl Session for BoundedSession {
             (None, TurnRequest::OneShot(task)) => Some(task.deadline),
             (None, _) => None,
         };
-        let Some(bound) = bound else {
+        let deadline = bound.map(|bound| tokio::time::Instant::now() + bound);
+        let _admission = match deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    biased;
+                    guard = self.admission.lock() => guard,
+                    () = tokio::time::sleep_until(deadline) => {
+                        return Err(Refusal::Timeout.into());
+                    }
+                }
+            }
+            None => self.admission.lock().await,
+        };
+        let Some(deadline) = deadline else {
             return self.inner.turn(request, sink).await;
         };
         let turn = self.inner.turn(request, sink);
         tokio::pin!(turn);
-        let deadline = tokio::time::sleep(bound);
-        tokio::pin!(deadline);
         tokio::select! {
+            biased;
             result = &mut turn => result,
-            () = &mut deadline => {
+            () = tokio::time::sleep_until(deadline) => {
                 let cancel = self.inner.cancel();
                 tokio::pin!(cancel);
                 let mut turn_done = false;
                 let mut cancel_done = false;
+                let mut cancel_result = Ok(());
                 while !cancel_done {
                     tokio::select! {
-                        result = &mut cancel, if !cancel_done => {
-                            cancel_done = true;
+                        result = &mut turn, if !turn_done => {
+                            turn_done = true;
                             let _ = result;
                         }
-                        _ = &mut turn, if !turn_done => {
-                            turn_done = true;
+                        result = &mut cancel, if !cancel_done => {
+                            cancel_done = true;
+                            cancel_result = result;
                         }
                     }
+                }
+                if let Err(error) = cancel_result
+                    && error.code != Refusal::Timeout
+                {
+                    return Err(error);
                 }
                 Err(Refusal::Timeout.into())
             }
@@ -357,6 +374,18 @@ impl Session for BoundedSession {
     async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
         self.inner.close().await
     }
+}
+
+/// Canonicalizes an effective session working directory; missing or non-directory paths are `INVALID_INPUT`.
+///
+/// # Errors
+/// Returns `INVALID_INPUT` when the path cannot be canonicalized or is not a directory.
+pub fn canonical_cwd(cwd: &Path) -> Result<PathBuf, Refused> {
+    let cwd = std::fs::canonicalize(cwd).map_err(|_| Refused::from(Refusal::InvalidInput))?;
+    if !cwd.is_dir() {
+        return Err(Refusal::InvalidInput.into());
+    }
+    Ok(cwd)
 }
 
 /// Compares driver identity: the variant plus `sdk` / `protocol`; launch `args` are not identity.

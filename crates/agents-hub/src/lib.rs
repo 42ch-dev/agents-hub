@@ -22,7 +22,7 @@ pub use contracts::{
 pub use handles::{
     FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedRuntime,
 };
-pub use hub::{AgentsHub, same_transport};
+pub use hub::{AgentsHub, canonical_cwd, same_transport};
 pub use refusal::{Refusal, Refused};
 
 #[cfg(feature = "acp")]

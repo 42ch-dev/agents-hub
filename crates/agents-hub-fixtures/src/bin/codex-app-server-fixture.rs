@@ -287,6 +287,9 @@ async fn run() {
                 if let Some(path) = &plan_file {
                     std::fs::write(path, "started").expect("write turn readiness");
                 }
+                if plan == "withhold-turn-start" {
+                    continue;
+                }
                 let turn = Turn {
                     id: turn_id.clone(),
                     status: TurnStatus::InProgress,
@@ -469,6 +472,25 @@ async fn run_plan(
                     }
                 }
             }
+        }
+        "slow" => {
+            let ms = parts
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(100);
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            notify(
+                writer,
+                methods::AGENT_MESSAGE_DELTA,
+                &AgentMessageDeltaNotification {
+                    delta: "slow-turn".to_owned(),
+                    item_id: "item-slow".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
+            complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
         }
         "echo" => {
             let frames = parts

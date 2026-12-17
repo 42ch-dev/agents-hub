@@ -350,6 +350,9 @@ impl AgentsHub {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
         let (hub, hub_cwd) = this.with(|value| (value.hub.clone(), value.hub.cwd().to_path_buf()));
+        let cwd =
+            agents_hub::canonical_cwd(&contract.cwd.clone().map_or_else(|| hub_cwd, PathBuf::from))
+                .map_err(refusal_to_js_error)?;
         let runtime = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
@@ -376,7 +379,6 @@ impl AgentsHub {
             Some(_) => return Err(invalid()),
             None => None,
         };
-        let cwd = contract.cwd.map_or_else(|| hub_cwd, PathBuf::from);
         let permission_mode = contract
             .permission_mode
             .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
@@ -2662,6 +2664,82 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(state.cancelled.load(Ordering::SeqCst), 1);
         Session::close(Instance::new(session)).await.expect("close");
+    }
+
+    #[tokio::test]
+    async fn invalid_cwd_precedes_unknown_runtime_and_missing_driver() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let missing = root.path().join("missing");
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let transport = Transport::Rpc {
+            protocol: "missing-driver".to_owned(),
+            args: Vec::new(),
+        };
+        let script = root.path().join("runtime");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("script mode");
+        }
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "boundary".to_owned(),
+            transport.clone(),
+            &script,
+            Vec::new(),
+        )
+        .expect("verified runtime");
+        let handle = hub.hub.registry().issue(verified);
+        hub.hub.register_runtime(&handle, transport);
+        let no_driver = RuntimeView {
+            handle: handle.as_str().to_owned(),
+            entry: "missing-driver".to_owned(),
+        };
+        let unknown = RuntimeView {
+            handle: "rt_00000000000000000000000000000000".to_owned(),
+            entry: "unknown".to_owned(),
+        };
+        let instance = Instance::new(hub);
+        let contract = |cwd: std::path::PathBuf| ContractView {
+            profile: "agentic".to_owned(),
+            permission_mode: None,
+            cwd: Some(cwd.display().to_string()),
+            timeout_ms: None,
+            model: None,
+        };
+        let error = match AgentsHub::open_session(
+            instance.clone(),
+            unknown.clone(),
+            contract(root.path().to_path_buf()),
+        )
+        .await
+        {
+            Ok(_) => panic!("unknown runtime must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
+        let error = match AgentsHub::open_session(
+            instance.clone(),
+            no_driver.clone(),
+            contract(root.path().to_path_buf()),
+        )
+        .await
+        {
+            Ok(_) => panic!("missing driver must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some("UNSUPPORTED"));
+        for runtime in [unknown, no_driver] {
+            let error =
+                match AgentsHub::open_session(instance.clone(), runtime, contract(missing.clone()))
+                    .await
+                {
+                    Ok(_) => panic!("invalid cwd must be refused"),
+                    Err(error) => error,
+                };
+            assert_eq!(error.code(), Some("INVALID_INPUT"));
+        }
     }
 }
 

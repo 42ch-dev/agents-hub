@@ -1368,6 +1368,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust-only facade builder for the working directory",
     ),
     (
+        "canonical_cwd",
+        "Rust-only shared working-directory validation helper",
+    ),
+    (
         "AgentsHub::register_driver",
         "Rust-only facade driver registration",
     ),
@@ -2046,6 +2050,20 @@ fn rust_projection_sources_are_anchored() {
     let _ = |view: &agents_hub_nshm::ModelSelectionView| {
         let _: &Option<String> = &view.provider;
         let _: &String = &view.model_id;
+    };
+
+    // SessionOptions and OneShotTask fields backing ContractView / TurnRequestView
+    let _ = |options: &agents_hub::SessionOptions| {
+        let _: &agents_hub::SessionProfile = &options.profile;
+        let _: &agents_hub::PermissionMode = &options.permission_mode;
+        let _: &std::path::PathBuf = &options.cwd;
+        let _: &Option<std::time::Duration> = &options.timeout;
+        let _: &Option<agents_hub::ModelSelection> = &options.model;
+    };
+    let _ = |task: &agents_hub::OneShotTask| {
+        let _: &String = &task.prompt;
+        let _: &serde_json::Value = &task.output_schema;
+        let _: &std::time::Duration = &task.deadline;
     };
 
     // SessionProfile literals -> ContractView.profile and TurnRequestView.profile
