@@ -21,7 +21,7 @@ use agents_hub_core::supervise::{
     Supervisor, TreeExit,
 };
 use agents_hub_core::{
-    DenyAll, FrameSink, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
+    DenyAll, FrameSink, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
     StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use agents_hub_loopback::{
@@ -335,15 +335,34 @@ fn runtime(program: &Path, args: &[String]) -> Result<(RuntimeRegistry, RuntimeH
     Ok((registry, handle))
 }
 
+#[derive(Debug)]
+enum AcpOpenError {
+    Timeout,
+    Refused { code: Refusal, message: String },
+    Setup(String),
+}
+
+impl AcpOpenError {
+    fn describe(&self) -> String {
+        match self {
+            Self::Timeout => "Timeout".to_owned(),
+            Self::Refused { code, message } => format!("Refused({code:?}: {message})"),
+            Self::Setup(detail) => format!("Setup({detail})"),
+        }
+    }
+}
+
 async fn open_session(
     home: &PrivateHome,
     peer: &str,
     base_url: &str,
-) -> Result<Box<dyn Session>, String> {
-    let program = find_program(peer).ok_or_else(|| "SKIPPED_NO_RUNTIME".to_owned())?;
-    let args = manifest_args(peer)?;
+) -> Result<Box<dyn Session>, AcpOpenError> {
+    use AcpOpenError::{Refused as OpenRefused, Setup, Timeout as OpenTimeout};
+    let program = find_program(peer)
+        .ok_or_else(|| Setup("SKIPPED_NO_RUNTIME".to_owned()))?;
+    let args = manifest_args(peer).map_err(Setup)?;
     home.configure(peer, base_url)
-        .map_err(|_| "private peer config failed".to_owned())?;
+        .map_err(|_| Setup("private peer config failed".to_owned()))?;
     assert_private(home, peer);
     let wrapper = home.root.join("bin").join(format!("{peer}-loopback"));
     write_private(
@@ -354,10 +373,10 @@ async fn open_session(
             shell_quote(&program.to_string_lossy())
         ),
     )
-    .map_err(|_| "private ACP wrapper failed".to_owned())?;
+    .map_err(|_| Setup("private ACP wrapper failed".to_owned()))?;
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))
-        .map_err(|_| "private ACP wrapper mode failed".to_owned())?;
-    let (registry, handle) = runtime(&wrapper, &args)?;
+        .map_err(|_| Setup("private ACP wrapper mode failed".to_owned()))?;
+    let (registry, handle) = runtime(&wrapper, &args).map_err(Setup)?;
     let driver = AcpDriver::new();
     timeout(
         OPEN_BUDGET,
@@ -371,9 +390,12 @@ async fn open_session(
         ),
     )
     .await
-    .map_err(|_| "ACP open budget elapsed".to_owned())?
+    .map_err(|_| OpenTimeout)?
     .map(|session| Box::new(session) as Box<dyn Session>)
-    .map_err(|error| format!("ACP open refused: {:?}: {}", error.code, error.message))
+    .map_err(|error| OpenRefused {
+        code: error.code,
+        message: error.message,
+    })
 }
 
 fn emit(payload: Value) {
@@ -416,18 +438,29 @@ async fn run_peer_child(peer: &str) {
         Err(error) => {
             let requests = server.requests().get().len();
             server.shutdown().await;
-            let cleanup_failed = error.contains("reclaim=") || error.contains("TIMEOUT");
-            if requests == 0 && error.starts_with("ACP open refused:") && !cleanup_failed {
-                // AcpDriver::open_session only returns the primary refusal here
-                // after its cleanup_error verified clean tree reclaim.
-                emit(json!({
-                    "peer": peer, "version": version, "status": "UNSUPPORTED_RUNTIME",
-                    "reason": error, "requests": requests, "turn": "not_run",
-                    "cancel": "not_run", "reclaim": "clean"
-                }));
-                return;
+            match error {
+                AcpOpenError::Refused {
+                    code: Refusal::ProtocolError,
+                    message,
+                } if requests == 0 => {
+                    // ACP open_session reclaims its own tree before returning a
+                    // pre-turn refusal; typed ProtocolError with zero loopback
+                    // traffic is the positive prerequisite-incompatibility path.
+                    let reason = format!("ACP open refused: ProtocolError: {message}");
+                    emit(json!({
+                        "peer": peer, "version": version, "status": "UNSUPPORTED_RUNTIME",
+                        "reason": reason, "requests": requests, "turn": "not_run",
+                        "cancel": "not_run", "reclaim": "clean"
+                    }));
+                    return;
+                }
+                other => {
+                    panic!(
+                        "ACP peer {peer} open failed after {requests} loopback requests: {}",
+                        other.describe()
+                    );
+                }
             }
-            panic!("ACP peer {peer} open failed after {requests} loopback requests: {error}");
         }
     };
     let recorder = Recorder::default();
@@ -502,7 +535,7 @@ async fn run_peer_child(peer: &str) {
         Ok(session) => Arc::from(session),
         Err(error) => {
             server.shutdown().await;
-            panic!("ACP reopen for cancel failed: {error}");
+            panic!("ACP reopen for cancel failed: {}", error.describe());
         }
     };
     let recorder = Arc::new(Recorder::default());
