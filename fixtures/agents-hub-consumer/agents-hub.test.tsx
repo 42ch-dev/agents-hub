@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
-import type { FrameView } from "agents-hub";
+import type { FrameView, RuntimeView } from "agents-hub";
 
 
 const consent = {
@@ -95,34 +95,43 @@ test("scripted attestation refusal preserves zero prompt count", async () => {
   await hub.close();
 });
 
-test("scripted permission callback decides and real callbacks refuse", async () => {
+test("scripted permission modes decide and unmanaged allowAll refuses", async () => {
   const app = await open("./App.tsx");
   const hub = await AgentsHub.open();
   const discovery = await hub.discover();
   const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
-  const real = discovery.runtimes.find((runtime) => runtime.entry !== "fixture-scripted" && runtime.entry !== "fixture-latency-process");
   await app.fake("agents-hub", "script", ["permission"]);
   expect(hub.capabilities(fixture).permissionPolicy).toBe(true);
-  const allow = await hub.openSession(fixture, { profile: "agentic", policy: () => ({ allow: true }) });
+  const allow = await hub.openSession(fixture, { profile: "agentic", permissionMode: "allowAll" });
   const allowed = await allow.turn({ profile: "agentic", prompt: "run" }, () => {});
-  const deny = await hub.openSession(fixture, { profile: "agentic", policy: () => ({ allow: false }) });
+  const deny = await hub.openSession(fixture, { profile: "agentic", permissionMode: "denyAll" });
   const denied = await deny.turn({ profile: "agentic", prompt: "run" }, () => {});
   expect(allowed.stop.reason).toBe("end_turn");
   expect(denied.stop.reason).toBe("cancelled");
   await allow.close();
   await deny.close();
-  if (real) {
-    expect(hub.capabilities(real).permissionPolicy).toBe(false);
+  let unmanaged: RuntimeView | null = null;
+  for (const runtime of discovery.runtimes) {
+    if (runtime.entry === "fixture-scripted" || runtime.entry === "fixture-latency-process") continue;
+    try {
+      if (!hub.capabilities(runtime).permissionPolicy) {
+        unmanaged = runtime;
+        break;
+      }
+    } catch {
+      // Drivers absent from this feature build are not candidates.
+    }
+  }
+  if (unmanaged) {
     let realRefusal = null;
     try {
-      await hub.openSession(real, { profile: "agentic", policy: () => ({ allow: true }) });
+      await hub.openSession(unmanaged, { profile: "agentic", permissionMode: "allowAll" });
     } catch (error) {
       realRefusal = AgentsHub.parseRefusal(error);
     }
     expect(realRefusal?.code).toBe("UNSUPPORTED");
-    expect(realRefusal?.message).toContain("nsh-core 0.10");
   } else {
-    console.log("PERMISSION_REAL_SKIPPED reason=no-real-runtime-discovered");
+    console.log("PERMISSION_UNMANAGED_SKIPPED reason=no-unmanaged-runtime-discovered");
   }
   await hub.close();
 });

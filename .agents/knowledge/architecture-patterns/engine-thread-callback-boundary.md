@@ -26,8 +26,12 @@ A native module runtime may bind callbacks and promises to the engine thread tha
 - Classify callback and answer values as engine-thread-only. Do not capture them in worker threads, do not send `Rc` across threads, and do not introduce unsafe thread-local or scheduler tricks to simulate a bridge.
 - When a requested feature needs an engine-thread callback on a worker-owned driver session, refuse deterministically before starting external work. Name the runtime limitation in the refusal message and return a stable refusal code such as `UNSUPPORTED`.
 - Keep any scripted fixture that exercises callback behavior entirely on the engine thread, and label it as scripted evidence rather than proof of real-driver callback support.
-- When a caller supplies no policy, apply the kernel's explicit `DenyAll` policy rather than silently replacing a requested callback. Distinguish "no policy requested" from "policy requested but unsupported".
-- Add a test that asserts refusal with zero spawned processes, zero callback invocations, normal no-policy behavior, and fixture-only callback success. Revisit the refusal only when an upstream public API provides an engine-enqueue path with a guaranteed engine-thread poll and VM-shutdown cancellation.
+- Permission decisions do not need an engine-thread callback at all: expose a closed static `PermissionMode` enum and apply its default (`DenyAll`) when the caller omits a mode, rather than silently widening to `AllowAll`. Distinguish "default mode" from "requested mode unsupported by this driver".
+- Add tests that assert deterministic refusal before spawning, zero callback invocations, honest default-mode behavior, and zero non-`Send` values crossing the boundary. Revisit a callback path only when an upstream public API provides an engine-enqueue path with a guaranteed engine-thread poll and VM-shutdown cancellation.
+
+## Dated note (2026-12-18)
+
+Plan `006-permission-sessions` removed the permission callback path: `PolicyCallback`, `PermissionRequestView`, `PermissionDecisionView`, `callback.rs` and the Rust `PermissionPolicy` closure escape hatch no longer exist. Permission decisions cross NSHM only as the static closed `PermissionMode` enum (`denyAll` | `allowAll`). The boundary rule still applies to any future callback: engine-thread-only callback and answer values must never cross a worker boundary, no unsafe thread-local bridge is allowed, and a callback that cannot be delivered on the engine thread must fail closed before spawning external work. The `onFrame` frame delivery channel remains an `nsh-core` callback posted from the turn loop.
 
 ## Why This Matters
 
@@ -35,9 +39,9 @@ Sending a non-`Send` callback across threads is unsound unless the runtime expli
 
 ## When to Apply
 
-- Designing or changing permission callbacks, streaming frame sinks, cancellation hooks, or any native-module event delivered to JavaScript.
+- Designing or changing streaming frame sinks, cancellation hooks, or any native-module event delivered to JavaScript.
 - Reviewing a proposed worker-thread bridge that captures JS closures, promises, or callback objects.
-- Adding a capability flag such as `permission_policy` that depends on callback execution.
+- Adding a capability flag or contract that would depend on callback execution.
 
 ## Examples
 
@@ -53,11 +57,11 @@ let policy = move |request| {
 ### After
 
 ```rust
-// Fail closed before spawning; fixture-only callback paths stay on the engine thread.
+// Fail closed before spawning; static permission modes need no engine-thread callback.
 if callback_requested {
     return Err(Refused::unsupported(
         "JS permission callbacks require the nsh-core engine thread; unsupported on worker-owned sessions",
     ));
 }
-let policy = DenyAll::policy();
+let mode = PermissionMode::DenyAll;
 ```

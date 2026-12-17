@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { AgentsHub } from "agents-hub";
 import type { RuntimeView } from "agents-hub";
-import { allowOnce, denyAll, injectMcp, openForemanHub, runForemanTurn } from "./src/foreman-turn";
+import { allowAll, denyAll, injectMcp, openForemanHub, runForemanTurn } from "./src/foreman-turn";
 
 async function scripted(app: App) {
   const flow = await openForemanHub();
@@ -11,13 +11,13 @@ async function scripted(app: App) {
   return { ...flow, runtime };
 }
 
-test("scripted policy callbacks decide the turn and close returns proof", async () => {
+test("scripted permission modes decide the turn and close returns proof", async () => {
   const app = await open("./App.tsx");
   await app.fake("agents-hub", "script", ["permission"]);
   const { hub, runtime } = await scripted(app);
   try {
     const allowedFrames: string[] = [];
-    const allowed = await runForemanTurn(hub, runtime, allowOnce, "run", (frame) => {
+    const allowed = await runForemanTurn(hub, runtime, allowAll, "run", (frame) => {
       if (frame.kind === "text") allowedFrames.push(frame.delta);
     });
     expect(allowed.outcome.stop.reason).toBe("end_turn");
@@ -61,7 +61,7 @@ test("rejected turn closes the opened session before rethrowing", async () => {
   } as unknown as AgentsHub;
   let message = "";
   try {
-    await runForemanTurn(hub, runtime, allowOnce, "fail", () => {});
+    await runForemanTurn(hub, runtime, allowAll, "fail", () => {});
   } catch (error) {
     message = error instanceof Error ? error.message : String(error);
   }
@@ -88,7 +88,7 @@ test("rejected turn keeps close failure observable on the turn error", async () 
   } as unknown as AgentsHub;
   let caught: unknown;
   try {
-    await runForemanTurn(hub, runtime, allowOnce, "fail", () => {});
+    await runForemanTurn(hub, runtime, allowAll, "fail", () => {});
   } catch (error) {
     caught = error;
   }
@@ -146,13 +146,15 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
       } else {
         expect(pureCode).toBe("UNSUPPORTED");
       }
-      let policyCode = null;
-      try {
-        await hub.openSession(runtime, { profile: "agentic", policy: allowOnce });
-      } catch (error) {
-        policyCode = AgentsHub.parseRefusal(error)?.code;
+      if (capabilities && !capabilities.permissionPolicy) {
+        let policyCode = null;
+        try {
+          await hub.openSession(runtime, { profile: "agentic", permissionMode: allowAll });
+        } catch (error) {
+          policyCode = AgentsHub.parseRefusal(error)?.code;
+        }
+        expect(policyCode).toBe("UNSUPPORTED");
       }
-      expect(policyCode).toBe("UNSUPPORTED");
     }
     for (const runtime of real.slice(0, 2)) {
       try {
@@ -163,7 +165,7 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
       }
     }
     console.log(`REAL_FOREMAN_PROBES ${JSON.stringify(probes)}`);
-    console.log(`REAL_FOREMAN_REFUSALS ${JSON.stringify({ pureReasoning: real.length, jsPolicy: real.length, mcp: real.length })}`);
+    console.log(`REAL_FOREMAN_REFUSALS ${JSON.stringify({ pureReasoning: real.length, mcp: real.length })}`);
   } finally {
     await hub.close();
   }
@@ -179,16 +181,9 @@ test("installed codex SDK completes real probe AgenticSession and close without 
     return;
   }
   try {
-    expect(hub.capabilities(runtime).permissionPolicy).toBe(false);
-    let policyCode = null;
-    try {
-      await hub.openSession(runtime, { profile: "agentic", policy: allowOnce });
-    } catch (error) {
-      policyCode = AgentsHub.parseRefusal(error)?.code;
-    }
-    expect(policyCode).toBe("UNSUPPORTED");
+    expect(hub.capabilities(runtime).permissionPolicy).toBe(true);
     const probe = await hub.probe(runtime);
-    const session = await hub.openSession(runtime, { profile: "agentic" });
+    const session = await hub.openSession(runtime, { profile: "agentic", permissionMode: allowAll });
     const proof = await session.close();
     expect(probe.driver).toBe("codex");
     expect(proof.reason).toBe("shutdown");
