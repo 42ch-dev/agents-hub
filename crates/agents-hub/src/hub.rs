@@ -98,7 +98,16 @@ impl AgentsHub {
     }
 
     /// Binds an issued runtime handle token to its manifest transport.
+    ///
+    /// Handles not issued by this hub's registry and transports that disagree
+    /// with the verified record are ignored.
     pub fn register_runtime(&self, handle: &RuntimeHandle, transport: Transport) {
+        let Ok(verified) = self.registry.resolve(handle) else {
+            return;
+        };
+        if !same_transport(&verified.transport, &transport) {
+            return;
+        }
         self.runtimes
             .lock()
             .expect("runtime registry poisoned")
@@ -120,8 +129,10 @@ impl AgentsHub {
     /// Returns the transport registered for an issued runtime token.
     ///
     /// # Errors
-    /// Returns `UNKNOWN_RUNTIME` when the token has no registered transport.
+    /// Returns `UNKNOWN_RUNTIME` when the token was not issued by this hub's registry,
+    /// was invalidated, or has no registered transport.
     pub fn runtime_transport(&self, token: &str) -> Result<Transport, Refused> {
+        self.runtime_handle(token)?;
         self.runtimes
             .lock()
             .expect("runtime registry poisoned")

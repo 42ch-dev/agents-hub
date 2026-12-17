@@ -1,14 +1,17 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agents_hub::{
-    AgentsHub, Capabilities, DenyAll, Driver, DriverId, ProbeReport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, Sdk, Transport, same_transport,
+    AgentsHub, Capabilities, DenyAll, Driver, DriverId, ModelCatalog, ProbeReport, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, Transport,
+    same_transport,
 };
 
 struct StubDriver {
     id: DriverId,
     transport: Transport,
     declared: Capabilities,
+    calls: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
@@ -22,6 +25,7 @@ impl Driver for StubDriver {
     }
 
     fn declared(&self) -> Capabilities {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.declared
     }
 
@@ -30,6 +34,16 @@ impl Driver for StubDriver {
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
     ) -> Result<ProbeReport, Refused> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Err(Refusal::Unsupported.into())
+    }
+
+    async fn list_models(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Err(Refusal::Unsupported.into())
     }
 
@@ -39,16 +53,30 @@ impl Driver for StubDriver {
         _registry: &RuntimeRegistry,
         _options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         Err(Refusal::Unsupported.into())
     }
 }
 
 fn stub(id: DriverId, transport: Transport, declared: Capabilities) -> Arc<dyn Driver> {
-    Arc::new(StubDriver {
-        id,
-        transport,
-        declared,
-    })
+    counting_stub(id, transport, declared).0
+}
+
+fn counting_stub(
+    id: DriverId,
+    transport: Transport,
+    declared: Capabilities,
+) -> (Arc<dyn Driver>, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    (
+        Arc::new(StubDriver {
+            id,
+            transport,
+            declared,
+            calls: Arc::clone(&calls),
+        }),
+        calls,
+    )
 }
 
 fn issued_handle(hub: &AgentsHub, transport: Transport) -> RuntimeHandle {
@@ -177,11 +205,7 @@ fn first_registered_driver_wins() {
         protocol: "fixture".to_owned(),
         args: Vec::new(),
     };
-    let first = stub(
-        DriverId::Acp,
-        transport.clone(),
-        Capabilities::default(),
-    );
+    let first = stub(DriverId::Acp, transport.clone(), Capabilities::default());
     let second = stub(
         DriverId::Claude,
         Transport::Rpc {
@@ -309,7 +333,10 @@ fn unknown_runtime_token_is_refused() {
 fn cwd_is_configured_by_new_with_drivers_and_with_cwd() {
     let directory = tempfile::tempdir().expect("fixture directory");
     assert_eq!(AgentsHub::new().cwd(), std::env::temp_dir());
-    assert_eq!(AgentsHub::new().with_cwd(directory.path()).cwd(), directory.path());
+    assert_eq!(
+        AgentsHub::new().with_cwd(directory.path()).cwd(),
+        directory.path()
+    );
     let explicit = directory.path().join("explicit");
     let hub = AgentsHub::with_drivers(Vec::new(), &explicit);
     assert_eq!(hub.cwd(), explicit.as_path());
@@ -339,7 +366,10 @@ async fn registered_runtime_delegates_to_its_driver() {
     let handle = issued_handle(&hub, transport.clone());
     hub.register_runtime(&handle, transport);
 
-    assert_eq!(hub.capabilities(&handle).expect("declared capabilities"), declared);
+    assert_eq!(
+        hub.capabilities(&handle).expect("declared capabilities"),
+        declared
+    );
     assert_eq!(
         hub.probe(&handle)
             .await
@@ -377,5 +407,124 @@ async fn registered_runtime_delegates_to_its_driver() {
             .expect_err("unregistered handle")
             .code,
         Refusal::UnknownRuntime
+    );
+}
+
+#[tokio::test]
+async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
+    let transport = Transport::Rpc {
+        protocol: "stub".to_owned(),
+        args: Vec::new(),
+    };
+    let declared = Capabilities {
+        streaming: true,
+        ..Capabilities::default()
+    };
+    let (driver, calls) = counting_stub(DriverId::OmpRpc, transport.clone(), declared);
+    let hub = AgentsHub::with_drivers(vec![driver], std::env::temp_dir());
+    let handle = issued_handle(&hub, transport.clone());
+    hub.register_runtime(&handle, transport.clone());
+
+    assert_eq!(
+        hub.capabilities(&handle).expect("issued registration"),
+        declared
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    hub.registry().invalidate(&handle);
+    let before = calls.load(Ordering::SeqCst);
+    let options = SessionOptions {
+        policy: DenyAll::policy(),
+        cwd: hub.cwd().to_path_buf(),
+    };
+    assert_eq!(
+        hub.capabilities(&handle).err().expect("invalidated").code,
+        Refusal::UnknownRuntime
+    );
+    assert_eq!(
+        hub.probe(&handle).await.err().expect("invalidated").code,
+        Refusal::UnknownRuntime
+    );
+    assert_eq!(
+        hub.list_models(&handle)
+            .await
+            .err()
+            .expect("invalidated")
+            .code,
+        Refusal::UnknownRuntime
+    );
+    assert_eq!(
+        hub.open_session(&handle, options)
+            .await
+            .err()
+            .expect("invalidated")
+            .code,
+        Refusal::UnknownRuntime
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "driver must not be called for an invalidated handle"
+    );
+
+    let minted = RuntimeHandle::mint();
+    hub.register_runtime(&minted, transport.clone());
+    assert_eq!(
+        hub.runtime_transport(minted.as_str())
+            .err()
+            .expect("minted handle")
+            .code,
+        Refusal::UnknownRuntime
+    );
+    assert_eq!(
+        hub.capabilities(&minted).err().expect("minted").code,
+        Refusal::UnknownRuntime
+    );
+
+    let foreign_hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
+    let foreign = issued_handle(&foreign_hub, transport.clone());
+    hub.register_runtime(&foreign, transport.clone());
+    assert_eq!(
+        hub.runtime_handle(foreign.as_str())
+            .err()
+            .expect("foreign handle")
+            .code,
+        Refusal::UnknownRuntime
+    );
+    assert_eq!(
+        hub.runtime_transport(foreign.as_str())
+            .err()
+            .expect("foreign handle")
+            .code,
+        Refusal::UnknownRuntime
+    );
+    assert_eq!(
+        hub.capabilities(&foreign)
+            .err()
+            .expect("foreign handle")
+            .code,
+        Refusal::UnknownRuntime
+    );
+
+    let mismatched = issued_handle(&hub, transport);
+    hub.register_runtime(
+        &mismatched,
+        Transport::Rpc {
+            protocol: "other".to_owned(),
+            args: Vec::new(),
+        },
+    );
+    assert!(hub.runtime_handle(mismatched.as_str()).is_ok());
+    assert_eq!(
+        hub.runtime_transport(mismatched.as_str())
+            .err()
+            .expect("mismatched transport")
+            .code,
+        Refusal::UnknownRuntime
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        before,
+        "driver must not be called for unissued, foreign, or mismatched handles"
     );
 }

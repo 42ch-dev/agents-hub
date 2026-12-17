@@ -5,9 +5,24 @@ use nsh_core::element::description::SetDescription;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct NshmSurface {
-    interfaces: BTreeMap<String, BTreeSet<String>>,
-    unions: BTreeMap<String, Vec<String>>,
+    interfaces: BTreeMap<String, BTreeMap<String, String>>,
+    unions: BTreeMap<String, UnionDecl>,
     classes: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnionDecl {
+    Strings(Vec<String>),
+    Tagged(BTreeMap<String, BTreeMap<String, String>>),
+}
+
+fn normalize_declaration(declaration: &str) -> String {
+    declaration
+        .trim()
+        .trim_end_matches(';')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn field_name(field: &str) -> &str {
@@ -26,6 +41,69 @@ fn method_name(signature: &str) -> &str {
         .trim()
 }
 
+fn parse_union_body(body: &str) -> UnionDecl {
+    if !body.contains("kind:") {
+        let members = body
+            .split('|')
+            .map(|member| member.trim().trim_matches('"').to_owned())
+            .filter(|member| !member.is_empty())
+            .collect();
+        return UnionDecl::Strings(members);
+    }
+    let mut arms: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut current_kind: Option<String> = None;
+    let mut current_fields = BTreeMap::new();
+    for raw_line in body.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut starts_arm = false;
+        if let Some(rest) = line.strip_prefix('|') {
+            line = rest.trim();
+            starts_arm = true;
+        }
+        if let Some(rest) = line.strip_prefix('{') {
+            line = rest.trim();
+            starts_arm = true;
+        }
+        if starts_arm {
+            if let Some(kind) = current_kind.take() {
+                arms.insert(kind, std::mem::take(&mut current_fields));
+            }
+            current_kind = None;
+            current_fields = BTreeMap::new();
+        }
+        let mut closes_arm = false;
+        if let Some(rest) = line.strip_suffix('}') {
+            line = rest.trim();
+            closes_arm = true;
+        }
+        for segment in line.split(';') {
+            let segment = normalize_declaration(segment);
+            if segment.is_empty() {
+                continue;
+            }
+            if let Some(rest) = segment.strip_prefix("kind:") {
+                current_kind = Some(rest.trim().trim_matches('"').to_owned());
+            } else if segment.contains(':') {
+                let field = field_name(&segment).to_owned();
+                current_fields.insert(field, segment);
+            }
+        }
+        if closes_arm {
+            let kind = current_kind
+                .take()
+                .expect("tagged union arm without a kind literal");
+            arms.insert(kind, std::mem::take(&mut current_fields));
+        }
+    }
+    if let Some(kind) = current_kind.take() {
+        arms.insert(kind, current_fields);
+    }
+    UnionDecl::Tagged(arms)
+}
+
 fn parse_declarations(declarations: &str) -> NshmSurface {
     let lines: Vec<&str> = declarations.lines().collect();
     let mut surface = NshmSurface::default();
@@ -41,12 +119,8 @@ fn parse_declarations(declarations: &str) -> NshmSurface {
             continue;
         }
         if let Some(rest) = line.strip_prefix("export interface ") {
-            let name = rest
-                .strip_suffix(" {")
-                .unwrap_or(rest)
-                .trim()
-                .to_owned();
-            let mut fields = BTreeSet::new();
+            let interface_name = rest.strip_suffix(" {").unwrap_or(rest).trim().to_owned();
+            let mut fields = BTreeMap::new();
             while index < lines.len() {
                 let row = lines[index].trim();
                 index += 1;
@@ -56,18 +130,14 @@ fn parse_declarations(declarations: &str) -> NshmSurface {
                 if row.is_empty() || row.starts_with("/**") || row.starts_with('*') {
                     continue;
                 }
-                let row = row.strip_suffix(';').unwrap_or(row).trim();
-                if !row.is_empty() {
-                    fields.insert(row.to_owned());
+                let declaration = normalize_declaration(row);
+                if !declaration.is_empty() {
+                    fields.insert(field_name(&declaration).to_owned(), declaration);
                 }
             }
-            surface.interfaces.insert(name, fields);
+            surface.interfaces.insert(interface_name, fields);
         } else if let Some(rest) = line.strip_prefix("export declare class ") {
-            let name = rest
-                .strip_suffix(" {")
-                .unwrap_or(rest)
-                .trim()
-                .to_owned();
+            let class_name = rest.strip_suffix(" {").unwrap_or(rest).trim().to_owned();
             let mut methods = BTreeSet::new();
             while index < lines.len() {
                 let row = lines[index].trim();
@@ -89,7 +159,7 @@ fn parse_declarations(declarations: &str) -> NshmSurface {
                     methods.insert(row.to_owned());
                 }
             }
-            surface.classes.insert(name, methods);
+            surface.classes.insert(class_name, methods);
         } else if let Some(rest) = line.strip_prefix("export type ") {
             let (name, after_eq) = rest
                 .split_once('=')
@@ -108,22 +178,7 @@ fn parse_declarations(declarations: &str) -> NshmSurface {
                 }
             }
             let body = body.trim_end_matches(';').trim();
-            let members: Vec<String> = if body.contains('"') && !body.contains("kind:") {
-                body.split('|')
-                    .map(|member| member.trim().trim_matches('"').to_owned())
-                    .filter(|member| !member.is_empty())
-                    .collect()
-            } else {
-                body.lines()
-                    .filter_map(|line| {
-                        let start = line.find("kind: \"")? + "kind: \"".len();
-                        let rest = &line[start..];
-                        let end = rest.find('"')?;
-                        Some(rest[..end].to_owned())
-                    })
-                    .collect()
-            };
-            surface.unions.insert(name, members);
+            surface.unions.insert(name, parse_union_body(body));
         }
     }
     surface
@@ -165,53 +220,91 @@ fn scan_lib_exports(source: &str) -> BTreeSet<String> {
     exports
 }
 
-fn scan_impl_methods(source: &str, marker: &str, prefix: &str, allow_pub_only: bool) -> BTreeSet<String> {
+fn scan_impl_methods(
+    source: &str,
+    marker: &str,
+    prefix: &str,
+    allow_pub_only: bool,
+) -> Result<BTreeSet<String>, String> {
     let mut methods = BTreeSet::new();
-    let Some(start) = source.find(marker) else {
-        return methods;
-    };
-    let mut depth = 1_i32;
-    for line in source[start + marker.len()..].lines() {
-        let trimmed = line.trim();
-        let function = if allow_pub_only {
-            trimmed
-                .strip_prefix("pub async fn ")
-                .or_else(|| trimmed.strip_prefix("pub fn "))
-        } else {
-            trimmed
-                .strip_prefix("async fn ")
-                .or_else(|| trimmed.strip_prefix("fn "))
-        };
-        if let Some(rest) = function {
-            let name = rest.split_once('(').map_or(rest, |(name, _)| name).trim();
-            if !name.is_empty() {
-                methods.insert(format!("{prefix}{name}"));
+    let mut blocks = 0usize;
+    let mut search_from = 0usize;
+    while let Some(relative) = source[search_from..].find(marker) {
+        blocks += 1;
+        let start = search_from + relative + marker.len();
+        let mut depth = 1_i32;
+        let mut block_end = None;
+        let mut offset = start;
+        for line in source[start..].split_inclusive('\n') {
+            offset += line.len();
+            let trimmed = line.trim();
+            if depth == 1 {
+                let function = if allow_pub_only {
+                    trimmed
+                        .strip_prefix("pub async fn ")
+                        .or_else(|| trimmed.strip_prefix("pub fn "))
+                } else {
+                    trimmed
+                        .strip_prefix("async fn ")
+                        .or_else(|| trimmed.strip_prefix("fn "))
+                };
+                if let Some(rest) = function {
+                    let name = rest.split_once('(').map_or(rest, |(name, _)| name).trim();
+                    if !name.is_empty() {
+                        methods.insert(format!("{prefix}{name}"));
+                    }
+                }
+            }
+            depth += line.matches('{').count() as i32;
+            depth -= line.matches('}').count() as i32;
+            if depth == 0 {
+                block_end = Some(offset);
+                break;
             }
         }
-        depth += line.matches('{').count() as i32;
-        depth -= line.matches('}').count() as i32;
-        if depth == 0 {
-            break;
-        }
+        let Some(block_end) = block_end else {
+            return Err(format!("unterminated Rust block for marker: {marker}"));
+        };
+        search_from = block_end;
     }
-    methods
+    if blocks == 0 {
+        return Err(format!("missing required Rust block: {marker}"));
+    }
+    Ok(methods)
 }
 
-fn rust_surface() -> BTreeSet<String> {
-    let mut surface = scan_lib_exports(include_str!("../../agents-hub/src/lib.rs"));
+fn is_scanned_rust_method(name: &str) -> bool {
+    name.starts_with("AgentsHub::") || name.starts_with("Session::")
+}
+
+fn rust_surface_from_sources(
+    lib_source: &str,
+    hub_source: &str,
+    contracts_source: &str,
+) -> Result<BTreeSet<String>, String> {
+    let mut surface = scan_lib_exports(lib_source);
     surface.extend(scan_impl_methods(
-        include_str!("../../agents-hub/src/hub.rs"),
+        hub_source,
         "impl AgentsHub {",
         "AgentsHub::",
         true,
-    ));
+    )?);
     surface.extend(scan_impl_methods(
-        include_str!("../../agents-hub/src/contracts.rs"),
+        contracts_source,
         "pub trait Session: Send + Sync {",
         "Session::",
         false,
-    ));
-    surface
+    )?);
+    Ok(surface)
+}
+
+fn rust_surface() -> BTreeSet<String> {
+    rust_surface_from_sources(
+        include_str!("../../agents-hub/src/lib.rs"),
+        include_str!("../../agents-hub/src/hub.rs"),
+        include_str!("../../agents-hub/src/contracts.rs"),
+    )
+    .expect("core Rust surface scan")
 }
 
 fn nshm_surface() -> NshmSurface {
@@ -223,7 +316,15 @@ fn nshm_surface() -> NshmSurface {
 enum PairKind {
     Dto,
     Method,
-    Union,
+    StringUnion,
+    TaggedUnion,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TaggedVariant {
+    rust: &'static str,
+    kind: &'static str,
+    fields: &'static [&'static str],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -231,11 +332,13 @@ struct Pair {
     rust: &'static str,
     nshm: &'static str,
     fields: &'static [(&'static str, &'static str)],
+    variants: &'static [TaggedVariant],
     kind: PairKind,
     signature: Option<&'static str>,
 }
 
 impl Pair {
+    /// Pairs a Rust projection source with the complete expected NSHM field declarations.
     const fn dto(
         rust: &'static str,
         nshm: &'static str,
@@ -245,6 +348,7 @@ impl Pair {
             rust,
             nshm,
             fields,
+            variants: &[],
             kind: PairKind::Dto,
             signature: None,
         }
@@ -255,12 +359,13 @@ impl Pair {
             rust,
             nshm,
             fields: &[],
+            variants: &[],
             kind: PairKind::Method,
             signature: Some(signature),
         }
     }
 
-    const fn union(
+    const fn string_union(
         rust: &'static str,
         nshm: &'static str,
         members: &'static [(&'static str, &'static str)],
@@ -269,7 +374,23 @@ impl Pair {
             rust,
             nshm,
             fields: members,
-            kind: PairKind::Union,
+            variants: &[],
+            kind: PairKind::StringUnion,
+            signature: None,
+        }
+    }
+
+    const fn tagged_union(
+        rust: &'static str,
+        nshm: &'static str,
+        variants: &'static [TaggedVariant],
+    ) -> Self {
+        Self {
+            rust,
+            nshm,
+            fields: &[],
+            variants,
+            kind: PairKind::TaggedUnion,
             signature: None,
         }
     }
@@ -306,19 +427,22 @@ const PAIRS: &[Pair] = &[
     Pair::dto(
         "RuntimeHandle",
         "RuntimeView",
-        &[("handle", "handle"), ("entry_id", "entry")],
+        &[
+            ("RuntimeHandle::as_str", "handle: string"),
+            ("VerifiedRuntime.entry_id", "entry: string"),
+        ],
     ),
     Pair::dto(
         "Capabilities",
         "CapabilityView",
         &[
-            ("streaming", "streaming"),
-            ("cancel", "cancel"),
-            ("zero_tool_seal", "zeroToolSeal"),
-            ("destination_attestation", "destinationAttestation"),
-            ("permission_policy", "permissionPolicy"),
-            ("mcp_injection", "mcpInjection"),
-            ("resume", "resume"),
+            ("streaming", "streaming: boolean"),
+            ("cancel", "cancel: boolean"),
+            ("zero_tool_seal", "zeroToolSeal: boolean"),
+            ("destination_attestation", "destinationAttestation: boolean"),
+            ("permission_policy", "permissionPolicy: boolean"),
+            ("mcp_injection", "mcpInjection: boolean"),
+            ("resume", "resume: boolean"),
         ],
     ),
     Pair::method(
@@ -326,7 +450,7 @@ const PAIRS: &[Pair] = &[
         "AgentsHub::refusalCodes",
         "static refusalCodes(): (RefusalCode)[]",
     ),
-    Pair::union("Refusal::ALL", "RefusalCode", REFUSAL_MEMBERS),
+    Pair::string_union("Refusal::ALL", "RefusalCode", REFUSAL_MEMBERS),
     Pair::method(
         "Capabilities::NAMES",
         "AgentsHub::capabilityNames",
@@ -336,137 +460,176 @@ const PAIRS: &[Pair] = &[
         "ProbeReport",
         "ProbeView",
         &[
-            ("runtime", "runtime"),
-            ("driver", "driver"),
-            ("negotiated", "negotiated"),
-            ("handshake", "handshakeMs"),
+            ("runtime", "runtime: RuntimeView"),
+            ("driver", "driver: string"),
+            ("negotiated", "negotiated: CapabilityView"),
+            ("handshake", "handshakeMs: number"),
         ],
     ),
     Pair::dto(
         "ModelCatalog",
         "ModelCatalogView",
         &[
-            ("providers", "providers"),
-            ("source", "source"),
-            ("customizable", "customizable"),
-            ("readonly_reason", "readonlyReason"),
+            ("providers", "providers: (ProviderView)[]"),
+            ("source", "source: string"),
+            ("customizable", "customizable: boolean"),
+            ("readonly_reason", "readonlyReason?: string | null"),
         ],
     ),
     Pair::dto(
         "ProviderInfo",
         "ProviderView",
-        &[("id", "id"), ("models", "models")],
+        &[("id", "id: string"), ("models", "models: (ModelView)[]")],
     ),
     Pair::dto(
         "ModelInfo",
         "ModelView",
         &[
-            ("model_id", "modelId"),
-            ("api", "api"),
-            ("base_url", "baseUrl"),
+            ("model_id", "modelId: string"),
+            ("api", "api?: string | null"),
+            ("base_url", "baseUrl?: string | null"),
         ],
     ),
-    Pair::dto("CatalogSource", "ModelCatalogView", &[("as_str", "source")]),
     Pair::dto(
         "Discovered",
         "DiscoveryView",
         &[
-            ("runtimes", "runtimes"),
-            ("not_installed", "notInstalled"),
-            ("probe_failed", "probeFailed"),
-            ("untrusted", "untrusted"),
-            ("adaptations", "adaptations"),
-            ("spellings", "spellings"),
+            ("Discovered::Verified", "runtimes: (RuntimeView)[]"),
+            ("Discovered::NotInstalled", "notInstalled: (string)[]"),
+            ("Discovered::ProbeFailed", "probeFailed: (string)[]"),
+            ("Discovered::UntrustedFile", "untrusted: (string)[]"),
+            ("Adaptation", "adaptations: (AdaptationView)[]"),
+            (
+                "manifest::Entry.command/aliases",
+                "spellings: (SpellingView)[]",
+            ),
         ],
     ),
     Pair::dto(
         "Adaptation",
         "AdaptationView",
         &[
-            ("entry", "entry"),
-            ("status", "status"),
-            ("reason", "reason"),
+            ("entry", "entry: string"),
+            ("status", "status: string"),
+            ("reason", "reason: string"),
         ],
-    ),
-    Pair::dto(
-        "AdaptationStatus::ALL",
-        "AdaptationView",
-        &[("as_str", "status")],
-    ),
-    Pair::dto(
-        "AdaptationReason::ALL",
-        "AdaptationView",
-        &[("as_str", "reason")],
     ),
     Pair::dto(
         "Entry",
         "SpellingView",
-        &[("id", "spelling"), ("aliases", "entry")],
+        &[
+            ("id", "entry: string"),
+            ("command/aliases", "spelling: string"),
+        ],
     ),
     Pair::dto(
         "Destination",
         "DestinationView",
         &[
-            ("provider", "provider"),
-            ("model_id", "modelId"),
-            ("api", "api"),
-            ("base_url", "baseUrl"),
+            ("provider", "provider: string"),
+            ("model_id", "modelId: string"),
+            ("api", "api: string"),
+            ("base_url", "baseUrl: string"),
         ],
     ),
-    Pair::union(
+    // The frame mapper adds `seq` and narrows Status.message to the fixed vocabulary;
+    // those projected fields are listed explicitly per arm.
+    Pair::tagged_union(
         "TurnFrame",
         "FrameView",
         &[
-            ("Text", "text"),
-            ("Thought", "thought"),
-            ("ToolCall", "tool_call"),
-            ("ToolCallUpdate", "tool_call_update"),
-            ("Status", "status"),
+            TaggedVariant {
+                rust: "Text",
+                kind: "text",
+                fields: &["seq: number", "delta: string"],
+            },
+            TaggedVariant {
+                rust: "Thought",
+                kind: "thought",
+                fields: &["seq: number", "delta: string"],
+            },
+            TaggedVariant {
+                rust: "ToolCall",
+                kind: "tool_call",
+                fields: &[
+                    "seq: number",
+                    "id: string",
+                    "name: string",
+                    "input: unknown",
+                ],
+            },
+            TaggedVariant {
+                rust: "ToolCallUpdate",
+                kind: "tool_call_update",
+                fields: &["seq: number", "id: string", "output: string"],
+            },
+            TaggedVariant {
+                rust: "Status",
+                kind: "status",
+                fields: &[
+                    "seq: number",
+                    "message: \"starting\" | \"running\" | \"cancelling\" | \"completed\" | \"failed\"",
+                ],
+            },
         ],
     ),
     Pair::dto(
         "StopReason",
         "StopView",
-        &[("reason", "reason"), ("code", "code")],
+        &[
+            ("EndTurn/MaxTurns/Cancelled/Refused", "reason: string"),
+            ("Refusal", "code?: RefusalCode | null"),
+        ],
     ),
-    Pair::dto("TurnOutcome", "TurnOutcomeView", &[("stop", "stop")]),
+    Pair::dto(
+        "TurnOutcome",
+        "TurnOutcomeView",
+        &[("stop", "stop: StopView")],
+    ),
     Pair::dto(
         "ReclaimProof",
         "ReclaimProofView",
         &[
-            ("reason", "reason"),
-            ("leader_exit", "leaderExit"),
-            ("tree_exit", "treeExit"),
-            ("survivors", "survivors"),
-            ("abort", "abort"),
-            ("cleanup", "cleanup"),
-            ("escalated_to_kill", "escalatedToKill"),
-            ("class", "class"),
+            ("reason", "reason: string"),
+            ("leader_exit", "leaderExit: string"),
+            ("tree_exit", "treeExit: string"),
+            ("tree_exit.survivors", "survivors: number"),
+            ("abort", "abort: string"),
+            ("cleanup", "cleanup: string"),
+            ("cleanup.escalated_to_kill", "escalatedToKill: boolean"),
+            ("class", "class: string"),
         ],
     ),
-    Pair::dto("ContractView", "ContractView", &[
-        ("profile", "profile"),
-        ("policy", "policy"),
-    ]),
+    Pair::dto(
+        "ContractView",
+        "ContractView",
+        &[
+            ("profile", "profile: string"),
+            (
+                "policy",
+                "policy?: (value: PermissionRequestView) => PermissionDecisionView | null",
+            ),
+        ],
+    ),
     Pair::dto(
         "TurnRequestView",
         "TurnRequestView",
         &[
-            ("profile", "profile"),
-            ("consent", "consent"),
-            ("prompt", "prompt"),
-            ("output_schema", "outputSchema"),
+            ("profile", "profile: string"),
+            ("consent", "consent?: DestinationView | null"),
+            ("prompt", "prompt: string"),
+            ("output_schema", "outputSchema?: unknown | null"),
         ],
     ),
     Pair::dto(
         "PermissionRequestView",
         "PermissionRequestView",
-        &[("tool", "tool"), ("summary", "summary")],
+        &[("tool", "tool: string"), ("summary", "summary: string")],
     ),
     Pair::dto(
         "PermissionDecisionView",
         "PermissionDecisionView",
-        &[("allow", "allow")],
+        &[("allow", "allow: boolean")],
     ),
     Pair::method(
         "AgentsHub::discover",
@@ -493,13 +656,21 @@ const PAIRS: &[Pair] = &[
         "AgentsHub::openSession",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
     ),
-    Pair::dto("AgentsHub::cwd", "OpenOptions", &[("cwd", "cwd")]),
+    Pair::dto(
+        "AgentsHub::cwd",
+        "OpenOptions",
+        &[("cwd", "cwd?: string | null")],
+    ),
     Pair::method(
         "Session::turn",
         "Session::turn",
         "turn(request: TurnRequestView, onFrame: (onFrame: FrameView) => void): Promise<TurnOutcomeView>",
     ),
-    Pair::method("Session::cancel", "Session::cancel", "cancel(): Promise<void>"),
+    Pair::method(
+        "Session::cancel",
+        "Session::cancel",
+        "cancel(): Promise<void>",
+    ),
     Pair::method(
         "Session::close",
         "Session::close",
@@ -508,12 +679,42 @@ const PAIRS: &[Pair] = &[
 ];
 
 const RUST_ONLY: &[(&str, &str)] = &[
-    ("classify", "core facade classification consumed by NSHM AgentsHub::discover; not a JS export"),
-    ("collapse_verdicts", "core discovery verdict collapse consumed by NSHM AgentsHub::discover; not a JS export"),
-    ("same_transport", "core transport identity matcher; not a JS export"),
-    ("readonly_reason", "catalog readonly reason constants; no direct JS export"),
-    ("Driver", "Rust driver trait; NSHM exposes no driver registration"),
-    ("Session", "Rust core session trait; NSHM Session class only maps its exposed methods"),
+    (
+        "classify",
+        "core facade classification consumed by NSHM AgentsHub::discover; not a JS export",
+    ),
+    (
+        "collapse_verdicts",
+        "core discovery verdict collapse consumed by NSHM AgentsHub::discover; not a JS export",
+    ),
+    (
+        "same_transport",
+        "core transport identity matcher; not a JS export",
+    ),
+    (
+        "readonly_reason",
+        "catalog readonly reason constants; no direct JS export",
+    ),
+    (
+        "CatalogSource",
+        "core catalog source enum projected to ModelCatalogView.source via explicit wire mapping",
+    ),
+    (
+        "AdaptationStatus",
+        "core adaptation status enum projected to AdaptationView.status via as_str",
+    ),
+    (
+        "AdaptationReason",
+        "core adaptation reason enum projected to AdaptationView.reason via as_str",
+    ),
+    (
+        "Driver",
+        "Rust driver trait; NSHM exposes no driver registration",
+    ),
+    (
+        "Session",
+        "Rust core session trait; NSHM Session class only maps its exposed methods",
+    ),
     ("FrameSink", "Rust-only frame delivery trait"),
     ("Supervisor", "Rust-only process supervision facade"),
     ("ReclaimClass", "Rust-only reclaim proof classification"),
@@ -522,7 +723,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("AbortObservation", "Rust-only abort observation"),
     ("LeaderExit", "Rust-only leader exit observation"),
     ("ReclaimReason", "Rust-only reclaim request reason"),
-    ("McpServer", "Rust-only MCP server descriptor; MCP injection is refused"),
+    (
+        "McpServer",
+        "Rust-only MCP server descriptor; MCP injection is refused",
+    ),
     ("McpTransport", "Rust-only MCP transport enum"),
     ("SessionBounds", "Rust-only session resource bounds"),
     ("Attestation", "Rust-only prelude attestation evidence"),
@@ -536,17 +740,38 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("RuntimeRegistry", "Rust-only runtime handle registry"),
     ("SessionHandle", "Rust-only opaque session handle"),
     ("TurnHandle", "Rust-only opaque turn handle"),
-    ("manifest::*", "Rust-only layered manifest types and helpers"),
-    ("discovery::*", "Rust-only discovery probe types and helpers"),
-    ("Refused", "Rust-only refusal error value (refusal::Refused) backed by stable Refusal codes"),
+    (
+        "manifest::*",
+        "Rust-only layered manifest types and helpers",
+    ),
+    (
+        "discovery::*",
+        "Rust-only discovery probe types and helpers",
+    ),
+    (
+        "Refused",
+        "Rust-only refusal error value (refusal::Refused) backed by stable Refusal codes",
+    ),
     ("Sdk", "Rust-only native SDK identifier"),
     ("DriverId", "Rust-only driver identifier"),
     ("AgenticSession", "Rust-only resident session contract"),
     ("DenyAll", "Rust-only default permission policy"),
-    ("PermissionDecision", "Rust-only driver permission decision enum"),
-    ("PermissionPolicy", "Rust-only caller permission policy alias"),
-    ("PermissionPolicyCall", "Rust-only posted permission decision handle"),
-    ("PermissionRequest", "Rust-only driver permission request record"),
+    (
+        "PermissionDecision",
+        "Rust-only driver permission decision enum",
+    ),
+    (
+        "PermissionPolicy",
+        "Rust-only caller permission policy alias",
+    ),
+    (
+        "PermissionPolicyCall",
+        "Rust-only posted permission decision handle",
+    ),
+    (
+        "PermissionRequest",
+        "Rust-only driver permission request record",
+    ),
     ("Usage", "Rust-only turn token usage"),
     ("Transport", "Rust-only driver transport recipe"),
     ("AcpDriver", "feature-gated ACP driver"),
@@ -562,51 +787,115 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("DshModelConfig", "feature-gated DSH model config"),
     ("DshSession", "feature-gated DSH session"),
     ("DshTimeouts", "feature-gated DSH timeouts"),
-    ("OmpRpcCatalogDriver", "feature-gated omp RPC catalog driver"),
+    (
+        "OmpRpcCatalogDriver",
+        "feature-gated omp RPC catalog driver",
+    ),
     ("OmpRpcDriver", "feature-gated omp RPC driver"),
     ("OmpRpcSession", "feature-gated omp RPC session"),
     ("OmpRpcTimeouts", "feature-gated omp RPC timeouts"),
     ("PiRpcDriver", "feature-gated pi RPC driver"),
     ("PiRpcSession", "feature-gated pi RPC session"),
     ("PiRpcTimeouts", "feature-gated pi RPC timeouts"),
-    ("AgentsHub::new", "Rust-only facade constructor; NSHM AgentsHub::open wraps it"),
-    ("AgentsHub::with_drivers", "Rust-only facade constructor for custom driver sets"),
-    ("AgentsHub::with_cwd", "Rust-only facade builder for the working directory"),
-    ("AgentsHub::register_driver", "Rust-only facade driver registration"),
+    (
+        "AgentsHub::new",
+        "Rust-only facade constructor; NSHM AgentsHub::open wraps it",
+    ),
+    (
+        "AgentsHub::with_drivers",
+        "Rust-only facade constructor for custom driver sets",
+    ),
+    (
+        "AgentsHub::with_cwd",
+        "Rust-only facade builder for the working directory",
+    ),
+    (
+        "AgentsHub::register_driver",
+        "Rust-only facade driver registration",
+    ),
     ("AgentsHub::registry", "Rust-only facade registry accessor"),
     ("AgentsHub::driver", "Rust-only facade driver lookup"),
-    ("AgentsHub::register_runtime", "Rust-only facade runtime token registration"),
-    ("AgentsHub::runtime_handle", "Rust-only facade runtime handle lookup"),
-    ("AgentsHub::runtime_transport", "Rust-only facade runtime transport lookup"),
-    ("AgentsHub::manifest", "Rust-only facade built-in manifest accessor"),
+    (
+        "AgentsHub::register_runtime",
+        "Rust-only facade runtime token registration",
+    ),
+    (
+        "AgentsHub::runtime_handle",
+        "Rust-only facade runtime handle lookup",
+    ),
+    (
+        "AgentsHub::runtime_transport",
+        "Rust-only facade runtime transport lookup",
+    ),
+    (
+        "AgentsHub::manifest",
+        "Rust-only facade built-in manifest accessor",
+    ),
     ("Session::as_any", "Rust-only driver observation seam"),
     ("Session::id", "Rust-only opaque session handle accessor"),
-    ("Session::capabilities", "Rust-only driver declared capability accessor"),
-    ("Session::attest", "Rust-only prelude attestation collection"),
+    (
+        "Session::capabilities",
+        "Rust-only driver declared capability accessor",
+    ),
+    (
+        "Session::attest",
+        "Rust-only prelude attestation collection",
+    ),
 ];
 
 const NSHM_ONLY: &[(&str, &str)] = &[
-    ("AgentsHub::open", "NSHM async factory builds the core AgentsHub and registers fixture drivers"),
-    ("AgentsHub::ack", "NSHM JS acknowledgement clock observation; no headless contract counterpart"),
-    ("AgentsHub::close", "NSHM hub lifecycle disposal; core facade has no close"),
-    ("AgentsHub::dispose", "nsh-core automatic class disposal hook"),
-    ("AgentsHub::parseRuntime", "NSHM opaque token shape parser over RuntimeView"),
-    ("AgentsHub::parseRefusal", "NSHM thrown-error probe over RefusalView"),
-    ("Session::beginLatencyTurn", "fixture-only latency measurement clock"),
-    ("Session::ackLatencyFrame", "fixture-only latency acknowledgement recorder"),
+    (
+        "AgentsHub::open",
+        "NSHM async factory builds the core AgentsHub and registers fixture drivers",
+    ),
+    (
+        "AgentsHub::ack",
+        "NSHM JS acknowledgement clock observation; no headless contract counterpart",
+    ),
+    (
+        "AgentsHub::close",
+        "NSHM hub lifecycle disposal; core facade has no close",
+    ),
+    (
+        "AgentsHub::dispose",
+        "nsh-core automatic class disposal hook",
+    ),
+    (
+        "AgentsHub::parseRuntime",
+        "NSHM opaque token shape parser over RuntimeView",
+    ),
+    (
+        "AgentsHub::parseRefusal",
+        "NSHM thrown-error probe over RefusalView",
+    ),
+    (
+        "Session::beginLatencyTurn",
+        "fixture-only latency measurement clock",
+    ),
+    (
+        "Session::ackLatencyFrame",
+        "fixture-only latency acknowledgement recorder",
+    ),
     ("Session::takeLatencyReport", "fixture-only latency report"),
-    ("Session::rpcWrites", "fixture-only transport write observation"),
+    (
+        "Session::rpcWrites",
+        "fixture-only transport write observation",
+    ),
     ("Session::dispose", "nsh-core automatic class disposal hook"),
     ("LatencyFrameView", "fixture-only latency frame DTO"),
     ("LatencyTurnView", "fixture-only latency report DTO"),
     ("RpcWriteView", "fixture-only RPC write count DTO"),
-    ("RefusalView", "NSHM thrown-error view for stable refusal codes"),
+    (
+        "RefusalView",
+        "NSHM thrown-error view for stable refusal codes",
+    ),
     ("RefusalProbe", "NSHM thrown-error input probe"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Gap {
     MissingNshm(String),
+    MissingRust(String),
     NshmFieldMismatch(String, String, String),
     UnclassifiedRustExport(String),
     UndocumentedNshmSurface(String),
@@ -628,6 +917,163 @@ fn is_classified_rust(name: &str, pairs: &[Pair], rust_only: &[(&str, &str)]) ->
         })
 }
 
+fn expected_fields(fields: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fields
+        .iter()
+        .map(|(_, declaration)| {
+            let declaration = normalize_declaration(declaration);
+            (field_name(&declaration).to_owned(), declaration)
+        })
+        .collect()
+}
+
+fn diff_dto(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
+    let Some(actual_fields) = nshm.interfaces.get(pair.nshm) else {
+        gaps.push(Gap::MissingNshm(pair.rust.to_owned()));
+        return;
+    };
+    let expected = expected_fields(pair.fields);
+    for (name, declaration) in &expected {
+        if actual_fields.get(name) != Some(declaration) {
+            gaps.push(Gap::NshmFieldMismatch(
+                pair.rust.to_owned(),
+                pair.nshm.to_owned(),
+                name.clone(),
+            ));
+        }
+    }
+    for name in actual_fields.keys() {
+        if !expected.contains_key(name) {
+            gaps.push(Gap::NshmFieldMismatch(
+                pair.rust.to_owned(),
+                pair.nshm.to_owned(),
+                name.clone(),
+            ));
+        }
+    }
+}
+
+fn diff_string_union(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
+    let Some(union) = nshm.unions.get(pair.nshm) else {
+        gaps.push(Gap::MissingNshm(pair.rust.to_owned()));
+        return;
+    };
+    let UnionDecl::Strings(actual) = union else {
+        gaps.push(Gap::NshmFieldMismatch(
+            pair.rust.to_owned(),
+            pair.nshm.to_owned(),
+            "union shape".to_owned(),
+        ));
+        return;
+    };
+    let expected: Vec<String> = pair
+        .fields
+        .iter()
+        .map(|(_, member)| (*member).to_owned())
+        .collect();
+    for member in &expected {
+        if !actual.contains(member) {
+            gaps.push(Gap::NshmFieldMismatch(
+                pair.rust.to_owned(),
+                pair.nshm.to_owned(),
+                member.clone(),
+            ));
+        }
+    }
+    for member in actual {
+        if !expected.contains(member) {
+            gaps.push(Gap::NshmFieldMismatch(
+                pair.rust.to_owned(),
+                pair.nshm.to_owned(),
+                member.clone(),
+            ));
+        }
+    }
+}
+
+fn diff_tagged_union(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
+    let Some(union) = nshm.unions.get(pair.nshm) else {
+        gaps.push(Gap::MissingNshm(pair.rust.to_owned()));
+        return;
+    };
+    let UnionDecl::Tagged(actual_arms) = union else {
+        gaps.push(Gap::NshmFieldMismatch(
+            pair.rust.to_owned(),
+            pair.nshm.to_owned(),
+            "union shape".to_owned(),
+        ));
+        return;
+    };
+    for variant in pair.variants {
+        let Some(actual_fields) = actual_arms.get(variant.kind) else {
+            gaps.push(Gap::NshmFieldMismatch(
+                pair.rust.to_owned(),
+                pair.nshm.to_owned(),
+                variant.kind.to_owned(),
+            ));
+            continue;
+        };
+        let expected: BTreeMap<String, String> = variant
+            .fields
+            .iter()
+            .map(|declaration| {
+                let declaration = normalize_declaration(declaration);
+                (field_name(&declaration).to_owned(), declaration)
+            })
+            .collect();
+        for (name, declaration) in &expected {
+            if actual_fields.get(name) != Some(declaration) {
+                gaps.push(Gap::NshmFieldMismatch(
+                    pair.rust.to_owned(),
+                    pair.nshm.to_owned(),
+                    format!("{}.{name}", variant.kind),
+                ));
+            }
+        }
+        for name in actual_fields.keys() {
+            if !expected.contains_key(name) {
+                gaps.push(Gap::NshmFieldMismatch(
+                    pair.rust.to_owned(),
+                    pair.nshm.to_owned(),
+                    format!("{}.{name}", variant.kind),
+                ));
+            }
+        }
+    }
+    for kind in actual_arms.keys() {
+        if !pair.variants.iter().any(|variant| variant.kind == kind) {
+            gaps.push(Gap::NshmFieldMismatch(
+                pair.rust.to_owned(),
+                pair.nshm.to_owned(),
+                kind.clone(),
+            ));
+        }
+    }
+}
+
+fn diff_method(pair: &Pair, nshm: &NshmSurface, gaps: &mut Vec<Gap>) {
+    let (class, method) = pair.nshm.split_once("::").unwrap_or(("", pair.nshm));
+    let found = nshm.classes.get(class).and_then(|signatures| {
+        signatures
+            .iter()
+            .find(|signature| method_name(signature) == method)
+    });
+    match found {
+        None => gaps.push(Gap::MissingNshm(pair.rust.to_owned())),
+        Some(signature) => {
+            if let Some(expected) = pair.signature
+                && signature != expected
+            {
+                gaps.push(Gap::NshmFieldMismatch(
+                    pair.rust.to_owned(),
+                    pair.nshm.to_owned(),
+                    "signature".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
 fn diff(
     rust_exports: &BTreeSet<String>,
     nshm: &NshmSurface,
@@ -637,62 +1083,19 @@ fn diff(
 ) -> Vec<Gap> {
     let mut gaps = Vec::new();
     for pair in pairs {
+        if is_scanned_rust_method(pair.rust) && !rust_exports.contains(pair.rust) {
+            gaps.push(Gap::MissingRust(pair.rust.to_owned()));
+        }
         match pair.kind {
-            PairKind::Dto => {
-                let Some(fields) = nshm.interfaces.get(pair.nshm) else {
-                    gaps.push(Gap::MissingNshm(pair.rust.to_owned()));
-                    continue;
-                };
-                for (_, nshm_field) in pair.fields {
-                    if !fields
-                        .iter()
-                        .any(|field| field_name(field) == *nshm_field)
-                    {
-                        gaps.push(Gap::NshmFieldMismatch(
-                            pair.rust.to_owned(),
-                            pair.nshm.to_owned(),
-                            (*nshm_field).to_owned(),
-                        ));
-                    }
-                }
-            }
-            PairKind::Union => {
-                let Some(members) = nshm.unions.get(pair.nshm) else {
-                    gaps.push(Gap::MissingNshm(pair.rust.to_owned()));
-                    continue;
-                };
-                for (_, nshm_member) in pair.fields {
-                    if !members.iter().any(|member| member == nshm_member) {
-                        gaps.push(Gap::NshmFieldMismatch(
-                            pair.rust.to_owned(),
-                            pair.nshm.to_owned(),
-                            (*nshm_member).to_owned(),
-                        ));
-                    }
-                }
-            }
-            PairKind::Method => {
-                let (class, method) = pair.nshm.split_once("::").unwrap_or(("", pair.nshm));
-                let found = nshm.classes.get(class).and_then(|signatures| {
-                    signatures
-                        .iter()
-                        .find(|signature| method_name(signature) == method)
-                });
-                match found {
-                    None => gaps.push(Gap::MissingNshm(pair.rust.to_owned())),
-                    Some(signature) => {
-                        if let Some(expected) = pair.signature
-                            && signature != expected
-                        {
-                            gaps.push(Gap::NshmFieldMismatch(
-                                pair.rust.to_owned(),
-                                pair.nshm.to_owned(),
-                                "signature".to_owned(),
-                            ));
-                        }
-                    }
-                }
-            }
+            PairKind::Dto => diff_dto(pair, nshm, &mut gaps),
+            PairKind::StringUnion => diff_string_union(pair, nshm, &mut gaps),
+            PairKind::TaggedUnion => diff_tagged_union(pair, nshm, &mut gaps),
+            PairKind::Method => diff_method(pair, nshm, &mut gaps),
+        }
+    }
+    for (allowed, _) in rust_only {
+        if is_scanned_rust_method(allowed) && !rust_exports.contains(*allowed) {
+            gaps.push(Gap::MissingRust((*allowed).to_owned()));
         }
     }
     for name in rust_exports {
@@ -734,16 +1137,12 @@ fn rust_nshm_parity_gaps() -> usize {
 
 #[test]
 fn rust_nshm_parity_has_zero_gaps() {
-    let gaps = diff(
-        &rust_surface(),
-        &nshm_surface(),
-        PAIRS,
-        RUST_ONLY,
-        NSHM_ONLY,
-    );
+    let rust = rust_surface();
+    let nshm = nshm_surface();
+    let gaps = diff(&rust, &nshm, PAIRS, RUST_ONLY, NSHM_ONLY);
     println!("rust_nshm_parity_gaps = {}", gaps.len());
     assert_eq!(gaps.len(), rust_nshm_parity_gaps());
-    assert_eq!(gaps.len(), 0, "parity gaps: {gaps:#?}");
+    assert_eq!(gaps.len(), 0, "parity gaps: {gaps:#?}\n{nshm:#?}");
 }
 
 #[test]
@@ -878,6 +1277,214 @@ fn rust_names_exist() {
     let _ = <dyn agents_hub::Session as agents_hub::Session>::close;
 }
 
+fn turn_frame_variant_name(frame: &agents_hub::TurnFrame) -> &'static str {
+    match frame {
+        agents_hub::TurnFrame::Text { .. } => "Text",
+        agents_hub::TurnFrame::Thought { .. } => "Thought",
+        agents_hub::TurnFrame::ToolCall { .. } => "ToolCall",
+        agents_hub::TurnFrame::ToolCallUpdate { .. } => "ToolCallUpdate",
+        agents_hub::TurnFrame::Status { .. } => "Status",
+    }
+}
+
+#[test]
+fn rust_projection_sources_are_anchored() {
+    // RuntimeHandle/VerifiedRuntime -> RuntimeView
+    let _ = agents_hub::RuntimeHandle::as_str;
+    let _: fn(&agents_hub::VerifiedRuntime) -> &str = |runtime| runtime.entry_id.as_str();
+
+    // Capabilities -> CapabilityView
+    let _ = |capabilities: &agents_hub::Capabilities| {
+        let _: bool = capabilities.streaming;
+        let _: bool = capabilities.cancel;
+        let _: bool = capabilities.zero_tool_seal;
+        let _: bool = capabilities.destination_attestation;
+        let _: bool = capabilities.permission_policy;
+        let _: bool = capabilities.mcp_injection;
+        let _: bool = capabilities.resume;
+    };
+
+    // ProbeReport -> ProbeView
+    let _ = |report: &agents_hub::ProbeReport| {
+        let _: &agents_hub::RuntimeHandle = &report.runtime;
+        let _: agents_hub::DriverId = report.driver;
+        let _: agents_hub::Capabilities = report.negotiated;
+        let _: std::time::Duration = report.handshake;
+    };
+
+    // ModelCatalog/ProviderInfo/ModelInfo -> catalog views
+    let _ = |catalog: &agents_hub::ModelCatalog| {
+        let _: &Vec<agents_hub::ProviderInfo> = &catalog.providers;
+        let _: agents_hub::CatalogSource = catalog.source;
+        let _: bool = catalog.customizable;
+        let _: &Option<String> = &catalog.readonly_reason;
+    };
+    let _ = |source: agents_hub::CatalogSource| match source {
+        agents_hub::CatalogSource::CodexModelList
+        | agents_hub::CatalogSource::OmpRpcAvailableModels
+        | agents_hub::CatalogSource::DshDriverProfile
+        | agents_hub::CatalogSource::Fixture => {}
+    };
+    let _ = |provider: &agents_hub::ProviderInfo| {
+        let _: &String = &provider.id;
+        let _: &Vec<agents_hub::ModelInfo> = &provider.models;
+    };
+    let _ = |model: &agents_hub::ModelInfo| {
+        let _: &String = &model.model_id;
+        let _: &Option<String> = &model.api;
+        let _: &Option<String> = &model.base_url;
+    };
+
+    // Discovered -> DiscoveryView buckets
+    let _ = |discovered: &agents_hub::discovery::Discovered| match discovered {
+        agents_hub::discovery::Discovered::Verified(handle) => {
+            let _: &agents_hub::RuntimeHandle = handle;
+        }
+        agents_hub::discovery::Discovered::NotInstalled
+        | agents_hub::discovery::Discovered::ProbeFailed(_)
+        | agents_hub::discovery::Discovered::UntrustedFile(_) => {}
+    };
+
+    // Adaptation -> AdaptationView
+    let _ = |adaptation: &agents_hub::Adaptation| {
+        let _: &String = &adaptation.entry;
+        let _: agents_hub::AdaptationStatus = adaptation.status;
+        let _: agents_hub::AdaptationReason = adaptation.reason;
+    };
+    let _ = agents_hub::AdaptationStatus::ALL;
+    let _ = agents_hub::AdaptationStatus::as_str;
+    let _ = agents_hub::AdaptationReason::ALL;
+    let _ = agents_hub::AdaptationReason::as_str;
+
+    // Entry -> SpellingView
+    let _ = |entry: &agents_hub::manifest::Entry| {
+        let _: &String = &entry.id;
+        let _: &Option<String> = &entry.command;
+        let _: &Vec<String> = &entry.aliases;
+    };
+
+    // Destination -> DestinationView
+    let _ = |destination: &agents_hub::Destination| {
+        let _: &String = &destination.provider;
+        let _: &String = &destination.model_id;
+        let _: &String = &destination.api;
+        let _: &String = &destination.base_url;
+    };
+
+    // TurnFrame -> FrameView tagged arms and payloads
+    let _ = |frame: agents_hub::TurnFrame| match frame {
+        agents_hub::TurnFrame::Text { delta } => {
+            let _: String = delta;
+        }
+        agents_hub::TurnFrame::Thought { delta } => {
+            let _: String = delta;
+        }
+        agents_hub::TurnFrame::ToolCall { id, name, input } => {
+            let _: (String, String, serde_json::Value) = (id, name, input);
+        }
+        agents_hub::TurnFrame::ToolCallUpdate { id, output } => {
+            let _: (String, String) = (id, output);
+        }
+        agents_hub::TurnFrame::Status { message } => {
+            let _: String = message;
+        }
+    };
+    let table_variants: BTreeSet<&str> = PAIRS
+        .iter()
+        .filter(|pair| pair.kind == PairKind::TaggedUnion)
+        .flat_map(|pair| pair.variants.iter().map(|variant| variant.rust))
+        .collect();
+    let rust_variants: BTreeSet<&str> = [
+        turn_frame_variant_name(&agents_hub::TurnFrame::Text {
+            delta: String::new(),
+        }),
+        turn_frame_variant_name(&agents_hub::TurnFrame::Thought {
+            delta: String::new(),
+        }),
+        turn_frame_variant_name(&agents_hub::TurnFrame::ToolCall {
+            id: String::new(),
+            name: String::new(),
+            input: serde_json::Value::Null,
+        }),
+        turn_frame_variant_name(&agents_hub::TurnFrame::ToolCallUpdate {
+            id: String::new(),
+            output: String::new(),
+        }),
+        turn_frame_variant_name(&agents_hub::TurnFrame::Status {
+            message: String::new(),
+        }),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(table_variants, rust_variants);
+
+    // StopReason/TurnOutcome -> StopView/TurnOutcomeView
+    let _ = |reason: agents_hub::StopReason| match reason {
+        agents_hub::StopReason::EndTurn
+        | agents_hub::StopReason::MaxTurns
+        | agents_hub::StopReason::Cancelled => {}
+        agents_hub::StopReason::Refused(refusal) => {
+            let _: agents_hub::Refusal = refusal;
+        }
+    };
+    let _ = |outcome: &agents_hub::TurnOutcome| {
+        let _: agents_hub::StopReason = outcome.stop;
+    };
+
+    // ReclaimProof -> ReclaimProofView
+    let _ = |proof: &agents_hub::supervise::ReclaimProof| {
+        let _: agents_hub::supervise::ReclaimReason = proof.reason;
+        let _: agents_hub::supervise::LeaderExit = proof.leader_exit;
+        let _: agents_hub::supervise::TreeExit = proof.tree_exit;
+        let _: agents_hub::supervise::AbortObservation = proof.abort;
+        let _: agents_hub::supervise::Cleanup = proof.cleanup;
+        let _: agents_hub::supervise::ReclaimClass = proof.class();
+    };
+    let _ = |tree: agents_hub::supervise::TreeExit| match tree {
+        agents_hub::supervise::TreeExit::Alive { survivors } => {
+            let _: Vec<agents_hub::supervise::Survivor> = survivors;
+        }
+        agents_hub::supervise::TreeExit::Gone
+        | agents_hub::supervise::TreeExit::ZombiesOnly
+        | agents_hub::supervise::TreeExit::Unverified => {}
+    };
+    let _ = |cleanup: agents_hub::supervise::Cleanup| match cleanup {
+        agents_hub::supervise::Cleanup::Done { escalated_to_kill } => {
+            let _: bool = escalated_to_kill;
+        }
+        agents_hub::supervise::Cleanup::Failed { .. } | agents_hub::supervise::Cleanup::Skipped => {
+        }
+    };
+
+    // NSHM input views -> their generated declarations
+    let _ = |view: &agents_hub_nshm::ContractView| {
+        let _: &String = &view.profile;
+        let _ = &view.policy;
+    };
+    let _ = |view: &agents_hub_nshm::TurnRequestView| {
+        let _: &String = &view.profile;
+        let _: &Option<agents_hub_nshm::DestinationView> = &view.consent;
+        let _: &String = &view.prompt;
+        let _: &Option<serde_json::Value> = &view.output_schema;
+    };
+    let _ = |view: &agents_hub_nshm::PermissionRequestView| {
+        let _: &String = &view.tool;
+        let _: &String = &view.summary;
+    };
+    let _ = |view: &agents_hub_nshm::PermissionDecisionView| {
+        let _: bool = view.allow;
+    };
+    let _ = |view: &agents_hub_nshm::OpenOptions| {
+        let _: &Option<String> = &view.cwd;
+    };
+
+    // AgentsHub::cwd -> OpenOptions.cwd; capability/refusal constant pairs
+    let _: fn(&agents_hub::AgentsHub) -> &std::path::Path = agents_hub::AgentsHub::cwd;
+    let _ = agents_hub::Refusal::ALL;
+    let _ = agents_hub::Refusal::as_str;
+    let _ = agents_hub::Capabilities::NAMES;
+}
+
 #[test]
 fn refusal_and_adaptation_literals_match_core() {
     let nshm = nshm_surface();
@@ -885,10 +1492,24 @@ fn refusal_and_adaptation_literals_match_core() {
         .iter()
         .map(|refusal| refusal.as_str().to_owned())
         .collect();
+    match nshm.unions.get("RefusalCode") {
+        Some(UnionDecl::Strings(members)) => assert_eq!(
+            members, &refusal_literals,
+            "RefusalCode declaration drifted from Refusal::ALL"
+        ),
+        other => panic!("RefusalCode declaration missing or wrong shape: {other:?}"),
+    }
+    let rust_variants: Vec<String> = agents_hub::Refusal::ALL
+        .iter()
+        .map(|refusal| format!("{refusal:?}"))
+        .collect();
+    let table_variants: Vec<String> = REFUSAL_MEMBERS
+        .iter()
+        .map(|(rust, _)| (*rust).to_owned())
+        .collect();
     assert_eq!(
-        nshm.unions.get("RefusalCode"),
-        Some(&refusal_literals),
-        "RefusalCode declaration drifted from Refusal::ALL"
+        table_variants, rust_variants,
+        "REFUSAL_MEMBERS drifted from Refusal::ALL"
     );
     let declarations = SetDescription::of(&agents_hub_nshm::registry())
         .expect("agents-hub registry")
@@ -920,6 +1541,39 @@ fn refusal_and_adaptation_literals_match_core() {
 }
 
 #[test]
+fn spelling_projection_maps_entry_id_and_noncanonical_alias() {
+    let manifest = agents_hub::discovery::Discovery::builtin_manifest().expect("builtin manifest");
+    let alias_entry = manifest.normalize("claude-code").expect("alias spelling");
+    assert_eq!(alias_entry.id, "claude");
+    let alias_row = agents_hub_nshm::SpellingView {
+        spelling: "claude-code".to_owned(),
+        entry: alias_entry.id.clone(),
+    };
+    assert_eq!(alias_row.spelling, "claude-code");
+    assert_eq!(alias_row.entry, "claude");
+
+    let command_entry = manifest.normalize("claude").expect("command spelling");
+    assert_eq!(command_entry.id, "claude");
+    let command_row = agents_hub_nshm::SpellingView {
+        spelling: "claude".to_owned(),
+        entry: command_entry.id.clone(),
+    };
+    assert_eq!(command_row.spelling, "claude");
+    assert_eq!(command_row.entry, "claude");
+
+    let pair = PAIRS
+        .iter()
+        .find(|pair| pair.nshm == "SpellingView")
+        .expect("SpellingView pair");
+    assert_eq!(pair.rust, "Entry");
+    assert!(pair.fields.contains(&("id", "entry: string")));
+    assert!(
+        pair.fields
+            .contains(&("command/aliases", "spelling: string"))
+    );
+}
+
+#[test]
 fn diff_reports_an_omitted_nshm_dto() {
     let mut surface = nshm_surface();
     surface.interfaces.remove("ContractView");
@@ -934,7 +1588,7 @@ fn diff_reports_an_omitted_nshm_field() {
         .interfaces
         .get_mut("RuntimeView")
         .expect("RuntimeView declaration")
-        .retain(|field| field_name(field) != "handle");
+        .remove("handle");
     let gaps = diff(&rust_surface(), &surface, PAIRS, RUST_ONLY, NSHM_ONLY);
     assert_eq!(gaps.len(), 1, "unexpected gaps: {gaps:#?}");
     match &gaps[0] {
@@ -944,14 +1598,83 @@ fn diff_reports_an_omitted_nshm_field() {
 }
 
 #[test]
+fn diff_reports_an_extra_nshm_field() {
+    let mut surface = nshm_surface();
+    surface
+        .interfaces
+        .get_mut("RuntimeView")
+        .expect("RuntimeView declaration")
+        .insert("extra".to_owned(), "extra: string".to_owned());
+    let gaps = diff(&rust_surface(), &surface, PAIRS, RUST_ONLY, NSHM_ONLY);
+    assert_eq!(
+        gaps,
+        vec![Gap::NshmFieldMismatch(
+            "RuntimeHandle".to_owned(),
+            "RuntimeView".to_owned(),
+            "extra".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn diff_reports_a_changed_nshm_field_type() {
+    let mut surface = nshm_surface();
+    surface
+        .interfaces
+        .get_mut("RuntimeView")
+        .expect("RuntimeView declaration")
+        .insert("handle".to_owned(), "handle?: number".to_owned());
+    let gaps = diff(&rust_surface(), &surface, PAIRS, RUST_ONLY, NSHM_ONLY);
+    assert_eq!(
+        gaps,
+        vec![Gap::NshmFieldMismatch(
+            "RuntimeHandle".to_owned(),
+            "RuntimeView".to_owned(),
+            "handle".to_owned()
+        )]
+    );
+
+    let mut optionality = nshm_surface();
+    optionality
+        .interfaces
+        .get_mut("RuntimeView")
+        .expect("RuntimeView declaration")
+        .insert("handle".to_owned(), "handle?: string".to_owned());
+    let gaps = diff(&rust_surface(), &optionality, PAIRS, RUST_ONLY, NSHM_ONLY);
+    assert_eq!(
+        gaps,
+        vec![Gap::NshmFieldMismatch(
+            "RuntimeHandle".to_owned(),
+            "RuntimeView".to_owned(),
+            "handle".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn diff_reports_an_omitted_event_payload() {
+    let mut surface = nshm_surface();
+    let Some(UnionDecl::Tagged(arms)) = surface.unions.get_mut("FrameView") else {
+        panic!("FrameView must be a tagged union");
+    };
+    arms.get_mut("text").expect("text arm").remove("delta");
+    let gaps = diff(&rust_surface(), &surface, PAIRS, RUST_ONLY, NSHM_ONLY);
+    assert_eq!(
+        gaps,
+        vec![Gap::NshmFieldMismatch(
+            "TurnFrame".to_owned(),
+            "FrameView".to_owned(),
+            "text.delta".to_owned()
+        )]
+    );
+}
+
+#[test]
 fn diff_reports_an_unclassified_rust_export() {
     let mut exports = rust_surface();
     exports.insert("Bogus".to_owned());
     let gaps = diff(&exports, &nshm_surface(), PAIRS, RUST_ONLY, NSHM_ONLY);
-    assert_eq!(
-        gaps,
-        vec![Gap::UnclassifiedRustExport("Bogus".to_owned())]
-    );
+    assert_eq!(gaps, vec![Gap::UnclassifiedRustExport("Bogus".to_owned())]);
 }
 
 #[test]
@@ -959,7 +1682,7 @@ fn diff_reports_an_undocumented_nshm_surface() {
     let mut surface = nshm_surface();
     surface.interfaces.insert(
         "Sneaky".to_owned(),
-        BTreeSet::from(["field: string".to_owned()]),
+        BTreeMap::from([("field".to_owned(), "field: string".to_owned())]),
     );
     let gaps = diff(&rust_surface(), &surface, PAIRS, RUST_ONLY, NSHM_ONLY);
     assert_eq!(
@@ -983,3 +1706,48 @@ fn diff_reports_an_omitted_method() {
     );
 }
 
+#[test]
+fn diff_reports_a_second_impl_block_method() {
+    let hub_source = format!(
+        "{}\nimpl AgentsHub {{\n    pub fn undocumented_second_block(&self) {{}}\n}}\n",
+        include_str!("../../agents-hub/src/hub.rs")
+    );
+    let rust = rust_surface_from_sources(
+        include_str!("../../agents-hub/src/lib.rs"),
+        &hub_source,
+        include_str!("../../agents-hub/src/contracts.rs"),
+    )
+    .expect("augmented rust surface");
+    assert!(rust.contains("AgentsHub::undocumented_second_block"));
+    let gaps = diff(&rust, &nshm_surface(), PAIRS, RUST_ONLY, NSHM_ONLY);
+    assert_eq!(
+        gaps,
+        vec![Gap::UnclassifiedRustExport(
+            "AgentsHub::undocumented_second_block".to_owned()
+        )]
+    );
+}
+
+#[test]
+fn scanner_fails_when_required_block_is_absent() {
+    assert!(
+        scan_impl_methods("pub struct Empty;", "impl AgentsHub {", "AgentsHub::", true).is_err()
+    );
+    assert!(
+        scan_impl_methods(
+            "pub trait Other {}",
+            "pub trait Session: Send + Sync {",
+            "Session::",
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        rust_surface_from_sources(
+            include_str!("../../agents-hub/src/lib.rs"),
+            "impl Other {}",
+            include_str!("../../agents-hub/src/contracts.rs"),
+        )
+        .is_err()
+    );
+}
