@@ -173,6 +173,62 @@ function createPathDependencyFixture() {
 }
 
 /**
+ * A fixture workspace with nsh manifests: matching nsh.json/nsh.lock pairs, an
+ * unrelated pair, and skipped build trees holding invalid JSON.
+ *
+ * @returns {string}
+ */
+function createNshFixture() {
+  const root = createPathDependencyFixture();
+  const nshJson = (dependencyName, dependency) =>
+    `${JSON.stringify(
+      {
+        name: "fixture-app",
+        version: "1.0.0",
+        dependencies: { [dependencyName]: dependency },
+      },
+      null,
+      2,
+    )}\n`;
+  const nshLock = (packages) => `${JSON.stringify({ version: 2, packages }, null, 2)}\n`;
+
+  mkdirSync(join(root, "apps/workbench"), { recursive: true });
+  writeFileSync(
+    join(root, "apps/workbench/nsh.json"),
+    nshJson("agents-hub-nshm", {
+      path: "../../crates/b",
+      features: ["fixture"],
+    }),
+  );
+  writeFileSync(
+    join(root, "apps/workbench/nsh.lock"),
+    nshLock([
+      {
+        name: "agents-hub-nshm",
+        version: "0.1.0",
+        path: "../../crates/b",
+        module: "fixture",
+      },
+    ]),
+  );
+
+  mkdirSync(join(root, "examples/other"), { recursive: true });
+  writeFileSync(
+    join(root, "examples/other/nsh.json"),
+    nshJson("other-module", { path: "../other", version: "0.1.0" }),
+  );
+  writeFileSync(
+    join(root, "examples/other/nsh.lock"),
+    nshLock([{ name: "other-module", version: "0.1.0", path: "../other" }]),
+  );
+
+  mkdirSync(join(root, "node_modules/pkg"), { recursive: true });
+  writeFileSync(join(root, "node_modules/pkg/nsh.json"), "{ not json");
+  writeFileSync(join(root, "node_modules/pkg/nsh.lock"), "{ not json");
+  return root;
+}
+
+/**
  * Make a fixture a Git repository so release tags can be asked about.
  *
  * @param {string} root
@@ -399,6 +455,17 @@ describe("release workflow", () => {
     );
     assert.match(workflow, /^\s+cancel-in-progress: false$/m);
     assert.doesNotMatch(workflow, /^\s+group:\s*release-main\s*$/m);
+  });
+
+  it("stages nsh manifests and locks in the release bump commit", () => {
+    const workflow = readFileSync(
+      join(SCRIPT_DIR, "../../.github/workflows/new-release.yml"),
+      "utf8",
+    );
+    assert.match(
+      workflow,
+      /apps\/\*\/nsh\.json apps\/\*\/nsh\.lock examples\/\*\/nsh\.json examples\/\*\/nsh\.lock \\\n\s+fixtures\/\*\/nsh\.json fixtures\/\*\/nsh\.lock/,
+    );
   });
 });
 
@@ -634,6 +701,52 @@ describe("bump-version", () => {
     const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1"]);
     assert.notEqual(result.status, 0);
     assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before);
+  });
+
+  it("rewrites nsh.json dependency and nsh.lock package versions", () => {
+    const root = createNshFixture();
+    const unrelatedJson = readFileSync(join(root, "examples/other/nsh.json"), "utf8");
+    const unrelatedLock = readFileSync(join(root, "examples/other/nsh.lock"), "utf8");
+    const result = run(root, "bump-version.mjs", ["0.2.0"]);
+    assert.equal(result.status, 0, result.stderr);
+
+    const nshJson = readFileSync(join(root, "apps/workbench/nsh.json"), "utf8");
+    assert.deepEqual(JSON.parse(nshJson).dependencies["agents-hub-nshm"], {
+      path: "../../crates/b",
+      version: "0.2.0",
+      features: ["fixture"],
+    });
+    assert.equal(nshJson, `${JSON.stringify(JSON.parse(nshJson), null, 2)}\n`);
+
+    const nshLock = JSON.parse(readFileSync(join(root, "apps/workbench/nsh.lock"), "utf8"));
+    assert.equal(nshLock.packages[0].version, "0.2.0");
+    assert.equal(
+      readFileSync(join(root, "apps/workbench/nsh.lock"), "utf8"),
+      `${JSON.stringify(nshLock, null, 2)}\n`,
+    );
+
+    assert.equal(readFileSync(join(root, "examples/other/nsh.json"), "utf8"), unrelatedJson);
+    assert.equal(readFileSync(join(root, "examples/other/nsh.lock"), "utf8"), unrelatedLock);
+    assert.equal(readFileSync(join(root, "node_modules/pkg/nsh.json"), "utf8"), "{ not json");
+  });
+
+  it("fails closed on malformed nsh JSON before writing anything", () => {
+    const root = createNshFixture();
+    const badPath = join(root, "apps/workbench/nsh.json");
+    writeFileSync(badPath, "{ not json");
+    const before = {
+      cargo: readFileSync(join(root, "Cargo.toml"), "utf8"),
+      cargoLock: readFileSync(join(root, "Cargo.lock"), "utf8"),
+      nshLock: readFileSync(join(root, "apps/workbench/nsh.lock"), "utf8"),
+    };
+
+    const result = run(root, "bump-version.mjs", ["0.2.0"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /invalid JSON/);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before.cargo);
+    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), before.cargoLock);
+    assert.equal(readFileSync(join(root, "apps/workbench/nsh.lock"), "utf8"), before.nshLock);
+    assert.equal(readFileSync(badPath, "utf8"), "{ not json");
   });
 });
 
