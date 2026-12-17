@@ -408,25 +408,22 @@ async fn run_tier1_with_env(
     {
         Ok(session) => session,
         Err(error) => {
-            let (status, evidence) = match error.code {
-                Refusal::ProtocolError | Refusal::Unsupported => (
-                    RealStatus::Unsupported,
-                    vec![
-                        format!("failure={}", error.code.as_str()),
-                        "reclaim=clean".to_owned(),
-                    ],
-                ),
-                Refusal::Timeout => (
-                    RealStatus::Unverified,
-                    vec![
-                        format!("failure={}", error.code.as_str()),
-                        "reclaim=clean".to_owned(),
-                    ],
-                ),
-                _ => (
-                    RealStatus::Fail,
-                    vec![format!("failure={}", error.code.as_str())],
-                ),
+            // open() returns only Refused, not a ReclaimProof projection. Do not
+            // infer a clean reclaim from ProtocolError/Unsupported, and mark
+            // Timeout/closing reclaim refusals unverified: Timeout can cover both
+            // clean and unclean expired cleanup in the driver.
+            let mut evidence = vec![format!("failure={}", error.code.as_str())];
+            let status = match error.code {
+                Refusal::ProtocolError | Refusal::Unsupported => RealStatus::Unsupported,
+                Refusal::Timeout => {
+                    evidence.push("reclaim=unverified".to_owned());
+                    RealStatus::Unverified
+                }
+                Refusal::DescendantsAlive | Refusal::ReclaimUnverified => {
+                    evidence.push("reclaim=unverified".to_owned());
+                    RealStatus::Fail
+                }
+                _ => RealStatus::Fail,
             };
             push(
                 checks,
