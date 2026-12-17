@@ -10,9 +10,9 @@ use agents_hub_core::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub_core::manifest::Manifest;
 use agents_hub_core::supervise::Supervisor;
 use agents_hub_core::{
-    Capabilities, DenyAll, Driver, DriverId, FrameSink, PermissionDecision, PermissionRequest,
-    Refusal, Refused, RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame,
-    TurnRequest,
+    Capabilities, CatalogSource, DenyAll, Driver, DriverId, FrameSink, ModelInfo,
+    PermissionDecision, PermissionRequest, ProviderInfo, Refusal, Refused, RuntimeRegistry,
+    Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, readonly_reason,
 };
 use agents_hub_native::CodexDriver;
 use tempfile::TempDir;
@@ -251,6 +251,76 @@ async fn delayed_model_list_and_thread_start_complete_handshake() {
         session.close().await.expect("close");
        assert_no_group_members(fixture_pid(&fixture)).await;
     }
+}
+
+#[tokio::test]
+async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("models");
+    let _env = FixtureEnv::set(&fixture, "models");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let started = std::time::Instant::now();
+    let catalog = CodexDriver::with_catalog_home(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("codex catalog");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(catalog.source, CatalogSource::CodexModelList);
+    assert!(!catalog.customizable);
+    assert_eq!(
+        catalog.readonly_reason.as_deref(),
+        Some(readonly_reason::RUNTIME_MANAGED_DESTINATION)
+    );
+    assert_eq!(
+        catalog.providers,
+        vec![ProviderInfo {
+            id: "codex".to_owned(),
+            models: vec![ModelInfo {
+                model_id: "fixture-visible".to_owned(),
+                api: None,
+                base_url: None,
+            }],
+        }]
+    );
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    let methods: Vec<&str> = requests
+        .lines()
+        .map(|line| line.split_whitespace().next().expect("method"))
+        .collect();
+    assert_eq!(methods, vec!["initialize", "initialized", "model/list"]);
+    assert!(!requests.contains("thread/start"));
+    assert!(!requests.contains("turn/start"));
+    assert!(!fixture.home.join("turn-started").exists());
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
+async fn catalog_model_list_handshake_failure_reclaims_without_thread_start() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("model-list-error");
+    let _env = FixtureEnv::set(&fixture, "model-list-error");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let error = CodexDriver::with_catalog_home(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("model/list failure");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    let methods: Vec<&str> = requests
+        .lines()
+        .map(|line| line.split_whitespace().next().expect("method"))
+        .collect();
+    assert_eq!(methods, vec!["initialize", "initialized", "model/list"]);
+    assert!(!requests.contains("thread/start"));
+    assert_no_group_members(fixture_pid(&fixture)).await;
+    assert_eq!(
+        fs::read_to_string(fixture.home.join("reclaimed.drop")).expect("client drop witness"),
+        "after-reclaim"
+    );
 }
 
 async fn probe_failure_peer(

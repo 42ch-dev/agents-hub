@@ -61,3 +61,51 @@ pub use providers::pi_rpc::PiRpcTimeouts;
 pub use providers::pi_rpc::{PiRpcDriver, PiRpcSession};
 #[cfg(feature = "codex")]
 pub use shared::{CodexDriver, CodexSession};
+#[cfg(all(feature = "codex", any(test, feature = "fixture")))]
+pub use shared::CodexCatalogDriver;
+
+#[cfg(any(feature = "codex", feature = "omp-rpc"))]
+pub(crate) mod catalog_dir {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use agents_hub_core::{Refusal, Refused};
+
+    /// A fresh private working directory for one headless catalog call.
+    pub(crate) struct CatalogCwd(PathBuf);
+
+    impl CatalogCwd {
+        pub(crate) fn new() -> Result<Self, Refused> {
+            use std::os::unix::fs::DirBuilderExt;
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir();
+            for _ in 0..100 {
+                let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!(
+                    "agents-hub-catalog-{}-{nonce}",
+                    std::process::id()
+                ));
+                match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                    Ok(()) => return Ok(Self(path)),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => break,
+                }
+            }
+            Err(Refused {
+                code: Refusal::SpawnFailed,
+                message: "catalog working directory cannot be created".to_owned(),
+                source: None,
+            })
+        }
+
+        pub(crate) fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for CatalogCwd {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}

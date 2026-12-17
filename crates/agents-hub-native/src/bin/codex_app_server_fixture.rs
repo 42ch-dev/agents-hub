@@ -82,18 +82,59 @@ async fn run() {
                 }
                 continue;
             }
+            JsonRpcMessage::Notification(notification) => {
+                record_notification(requests_file.as_deref(), &notification.method);
+                continue;
+            }
             _ => continue,
         };
         match request.method.as_str() {
             methods::MODEL_LIST => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);
                 tokio::time::sleep(handshake_delay(&plan, methods::MODEL_LIST)).await;
-                respond(
-                    &writer,
-                    &request.id,
-                    &codex_codes::ModelListResponse::default(),
-                )
-                .await;
+                if plan == "model-list-error" {
+                    error_response(
+                        &writer,
+                        &request.id,
+                        -32603,
+                        "fixture model/list failure",
+                    )
+                    .await;
+                } else if plan == "models" {
+                    respond(
+                        &writer,
+                        &request.id,
+                        &serde_json::json!({
+                            "data": [
+                                {
+                                    "id": "fixture-visible",
+                                    "model": "fixture-visible",
+                                    "displayName": "Fixture Visible",
+                                    "description": "fixture",
+                                    "defaultReasoningEffort": "medium",
+                                    "hidden": false,
+                                    "isDefault": true
+                                },
+                                {
+                                    "id": "fixture-hidden",
+                                    "model": "fixture-hidden",
+                                    "displayName": "Fixture Hidden",
+                                    "description": "fixture",
+                                    "defaultReasoningEffort": "medium",
+                                    "hidden": true
+                                }
+                            ]
+                        }),
+                    )
+                    .await;
+                } else {
+                    respond(
+                        &writer,
+                        &request.id,
+                        &codex_codes::ModelListResponse::default(),
+                    )
+                    .await;
+                }
             }
             methods::INITIALIZE => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);
@@ -237,6 +278,18 @@ fn record_request(path: Option<&str>, method: &str, id: &RequestId) {
         .open(path)
         .expect("open fixture request log");
     writeln!(file, "{method} {id}").expect("record fixture request");
+}
+
+fn record_notification(path: Option<&str>, method: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .expect("open fixture request log");
+    writeln!(file, "{method}").expect("record fixture notification");
 }
 
 fn handshake_delay(plan: &str, method: &str) -> Duration {

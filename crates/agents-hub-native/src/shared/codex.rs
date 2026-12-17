@@ -11,10 +11,10 @@ use agents_hub_core::supervise::{
 };
 #[cfg(feature = "codex")]
 use agents_hub_core::{
-    Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, OneShotTask,
-    PermissionPolicy, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage,
+    Attestation, Capabilities, CatalogSource, DenyAll, Driver, DriverId, FrameSink, ModelCatalog,
+    ModelInfo, OneShotTask, PermissionPolicy, ProbeReport, ProviderInfo, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
@@ -87,6 +87,14 @@ impl Driver for CodexDriver {
         })
     }
 
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        list_codex_models(runtime, registry, None).await
+    }
+
     async fn open(
         &self,
         runtime: &RuntimeHandle,
@@ -135,6 +143,46 @@ impl Connected {
     }
 }
 
+#[cfg(not(feature = "fixture"))]
+type AppClient = AsyncClient;
+#[cfg(feature = "fixture")]
+type AppClient = TestClient;
+
+async fn spawn_app_client(
+    runtime: &RuntimeHandle,
+    registry: &RuntimeRegistry,
+    cwd: &Path,
+    catalog_home: Option<&Path>,
+) -> Result<(AppClient, TreeGuard), Refused> {
+    let verified = registry.resolve(runtime)?;
+    registry.revalidate(runtime)?;
+    let builder = AppServerBuilder::new()
+        .command(verified.canonical.clone())
+        .working_directory(cwd)
+        .extra_args(verified.args.iter().cloned());
+    let mut command = builder.build_command().map_err(sdk_error)?;
+    apply_fixture_environment(&mut command);
+    if let Some(home) = catalog_home {
+        command.env("HOME", home);
+    }
+
+    let spawned = Supervisor::new().spawn_command(command).await?;
+
+    let (child, tree) = spawned.hand_over();
+    let client = match AsyncClient::new(child) {
+        Ok(client) => client,
+        Err(error) => {
+            return Err(reclaim_handshake_failure(tree, sdk_error(error), || {}).await);
+        }
+    };
+    #[cfg(feature = "fixture")]
+    let client = TestClient {
+        inner: Some(client),
+        reclaimed: std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from),
+    };
+    Ok((client, tree))
+}
+
 /// Spawns and initializes a verified Codex app-server through the supervisor.
 ///
 /// The SDK owns the child and the supervisor retains its process-group identity.
@@ -145,35 +193,7 @@ pub(crate) async fn spawn_connected(
     cwd: &Path,
     policy: Option<PermissionPolicy>,
 ) -> Result<Connected, Refused> {
-    let verified = registry.resolve(runtime)?;
-    registry.revalidate(runtime)?;
-    let builder = AppServerBuilder::new()
-        .command(verified.canonical.clone())
-        .working_directory(cwd)
-        .extra_args(verified.args.iter().cloned());
-    let mut command = builder.build_command().map_err(sdk_error)?;
-    apply_fixture_environment(&mut command);
-
-    let spawned = Supervisor::new().spawn_command(command).await?;
-
-    let (child, tree) = spawned.hand_over();
-    #[cfg(not(feature = "fixture"))]
-    let mut client = match AsyncClient::new(child) {
-        Ok(client) => client,
-        Err(error) => {
-            return Err(reclaim_handshake_failure(tree, sdk_error(error), || {}).await);
-        }
-    };
-    #[cfg(feature = "fixture")]
-    let mut client = TestClient {
-        inner: Some(match AsyncClient::new(child) {
-            Ok(client) => client,
-            Err(error) => {
-                return Err(reclaim_handshake_failure(tree, sdk_error(error), || {}).await);
-            }
-        }),
-        reclaimed: std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from),
-    };
+    let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None).await?;
 
     let policy = policy.unwrap_or_else(DenyAll::policy);
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
@@ -235,6 +255,141 @@ pub(crate) async fn spawn_connected(
         }),
         Ok(Err(error)) => Err(reclaim_handshake_failure(tree, error, || drop(client)).await),
         Err(_) => Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await),
+    }
+}
+
+async fn list_codex_models(
+    runtime: &RuntimeHandle,
+    registry: &RuntimeRegistry,
+    catalog_home: Option<&Path>,
+) -> Result<ModelCatalog, Refused> {
+    let cwd = crate::catalog_dir::CatalogCwd::new()?;
+    let (mut client, tree) =
+        spawn_app_client(runtime, registry, cwd.path(), catalog_home).await?;
+    let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
+        tokio::time::timeout(
+            HANDSHAKE_REQUEST_BUDGET,
+            client.initialize(&InitializeParams {
+                client_info: ClientInfo {
+                    name: "agents-hub".to_owned(),
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    title: None,
+                },
+                capabilities: None,
+            }),
+        )
+        .await
+        .map_err(|_| Refused::from(Refusal::Timeout))?
+        .map_err(sdk_error)?;
+
+        tokio::time::timeout(
+            HANDSHAKE_REQUEST_BUDGET,
+            client.request::<_, ModelListResponse>(
+                codex_codes::protocol::methods::MODEL_LIST,
+                &ModelListParams::default(),
+            ),
+        )
+        .await
+        .map_err(|_| Refused::from(Refusal::Timeout))?
+        .map_err(sdk_error)
+    })
+    .await;
+
+    let response = match result {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            return Err(reclaim_handshake_failure(tree, error, || drop(client)).await);
+        }
+        Err(_) => {
+            return Err(
+                reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await,
+            );
+        }
+    };
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: RECLAIM_BUDGET,
+        })
+        .await;
+    drop(client);
+    ensure_reclaimed(proof)?;
+    let models = response
+        .data
+        .into_iter()
+        .filter(|model| !model.hidden)
+        .map(|model| ModelInfo {
+            model_id: model.id,
+            api: None,
+            base_url: None,
+        })
+        .collect();
+    Ok(ModelCatalog::readonly(
+        CatalogSource::CodexModelList,
+        vec![ProviderInfo {
+            id: "codex".to_owned(),
+            models,
+        }],
+        readonly_reason::RUNTIME_MANAGED_DESTINATION,
+    ))
+}
+
+#[cfg(any(test, feature = "fixture"))]
+#[derive(Debug, Clone)]
+pub struct CodexCatalogDriver {
+    catalog_home: std::path::PathBuf,
+}
+
+impl CodexDriver {
+    /// Creates a test driver whose catalog read uses `home` instead of the inherited `HOME`.
+    #[cfg(any(test, feature = "fixture"))]
+    #[must_use]
+    pub fn with_catalog_home(home: impl Into<std::path::PathBuf>) -> CodexCatalogDriver {
+        CodexCatalogDriver {
+            catalog_home: home.into(),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fixture"))]
+#[async_trait]
+impl Driver for CodexCatalogDriver {
+    fn id(&self) -> DriverId {
+        CodexDriver.id()
+    }
+
+    fn transport(&self) -> Transport {
+        CodexDriver.transport()
+    }
+
+    fn declared(&self) -> Capabilities {
+        CodexDriver.declared()
+    }
+
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        CodexDriver.probe(runtime, registry).await
+    }
+
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        list_codex_models(runtime, registry, Some(&self.catalog_home)).await
+    }
+
+    async fn open(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        CodexDriver.open(runtime, registry, options).await
     }
 }
 
