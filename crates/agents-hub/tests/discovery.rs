@@ -342,15 +342,28 @@ async fn untrusted_and_non_executable_files_are_rejected() {
         ),
         "{report:#?}"
     );
-    assert_eq!(
-        answer(&report, "ke-not-executable"),
-        &Discovered::NotInstalled
+    // Command lookup differs by platform/shell (e.g. zsh on Linux may still
+    // classify the file as untrusted rather than not installed); either is
+    // acceptable, but it must never be verified or fail the probe.
+    assert!(
+        matches!(
+            answer(&report, "ke-not-executable"),
+            Discovered::NotInstalled | Discovered::UntrustedFile(_)
+        ),
+        "{report:#?}"
     );
     assert!(
         !report
             .candidates
             .iter()
             .any(|(_, verdict)| matches!(verdict, Discovered::ProbeFailed(_)))
+    );
+    assert!(
+        !report
+            .candidates
+            .iter()
+            .any(|(name, verdict)| name == "ke-not-executable"
+                && matches!(verdict, Discovered::Verified(_)))
     );
     assert!(
         matches!(

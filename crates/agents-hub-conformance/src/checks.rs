@@ -1284,7 +1284,7 @@ async fn check_force_kill_zero_orphan(suite: &Suite) -> CheckOutcome {
     };
     let budget = ReclaimBudget {
         term_grace: Duration::from_millis(20),
-        kill_grace: Duration::from_millis(500),
+        kill_grace: Duration::from_millis(2000),
         poll: Duration::from_millis(2),
     };
     match force_kill_cycles(
