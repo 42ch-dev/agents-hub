@@ -181,6 +181,7 @@ mod unix {
         Cleanup, LeaderExit, ReclaimProof, ReclaimRequest, Survivor, TreeExit,
     };
 
+    #[derive(Debug)]
     struct ProcEntry {
         zombie: bool,
         pid: u32,
@@ -193,11 +194,6 @@ mod unix {
         ZombiesOnly,
         Alive(Vec<Survivor>),
         Unverified(String),
-    }
-
-    struct Observation {
-        state: GroupState,
-        entries: Vec<ProcEntry>,
     }
 
     enum Probe {
@@ -231,15 +227,10 @@ mod unix {
         }
     }
 
-    fn observe_group(pgid: u32, leader_exited: bool) -> Observation {
+    fn observe_group(pgid: u32, leader_exited: bool) -> GroupState {
         let entries = match enumerate_group(pgid) {
             Ok(entries) => entries,
-            Err(error) => {
-                return Observation {
-                    state: GroupState::Unverified(error),
-                    entries: Vec::new(),
-                };
-            }
+            Err(error) => return GroupState::Unverified(error),
         };
         let live: Vec<Survivor> = entries
             .iter()
@@ -291,7 +282,7 @@ mod unix {
             }
             Probe::Failed(detail) => GroupState::Unverified(detail),
         };
-        Observation { state, entries }
+        state
     }
 
     fn leader_exited_now(pid: u32) -> bool {
@@ -333,19 +324,16 @@ mod unix {
         leader_pid: u32,
         grace: Duration,
         poll: Duration,
-    ) -> Option<Observation> {
+    ) -> bool {
         let start = Instant::now();
         loop {
-            let observation = observe_group(pgid, leader_exited_now(leader_pid));
-            if matches!(
-                observation.state,
-                GroupState::Gone | GroupState::ZombiesOnly
-            ) {
-                return Some(observation);
+            let state = observe_group(pgid, leader_exited_now(leader_pid));
+            if matches!(state, GroupState::Gone | GroupState::ZombiesOnly) {
+                return true;
             }
             let elapsed = start.elapsed();
             if elapsed >= grace {
-                return None;
+                return false;
             }
             tokio::time::sleep(poll.min(grace - elapsed)).await;
         }
@@ -368,14 +356,6 @@ mod unix {
                 Err(_) => return false,
             }
             tokio::time::sleep(poll).await;
-        }
-    }
-
-    fn observe_leader_entries(entries: &[ProcEntry], leader_pid: u32) -> LeaderExit {
-        match entries.iter().find(|entry| entry.pid == leader_pid) {
-            None => LeaderExit::Gone,
-            Some(entry) if entry.zombie => LeaderExit::Exited,
-            Some(_) => LeaderExit::NotObserved,
         }
     }
 
@@ -409,14 +389,14 @@ mod unix {
         let leader_was_owned = leader.is_some();
         let mut signal_error: Option<SignalError> = None;
         let mut escalated = false;
-        let mut clear: Option<Observation> = None;
+        let mut group_clear = false;
 
         if !leader_reaped {
             let leader_exited = leader_exited_now(id.pid);
             let initial = observe_group(id.pgid, leader_exited);
 
             // Early-exit fast path: an exited leader with no live group members needs no signal.
-            if matches!(initial.state, GroupState::Gone | GroupState::ZombiesOnly)
+            if matches!(initial, GroupState::Gone | GroupState::ZombiesOnly)
                 && (leader_exited || !leader_was_owned)
             {
                 let mut reap_failed = false;
@@ -431,7 +411,7 @@ mod unix {
                     }
                     None => LeaderExit::NotObserved,
                 };
-                let tree_exit = match initial.state {
+                let tree_exit = match initial {
                     GroupState::Gone => TreeExit::Gone,
                     GroupState::ZombiesOnly => TreeExit::ZombiesOnly,
                     _ => unreachable!("fast path requires a cleared group"),
@@ -458,17 +438,16 @@ mod unix {
             if let Err(error) = send(id.pgid, Signal::TERM) {
                 signal_error = Some(error);
             }
-            clear = wait_clear(id.pgid, id.pid, request.budget.term_grace, poll).await;
-            if clear.is_none() {
+            group_clear = wait_clear(id.pgid, id.pid, request.budget.term_grace, poll).await;
+            if !group_clear {
                 escalated = true;
                 if let Err(error) = send(id.pgid, Signal::KILL) {
                     signal_error.get_or_insert(error);
                 }
-                clear = wait_clear(id.pgid, id.pid, request.budget.kill_grace, poll).await;
+                group_clear = wait_clear(id.pgid, id.pid, request.budget.kill_grace, poll).await;
             }
         }
 
-        let group_clear = clear.is_some();
         let leader_exit = if leader_reaped {
             LeaderExit::NotObserved
         } else if group_clear {
@@ -480,13 +459,7 @@ mod unix {
                         LeaderExit::NotObserved
                     }
                 }
-                None => observe_leader_entries(
-                    &clear
-                        .as_ref()
-                        .expect("cleared group observation is present")
-                        .entries,
-                    id.pid,
-                ),
+                None => LeaderExit::NotObserved,
             }
         } else {
             LeaderExit::NotObserved
@@ -495,8 +468,8 @@ mod unix {
         let leader_exited_evidence = leader_reaped
             || matches!(leader_exit, LeaderExit::Exited | LeaderExit::Gone)
             || leader_exited_now(id.pid);
-        let final_obs = observe_group(id.pgid, leader_exited_evidence);
-        let mut tree_exit = match &final_obs.state {
+        let final_state = observe_group(id.pgid, leader_exited_evidence);
+        let mut tree_exit = match &final_state {
             GroupState::Gone => TreeExit::Gone,
             GroupState::ZombiesOnly => TreeExit::ZombiesOnly,
             GroupState::Alive(survivors) => TreeExit::Alive {
@@ -504,7 +477,7 @@ mod unix {
             },
             GroupState::Unverified(_) => TreeExit::Unverified,
         };
-        let tree_detail = match &final_obs.state {
+        let tree_detail = match &final_state {
             GroupState::Alive(survivors) => Some(format!(
                 "{} live process(es) remain in process group {}",
                 survivors.len(),
@@ -519,7 +492,7 @@ mod unix {
         }
 
         let signal_detail =
-            unresolved_signal_error(signal_error, &final_obs.state, leader_exited_evidence);
+            unresolved_signal_error(signal_error, &final_state, leader_exited_evidence);
         let cleanup = if let Some(detail) = tree_detail {
             Cleanup::Failed { detail }
         } else if leader_reaped {
@@ -565,6 +538,60 @@ mod unix {
     fn enumerate_group(pgid: u32) -> Result<Vec<ProcEntry>, String> {
         let _ = pgid;
         Err("native process-group enumeration is unsupported on this platform".to_string())
+    }
+
+    /// Parses one `/proc/<pid>/stat` line as raw bytes. `comm` is a kernel
+    /// byte field that may contain `)`, spaces and non-UTF-8 bytes, so only a
+    /// matched target's name is lossily converted for the survivor record.
+    #[cfg(any(target_os = "linux", test))]
+    fn parse_proc_stat(pid: u32, stat: &[u8], pgid: u32) -> Result<Option<ProcEntry>, String> {
+        let Some(open) = stat.iter().position(|&byte| byte == b'(') else {
+            return Err(format!("malformed stat for pid {pid}: missing '('"));
+        };
+        let Some(close) = stat.iter().rposition(|&byte| byte == b')') else {
+            return Err(format!("malformed stat for pid {pid}: missing ')'"));
+        };
+        if close < open {
+            return Err(format!("malformed stat for pid {pid}: missing ')'"));
+        }
+        let comm = &stat[open + 1..close];
+        let rest = &stat[close + 1..];
+        let mut fields = rest
+            .split(|byte: &u8| byte.is_ascii_whitespace())
+            .filter(|field| !field.is_empty());
+        let (Some(state), Some(ppid), Some(pgrp)) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(format!(
+                "malformed stat for pid {pid}: missing state/ppid/pgrp"
+            ));
+        };
+        let ppid = std::str::from_utf8(ppid)
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| format!("malformed stat for pid {pid}: invalid ppid"))?;
+        let pgrp = std::str::from_utf8(pgrp)
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| format!("malformed stat for pid {pid}: invalid pgrp"))?;
+        if pgrp != pgid {
+            return Ok(None);
+        }
+        let zombie = match state {
+            b"Z" | b"X" | b"x" => true,
+            b"R" | b"S" | b"D" | b"T" | b"t" | b"I" | b"K" | b"W" | b"P" => false,
+            other => {
+                return Err(format!(
+                    "unknown process state {} for pid {pid}",
+                    String::from_utf8_lossy(other)
+                ));
+            }
+        };
+        Ok(Some(ProcEntry {
+            zombie,
+            pid,
+            ppid,
+            comm: String::from_utf8_lossy(comm).into_owned(),
+        }))
     }
 
     #[cfg(target_os = "macos")]
@@ -787,7 +814,7 @@ mod unix {
 
     #[cfg(target_os = "linux")]
     mod linux {
-        use super::ProcEntry;
+        use super::{ProcEntry, parse_proc_stat};
 
         pub(super) fn enumerate_group(pgid: u32) -> Result<Vec<ProcEntry>, String> {
             let proc_dir = std::fs::read_dir("/proc")
@@ -804,49 +831,71 @@ mod unix {
                     continue;
                 };
                 let stat_path = dir_entry.path().join("stat");
-                let stat = match std::fs::read_to_string(&stat_path) {
+                let stat = match std::fs::read(&stat_path) {
                     Ok(stat) => stat,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                     Err(error) => {
                         return Err(format!("cannot read {}: {error}", stat_path.display()));
                     }
                 };
-                let Some((prefix, rest)) = stat.rsplit_once(')') else {
-                    continue;
-                };
-                let Some(comm) = prefix.split_once('(').map(|(_, comm)| comm) else {
-                    continue;
-                };
-                let mut fields = rest.split_whitespace();
-                let (Some(state), Some(ppid), Some(pgrp)) =
-                    (fields.next(), fields.next(), fields.next())
-                else {
-                    continue;
-                };
-                let Ok(ppid) = ppid.parse::<u32>() else {
-                    continue;
-                };
-                let Ok(pgrp) = pgrp.parse::<u32>() else {
-                    continue;
-                };
-                if pgrp != pgid {
-                    continue;
+                if let Some(entry) = parse_proc_stat(pid, &stat, pgid)? {
+                    entries.push(entry);
                 }
-                let zombie = match state {
-                    "Z" | "X" | "x" => true,
-                    "R" | "S" | "D" | "T" | "t" | "I" | "K" | "W" | "P" => false,
-                    other => {
-                        return Err(format!("unknown process state {other} for pid {pid}"));
-                    }
-                };
-                entries.push(ProcEntry {
-                    zombie,
-                    pid,
-                    ppid,
-                    comm: comm.to_string(),
-                });
             }
             Ok(entries)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::parse_proc_stat;
+
+        fn stat_line(pid: u32, comm: &[u8], state: &[u8], ppid: u32, pgrp: u32) -> Vec<u8> {
+            let mut line = format!("{pid} (").into_bytes();
+            line.extend_from_slice(comm);
+            line.extend_from_slice(b") ");
+            line.extend_from_slice(state);
+            line.extend_from_slice(format!(" {ppid} {pgrp} 0 -1 0\n").as_bytes());
+            line
+        }
+
+        #[test]
+        fn proc_stat_handles_non_utf8_and_paren_comm_for_unrelated_and_target() {
+            let unrelated = stat_line(99, &[b'a', 0xff, b'b'], b"S", 1, 7);
+            assert!(
+                parse_proc_stat(99, &unrelated, 4242)
+                    .expect("unrelated process must parse")
+                    .is_none()
+            );
+
+            let mut comm = b"bad".to_vec();
+            comm.extend_from_slice(&[0xff, 0xfe]);
+            comm.extend_from_slice(b")name");
+            let target = stat_line(1234, &comm, b"R", 77, 4242);
+            let entry = parse_proc_stat(1234, &target, 4242)
+                .expect("target process must parse")
+                .expect("target process must match group");
+            assert_eq!(entry.pid, 1234);
+            assert_eq!(entry.ppid, 77);
+            assert!(!entry.zombie);
+            assert!(entry.comm.contains('\u{fffd}'));
+            assert!(entry.comm.ends_with(")name"));
+        }
+
+        #[test]
+        fn proc_stat_zombie_and_missing_fields_fail_closed() {
+            let zombie = stat_line(55, b"z", b"Z", 1, 4242);
+            let entry = parse_proc_stat(55, &zombie, 4242)
+                .expect("zombie must parse")
+                .expect("zombie must match group");
+            assert!(entry.zombie);
+
+            let missing = b"55 (short) S 1\n";
+            let error = parse_proc_stat(55, missing, 4242).expect_err("missing pgrp must fail");
+            assert!(error.contains("missing state/ppid/pgrp"), "{error}");
+            let malformed = b"55 (no-close S 1 4242\n";
+            let error = parse_proc_stat(55, malformed, 4242).expect_err("missing ')' must fail");
+            assert!(error.contains("missing ')'"), "{error}");
         }
     }
 }

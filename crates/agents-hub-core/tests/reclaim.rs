@@ -331,6 +331,7 @@ async fn tree_guard_reclaims_handed_over_tree() {
         .await;
 
     assert_eq!(proof.pgid, Some(id.pgid));
+    assert_eq!(proof.leader_exit, LeaderExit::NotObserved);
     assert_eq!(proof.cleanup, Cleanup::Done {
         escalated_to_kill: true,
     });
@@ -338,7 +339,8 @@ async fn tree_guard_reclaims_handed_over_tree() {
         proof.tree_exit,
         TreeExit::Gone | TreeExit::ZombiesOnly
     ));
-    let _ = child.wait().await;
+    // The owner still reaps the leader after the guard reclaimed the group.
+    let _ = child.wait().await.expect("owned handle still waits leader");
 }
 
 #[tokio::test]

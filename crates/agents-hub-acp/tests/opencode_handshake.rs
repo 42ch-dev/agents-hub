@@ -1268,9 +1268,16 @@ async fn live_probe_tool(tool: &str, args: &[&str]) {
         let _env = PrivateEnvGuard::set(&version_home);
         let target = match discover_diagnosis_target(tool, args, &version_home).await {
             Ok(target) => target,
+            Err(DiagnosisFailure::NotInstalled) => {
+                println!("LIVE tool={tool} result=NOT_INSTALLED");
+                return;
+            }
             Err(failure) => {
                 println!("LIVE tool={tool} result={}", failure.as_str());
-                return;
+                panic!(
+                    "tool={tool} discovery failed with {}; only initial NOT_INSTALLED may skip",
+                    failure.as_str()
+                );
             }
         };
         target
@@ -1322,7 +1329,10 @@ async fn live_probe_tool(tool: &str, args: &[&str]) {
                         "LIVE tool={tool} mode=direct run={run} result={}",
                         failure.as_str()
                     );
-                    return;
+                    panic!(
+                        "tool={tool} verified but direct discovery failed with {}",
+                        failure.as_str()
+                    );
                 }
             }
         };
@@ -1342,7 +1352,11 @@ async fn live_probe_tool(tool: &str, args: &[&str]) {
                         "LIVE tool={tool} mode=supervised run={run} result={}",
                         failure.as_str()
                     );
-                    return;
+                    assert_bounded_handshake_outcome(tool, "direct", &run, &direct);
+                    panic!(
+                        "tool={tool} verified but supervised discovery failed with {}",
+                        failure.as_str()
+                    );
                 }
             }
         };
