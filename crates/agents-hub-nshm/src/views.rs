@@ -96,6 +96,34 @@ pub struct DestinationView {
     pub base_url: String,
 }
 
+/// Model and optional provider override for an agentic session.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct ModelSelectionView {
+    /// Provider identifier; the runtime default applies when absent.
+    pub provider: Option<String>,
+    /// Exact model identifier.
+    pub model_id: String,
+}
+
+impl From<ModelSelectionView> for agents_hub::ModelSelection {
+    fn from(selection: ModelSelectionView) -> Self {
+        Self {
+            provider: selection.provider,
+            model_id: selection.model_id,
+        }
+    }
+}
+
+impl From<agents_hub::ModelSelection> for ModelSelectionView {
+    fn from(selection: agents_hub::ModelSelection) -> Self {
+        Self {
+            provider: selection.provider,
+            model_id: selection.model_id,
+        }
+    }
+}
+
 /// Closed permission mode for an agentic session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub enum PermissionMode {
@@ -131,6 +159,12 @@ pub struct ContractView {
     pub profile: String,
     /// Optional permission mode for an agentic session; absent means deny all.
     pub permission_mode: Option<PermissionMode>,
+    /// Working directory override for this session.
+    pub cwd: Option<String>,
+    /// One-turn wall-clock bound in milliseconds.
+    pub timeout_ms: Option<u64>,
+    /// Optional model override for an agentic session.
+    pub model: Option<ModelSelectionView>,
 }
 
 /// Exact turn request union.
@@ -143,8 +177,10 @@ pub struct TurnRequestView {
     pub consent: Option<DestinationView>,
     /// Prompt sent to the harness.
     pub prompt: String,
-    /// Consumer output schema for a sealed turn.
+    /// Consumer output schema for a sealed or one-shot turn.
     pub output_schema: Option<Value>,
+    /// One-shot deadline in milliseconds.
+    pub deadline_ms: Option<u64>,
 }
 
 /// Stable final stop information.

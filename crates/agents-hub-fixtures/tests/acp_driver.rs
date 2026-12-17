@@ -118,7 +118,7 @@ impl Harness {
     fn options(&self, mode: PermissionMode) -> SessionOptions {
         SessionOptions {
             permission_mode: mode,
-            cwd: self.cwd.clone(),
+            ..SessionOptions::new(self.cwd.clone())
         }
     }
 
@@ -886,6 +886,34 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
     }
     let live = live_fixture_members(&pgids);
     assert!(live.is_empty(), "live members remained: {live:?}");
+}
+
+#[tokio::test]
+async fn one_shot_turn_is_unsupported() {
+    let harness = Harness::new("echo 1 4").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness.options(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open echo session");
+    let sink = Collector::default();
+    let error = session
+        .turn(
+            TurnRequest::OneShot(agents_hub::OneShotTask {
+                prompt: "task".to_owned(),
+                output_schema: serde_json::json!({"type": "object"}),
+                deadline: Duration::from_secs(5),
+            }),
+            &sink,
+        )
+        .await
+        .expect_err("one-shot is unsupported on ACP");
+    assert_eq!(error.code, Refusal::Unsupported);
+    session.close().await.expect("close");
 }
 
 #[tokio::test]

@@ -363,7 +363,7 @@ fn map_acp_error(error: AcpError) -> Refused {
     }
 }
 
-fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
+fn observed_from_agent(_capabilities: &AgentCapabilities) -> Capabilities {
     Capabilities {
         streaming: true,
         cancel: true,
@@ -371,7 +371,7 @@ fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
         destination_attestation: false,
         permission_policy: true,
         mcp_injection: false,
-        resume: capabilities.load_session,
+        resume: false,
     }
 }
 
@@ -885,7 +885,7 @@ impl Session for AcpSession {
         let prompt = match request {
             TurnRequest::PureReasoning(pure) => crate::acp::pure::prepare_pure(pure).await?,
             TurnRequest::Agentic { prompt } => prompt,
-            TurnRequest::OneShot(task) => task.prompt,
+            TurnRequest::OneShot(_) => return Err(Refusal::Unsupported.into()),
         };
         let turn_id = self.shared.next_turn.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::unbounded_channel();

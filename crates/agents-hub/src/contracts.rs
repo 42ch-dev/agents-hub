@@ -175,6 +175,78 @@ pub enum PermissionMode {
     AllowAll,
 }
 
+/// The calling mode a session is admitted for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionProfile {
+    /// A resident multi-turn agent session.
+    Agentic,
+    /// A sealed zero-tool, zero-context reasoning turn.
+    PureReasoning,
+    /// A bounded stateless structured-execution task.
+    OneShot,
+}
+
+impl SessionProfile {
+    /// Returns the stable snake_case literal for this profile.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Agentic => "agentic",
+            Self::PureReasoning => "pure_reasoning",
+            Self::OneShot => "one_shot",
+        }
+    }
+
+    /// Parses a profile literal; unknown names are `INVALID_INPUT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_INPUT` when `value` is not a known profile literal.
+    pub fn parse(value: &str) -> Result<Self, Refused> {
+        match value {
+            "agentic" => Ok(Self::Agentic),
+            "pure_reasoning" => Ok(Self::PureReasoning),
+            "one_shot" => Ok(Self::OneShot),
+            _ => Err(Refusal::InvalidInput.into()),
+        }
+    }
+}
+
+impl std::fmt::Display for SessionProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SessionProfile {
+    type Err = Refused;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl From<SessionProfile> for &'static str {
+    fn from(profile: SessionProfile) -> Self {
+        profile.as_str()
+    }
+}
+
+impl From<SessionProfile> for String {
+    fn from(profile: SessionProfile) -> Self {
+        profile.as_str().to_owned()
+    }
+}
+
+/// A model and optional provider override for an agentic session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSelection {
+    /// Provider identifier; the runtime default applies when absent.
+    pub provider: Option<String>,
+    /// Exact model identifier.
+    pub model_id: String,
+}
+
 /// Transport used to start an MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpTransport {
@@ -314,7 +386,7 @@ impl OneShotTask {
 pub enum TurnRequest {
     /// A sealed reasoning turn.
     PureReasoning(PureReasoning),
-    /// An agentic prompt using the session's permission policy.
+    /// An agentic prompt using the session's permission mode.
     Agentic { prompt: String },
     /// A stateless structured task.
     OneShot(OneShotTask),
@@ -470,18 +542,48 @@ pub struct ProbeReport {
 
 /// Caller-owned options used to open a driver session.
 pub struct SessionOptions {
-    /// Static permission mode for every permission request the driver routes.
+    /// Execution profile admitted when the session opens.
+    pub profile: SessionProfile,
+    /// Static permission mode; agentic profiles only.
     pub permission_mode: PermissionMode,
     /// Working directory owned by the caller.
     pub cwd: PathBuf,
+    /// Wall-clock bound for one turn when set.
+    pub timeout: Option<Duration>,
+    /// Optional model and provider override for an agentic session.
+    pub model: Option<ModelSelection>,
+}
+
+impl SessionOptions {
+    /// Creates default agentic options with `DenyAll`, no timeout and no model override.
+    #[must_use]
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            profile: SessionProfile::Agentic,
+            permission_mode: PermissionMode::DenyAll,
+            cwd: cwd.into(),
+            timeout: None,
+            model: None,
+        }
+    }
+
+    /// Replaces the execution profile admitted when the session opens.
+    #[must_use]
+    pub fn with_profile(mut self, profile: SessionProfile) -> Self {
+        self.profile = profile;
+        self
+    }
 }
 
 impl std::fmt::Debug for SessionOptions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SessionOptions")
+            .field("profile", &self.profile)
             .field("permission_mode", &self.permission_mode)
             .field("cwd", &self.cwd)
+            .field("timeout", &self.timeout)
+            .field("model", &self.model)
             .finish()
     }
 }
@@ -586,6 +688,14 @@ pub trait Driver: Send + Sync {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ProbeReport, Refused>;
+    /// Returns whether the driver supports the `one_shot` profile.
+    fn supports_one_shot(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver accepts a per-session model override.
+    fn supports_model_selection(&self) -> bool {
+        false
+    }
     /// Lists the models a runtime reports, without sending a prompt.
     ///
     /// # Errors

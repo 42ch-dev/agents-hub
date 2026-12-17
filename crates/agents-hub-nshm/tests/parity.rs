@@ -1141,6 +1141,18 @@ const PAIRS: &[Pair] = &[
     ),
     Pair::string_union("PermissionMode", "PermissionMode", PERMISSION_MODE_MEMBERS),
     Pair::dto(
+        "ModelSelection",
+        "ModelSelectionView",
+        &[
+            field!(
+                agents_hub::ModelSelection,
+                provider,
+                "provider?: string | null"
+            ),
+            field!(agents_hub::ModelSelection, model_id, "modelId: string"),
+        ],
+    ),
+    Pair::dto(
         "ContractView",
         "ContractView",
         &[
@@ -1149,6 +1161,17 @@ const PAIRS: &[Pair] = &[
                 agents_hub_nshm::ContractView,
                 permission_mode,
                 "permissionMode?: PermissionMode | null"
+            ),
+            field!(agents_hub_nshm::ContractView, cwd, "cwd?: string | null"),
+            field!(
+                agents_hub_nshm::ContractView,
+                timeout_ms,
+                "timeoutMs?: number | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
+                model,
+                "model?: ModelSelectionView | null"
             ),
         ],
     ),
@@ -1167,6 +1190,11 @@ const PAIRS: &[Pair] = &[
                 agents_hub_nshm::TurnRequestView,
                 output_schema,
                 "outputSchema?: unknown | null"
+            ),
+            field!(
+                agents_hub_nshm::TurnRequestView,
+                deadline_ms,
+                "deadlineMs?: number | null"
             ),
         ],
     ),
@@ -1253,6 +1281,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
     (
         "Driver",
         "Rust driver trait; NSHM exposes no driver registration",
+    ),
+    (
+        "SessionProfile",
+        "Rust-only profile enum parsed from ContractView.profile literals",
     ),
     (
         "Session",
@@ -1712,7 +1744,9 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::McpTransport>();
     let _ = TypeId::of::<agents_hub::ModelCatalog>();
     let _ = TypeId::of::<agents_hub::ModelInfo>();
+    let _ = TypeId::of::<agents_hub::ModelSelection>();
     let _ = TypeId::of::<agents_hub::OneShotTask>();
+    let _ = TypeId::of::<agents_hub::SessionProfile>();
     let _ = TypeId::of::<agents_hub::PermissionMode>();
     let _ = TypeId::of::<agents_hub::ProbeReport>();
     let _ = TypeId::of::<agents_hub::ProviderInfo>();
@@ -1776,6 +1810,14 @@ fn rust_names_exist() {
     let _ = agents_hub::AgentsHub::open_session;
     let _ = std::any::type_name::<agents_hub_nshm::ContractView>();
     let _ = std::any::type_name::<agents_hub_nshm::TurnRequestView>();
+    let _ = std::any::type_name::<agents_hub_nshm::ModelSelectionView>();
+    let _: fn(agents_hub_nshm::ModelSelectionView) -> agents_hub::ModelSelection =
+        agents_hub::ModelSelection::from;
+    let _: fn(agents_hub::ModelSelection) -> agents_hub_nshm::ModelSelectionView =
+        agents_hub_nshm::ModelSelectionView::from;
+    let _ = agents_hub::SessionProfile::parse;
+    let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_one_shot;
+    let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_model_selection;
     let _ = agents_hub_nshm::PermissionMode::DenyAll;
     let _ = agents_hub_nshm::PermissionMode::AllowAll;
     let _: fn(agents_hub_nshm::PermissionMode) -> agents_hub::PermissionMode =
@@ -2008,16 +2050,43 @@ fn rust_projection_sources_are_anchored() {
         }
     };
 
+    // ModelSelection -> ModelSelectionView
+    let _ = |selection: &agents_hub::ModelSelection| {
+        let _: &Option<String> = &selection.provider;
+        let _: &String = &selection.model_id;
+    };
+    let _ = |view: &agents_hub_nshm::ModelSelectionView| {
+        let _: &Option<String> = &view.provider;
+        let _: &String = &view.model_id;
+    };
+
+    // SessionProfile literals -> ContractView.profile and TurnRequestView.profile
+    let _ = |profile: agents_hub::SessionProfile| match profile {
+        agents_hub::SessionProfile::Agentic => "agentic",
+        agents_hub::SessionProfile::PureReasoning => "pure_reasoning",
+        agents_hub::SessionProfile::OneShot => "one_shot",
+    };
+    assert_eq!(agents_hub::SessionProfile::Agentic.as_str(), "agentic");
+    assert_eq!(
+        agents_hub::SessionProfile::PureReasoning.as_str(),
+        "pure_reasoning"
+    );
+    assert_eq!(agents_hub::SessionProfile::OneShot.as_str(), "one_shot");
+
     // NSHM input views -> their generated declarations
     let _ = |view: &agents_hub_nshm::ContractView| {
         let _: &String = &view.profile;
         let _: &Option<agents_hub_nshm::PermissionMode> = &view.permission_mode;
+        let _: &Option<String> = &view.cwd;
+        let _: &Option<u64> = &view.timeout_ms;
+        let _: &Option<agents_hub_nshm::ModelSelectionView> = &view.model;
     };
     let _ = |view: &agents_hub_nshm::TurnRequestView| {
         let _: &String = &view.profile;
         let _: &Option<agents_hub_nshm::DestinationView> = &view.consent;
         let _: &String = &view.prompt;
         let _: &Option<serde_json::Value> = &view.output_schema;
+        let _: &Option<u64> = &view.deadline_ms;
     };
     let _ = |view: &agents_hub_nshm::OpenOptions| {
         let _: &Option<String> = &view.cwd;
@@ -2059,7 +2128,13 @@ fn refusal_and_adaptation_literals_match_core() {
     let declarations = SetDescription::of(&agents_hub_nshm::registry())
         .expect("agents-hub registry")
         .declarations;
-    for literal in ["detection_only", "model_server", "no_headless_transport"] {
+    for literal in [
+        "detection_only",
+        "model_server",
+        "no_headless_transport",
+        "partial",
+        "js_permission_callbacks_unsupported",
+    ] {
         assert!(
             !declarations.contains(literal),
             "removed adaptation literal {literal} remains in declarations"
@@ -2082,6 +2157,47 @@ fn refusal_and_adaptation_literals_match_core() {
         }
         .into();
         assert_eq!(view.reason, reason.as_str());
+    }
+}
+
+const NSHM_ONLY_PROFILES: &[&str] = &["latency"];
+
+#[test]
+fn session_profile_literals_match_nshm_contract() {
+    let session_source = include_str!("../src/session.rs");
+    for profile in [
+        agents_hub::SessionProfile::Agentic,
+        agents_hub::SessionProfile::PureReasoning,
+        agents_hub::SessionProfile::OneShot,
+    ] {
+        let literal = format!("\"{}\"", profile.as_str());
+        assert!(
+            session_source.contains(&literal),
+            "NSHM session source lacks profile literal {literal}"
+        );
+    }
+    let lib_source = include_str!("../src/lib.rs");
+    for literal in NSHM_ONLY_PROFILES {
+        let quoted = format!("\"{literal}\"");
+        assert!(
+            lib_source.contains(&quoted),
+            "NSHM source lacks NSHM-only profile literal {quoted}"
+        );
+        assert!(
+            !session_source.contains(&quoted)
+                || session_source.contains(&format!(
+                    "#[cfg(feature = \"fixture\")]\n            {quoted}"
+                )),
+            "fixture-only profile {quoted} must stay behind the fixture feature"
+        );
+    }
+    #[cfg(feature = "codex")]
+    {
+        use agents_hub::Driver as _;
+        let driver = agents_hub::CodexDriver;
+        assert!(driver.supports_one_shot());
+        assert!(driver.supports_model_selection());
+        assert_eq!(agents_hub::SessionProfile::OneShot.as_str(), "one_shot");
     }
 }
 

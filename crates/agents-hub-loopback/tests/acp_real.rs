@@ -382,7 +382,7 @@ async fn open_session(
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: home.root.clone(),
+                ..SessionOptions::new(home.root.clone())
             },
         ),
     )

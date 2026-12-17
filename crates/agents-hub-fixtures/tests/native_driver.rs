@@ -7,14 +7,14 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use agents_hub::CodexDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::Supervisor;
 use agents_hub::{
-    Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelInfo, PermissionMode,
-    ProviderInfo, Refusal, Refused, RuntimeRegistry, Session, SessionOptions, StopReason,
-    Transport, TurnFrame, TurnRequest, readonly_reason,
+    AcpDriver, AgentsHub, Capabilities, CatalogSource, ClaudeDriver, CodexDriver, Driver, DriverId,
+    DshDriver, FrameSink, ModelInfo, ModelSelection, OmpRpcDriver, OneShotTask, PermissionMode,
+    PiRpcDriver, ProviderInfo, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, readonly_reason,
 };
 use tempfile::TempDir;
 
@@ -98,17 +98,25 @@ impl Fixture {
         runtime: &agents_hub::RuntimeHandle,
         mode: Option<PermissionMode>,
     ) -> Box<dyn Session> {
-        CodexDriver
-            .open(
-                runtime,
-                registry,
-                SessionOptions {
-                    permission_mode: mode.unwrap_or(PermissionMode::DenyAll),
-                    cwd: self.home.clone(),
-                },
-            )
-            .await
-            .expect("open native session")
+        self.open_with(
+            registry,
+            runtime,
+            SessionOptions {
+                permission_mode: mode.unwrap_or(PermissionMode::DenyAll),
+                ..SessionOptions::new(self.home.clone())
+            },
+        )
+        .await
+        .expect("open native session")
+    }
+
+    async fn open_with(
+        &self,
+        registry: &RuntimeRegistry,
+        runtime: &agents_hub::RuntimeHandle,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        CodexDriver.open(runtime, registry, options).await
     }
 }
 
@@ -243,7 +251,7 @@ async fn open_handshake(fixture: &Fixture) -> Result<Box<dyn Session>, Refused> 
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: fixture.home.clone(),
+                ..SessionOptions::new(fixture.home.clone())
             },
         )
         .await
@@ -644,7 +652,7 @@ async fn probe_and_session_capabilities_are_honest() {
             destination_attestation: false,
             permission_policy: true,
             mcp_injection: false,
-            resume: true,
+            resume: false,
         }
     );
     assert_eq!(report.negotiated, CodexDriver.declared());
@@ -1075,6 +1083,173 @@ async fn one_hundred_cancel_reclaim_cycles_leave_no_group_members() {
             .len(),
         100
     );
+}
+
+#[tokio::test]
+async fn codex_model_selection_is_echoed() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    for provider in [Some("requested-provider".to_owned()), None] {
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions {
+                    model: Some(ModelSelection {
+                        provider,
+                        model_id: "requested-model".to_owned(),
+                    }),
+                    ..SessionOptions::new(fixture.home.clone())
+                },
+            )
+            .await
+            .expect("model selection echoed");
+        session.close().await.expect("close");
+    }
+}
+
+#[tokio::test]
+async fn codex_model_mismatch_is_capability_unproven() {
+    let _lock = lock_env();
+    for plan in ["model-mismatch", "provider-mismatch"] {
+        let fixture = Fixture::new(plan);
+        let _env = FixtureEnv::set(&fixture, plan);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let error = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions {
+                    model: Some(ModelSelection {
+                        provider: Some("requested-provider".to_owned()),
+                        model_id: "requested-model".to_owned(),
+                    }),
+                    ..SessionOptions::new(fixture.home.clone())
+                },
+            )
+            .await
+            .err()
+            .expect("mismatched model echo must refuse");
+        assert_eq!(error.code, Refusal::CapabilityUnproven, "plan {plan}");
+        assert_no_group_members(fixture_pid(&fixture)).await;
+    }
+}
+
+#[tokio::test]
+async fn codex_one_shot_forwards_output_schema() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::OneShot),
+        )
+        .await
+        .expect("open one-shot session");
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {"answer": {"type": "string"}},
+        "required": ["answer"]
+    });
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::OneShot(OneShotTask {
+                prompt: "structured".to_owned(),
+                output_schema: schema.clone(),
+                deadline: Duration::from_secs(5),
+            }),
+            &recorder,
+        )
+        .await
+        .expect("one-shot turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let params = fs::read_to_string(fixture.home.join("requests.turn-start"))
+        .expect("turn/start params witness");
+    let params: serde_json::Value = serde_json::from_str(&params).expect("params json");
+    assert_eq!(params["outputSchema"], schema);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn one_shot_is_unsupported_on_non_codex_drivers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cwd = tempfile::tempdir().expect("cwd");
+    let runtime_file = cwd.path().join("runtime");
+    fs::write(&runtime_file, b"#!/bin/sh\n").expect("runtime file");
+    fs::set_permissions(&runtime_file, fs::Permissions::from_mode(0o755)).expect("runtime mode");
+    let drivers: Vec<(Arc<dyn Driver>, Transport, DriverId)> = vec![
+        (
+            Arc::new(AcpDriver::new()),
+            Transport::Acp { args: Vec::new() },
+            DriverId::Acp,
+        ),
+        (
+            Arc::new(ClaudeDriver),
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Claude,
+                args: Vec::new(),
+            },
+            DriverId::Claude,
+        ),
+        (
+            Arc::new(DshDriver::default()),
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Dsh,
+                args: Vec::new(),
+            },
+            DriverId::Dsh,
+        ),
+        (
+            Arc::new(OmpRpcDriver::new()),
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            DriverId::OmpRpc,
+        ),
+        (
+            Arc::new(PiRpcDriver::default()),
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            DriverId::PiRpc,
+        ),
+    ];
+    for (driver, transport, id) in drivers {
+        assert_eq!(driver.id(), id);
+        assert!(!driver.supports_one_shot(), "{id:?}");
+        assert!(!driver.supports_model_selection(), "{id:?}");
+        let hub = AgentsHub::with_drivers(vec![driver], cwd.path());
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "fixture".to_owned(),
+            transport.clone(),
+            &runtime_file,
+            Vec::new(),
+        )
+        .expect("verified fixture runtime");
+        let handle = hub.registry().issue(verified);
+        hub.register_runtime(&handle, transport);
+        let error = hub
+            .open_session(
+                &handle,
+                SessionOptions::new(cwd.path()).with_profile(SessionProfile::OneShot),
+            )
+            .await
+            .err()
+            .expect("one-shot must refuse on non-codex drivers");
+        assert_eq!(error.code, Refusal::Unsupported, "{id:?}");
+    }
 }
 
 #[tokio::test]

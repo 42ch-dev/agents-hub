@@ -19,12 +19,12 @@ use agents_hub::supervise::{
     AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode,
 };
-use agents_hub::{PermissionMode, Refusal, SessionOptions, Transport};
 #[cfg(feature = "tier2")]
 use agents_hub::{
     Destination, FrameSink, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry, Session,
     StopReason, TurnFrame, TurnRequest,
 };
+use agents_hub::{PermissionMode, Refusal, SessionOptions, Transport};
 #[cfg(feature = "tier2")]
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -402,7 +402,7 @@ async fn run_tier1_with_env(
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd,
+                ..SessionOptions::new(cwd)
             },
         )
         .await
@@ -1752,7 +1752,7 @@ async fn run_positive_phase(
             registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: cwd.to_path_buf(),
+                ..SessionOptions::new(cwd.to_path_buf())
             },
         ),
     )
@@ -1931,7 +1931,7 @@ async fn run_cancel_phase(
             registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: cwd.to_path_buf(),
+                ..SessionOptions::new(cwd.to_path_buf())
             },
         ),
     )

@@ -448,7 +448,7 @@ async fn run_case(
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: cwd.clone(),
+                ..SessionOptions::new(cwd.clone())
             },
         )
         .await
@@ -550,7 +550,7 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: cwd.clone(),
+                ..SessionOptions::new(cwd.clone())
             },
         )
         .await

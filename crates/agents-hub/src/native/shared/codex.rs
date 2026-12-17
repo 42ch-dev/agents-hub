@@ -12,8 +12,8 @@ use crate::supervise::{
 #[cfg(feature = "codex")]
 use crate::{
     Attestation, Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelCatalog, ModelInfo,
-    OneShotTask, PermissionMode, ProbeReport, ProviderInfo, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
+    ModelSelection, OneShotTask, PermissionMode, ProbeReport, ProviderInfo, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
     TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
@@ -67,8 +67,16 @@ impl Driver for CodexDriver {
             destination_attestation: false,
             permission_policy: true,
             mcp_injection: false,
-            resume: true,
+            resume: false,
         }
+    }
+
+    fn supports_one_shot(&self) -> bool {
+        true
+    }
+
+    fn supports_model_selection(&self) -> bool {
+        true
     }
 
     async fn probe(
@@ -82,6 +90,7 @@ impl Driver for CodexDriver {
             registry,
             &std::env::temp_dir(),
             PermissionMode::DenyAll,
+            None,
         )
         .await?;
         let proof = connected.reclaim(ReclaimReason::Shutdown).await;
@@ -108,8 +117,14 @@ impl Driver for CodexDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        let connected =
-            spawn_connected(runtime, registry, &options.cwd, options.permission_mode).await?;
+        let connected = spawn_connected(
+            runtime,
+            registry,
+            &options.cwd,
+            options.permission_mode,
+            options.model.as_ref(),
+        )
+        .await?;
         Ok(Box::new(CodexSession {
             client: AsyncMutex::new(connected.client),
             thread_id: connected.thread_id,
@@ -204,6 +219,7 @@ pub(crate) async fn spawn_connected(
     registry: &RuntimeRegistry,
     cwd: &Path,
     mode: PermissionMode,
+    model: Option<&ModelSelection>,
 ) -> Result<Connected, Refused> {
     let reclaim_file = fixture_reclaim_file(None);
     let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None).await?;
@@ -241,6 +257,8 @@ pub(crate) async fn spawn_connected(
             client.thread_start(&ThreadStartParams {
                 cwd: Some(cwd.to_string_lossy().into_owned()),
                 approval_policy: Some(codex_codes::AskForApproval::OnRequest),
+                model: model.map(|selection| selection.model_id.clone()),
+                model_provider: model.and_then(|selection| selection.provider.clone()),
                 ..Default::default()
             }),
         )
@@ -253,6 +271,15 @@ pub(crate) async fn spawn_connected(
                 message: "Codex thread/start returned an empty thread id".to_owned(),
                 source: None,
             });
+        }
+        if let Some(selection) = model {
+            let provider_matches = selection
+                .provider
+                .as_deref()
+                .map_or(true, |provider| thread.model_provider == provider);
+            if thread.model != selection.model_id || !provider_matches {
+                return Err(Refusal::CapabilityUnproven.into());
+            }
         }
 
         Ok::<_, Refused>(thread.thread.id)
@@ -539,6 +566,14 @@ impl Driver for CodexCatalogDriver {
 
     fn declared(&self) -> Capabilities {
         CodexDriver.declared()
+    }
+
+    fn supports_one_shot(&self) -> bool {
+        CodexDriver.supports_one_shot()
+    }
+
+    fn supports_model_selection(&self) -> bool {
+        CodexDriver.supports_model_selection()
     }
 
     async fn probe(

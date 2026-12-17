@@ -4,12 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::{
-    Destination, FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession, TurnFrame,
-    TurnRequest,
+    Destination, FrameSink, OneShotTask, PureReasoning, Refusal, Refused, Session as DriverSession,
+    TurnFrame, TurnRequest,
 };
-use nsh_core::element::{Callback, Instance, JsError, class};
 #[cfg(feature = "fixture")]
 use nsh_core::element::JsObject;
+use nsh_core::element::{Callback, Instance, JsError, class};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
@@ -19,6 +19,9 @@ use crate::latency;
 #[cfg(feature = "fixture")]
 use crate::latency::LatencyTurnView;
 use crate::views::{ReclaimProofView, TurnOutcomeView, TurnRequestView, refusal_to_js_error};
+
+const MAX_DURATION_MS: u64 = 3_600_000;
+
 struct CancelState {
     handle: tokio::task::JoinHandle<Result<(), Refused>>,
 }
@@ -37,6 +40,7 @@ async fn take_finished_cancel(slot: &mut Option<CancelState>) -> Option<Result<(
 #[class]
 pub struct Session {
     pub(crate) session: Arc<dyn DriverSession>,
+    profile: String,
     cancel: Arc<AsyncMutex<Option<CancelState>>>,
     late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
     #[cfg(feature = "fixture")]
@@ -55,9 +59,10 @@ pub struct RpcWriteView {
 }
 
 impl Session {
-    pub(crate) fn new(session: Box<dyn DriverSession>) -> Self {
+    pub(crate) fn new(session: Box<dyn DriverSession>, profile: String) -> Self {
         Self {
             session: Arc::from(session),
+            profile,
             cancel: Arc::new(AsyncMutex::new(None)),
             late_cancel_error: Arc::new(AsyncMutex::new(None)),
             #[cfg(feature = "fixture")]
@@ -71,21 +76,41 @@ impl Session {
     /// Returns a deterministic refusal or an invalid request error.
     pub(crate) async fn prepare_turn(
         session: &Arc<dyn DriverSession>,
+        profile: &str,
         request: TurnRequestView,
     ) -> Result<TurnRequest, JsError> {
+        if request.profile != profile {
+            return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
+        }
+        let invalid = || refusal_to_js_error(Refused::from(Refusal::InvalidInput));
         let request = match request.profile.as_str() {
             #[cfg(feature = "fixture")]
-            "latency" if request.consent.is_none() && request.output_schema.is_none() => {
+            "latency" => {
+                if request.consent.is_some()
+                    || request.output_schema.is_some()
+                    || request.deadline_ms.is_some()
+                {
+                    return Err(invalid());
+                }
                 TurnRequest::Agentic {
                     prompt: request.prompt,
                 }
             }
-            "agentic" if request.consent.is_none() && request.output_schema.is_none() => {
+            "agentic" => {
+                if request.consent.is_some()
+                    || request.output_schema.is_some()
+                    || request.deadline_ms.is_some()
+                {
+                    return Err(invalid());
+                }
                 TurnRequest::Agentic {
                     prompt: request.prompt,
                 }
             }
             "pure_reasoning" => {
+                if request.deadline_ms.is_some() {
+                    return Err(invalid());
+                }
                 let consent = request
                     .consent
                     .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::ConsentMissing)))?;
@@ -103,7 +128,22 @@ impl Session {
                     .map_err(refusal_to_js_error)?,
                 )
             }
-            _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
+            "one_shot" => {
+                if request.consent.is_some() {
+                    return Err(invalid());
+                }
+                let output_schema = request.output_schema.ok_or_else(invalid)?;
+                let deadline_ms = request.deadline_ms.ok_or_else(invalid)?;
+                if !(1..=MAX_DURATION_MS).contains(&deadline_ms) {
+                    return Err(invalid());
+                }
+                TurnRequest::OneShot(OneShotTask {
+                    prompt: request.prompt,
+                    output_schema,
+                    deadline: Duration::from_millis(deadline_ms),
+                })
+            }
+            _ => return Err(invalid()),
         };
         if let TurnRequest::PureReasoning(pure) = &request {
             let capabilities = session.capabilities();
@@ -134,8 +174,8 @@ impl Session {
         if this.is_disposed() {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
-        let session = this.with(|value| value.session.clone());
-        let request = Self::prepare_turn(&session, request).await?;
+        let (session, profile) = this.with(|value| (value.session.clone(), value.profile.clone()));
+        let request = Self::prepare_turn(&session, &profile, request).await?;
         let (sender, mut receiver) = mpsc::unbounded_channel();
         #[cfg(feature = "fixture")]
         let sink = JsFrameSink {

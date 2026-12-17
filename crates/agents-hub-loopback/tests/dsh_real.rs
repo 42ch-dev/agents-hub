@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agents_hub::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
+use agents_hub::{DshApi, DshDriver, DshModelConfig};
 use agents_hub::{
     FrameSink, PermissionMode, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
     SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
-use agents_hub::{DshApi, DshDriver, DshModelConfig};
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
 };
@@ -258,7 +258,7 @@ async fn runtime_open(
             &runtime.registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: dir.clone(),
+                ..SessionOptions::new(dir.clone())
             },
         )
         .await

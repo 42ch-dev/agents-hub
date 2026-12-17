@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
 use crate::handles::{RuntimeHandle, RuntimeRegistry};
@@ -10,9 +11,12 @@ use crate::manifest::Manifest;
 use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{
-    Capabilities, Driver, ModelCatalog, PermissionMode, ProbeReport, Session, SessionOptions,
-    Transport,
+    AgenticSession, Attestation, Capabilities, Driver, DriverId, FrameSink, ModelCatalog,
+    OneShotTask, PermissionMode, ProbeReport, PureReasoning, Session, SessionHandle,
+    SessionOptions, SessionProfile, Transport, TurnOutcome, TurnRequest,
 };
+
+const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);
 
 /// One hub over a runtime registry, a verified-handle transport map and an ordered driver set.
 #[derive(Clone)]
@@ -207,7 +211,8 @@ impl AgentsHub {
     /// Opens a driver session for a registered runtime.
     ///
     /// # Errors
-    /// Returns `UNSUPPORTED` when `AllowAll` needs a driver that routes permission requests,
+    /// Returns `INVALID_INPUT` for misplaced options or a bad working directory,
+    /// `UNSUPPORTED` for an unsupported profile, mode or override,
     /// `UNKNOWN_RUNTIME` for an unregistered token, or the driver's deterministic refusal.
     pub async fn open_session(
         &self,
@@ -216,11 +221,133 @@ impl AgentsHub {
     ) -> Result<Box<dyn Session>, Refused> {
         let transport = self.runtime_transport(runtime.as_str())?;
         let driver = self.driver(&transport)?;
-        if options.permission_mode == PermissionMode::AllowAll && !driver.declared().permission_policy
+        if options.profile != SessionProfile::Agentic
+            && (options.permission_mode != PermissionMode::DenyAll || options.model.is_some())
         {
+            return Err(Refusal::InvalidInput.into());
+        }
+        if options
+            .timeout
+            .is_some_and(|timeout| timeout.is_zero() || timeout > MAX_TURN_TIMEOUT)
+        {
+            return Err(Refusal::InvalidInput.into());
+        }
+        let cwd = std::fs::canonicalize(&options.cwd)
+            .map_err(|_| Refused::from(Refusal::InvalidInput))?;
+        if !cwd.is_dir() {
+            return Err(Refusal::InvalidInput.into());
+        }
+        let declared = driver.declared();
+        match options.profile {
+            SessionProfile::Agentic => {
+                if driver.id() == DriverId::OmpRpc
+                    || !declared.covers(AgenticSession::required_capabilities())
+                {
+                    return Err(Refusal::Unsupported.into());
+                }
+                if options.permission_mode == PermissionMode::AllowAll
+                    && !declared.permission_policy
+                {
+                    return Err(Refusal::Unsupported.into());
+                }
+            }
+            SessionProfile::PureReasoning => {
+                if !declared.covers(PureReasoning::required_capabilities()) {
+                    return Err(Refusal::Unsupported.into());
+                }
+            }
+            SessionProfile::OneShot => {
+                if !declared.covers(OneShotTask::required_capabilities())
+                    || !driver.supports_one_shot()
+                {
+                    return Err(Refusal::Unsupported.into());
+                }
+            }
+        }
+        if options.model.is_some() && !driver.supports_model_selection() {
             return Err(Refusal::Unsupported.into());
         }
-        driver.open(runtime, &self.registry, options).await
+        let timeout = options.timeout;
+        let mut options = options;
+        options.cwd = cwd;
+        let session = driver.open(runtime, &self.registry, options).await?;
+        Ok(Box::new(BoundedSession {
+            inner: session,
+            timeout,
+        }))
+    }
+}
+
+struct BoundedSession {
+    inner: Box<dyn Session>,
+    timeout: Option<Duration>,
+}
+
+#[async_trait::async_trait]
+impl Session for BoundedSession {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.inner.as_any()
+    }
+
+    fn id(&self) -> SessionHandle {
+        self.inner.id()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        self.inner.attest().await
+    }
+
+    async fn turn(
+        &self,
+        request: TurnRequest,
+        sink: &dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        let bound = match (self.timeout, &request) {
+            (Some(timeout), TurnRequest::OneShot(task)) => Some(timeout.min(task.deadline)),
+            (Some(timeout), _) => Some(timeout),
+            (None, TurnRequest::OneShot(task)) => Some(task.deadline),
+            (None, _) => None,
+        };
+        let Some(bound) = bound else {
+            return self.inner.turn(request, sink).await;
+        };
+        let turn = self.inner.turn(request, sink);
+        tokio::pin!(turn);
+        let deadline = tokio::time::sleep(bound);
+        tokio::pin!(deadline);
+        tokio::select! {
+            result = &mut turn => result,
+            () = &mut deadline => {
+                let cancel = self.inner.cancel();
+                tokio::pin!(cancel);
+                let mut turn_done = false;
+                let mut cancel_done = false;
+                while !cancel_done {
+                    tokio::select! {
+                        result = &mut cancel, if !cancel_done => {
+                            cancel_done = true;
+                            let _ = result;
+                        }
+                        _ = &mut turn, if !turn_done => {
+                            turn_done = true;
+                        }
+                    }
+                }
+                Err(Refusal::Timeout.into())
+            }
+        }
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        self.inner.cancel().await
+    }
+
+    async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+        self.inner.close().await
     }
 }
 

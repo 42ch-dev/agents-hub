@@ -1275,7 +1275,7 @@ impl Session for DshSession {
         }
         let prompt = match request {
             TurnRequest::Agentic { prompt } => prompt,
-            TurnRequest::OneShot(task) => task.prompt,
+            TurnRequest::OneShot(_) => return Err(Refusal::Unsupported.into()),
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
         let mut client = self.client.lock().await;

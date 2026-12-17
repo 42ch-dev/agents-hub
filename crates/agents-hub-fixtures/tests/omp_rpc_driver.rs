@@ -15,9 +15,9 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, CatalogSource, Destination, Driver, DriverId, FrameSink, ModelInfo, PermissionMode,
-    ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
+    Capabilities, CatalogSource, Destination, Driver, DriverId, FrameSink, ModelInfo,
+    PermissionMode, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use serde_json::{Value, json};
@@ -152,7 +152,7 @@ impl Fixture {
                 registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: dir.clone(),
+                    ..SessionOptions::new(dir.clone())
                 },
             )
             .await
@@ -1237,7 +1237,7 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: caller.clone(),
+                ..SessionOptions::new(caller.clone())
             },
         )
         .await
@@ -1248,7 +1248,7 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: caller.clone(),
+                ..SessionOptions::new(caller.clone())
             },
         )
         .await
@@ -1336,7 +1336,7 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: failing.clone(),
+                ..SessionOptions::new(failing.clone())
             },
         )
         .await

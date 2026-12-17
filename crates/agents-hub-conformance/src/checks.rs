@@ -273,7 +273,7 @@ async fn open_fixture(
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: temp.path().to_path_buf(),
+                ..SessionOptions::new(temp.path().to_path_buf())
             },
         )
         .await
@@ -294,7 +294,7 @@ async fn open_scenario(
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: temp.path().to_path_buf(),
+                ..SessionOptions::new(temp.path().to_path_buf())
             },
         )
         .await

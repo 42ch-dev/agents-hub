@@ -122,7 +122,7 @@ impl Fixture {
                 registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: dir.clone(),
+                    ..SessionOptions::new(dir.clone())
                 },
             )
             .await
@@ -480,7 +480,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
         Refusal::Unsupported
     );
     // The refusal did not disturb the supervised session.
-    let outcome = session
+    let one_shot = session
         .turn(
             TurnRequest::OneShot(agents_hub::OneShotTask {
                 prompt: "still alive".to_owned(),
@@ -490,7 +490,17 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             &recorder,
         )
         .await
-        .expect("one-shot turn");
+        .expect_err("one-shot is unsupported on claude");
+    assert_eq!(one_shot.code, Refusal::Unsupported);
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "still alive".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("agentic turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     session.close().await.expect("close");
 
@@ -502,7 +512,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
                 &registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: fixture.home.clone(),
+                    ..SessionOptions::new(fixture.home.clone())
                 },
             )
             .await
@@ -523,7 +533,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
                 &registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: fixture.home.clone(),
+                    ..SessionOptions::new(fixture.home.clone())
                 },
             )
             .await

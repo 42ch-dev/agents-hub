@@ -228,7 +228,7 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
                 let handshake_started = Instant::now();
                 let options = SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: cwd.path().to_path_buf(),
+                    ..SessionOptions::new(cwd.path().to_path_buf())
                 };
                 match driver.open_session(&runtime, &registry, options).await {
                     Ok(session) => {

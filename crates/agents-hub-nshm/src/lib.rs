@@ -2,13 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+#[cfg(any(feature = "fixture", test))]
+use std::sync::Arc;
+use std::sync::Mutex;
 #[cfg(feature = "fixture")]
 use std::sync::atomic::AtomicU64;
 #[cfg(any(feature = "fixture", test))]
 use std::sync::atomic::Ordering;
-#[cfg(any(feature = "fixture", test))]
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -18,16 +18,14 @@ use agents_hub::discovery::{Discovered, ProbeEnv};
 use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
+use agents_hub::{Capabilities, Refusal, Refused, SessionOptions, Transport};
 #[cfg(feature = "fixture")]
-use agents_hub::{
-    CatalogSource, Destination, ModelCatalog, ModelInfo, ProviderInfo, StopReason,
-};
+use agents_hub::{CatalogSource, Destination, ModelCatalog, ModelInfo, ProviderInfo, StopReason};
 #[cfg(any(feature = "fixture", test))]
 use agents_hub::{
     Driver, DriverId, FrameSink, ProbeReport, RuntimeRegistry, Session as DriverSession,
     SessionHandle, TurnFrame, TurnOutcome, TurnRequest,
 };
-use agents_hub::{Capabilities, PureReasoning, Refusal, Refused, SessionOptions, Transport};
 #[cfg(any(feature = "fixture", test))]
 use async_trait::async_trait;
 use nsh_core::element::{Instance, JsError, Registry, class, native_module};
@@ -47,19 +45,19 @@ mod session;
 mod views;
 #[cfg(test)]
 use events::EventMapper;
+pub use events::{FrameView, StatusMessage};
 #[cfg(test)]
 use session::FrameBudget;
 #[cfg(test)]
 use session::JsFrameSink;
-pub use events::{FrameView, StatusMessage};
-pub use session::Session;
 #[cfg(feature = "fixture")]
 pub use session::RpcWriteView;
+pub use session::Session;
 pub use views::{
     AdaptationView, CapabilityView, ContractView, DestinationView, DiscoveryView, ModelCatalogView,
-    ModelView, OpenOptions, PermissionMode, ProbeView, ProviderView, ReclaimProofView, RefusalCode,
-    RefusalProbe, RefusalView, RuntimeView, SpellingView, StopView, TurnOutcomeView,
-    TurnRequestView, parse_refusal, parse_runtime, refusal_to_js_error,
+    ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView, ProviderView,
+    ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView, SpellingView, StopView,
+    TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -201,13 +199,7 @@ impl AgentsHub {
                 .get(&entry.id)
                 .cloned()
                 .unwrap_or(Discovered::NotInstalled);
-            let adaptation = agents_hub::classify(
-                &entry.id,
-                &entry.transport,
-                &discovered,
-                &hub,
-                &|capabilities| capabilities,
-            );
+            let adaptation = agents_hub::classify(&entry.id, &entry.transport, &discovered, &hub);
             view.adaptations.push(adaptation.into());
         }
         #[cfg(feature = "fixture")]
@@ -238,7 +230,6 @@ impl AgentsHub {
                 &transport,
                 &Discovered::Verified(handle),
                 &hub,
-                &|capabilities| capabilities,
             );
             view.adaptations.push(adaptation.into());
             if let Some(verified) = fixture_process::optional_fixture(&executable) {
@@ -255,7 +246,6 @@ impl AgentsHub {
                     &transport,
                     &Discovered::Verified(handle),
                     &hub,
-                    &|capabilities| capabilities,
                 );
                 view.adaptations.push(adaptation.into());
             }
@@ -350,7 +340,7 @@ impl AgentsHub {
     ///
     /// # Errors
     /// Returns `UNSUPPORTED` for uncovered capabilities or unmanaged allow-all modes,
-    /// and `INVALID_INPUT` for unsupported profiles or misplaced modes.
+    /// and `INVALID_INPUT` for unsupported profiles or misplaced options.
     pub async fn open_session(
         this: Instance<Self>,
         runtime: RuntimeView,
@@ -359,46 +349,52 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
-        let (hub, cwd) = this.with(|value| (value.hub.clone(), value.hub.cwd().to_path_buf()));
+        let (hub, hub_cwd) = this.with(|value| (value.hub.clone(), value.hub.cwd().to_path_buf()));
         let runtime = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let transport = hub
-            .runtime_transport(runtime.as_str())
-            .map_err(refusal_to_js_error)?;
-        let driver = hub.driver(&transport).map_err(refusal_to_js_error)?;
-        let required = match contract.profile.as_str() {
-            "pure_reasoning" => PureReasoning::required_capabilities(),
-            "agentic" => agents_hub::AgenticSession::required_capabilities(),
-            #[cfg(feature = "fixture")]
-            "latency" => Capabilities {
-                streaming: true,
-                cancel: true,
-                ..Capabilities::default()
-            },
-            _ => return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput))),
+        let invalid = || refusal_to_js_error(Refused::from(Refusal::InvalidInput));
+        #[cfg(feature = "fixture")]
+        let is_latency = contract.profile == "latency";
+        #[cfg(not(feature = "fixture"))]
+        let is_latency = false;
+        let profile = if is_latency {
+            agents_hub::SessionProfile::Agentic
+        } else {
+            contract
+                .profile
+                .parse::<agents_hub::SessionProfile>()
+                .map_err(|_| invalid())?
         };
-        if contract.permission_mode.is_some() && contract.profile != "agentic" {
-            return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
+        if contract.profile != "agentic"
+            && (contract.permission_mode.is_some() || contract.model.is_some())
+        {
+            return Err(invalid());
         }
-        let declared = driver.declared();
-        if !declared.covers(required) {
-            return Err(refusal_to_js_error(Refused::from(Refusal::Unsupported)));
-        }
+        let timeout = match contract.timeout_ms {
+            Some(ms) if (1..=3_600_000).contains(&ms) => Some(Duration::from_millis(ms)),
+            Some(_) => return Err(invalid()),
+            None => None,
+        };
+        let cwd = contract.cwd.map_or_else(|| hub_cwd, PathBuf::from);
         let permission_mode = contract
             .permission_mode
             .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
+        let model = contract.model.map(Into::into);
         let session = hub
             .open_session(
                 &runtime,
                 SessionOptions {
+                    profile,
                     permission_mode,
                     cwd,
+                    timeout,
+                    model,
                 },
             )
             .await
             .map_err(refusal_to_js_error)?;
-        Ok(Session::new(session))
+        Ok(Session::new(session, contract.profile))
     }
 
     /// Synchronously records the JavaScript acknowledgement clock reading.
@@ -946,6 +942,9 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+    #[cfg(feature = "fixture")]
+    static FIXTURE_PLAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     struct StubSession {
         state: Arc<CancelState>,
     }
@@ -1038,7 +1037,10 @@ mod tests {
     }
 
     fn test_session(state: Arc<CancelState>) -> Instance<Session> {
-        Instance::new(Session::new(Box::new(StubSession { state })))
+        Instance::new(Session::new(
+            Box::new(StubSession { state }),
+            "agentic".to_owned(),
+        ))
     }
 
     #[tokio::test]
@@ -1525,6 +1527,8 @@ mod tests {
             permission_policy: true,
             last_mode: Mutex::new(None),
             closes: AtomicUsize::new(0),
+            hang: AtomicBool::new(false),
+            cancelled: AtomicUsize::new(0),
         });
         let mut drivers: Vec<Arc<dyn Driver>> = Vec::new();
         let mut seen: Vec<Transport> = Vec::new();
@@ -1562,14 +1566,11 @@ mod tests {
         discovered: &Discovered,
         hub: &agents_hub::AgentsHub,
     ) -> AdaptationView {
-        agents_hub::classify(entry_id, transport, discovered, hub, &|capabilities| {
-            capabilities
-        })
-        .into()
+        agents_hub::classify(entry_id, transport, discovered, hub).into()
     }
 
     #[test]
-    fn adaptation_precedence_covers_six_rows() {
+    fn adaptation_precedence_covers_five_rows() {
         let manifest = Discovery::builtin_manifest().expect("builtin manifest");
         let entry = |id: &str| {
             manifest
@@ -1600,6 +1601,8 @@ mod tests {
                 "detection_only",
                 "model_server",
                 "no_headless_transport",
+                "partial",
+                "js_permission_callbacks_unsupported",
             ] {
                 assert_ne!(view.status, removed, "removed status leaked for {id}");
                 assert_ne!(view.reason, removed, "removed reason leaked for {id}");
@@ -1664,26 +1667,6 @@ mod tests {
                 ("ready", "none"),
             );
         }
-        // Row 6: drivers that route no permission request stay partial.
-        let unmanaged = agents_hub::AgentsHub::with_drivers(
-            vec![Arc::new(BoundaryDriver {
-                transport: entry("claude").transport.clone(),
-                state: Arc::new(BoundaryState {
-                    opened: AtomicUsize::new(0),
-                    permission_policy: false,
-                    last_mode: Mutex::new(None),
-                    closes: AtomicUsize::new(0),
-                }),
-            })],
-            std::env::temp_dir(),
-        );
-        check(
-            "claude",
-            &entry("claude").transport,
-            &verified(),
-            &unmanaged,
-            ("partial", "js_permission_callbacks_unsupported"),
-        );
     }
 
     #[test]
@@ -2079,6 +2062,8 @@ mod tests {
         permission_policy: bool,
         last_mode: Mutex<Option<agents_hub::PermissionMode>>,
         closes: AtomicUsize,
+        hang: AtomicBool,
+        cancelled: AtomicUsize,
     }
 
     struct BoundaryDriver {
@@ -2153,9 +2138,14 @@ mod tests {
             _request: TurnRequest,
             _sink: &dyn FrameSink,
         ) -> Result<TurnOutcome, Refused> {
-            Err(Refusal::Unsupported.into())
+            if self.state.hang.load(Ordering::SeqCst) {
+                std::future::pending::<Result<TurnOutcome, Refused>>().await
+            } else {
+                Err(Refusal::Unsupported.into())
+            }
         }
         async fn cancel(&self) -> Result<(), Refused> {
+            self.state.cancelled.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
         async fn close(&self) -> Result<ReclaimProof, Refused> {
@@ -2181,6 +2171,8 @@ mod tests {
             permission_policy,
             last_mode: Mutex::new(None),
             closes: AtomicUsize::new(0),
+            hang: AtomicBool::new(false),
+            cancelled: AtomicUsize::new(0),
         });
         let transport = Transport::Rpc {
             protocol: protocol.to_owned(),
@@ -2221,8 +2213,7 @@ mod tests {
     #[tokio::test]
     async fn static_mode_session_opens_for_unmanaged_drivers() {
         let hub = AgentsHub::open(None).await.expect("hub");
-        let (runtime, state, _dir) =
-            register_boundary_driver(&hub, "static-mode-unmanaged", false);
+        let (runtime, state, _dir) = register_boundary_driver(&hub, "static-mode-unmanaged", false);
         let instance = Instance::new(hub);
         let capabilities =
             AgentsHub::capabilities(instance.clone(), runtime.clone()).expect("capabilities");
@@ -2237,6 +2228,9 @@ mod tests {
             ContractView {
                 profile: "agentic".to_owned(),
                 permission_mode: None,
+                cwd: None,
+                timeout_ms: None,
+                model: None,
             },
         )
         .await
@@ -2255,6 +2249,9 @@ mod tests {
             ContractView {
                 profile: "agentic".to_owned(),
                 permission_mode: Some(PermissionMode::AllowAll),
+                cwd: None,
+                timeout_ms: None,
+                model: None,
             },
         )
         .await
@@ -2281,6 +2278,9 @@ mod tests {
             ContractView {
                 profile: "agentic".to_owned(),
                 permission_mode: Some(PermissionMode::AllowAll),
+                cwd: None,
+                timeout_ms: None,
+                model: None,
             },
         )
         .await
@@ -2297,6 +2297,9 @@ mod tests {
             ContractView {
                 profile: "pure_reasoning".to_owned(),
                 permission_mode: Some(PermissionMode::DenyAll),
+                cwd: None,
+                timeout_ms: None,
+                model: None,
             },
         )
         .await
@@ -2310,6 +2313,7 @@ mod tests {
     #[cfg(feature = "fixture")]
     #[tokio::test]
     async fn fixture_permission_plan_is_decided_by_static_mode() {
+        let _fixture_guard = FIXTURE_PLAN_LOCK.lock().await;
         struct NullSink;
 
         impl FrameSink for NullSink {
@@ -2357,6 +2361,9 @@ mod tests {
             ContractView {
                 profile: "agentic".to_owned(),
                 permission_mode: Some(PermissionMode::AllowAll),
+                cwd: None,
+                timeout_ms: None,
+                model: None,
             },
         )
         .await
@@ -2381,6 +2388,9 @@ mod tests {
             ContractView {
                 profile: "agentic".to_owned(),
                 permission_mode: None,
+                cwd: None,
+                timeout_ms: None,
+                model: None,
             },
         )
         .await
@@ -2403,6 +2413,7 @@ mod tests {
     #[cfg(feature = "fixture")]
     #[tokio::test]
     async fn list_models_maps_fixture_catalog_plans_and_refusals() {
+        let _fixture_guard = FIXTURE_PLAN_LOCK.lock().await;
         let hub = AgentsHub::open(None).await.expect("hub");
         let transport = Transport::Rpc {
             protocol: "agents-hub-fixture".to_owned(),
@@ -2495,6 +2506,219 @@ mod tests {
         .expect_err("unknown runtime");
         assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
         assert_eq!(error.message(), "unknown runtime handle");
+    }
+
+    async fn open_boundary_agentic(
+        protocol: &str,
+    ) -> (
+        Instance<Session>,
+        Arc<dyn DriverSession>,
+        Arc<BoundaryState>,
+        tempfile::TempDir,
+    ) {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, state, dir) = register_boundary_driver(&hub, protocol, true);
+        let instance = Instance::new(hub);
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView {
+                profile: "agentic".to_owned(),
+                permission_mode: None,
+                cwd: None,
+                timeout_ms: None,
+                model: None,
+            },
+        )
+        .await
+        .expect("open agentic session");
+        let driver = session.session.clone();
+        (Instance::new(session), driver, state, dir)
+    }
+
+    #[tokio::test]
+    async fn one_shot_requires_schema_and_deadline() {
+        let (_session, driver, _state, _dir) = open_boundary_agentic("prepare-one-shot").await;
+        let request = |output_schema, deadline_ms| TurnRequestView {
+            profile: "one_shot".to_owned(),
+            consent: None,
+            prompt: r#"{"task":true}"#.to_owned(),
+            output_schema,
+            deadline_ms,
+        };
+        for (schema, deadline) in [
+            (None, Some(1_000)),
+            (Some(json!({"type": "object"})), None),
+            (Some(json!({"type": "object"})), Some(0)),
+            (Some(json!({"type": "object"})), Some(3_600_001)),
+        ] {
+            let error = Session::prepare_turn(&driver, "one_shot", request(schema, deadline))
+                .await
+                .expect_err("one-shot input must be validated");
+            assert_eq!(error.code(), Some("INVALID_INPUT"));
+        }
+        let prepared = Session::prepare_turn(
+            &driver,
+            "one_shot",
+            request(Some(json!({"type": "object"})), Some(1_500)),
+        )
+        .await
+        .expect("valid one-shot request");
+        assert_eq!(
+            prepared,
+            TurnRequest::OneShot(agents_hub::OneShotTask {
+                prompt: r#"{"task":true}"#.to_owned(),
+                output_schema: json!({"type": "object"}),
+                deadline: Duration::from_millis(1_500),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_profile_must_match_session_profile() {
+        let (_session, driver, _state, _dir) = open_boundary_agentic("profile-mismatch").await;
+        let error = Session::prepare_turn(
+            &driver,
+            "agentic",
+            TurnRequestView {
+                profile: "pure_reasoning".to_owned(),
+                consent: None,
+                prompt: "{}".to_owned(),
+                output_schema: None,
+                deadline_ms: None,
+            },
+        )
+        .await
+        .expect_err("mismatched profile must be refused");
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        let error = Session::prepare_turn(
+            &driver,
+            "pure_reasoning",
+            TurnRequestView {
+                profile: "agentic".to_owned(),
+                consent: None,
+                prompt: "hello".to_owned(),
+                output_schema: None,
+                deadline_ms: None,
+            },
+        )
+        .await
+        .expect_err("mismatched profile must be refused");
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+    }
+
+    #[tokio::test]
+    async fn permission_mode_on_pure_reasoning_is_invalid_input() {
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, state, _dir) = register_boundary_driver(&hub, "profile-placement", true);
+        let instance = Instance::new(hub);
+        let error = match AgentsHub::open_session(
+            instance.clone(),
+            runtime.clone(),
+            ContractView {
+                profile: "pure_reasoning".to_owned(),
+                permission_mode: Some(PermissionMode::AllowAll),
+                cwd: None,
+                timeout_ms: None,
+                model: None,
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("mode on pure reasoning must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        let error = match AgentsHub::open_session(
+            instance.clone(),
+            runtime.clone(),
+            ContractView {
+                profile: "pure_reasoning".to_owned(),
+                permission_mode: None,
+                cwd: None,
+                timeout_ms: None,
+                model: Some(ModelSelectionView {
+                    provider: Some("provider".to_owned()),
+                    model_id: "model".to_owned(),
+                }),
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("model on pure reasoning must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        let error = match AgentsHub::open_session(
+            instance,
+            runtime,
+            ContractView {
+                profile: "bogus".to_owned(),
+                permission_mode: None,
+                cwd: None,
+                timeout_ms: None,
+                model: None,
+            },
+        )
+        .await
+        {
+            Ok(_) => panic!("unknown profile must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        assert_eq!(state.opened.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn timeout_bounds_the_turn() {
+        struct NullSink;
+
+        impl FrameSink for NullSink {
+            fn push(&self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let hub = AgentsHub::open(None).await.expect("hub");
+        let (runtime, state, _dir) = register_boundary_driver(&hub, "timeout-bound", true);
+        state.hang.store(true, Ordering::SeqCst);
+        let instance = Instance::new(hub);
+        let session = AgentsHub::open_session(
+            instance,
+            runtime,
+            ContractView {
+                profile: "agentic".to_owned(),
+                permission_mode: None,
+                cwd: None,
+                timeout_ms: Some(20),
+                model: None,
+            },
+        )
+        .await
+        .expect("bounded session");
+        let driver = session.session.clone();
+        let request = Session::prepare_turn(
+            &driver,
+            "agentic",
+            TurnRequestView {
+                profile: "agentic".to_owned(),
+                consent: None,
+                prompt: "hang".to_owned(),
+                output_schema: None,
+                deadline_ms: None,
+            },
+        )
+        .await
+        .expect("agentic request");
+        let started = Instant::now();
+        let error = driver
+            .turn(request, &NullSink)
+            .await
+            .expect_err("bounded turn must time out");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(state.cancelled.load(Ordering::SeqCst), 1);
+        Session::close(Instance::new(session)).await.expect("close");
     }
 }
 
@@ -2595,6 +2819,9 @@ done
             ContractView {
                 profile: "pure_reasoning".to_owned(),
                 permission_mode: None,
+                cwd: None,
+                timeout_ms: None,
+                model: None,
             },
         )
         .await
@@ -2610,6 +2837,7 @@ done
             consent,
             prompt: r#"{"hello":"world"}"#.to_owned(),
             output_schema: Some(serde_json::json!({"type": "object"})),
+            deadline_ms: None,
         }
     }
 
@@ -2628,9 +2856,13 @@ done
         let prompt_log = temp.path().join("prompts.log");
         let (session, driver_session) =
             open_omp_session(temp.path(), &prompt_log, "[]", MODEL, MODEL).await;
-        let request = Session::prepare_turn(&driver_session, turn_request(Some(consent())))
-            .await
-            .expect("prepare consented first turn");
+        let request = Session::prepare_turn(
+            &driver_session,
+            "pure_reasoning",
+            turn_request(Some(consent())),
+        )
+        .await
+        .expect("prepare consented first turn");
         let sink = RecordingSink::default();
         let outcome = driver_session.turn(request, &sink).await.expect("turn");
         assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -2674,9 +2906,13 @@ done
                 list_model,
             )
             .await;
-            let request = Session::prepare_turn(&driver_session, turn_request(Some(consent())))
-                .await
-                .unwrap_or_else(|error| panic!("{name}: prepare failed: {error:?}"));
+            let request = Session::prepare_turn(
+                &driver_session,
+                "pure_reasoning",
+                turn_request(Some(consent())),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{name}: prepare failed: {error:?}"));
             let sink = RecordingSink::default();
             let error = driver_session
                 .turn(request, &sink)
@@ -2700,7 +2936,7 @@ done
         let prompt_log = temp.path().join("prompts.log");
         let (session, driver_session) =
             open_omp_session(temp.path(), &prompt_log, "[]", MODEL, MODEL).await;
-        let error = Session::prepare_turn(&driver_session, turn_request(None))
+        let error = Session::prepare_turn(&driver_session, "pure_reasoning", turn_request(None))
             .await
             .expect_err("missing consent");
         assert_eq!(error.code(), Some("CONSENT_MISSING"));

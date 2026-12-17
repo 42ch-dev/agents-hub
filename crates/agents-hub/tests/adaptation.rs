@@ -45,7 +45,7 @@ impl Driver for StubDriver {
 }
 
 #[test]
-fn classify_precedence_covers_six_rows() {
+fn classify_precedence_covers_five_rows() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
     let entry = |id: &str| {
         manifest
@@ -64,18 +64,12 @@ fn classify_precedence_covers_six_rows() {
         std::env::temp_dir(),
     );
     let empty = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
-    let identity = |capabilities: Capabilities| capabilities;
-    let permit = |mut capabilities: Capabilities| {
-        capabilities.permission_policy = true;
-        capabilities
-    };
     let verified = || Discovered::Verified(RuntimeHandle::mint());
     let leak = "/tmp/host-home --profile sdk --mode rpc";
     let check = |hub: &AgentsHub,
                  discovered: &Discovered,
-                 correction: &dyn Fn(Capabilities) -> Capabilities,
                  expected: (AdaptationStatus, AdaptationReason)| {
-        let adaptation = classify("opencode", &transport, discovered, hub, correction);
+        let adaptation = classify("opencode", &transport, discovered, hub);
         assert_eq!(
             adaptation,
             Adaptation {
@@ -91,7 +85,6 @@ fn classify_precedence_covers_six_rows() {
     check(
         &empty,
         &Discovered::ProbeFailed(leak.to_owned()),
-        &identity,
         (
             AdaptationStatus::ProbeFailed,
             AdaptationReason::DiscoveryProbeFailed,
@@ -101,7 +94,6 @@ fn classify_precedence_covers_six_rows() {
     check(
         &empty,
         &Discovered::UntrustedFile(leak.to_owned()),
-        &identity,
         (
             AdaptationStatus::ProbeFailed,
             AdaptationReason::UntrustedFile,
@@ -112,7 +104,6 @@ fn classify_precedence_covers_six_rows() {
         check(
             &empty,
             &discovered,
-            &identity,
             (
                 AdaptationStatus::Unadapted,
                 AdaptationReason::DriverNotRegistered,
@@ -123,38 +114,23 @@ fn classify_precedence_covers_six_rows() {
     check(
         &registered,
         &Discovered::NotInstalled,
-        &identity,
         (AdaptationStatus::Unadapted, AdaptationReason::NotInstalled),
     );
-    // Row 5: corrected permission-policy capability is ready.
+    // Row 5: a registered driver with an installed runtime is ready.
     check(
         &registered,
         &verified(),
-        &permit,
         (AdaptationStatus::Ready, AdaptationReason::None),
-    );
-    // Row 6: otherwise permission callbacks stay unsupported.
-    check(
-        &registered,
-        &verified(),
-        &identity,
-        (
-            AdaptationStatus::Partial,
-            AdaptationReason::JsPermissionCallbacksUnsupported,
-        ),
     );
 }
 
 #[test]
-fn adaptation_literals_match_as_str_and_removed_literals_are_absent() {
+fn partial_is_not_a_status() {
     let statuses: Vec<&str> = AdaptationStatus::ALL
         .iter()
         .map(AdaptationStatus::as_str)
         .collect();
-    assert_eq!(
-        statuses,
-        ["ready", "partial", "unadapted", "probe_failed"]
-    );
+    assert_eq!(statuses, ["ready", "unadapted", "probe_failed"]);
     for status in AdaptationStatus::ALL {
         let json = serde_json::to_value(status).expect("serialize status");
         assert_eq!(json, serde_json::Value::String(status.as_str().to_owned()));
@@ -176,7 +152,6 @@ fn adaptation_literals_match_as_str_and_removed_literals_are_absent() {
             "driver_not_registered",
             "untrusted_file",
             "discovery_probe_failed",
-            "js_permission_callbacks_unsupported",
         ]
     );
     for reason in AdaptationReason::ALL {
@@ -188,10 +163,23 @@ fn adaptation_literals_match_as_str_and_removed_literals_are_absent() {
         );
     }
 
-    for removed in ["detection_only", "model_server", "no_headless_transport"] {
+    for removed in [
+        "detection_only",
+        "model_server",
+        "no_headless_transport",
+        "partial",
+        "js_permission_callbacks_unsupported",
+    ] {
         assert!(!statuses.contains(&removed), "removed status {removed}");
         assert!(!reasons.contains(&removed), "removed reason {removed}");
     }
+    assert!(serde_json::from_value::<AdaptationStatus>(serde_json::json!("partial")).is_err());
+    assert!(
+        serde_json::from_value::<AdaptationReason>(serde_json::json!(
+            "js_permission_callbacks_unsupported"
+        ))
+        .is_err()
+    );
 }
 
 #[test]

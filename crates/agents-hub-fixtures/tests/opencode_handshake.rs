@@ -124,7 +124,7 @@ impl Harness {
     fn options(&self) -> SessionOptions {
         SessionOptions {
             permission_mode: PermissionMode::DenyAll,
-            cwd: self.cwd.clone(),
+            ..SessionOptions::new(self.cwd.clone())
         }
     }
 }
@@ -935,7 +935,7 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
             &target.registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: std::env::temp_dir(),
+                ..SessionOptions::new(std::env::temp_dir())
             },
         )
         .await;

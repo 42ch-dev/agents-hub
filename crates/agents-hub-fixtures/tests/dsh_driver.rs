@@ -112,7 +112,7 @@ impl Fixture {
                 registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: dir.clone(),
+                    ..SessionOptions::new(dir.clone())
                 },
             )
             .await
@@ -134,7 +134,7 @@ impl Fixture {
                 registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: dir.clone(),
+                    ..SessionOptions::new(dir.clone())
                 },
             )
             .await
@@ -490,7 +490,7 @@ async fn carrier_refusals_never_write_prompt_and_preserve_reclaim_proof() {
                 &registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: dir.clone(),
+                    ..SessionOptions::new(dir.clone())
                 },
             )
             .await
@@ -542,7 +542,7 @@ async fn protocol_and_failure_paths_reclaim_without_orphans() {
                 &registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: dir.clone(),
+                    ..SessionOptions::new(dir.clone())
                 },
             )
             .await
@@ -589,7 +589,7 @@ async fn cancel_while_waiting_reclaims_tree_and_can_cancel_stream() {
                 &registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: dir.clone(),
+                    ..SessionOptions::new(dir.clone())
                 },
             )
             .await
@@ -638,7 +638,7 @@ async fn stalled_read_can_be_cancelled_and_reclaims_tree() {
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: dir.clone(),
+                ..SessionOptions::new(dir.clone())
             },
         )
         .await
@@ -679,7 +679,7 @@ async fn late_carrier_observation_and_later_turns_still_admit_timely_proofs() {
                 &registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: dir.clone(),
+                    ..SessionOptions::new(dir.clone())
                 },
             )
             .await
@@ -718,7 +718,7 @@ async fn late_first_poll_without_proofs_does_not_wait_a_fresh_admission_bound() 
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: dir.clone(),
+                ..SessionOptions::new(dir.clone())
             },
         )
         .await
@@ -761,7 +761,7 @@ async fn non_reading_peer_bounds_write_and_reclaims_tree() {
         &registry,
         SessionOptions {
             permission_mode: PermissionMode::DenyAll,
-            cwd: dir.clone(),
+            ..SessionOptions::new(dir.clone())
         },
     )
     .await
@@ -809,7 +809,7 @@ async fn stalled_write_can_be_cancelled_and_reclaims_tree() {
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: dir.clone(),
+                ..SessionOptions::new(dir.clone())
             },
         )
         .await
@@ -855,7 +855,7 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: dir.clone(),
+                ..SessionOptions::new(dir.clone())
             },
         )
         .await
@@ -892,7 +892,7 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
                 &registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: dir.clone(),
+                    ..SessionOptions::new(dir.clone())
                 },
             )
             .await
@@ -938,7 +938,7 @@ async fn cancel_between_turns_is_invalid_input() {
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: dir.clone(),
+                ..SessionOptions::new(dir.clone())
             },
         )
         .await
@@ -1031,7 +1031,7 @@ async fn delayed_prior_turn_idle_cannot_complete_the_next_prompt() {
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: dir.clone(),
+                ..SessionOptions::new(dir.clone())
             },
         )
         .await
@@ -1215,7 +1215,7 @@ async fn pure_reasoning_and_missing_runtime_refuse_without_disturbing_session() 
             &registry,
             SessionOptions {
                 permission_mode: PermissionMode::DenyAll,
-                cwd: fixture.home.clone(),
+                ..SessionOptions::new(fixture.home.clone())
             },
         )
         .await

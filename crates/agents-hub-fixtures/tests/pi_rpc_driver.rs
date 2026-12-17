@@ -122,7 +122,7 @@ impl Fixture {
                 registry,
                 SessionOptions {
                     permission_mode: PermissionMode::DenyAll,
-                    cwd: dir,
+                    ..SessionOptions::new(dir)
                 },
             )
             .await
@@ -884,7 +884,7 @@ async fn live_probe_tool(tool: &str) -> String {
                     &registry,
                     SessionOptions {
                         permission_mode: PermissionMode::DenyAll,
-                        cwd: cwd.path().to_path_buf(),
+                        ..SessionOptions::new(cwd.path().to_path_buf())
                     },
                 )
                 .await

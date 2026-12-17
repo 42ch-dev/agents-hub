@@ -1,13 +1,15 @@
 //! Public contract tests for the kernel foundation types.
 
 use std::error::Error;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use agents_hub::{
     AgenticSession, Attestation, Capabilities, CatalogSource, Destination, DriverId, McpServer,
-    McpTransport, ModelCatalog, ModelInfo, OneShotTask, PermissionMode, ProviderInfo, PureReasoning,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, SessionBounds, SessionHandle,
-    SessionSeal, Transport, TurnFrame, TurnHandle, readonly_reason,
+    McpTransport, ModelCatalog, ModelInfo, ModelSelection, OneShotTask, PermissionMode,
+    ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
+    SessionBounds, SessionHandle, SessionOptions, SessionProfile, SessionSeal, Transport,
+    TurnFrame, TurnHandle, readonly_reason,
 };
 use serde_json::json;
 
@@ -843,4 +845,63 @@ fn one_shot_and_wire_contracts_keep_their_shapes() {
         .expect("codex recipe"),
         json!({"native_sdk": {"sdk": "codex", "args": []}})
     );
+}
+
+#[test]
+fn session_profile_parses_and_converts() {
+    for (profile, literal) in [
+        (SessionProfile::Agentic, "agentic"),
+        (SessionProfile::PureReasoning, "pure_reasoning"),
+        (SessionProfile::OneShot, "one_shot"),
+    ] {
+        assert_eq!(profile.as_str(), literal);
+        assert_eq!(<&'static str>::from(profile), literal);
+        assert_eq!(String::from(profile), literal);
+        assert_eq!(profile.to_string(), literal);
+        assert_eq!(SessionProfile::parse(literal).expect("parse"), profile);
+        assert_eq!(
+            literal.parse::<SessionProfile>().expect("from_str"),
+            profile
+        );
+    }
+    for bad in ["", "Agentic", "pure-reasoning", "latency"] {
+        assert_eq!(
+            SessionProfile::parse(bad)
+                .expect_err("unknown profile")
+                .code,
+            Refusal::InvalidInput
+        );
+        assert_eq!(
+            bad.parse::<SessionProfile>()
+                .expect_err("unknown profile")
+                .code,
+            Refusal::InvalidInput
+        );
+    }
+}
+
+#[test]
+fn session_options_v2_defaults_and_builder() {
+    let options = SessionOptions::new("/tmp/fixture");
+    assert_eq!(options.profile, SessionProfile::Agentic);
+    assert_eq!(options.permission_mode, PermissionMode::DenyAll);
+    assert_eq!(options.cwd, PathBuf::from("/tmp/fixture"));
+    assert_eq!(options.timeout, None);
+    assert_eq!(options.model, None);
+    let options = options.with_profile(SessionProfile::OneShot);
+    assert_eq!(options.profile, SessionProfile::OneShot);
+    let debug = format!("{options:?}");
+    assert!(debug.contains("profile: OneShot"));
+    assert!(debug.contains("timeout: None"));
+    assert!(debug.contains("model: None"));
+    let selection = ModelSelection {
+        provider: Some("provider".into()),
+        model_id: "model".into(),
+    };
+    let options = SessionOptions {
+        timeout: Some(Duration::from_millis(50)),
+        model: Some(selection.clone()),
+        ..SessionOptions::new("/tmp/other")
+    };
+    assert_eq!(options.model, Some(selection));
 }
