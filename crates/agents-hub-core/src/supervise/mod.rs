@@ -305,6 +305,10 @@ mod tests {
 
     use super::*;
 
+    fn comm_basename(comm: &str) -> &str {
+        comm.rsplit('/').next().unwrap_or(comm)
+    }
+
     async fn wait_for_child_comm(
         dir: &tempfile::TempDir,
         expected: &str,
@@ -319,8 +323,8 @@ mod tests {
                         .args(["-o", "comm=", "-p", &pid.to_string()])
                         .output();
                     if let Ok(output) = output {
-                        let comm = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-                        if comm == expected {
+                        let comm = String::from_utf8_lossy(&output.stdout);
+                        if comm_basename(comm.trim()) == comm_basename(expected) {
                             return Ok(());
                         }
                     }
@@ -398,7 +402,7 @@ mod tests {
     async fn already_reaped_leader_skips_group_signals_and_keeps_survivors() {
         let proof = reclaim_reaped_leader(
             "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 &\necho $! > child.pid\n: > ready\nexit 0\n",
-            Some("/bin/sleep"),
+            Some("sleep"),
         )
         .await;
 
@@ -406,7 +410,7 @@ mod tests {
         match &proof.tree_exit {
             TreeExit::Alive { survivors } => {
                 assert_eq!(survivors.len(), 1);
-                assert_eq!(survivors[0].comm, "/bin/sleep");
+                assert_eq!(comm_basename(&survivors[0].comm), "sleep");
             }
             other => panic!("survivor evidence was not retained: {other:?}"),
         }
