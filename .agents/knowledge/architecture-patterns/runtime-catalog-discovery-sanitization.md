@@ -26,7 +26,7 @@ Each harness reports its available Provider and Model catalog differently: Codex
 ## Guidance
 
 - Treat every runtime-reported field (`provider.id`, `model_id`, `api`, `base_url`) as untrusted input. Apply a strict allow policy at the adapter and repeat the filter when converting to opaque views:
-  - URLs: allow only `http`/`https` with a valid host; reject userinfo (`@`), query (`?`), fragment (`#`), non-http schemes (`file:`, etc.), backslashes, percent-encoding, traversal segments, and whitespace/control characters.
+  - URLs: allow only `http`/`https` with a valid host and valid port; path segments may use only `[A-Za-z0-9._~-]`; reject userinfo (`@`), query (`?`), fragment (`#`), non-http schemes (`file:`, etc.), backslashes, percent-encoding, traversal segments, whitespace/control characters, and any path segment matching the credential heuristics (key prefixes such as `sk-`/`ghp_`/`AKIA`/`eyJ`, credential words such as `secret`/`token`/`api_key`, and long unbroken alphanumeric runs).
   - Names/IDs: reject blank/whitespace/control/delimiter values, leading/trailing slashes, traversal, `://`, and credential-shaped values (recognizable key prefixes such as `sk-`/`sk-proj-`/`ghp_`/`AKIA`/`AIza`/`eyJ`, credential-word segments such as `api_key`/`secret`/`password`/`token`/`auth`, and long unbroken high-entropy alphanumeric strings).
   - Preserve ordinary safe values such as namespaced model IDs (`openai/gpt-5`) and versioned endpoints (`/v1`, `/api/v1`).
 - Use only headless protocol calls or structured driver data; never PTY/TUI/OSC scraping and never send a prompt or billing request to discover a catalog. When no stable headless interface exists, return honest `UNSUPPORTED`.
