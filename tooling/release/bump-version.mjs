@@ -5,6 +5,9 @@
  * `[workspace.dependencies]` path-dependency requirement in the root manifest, and
  * every inline `version = "..."` requirement on a path dependency between members.
  *
+ * Every `nsh.json` that depends on `agents-hub-nshm` and every `nsh.lock` that
+ * locks it carry the same version so `nsh check` accepts the workspace version.
+ *
  * Member manifests take their own version from `version.workspace = true`, but a
  * path dependency (`{ path = "crates/agents-hub", version = "0.1.0" }` in the
  * root manifest, or `{ path = "../agents-hub", version = "0.1.0" }` inline in a
@@ -20,7 +23,7 @@
  * @module tooling/release/bump-version
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -185,6 +188,114 @@ export function canonicalVersion(text) {
   return parsed.prerelease === null ? core : `${core}-${parsed.prerelease.join(".")}`;
 }
 
+const NSH_DEPENDENCY = "agents-hub-nshm";
+const NSH_SKIP_DIRS = new Set([".git", "target", ".nsh", "node_modules", ".mstar"]);
+
+/**
+ * Collect every `nsh.json` and `nsh.lock` under `root`, skipping build and VCS trees.
+ *
+ * @param {string} dir
+ * @param {{ kind: "nsh.json" | "nsh.lock"; path: string }[]} [found]
+ * @returns {{ kind: "nsh.json" | "nsh.lock"; path: string }[]}
+ */
+function listNshFiles(dir, found = []) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (!NSH_SKIP_DIRS.has(entry.name)) {
+        listNshFiles(join(dir, entry.name), found);
+      }
+    } else if (entry.isFile() && (entry.name === "nsh.json" || entry.name === "nsh.lock")) {
+      found.push({ kind: entry.name, path: join(dir, entry.name) });
+    }
+  }
+  return found;
+}
+
+/**
+ * Rewrite the `agents-hub-nshm` dependency version in an `nsh.json` document.
+ * Files without that dependency are left untouched.
+ *
+ * @param {string} contents
+ * @param {string} path
+ * @param {string} version
+ * @returns {string}
+ */
+export function replaceNshJsonVersion(contents, path, version) {
+  let data;
+  try {
+    data = JSON.parse(contents);
+  } catch (error) {
+    throw new Error(`${path}: invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const dependency = data?.dependencies?.[NSH_DEPENDENCY];
+  if (dependency === undefined) {
+    return contents;
+  }
+  if (typeof dependency !== "object" || dependency === null || Array.isArray(dependency)) {
+    throw new Error(`${path}: dependencies.${NSH_DEPENDENCY} must be an object`);
+  }
+  if (dependency.version === version) {
+    return contents;
+  }
+  dependency.version = version;
+  return `${JSON.stringify(data, null, 2)}\n`;
+}
+
+/**
+ * Rewrite every `agents-hub-nshm` package version in an `nsh.lock` document.
+ * Locks without that package are left untouched.
+ *
+ * @param {string} contents
+ * @param {string} path
+ * @param {string} version
+ * @returns {string}
+ */
+export function replaceNshLockVersion(contents, path, version) {
+  let data;
+  try {
+    data = JSON.parse(contents);
+  } catch (error) {
+    throw new Error(`${path}: invalid JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (data?.packages === undefined) {
+    return contents;
+  }
+  if (!Array.isArray(data.packages)) {
+    throw new Error(`${path}: packages must be an array`);
+  }
+  const packages = data.packages.filter((entry) => entry?.name === NSH_DEPENDENCY);
+  if (packages.length === 0 || packages.every((entry) => entry.version === version)) {
+    return contents;
+  }
+  for (const entry of packages) {
+    entry.version = version;
+  }
+  return `${JSON.stringify(data, null, 2)}\n`;
+}
+
+/**
+ * Compute the nsh.json/nsh.lock rewrites for a bump without writing them, so a
+ * malformed file refuses the bump before any file changes.
+ *
+ * @param {string} root
+ * @param {string} version
+ * @returns {{ path: string; contents: string }[]}
+ */
+function collectNshUpdates(root, version) {
+  const updates = [];
+  for (const { kind, path } of listNshFiles(root)) {
+    const original = readFileSync(path, "utf8");
+    const contents =
+      kind === "nsh.json"
+        ? replaceNshJsonVersion(original, path, version)
+        : replaceNshLockVersion(original, path, version);
+    if (contents !== original) {
+      updates.push({ path, contents });
+    }
+  }
+  return updates;
+}
+
 
 /**
  * @param {string} root
@@ -229,6 +340,7 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
     manifests,
     version,
   );
+  const nshUpdates = collectNshUpdates(root, version);
 
   for (const manifest of updatedManifests) {
     if (manifest.contents !== manifest.original) {
@@ -237,6 +349,9 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
   }
   writeFileSync(cargoPath, updatedCargo, "utf8");
   writeFileSync(lockPath, lock, "utf8");
+  for (const update of nshUpdates) {
+    writeFileSync(update.path, update.contents, "utf8");
+  }
   return { current, members, version };
 }
 

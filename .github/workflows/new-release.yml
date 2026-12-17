@@ -144,7 +144,9 @@ jobs:
 
           # After both steps: a first release whose version is already current
           # changes no Cargo file but always writes the CHANGELOG section.
-          git add Cargo.toml Cargo.lock crates/*/Cargo.toml CHANGELOG.md
+          git add Cargo.toml Cargo.lock crates/*/Cargo.toml CHANGELOG.md \
+            apps/*/nsh.json apps/*/nsh.lock examples/*/nsh.json examples/*/nsh.lock \
+            fixtures/*/nsh.json fixtures/*/nsh.lock
           if git diff --cached --quiet; then
             echo "::error::Version bump produced no changes."
             exit 1
