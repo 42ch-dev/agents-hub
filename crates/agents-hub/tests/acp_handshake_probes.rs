@@ -43,7 +43,6 @@ const TOOL_BUDGET: Duration = Duration::from_secs(20);
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     HandshakeReclaimed,
-    Detected,
     NotInstalled,
     UntrustedFile(String),
     ProbeFailed(String),
@@ -76,7 +75,6 @@ fn wire(tool: &str, outcome: &Outcome) -> &'static str {
     match outcome {
         Outcome::HandshakeReclaimed if tool == "prime-agent" => "HANDSHAKE_RECLAIMED_GROUP_ONLY",
         Outcome::HandshakeReclaimed => "HANDSHAKE_RECLAIMED",
-        Outcome::Detected => "DETECTED",
         Outcome::NotInstalled => "NOT_INSTALLED",
         Outcome::UntrustedFile(_) => "UNTRUSTED_FILE",
         Outcome::ProbeFailed(_) => "PROBE_FAILED",
@@ -225,12 +223,6 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
             "not-observed"
         };
         match verdict {
-            Some(Discovered::Detected) => {
-                println!(
-                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} result=DETECTED skipped=no_transport"
-                );
-                Outcome::Detected
-            }
             Some(Discovered::Verified(runtime)) => {
                 let driver = AcpDriver::new();
                 let handshake_started = Instant::now();
@@ -429,9 +421,9 @@ fn admitted_probe_recipes_match_manifest() {
             .unwrap_or_else(|| panic!("{tool} manifest entry missing"));
         assert_eq!(
             entry.transport,
-            Some(agents_hub::Transport::Acp {
+            agents_hub::Transport::Acp {
                 args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            }),
+            },
             "{tool} manifest transport drifted from probe recipe"
         );
     }

@@ -237,7 +237,7 @@ async fn run_tier1_with_env(
         selected.command.as_deref().unwrap_or(&selected.id),
         &env.home,
     );
-    let transport = selected.transport.clone().ok_or(Refusal::Unsupported)?;
+    let transport = selected.transport.clone();
     let driver = match &transport {
         Transport::Acp { .. } => active_acp().ok_or(Refusal::Unsupported)?,
         Transport::NativeSdk { sdk, .. } => match sdk {
@@ -323,16 +323,6 @@ async fn run_tier1_with_env(
                     vec!["discovery=probe_failed".to_owned()],
                 );
                 RealStatus::Unverified
-            }
-            Some(Discovered::Detected) => {
-                push(
-                    checks,
-                    "probe",
-                    RealStatus::Unsupported,
-                    Some("UNSUPPORTED"),
-                    vec!["transport=detection_only".to_owned()],
-                );
-                RealStatus::Unsupported
             }
             _ => {
                 push(
@@ -1023,11 +1013,6 @@ async fn run_tier2_child(
                 RealStatus::Unverified,
                 "PROBE_FAILED",
                 "discovery=probe_failed",
-            ),
-            Some(Discovered::Detected) => (
-                RealStatus::Unsupported,
-                "UNSUPPORTED",
-                "transport=detection_only",
             ),
             _ => (
                 RealStatus::Unverified,
@@ -2291,12 +2276,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_manifest_binary_is_not_a_pass() {
+    async fn removed_manifest_entry_is_not_a_pass() {
         let report = run(request("vela", ConformanceTier::Tier1)).await;
-        assert!(matches!(
-            report.status,
-            RealStatus::Unsupported | RealStatus::SkippedMissingBinary
-        ));
+        assert_eq!(report.status, RealStatus::Fail);
+        assert_eq!(report.checks[0].code.as_deref(), Some("INVALID_INPUT"));
     }
 
     #[tokio::test]

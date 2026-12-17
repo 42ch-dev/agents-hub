@@ -868,9 +868,6 @@ async fn live_probe_tool(tool: &str) -> String {
         Some(Discovered::NotInstalled) | None => {
             format!("discovery_ms={discovery_ms} NOT_INSTALLED skipped=not_installed")
         }
-        Some(Discovered::Detected) => {
-            format!("discovery_ms={discovery_ms} DETECTED skipped=no_transport")
-        }
         Some(Discovered::UntrustedFile(detail)) => {
             format!("discovery_ms={discovery_ms} UNTRUSTED_FILE detail={detail}")
         }

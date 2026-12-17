@@ -469,7 +469,6 @@ fn bounded_text(bytes: &[u8]) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum DiagnosisFailure {
     NotInstalled,
-    Detected,
     UntrustedFile,
     ProbeFailed,
 }
@@ -478,7 +477,6 @@ impl DiagnosisFailure {
     fn as_str(&self) -> &'static str {
         match self {
             Self::NotInstalled => "NOT_INSTALLED",
-            Self::Detected => "DETECTED",
             Self::UntrustedFile => "UNTRUSTED_FILE",
             Self::ProbeFailed => "PROBE_FAILED",
         }
@@ -519,7 +517,6 @@ async fn discover_diagnosis_target(
     match verdict {
         Some(Discovered::Verified(runtime)) => Ok(DiagnosisTarget { registry, runtime }),
         Some(Discovered::NotInstalled) | None => Err(DiagnosisFailure::NotInstalled),
-        Some(Discovered::Detected) => Err(DiagnosisFailure::Detected),
         Some(Discovered::UntrustedFile(_)) => Err(DiagnosisFailure::UntrustedFile),
         Some(Discovered::ProbeFailed(_)) => Err(DiagnosisFailure::ProbeFailed),
     }
