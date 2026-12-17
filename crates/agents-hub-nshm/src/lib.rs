@@ -65,7 +65,7 @@ impl Backend {
         let drivers = self.drivers.lock().expect("driver registry poisoned");
         drivers
             .iter()
-            .find(|(candidate, _)| candidate == transport)
+            .find(|(candidate, _)| same_transport(candidate, transport))
             .map(|(_, driver)| driver.clone())
             .ok_or(Refusal::Unsupported.into())
     }
@@ -102,6 +102,16 @@ impl Backend {
     }
 }
 
+/// Compares driver identity: the variant plus `sdk` / `protocol`; launch `args` are not identity.
+fn same_transport(a: &Transport, b: &Transport) -> bool {
+    match (a, b) {
+        (Transport::Acp { .. }, Transport::Acp { .. }) => true,
+        (Transport::NativeSdk { sdk: x, .. }, Transport::NativeSdk { sdk: y, .. }) => x == y,
+        (Transport::Rpc { protocol: x, .. }, Transport::Rpc { protocol: y, .. }) => x == y,
+        _ => false,
+    }
+}
+
 static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLock::new(|| {
     let backend = Backend::new();
     #[cfg(feature = "acp")]
@@ -114,6 +124,8 @@ static BACKEND: std::sync::LazyLock<Mutex<Option<Backend>>> = std::sync::LazyLoc
     backend.add_driver(Arc::new(agents_hub_native::DshDriver::default()));
     #[cfg(feature = "omp-rpc")]
     backend.add_driver(Arc::new(agents_hub_native::OmpRpcDriver::new()));
+    #[cfg(feature = "pi-rpc")]
+    backend.add_driver(Arc::new(agents_hub_native::PiRpcDriver::default()));
     #[cfg(feature = "fixture")]
     backend.add_driver(Arc::new(fixture::ScriptedDriver));
     Mutex::new(Some(backend))
@@ -2263,7 +2275,190 @@ mod tests {
         );
     }
 
-    #[cfg(not(any(feature = "claude", feature = "dsh", feature = "omp-rpc")))]
+    #[test]
+    fn same_transport_matches_variant_and_identity_ignoring_args() {
+        use agents_hub_core::Sdk;
+        let acp = Transport::Acp {
+            args: vec!["acp".to_owned()],
+        };
+        let native = Transport::NativeSdk {
+            sdk: Sdk::Dsh,
+            args: vec!["--profile".to_owned(), "sdk".to_owned()],
+        };
+        let rpc = Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: vec!["--mode".to_owned(), "rpc".to_owned()],
+        };
+
+        // 9-pair matrix: matching variants compare identity, cross-variant pairs never match.
+        assert!(same_transport(&acp, &acp));
+        assert!(!same_transport(&acp, &native));
+        assert!(!same_transport(&acp, &rpc));
+        assert!(!same_transport(&native, &acp));
+        assert!(same_transport(&native, &native));
+        assert!(!same_transport(&native, &rpc));
+        assert!(!same_transport(&rpc, &acp));
+        assert!(!same_transport(&rpc, &native));
+        assert!(same_transport(&rpc, &rpc));
+
+        // Launch args are not identity.
+        assert!(same_transport(
+            &acp,
+            &Transport::Acp { args: Vec::new() }
+        ));
+        assert!(same_transport(
+            &native,
+            &Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            }
+        ));
+        assert!(same_transport(
+            &rpc,
+            &Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            }
+        ));
+
+        // Identity fields still distinguish drivers within one variant.
+        assert!(!same_transport(
+            &native,
+            &Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: vec!["--profile".to_owned(), "sdk".to_owned()],
+            }
+        ));
+        assert!(!same_transport(
+            &rpc,
+            &Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: vec!["--mode".to_owned(), "rpc".to_owned()],
+            }
+        ));
+    }
+
+    #[cfg(feature = "acp")]
+    #[test]
+    fn every_acp_manifest_entry_resolves_to_acp_driver() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let acp_entries: Vec<_> = manifest
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry.transport, Some(Transport::Acp { .. })))
+            .collect();
+        assert!(!acp_entries.is_empty(), "manifest has no ACP entries");
+        let backend = backend().expect("backend");
+        let mut resolved = 0;
+        for entry in &acp_entries {
+            let transport = entry.transport.as_ref().expect("acp transport");
+            assert!(
+                matches!(transport, Transport::Acp { args } if !args.is_empty()),
+                "expected non-empty ACP args for {}",
+                entry.id
+            );
+            assert_eq!(
+                backend
+                    .driver(transport)
+                    .unwrap_or_else(|error| panic!("{} is unsupported: {error}", entry.id))
+                    .id(),
+                DriverId::Acp,
+                "entry {}",
+                entry.id
+            );
+            resolved += 1;
+        }
+        assert_eq!(resolved, acp_entries.len());
+    }
+
+    #[cfg(feature = "dsh")]
+    #[test]
+    fn dsh_manifest_transport_resolves_to_dsh_driver() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "dsh")
+            .expect("dsh manifest entry");
+        let transport = entry.transport.clone().expect("dsh transport");
+        assert_eq!(
+            transport,
+            Transport::NativeSdk {
+                sdk: agents_hub_core::Sdk::Dsh,
+                args: Vec::new(),
+            }
+        );
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend
+                .driver(&transport)
+                .expect("registered dsh driver")
+                .id(),
+            DriverId::Dsh
+        );
+    }
+
+    #[cfg(feature = "pi-rpc")]
+    #[test]
+    fn pi_manifest_transport_resolves_to_pi_rpc_driver() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "pi")
+            .expect("pi manifest entry");
+        let transport = entry.transport.clone().expect("pi transport");
+        assert_eq!(
+            transport,
+            agents_hub_core::Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: vec!["--mode".to_owned(), "rpc".to_owned(), "--no-session".to_owned()],
+            }
+        );
+        let backend = backend().expect("backend");
+        assert_eq!(
+            backend
+                .driver(&transport)
+                .expect("registered pi rpc driver")
+                .id(),
+            DriverId::PiRpc
+        );
+        assert_eq!(
+            backend
+                .driver(&Transport::Rpc {
+                    protocol: "pi-rpc".to_owned(),
+                    args: Vec::new(),
+                })
+                .expect("pi rpc driver with different args")
+                .id(),
+            DriverId::PiRpc
+        );
+    }
+
+    #[cfg(not(feature = "pi-rpc"))]
+    #[test]
+    fn pi_manifest_transport_is_unsupported_without_pi_rpc_feature() {
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "pi")
+            .expect("pi manifest entry");
+        let transport = entry.transport.clone().expect("pi transport");
+        let backend = backend().expect("backend");
+        let error = backend
+            .driver(&transport)
+            .err()
+            .expect("pi-rpc must be unsupported with the feature off");
+        assert_eq!(error.code, Refusal::Unsupported);
+    }
+
+    #[cfg(not(any(
+        feature = "claude",
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "pi-rpc"
+    )))]
     #[test]
     fn native_drivers_are_absent_without_their_features() {
         let backend = backend().expect("backend");
@@ -2278,6 +2473,10 @@ mod tests {
             },
             Transport::Rpc {
                 protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
                 args: Vec::new(),
             },
         ] {
