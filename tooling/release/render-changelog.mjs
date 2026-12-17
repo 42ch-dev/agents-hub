@@ -13,7 +13,7 @@
  * @module tooling/release/render-changelog
  */
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -321,7 +321,12 @@ function main(argv) {
 
   const root = repoRoot();
   const changelogPath = join(root, CHANGELOG);
-  const existing = existsSync(changelogPath) ? readFileSync(changelogPath, "utf8") : "";
+  let existing = "";
+  try {
+    existing = readFileSync(changelogPath, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
   // A declared copy source must exist: rendering without it would silently drop
   // the prepared notes the cut is supposed to carry.
   if (
