@@ -15,5 +15,7 @@ serde_json = "1"
 tokio = { workspace = true, features = ["net", "io-util", "macros"] }
 
 [dev-dependencies]
+agents-hub-core = { path = "../agents-hub-core" }
+agents-hub-native = { path = "../agents-hub-native", features = ["dsh", "fixture"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

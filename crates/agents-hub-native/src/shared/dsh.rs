@@ -3,15 +3,18 @@
 //! The SDK supplies protocol types and line framing only. The kernel owns the
 //! child, environment, deadlines, and process-group reclaim proof.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agents_hub_core::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ProcessTree, ReclaimRequest, Supervisor, TreeExit,
+    AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
+    ReclaimRequest, Supervisor, TreeExit,
 };
 use agents_hub_core::{
     Attestation, Capabilities, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
@@ -29,8 +32,8 @@ use tokio::process::{ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::pure::dsh;
 use crate::lifecycle::ensure_reclaimed;
+use crate::pure::dsh;
 
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
@@ -45,7 +48,11 @@ const SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
 const SERVER_IDENTITY: &str = "deepseek-harness-sdk-runtime";
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 
-#[cfg(all(unix, target_pointer_width = "64", any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(
+    unix,
+    target_pointer_width = "64",
+    any(target_os = "macos", target_os = "linux")
+))]
 pub fn monotonic_ns() -> i128 {
     #[repr(C)]
     struct Timespec {
@@ -72,7 +79,11 @@ pub fn monotonic_ns() -> i128 {
     }
 }
 
-#[cfg(not(all(unix, target_pointer_width = "64", any(target_os = "macos", target_os = "linux"))))]
+#[cfg(not(all(
+    unix,
+    target_pointer_width = "64",
+    any(target_os = "macos", target_os = "linux")
+)))]
 pub fn monotonic_ns() -> i128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -98,7 +109,9 @@ fn sdk_error(error: DshError) -> Refused {
         DshError::RuntimeNotFound(_) => Refusal::NotInstalled,
         DshError::Config(_) => Refusal::InvalidInput,
         DshError::SdkProtocol { .. } | DshError::Json(_) => Refusal::ProtocolError,
-        DshError::TransportClosed(_) | DshError::JsonRpc { .. } | DshError::Io(_) => Refusal::ProtocolError,
+        DshError::TransportClosed(_) | DshError::JsonRpc { .. } | DshError::Io(_) => {
+            Refusal::ProtocolError
+        }
     };
     Refused {
         code,
@@ -147,10 +160,180 @@ impl Default for Timeouts {
     }
 }
 
+/// Supported provider protocols for a loopback-only DSH profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DshApi {
+    OpenAiCompletions,
+    OpenAiResponses,
+    AnthropicMessages,
+}
+
+impl DshApi {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiCompletions => "openai-completions",
+            Self::OpenAiResponses => "openai-responses",
+            Self::AnthropicMessages => "anthropic-messages",
+        }
+    }
+}
+
+/// Explicit provider selection for a credential-free, loopback-only DSH profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DshModelConfig {
+    pub provider: String,
+    pub model: String,
+    pub api: DshApi,
+    pub base_url: String,
+}
+
+#[derive(Debug, Clone)]
+enum ModelConfig {
+    Official,
+    Loopback(Arc<DshModelConfig>),
+}
+
+fn validate_loopback_config(config: &DshModelConfig) -> Result<(), Refused> {
+    if config.provider.trim().is_empty() || config.model.trim().is_empty() {
+        return Err(refused(
+            Refusal::InvalidInput,
+            "DSH provider and model must be nonempty",
+        ));
+    }
+    if config.provider != config.provider.trim() || config.model != config.model.trim() {
+        return Err(refused(
+            Refusal::InvalidInput,
+            "DSH provider and model must not have surrounding whitespace",
+        ));
+    }
+    let invalid_url = || {
+        refused(
+            Refusal::InvalidInput,
+            "DSH base URL must be an absolute HTTP(S) loopback URL with an explicit port and no userinfo, query, fragment or unsupported path",
+        )
+    };
+    if config
+        .base_url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return Err(invalid_url());
+    }
+    let Some((scheme, rest)) = config.base_url.split_once("://") else {
+        return Err(invalid_url());
+    };
+    if !matches!(scheme, "http" | "https") {
+        return Err(invalid_url());
+    }
+    let (authority, path) = rest
+        .split_once('/')
+        .map_or((rest, ""), |(authority, path)| (authority, path));
+    if !matches!(path, "" | "v1") {
+        return Err(invalid_url());
+    }
+    let port_text = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            return Err(invalid_url());
+        };
+        if host != "::1" {
+            return Err(invalid_url());
+        }
+        let Some(port) = suffix.strip_prefix(':') else {
+            return Err(invalid_url());
+        };
+        port
+    } else {
+        let Some((host, port)) = authority.rsplit_once(':') else {
+            return Err(invalid_url());
+        };
+        if !host.eq_ignore_ascii_case("127.0.0.1") && !host.eq_ignore_ascii_case("localhost") {
+            return Err(invalid_url());
+        }
+        port
+    };
+    let Ok(port) = port_text.parse::<u16>() else {
+        return Err(invalid_url());
+    };
+    if port == 0 {
+        return Err(invalid_url());
+    }
+    Ok(())
+}
+
+fn write_loopback_profile(attempt_dir: &Path, config: &DshModelConfig) -> Result<(), Refused> {
+    let profile_dir = attempt_dir.join("profiles/sdk");
+    std::fs::create_dir_all(&profile_dir).map_err(|_| {
+        refused(
+            Refusal::InvalidInput,
+            "cannot create private DSH SDK profile directory",
+        )
+    })?;
+    let mut models = BTreeMap::new();
+    models.insert(
+        config.model.clone(),
+        json!({"contextWindow": 8192, "maxTokens": 256}),
+    );
+    let patch = json!([
+        {
+            "id": "llm",
+            "config": {
+                "allowLoopbackHttp": true,
+                "providers": {
+                    &config.provider: {
+                        "api": config.api.as_str(),
+                        "baseURL": &config.base_url,
+                        "models": models,
+                    }
+                }
+            }
+        },
+        {
+            "id": "agent-default-model",
+            "config": {"provider": &config.provider, "model": &config.model}
+        }
+    ]);
+    // JSON is a YAML subset, so user-controlled values remain quoted data.
+    let contents =
+        serde_json::to_vec_pretty(&patch).map_err(|error| sdk_error(DshError::Json(error)))?;
+    let path = profile_dir.join("cordis.patch.yml");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .map_err(|_| {
+            refused(
+                Refusal::InvalidInput,
+                "cannot create private DSH SDK profile",
+            )
+        })?;
+    file.write_all(&contents)
+        .and_then(|()| file.flush())
+        .map_err(|_| {
+            refused(
+                Refusal::InvalidInput,
+                "cannot write private DSH SDK profile",
+            )
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| {
+                refused(
+                    Refusal::InvalidInput,
+                    "cannot secure private DSH SDK profile",
+                )
+            })?;
+    }
+    Ok(())
+}
+
 /// Driver for the supervised DeepSeek Harness SDK protocol.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DshDriver {
     timeouts: Timeouts,
+    model_config: ModelConfig,
 }
 
 impl Default for DshDriver {
@@ -165,7 +348,22 @@ impl DshDriver {
     pub fn new() -> Self {
         Self {
             timeouts: Timeouts::default(),
+            model_config: ModelConfig::Official,
         }
+    }
+
+    /// Creates a driver with one validated credential-free loopback provider.
+    ///
+    /// # Errors
+    /// Returns [`Refusal::InvalidInput`] before any process is spawned when the
+    /// provider, model, API, or loopback base URL is invalid.
+    #[must_use]
+    pub fn with_model_config(config: DshModelConfig) -> Result<Self, Refused> {
+        validate_loopback_config(&config)?;
+        Ok(Self {
+            timeouts: Timeouts::default(),
+            model_config: ModelConfig::Loopback(Arc::new(config)),
+        })
     }
 
     /// Creates a fixture-configured driver with a shortened admission budget.
@@ -177,6 +375,7 @@ impl DshDriver {
                 admission: timeouts.admission,
                 request: timeouts.request,
             },
+            model_config: ModelConfig::Official,
         }
     }
 }
@@ -249,12 +448,21 @@ impl Client {
         }
     }
 
-    async fn write(&mut self, method: &str, params: Value, deadline: Instant) -> Result<JsonRpcId, Refused> {
+    async fn write(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<JsonRpcId, Refused> {
         self.next_id += 1;
-        let id = JsonRpcId::Number(i64::try_from(self.next_id).map_err(|_| protocol_error("request id overflow"))?);
+        let id = JsonRpcId::Number(
+            i64::try_from(self.next_id).map_err(|_| protocol_error("request id overflow"))?,
+        );
         tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
-            self.writer.write_frame(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})),
+            self.writer.write_frame(
+                &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+            ),
         )
         .await
         .map_err(|_| refused(Refusal::Timeout, "DSH write deadline elapsed"))?
@@ -296,11 +504,8 @@ impl Client {
             if remaining.is_zero() {
                 break;
             }
-            let Ok(incoming) = tokio::time::timeout(
-                remaining.min(DRAIN_IDLE),
-                self.incoming.recv(),
-            )
-            .await
+            let Ok(incoming) =
+                tokio::time::timeout(remaining.min(DRAIN_IDLE), self.incoming.recv()).await
             else {
                 break;
             };
@@ -378,14 +583,12 @@ impl Client {
         .await
     }
 
-    async fn initialize(&mut self, cwd: &Path) -> Result<InitializeResult, Refused> {
-        let params = InitializeParams {
-            cwd: cwd.to_string_lossy().into_owned(),
-            provider: "deepseek-official".to_owned(),
-            model: "deepseek-v4-flash".to_owned(),
-            reasoning_effort: None,
-            max_tokens: None,
-        };
+    async fn initialize(
+        &mut self,
+        cwd: &Path,
+        model_config: &ModelConfig,
+    ) -> Result<InitializeResult, Refused> {
+        let params = initialize_params(cwd, model_config);
         let value = self
             .request(
                 "initialize",
@@ -403,13 +606,20 @@ impl Client {
         Ok(result)
     }
 
-    async fn next_event(&mut self, deadline: Instant) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
+    async fn next_event(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
         loop {
             if let Some(notification) = self.notifications.pop_front() {
                 return Ok(Some(notification));
             }
-            let incoming = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), self.incoming.recv())
-                .await.map_err(|_| refused(Refusal::Timeout, "DSH terminal event deadline elapsed"))?;
+            let incoming = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                self.incoming.recv(),
+            )
+            .await
+            .map_err(|_| refused(Refusal::Timeout, "DSH terminal event deadline elapsed"))?;
             match incoming {
                 Some(Incoming::Frame(frame)) => {
                     if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -419,11 +629,17 @@ impl Client {
                         .map_err(|_| protocol_error("invalid JSON-RPC frame shape"))?
                     {
                         IncomingFrame::Notification(notification) => return Ok(Some(notification)),
-                        IncomingFrame::Response(response) if response.id == JsonRpcId::Number(self.next_id as i64) => {
+                        IncomingFrame::Response(response)
+                            if response.id == JsonRpcId::Number(self.next_id as i64) =>
+                        {
                             return Err(protocol_error("duplicate or late response"));
                         }
-                        IncomingFrame::Response(_) => return Err(protocol_error("unexpected DSH response id")),
-                        IncomingFrame::Request(_) => return Err(protocol_error("unexpected client request")),
+                        IncomingFrame::Response(_) => {
+                            return Err(protocol_error("unexpected DSH response id"));
+                        }
+                        IncomingFrame::Request(_) => {
+                            return Err(protocol_error("unexpected client request"));
+                        }
                     }
                 }
                 Some(Incoming::Closed) | None => return Ok(None),
@@ -442,9 +658,10 @@ impl Drop for Client {
 fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
     match response.outcome {
         deepseek_harness_sdk::JsonRpcResponseOutcome::Success { result } => Ok(result),
-        deepseek_harness_sdk::JsonRpcResponseOutcome::Error { error: _ } => {
-            Err(refused(Refusal::ProtocolError, "DSH protocol request failed"))
-        }
+        deepseek_harness_sdk::JsonRpcResponseOutcome::Error { error: _ } => Err(refused(
+            Refusal::ProtocolError,
+            "DSH protocol request failed",
+        )),
     }
 }
 
@@ -456,27 +673,64 @@ struct Connected {
     launch: Instant,
 }
 
+fn initialize_params(cwd: &Path, model_config: &ModelConfig) -> InitializeParams {
+    let (provider, model) = match model_config {
+        ModelConfig::Official => ("deepseek-official", "deepseek-v4-flash"),
+        ModelConfig::Loopback(config) => (config.provider.as_str(), config.model.as_str()),
+    };
+    InitializeParams {
+        cwd: cwd.to_string_lossy().into_owned(),
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        reasoning_effort: None,
+        max_tokens: None,
+    }
+}
+
 async fn spawn_connected(
     verified: &VerifiedRuntime,
     cwd: &Path,
     attempt_id: &str,
     timeouts: ClientTimeouts,
+    model_config: &ModelConfig,
 ) -> Result<Connected, Refused> {
     let attempt_dir = cwd.join(format!(".dsh-attempt-{attempt_id}"));
-    std::fs::create_dir_all(&attempt_dir).map_err(|_| refused(Refusal::InvalidInput, "cannot create DSH attempt directory"))?;
+    std::fs::create_dir_all(&attempt_dir)
+        .map_err(|_| refused(Refusal::InvalidInput, "cannot create DSH attempt directory"))?;
+    if let ModelConfig::Loopback(config) = model_config {
+        write_loopback_profile(&attempt_dir, config)?;
+    }
     let launch_ns = monotonic_ns();
     let launch = Instant::now();
     let spec = LaunchSpec {
         program: verified.canonical.clone(),
         args: vec![OsString::from("--profile"), OsString::from("sdk")],
         envs: [
-            ("DSH_ATTEMPT_DIR".to_owned(), attempt_dir.to_string_lossy().into_owned()),
+            (
+                "DSH_ATTEMPT_DIR".to_owned(),
+                attempt_dir.to_string_lossy().into_owned(),
+            ),
             ("DSH_ATTEMPT_ID".to_owned(), attempt_id.to_owned()),
             ("DSH_LAUNCH_MONO_NS".to_owned(), launch_ns.to_string()),
-            ("DSH_HOME".to_owned(), attempt_dir.to_string_lossy().into_owned()),
-            ("PATH".to_owned(), std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin")).to_string_lossy().into_owned()),
-            ("HOME".to_owned(), attempt_dir.to_string_lossy().into_owned()),
-            ("TMPDIR".to_owned(), std::env::temp_dir().to_string_lossy().into_owned()),
+            (
+                "DSH_HOME".to_owned(),
+                attempt_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "PATH".to_owned(),
+                std::env::var_os("PATH")
+                    .unwrap_or_else(|| OsString::from("/usr/bin:/bin"))
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (
+                "HOME".to_owned(),
+                attempt_dir.to_string_lossy().into_owned(),
+            ),
+            (
+                "TMPDIR".to_owned(),
+                std::env::temp_dir().to_string_lossy().into_owned(),
+            ),
         ]
         .into_iter()
         .collect(),
@@ -575,9 +829,10 @@ impl Driver for DshDriver {
             &cwd,
             attempt_id.as_str(),
             client_timeouts(self.timeouts),
+            &self.model_config,
         )
         .await?;
-        let result = connected.client.initialize(&cwd).await;
+        let result = connected.client.initialize(&cwd, &self.model_config).await;
         let proof = reclaim_tree(connected.tree, ReclaimReason::Shutdown).await;
         drop(connected.client);
         ensure_reclaimed(&proof)?;
@@ -602,9 +857,14 @@ impl Driver for DshDriver {
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
         if !cwd.is_dir() {
-            return Err(refused(Refusal::InvalidInput, "DSH working directory is not a directory"));
+            return Err(refused(
+                Refusal::InvalidInput,
+                "DSH working directory is not a directory",
+            ));
         }
-        self.open_session(runtime, registry, options).await.map(|session| Box::new(session) as Box<dyn Session>)
+        self.open_session(runtime, registry, options)
+            .await
+            .map(|session| Box::new(session) as Box<dyn Session>)
     }
 }
 
@@ -621,7 +881,10 @@ impl DshDriver {
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
         if !cwd.is_dir() {
-            return Err(refused(Refusal::InvalidInput, "DSH working directory is not a directory"));
+            return Err(refused(
+                Refusal::InvalidInput,
+                "DSH working directory is not a directory",
+            ));
         }
         let handle = SessionHandle::mint();
         let connected = spawn_connected(
@@ -629,11 +892,13 @@ impl DshDriver {
             &cwd,
             handle.as_str(),
             client_timeouts(self.timeouts),
+            &self.model_config,
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
         Ok(DshSession {
             client: AsyncMutex::new(connected.client),
+            model_config: self.model_config.clone(),
             tree: AsyncMutex::new(Some(connected.tree)),
             attempt_dir: connected.attempt_dir,
             attempt_id: connected.attempt_id,
@@ -667,7 +932,9 @@ impl DshDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<DshSession>, Refused> {
-        Ok(Box::new(self.open_session(runtime, registry, options).await?))
+        Ok(Box::new(
+            self.open_session(runtime, registry, options).await?,
+        ))
     }
 }
 
@@ -680,30 +947,66 @@ fn map_event(event: &Value, sink: &dyn FrameSink) -> Result<Option<TurnOutcome>,
     }
     match kind {
         "assistant/message" => {
-            let content = event.pointer("/data/message/content").and_then(Value::as_array)
+            let content = event
+                .pointer("/data/message/content")
+                .and_then(Value::as_array)
                 .ok_or_else(|| protocol_error("assistant message content is missing"))?;
             for block in content {
                 let Some(block) = block.as_object() else {
                     return Err(protocol_error("assistant content block is invalid"));
                 };
                 let frame = match block.get("type").and_then(Value::as_str) {
-                    Some("text") => block.get("text").and_then(Value::as_str).map(|text| TurnFrame::Text { delta: text.to_owned() }),
-                    Some("reasoning") => block.get("text").and_then(Value::as_str).map(|text| TurnFrame::Thought { delta: text.to_owned() }),
+                    Some("text") => {
+                        block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(|text| TurnFrame::Text {
+                                delta: text.to_owned(),
+                            })
+                    }
+                    Some("reasoning") => {
+                        block
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(|text| TurnFrame::Thought {
+                                delta: text.to_owned(),
+                            })
+                    }
                     Some("tool-call") => Some(TurnFrame::ToolCall {
-                        id: block.get("id").and_then(Value::as_str).ok_or_else(|| protocol_error("tool call id missing"))?.to_owned(),
-                        name: block.get("name").and_then(Value::as_str).ok_or_else(|| protocol_error("tool call name missing"))?.to_owned(),
-                        input: serde_json::from_str(block.get("arguments").and_then(Value::as_str).unwrap_or("{}"))
-                            .unwrap_or(Value::Null),
+                        id: block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| protocol_error("tool call id missing"))?
+                            .to_owned(),
+                        name: block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| protocol_error("tool call name missing"))?
+                            .to_owned(),
+                        input: serde_json::from_str(
+                            block
+                                .get("arguments")
+                                .and_then(Value::as_str)
+                                .unwrap_or("{}"),
+                        )
+                        .unwrap_or(Value::Null),
                     }),
                     Some("tool-result") => {
-                        let id = block.get("toolCallId").and_then(Value::as_str)
+                        let id = block
+                            .get("toolCallId")
+                            .and_then(Value::as_str)
                             .ok_or_else(|| protocol_error("tool result id missing"))?;
-                        let output = block.get("content").and_then(Value::as_array)
+                        let output = block
+                            .get("content")
+                            .and_then(Value::as_array)
                             .ok_or_else(|| protocol_error("tool result content is missing"))?
                             .iter()
                             .filter_map(|item| item.get("text").and_then(Value::as_str))
                             .collect::<String>();
-                        Some(TurnFrame::ToolCallUpdate { id: id.to_owned(), output })
+                        Some(TurnFrame::ToolCallUpdate {
+                            id: id.to_owned(),
+                            output,
+                        })
                     }
                     _ => None,
                 };
@@ -713,7 +1016,9 @@ fn map_event(event: &Value, sink: &dyn FrameSink) -> Result<Option<TurnOutcome>,
             }
         }
         "turn/end" => {
-            let reason = event.pointer("/data/reason/kind").and_then(Value::as_str)
+            let reason = event
+                .pointer("/data/reason/kind")
+                .and_then(Value::as_str)
                 .ok_or_else(|| protocol_error("turn end reason is missing"))?;
             let stop = match reason {
                 "completed" => StopReason::EndTurn,
@@ -745,7 +1050,9 @@ async fn run_turn_events(
 ) -> Result<TurnOutcome, Refused> {
     let params = SessionPromptParams {
         session_id: SESSION_ID.to_owned(),
-        content_blocks: vec![ContentBlock::Text { text: prompt.to_owned() }],
+        content_blocks: vec![ContentBlock::Text {
+            text: prompt.to_owned(),
+        }],
     };
     let value = client
         .request(
@@ -764,11 +1071,14 @@ async fn run_turn_events(
     let mut current_turn_evidence = false;
     loop {
         let Some(notification) = client.next_event(terminal_deadline).await? else {
-            return Err(protocol_error("DSH transport closed before turn completion"));
+            return Err(protocol_error(
+                "DSH transport closed before turn completion",
+            ));
         };
         match notification.method.as_str() {
             "session.event" => {
-                let event: deepseek_harness_sdk::SessionEventNotification = notification.session_event()
+                let event: deepseek_harness_sdk::SessionEventNotification = notification
+                    .session_event()
                     .ok_or_else(|| protocol_error("invalid session event method"))?
                     .map_err(|_| protocol_error("session event shape is invalid"))?;
                 if event.session_id != SESSION_ID {
@@ -782,11 +1092,18 @@ async fn run_turn_events(
                 }
             }
             "session.status" => {
-                let status: deepseek_harness_sdk::SessionStatusNotification = notification.session_status()
+                let status: deepseek_harness_sdk::SessionStatusNotification = notification
+                    .session_status()
                     .ok_or_else(|| protocol_error("invalid session status method"))?
                     .map_err(|_| protocol_error("session status shape is invalid"))?;
-                if status.session_id == SESSION_ID && status.status == "idle" && current_turn_evidence {
-                    return Ok(TurnOutcome { stop: StopReason::EndTurn, usage: None });
+                if status.session_id == SESSION_ID
+                    && status.status == "idle"
+                    && current_turn_evidence
+                {
+                    return Ok(TurnOutcome {
+                        stop: StopReason::EndTurn,
+                        usage: None,
+                    });
                 }
             }
             _ => {}
@@ -797,6 +1114,7 @@ async fn run_turn_events(
 /// A resident supervised DeepSeek Harness session.
 pub struct DshSession {
     client: AsyncMutex<Client>,
+    model_config: ModelConfig,
     tree: AsyncMutex<Option<ProcessTree>>,
     attempt_dir: PathBuf,
     attempt_id: String,
@@ -838,7 +1156,7 @@ impl DshSession {
             result = async {
                 self.admission_wait().await?;
                 if !self.initialized.load(Ordering::Acquire) {
-                    client.initialize(&self.cwd).await?;
+                    client.initialize(&self.cwd, &self.model_config).await?;
                     self.initialized.store(true, Ordering::Release);
                 }
                 if dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.admission)?.is_none() {
@@ -856,9 +1174,17 @@ impl DshSession {
         }
         let deadline = self.launch + self.admission;
         if Instant::now() >= deadline {
-            return match dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.admission)? {
+            return match dsh::poll_with_bound(
+                &self.attempt_dir,
+                &self.attempt_id,
+                self.launch,
+                self.admission,
+            )? {
                 Some(_) => Ok(()),
-                None => Err(refused(Refusal::Timeout, "carrier admission deadline elapsed")),
+                None => Err(refused(
+                    Refusal::Timeout,
+                    "carrier admission deadline elapsed",
+                )),
             };
         }
         let admission = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
@@ -875,9 +1201,17 @@ impl DshSession {
         .await;
         match admission {
             Ok(result) => result,
-            Err(_) => match dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.admission) {
+            Err(_) => match dsh::poll_with_bound(
+                &self.attempt_dir,
+                &self.attempt_id,
+                self.launch,
+                self.admission,
+            ) {
                 Ok(Some(_)) => Ok(()),
-                Ok(None) => Err(refused(Refusal::Timeout, "carrier admission deadline elapsed")),
+                Ok(None) => Err(refused(
+                    Refusal::Timeout,
+                    "carrier admission deadline elapsed",
+                )),
                 Err(error) => Err(error),
             },
         }
@@ -1024,6 +1358,128 @@ impl Session for DshSession {
 mod tests {
     use super::*;
 
+    fn loopback_config(base_url: &str) -> DshModelConfig {
+        DshModelConfig {
+            provider: "loopback".to_owned(),
+            model: "loopback-model".to_owned(),
+            api: DshApi::OpenAiCompletions,
+            base_url: base_url.to_owned(),
+        }
+    }
+
+    #[test]
+    fn official_initialization_defaults_are_preserved() {
+        let params = initialize_params(Path::new("/tmp/run"), &ModelConfig::Official);
+        assert_eq!(params.provider, "deepseek-official");
+        assert_eq!(params.model, "deepseek-v4-flash");
+    }
+
+    #[test]
+    fn loopback_initialization_uses_the_selected_provider_and_model() {
+        let config = loopback_config("http://127.0.0.1:8080/v1");
+        let driver = DshDriver::with_model_config(config.clone()).expect("valid loopback config");
+        let ModelConfig::Loopback(shared) = &driver.model_config else {
+            panic!("loopback configuration selected");
+        };
+        assert_eq!(shared.provider, config.provider);
+        let params = initialize_params(Path::new("/tmp/run"), &driver.model_config);
+        assert_eq!(params.provider, config.provider);
+        assert_eq!(params.model, config.model);
+        assert_eq!(driver.clone().declared(), declared_capabilities());
+    }
+
+    #[test]
+    fn loopback_validation_rejects_invalid_or_non_loopback_inputs() {
+        for base_url in [
+            "",
+            "example.com",
+            "ftp://127.0.0.1:8080/v1",
+            "http://example.com:8080/v1",
+            "http://127.0.0.1/v1",
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:65536/v1",
+            "http://user@127.0.0.1:8080/v1",
+            "http://127.0.0.1:8080/v1?key=x",
+            "http://127.0.0.1:8080/v1#x",
+            "http://127.0.0.1:8080/v2",
+            "http://[::1]/v1",
+            "http://[::1]:8080/v1",
+            "http://localhost:8080/v1/",
+            " http://localhost:8080/v1",
+        ] {
+            assert_eq!(
+                DshDriver::with_model_config(loopback_config(base_url))
+                    .err()
+                    .map(|error| error.code),
+                Some(Refusal::InvalidInput),
+                "{base_url:?}"
+            );
+        }
+        for base_url in [
+            "https://localhost:443",
+            "http://[::1]:8080/v1",
+            "http://127.0.0.1:8080",
+        ] {
+            DshDriver::with_model_config(loopback_config(base_url)).expect("valid loopback config");
+        }
+        for (provider, model) in [
+            ("", "model"),
+            ("provider", " "),
+            (" provider", "model"),
+            ("provider", "model "),
+        ] {
+            let mut config = loopback_config("http://localhost:8080/v1");
+            config.provider = provider.to_owned();
+            config.model = model.to_owned();
+            assert_eq!(
+                DshDriver::with_model_config(config)
+                    .err()
+                    .map(|error| error.code),
+                Some(Refusal::InvalidInput)
+            );
+        }
+    }
+
+    #[test]
+    fn private_profile_contains_only_the_selected_provider_and_no_credentials() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut config = loopback_config("http://127.0.0.1:8080/v1");
+        config.provider = "loopback:\"quoted\"".to_owned();
+        config.api = DshApi::AnthropicMessages;
+        write_loopback_profile(dir.path(), &config).expect("write profile");
+        let path = dir.path().join("profiles/sdk/cordis.patch.yml");
+        let text = std::fs::read_to_string(&path).expect("read profile");
+        let patch: Value = serde_json::from_str(&text).expect("profile is valid YAML/JSON");
+        assert_eq!(patch.as_array().expect("patch list").len(), 2);
+        let providers = patch[0]["config"]["providers"]
+            .as_object()
+            .expect("providers");
+        assert_eq!(providers.len(), 1);
+        let provider = &providers[&config.provider];
+        assert_eq!(provider["api"], "anthropic-messages");
+        assert_eq!(provider["baseURL"], config.base_url);
+        assert!(provider["models"].get(&config.model).is_some());
+        assert_eq!(
+            patch[1]["config"],
+            json!({"provider": config.provider, "model": config.model})
+        );
+        let lower = text.to_ascii_lowercase();
+        for forbidden in ["apikey", "apikeyenv", "credential", "fallback", "deepseek"] {
+            assert!(!lower.contains(forbidden), "profile contains {forbidden}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path)
+                    .expect("profile metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
     #[cfg(all(unix, feature = "fixture"))]
     #[tokio::test]
     async fn close_retains_failed_proof_for_retry() {
@@ -1057,6 +1513,7 @@ mod tests {
         let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
         let session = DshSession {
             client: AsyncMutex::new(client),
+            model_config: ModelConfig::Official,
             tree: AsyncMutex::new(None),
             attempt_dir: PathBuf::new(),
             attempt_id: String::new(),
@@ -1077,7 +1534,10 @@ mod tests {
         };
 
         for _ in 0..2 {
-            let error = session.close().await.expect_err("failed cached proof must refuse");
+            let error = session
+                .close()
+                .await
+                .expect_err("failed cached proof must refuse");
             assert_eq!(error.code, Refusal::ReclaimUnverified);
             assert_eq!(session.reclaim_proof().await, Some(failed.clone()));
         }

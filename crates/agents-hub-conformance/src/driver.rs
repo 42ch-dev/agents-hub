@@ -17,7 +17,7 @@ use agents_hub_core::{
 };
 
 /// Driver selected for a conformance run.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum ActiveDriver {
     #[cfg(feature = "acp")]
     Acp(agents_hub_acp::AcpDriver),
