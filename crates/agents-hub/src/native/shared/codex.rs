@@ -276,7 +276,7 @@ pub(crate) async fn spawn_connected(
             let provider_matches = selection
                 .provider
                 .as_deref()
-                .map_or(true, |provider| thread.model_provider == provider);
+                .is_none_or(|provider| thread.model_provider == provider);
             if thread.model != selection.model_id || !provider_matches {
                 return Err(Refusal::CapabilityUnproven.into());
             }

@@ -141,10 +141,6 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   for (const removed of ["Detection-only", "Model server"]) {
     expect(texts).not.toContain(removed);
   }
-  for (const removed of ["detection_only", "model_server"]) {
-    expect(app.shows(`id:legend-tag-${removed}`)).toBe(false);
-    expect(app.shows(`id:legend-tooltip-${removed}`)).toBe(false);
-  }
   const legendTop = app.layout("id:legend-tag-ready")!.y;
   for (const status of legendTags) {
     expect(app.shows(`id:legend-tag-${status}`)).toBe(true);

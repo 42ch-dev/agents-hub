@@ -290,6 +290,65 @@ fn builtin_driver_presence_matches_enabled_features() {
     }
 }
 
+#[cfg(not(feature = "pi-rpc"))]
+#[test]
+fn pi_manifest_transport_is_unsupported_without_pi_rpc_feature() {
+    let manifest = agents_hub::discovery::Discovery::builtin_manifest().expect("builtin manifest");
+    let transport = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "pi")
+        .expect("pi manifest entry")
+        .transport
+        .clone();
+    let hub = AgentsHub::new();
+    let error = match hub.driver(&transport) {
+        Ok(driver) => panic!("unexpected pi-rpc driver: {:?}", driver.id()),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, Refusal::Unsupported);
+}
+
+#[cfg(not(any(
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "pi-rpc"
+)))]
+#[test]
+fn native_drivers_are_absent_without_their_features() {
+    let hub = AgentsHub::new();
+    for transport in [
+        Transport::NativeSdk {
+            sdk: Sdk::Claude,
+            args: Vec::new(),
+        },
+        Transport::NativeSdk {
+            sdk: Sdk::Codex,
+            args: Vec::new(),
+        },
+        Transport::NativeSdk {
+            sdk: Sdk::Dsh,
+            args: Vec::new(),
+        },
+        Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        },
+        Transport::Rpc {
+            protocol: "pi-rpc".to_owned(),
+            args: Vec::new(),
+        },
+    ] {
+        assert_eq!(
+            hub.driver(&transport).err().map(|error| error.code),
+            Some(Refusal::Unsupported),
+            "unexpected driver: {transport:?}"
+        );
+    }
+}
+
 #[test]
 fn register_runtime_round_trips_handle_and_transport() {
     let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
@@ -379,16 +438,14 @@ async fn registered_runtime_delegates_to_its_driver() {
     assert_eq!(
         hub.probe(&handle)
             .await
-            .err()
-            .expect("stub probe refuses")
+            .expect_err("stub probe refuses")
             .code,
         Refusal::Unsupported
     );
     assert_eq!(
         hub.list_models(&handle)
             .await
-            .err()
-            .expect("default catalog refuses")
+            .expect_err("default catalog refuses")
             .code,
         Refusal::Unsupported
     );
@@ -572,18 +629,17 @@ async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
     let before = calls.load(Ordering::SeqCst);
     let options = SessionOptions::new(hub.cwd());
     assert_eq!(
-        hub.capabilities(&handle).err().expect("invalidated").code,
+        hub.capabilities(&handle).expect_err("invalidated").code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
-        hub.probe(&handle).await.err().expect("invalidated").code,
+        hub.probe(&handle).await.expect_err("invalidated").code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
         hub.list_models(&handle)
             .await
-            .err()
-            .expect("invalidated")
+            .expect_err("invalidated")
             .code,
         Refusal::UnknownRuntime
     );
@@ -605,13 +661,12 @@ async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
     hub.register_runtime(&minted, transport.clone());
     assert_eq!(
         hub.runtime_transport(minted.as_str())
-            .err()
-            .expect("minted handle")
+            .expect_err("minted handle")
             .code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
-        hub.capabilities(&minted).err().expect("minted").code,
+        hub.capabilities(&minted).expect_err("minted").code,
         Refusal::UnknownRuntime
     );
 
@@ -620,23 +675,18 @@ async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
     hub.register_runtime(&foreign, transport.clone());
     assert_eq!(
         hub.runtime_handle(foreign.as_str())
-            .err()
-            .expect("foreign handle")
+            .expect_err("foreign handle")
             .code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
         hub.runtime_transport(foreign.as_str())
-            .err()
-            .expect("foreign handle")
+            .expect_err("foreign handle")
             .code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
-        hub.capabilities(&foreign)
-            .err()
-            .expect("foreign handle")
-            .code,
+        hub.capabilities(&foreign).expect_err("foreign handle").code,
         Refusal::UnknownRuntime
     );
 
@@ -651,8 +701,7 @@ async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
     assert!(hub.runtime_handle(mismatched.as_str()).is_ok());
     assert_eq!(
         hub.runtime_transport(mismatched.as_str())
-            .err()
-            .expect("mismatched transport")
+            .expect_err("mismatched transport")
             .code,
         Refusal::UnknownRuntime
     );
@@ -1011,17 +1060,18 @@ async fn model_refuses_before_spawn_without_support() {
         .await
         .expect("supported model override opens");
     assert_eq!(supported.opened.load(Ordering::SeqCst), 1);
-    let last = supported.last.lock().expect("options lock");
-    let opened = last.as_ref().expect("opened options");
-    assert_eq!(opened.profile, SessionProfile::Agentic);
-    assert_eq!(opened.permission_mode, PermissionMode::DenyAll);
-    assert_eq!(
-        opened.cwd,
-        std::fs::canonicalize(session_dir.path()).expect("canonical session cwd")
-    );
-    assert_eq!(opened.timeout, Some(Duration::from_millis(250)));
-    assert_eq!(opened.model, Some(selection));
-    drop(last);
+    {
+        let last = supported.last.lock().expect("options lock");
+        let opened = last.as_ref().expect("opened options");
+        assert_eq!(opened.profile, SessionProfile::Agentic);
+        assert_eq!(opened.permission_mode, PermissionMode::DenyAll);
+        assert_eq!(
+            opened.cwd,
+            std::fs::canonicalize(session_dir.path()).expect("canonical session cwd")
+        );
+        assert_eq!(opened.timeout, Some(Duration::from_millis(250)));
+        assert_eq!(opened.model, Some(selection));
+    }
     session.close().await.expect("close");
 }
 

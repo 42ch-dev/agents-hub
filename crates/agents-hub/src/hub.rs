@@ -18,13 +18,21 @@ use crate::{
 
 const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);
 
+type DriverEntries = Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>;
+
 /// One hub over a runtime registry, a verified-handle transport map and an ordered driver set.
 #[derive(Clone)]
 pub struct AgentsHub {
     registry: RuntimeRegistry,
     runtimes: Arc<Mutex<BTreeMap<String, Transport>>>,
-    drivers: Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>,
+    drivers: DriverEntries,
     cwd: PathBuf,
+}
+
+impl Default for AgentsHub {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AgentsHub {

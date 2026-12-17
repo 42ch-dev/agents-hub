@@ -18,12 +18,9 @@ pub(crate) fn permission_response(
             PermissionOptionKind::AllowAlways,
         ],
     };
-    let option = preferred.iter().find_map(|kind| {
-        request
-            .options
-            .iter()
-            .find(|option| option.kind == *kind)
-    });
+    let option = preferred
+        .iter()
+        .find_map(|kind| request.options.iter().find(|option| option.kind == *kind));
     match option {
         Some(option) => RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
             SelectedPermissionOutcome::new(option.option_id.clone()),
@@ -83,11 +80,19 @@ mod tests {
         ];
         let request_always = request(&always);
         assert_eq!(
-            selected(permission_response(&request_always, PermissionMode::DenyAll)).as_deref(),
+            selected(permission_response(
+                &request_always,
+                PermissionMode::DenyAll
+            ))
+            .as_deref(),
             Some("reject-always")
         );
         assert_eq!(
-            selected(permission_response(&request_always, PermissionMode::AllowAll)).as_deref(),
+            selected(permission_response(
+                &request_always,
+                PermissionMode::AllowAll
+            ))
+            .as_deref(),
             Some("allow-always")
         );
 
@@ -108,7 +113,13 @@ mod tests {
             None
         );
         let empty = request(&[]);
-        assert_eq!(selected(permission_response(&empty, PermissionMode::DenyAll)), None);
-        assert_eq!(selected(permission_response(&empty, PermissionMode::AllowAll)), None);
+        assert_eq!(
+            selected(permission_response(&empty, PermissionMode::DenyAll)),
+            None
+        );
+        assert_eq!(
+            selected(permission_response(&empty, PermissionMode::AllowAll)),
+            None
+        );
     }
 }
