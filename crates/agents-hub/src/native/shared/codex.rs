@@ -892,7 +892,7 @@ impl Session for CodexSession {
                         message: refusal.message.clone(),
                         source: None,
                     }));
-                    self.cancel_done.notify_waiters();
+                    self.cancel_done.notify_one();
                 }
                 return Err(refusal);
             }
@@ -920,7 +920,7 @@ impl Session for CodexSession {
                     }),
                 };
                 *self.cancel_outcome.lock().await = Some(cancel_result);
-                self.cancel_done.notify_waiters();
+                self.cancel_done.notify_one();
                 return Ok(cancelled_outcome());
             }
         };
@@ -1033,7 +1033,7 @@ impl Session for CodexSession {
         self.close_notify.notify_one();
         *self.active_turn.lock().await = None;
         *self.cancel_outcome.lock().await = Some(Ok(()));
-        self.cancel_done.notify_waiters();
+        self.cancel_done.notify_one();
         let proof = self.reclaim_tree().await?;
         drop(self.client.lock().await);
         Ok(proof)

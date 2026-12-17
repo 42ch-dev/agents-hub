@@ -284,10 +284,26 @@ async fn run() {
                 let turn_index = turn_count;
                 turn_count += 1;
                 let turn_id = format!("turn-{}-{turn_index}", std::process::id());
+                if plan == "withhold-turn-start-hold"
+                    && let Some(path) = &plan_file
+                {
+                    let marker = PathBuf::from(path).with_extension("hold");
+                    let child = Command::new("/bin/sh")
+                        .arg("-c")
+                        .arg("trap '' TERM; touch \"$1\"; exec /bin/sleep 30")
+                        .arg("sh")
+                        .arg(&marker)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .expect("fixture term-hold child");
+                    children.lock().await.push(child);
+                }
                 if let Some(path) = &plan_file {
                     std::fs::write(path, "started").expect("write turn readiness");
                 }
-                if plan == "withhold-turn-start" {
+                if plan == "withhold-turn-start" || plan == "withhold-turn-start-hold" {
                     continue;
                 }
                 let turn = Turn {

@@ -1278,6 +1278,67 @@ async fn queued_turn_deadline_does_not_cancel_owner_turn() {
 }
 
 #[tokio::test]
+async fn waiter_resumed_after_deadline_and_admission_returns_timeout_without_start() {
+    let fixture = matrix_fixture_with_gate(
+        DriverId::Codex,
+        streaming_and_cancel(),
+        true,
+        true,
+        false,
+        true,
+    );
+    let session = Arc::new(
+        fixture
+            .hub
+            .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
+            .await
+            .expect("open session"),
+    );
+    let first_session = Arc::clone(&session);
+    let first = tokio::spawn(async move {
+        first_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "first".to_owned(),
+                },
+                &NoopSink,
+            )
+            .await
+    });
+    for _ in 0..1000 {
+        if fixture.started.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
+    let mut second = std::pin::pin!(session.turn(
+        TurnRequest::OneShot(OneShotTask {
+            prompt: "second".to_owned(),
+            output_schema: serde_json::json!({"type": "object"}),
+            deadline: Duration::from_millis(30),
+        }),
+        &NoopSink,
+    ));
+    std::future::poll_fn(|cx| {
+        let _ = Future::poll(second.as_mut(), cx);
+        std::task::Poll::Ready(())
+    })
+    .await;
+    fixture.release.notify_one();
+    let first_outcome = first.await.expect("join").expect("first turn");
+    assert_eq!(first_outcome.stop, StopReason::EndTurn);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let error = second
+        .await
+        .expect_err("expired waiter must not start the driver");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 0);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn one_shot_deadline_bounds_turn_without_session_timeout() {
     let fixture = matrix_fixture(DriverId::Codex, streaming_and_cancel(), true, true, true);
     let session = fixture

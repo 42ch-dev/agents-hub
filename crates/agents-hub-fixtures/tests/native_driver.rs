@@ -1323,6 +1323,86 @@ async fn timeout_during_turn_start_reclaims_submitted_turn() {
 }
 
 #[tokio::test]
+async fn explicit_cancel_overlapping_timeout_settles_both_and_reclaims() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("withhold-turn-start-hold");
+    let _env = FixtureEnv::set(&fixture, "withhold-turn-start-hold");
+    let session = Arc::new(
+        open_hub_session(
+            &fixture,
+            SessionOptions {
+                timeout: Some(Duration::from_millis(400)),
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await,
+    );
+    let recorder = Recorder::default();
+    let turn_session = Arc::clone(&session);
+    let started = std::time::Instant::now();
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "withheld".to_owned(),
+                },
+                &recorder,
+            )
+            .await
+    });
+    wait_turn_started(&fixture).await;
+    let hold = fixture.home.join("turn-started.hold");
+    for _ in 0..500 {
+        if hold.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(hold.exists(), "term-hold child was not ready");
+    let pgid = fixture_pid(&fixture);
+    let cancel_session = Arc::clone(&session);
+    let cancel = tokio::spawn(async move { cancel_session.cancel().await });
+    let mut leader_exited = false;
+    for _ in 0..200 {
+        if !group_members(pgid).contains(&pgid) {
+            leader_exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(leader_exited, "startup cancellation never began");
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "reclamation did not overlap the turn deadline"
+    );
+    let cancel_result = tokio::time::timeout(Duration::from_secs(5), cancel)
+        .await
+        .expect("explicit cancel must settle")
+        .expect("join cancel");
+    cancel_result.expect("explicit cancel settles cleanly");
+    let turn_result = tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("turn must settle")
+        .expect("join turn");
+    let error = turn_result.expect_err("overlapping timeout must return TIMEOUT");
+    assert_eq!(error.code, Refusal::Timeout);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    assert_eq!(requests.matches("turn/start").count(), 1);
+    assert_no_group_members(pgid).await;
+    let proof = session.close().await.expect("close retains reclaim proof");
+    assert_eq!(proof.pgid, Some(pgid));
+    assert!(matches!(
+        proof.tree_exit,
+        agents_hub::supervise::TreeExit::Gone | agents_hub::supervise::TreeExit::ZombiesOnly
+    ));
+    assert!(matches!(
+        proof.cleanup,
+        agents_hub::supervise::Cleanup::Done { .. }
+    ));
+    assert_no_group_members(pgid).await;
+}
+
+#[tokio::test]
 async fn queued_turn_deadline_does_not_cancel_active_codex_turn() {
     let _lock = lock_env();
     let fixture = Fixture::new("slow 600");

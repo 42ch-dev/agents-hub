@@ -334,6 +334,9 @@ impl Session for BoundedSession {
         let Some(deadline) = deadline else {
             return self.inner.turn(request, sink).await;
         };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Refusal::Timeout.into());
+        }
         let turn = self.inner.turn(request, sink);
         tokio::pin!(turn);
         tokio::select! {
@@ -345,7 +348,8 @@ impl Session for BoundedSession {
                 let mut turn_done = false;
                 let mut cancel_done = false;
                 let mut cancel_result = Ok(());
-                while !cancel_done {
+                let mut join_turn = false;
+                while !cancel_done || (join_turn && !turn_done) {
                     tokio::select! {
                         result = &mut turn, if !turn_done => {
                             turn_done = true;
@@ -353,7 +357,17 @@ impl Session for BoundedSession {
                         }
                         result = &mut cancel, if !cancel_done => {
                             cancel_done = true;
-                            cancel_result = result;
+                            match result {
+                                Err(error)
+                                    if matches!(
+                                        error.code,
+                                        Refusal::HandleClosed | Refusal::InvalidInput
+                                    ) =>
+                                {
+                                    join_turn = true;
+                                }
+                                other => cancel_result = other,
+                            }
                         }
                     }
                 }
