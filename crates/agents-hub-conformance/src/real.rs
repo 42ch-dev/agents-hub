@@ -345,27 +345,31 @@ async fn run_tier1_with_env(
     let probe = match tokio::time::timeout(Duration::from_secs(15), driver.probe(&runtime, &registry)).await {
         Ok(Ok(report)) => report,
         Ok(Err(error)) => {
-            let clean_reclaim = probe_reclaim_clean(error.code);
             let auth_refusal = explicit_no_credential_auth_refusal(&error.message);
-            let classified = classify_probe_refusal(error.code, clean_reclaim, auth_refusal);
+            let classified = classify_probe_refusal(error.code, auth_refusal);
             let code = if error.code == Refusal::ConsentMissing {
                 "CONSENT_REQUIRED"
             } else {
                 error.code.as_str()
             };
-            let mut evidence = if error.code == Refusal::ConsentMissing {
-                vec![format!("failure={}", error.code.as_str()), "process_launched=false".to_owned()]
-            } else if clean_reclaim {
-                vec![format!("failure={}", error.code.as_str()), "reclaim=clean".to_owned()]
-            } else {
-                vec![format!("failure={}", error.code.as_str()), "reclaim=unverified".to_owned()]
-            };
-            if matches!(error.code, Refusal::ProbeFailed | Refusal::CapabilityUnproven) {
+            let mut evidence = vec![format!("failure={}", error.code.as_str())];
+            if error.code == Refusal::ConsentMissing {
+                evidence.push("process_launched=false".to_owned());
+            } else if matches!(
+                error.code,
+                Refusal::ProbeFailed | Refusal::CapabilityUnproven
+            ) {
+                evidence.push("reclaim=clean".to_owned());
                 evidence.push(if auth_refusal {
                     "auth_refusal=explicit".to_owned()
                 } else {
                     "auth_refusal=absent".to_owned()
                 });
+            } else if matches!(
+                error.code,
+                Refusal::DescendantsAlive | Refusal::ReclaimUnverified
+            ) {
+                evidence.push("reclaim=unverified".to_owned());
             }
             push(checks, "probe", classified, Some(code), evidence);
             return Ok(classified);
@@ -501,12 +505,6 @@ async fn run_tier1_with_env(
     Ok(status)
 }
 
-fn probe_reclaim_clean(code: Refusal) -> bool {
-    // Driver probes reclaim their tree before returning; an unclean reclaim is
-    // surfaced as a reclaim refusal, so other refusals carry a clean reclaim.
-    !matches!(code, Refusal::DescendantsAlive | Refusal::ReclaimUnverified)
-}
-
 fn explicit_no_credential_auth_refusal(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     [
@@ -521,20 +519,19 @@ fn explicit_no_credential_auth_refusal(message: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
-fn classify_probe_refusal(
-    code: Refusal,
-    clean_reclaim: bool,
-    auth_refusal: bool,
-) -> RealStatus {
+// Driver probes reclaim their process tree before returning and rewrite an
+// unclean reclaim to a reclaim refusal, so ProbeFailed/CapabilityUnproven
+// implies an observed clean reclaim under that upheld driver contract.
+// VendorAuthLocked additionally requires explicit no-credential auth evidence;
+// ordinary probe failures stay Unverified with their original code preserved.
+fn classify_probe_refusal(code: Refusal, auth_refusal: bool) -> RealStatus {
     match code {
-        Refusal::ProbeFailed | Refusal::CapabilityUnproven
-            if clean_reclaim && auth_refusal =>
-        {
+        Refusal::ProbeFailed | Refusal::CapabilityUnproven if auth_refusal => {
             RealStatus::VendorAuthLocked
         }
         Refusal::ProbeFailed | Refusal::CapabilityUnproven => RealStatus::Unverified,
+        Refusal::DescendantsAlive | Refusal::ReclaimUnverified => RealStatus::Unverified,
         Refusal::ConsentMissing | Refusal::Unsupported => RealStatus::Unsupported,
-        Refusal::ProtocolError | Refusal::Timeout if clean_reclaim => RealStatus::Unsupported,
         _ => RealStatus::Fail,
     }
 }
@@ -2274,29 +2271,29 @@ mod tests {
     }
 
     #[test]
-    fn vendor_auth_classification_requires_explicit_refusal_and_clean_reclaim() {
+    fn vendor_auth_classification_combines_driver_contract_and_auth_evidence() {
         assert_eq!(
-            classify_probe_refusal(Refusal::ProbeFailed, false, false),
+            classify_probe_refusal(Refusal::ProbeFailed, false),
             RealStatus::Unverified
         );
         assert_eq!(
-            classify_probe_refusal(Refusal::ProbeFailed, true, false),
-            RealStatus::Unverified
-        );
-        assert_eq!(
-            classify_probe_refusal(Refusal::ProbeFailed, true, true),
+            classify_probe_refusal(Refusal::ProbeFailed, true),
             RealStatus::VendorAuthLocked
         );
         assert_eq!(
-            classify_probe_refusal(Refusal::CapabilityUnproven, false, true),
+            classify_probe_refusal(Refusal::CapabilityUnproven, false),
             RealStatus::Unverified
         );
         assert_eq!(
-            classify_probe_refusal(Refusal::ProtocolError, true, false),
-            RealStatus::Unsupported
+            classify_probe_refusal(Refusal::CapabilityUnproven, true),
+            RealStatus::VendorAuthLocked
         );
         assert_eq!(
-            classify_probe_refusal(Refusal::ConsentMissing, true, false),
+            classify_probe_refusal(Refusal::ProtocolError, true),
+            RealStatus::Fail
+        );
+        assert_eq!(
+            classify_probe_refusal(Refusal::ConsentMissing, false),
             RealStatus::Unsupported
         );
         assert!(!explicit_no_credential_auth_refusal(
@@ -2305,29 +2302,10 @@ mod tests {
         assert!(explicit_no_credential_auth_refusal(
             "vendor auth required: no credential accepted"
         ));
-        assert!(probe_reclaim_clean(Refusal::ProbeFailed));
-        assert_eq!(
-            classify_probe_refusal(
-                Refusal::ProbeFailed,
-                probe_reclaim_clean(Refusal::ProbeFailed),
-                false
-            ),
-            RealStatus::Unverified
-        );
-        assert_eq!(
-            classify_probe_refusal(
-                Refusal::ProbeFailed,
-                probe_reclaim_clean(Refusal::ProbeFailed),
-                true
-            ),
-            RealStatus::VendorAuthLocked
-        );
         for code in [Refusal::DescendantsAlive, Refusal::ReclaimUnverified] {
-            assert!(!probe_reclaim_clean(code));
-            assert_eq!(
-                classify_probe_refusal(code, probe_reclaim_clean(code), true),
-                RealStatus::Fail
-            );
+            assert_eq!(classify_probe_refusal(code, true), RealStatus::Unverified);
+            assert_ne!(classify_probe_refusal(code, true), RealStatus::VendorAuthLocked);
+            assert!(classify_probe_refusal(code, true).is_failure());
         }
     }
 

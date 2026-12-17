@@ -174,7 +174,8 @@ pub enum RealStatus {
     Fail,
     /// The optional entry's binary is not installed.
     SkippedMissingBinary,
-    /// A real no-credential refusal and clean reclaim were observed.
+    /// A real no-credential probe refusal with clean reclaim was observed.
+    /// Driver probes rewrite unclean reclaim to a reclaim refusal before returning.
     VendorAuthLocked,
     /// The requested capability or tier is unsupported.
     Unsupported,

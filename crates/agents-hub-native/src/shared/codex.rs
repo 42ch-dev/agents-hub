@@ -158,10 +158,20 @@ pub(crate) async fn spawn_connected(
 
     let (child, tree) = spawned.hand_over();
     #[cfg(not(feature = "fixture"))]
-    let mut client = AsyncClient::new(child).map_err(sdk_error)?;
+    let mut client = match AsyncClient::new(child) {
+        Ok(client) => client,
+        Err(error) => {
+            return Err(reclaim_handshake_failure(tree, sdk_error(error), || {}).await);
+        }
+    };
     #[cfg(feature = "fixture")]
     let mut client = TestClient {
-        inner: Some(AsyncClient::new(child).map_err(sdk_error)?),
+        inner: Some(match AsyncClient::new(child) {
+            Ok(client) => client,
+            Err(error) => {
+                return Err(reclaim_handshake_failure(tree, sdk_error(error), || {}).await);
+            }
+        }),
         reclaimed: std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from),
     };
 
