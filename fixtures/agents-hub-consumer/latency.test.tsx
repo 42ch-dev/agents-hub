@@ -9,8 +9,8 @@ const RUN_ID = crypto.randomUUID();
 
 type LatencyReport = {
   frames: { seq: number; boundaryNs: number; jsAckNs: number }[];
-  cancelNs: number | null;
-  finalPostAfterDriverCompletion: boolean | null;
+  cancelNs?: number | null;
+  finalPostAfterDriverCompletion?: boolean | null;
 };
 
 type Sample = { ns: number[] };
