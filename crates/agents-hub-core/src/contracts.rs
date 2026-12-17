@@ -547,6 +547,87 @@ impl std::fmt::Debug for SessionOptions {
     }
 }
 
+/// Where a runtime model catalog was read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogSource {
+    /// Codex app-server `model/list`.
+    CodexModelList,
+    /// omp RPC `get_available_models`.
+    OmpRpcAvailableModels,
+    /// The loopback profile the DSH driver itself injects.
+    DshDriverProfile,
+    /// Scripted fixture catalog.
+    Fixture,
+}
+
+/// One provider and the models it serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    /// Provider identifier as reported by the runtime.
+    pub id: String,
+    /// Models served by this provider.
+    pub models: Vec<ModelInfo>,
+}
+
+/// One model a runtime reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    /// Exact model identifier.
+    pub model_id: String,
+    /// API protocol identifier; absent when the runtime owns it.
+    pub api: Option<String>,
+    /// Upstream base URL; absent when the runtime owns it.
+    pub base_url: Option<String>,
+}
+
+/// A read-only provider/model catalog for one runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalog {
+    /// Providers in runtime order.
+    pub providers: Vec<ProviderInfo>,
+    /// Where the catalog was read from.
+    pub source: CatalogSource,
+    /// Whether the consumer may supply provider / API / base URL overrides.
+    pub customizable: bool,
+    /// Why the catalog is read-only; always `None` when `customizable` is true.
+    pub readonly_reason: Option<String>,
+}
+
+impl ModelCatalog {
+    /// Builds a catalog whose destination fields cannot be overridden.
+    #[must_use]
+    pub fn readonly(source: CatalogSource, providers: Vec<ProviderInfo>, reason: &str) -> Self {
+        Self {
+            providers,
+            source,
+            customizable: false,
+            readonly_reason: Some(reason.to_owned()),
+        }
+    }
+
+    /// Builds a catalog whose destination fields the consumer may override.
+    #[must_use]
+    pub fn customizable(source: CatalogSource, providers: Vec<ProviderInfo>) -> Self {
+        Self {
+            providers,
+            source,
+            customizable: true,
+            readonly_reason: None,
+        }
+    }
+}
+
+/// Values `ModelCatalog::readonly_reason` takes.
+pub mod readonly_reason {
+    /// The runtime owns every destination field (codex).
+    pub const RUNTIME_MANAGED_DESTINATION: &str = "runtime_managed_destination";
+    /// The driver injects one pinned profile (DSH loopback).
+    pub const DRIVER_PINNED_DESTINATION: &str = "driver_pinned_destination";
+    /// The fixture owns the values.
+    pub const FIXTURE_MANAGED_DESTINATION: &str = "fixture_managed_destination";
+}
+
 /// A headless driver that probes and opens verified runtimes.
 #[async_trait]
 pub trait Driver: Send + Sync {
@@ -566,6 +647,19 @@ pub trait Driver: Send + Sync {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ProbeReport, Refused>;
+    /// Lists the models a runtime reports, without sending a prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UNSUPPORTED` when the driver cannot read a catalog headlessly.
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        let _ = (runtime, registry);
+        Err(Refusal::Unsupported.into())
+    }
     /// Opens a session for a verified runtime.
     ///
     /// # Errors
@@ -620,4 +714,54 @@ pub trait Session: Send + Sync {
     ///
     /// Returns a deterministic refusal when protocol shutdown fails.
     async fn close(&self) -> Result<super::supervise::ReclaimProof, Refused>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StubDriver;
+
+    #[async_trait]
+    impl Driver for StubDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Acp { args: Vec::new() }
+        }
+
+        fn declared(&self) -> super::super::Capabilities {
+            super::super::Capabilities::default()
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn driver_list_models_defaults_to_unsupported() {
+        let runtime = RuntimeHandle::mint();
+        let registry = RuntimeRegistry::new();
+        let refused = StubDriver
+            .list_models(&runtime, &registry)
+            .await
+            .expect_err("default list_models refuses");
+        assert_eq!(refused.code, Refusal::Unsupported);
+    }
 }

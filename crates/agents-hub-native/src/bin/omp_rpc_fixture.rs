@@ -9,6 +9,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,20 +32,28 @@ fn main() {
 fn run() {
     let args: Vec<String> = std::env::args().collect();
     let cwd = std::env::current_dir().expect("fixture cwd");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let observe_home = home.as_deref().filter(|home| {
+        *home != cwd.as_path() && home.join("fixture-scenario").exists()
+    });
     let scenario_path = {
         let local = cwd.join("fixture-scenario");
+        let parent = cwd.parent().map(|parent| parent.join("fixture-scenario"));
+        let home_scenario = home.as_ref().map(|home| home.join("fixture-scenario"));
         if local.exists() {
             local
+        } else if let Some(parent) = parent.filter(|path| path.exists()) {
+            parent
+        } else if let Some(home_scenario) = home_scenario.filter(|path| path.exists()) {
+            home_scenario
         } else {
-            cwd.parent()
-                .map(|parent| parent.join("fixture-scenario"))
-                .unwrap_or(local)
+            local
         }
     };
     let scenario = fs::read_to_string(scenario_path)
         .map(|value| value.trim().to_owned())
         .unwrap_or_else(|_| "positive".to_owned());
-    write_json(&cwd.join("fixture-args.json"), &json!(args));
+    write_json_observed(&cwd, observe_home, "fixture-args.json", &json!(args));
     let mut env_map = Map::new();
     for (key, value) in std::env::vars_os() {
         env_map.insert(
@@ -52,7 +61,12 @@ fn run() {
             Value::String(value.to_string_lossy().into_owned()),
         );
     }
-    write_json(&cwd.join("fixture-env.json"), &Value::Object(env_map));
+    write_json_observed(
+        &cwd,
+        observe_home,
+        "fixture-env.json",
+        &Value::Object(env_map),
+    );
 
     let mut pids = vec![std::process::id()];
     let child: Option<Child> = if matches!(scenario.as_str(), "cancel" | "child") {
@@ -74,7 +88,11 @@ fn run() {
         .map(|pid| pid.to_string())
         .collect::<Vec<_>>()
         .join("\n");
-    let _ = fs::write(cwd.join("fixture-pids"), format!("{pids_text}\n"));
+    let pids_content = format!("{pids_text}\n");
+    let _ = fs::write(cwd.join("fixture-pids"), &pids_content);
+    if let Some(home) = observe_home {
+        let _ = fs::write(home.join("fixture-pids"), &pids_content);
+    }
 
     if scenario == "timeout-ready" {
         hang();
@@ -228,7 +246,7 @@ fn run() {
                 }
             }
             "prompt" => {
-                append_line(&cwd.join("fixture-prompts.log"), &line);
+                append_observed(&cwd, observe_home, "fixture-prompts.log", &line);
                 // Keep the run dir observable briefly so zero/one-write tests can
                 // inspect it before failure reclaim removes the directory.
                 std::thread::sleep(Duration::from_millis(25));
@@ -500,8 +518,44 @@ fn state_for(scenario: &str, consent: &Consent) -> Value {
     state
 }
 
+const KEY_48: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV";
+
 fn models_for(scenario: &str, consent: &Consent) -> Value {
     match scenario {
+        "models-catalog" => json!({"models": [
+            {"provider": "alpha", "id": "a1", "api": "openai-completions", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "a2", "api": "responses", "baseUrl": "http://127.0.0.1:8080/v1"},
+            {"provider": "alpha", "id": "", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "", "id": "blank-provider", "api": "responses", "baseUrl": "https://blank.example/v1"},
+            {"provider": "alpha", "id": "no-api", "api": "", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "userinfo", "api": "responses", "baseUrl": "https://user:pass@alpha.example/v1"},
+            {"provider": "alpha", "id": "bad-url", "api": "responses", "baseUrl": "https://:443"},
+            {"provider": "gamma", "id": "g1", "api": "openai-completions", "baseUrl": "http://127.0.0.1:43117/v1"}
+        ]}),
+        "models-malicious" => json!({"models": [
+            {"provider": "alpha", "id": "safe-model", "api": "openai-completions", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "openai/gpt-5", "api": "openai-completions", "baseUrl": "https://models.example/api/v1"},
+            {"provider": "alpha", "id": "query-url", "api": "responses", "baseUrl": "https://gateway.example/v1?api_key=secret"},
+            {"provider": "alpha", "id": "fragment-url", "api": "responses", "baseUrl": "https://gateway.example/v1#token=secret"},
+            {"provider": "alpha", "id": "file-url", "api": "responses", "baseUrl": "file://localhost/Users/alice/models"},
+            {"provider": "alpha", "id": "userinfo-url", "api": "responses", "baseUrl": "https://user:pass@gateway.example/v1"},
+            {"provider": "alpha", "id": "/Users/alice/private-model", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "/Users/alice", "id": "path-provider", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "../escape", "id": "traversal-provider", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "credential-api", "api": "api_key=secret", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "key-path", "api": "responses", "baseUrl": format!("https://gateway.example/api_key/{KEY_48}/v1")},
+            {"provider": "alpha", "id": "secret-path", "api": "responses", "baseUrl": "https://gateway.example/secret/v1"},
+            {"provider": "alpha", "id": "token-path", "api": "responses", "baseUrl": "https://gateway.example/v1/token"},
+            {"provider": "alpha", "id": KEY_48, "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": format!("sk-proj-{KEY_48}"), "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "prefixed-api", "api": format!("sk-proj-{KEY_48}"), "baseUrl": "https://alpha.example/v1"},
+            {"provider": "alpha", "id": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.payload", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "api_key", "id": "credential-provider", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": KEY_48, "id": "key-provider", "api": "responses", "baseUrl": "https://alpha.example/v1"},
+            {"provider": "beta", "id": "https://gateway.example/v1?api_key=secret", "api": "responses", "baseUrl": "https://beta.example/v1"},
+            {"provider": "beta", "id": "user:pass@gateway.example", "api": "responses", "baseUrl": "https://beta.example/v1"},
+            {"provider": "beta", "id": "llama3:8b", "api": "openai-completions", "baseUrl": "http://[::1]:8080/v1"}
+        ]}),
         "models-missing" => json!({}),
         "models-empty" => json!({"models": []}),
         "models-two" => json!({"models": [model_json(consent), model_json(consent)]}),
@@ -602,7 +656,7 @@ fn send_line(out: &mut impl Write, value: &Value) {
     let _ = out.flush();
 }
 
-fn append_line(path: &std::path::Path, line: &str) {
+fn append_line(path: &Path, line: &str) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = file.write_all(line.as_bytes());
         let _ = file.write_all(b"\n");
@@ -610,8 +664,22 @@ fn append_line(path: &std::path::Path, line: &str) {
     }
 }
 
-fn write_json(path: &std::path::Path, value: &Value) {
+fn append_observed(cwd: &Path, home: Option<&Path>, name: &str, line: &str) {
+    append_line(&cwd.join(name), line);
+    if let Some(home) = home.filter(|home| *home != cwd) {
+        append_line(&home.join(name), line);
+    }
+}
+
+fn write_json(path: &Path, value: &Value) {
     let _ = fs::write(path, value.to_string());
+}
+
+fn write_json_observed(cwd: &Path, home: Option<&Path>, name: &str, value: &Value) {
+    write_json(&cwd.join(name), value);
+    if let Some(home) = home.filter(|home| *home != cwd) {
+        write_json(&home.join(name), value);
+    }
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
