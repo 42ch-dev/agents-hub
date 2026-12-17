@@ -11,6 +11,7 @@ publish.workspace = true
 agents-hub-core = { path = "../agents-hub-core" }
 agents-hub-acp = { path = "../agents-hub-acp", optional = true, default-features = false }
 agents-hub-native = { path = "../agents-hub-native", optional = true, default-features = false }
+agents-hub-loopback = { path = "../agents-hub-loopback", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -26,8 +27,7 @@ dsh = ["dep:agents-hub-native", "agents-hub-native/dsh", "agents-hub-native/fixt
 omp-rpc = ["dep:agents-hub-native", "agents-hub-native/omp-rpc", "agents-hub-native/fixture"]
 pi-rpc = ["dep:agents-hub-native", "agents-hub-native/pi-rpc", "agents-hub-native/fixture"]
 real-binaries = []
-# Reserved until Track B merges the loopback crate's public API.
-tier2 = ["real-binaries"]
+tier2 = ["real-binaries", "dep:agents-hub-loopback"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -263,6 +263,47 @@ async fn real_reports_classify_skips_failures_and_redact_host_data() {
     assert_ne!(missing.status, RealStatus::Pass);
 }
 
+#[cfg(all(feature = "real-binaries", feature = "tier2"))]
+#[test]
+fn internal_tier2_flag_rejects_external_root_without_writing_config() {
+    let external = tempfile::tempdir().expect("external root");
+    let config_dir = external.path().join("codex");
+    std::fs::create_dir_all(&config_dir).expect("external config dir");
+    let sentinel = config_dir.join("config.toml");
+    std::fs::write(&sentinel, "external-sentinel").expect("sentinel");
+    let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
+    let output = Command::new(binary)
+        .args([
+            "--real",
+            "--entry",
+            "codex",
+            "--tier",
+            "tier2",
+            "--internal-tier2-child",
+            external.path().to_str().expect("utf8 path"),
+            "--timeout-ms",
+            "5000",
+        ])
+        .env("AGENTS_HUB_CONFORMANCE_TIER2_CHILD", "1")
+        .output()
+        .expect("run internal tier2 binary");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let report: RealConformanceReport = serde_json::from_str(stdout.trim()).expect("real JSON");
+    assert!(report.status.is_failure());
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.code.as_deref() == Some("PRIVATE_ENV_REJECTED")),
+        "{report:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&sentinel).expect("sentinel read"),
+        "external-sentinel"
+    );
+}
+
 #[cfg(feature = "real-binaries")]
 #[test]
 fn real_binary_exits_nonzero_for_enabled_tier2_request() {
@@ -313,6 +354,112 @@ async fn local_acp_process_probe_and_reclaim_pass() {
     assert!(report.reclaim.is_some(), "{report:?}");
     assert!(report.checks.iter().any(|check| check.name == "probe"));
     assert!(report.checks.iter().any(|check| check.name == "cancel_close"));
+}
+
+#[cfg(all(unix, feature = "real-binaries"))]
+#[tokio::test]
+async fn real_open_timeout_reports_unverified_reclaim_evidence_after_probe_success() {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let root = tempfile::TempDir::new().expect("temporary root");
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).expect("private bin");
+    let counter = root.path().join("probe-counter");
+    let conformance = env!("CARGO_BIN_EXE_agents-hub-conformance");
+    let source = root.path().join("fake_peer.c");
+    let program = bin.join("hermes");
+    let c_string = |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+    let c_source = format!(
+        r#"#include <fcntl.h>
+#include <unistd.h>
+int main(void) {{
+    const char *counter = {counter};
+    if (access(counter, F_OK) != 0) {{
+        int fd = open(counter, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd >= 0) {{
+            (void)write(fd, "1", 1);
+            (void)close(fd);
+        }}
+        execl({conformance}, "agents-hub-conformance", "acp", (char *)0);
+        return 127;
+    }}
+    for (;;) {{
+        (void)sleep(30);
+    }}
+}}
+"#,
+        counter = c_string(counter.to_str().expect("counter path")),
+        conformance = c_string(conformance),
+    );
+    std::fs::write(&source, c_source).expect("write C fixture source");
+    let compiler = std::env::var_os("CC")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/cc"));
+    let compiled = Command::new(&compiler)
+        .arg("-O0")
+        .arg("-o")
+        .arg(&program)
+        .arg(&source)
+        .output()
+        .expect("compile trusted ACP fixture");
+    assert!(
+        compiled.status.success(),
+        "compiler failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let uid = std::fs::metadata(&home).expect("home metadata").uid();
+    let env = agents_hub_core::discovery::ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home,
+        uid,
+        deadline: Duration::from_secs(5),
+        env: HashMap::new(),
+    };
+    let report = agents_hub_conformance::run_real_with_env(
+        RealConformanceRequest {
+            entry: "hermes".to_owned(),
+            tier: ConformanceTier::Tier1,
+            timeout: Duration::from_secs(30),
+        },
+        env,
+        root.path().to_path_buf(),
+    )
+    .await;
+    assert_eq!(report.status, RealStatus::Unverified, "{report:?}");
+    assert!(counter.exists(), "probe did not launch the fake peer: {report:?}");
+    let probe = report
+        .checks
+        .iter()
+        .find(|check| check.name == "probe")
+        .expect("probe check");
+    assert_eq!(probe.status, RealStatus::Pass, "{report:?}");
+    let handshake = report
+        .checks
+        .iter()
+        .find(|check| check.name == "handshake")
+        .expect("handshake check");
+    assert_eq!(handshake.status, RealStatus::Unverified, "{report:?}");
+    assert_eq!(handshake.code.as_deref(), Some("TIMEOUT"), "{report:?}");
+    assert!(
+        handshake
+            .evidence
+            .iter()
+            .any(|line| line == "reclaim=unverified"),
+        "{report:?}"
+    );
+    assert!(
+        !handshake
+            .evidence
+            .iter()
+            .any(|line| line == "reclaim=clean"),
+        "{report:?}"
+    );
+    assert!(report.reclaim.is_none(), "{report:?}");
 }
 
 #[cfg(feature = "real-binaries")]

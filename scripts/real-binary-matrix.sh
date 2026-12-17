@@ -101,7 +101,8 @@ if [[ $MODE != dry-run ]]; then
       CONFORMANCE="$ROOT/target/debug/agents-hub-conformance"
     fi
     if [[ -z $CONFORMANCE ]]; then
-      cargo build --locked -p agents-hub-conformance --features tier2
+      # Cargo.lock is untracked, so a clean checkout cannot satisfy --locked.
+      cargo build -p agents-hub-conformance --features tier2
       CONFORMANCE="$ROOT/target/debug/agents-hub-conformance"
     fi
   fi
@@ -111,14 +112,24 @@ fi
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/agents-hub-real-matrix.XXXXXX")
 chmod 700 "$TMP"
 HOME_DIR="$TMP/home"
-mkdir -p "$HOME_DIR"/{.config,.local/share,.cache,.codex,.dsh} "$TMP/bin"
-chmod 700 "$HOME_DIR" "$HOME_DIR"/{.config,.local,.local/share,.cache,.codex,.dsh}
+mkdir -p "$HOME_DIR"/{.config,.local/bin,.local/share,.cache,.codex,.dsh} "$TMP/bin"
+chmod 700 "$HOME_DIR" "$HOME_DIR"/{.config,.local,.local/bin,.local/share,.cache,.codex,.dsh}
+
+# Discover host binaries through symlinks inside the private HOME, matching
+# the ACP handshake probes. No host config or credential directory is copied.
+for command in $(jq -r '.runtimes[].command' "$ROWS" | sort -u) node; do
+  host_bin=$(command -v "$command" 2>/dev/null || true)
+  if [[ -n $host_bin && -f $host_bin ]]; then
+    ln -s "$host_bin" "$HOME_DIR/.local/bin/$command" ||
+      die "failed to create private symlink for $command"
+  fi
+done
 
 # Build the environment from scratch: provider keys, proxies, SSH agents and
 # vendor cloud tokens cannot cross this boundary.
 CLEAN_ENV=(
   "HOME=$HOME_DIR" "USER=${USER:-$(id -un)}" "LOGNAME=${USER:-$(id -un)}"
-  "PATH=${PATH:-/usr/bin:/bin}" "LANG=${LANG:-C}" "LC_ALL=${LC_ALL:-C}"
+  "PATH=$HOME_DIR/.local/bin:$HOME_DIR/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" "LANG=${LANG:-C}" "LC_ALL=${LC_ALL:-C}"
   "LC_CTYPE=${LC_CTYPE:-C}" "TERM=${TERM:-dumb}" "SHELL=/bin/sh" "TMPDIR=$TMP"
   "XDG_CONFIG_HOME=$HOME_DIR/.config" "XDG_DATA_HOME=$HOME_DIR/.local/share"
   "XDG_CACHE_HOME=$HOME_DIR/.cache" "CODEX_HOME=$HOME_DIR/.codex" "DSH_HOME=$HOME_DIR/.dsh"
@@ -207,6 +218,10 @@ while IFS= read -r row; do
       if [[ $version_matches != true ]]; then
         status=fail
         code=VERSION_MISMATCH
+        runner_exit=1
+      elif [[ $installed == true && $status == skipped_missing_binary ]]; then
+        status=fail
+        code=DISCOVERY_MISSING
         runner_exit=1
       fi
     fi
