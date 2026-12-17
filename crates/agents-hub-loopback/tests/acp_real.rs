@@ -180,10 +180,9 @@ fn safe_path() -> OsString {
     for name in ["node", "opencode", "agy", "kimi"] {
         if let Some(parent) =
             find_program(name).and_then(|path| path.parent().map(Path::to_path_buf))
+            && !paths.contains(&parent)
         {
-            if !paths.contains(&parent) {
-                paths.push(parent);
-            }
+            paths.push(parent);
         }
     }
     for fixed in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
