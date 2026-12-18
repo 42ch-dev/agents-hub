@@ -1283,7 +1283,14 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("http_proxy", "http://127.0.0.1:9"),
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("https_proxy", "http://127.0.0.1:9"),
+        ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("all_proxy", "http://127.0.0.1:9"),
+        ("NO_PROXY", "http://127.0.0.1:9"),
+        ("no_proxy", "http://127.0.0.1:9"),
         ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
     ]);
     let _host_env = HostEnv::set(&vars);
@@ -1324,10 +1331,22 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
         env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
         Some("/tmp/agents-hub-xdg")
     );
-    assert_eq!(
-        env_object.get("HTTPS_PROXY").and_then(Value::as_str),
-        Some("http://127.0.0.1:9")
-    );
+    for proxy in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        assert_eq!(
+            env_object.get(proxy).and_then(Value::as_str),
+            Some("http://127.0.0.1:9"),
+            "ordinary proxy value was not forwarded: {proxy}"
+        );
+    }
     assert_eq!(
         env_object.get("SSL_CERT_FILE").and_then(Value::as_str),
         Some("/tmp/agents-hub-cert.pem")
@@ -1355,15 +1374,31 @@ async fn authenticated_proxy_values_are_refused_for_spawn_path() {
     let _lock = lock_env();
     let mut vars = vec![
         (
+            "HTTP_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "http_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
             "HTTPS_PROXY",
             "http://user:sentinel-proxy-pass@proxy.example:8080",
         ),
         (
             "https_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("ALL_PROXY", "//user:sentinel-proxy-pass@proxy.example:8080"),
+        (
+            "all_proxy",
             "http://user:sentinel-proxy-pass@proxy.example:8080",
         ),
-        ("HTTP_PROXY", "http://127.0.0.1:9"),
-        ("http_proxy", "http://127.0.0.1:9"),
+        (
+            "NO_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("no_proxy", "//user:sentinel-proxy-pass@proxy.example:8080"),
     ];
     vars.push(("OMP_AGENT_DIR", "/tmp/agents-hub-ambient-omp-agent"));
     let _host_env = HostEnv::set(&vars);
@@ -1383,7 +1418,17 @@ async fn authenticated_proxy_values_are_refused_for_spawn_path() {
         fs::read_to_string(private_run_dir(&dir).join("fixture-env.json")).expect("fixture env");
     let env: Value = serde_json::from_str(&env_text).expect("env json");
     let env_object = env.as_object().expect("env object");
-    for key in ["HTTPS_PROXY", "https_proxy", "OMP_AGENT_DIR"] {
+    for key in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "OMP_AGENT_DIR",
+    ] {
         assert!(
             !env_object.contains_key(key),
             "isolated child inherited forbidden variable: {key}"
@@ -1391,14 +1436,6 @@ async fn authenticated_proxy_values_are_refused_for_spawn_path() {
     }
     assert!(!env_text.contains("sentinel-proxy-pass"));
     assert!(!env_text.contains("/tmp/agents-hub-ambient-omp-agent"));
-    assert_eq!(
-        env_object.get("HTTP_PROXY").and_then(Value::as_str),
-        Some("http://127.0.0.1:9")
-    );
-    assert_eq!(
-        env_object.get("http_proxy").and_then(Value::as_str),
-        Some("http://127.0.0.1:9")
-    );
     let run_dir = private_run_dir(&dir);
     assert_eq!(
         fs::canonicalize(

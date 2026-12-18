@@ -99,6 +99,7 @@ const SECRET_ENV: [(&str, &str); 5] = [
 ];
 
 struct Fixture {
+    _host_env: HostEnv,
     _root: TempDir,
     home: PathBuf,
     counter: Mutex<u32>,
@@ -125,7 +126,11 @@ impl Fixture {
         fs::copy(env!("CARGO_BIN_EXE_dsh-fixture"), &executable).expect("copy fixture");
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("mode");
+        let temp_root = root.path().join("tmp");
+        fs::create_dir_all(&temp_root).expect("fixture temp root");
+        let host_env = HostEnv::set(&[("TMPDIR", temp_root.to_str().expect("utf8 temp root"))]);
         Self {
+            _host_env: host_env,
             _root: root,
             home,
             counter: Mutex::new(0),
@@ -530,13 +535,7 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
     let temp = std::env::temp_dir();
     let scenario = temp.join("fixture-scenario");
     let env_file = temp.join("fixture-env.json");
-    let pids_file = temp.join("fixture-pids");
-    let args_file = temp.join("fixture-args.json");
-    let _ = fs::remove_file(&env_file);
-    let _ = fs::remove_file(&pids_file);
-    let _ = fs::remove_file(&args_file);
     fs::write(&scenario, "cancel-waiting").expect("scenario");
-    let before = temp_attempt_dirs();
     let driver = loopback_driver("http://127.0.0.1:8080/v1");
     let probe_task = tokio::spawn(async move { driver.probe(&runtime, &registry).await });
     for _ in 0..1000 {
@@ -546,23 +545,33 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(env_file.exists(), "loopback child never started");
+    let env: Value = serde_json::from_str(&fs::read_to_string(&env_file).expect("fixture env"))
+        .expect("fixture env json");
+    let attempt = attempt_dir(&env);
+    assert!(
+        attempt.starts_with(&temp),
+        "attempt dir must live under the owned temp root: {}",
+        attempt.display()
+    );
+    assert!(
+        attempt.exists(),
+        "observed attempt dir must exist before abort"
+    );
     probe_task.abort();
-    let _ = probe_task.await;
-    for _ in 0..100 {
-        if temp_attempt_dirs() == before {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    match probe_task.await {
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => panic!("probe join failed: {error}"),
+        Ok(result) => panic!("aborted probe unexpectedly completed: {result:?}"),
     }
-    assert_eq!(
-        temp_attempt_dirs(),
-        before,
+    assert!(
+        !attempt.exists(),
         "abandoned probe leaked its attempt directory"
     );
-    let _ = fs::remove_file(&scenario);
-    let _ = fs::remove_file(&env_file);
-    let _ = fs::remove_file(&pids_file);
-    let _ = fs::remove_file(&args_file);
+    assert!(
+        temp_attempt_dirs().is_empty(),
+        "abandoned probe left attempt directories: {:?}",
+        temp_attempt_dirs()
+    );
 }
 
 #[tokio::test]
@@ -571,7 +580,14 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("http_proxy", "http://127.0.0.1:9"),
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("https_proxy", "http://127.0.0.1:9"),
+        ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("all_proxy", "http://127.0.0.1:9"),
+        ("NO_PROXY", "http://127.0.0.1:9"),
+        ("no_proxy", "http://127.0.0.1:9"),
         ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
     ]);
     let _host_env = HostEnv::set(&vars);
@@ -653,6 +669,68 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     assert_clean_proof(&proof);
     assert!(!attempt.exists(), "attempt dir survived close");
     assert_no_group_members(pids[0]).await;
+}
+
+#[tokio::test]
+async fn authenticated_proxy_values_are_refused_for_dsh_spawn() {
+    let _lock = lock_env();
+    let unsafe_proxies = [
+        (
+            "HTTP_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "http_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "HTTPS_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "https_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("ALL_PROXY", "//user:sentinel-proxy-pass@proxy.example:8080"),
+        (
+            "all_proxy",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "NO_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("no_proxy", "//user:sentinel-proxy-pass@proxy.example:8080"),
+    ];
+    let _host_env = HostEnv::set(&unsafe_proxies);
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".into(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("turn");
+    let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
+    let env: Value = serde_json::from_str(&env_text).expect("env json");
+    let env_object = env.as_object().expect("env object");
+    for (name, _) in unsafe_proxies {
+        assert!(
+            !env_object.contains_key(name),
+            "authenticated proxy variable leaked: {name}"
+        );
+    }
+    assert!(
+        !env_text.contains("sentinel-proxy-pass"),
+        "authenticated proxy value leaked"
+    );
+    session.close().await.expect("close");
 }
 
 #[tokio::test]

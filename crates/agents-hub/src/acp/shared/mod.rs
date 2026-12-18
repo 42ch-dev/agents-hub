@@ -36,7 +36,9 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::acp::agentic::permission_response;
 use crate::acp_agent::ClientInfo;
-use crate::supervise::env::non_secret_env;
+use crate::supervise::env::{
+    acp_extension_env_key_allowed, credential_shaped_env_key, non_secret_env,
+};
 
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
@@ -540,10 +542,16 @@ async fn spawn_acp(
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let mut env = non_secret_env();
     for key in &verified.env_keys {
-        if crate::supervise::env::credential_shaped_env_key(key) {
+        if credential_shaped_env_key(key) {
             return Err(refused(
                 Refusal::InvalidInput,
                 "ACP runtime env_keys must not name credential-shaped variables",
+            ));
+        }
+        if !acp_extension_env_key_allowed(key) {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "ACP runtime env_keys must name only approved extension variables",
             ));
         }
         if env.iter().any(|(name, _)| name == key) {

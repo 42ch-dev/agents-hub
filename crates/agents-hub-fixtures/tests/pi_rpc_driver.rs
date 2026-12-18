@@ -455,7 +455,14 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("http_proxy", "http://127.0.0.1:9"),
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("https_proxy", "http://127.0.0.1:9"),
+        ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("all_proxy", "http://127.0.0.1:9"),
+        ("NO_PROXY", "http://127.0.0.1:9"),
+        ("no_proxy", "http://127.0.0.1:9"),
         ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
     ]);
     let _host_env = HostEnv::set(&vars);
@@ -540,6 +547,67 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
         "stdin EOF was not observed"
     );
     assert_no_private_home(&dir);
+}
+
+#[tokio::test]
+async fn authenticated_proxy_values_are_refused_for_pi_spawn() {
+    let _env = lock_env();
+    let unsafe_proxies = [
+        (
+            "HTTP_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "http_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "HTTPS_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "https_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("ALL_PROXY", "//user:sentinel-proxy-pass@proxy.example:8080"),
+        (
+            "all_proxy",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "NO_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("no_proxy", "//user:sentinel-proxy-pass@proxy.example:8080"),
+    ];
+    let _host_env = HostEnv::set(&unsafe_proxies);
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let recorder = Arc::new(Recorder::default());
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "Hello @file.txt".to_owned(),
+            },
+            recorder.as_ref(),
+        )
+        .await
+        .expect("positive turn");
+    let env = read_env(&dir);
+    for (name, _) in unsafe_proxies {
+        assert!(
+            !env.contains_key(name),
+            "authenticated proxy variable leaked: {name}"
+        );
+    }
+    assert!(
+        !env.values()
+            .any(|value| value.contains("sentinel-proxy-pass")),
+        "authenticated proxy value leaked"
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
 }
 
 #[tokio::test]

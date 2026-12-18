@@ -1265,16 +1265,24 @@ async fn bounded_session_times_out_cancel_join_when_cancel_never_settles() {
             .expect("cancel must be entered after the turn timeout");
     });
     let started = std::time::Instant::now();
-    let error = session
-        .turn(
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.turn(
             TurnRequest::Agentic {
                 prompt: "hang".to_owned(),
             },
             &NoopSink,
-        )
-        .await
-        .expect_err("hanging cancel must not hang the hub");
+        ),
+    )
+    .await;
     let elapsed = started.elapsed();
+    let error = match result {
+        Ok(Err(error)) => error,
+        Ok(Ok(outcome)) => panic!("hanging cancel unexpectedly succeeded: {outcome:?}"),
+        Err(_) => panic!(
+            "independent 10s watchdog expired before turn returned; inner Timeout was not observed after {elapsed:?}"
+        ),
+    };
     assert_eq!(error.code, Refusal::Timeout);
     assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 1);
     assert!(

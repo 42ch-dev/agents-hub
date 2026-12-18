@@ -49,10 +49,14 @@ fn proxy_value_is_eligible(value: &std::ffi::OsStr) -> bool {
     let Some(text) = value.to_str() else {
         return false;
     };
-    let rest = text
-        .trim()
-        .split_once("://")
-        .map_or(text.trim(), |(_, rest)| rest);
+    let trimmed = text.trim();
+    let rest = if let Some((_, authority)) = trimmed.split_once("://") {
+        authority
+    } else if let Some(authority) = trimmed.strip_prefix("//") {
+        authority
+    } else {
+        trimmed
+    };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     !authority.contains('@')
 }
@@ -71,6 +75,17 @@ pub(crate) fn credential_shaped_env_key(name: &str) -> bool {
     ]
     .iter()
     .any(|marker| upper.contains(marker))
+}
+
+/// Returns whether a custom ACP environment extension key is in the approved non-secret namespace.
+pub(crate) fn acp_extension_env_key_allowed(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("FIXTURE_")
+        .or_else(|| name.strip_prefix("AGENTS_HUB_"))
+    else {
+        return false;
+    };
+    !rest.is_empty() && !ENV_ALLOWLIST.contains(&name) && !credential_shaped_env_key(name)
 }
 
 /// Collects the present allowlisted non-credential pairs in declaration order.
@@ -97,28 +112,88 @@ pub(crate) fn apply_non_secret_env(command: &mut tokio::process::Command) {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::ENV_ALLOWLIST;
+
+    const PROXY_SPELLINGS: [&str; 8] = [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ];
 
     #[test]
     fn allowlist_pins_proxy_spellings_and_never_credentials() {
         assert_eq!(ENV_ALLOWLIST.len(), 30);
-        for proxy in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ] {
+        for proxy in PROXY_SPELLINGS {
             assert!(ENV_ALLOWLIST.contains(&proxy), "missing {proxy}");
+            assert!(super::proxy_key(proxy), "not treated as proxy: {proxy}");
         }
         for key in ENV_ALLOWLIST {
             assert!(
                 !super::credential_shaped_env_key(key),
                 "credential-shaped key: {key}"
             );
+        }
+    }
+
+    #[test]
+    fn proxy_values_with_userinfo_are_rejected_in_absolute_and_scheme_relative_forms() {
+        for value in [
+            "http://user:sentinel@proxy.example:8080",
+            "https://user:sentinel@proxy.example:8080",
+            "socks5://user:pass@proxy.example:1080",
+            "//user:sentinel@proxy.example:8080",
+            "  //user@proxy.example  ",
+            "http://user@host",
+        ] {
+            assert!(
+                !super::proxy_value_is_eligible(OsStr::new(value)),
+                "userinfo value was accepted: {value}"
+            );
+        }
+        for value in [
+            "",
+            "http://127.0.0.1:9",
+            "https://proxy.example:8080",
+            "//proxy.example:8080",
+            "proxy.example:8080",
+        ] {
+            assert!(
+                super::proxy_value_is_eligible(OsStr::new(value)),
+                "ordinary proxy value was rejected: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn acp_extension_policy_admits_only_approved_non_secret_names() {
+        for key in [
+            "FIXTURE_PLAN",
+            "FIXTURE_PID_FILE",
+            "AGENTS_HUB_TEST_FORWARD",
+        ] {
+            assert!(super::acp_extension_env_key_allowed(key), "{key}");
+        }
+        for key in [
+            "GITHUB_PAT",
+            "CUSTOM_MODE",
+            "PATH",
+            "HTTPS_PROXY",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "FIXTURE_",
+            "AGENTS_HUB_",
+            "FIXTURE_API_KEY",
+            "AGENTS_HUB_TOKEN",
+            "AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET",
+        ] {
+            assert!(!super::acp_extension_env_key_allowed(key), "{key}");
         }
     }
 }

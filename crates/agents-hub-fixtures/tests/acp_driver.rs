@@ -1103,7 +1103,14 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     vars.extend([
         ("FIXTURE_PLAN", "echo 1 1"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("http_proxy", "http://127.0.0.1:9"),
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("https_proxy", "http://127.0.0.1:9"),
+        ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("all_proxy", "http://127.0.0.1:9"),
+        ("NO_PROXY", "http://127.0.0.1:9"),
+        ("no_proxy", "http://127.0.0.1:9"),
         ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
     ]);
     let _host_env = HostEnv::set(&vars);
@@ -1206,7 +1213,83 @@ async fn credential_shaped_env_key_is_refused_at_spawn_boundary() {
     let wrapper = root.path().join("env-wrapper");
     fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
     set_mode(&wrapper, 0o755);
-    let _host_env = HostEnv::set(&[("OPENAI_API_KEY", "sentinel-openai-key")]);
+    let _host_env = HostEnv::set(&[
+        ("OPENAI_API_KEY", "sentinel-openai-key"),
+        ("GITHUB_PAT", "sentinel-github-pat"),
+        (
+            "HTTPS_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("CUSTOM_MODE", "sentinel-custom-mode"),
+    ]);
+    let registry = RuntimeRegistry::new();
+    let transport = Transport::Acp {
+        args: vec![
+            env_out.to_string_lossy().into_owned(),
+            fixture_path.to_string_lossy().into_owned(),
+        ],
+    };
+    for key in ["OPENAI_API_KEY", "GITHUB_PAT", "HTTPS_PROXY", "CUSTOM_MODE"] {
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "credential-env".to_owned(),
+            transport.clone(),
+            &wrapper,
+            Vec::new(),
+        )
+        .expect("verify env wrapper")
+        .with_launch(None, vec![key.to_owned()]);
+        let runtime = registry.issue(verified);
+        let refusal = AcpDriver::new()
+            .probe(&runtime, &registry)
+            .await
+            .expect_err("disallowed env key must be refused");
+        assert_eq!(refusal.code, Refusal::InvalidInput, "key {key}");
+    }
+    assert!(
+        !env_out.exists(),
+        "refused spawn must not execute the wrapper"
+    );
+}
+
+#[tokio::test]
+async fn authenticated_proxy_values_are_refused_for_acp_spawn() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let env_out = root.path().join("child-env.txt");
+    let fixture_path = PathBuf::from(env!("CARGO_BIN_EXE_acp-peer-fixture"));
+    let wrapper = root.path().join("env-wrapper");
+    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
+    set_mode(&wrapper, 0o755);
+    let unsafe_proxies = [
+        (
+            "HTTP_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "http_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "HTTPS_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "https_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("ALL_PROXY", "//user:sentinel-proxy-pass@proxy.example:8080"),
+        (
+            "all_proxy",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "NO_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("no_proxy", "//user:sentinel-proxy-pass@proxy.example:8080"),
+        ("FIXTURE_PLAN", "echo 1 1"),
+    ];
+    let _host_env = HostEnv::set(&unsafe_proxies);
     let registry = RuntimeRegistry::new();
     let transport = Transport::Acp {
         args: vec![
@@ -1215,23 +1298,34 @@ async fn credential_shaped_env_key_is_refused_at_spawn_boundary() {
         ],
     };
     let verified = agents_hub::VerifiedRuntime::verify(
-        "credential-env".to_owned(),
+        "proxy-env".to_owned(),
         transport,
         &wrapper,
         Vec::new(),
     )
     .expect("verify env wrapper")
-    .with_launch(None, vec!["OPENAI_API_KEY".to_owned()]);
+    .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
     let runtime = registry.issue(verified);
-    let refusal = AcpDriver::new()
+    AcpDriver::new()
         .probe(&runtime, &registry)
         .await
-        .expect_err("credential-shaped env key must be refused");
-    assert_eq!(refusal.code, Refusal::InvalidInput);
+        .expect("probe through env wrapper");
+    let env_text = fs::read_to_string(&env_out).expect("child environment");
+    let child: std::collections::HashMap<&str, &str> = env_text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    for (name, _) in &unsafe_proxies[..8] {
+        assert!(
+            !child.contains_key(name),
+            "authenticated proxy variable leaked: {name}"
+        );
+    }
     assert!(
-        !env_out.exists(),
-        "refused spawn must not execute the wrapper"
+        !env_text.contains("sentinel-proxy-pass"),
+        "authenticated proxy value leaked"
     );
+    assert_eq!(child.get("FIXTURE_PLAN").copied(), Some("echo 1 1"));
 }
 
 #[tokio::test]
@@ -1418,7 +1512,7 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
         spec.program = "bin/acp-peer-fixture".to_owned();
     });
     push("bad env key", |spec| {
-        spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
+        spec.env_keys = vec!["GITHUB_PAT".to_owned()];
     });
     for (label, spec) in cases {
         let error = hub
