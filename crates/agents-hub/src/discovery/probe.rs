@@ -875,9 +875,8 @@ mod tests {
         let body = "set -l p (command -v $c 2>/dev/null)";
         let print = "string match -q '/*' -- $p; and printf '%s\\t%s\\n' $c $p";
         for count in [1usize, 16, 128] {
-            let commands: Vec<String> = (0..count)
-                .map(|index| format!("ke-fish-{index}"))
-                .collect();
+            let commands: Vec<String> =
+                (0..count).map(|index| format!("ke-fish-{index}")).collect();
             let script = script_for(ProbeShell::Fish, &commands, &frame);
             let lines: Vec<&str> = script.lines().collect();
             assert_eq!(
@@ -931,11 +930,8 @@ mod tests {
     async fn run_batch_bounds_stdout_at_one_mebibyte() {
         let dir = tempfile::tempdir().expect("probe temp dir");
         let program = dir.path().join("oversized-shell.sh");
-        fs::write(
-            &program,
-            "#!/bin/sh\n/usr/bin/head -c 1200000 /dev/zero\n",
-        )
-        .expect("write probe shell");
+        fs::write(&program, "#!/bin/sh\n/usr/bin/head -c 1200000 /dev/zero\n")
+            .expect("write probe shell");
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
             .expect("chmod probe shell");
         let env = probe_env(dir.path(), Duration::from_secs(5));
@@ -952,9 +948,9 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         match answer {
             ShellAnswer::Failed(failure) => assert!(
-                failure
-                    .detail
-                    .contains(&format!("probe stdout exceeded {MAX_PROBE_STDOUT_BYTES} bytes")),
+                failure.detail.contains(&format!(
+                    "probe stdout exceeded {MAX_PROBE_STDOUT_BYTES} bytes"
+                )),
                 "{failure:?}"
             ),
             ShellAnswer::Clean(probe) => panic!("oversized stdout must fail: {probe:?}"),

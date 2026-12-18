@@ -237,7 +237,9 @@ mod tests {
         };
         assert_eq!(failure.shell, ProbeShell::Sh);
         assert!(
-            failure.detail.contains("discovery staging directory failed"),
+            failure
+                .detail
+                .contains("discovery staging directory failed"),
             "{failure:?}"
         );
         let manifest = Manifest::parse(
@@ -252,9 +254,6 @@ mod tests {
         ));
         assert_eq!(report.candidates.len(), 1);
         assert_eq!(report.candidates[0].0, "ke-missing");
-        assert!(matches!(
-            report.candidates[0].1,
-            Discovered::ProbeFailed(_)
-        ));
+        assert!(matches!(report.candidates[0].1, Discovered::ProbeFailed(_)));
     }
 }
