@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::supervise::env::non_secret_env;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
@@ -19,8 +20,8 @@ use crate::supervise::{
 use crate::{
     Attestation, Capabilities, CatalogSource, Destination, Driver, DriverId, FrameSink,
     ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -648,6 +649,12 @@ impl Driver for OmpRpcDriver {
                 "runtime transport is not omp RPC",
             ));
         }
+        if options.profile != SessionProfile::PureReasoning {
+            return Err(refused(
+                Refusal::Unsupported,
+                "omp RPC supports only PureReasoning sessions",
+            ));
+        }
         let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
             refused(
                 Refusal::InvalidInput,
@@ -667,7 +674,6 @@ impl Driver for OmpRpcDriver {
             writes: Arc::new(RpcWriteObservation::default()),
             runtime: runtime.clone(),
             registry: registry.clone(),
-            cwd,
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
@@ -1047,6 +1053,15 @@ struct Process {
     inbox_failure: Option<Refusal>,
     matched_assistant: bool,
     consent: Destination,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.reader.abort();
+        if let Some(run_dir) = self.run_dir.take() {
+            let _ = fs::remove_dir_all(run_dir);
+        }
+    }
 }
 
 impl Process {
@@ -1613,12 +1628,13 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
     }
 }
 
-fn create_run_dir(caller_cwd: &Path) -> Result<PathBuf, Refused> {
+fn create_run_dir() -> Result<PathBuf, Refused> {
     use std::os::unix::fs::DirBuilderExt;
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
     for _ in 0..100 {
         let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        let run_dir = caller_cwd.join(format!(".omp-run-{}-{nonce}", std::process::id()));
+        let run_dir = base.join(format!("omp-run-{}-{nonce}", std::process::id()));
         match std::fs::DirBuilder::new().mode(0o700).create(&run_dir) {
             Ok(()) => return Ok(run_dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -1639,7 +1655,6 @@ pub struct OmpRpcSession {
     writes: Arc<RpcWriteObservation>,
     runtime: RuntimeHandle,
     registry: RuntimeRegistry,
-    cwd: PathBuf,
     closed: AtomicBool,
     active: AtomicBool,
     cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
@@ -1672,7 +1687,7 @@ impl OmpRpcSession {
     async fn create_process(&self, consent: &Destination) -> Result<Process, Refused> {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
-        let run_dir = create_run_dir(&self.cwd)?;
+        let run_dir = create_run_dir()?;
         let result = Self::create_process_in(&verified, &run_dir, consent).await;
         match result {
             Ok(mut process) => {
@@ -1743,12 +1758,7 @@ impl OmpRpcSession {
         ];
         let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
 
-        let mut env: Vec<(String, OsString)> = Vec::new();
-        for name in ENV_ALLOWLIST {
-            if let Some(value) = std::env::var_os(name) {
-                env.push(((*name).to_owned(), value));
-            }
-        }
+        let mut env = non_secret_env();
         env.push(("HOME".to_owned(), cwd.as_os_str().to_owned()));
 
         let spawned = Supervisor::new()
@@ -2041,7 +2051,6 @@ mod tests {
     };
     use crate::{Refusal, RuntimeRegistry, Session, SessionHandle};
     use serde_json::json;
-    use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tokio::sync::{Mutex, Notify};
@@ -2054,7 +2063,6 @@ mod tests {
             writes: Arc::new(super::RpcWriteObservation::default()),
             runtime: crate::RuntimeHandle::mint(),
             registry: RuntimeRegistry::new(),
-            cwd: PathBuf::new(),
             closed: AtomicBool::new(true),
             active: AtomicBool::new(false),
             cancel_complete: Mutex::new(None),
@@ -2406,7 +2414,7 @@ mod tests {
         let caller = root.path();
         let sentinel = caller.join("fixture-scenario");
         std::fs::write(&sentinel, "positive\n").expect("sentinel");
-        let run_dir = super::create_run_dir(caller).expect("run dir");
+        let run_dir = super::create_run_dir().expect("run dir");
         let transport = crate::Transport::Rpc {
             protocol: "omp-rpc".to_owned(),
             args: Vec::new(),

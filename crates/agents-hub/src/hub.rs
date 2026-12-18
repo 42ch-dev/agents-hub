@@ -17,7 +17,8 @@ use crate::{
     SessionOptions, SessionProfile, Transport, TurnOutcome, TurnRequest,
 };
 
-const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);
+pub(crate) const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);
+const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 type DriverEntries = Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>;
 
@@ -434,6 +435,11 @@ impl Session for BoundedSession {
         request: TurnRequest,
         sink: &dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
+        if let TurnRequest::OneShot(task) = &request
+            && (task.deadline.is_zero() || task.deadline > MAX_TURN_TIMEOUT)
+        {
+            return Err(Refusal::InvalidInput.into());
+        }
         let bound = match (self.timeout, &request) {
             (Some(timeout), TurnRequest::OneShot(task)) => Some(timeout.min(task.deadline)),
             (Some(timeout), _) => Some(timeout),
@@ -467,38 +473,40 @@ impl Session for BoundedSession {
             () = tokio::time::sleep_until(deadline) => {
                 let cancel = self.inner.cancel();
                 tokio::pin!(cancel);
-                let mut turn_done = false;
-                let mut cancel_done = false;
-                let mut cancel_result = Ok(());
-                let mut join_turn = false;
-                while !cancel_done || (join_turn && !turn_done) {
-                    tokio::select! {
-                        result = &mut turn, if !turn_done => {
-                            turn_done = true;
-                            let _ = result;
-                        }
-                        result = &mut cancel, if !cancel_done => {
-                            cancel_done = true;
-                            match result {
-                                Err(error)
-                                    if matches!(
-                                        error.code,
-                                        Refusal::HandleClosed | Refusal::InvalidInput
-                                    ) =>
-                                {
-                                    join_turn = true;
+                let joined = tokio::time::timeout(CANCEL_JOIN_BUDGET, async {
+                    let mut turn_done = false;
+                    let mut cancel_done = false;
+                    let mut cancel_result = Ok(());
+                    let mut join_turn = false;
+                    while !cancel_done || (join_turn && !turn_done) {
+                        tokio::select! {
+                            result = &mut turn, if !turn_done => {
+                                turn_done = true;
+                                let _ = result;
+                            }
+                            result = &mut cancel, if !cancel_done => {
+                                cancel_done = true;
+                                match result {
+                                    Err(error)
+                                        if matches!(
+                                            error.code,
+                                            Refusal::HandleClosed | Refusal::InvalidInput
+                                        ) =>
+                                    {
+                                        join_turn = true;
+                                    }
+                                    other => cancel_result = other,
                                 }
-                                other => cancel_result = other,
                             }
                         }
                     }
+                    cancel_result
+                })
+                .await;
+                match joined {
+                    Ok(Err(error)) if error.code != Refusal::Timeout => return Err(error),
+                    Ok(_) | Err(_) => return Err(Refusal::Timeout.into()),
                 }
-                if let Err(error) = cancel_result
-                    && error.code != Refusal::Timeout
-                {
-                    return Err(error);
-                }
-                Err(Refusal::Timeout.into())
             }
         }
     }

@@ -896,6 +896,11 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
+        if let TurnRequest::OneShot(task) = &request
+            && (task.deadline.is_zero() || task.deadline > crate::hub::MAX_TURN_TIMEOUT)
+        {
+            return Err(Refusal::InvalidInput.into());
+        }
         let (prompt, schema) = match request {
             TurnRequest::Agentic { prompt } => (prompt, None),
             TurnRequest::PureReasoning(_) => {

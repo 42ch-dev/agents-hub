@@ -15,9 +15,42 @@ use agents_hub::{
     Capabilities, Driver, DriverId, FrameSink, PermissionMode, Refusal, Refused, RuntimeHandle,
     RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
 };
-use agents_hub::{DshApi, DshDriver, DshModelConfig, DshTimeouts, dsh_monotonic_ns};
+use agents_hub::{DshApi, DshDriver, DshModelConfig, DshTimeouts};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "TMPDIR",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HOME",
+    "USER",
+    "SHELL",
+    "TERM",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "OMP_AGENT_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "DSH_HOME",
+    "PI_CODING_AGENT_DIR",
+];
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -241,6 +274,56 @@ fn short_driver(admission: Duration) -> DshDriver {
     })
 }
 
+async fn fixture_env(dir: &Path) -> Value {
+    for _ in 0..1000 {
+        if let Ok(text) = fs::read_to_string(dir.join("fixture-env.json"))
+            && let Ok(value) = serde_json::from_str::<Value>(&text)
+        {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture never wrote fixture-env.json");
+}
+
+fn attempt_dir(env: &Value) -> PathBuf {
+    PathBuf::from(
+        env.get("DSH_ATTEMPT_DIR")
+            .and_then(Value::as_str)
+            .expect("attempt directory env"),
+    )
+}
+
+fn assert_no_caller_attempt_dirs(caller: &Path) {
+    assert!(
+        fs::read_dir(caller)
+            .expect("caller dir")
+            .flatten()
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".dsh-attempt-")),
+        "attempt directory appeared in caller cwd {}",
+        caller.display()
+    );
+}
+
+fn temp_attempt_dirs() -> Vec<PathBuf> {
+    let prefix = format!("dsh-attempt-{}-", std::process::id());
+    let mut dirs: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
+        .expect("temp dir")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
 fn loopback_driver(base_url: &str) -> DshDriver {
     DshDriver::with_model_config(DshModelConfig {
         provider: "loopback".to_owned(),
@@ -272,24 +355,29 @@ async fn loopback_fixture_writes_only_selected_profile_and_reclaims_after_turn()
     let driver = loopback_driver("http://127.0.0.1:8080/v1");
     assert_eq!(driver.declared(), DshDriver::default().declared());
     let (session, dir) = fixture
-        .open_with(&registry, &runtime, "ready-before-poll", driver)
+        .open_with(&registry, &runtime, "positive", driver)
         .await;
-    let attempt = dir
-        .read_dir()
-        .expect("attempt directory")
-        .find_map(|entry| {
-            let path = entry.expect("attempt entry").path();
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".dsh-attempt-"))
-            {
-                Some(path)
-            } else {
-                None
-            }
-        })
-        .expect("private attempt directory");
+    assert_no_caller_attempt_dirs(&dir);
+    let env = fixture_env(&dir).await;
+    let attempt = attempt_dir(&env);
+    assert!(
+        attempt.starts_with(std::env::temp_dir()),
+        "attempt dir must live under temp_dir: {}",
+        attempt.display()
+    );
+    assert_eq!(env["HOME"].as_str(), attempt.to_str());
+    assert_eq!(env["DSH_HOME"].as_str(), attempt.to_str());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&attempt)
+                .expect("attempt dir metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
     let profile = serde_json::from_str::<Value>(
         &fs::read_to_string(attempt.join("profiles/sdk/cordis.patch.yml"))
             .expect("generated profile"),
@@ -338,6 +426,7 @@ async fn loopback_fixture_writes_only_selected_profile_and_reclaims_after_turn()
     let pids = wait_for_pids(&dir).await;
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
+    assert!(!attempt.exists(), "attempt dir survived close");
     assert_no_group_members(pids[0]).await;
 }
 
@@ -347,21 +436,16 @@ async fn default_fixture_does_not_write_a_loopback_profile() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let (session, dir) = fixture.open(&registry, &runtime, "ready-before-poll").await;
-    let attempts: Vec<_> = dir
-        .read_dir()
-        .expect("attempt directory")
-        .map(|entry| entry.expect("attempt entry").path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".dsh-attempt-"))
-        })
-        .collect();
-    assert_eq!(attempts.len(), 1);
-    assert!(!attempts[0].join("profiles/sdk/cordis.patch.yml").exists());
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    assert_no_caller_attempt_dirs(&dir);
+    let env = fixture_env(&dir).await;
+    let attempt = attempt_dir(&env);
+    assert!(attempt.starts_with(std::env::temp_dir()));
+    assert_ne!(env["HOME"].as_str(), attempt.to_str());
+    assert!(!attempt.join("profiles/sdk/cordis.patch.yml").exists());
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
+    assert!(!attempt.exists(), "attempt dir survived close");
 }
 
 #[tokio::test]
@@ -389,137 +473,105 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         resume: false,
     };
     assert_eq!(driver.declared(), expected);
+    let before = temp_attempt_dirs();
     let report = driver.probe(&runtime, &registry).await.expect("probe");
     assert_eq!(report.negotiated, expected);
+    assert_eq!(
+        temp_attempt_dirs(),
+        before,
+        "probe attempt directory was not cleaned up"
+    );
 }
 
 #[tokio::test]
-async fn positive_and_delayed_turns_stream_mapped_frames_with_clean_env() {
+async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     let _lock = lock_env();
-    for scenario in ["ready-before-poll", "delayed-ready"] {
-        let fixture = Fixture::new();
-        let registry = RuntimeRegistry::new();
-        let runtime = fixture.discover(&registry).await;
-        let before_launch = dsh_monotonic_ns();
-        let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
-        let after_launch = dsh_monotonic_ns();
-        let recorder = Recorder::default();
-        let outcome = session
-            .turn(
-                TurnRequest::Agentic {
-                    prompt: "hello".into(),
-                },
-                &recorder,
-            )
-            .await
-            .unwrap_or_else(|error| panic!("turn failed: {error:?}; dir={dir:?}"));
-        assert_eq!(outcome.stop, StopReason::EndTurn);
-        assert_eq!(
-            recorder.frames().len(),
-            5,
-            "mapped text, thought, tool and tool update frames"
-        );
-        assert_eq!(prompt_lines(&dir).len(), 1);
-        let env: Value =
-            serde_json::from_str(&fs::read_to_string(dir.join("fixture-env.json")).expect("env"))
-                .expect("json");
-        let env_keys: Vec<&str> = env
-            .as_object()
-            .expect("env object")
-            .keys()
-            .map(String::as_str)
-            .filter(|key| !key.starts_with("__CF_"))
-            .collect();
-        assert_eq!(
-            env_keys,
-            vec![
-                "DSH_ATTEMPT_DIR",
-                "DSH_ATTEMPT_ID",
-                "DSH_HOME",
-                "DSH_LAUNCH_MONO_NS",
-                "HOME",
-                "PATH",
-                "TMPDIR"
-            ]
-        );
-        let launch_ns: i128 = env["DSH_LAUNCH_MONO_NS"]
-            .as_str()
-            .expect("launch clock")
-            .parse()
-            .expect("launch ns");
-        assert!(
-            launch_ns > 0,
-            "host monotonic clock must produce a non-zero receipt"
-        );
-        assert!(
-            before_launch <= launch_ns && launch_ns <= after_launch,
-            "carrier launch must use the host monotonic clock: {before_launch} <= {launch_ns} <= {after_launch}"
-        );
-        assert!(!env.to_string().contains("DEEPSEEK_API_KEY"));
-        let pids = wait_for_pids(&dir).await;
-        assert_eq!(pids.len(), 1);
-        let proof = session.close().await.expect("close");
-        assert_clean_proof(&proof);
-        assert_no_group_members(pids[0]).await;
-    }
-}
-
-#[tokio::test]
-async fn carrier_refusals_never_write_prompt_and_preserve_reclaim_proof() {
-    let _lock = lock_env();
-    for (scenario, expected) in [
-        ("server-only", Refusal::Timeout),
-        ("client-only", Refusal::Timeout),
-        ("closed-before-ready", Refusal::CapabilityUnproven),
-        ("closed-after-ready", Refusal::CapabilityUnproven),
-        ("wrong-attempt", Refusal::CapabilityUnproven),
-        ("wrong-server", Refusal::CapabilityUnproven),
-        ("wrong-protocol", Refusal::CapabilityUnproven),
-        ("wrong-roster", Refusal::CapabilityUnproven),
-        ("partial-receipt", Refusal::ProtocolError),
-        ("missing-landing", Refusal::ProtocolError),
-        ("late-receipt", Refusal::Timeout),
-    ] {
-        let fixture = Fixture::new();
-        let registry = RuntimeRegistry::new();
-        let runtime = fixture.discover(&registry).await;
-        let dir = fixture.run_dir(scenario);
-        let session = short_driver(Duration::from_millis(250))
-            .open_concrete(
-                &runtime,
-                &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
-            )
-            .await
-            .expect("open");
-        wait_for_pids(&dir).await;
-        let recorder = Recorder::default();
-        let error = tokio::time::timeout(
-            Duration::from_secs(3),
-            session.turn(
-                TurnRequest::Agentic {
-                    prompt: "must not be sent".into(),
-                },
-                &recorder,
-            ),
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    assert_no_caller_attempt_dirs(&dir);
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".into(),
+            },
+            &recorder,
         )
         .await
-        .expect("bounded")
-        .expect_err("carrier refusal");
-        assert_eq!(error.code, expected, "scenario {scenario}: {error}");
+        .unwrap_or_else(|error| panic!("turn failed: {error:?}; dir={dir:?}"));
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        recorder.frames().len(),
+        5,
+        "mapped text, thought, tool and tool update frames"
+    );
+    assert_eq!(prompt_lines(&dir).len(), 1);
+    let env = fixture_env(&dir).await;
+    let env_object = env.as_object().expect("env object");
+    for key in env_object.keys() {
+        if key.starts_with("__CF_") {
+            continue;
+        }
         assert!(
-            prompt_lines(&dir).is_empty(),
-            "scenario {scenario} wrote a prompt"
+            ENV_ALLOWLIST.contains(&key.as_str())
+                || matches!(key.as_str(), "DSH_ATTEMPT_DIR" | "DSH_ATTEMPT_ID"),
+            "unexpected env key: {key}"
         );
-        assert!(recorder.frames().is_empty());
-        let pids = fixture_pids(&dir);
-        assert_clean_proof(&session.close().await.expect("close"));
-        assert_clean_proof(&session.reclaim_proof().await.expect("retained proof"));
-        assert_no_group_members(pids[0]).await;
     }
+    for name in ENV_ALLOWLIST {
+        assert_eq!(
+            env.get(name).and_then(Value::as_str),
+            std::env::var(name).ok().as_deref(),
+            "allowlisted env mismatch: {name}"
+        );
+    }
+    assert!(env_object.contains_key("DSH_ATTEMPT_DIR"));
+    assert!(env_object.contains_key("DSH_ATTEMPT_ID"));
+    assert!(!env_object.contains_key("DSH_LAUNCH_MONO_NS"));
+    assert!(!env_object.contains_key("DEEPSEEK_API_KEY"));
+    let attempt = attempt_dir(&env);
+    assert!(attempt.starts_with(std::env::temp_dir()));
+    assert_ne!(env["HOME"].as_str(), attempt.to_str());
+    let pids = wait_for_pids(&dir).await;
+    assert_eq!(pids.len(), 1);
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert!(!attempt.exists(), "attempt dir survived close");
+    assert_no_group_members(pids[0]).await;
+}
+
+#[tokio::test]
+async fn turn_succeeds_without_receipt_files_and_removes_temp_attempt_dir() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let env = fixture_env(&dir).await;
+    let attempt = attempt_dir(&env);
+    assert!(attempt.starts_with(std::env::temp_dir()));
+    assert!(!attempt.join("mcp-ready.json").exists());
+    assert!(!attempt.join("dsh-ready.json").exists());
+    assert!(!attempt.join("dsh-closed.json").exists());
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "no receipts".into(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("receipt-free turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(prompt_lines(&dir).len(), 1);
+    assert!(!recorder.frames().is_empty());
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert!(!attempt.exists(), "attempt dir survived close");
+    assert_no_caller_attempt_dirs(&dir);
 }
 
 #[tokio::test]
@@ -666,53 +718,13 @@ async fn stalled_read_can_be_cancelled_and_reclaims_tree() {
 }
 
 #[tokio::test]
-async fn late_carrier_observation_and_later_turns_still_admit_timely_proofs() {
-    let _lock = lock_env();
-    for scenario in ["ready-before-poll", "delayed-ready"] {
-        let fixture = Fixture::new();
-        let registry = RuntimeRegistry::new();
-        let runtime = fixture.discover(&registry).await;
-        let dir = fixture.run_dir(scenario);
-        let session = short_driver(Duration::from_millis(400))
-            .open_concrete(
-                &runtime,
-                &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
-            )
-            .await
-            .expect("open");
-        tokio::time::sleep(Duration::from_millis(650)).await;
-        for turn_index in 0..2 {
-            let recorder = Recorder::default();
-            let outcome = session
-                .turn(
-                    TurnRequest::Agentic {
-                        prompt: "late observation".into(),
-                    },
-                    &recorder,
-                )
-                .await
-                .unwrap_or_else(|error| {
-                    panic!("scenario {scenario} turn {turn_index} failed: {error}")
-                });
-            assert_eq!(outcome.stop, StopReason::EndTurn, "scenario {scenario}");
-            assert_eq!(recorder.frames().len(), 5, "scenario {scenario}");
-        }
-        assert_clean_proof(&session.close().await.expect("close"));
-    }
-}
-
-#[tokio::test]
-async fn late_first_poll_without_proofs_does_not_wait_a_fresh_admission_bound() {
+async fn repeated_turns_succeed_without_receipts_even_with_short_admission_budget() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let dir = fixture.run_dir("server-only");
-    let session = short_driver(Duration::from_millis(300))
+    let dir = fixture.run_dir("positive");
+    let session = short_driver(Duration::from_millis(1))
         .open_concrete(
             &runtime,
             &registry,
@@ -723,26 +735,27 @@ async fn late_first_poll_without_proofs_does_not_wait_a_fresh_admission_bound() 
         )
         .await
         .expect("open");
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    let recorder = Recorder::default();
-    let started = Instant::now();
-    let error = session
-        .turn(
-            TurnRequest::Agentic {
-                prompt: "must not be sent".into(),
-            },
-            &recorder,
-        )
-        .await
-        .expect_err("absent proofs must time out at the launch-relative deadline");
-    assert_eq!(error.code, Refusal::Timeout);
-    assert!(
-        started.elapsed() < Duration::from_millis(200),
-        "fresh admission bound was granted: elapsed {:?}",
-        started.elapsed()
-    );
-    assert!(prompt_lines(&dir).is_empty());
-    assert_clean_proof(&session.close().await.expect("close"));
+    let env = fixture_env(&dir).await;
+    let attempt = attempt_dir(&env);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for turn_index in 0..2 {
+        let recorder = Recorder::default();
+        let outcome = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "receipt-free".into(),
+                },
+                &recorder,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("turn {turn_index} failed: {error}"));
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        assert_eq!(recorder.frames().len(), 5);
+    }
+    assert_eq!(prompt_lines(&dir).len(), 2);
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert!(!attempt.exists(), "attempt dir survived close");
 }
 
 #[tokio::test]

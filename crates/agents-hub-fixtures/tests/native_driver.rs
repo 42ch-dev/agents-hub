@@ -1733,6 +1733,104 @@ async fn queued_turn_deadline_does_not_cancel_active_codex_turn() {
 }
 
 #[tokio::test]
+async fn invalid_one_shot_deadlines_refuse_in_hub_and_direct_codex_session() {
+    let _lock = lock_env();
+    {
+        let fixture = Fixture::new("slow 600");
+        let _env = FixtureEnv::set(&fixture, "slow 600");
+        let session = Arc::new(
+            open_hub_session(
+                &fixture,
+                SessionOptions {
+                    timeout: Some(Duration::from_secs(5)),
+                    ..SessionOptions::new(fixture.home.clone())
+                },
+            )
+            .await,
+        );
+        let first_recorder = Arc::new(Recorder::default());
+        let first_sink = Arc::clone(&first_recorder);
+        let first_session = Arc::clone(&session);
+        let first = tokio::spawn(async move {
+            first_session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "first".to_owned(),
+                    },
+                    &*first_sink,
+                )
+                .await
+        });
+        wait_turn_started(&fixture).await;
+        for deadline in [Duration::ZERO, Duration::from_millis(3_600_001)] {
+            let started = std::time::Instant::now();
+            let error = session
+                .turn(
+                    TurnRequest::OneShot(OneShotTask {
+                        prompt: "invalid".to_owned(),
+                        output_schema: serde_json::json!({"type": "object"}),
+                        deadline,
+                    }),
+                    &Recorder::default(),
+                )
+                .await
+                .expect_err("invalid OneShot deadline must refuse through the hub");
+            assert_eq!(error.code, Refusal::InvalidInput);
+            assert!(
+                started.elapsed() < Duration::from_millis(200),
+                "hub validation waited for admission lock: {:?}",
+                started.elapsed()
+            );
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .expect("first turn join budget")
+            .expect("join first turn")
+            .expect("first turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+        assert_eq!(requests.matches("turn/start").count(), 1);
+        session.close().await.expect("close hub session");
+        assert_no_group_members(fixture_pid(&fixture)).await;
+    }
+    {
+        let fixture = Fixture::new("echo 1 1");
+        let _env = FixtureEnv::set(&fixture, "echo 1 1");
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::OneShot),
+            )
+            .await
+            .expect("open direct one-shot session");
+        for deadline in [Duration::ZERO, Duration::from_millis(3_600_001)] {
+            let error = session
+                .turn(
+                    TurnRequest::OneShot(OneShotTask {
+                        prompt: "invalid".to_owned(),
+                        output_schema: serde_json::json!({"type": "object"}),
+                        deadline,
+                    }),
+                    &Recorder::default(),
+                )
+                .await
+                .expect_err("invalid OneShot deadline must refuse directly");
+            assert_eq!(error.code, Refusal::InvalidInput);
+        }
+        let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+        assert!(
+            !requests.contains("turn/start"),
+            "invalid direct OneShot deadline wrote turn/start: {requests}"
+        );
+        session.close().await.expect("close direct session");
+        assert_no_group_members(fixture_pid(&fixture)).await;
+    }
+}
+
+#[tokio::test]
 async fn pure_reasoning_is_refused_before_prompt() {
     let _lock = lock_env();
     let fixture = Fixture::new("echo 1 1");

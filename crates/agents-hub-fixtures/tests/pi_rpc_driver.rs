@@ -20,6 +20,39 @@ use agents_hub::{PiRpcDriver, PiRpcTimeouts};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "TMPDIR",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HOME",
+    "USER",
+    "SHELL",
+    "TERM",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "OMP_AGENT_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "DSH_HOME",
+    "PI_CODING_AGENT_DIR",
+];
+
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_env() -> MutexGuard<'static, ()> {
@@ -397,38 +430,27 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
     );
     assert_eq!(prompt_messages(&dir), vec!["Hello @file.txt".to_owned()]);
     let env = read_env(&dir);
-    let canonical_dir = fs::canonicalize(&dir).expect("canonical caller dir");
-    let expected_home = fs::read_dir(&canonical_dir)
-        .expect("caller dir")
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(".pi-rpc-home-"))
-        })
-        .expect("private home")
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(
-        fs::canonicalize(env.get("HOME").expect("home")).expect("canonical home"),
-        expected_home
-    );
-    assert_ne!(
-        env.get("HOME").map(String::as_str),
-        Some(dir.to_string_lossy().as_ref())
-    );
     for key in env.keys() {
         assert!(
-            matches!(key.as_str(), "PATH" | "TMPDIR" | "LANG" | "LC_ALL" | "HOME"),
+            ENV_ALLOWLIST.contains(&key.as_str()),
             "unexpected environment variable forwarded: {key}"
         );
     }
+    for name in ENV_ALLOWLIST {
+        assert_eq!(
+            env.get(*name),
+            std::env::var(name).ok().as_ref(),
+            "allowlisted env mismatch: {name}"
+        );
+    }
+    assert_no_private_home(&dir);
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
     assert!(
         dir.join("fixture-eof").exists(),
         "stdin EOF was not observed"
     );
+    assert_no_private_home(&dir);
 }
 
 #[tokio::test]
@@ -556,6 +578,50 @@ async fn handshake_and_protocol_refusals_map_to_protocol_error() {
         .err()
         .expect("hung handshake must time out");
     assert_eq!(error.code, Refusal::Timeout);
+}
+
+#[tokio::test]
+async fn custom_command_timeout_bounds_prompt_write() {
+    let _env = lock_env();
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let executable = fixture.home.join("bin/pi");
+    fs::write(
+        &executable,
+        "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' '{\"type\":\"response\",\"id\":\"state-1\",\"command\":\"get_state\",\"success\":true,\"data\":{\"isStreaming\":false}}'\nexec /bin/sleep 30\n",
+    )
+    .expect("launcher script");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("launcher mode");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("custom-command-timeout");
+    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
+        handshake: Duration::from_secs(5),
+        command: Duration::from_millis(200),
+        result: Duration::from_secs(1),
+    });
+    let session = fixture
+        .open_in(driver, &registry, &runtime, dir.clone())
+        .await
+        .expect("open stalled-pipe session");
+    let prompt = "x".repeat(2 * 1024 * 1024);
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        session.turn(TurnRequest::Agentic { prompt }, &Recorder::default()),
+    )
+    .await
+    .expect("command write stayed bounded")
+    .expect_err("stalled pipe must hit the configured command timeout");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "hardcoded COMMAND_BUDGET was used: {:?}",
+        started.elapsed()
+    );
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert_no_private_home(&dir);
 }
 
 #[tokio::test]
