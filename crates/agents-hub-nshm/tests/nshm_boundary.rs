@@ -6,6 +6,9 @@ fn declarations() -> SetDescription {
     SetDescription::of(&agents_hub_nshm::registry()).expect("one specifier")
 }
 
+#[cfg(all(feature = "fixture", unix))]
+static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(feature = "fixture")]
 const FORBIDDEN_HOST_WORDS: &[&str] = &[
     "command",
@@ -578,8 +581,9 @@ async fn register_acp_agent_refuses_an_untrusted_program_without_host_details() 
     use agents_hub_nshm::{AcpAgentSpecView, OpenOptions};
     use nsh_core::prelude::Instance;
 
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let _guard = HOME_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let root = tempfile::tempdir().expect("temporary directory");
     let home = root.path().join("home");
     let bin = home.join("bin");
@@ -621,6 +625,139 @@ async fn register_acp_agent_refuses_an_untrusted_program_without_host_details() 
         &["untrusted-nshm-program", "--untrusted-argv-marker"],
         Some(root.path()),
     );
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(all(feature = "fixture", feature = "acp", unix))]
+#[tokio::test]
+async fn register_acp_agent_fixture_round_trip() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use agents_hub_nshm::{AcpAgentSpecView, ClientInfoView, ContractView, OpenOptions};
+    use nsh_core::prelude::Instance;
+
+    let Some(fixture) = std::env::var_os("AGENTS_HUB_TEST_ACP_FIXTURE") else {
+        return;
+    };
+    let fixture = PathBuf::from(fixture);
+    assert!(
+        fixture.is_file(),
+        "AGENTS_HUB_TEST_ACP_FIXTURE must name the built acp-peer-fixture binary"
+    );
+    let _guard = HOME_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let root = tempfile::tempdir().expect("temporary directory");
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin directory");
+    let program = bin.join("acp-peer-fixture");
+    std::fs::copy(&fixture, &program).expect("copy fixture");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+        .expect("fixture mode");
+    let cwd = root.path().join("work");
+    std::fs::create_dir_all(&cwd).expect("working directory");
+    let previous_home = std::env::var_os("HOME");
+    // SAFETY: HOME_ENV_LOCK serializes process-environment mutation in this test binary.
+    unsafe {
+        std::env::set_var("HOME", &home);
+    }
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(cwd.display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let spec = AcpAgentSpecView {
+        id: "nshm-acp-roundtrip".to_owned(),
+        program: "acp-peer-fixture".to_owned(),
+        argv: Vec::new(),
+        client_info: Some(ClientInfoView {
+            name: "nshm-client-marker".to_owned(),
+            version: "1.0.0".to_owned(),
+        }),
+        env_keys: Vec::new(),
+    };
+    let registered = AgentsHub::register_acp_agent(instance.clone(), spec.clone()).await;
+    // SAFETY: restore the process environment under the same lock.
+    unsafe {
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+    let view = registered.expect("register fixture");
+    assert_eq!(view.entry, "nshm-acp-roundtrip");
+    assert!(view.handle.starts_with("rt_"));
+    assert_eq!(view.handle.len(), 35);
+    let json = to_json(&view);
+    assert_eq!(
+        json,
+        serde_json::json!({"handle": view.handle, "entry": "nshm-acp-roundtrip"})
+    );
+    let text = json.to_string();
+    for word in FORBIDDEN_HOST_WORDS {
+        assert!(
+            !text.contains(word),
+            "runtime view leaked forbidden term {word:?}: {text}"
+        );
+    }
+    for value in [
+        "acp-peer-fixture",
+        "nshm-client-marker",
+        "1.0.0",
+        root.path().to_string_lossy().as_ref(),
+    ] {
+        assert!(
+            !text.contains(value),
+            "runtime view leaked supplied value {value:?}: {text}"
+        );
+    }
+    let repeated = AgentsHub::register_acp_agent(instance.clone(), spec)
+        .await
+        .expect("identical registration");
+    assert_eq!(repeated, view);
+    let capabilities =
+        AgentsHub::capabilities(instance.clone(), view.clone()).expect("capabilities");
+    assert!(capabilities.streaming);
+    assert!(capabilities.cancel);
+    assert!(capabilities.permission_policy);
+    let probed = AgentsHub::probe(instance.clone(), view.clone())
+        .await
+        .expect("probe fixture");
+    assert_eq!(probed.runtime.handle, view.handle);
+    assert_eq!(probed.runtime.entry, "nshm-acp-roundtrip");
+    assert_eq!(probed.driver, "acp");
+    assert!(probed.negotiated.streaming);
+    let session = AgentsHub::open_session(
+        instance.clone(),
+        view,
+        ContractView {
+            profile: "agentic".to_owned(),
+            permission_mode: None,
+            cwd: None,
+            timeout_ms: None,
+            model: None,
+        },
+    )
+    .await
+    .expect("open fixture session");
+    let proof = agents_hub_nshm::Session::close(Instance::new(session))
+        .await
+        .expect("close and reclaim");
+    assert!(
+        matches!(proof.class.as_str(), "reclaimed" | "cancelled"),
+        "unexpected reclaim class: {}",
+        proof.class
+    );
+    assert_eq!(proof.survivors, 0);
+    assert!(
+        matches!(proof.tree_exit.as_str(), "gone" | "zombies_only"),
+        "unexpected tree exit: {}",
+        proof.tree_exit
+    );
+    assert_eq!(proof.cleanup, "done");
     AgentsHub::close(instance).await.expect("close hub");
 }
 

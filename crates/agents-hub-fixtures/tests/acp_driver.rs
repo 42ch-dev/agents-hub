@@ -16,8 +16,9 @@ use agents_hub::supervise::{
     ReclaimRequest, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, Driver, DriverId, FrameSink, PermissionMode, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
+    AcpAgentSpec, AgentsHub, Capabilities, ClientInfo, Driver, DriverId, FrameSink, PermissionMode,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason,
+    Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use tempfile::TempDir;
 
@@ -27,6 +28,25 @@ fn fixture_lock() -> MutexGuard<'static, ()> {
     FIXTURE_LOCK
         .lock()
         .unwrap_or_else(|error| error.into_inner())
+}
+
+fn fixture_env_keys() -> Vec<String> {
+    vec!["FIXTURE_PLAN".to_owned(), "FIXTURE_PID_FILE".to_owned()]
+}
+
+fn enable_fixture_env(registry: &RuntimeRegistry, handle: &RuntimeHandle) -> RuntimeHandle {
+    let verified = registry
+        .resolve(handle)
+        .expect("discovered fixture runtime");
+    let verified = VerifiedRuntime::verify(
+        verified.entry_id.clone(),
+        verified.transport.clone(),
+        &verified.canonical,
+        verified.args.clone(),
+    )
+    .expect("re-verify fixture runtime")
+    .with_launch(None, fixture_env_keys());
+    registry.issue(verified)
 }
 
 unsafe extern "C" {
@@ -96,7 +116,7 @@ impl Harness {
             env: std::collections::HashMap::new(),
         };
         let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
-        let runtime = report
+        let discovered = report
             .candidates
             .iter()
             .find_map(|(command, verdict)| match (command.as_str(), verdict) {
@@ -104,6 +124,7 @@ impl Harness {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("fixture not discovered: {:?}", report.candidates));
+        let runtime = enable_fixture_env(&registry, &discovered);
         Self {
             _root: root,
             _guard: guard,
@@ -967,7 +988,8 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
         &wrapper,
         Vec::new(),
     )
-    .expect("verify env wrapper");
+    .expect("verify env wrapper")
+    .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
     let runtime = registry.issue(verified);
     let result = AcpDriver::new().probe(&runtime, &registry).await;
     // SAFETY: the fixture lock serializes env mutation across this test binary.
@@ -995,4 +1017,247 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
         !child.contains_key(secret),
         "unrelated secret env was forwarded"
     );
+}
+
+#[tokio::test]
+async fn register_acp_fixture_round_trip_leaves_no_orphans() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let cwd = root.path().join("work");
+    fs::create_dir_all(&cwd).expect("work dir");
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("bin dir");
+    let target = bin.join("acp-peer-fixture");
+    fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
+    set_mode(&target, 0o755);
+    write_rc(&home);
+    let probe_env = ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home,
+        uid: current_uid(),
+        deadline: Duration::from_secs(5),
+        env: std::collections::HashMap::new(),
+    };
+    let hub = AgentsHub::new().with_cwd(&cwd);
+    let spec = AcpAgentSpec {
+        id: "custom-acp-fixture".to_owned(),
+        program: "acp-peer-fixture".to_owned(),
+        argv: Vec::new(),
+        client_info: Some(ClientInfo {
+            name: "fixture-client".to_owned(),
+            version: "1.2.3".to_owned(),
+        }),
+        env_keys: Vec::new(),
+    };
+    let handle = hub
+        .register_acp_agent(spec.clone(), &probe_env)
+        .await
+        .expect("register fixture");
+    assert!(handle.as_str().starts_with("rt_"));
+    assert_eq!(handle.as_str().len(), 35);
+    let repeated = hub
+        .register_acp_agent(spec, &probe_env)
+        .await
+        .expect("idempotent registration");
+    assert_eq!(repeated, handle);
+    let capabilities = hub.capabilities(&handle).expect("capabilities");
+    assert!(capabilities.streaming);
+    assert!(capabilities.cancel);
+    assert!(capabilities.permission_policy);
+    let report = hub.probe(&handle).await.expect("probe fixture");
+    assert_eq!(report.runtime, handle);
+    assert_eq!(report.driver, DriverId::Acp);
+    let session = hub
+        .open_session(&handle, SessionOptions::new(&cwd))
+        .await
+        .expect("open fixture session");
+    let sink = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "round-trip".to_owned(),
+            },
+            &sink,
+        )
+        .await
+        .expect("round-trip turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let frames = sink.take();
+    assert_eq!(frames.len(), 3, "default fixture plan emits three frames");
+    assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "f0:xxxxx"));
+    session.cancel().await.expect("cancel idle session");
+    let proof = session.close().await.expect("close and reclaim");
+    assert!(matches!(
+        proof.class(),
+        ReclaimClass::Reclaimed | ReclaimClass::Cancelled
+    ));
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    let mut pgids = HashSet::new();
+    if let Some(pgid) = proof.pgid {
+        pgids.insert(pgid);
+    }
+    let live = live_fixture_members(&pgids);
+    assert!(live.is_empty(), "live members remained: {live:?}");
+}
+
+#[tokio::test]
+async fn register_acp_fixture_delivers_client_info_to_the_handshake() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let fixture = root.path().join("acp-peer-fixture");
+    fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &fixture).expect("copy fixture");
+    set_mode(&fixture, 0o755);
+    let pid_file = root.path().join("fixture-pids.txt");
+    // SAFETY: every test holds FIXTURE_LOCK while the fixture variables are read.
+    unsafe {
+        std::env::set_var("FIXTURE_PLAN", "echo 1 4");
+        std::env::set_var("FIXTURE_PID_FILE", &pid_file);
+    }
+    let transport = Transport::Acp { args: Vec::new() };
+    let verified = VerifiedRuntime::verify(
+        "acp-client-info".to_owned(),
+        transport.clone(),
+        &fixture,
+        Vec::new(),
+    )
+    .expect("verify fixture")
+    .with_launch(
+        Some(ClientInfo {
+            name: "fixture-client".to_owned(),
+            version: "2.5.1".to_owned(),
+        }),
+        fixture_env_keys(),
+    );
+    let hub = AgentsHub::new().with_cwd(root.path());
+    let handle = hub.registry().issue(verified);
+    hub.register_runtime(&handle, transport);
+    let result = hub.probe(&handle).await;
+    // SAFETY: the fixture lock serializes env mutation across this test binary.
+    unsafe {
+        std::env::remove_var("FIXTURE_PLAN");
+        std::env::remove_var("FIXTURE_PID_FILE");
+    }
+    result.expect("probe with client info");
+    let pids = fs::read_to_string(&pid_file).expect("pid file");
+    assert!(
+        pids.lines()
+            .any(|line| line == "client_info=fixture-client@2.5.1"),
+        "client_info missing from pid file:\n{pids}"
+    );
+}
+
+#[tokio::test]
+async fn register_acp_agent_refusal_matrix_and_idempotency() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let cwd = root.path().join("work");
+    fs::create_dir_all(&cwd).expect("work dir");
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("bin dir");
+    let target = bin.join("acp-peer-fixture");
+    fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
+    set_mode(&target, 0o755);
+    write_rc(&home);
+    let marker = root.path().join("untrusted-launched");
+    let wrapper = bin.join("untrusted-acp-peer");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho launched > '{}'\nexec '{}'\n",
+            marker.display(),
+            target.display()
+        ),
+    )
+    .expect("write wrapper");
+    set_mode(&wrapper, 0o775);
+    let probe_env = ProbeEnv {
+        shell: PathBuf::from("/bin/zsh"),
+        home,
+        uid: current_uid(),
+        deadline: Duration::from_secs(5),
+        env: std::collections::HashMap::new(),
+    };
+    let hub = AgentsHub::new().with_cwd(&cwd);
+    let base = AcpAgentSpec {
+        id: "custom-acp-matrix".to_owned(),
+        program: "acp-peer-fixture".to_owned(),
+        argv: Vec::new(),
+        client_info: None,
+        env_keys: Vec::new(),
+    };
+    let mut cases = Vec::new();
+    let mut push = |label: &'static str, mutate: fn(&mut AcpAgentSpec)| {
+        let mut spec = base.clone();
+        mutate(&mut spec);
+        cases.push((label, spec));
+    };
+    push("built-in id", |spec| spec.id = "claude".to_owned());
+    push("alias spelling", |spec| spec.id = "claude-code".to_owned());
+    push("path-shaped program", |spec| {
+        spec.program = "bin/acp-peer-fixture".to_owned();
+    });
+    push("bad env key", |spec| {
+        spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
+    });
+    for (label, spec) in cases {
+        let error = hub
+            .register_acp_agent(spec, &probe_env)
+            .await
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error:?}");
+    }
+    let error = hub
+        .register_acp_agent(
+            AcpAgentSpec {
+                id: "custom-acp-untrusted".to_owned(),
+                program: "untrusted-acp-peer".to_owned(),
+                ..base.clone()
+            },
+            &probe_env,
+        )
+        .await
+        .expect_err("group-writable wrapper");
+    assert_eq!(error.code, Refusal::UntrustedFile);
+    assert!(!marker.exists(), "untrusted candidate must not execute");
+    let error = hub
+        .register_acp_agent(
+            AcpAgentSpec {
+                id: "custom-acp-missing".to_owned(),
+                program: "missing-acp-peer".to_owned(),
+                ..base.clone()
+            },
+            &probe_env,
+        )
+        .await
+        .expect_err("missing program");
+    assert_eq!(error.code, Refusal::NotInstalled);
+    assert!(
+        hub.registry().list().is_empty(),
+        "refusals must not issue handles"
+    );
+    let handle = hub
+        .register_acp_agent(base.clone(), &probe_env)
+        .await
+        .expect("valid registration");
+    let repeated = hub
+        .register_acp_agent(base.clone(), &probe_env)
+        .await
+        .expect("identical registration");
+    assert_eq!(repeated, handle);
+    let conflict = AcpAgentSpec {
+        argv: vec!["--different".to_owned()],
+        ..base
+    };
+    let error = hub
+        .register_acp_agent(conflict, &probe_env)
+        .await
+        .expect_err("conflicting spec");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert_eq!(hub.registry().list().len(), 1);
 }
