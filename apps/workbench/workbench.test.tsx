@@ -198,6 +198,9 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(app.enabled("id:policy-allowAll")).toBe(true);
   expect(app.enabled("id:policy-none")).toBe(true);
   expect(app.enabled("id:policy-denyAll")).toBe(true);
+  expect(app.enabled("id:profile-agentic")).toBe(true);
+  expect(app.enabled("id:profile-pure_reasoning")).toBe(true);
+  expect(app.enabled("id:profile-one_shot")).toBe(false);
   const loopbackTexts = app.texts();
   for (const pill of [
     "pureReasoning ✓",
@@ -542,6 +545,8 @@ test("zero-cost blocking matrix and probe retry mode", () => {
   const remote = { ...local, baseUrl: "https://api.example.com/v1" };
   expect(zeroCostBlock("real", "codex", "agentic", remote)).toBeNull();
   expect(zeroCostBlock("loopback", "fixture-scripted", "agentic", remote)).toBeNull();
+  expect(zeroCostBlock("loopback", "fixture-scripted", "pure_reasoning", remote)).toBeNull();
+  expect(zeroCostBlock("loopback", "fixture-scripted", "one_shot", remote)).toBe(ZERO_COST_GUARD_COPY);
   expect(zeroCostBlock("loopback", "omp", "pure_reasoning", local)).toBeNull();
   expect(zeroCostBlock("loopback", "omp", "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
   expect(zeroCostBlock("loopback", "omp", "pure_reasoning", remote)).toBe(ZERO_COST_GUARD_COPY);
@@ -987,12 +992,18 @@ test("refused session close keeps the session open and retry succeeds", async ()
 
 test("one_shot turns send outputSchema and deadlineMs and agentic sends permissionMode", async () => {
   const discovery: DiscoveryView = {
-    runtimes: [FIXTURE_RUNTIME],
+    runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME],
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "fixture-scripted", status: "ready", reason: "none" }],
-    spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
+    adaptations: [
+      { entry: "codex", status: "ready", reason: "none" },
+      { entry: "fixture-scripted", status: "ready", reason: "none" },
+    ],
+    spellings: [
+      { spelling: "codex", entry: "codex" },
+      { spelling: "fixture-scripted", entry: "fixture-scripted" },
+    ],
   };
   const contracts: unknown[] = [];
   const requests: unknown[] = [];
@@ -1014,8 +1025,8 @@ test("one_shot turns send outputSchema and deadlineMs and agentic sends permissi
   );
   await store.discover();
   await settle();
-  store.chooseMode("loopback");
-  await settle();
+  expect(store.mode()).toBe("real");
+  expect(store.selected()?.entry).toBe("codex");
 
   store.profile.set("one_shot");
   store.policyChoice.set("denyAll");
@@ -1031,6 +1042,17 @@ test("one_shot turns send outputSchema and deadlineMs and agentic sends permissi
     deadlineMs: 30_000,
   });
   await store.closeSession();
+
+  store.chooseMode("loopback");
+  await settle();
+  expect(store.mode()).toBe("loopback");
+  expect(store.selected()?.entry).toBe("fixture-scripted");
+  store.profile.set("one_shot");
+  await store.openSession();
+  expect(store.sessionOpen()).toBe(false);
+  expect(store.openRefusal()?.code).toBe("UNSUPPORTED");
+  expect(store.openRefusal()?.message).toBe(ZERO_COST_GUARD_COPY);
+  expect(contracts.length).toBe(1);
 
   store.profile.set("agentic");
   store.policyChoice.set("allowAll");
