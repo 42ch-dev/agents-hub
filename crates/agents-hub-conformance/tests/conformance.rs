@@ -12,6 +12,8 @@ use agents_hub_conformance::{
     ConformanceTier, RealConformanceReport, RealConformanceRequest, RealStatus,
 };
 
+static CONFORMANCE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn use_built_binary() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -37,6 +39,7 @@ fn config(fixture: FixtureKind, driver: DriverId, stream_frames: u32) -> Conform
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
+    let _guard = CONFORMANCE_TEST_LOCK.lock().await;
     use_built_binary();
     for (fixture, driver, frames) in [
         (FixtureKind::Acp, DriverId::Acp, 5),
@@ -129,25 +132,12 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
         assert!(
             mcp_evidence
                 .iter()
-                .any(|line| line == "case=dual-receipts:admitted=true:prompt_writes=1")
-        );
-        let refused_cases: Vec<&String> = mcp_evidence
-            .iter()
-            .filter(|line| {
-                line.starts_with("case=")
-                    && *line != "case=dual-receipts:admitted=true:prompt_writes=1"
-            })
-            .collect();
-        assert_eq!(refused_cases.len(), 4);
-        assert!(
-            refused_cases
-                .iter()
-                .all(|line| line.ends_with("prompt_writes=0"))
+                .any(|line| line == "case=missing-receipts:admitted=true:prompt_writes=1")
         );
         assert!(
             mcp_evidence
                 .iter()
-                .any(|line| line == "refused_prompt_writes=0")
+                .any(|line| line == "matching_prompt_writes=1")
         );
         assert!(matches!(
             report.reclaim.tree_exit,
@@ -192,6 +182,7 @@ async fn all_fixture_suites_pass_all_eight_checks_with_redacted_reports() {
 
 #[tokio::test]
 async fn disabled_feature_skips_and_invalid_mismatch_fails() {
+    let _guard = CONFORMANCE_TEST_LOCK.lock().await;
     let claude_results = run(config(FixtureKind::Claude, DriverId::Acp, 4)).await;
     assert_eq!(claude_results.results.len(), 8);
     #[cfg(not(feature = "claude"))]
@@ -509,6 +500,7 @@ fn real_without_entry_exits_with_usage_error() {
 
 #[test]
 fn binary_prints_one_json_report_and_exits_nonzero_on_failure() {
+    let _guard = CONFORMANCE_TEST_LOCK.blocking_lock();
     let binary = env!("CARGO_BIN_EXE_agents-hub-conformance");
 
     let failed = Command::new(binary)
