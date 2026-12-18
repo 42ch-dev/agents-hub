@@ -1,4 +1,23 @@
-//! Opaque runtime, capability and refusal values for Native Shell.
+//! Opaque Native Shell (nsh) module boundary for `agents-hub`.
+//!
+//! The crate exposes only the `AgentsHub` and `Session` classes to Native Shell
+//! 0.10 consumers: discovery, capabilities, probe, model catalogs, session
+//! streaming, cancel, refusal parsing and reclaim proofs. Host details (commands,
+//! paths, environment, process ids and credentials) stay in the kernel.
+//!
+//! Driver features are forwarded explicitly (`acp`, `claude`, `codex`, `dsh`,
+//! `omp-rpc`, `pi-rpc`). There is no `all-drivers` feature in this crate; `fixture`
+//! is a test-only feature that adds scripted fixture drivers.
+//!
+//! # Example
+//!
+//! ```
+//! use agents_hub_nshm::{AgentsHub, PermissionMode};
+//!
+//! let mode = PermissionMode::DenyAll;
+//! assert_ne!(mode, PermissionMode::AllowAll);
+//! assert!(AgentsHub::parse_runtime("not-a-token".to_owned()).is_none());
+//! ```
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

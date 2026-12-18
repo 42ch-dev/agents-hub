@@ -1,4 +1,26 @@
-//! Kernel contracts for verified runtimes, capabilities and headless sessions.
+//! Capability-typed local harness kernel.
+//!
+//! `agents-hub` discovers headless agent harnesses from a declarative manifest,
+//! verifies runtime executables, issues opaque runtime handles, runs bounded
+//! sessions with ordered streaming frames, and proves process-tree reclaim on close.
+//! Drivers are feature-gated and disabled by default (`default = []`): `acp`,
+//! `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, or `all-drivers` for all six. The
+//! built-in manifest declares 26 harness entries; opening a session requires both
+//! the matching driver feature and an installed, trusted executable.
+//!
+//! # Example
+//!
+//! ```
+//! use agents_hub::discovery::Discovery;
+//! use agents_hub::{AgentsHub, PermissionMode, SessionOptions};
+//!
+//! let manifest = Discovery::builtin_manifest().expect("built-in manifest parses");
+//! assert!(!manifest.entries.is_empty());
+//!
+//! let hub = AgentsHub::new().with_cwd(std::env::temp_dir());
+//! let options = SessionOptions::new(hub.cwd());
+//! assert_eq!(options.permission_mode, PermissionMode::DenyAll);
+//! ```
 
 mod acp_agent;
 mod adaptation;
