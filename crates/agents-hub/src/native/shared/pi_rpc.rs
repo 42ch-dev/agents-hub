@@ -542,15 +542,14 @@ async fn send_prompt(
     id: &str,
     message: &str,
     sink: &dyn FrameSink,
-    command_budget: Duration,
-    budget: Duration,
+    timeouts: Timeouts,
 ) -> Result<TurnOutcome, Refused> {
     let mut fields = Map::new();
     fields.insert("id".to_owned(), Value::String(id.to_owned()));
     fields.insert("type".to_owned(), Value::String("prompt".to_owned()));
     fields.insert("message".to_owned(), Value::String(message.to_owned()));
-    write_command(stdin, &Value::Object(fields), command_budget).await?;
-    let deadline = Instant::now() + budget;
+    write_command(stdin, &Value::Object(fields), timeouts.command).await?;
+    let deadline = Instant::now() + timeouts.result;
     let mut accepted = false;
     loop {
         let frame = next_frame(&mut process.frames, deadline).await?;
@@ -842,8 +841,7 @@ impl PiRpcSession {
             &id,
             &prompt,
             sink,
-            self.timeouts.command,
-            self.timeouts.result,
+            self.timeouts,
         )
         .await
     }
