@@ -32,6 +32,7 @@ enum Plan {
     Malformed,
     Eof,
     LoadSession,
+    OversizedLine,
 }
 
 fn parse_plan() -> std::result::Result<(Plan, bool), String> {
@@ -83,6 +84,7 @@ fn parse_plan() -> std::result::Result<(Plan, bool), String> {
             "malformed" => Plan::Malformed,
             "eof" => Plan::Eof,
             "load-session" => Plan::LoadSession,
+            "oversized-line" => Plan::OversizedLine,
             "hang" => Plan::Hang {
                 ignore_cancel: false,
             },
@@ -237,7 +239,8 @@ fn handle_prompt(
         | Plan::Version { .. }
         | Plan::Malformed
         | Plan::Eof
-        | Plan::LoadSession => {
+        | Plan::LoadSession
+        | Plan::OversizedLine => {
             responder.respond(PromptResponse::new(StopReason::EndTurn))?;
             Ok(())
         }
@@ -283,6 +286,14 @@ async fn run() -> Result<()> {
         use std::io::Write as _;
         let mut out = std::io::stdout().lock();
         let _ = out.write_all(b"not-json\n");
+        let _ = out.flush();
+        std::thread::sleep(Duration::from_millis(200));
+        return Ok(());
+    }
+    if matches!(plan, Plan::OversizedLine) {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(&vec![b'x'; 1024 * 1024 + 64]);
+        let _ = out.write_all(b"\n");
         let _ = out.flush();
         std::thread::sleep(Duration::from_millis(200));
         return Ok(());

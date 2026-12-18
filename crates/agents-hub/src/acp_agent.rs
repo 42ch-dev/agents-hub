@@ -2,21 +2,7 @@
 
 use crate::manifest::Manifest;
 use crate::refusal::{Refusal, Refused};
-
-/// Environment variable names every ACP child process inherits.
-pub(crate) const BASE_ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TMPDIR",
-    "SHELL",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-];
+use crate::supervise::env::ENV_ALLOWLIST;
 
 /// Optional ACP client identity sent in the `initialize` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +85,7 @@ fn valid_env_key(key: &str) -> bool {
 }
 
 fn reserved_env_key(key: &str) -> bool {
-    BASE_ENV_ALLOWLIST.contains(&key)
+    ENV_ALLOWLIST.contains(&key)
         || key.starts_with("FIXTURE_")
         || key.starts_with("LD_")
         || key.starts_with("DYLD_")

@@ -248,6 +248,15 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
     push("XDG env key", |spec| {
         spec.env_keys = vec!["XDG_CONFIG_HOME".to_owned()];
     });
+    push("HTTPS_PROXY env key", |spec| {
+        spec.env_keys = vec!["HTTPS_PROXY".to_owned()];
+    });
+    push("CODEX_HOME env key", |spec| {
+        spec.env_keys = vec!["CODEX_HOME".to_owned()];
+    });
+    push("lowercase proxy env key", |spec| {
+        spec.env_keys = vec!["https_proxy".to_owned()];
+    });
     push("fixture env key", |spec| {
         spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
     });

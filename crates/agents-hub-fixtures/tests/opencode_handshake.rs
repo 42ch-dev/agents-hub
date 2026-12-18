@@ -163,7 +163,7 @@ async fn no_first_byte_times_out_at_startup_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(4),
+        elapsed >= Duration::from_millis(9900) && elapsed < Duration::from_secs(12),
         "startup timeout elapsed {elapsed:?}"
     );
 
@@ -182,14 +182,14 @@ async fn no_first_byte_times_out_at_startup_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(4),
+        elapsed >= Duration::from_millis(9900) && elapsed < Duration::from_secs(12),
         "startup timeout elapsed {elapsed:?}"
     );
 }
 
 #[tokio::test]
 async fn delayed_initialize_past_first_byte_bound_times_out_at_startup_stage() {
-    let harness = Harness::new("delay-init 2500").await;
+    let harness = Harness::new("delay-init 10500").await;
     let started = Instant::now();
     let refusal = harness
         .driver
@@ -204,7 +204,7 @@ async fn delayed_initialize_past_first_byte_bound_times_out_at_startup_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(4),
+        elapsed >= Duration::from_millis(9900) && elapsed < Duration::from_secs(12),
         "first-byte timeout elapsed {elapsed:?}"
     );
 }

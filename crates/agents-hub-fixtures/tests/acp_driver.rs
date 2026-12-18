@@ -316,9 +316,83 @@ async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
         .expect("silent session must time out");
     assert_eq!(refusal.code, Refusal::Timeout);
     assert!(
-        started.elapsed() < Duration::from_secs(25),
+        started.elapsed() < Duration::from_secs(30),
         "session was not bounded"
     );
+}
+
+#[tokio::test]
+async fn oversized_stdout_line_is_refused() {
+    let harness = Harness::new("oversized-line").await;
+    let started = Instant::now();
+    let refusal = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect_err("oversized stdout line must be refused");
+    assert_eq!(refusal.code, Refusal::ProtocolError);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "oversized line refusal was not bounded: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn cancel_returns_timeout_when_turn_ignores_cancel() {
+    let harness = Harness::new("hang-ignore-cancel").await;
+    let session = Arc::new(
+        harness
+            .driver
+            .open_session(
+                &harness.runtime,
+                &harness.registry,
+                harness.options(PermissionMode::DenyAll),
+            )
+            .await
+            .expect("open ignore-cancel session"),
+    );
+    let sink = Arc::new(Collector::default());
+    let turn_task = tokio::spawn({
+        let session = session.clone();
+        let sink = sink.clone();
+        async move {
+            let sink_ref: &dyn FrameSink = sink.as_ref();
+            session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "ignore cancel".to_owned(),
+                    },
+                    sink_ref,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let started = Instant::now();
+    let refusal = session
+        .cancel()
+        .await
+        .expect_err("ignored cancel must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(refusal.code, Refusal::Timeout);
+    assert!(
+        elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
+        "cancel wait elapsed {elapsed:?}"
+    );
+    let proof = session
+        .reclaim(reclaim_request(
+            ReclaimReason::Timeout,
+            AbortObservation::Requested,
+        ))
+        .await
+        .expect("reclaim proof");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    let joined = tokio::time::timeout(Duration::from_secs(3), turn_task)
+        .await
+        .expect("turn task ends after reclaim")
+        .expect("turn task join");
+    assert!(joined.is_err(), "reclaimed turn returns a refusal");
 }
 
 #[tokio::test]
@@ -1003,7 +1077,38 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
         .lines()
         .filter_map(|line| line.split_once('='))
         .collect();
-    for key in ["PATH", "HOME"] {
+    for key in [
+        "PATH",
+        "TMPDIR",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "HOME",
+        "USER",
+        "SHELL",
+        "TERM",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "OMP_AGENT_DIR",
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "DSH_HOME",
+        "PI_CODING_AGENT_DIR",
+    ] {
         if let Ok(expected) = std::env::var(key) {
             assert_eq!(
                 child.get(key).copied(),
