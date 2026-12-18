@@ -596,6 +596,10 @@ pub enum CatalogSource {
     CodexModelList,
     /// omp RPC `get_available_models`.
     OmpRpcAvailableModels,
+    /// kimi `provider list --json`.
+    KimiProviderList,
+    /// opencode `models`.
+    OpencodeModels,
     /// The loopback profile the DSH driver itself injects.
     DshDriverProfile,
     /// Scripted fixture catalog.
