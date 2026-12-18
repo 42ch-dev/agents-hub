@@ -404,11 +404,12 @@ async fn opencode_adapter_refuses_malformed_only_and_accepts_blank_output() {
     for (name, body) in [
         ("opencode-empty", ":\n"),
         ("opencode-blank", "printf '\\n   \\n'\n"),
+        ("opencode-unsafe-only", "printf 'openai/access:token\\n'\n"),
     ] {
         let script = write_script(root.path(), name, body);
         let catalog = list_models("opencode", acp_transport(), &script)
             .await
-            .expect("blank output is an empty catalog");
+            .expect("blank or filtered-only output is an empty catalog");
         assert_eq!(catalog.source, CatalogSource::OpencodeModels);
         assert!(catalog.providers.is_empty());
     }

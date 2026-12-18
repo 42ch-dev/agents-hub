@@ -197,7 +197,7 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
     let mut order: Vec<String> = Vec::new();
     let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut saw_nonblank = false;
-    let mut valid = 0_usize;
+    let mut saw_structural = false;
     for (index, line) in text.lines().enumerate() {
         if index >= MAX_OPENCODE_LINES {
             return Err(protocol_error("opencode catalog output exceeded line cap"));
@@ -207,9 +207,12 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         }
         saw_nonblank = true;
         let segments: Vec<&str> = line.split('/').collect();
-        if !(2..=3).contains(&segments.len()) {
+        if !(2..=3).contains(&segments.len())
+            || segments.iter().any(|segment| segment.trim().is_empty())
+        {
             continue;
         }
+        saw_structural = true;
         let provider = segments[0];
         if !safe_catalog_name(provider) || !safe_catalog_model_id(line) {
             continue;
@@ -221,9 +224,8 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             .entry(provider.to_owned())
             .or_default()
             .insert(line.to_owned());
-        valid += 1;
     }
-    if saw_nonblank && valid == 0 {
+    if saw_nonblank && !saw_structural {
         return Err(protocol_error("opencode catalog output has no valid models"));
     }
     Ok(order

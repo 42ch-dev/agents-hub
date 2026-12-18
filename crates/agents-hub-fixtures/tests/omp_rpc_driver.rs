@@ -991,41 +991,54 @@ async fn catalog_accepts_optional_api_and_base_url_but_skips_unsafe_values() {
 
 #[tokio::test]
 async fn catalog_reports_bounded_content_free_stderr_on_failure() {
-    let script = "#!/bin/sh\nprintf 'ENOENT /Users/alice/.omp/config.yml pid=1234 API_KEY=sk-proj-demo file:///private/tmp/secret partial-tail-secret-9f3a\\n' >&2\nexit 1\n";
-    let fixture = Fixture::with_launcher(script);
-    let registry = RuntimeRegistry::new();
-    let runtime = fixture.discover(&registry).await;
-    let catalog_home = tempfile::tempdir().expect("catalog home");
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
-        .list_models(&runtime, &registry)
-        .await
-        .expect_err("failing catalog");
-    assert_eq!(error.code, Refusal::ProtocolError);
-    assert!(error.message.contains("stderr:"), "{}", error.message);
-    assert!(error.message.contains("bytes"), "{}", error.message);
-    assert!(
-        !error.message.contains("stderr: 0 bytes"),
-        "{}",
-        error.message
-    );
-    for forbidden in [
-        "/Users/alice",
-        ".omp",
-        "config.yml",
-        "pid=1234",
-        "1234",
-        "API_KEY",
-        "sk-proj-demo",
-        "file://",
-        "secret",
-        "partial-tail",
-    ] {
+    let filler = "x".repeat(5000);
+    let mut messages = Vec::new();
+    for (index, code) in ["ENOENT", "EACCES"].into_iter().enumerate() {
+        let script = format!(
+            "#!/bin/sh\nprintf 'partial-tail-secret-9f3a {filler} {code} /Users/alice/.omp/config.yml pid=1234 API_KEY=sk-proj-demo file:///private/tmp/secret NOTACODE\\n' >&2\nexit 1\n"
+        );
+        let fixture = Fixture::with_launcher(&script);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let catalog_home = tempfile::tempdir().expect("catalog home");
+        let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+            .list_models(&runtime, &registry)
+            .await
+            .expect_err("failing catalog");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(error.message.contains("stderr:"), "{}", error.message);
+        assert!(error.message.contains("bytes"), "{}", error.message);
+        assert!(error.message.contains(&format!("code: {code}")), "{}", error.message);
         assert!(
-            !error.message.contains(forbidden),
-            "leaked {forbidden:?}: {}",
+            !error.message.contains("stderr: 0 bytes"),
+            "{}",
             error.message
         );
+        let other = if index == 0 { "EACCES" } else { "ENOENT" };
+        assert!(!error.message.contains(other), "{}", error.message);
+        for forbidden in [
+            "/Users/alice",
+            ".omp",
+            "config.yml",
+            "pid=1234",
+            "1234",
+            "API_KEY",
+            "sk-proj-demo",
+            "file://",
+            "secret",
+            "partial-tail",
+            "NOTACODE",
+            "xxxx",
+        ] {
+            assert!(
+                !error.message.contains(forbidden),
+                "leaked {forbidden:?}: {}",
+                error.message
+            );
+        }
+        messages.push(error.message);
     }
+    assert_ne!(messages[0], messages[1]);
 }
 
 #[tokio::test]
@@ -1654,10 +1667,6 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     for key in env_object.keys() {
         assert!(allowed.contains(key.as_str()), "unexpected env key: {key}");
     }
-    assert!(
-        !env_object.contains_key("OMP_AGENT_DIR"),
-        "isolated run HOME must omit ambient OMP_AGENT_DIR"
-    );
     assert_eq!(
         env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
         Some("/tmp/agents-hub-xdg")

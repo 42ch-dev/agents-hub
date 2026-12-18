@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{
@@ -48,6 +48,50 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_REASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PENDING_CHUNKS: usize = 64;
+const MAX_STDERR_TAIL_BYTES: usize = 4096;
+const SAFE_STDERR_CODES: &[&str] = &[
+    "EACCES",
+    "EAGAIN",
+    "EBUSY",
+    "ECONNABORTED",
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "EDEADLK",
+    "EEXIST",
+    "EFAULT",
+    "EHOSTUNREACH",
+    "EINTR",
+    "EINVAL",
+    "EIO",
+    "EISDIR",
+    "ELOOP",
+    "EMFILE",
+    "ENAMETOOLONG",
+    "ENETUNREACH",
+    "ENFILE",
+    "ENOBUFS",
+    "ENOENT",
+    "ENOEXEC",
+    "ENOMEM",
+    "ENOSPC",
+    "ENOTCONN",
+    "ENOTDIR",
+    "ENOTEMPTY",
+    "ENOTSOCK",
+    "ENOTSUP",
+    "EOPNOTSUPP",
+    "EOVERFLOW",
+    "EPERM",
+    "EPIPE",
+    "EPROTO",
+    "ERANGE",
+    "EROFS",
+    "ESPIPE",
+    "ESRCH",
+    "ETIMEDOUT",
+    "EWOULDBLOCK",
+    "EXDEV",
+];
 const RPC_PROTOCOL: &str = "omp-rpc";
 const OFFLINE_OVERLAY: &str = r#"{"models": {"offline": true, "noJudge": true, "noSpotlight": true}, "update": {"auto": false}, "telemetry": {"otlpExportEnabled": false}}"#;
 
@@ -274,15 +318,47 @@ fn write_private_overlay(path: &Path) -> Result<(), Refused> {
         .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC offline overlay cannot be written"))
 }
 
-async fn drain_stderr(mut stderr: ChildStderr, bytes: Arc<AtomicU64>) {
+#[derive(Default)]
+struct StderrTail {
+    bytes: u64,
+    tail: Vec<u8>,
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes = self.bytes.saturating_add(chunk.len() as u64);
+        if chunk.len() >= MAX_STDERR_TAIL_BYTES {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&chunk[chunk.len() - MAX_STDERR_TAIL_BYTES..]);
+            return;
+        }
+        let overflow = self.tail.len() + chunk.len();
+        if overflow > MAX_STDERR_TAIL_BYTES {
+            self.tail.drain(..overflow - MAX_STDERR_TAIL_BYTES);
+        }
+        self.tail.extend_from_slice(chunk);
+    }
+
+    fn safe_code(&self) -> Option<&'static str> {
+        let text = String::from_utf8_lossy(&self.tail);
+        text.split(|c: char| !c.is_ascii_alphanumeric())
+            .find_map(|token| SAFE_STDERR_CODES.iter().copied().find(|code| *code == token))
+    }
+}
+
+async fn drain_stderr(mut stderr: ChildStderr, state: Arc<Mutex<StderrTail>>) {
     use tokio::io::AsyncReadExt;
 
-    let mut buffer = [0_u8; 4096];
+    let mut buffer = [0_u8; MAX_STDERR_TAIL_BYTES];
     loop {
         match stderr.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                bytes.fetch_add(read as u64, Ordering::SeqCst);
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.push(&buffer[..read]);
             }
         }
     }
@@ -350,8 +426,8 @@ async fn read_catalog(
             source: Some(Box::new(error)),
         })?;
     let (tree, stdio) = spawned.into_parts();
-    let stderr_bytes = Arc::new(AtomicU64::new(0));
-    let mut stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_bytes)));
+    let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
+    let mut stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
     let (sender, frames) = mpsc::channel(64);
     let reader = tokio::spawn(read_frames(stdio.stdout, sender));
     /* Catalog read never sends an assistant message; identity observation is inert. */
@@ -429,10 +505,18 @@ async fn read_catalog(
             {
                 stderr_task.abort();
             }
-            let bytes = stderr_bytes.load(Ordering::SeqCst);
+            let (bytes, code) = {
+                let state = stderr_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (state.bytes, state.safe_code())
+            };
             let mut error = with_reclaim_verdict(error, ensure_reclaimed(proof));
             if bytes > 0 {
-                error.message = format!("{} (stderr: {bytes} bytes)", error.message);
+                error.message = match code {
+                    Some(code) => format!("{} (stderr: {bytes} bytes, code: {code})", error.message),
+                    None => format!("{} (stderr: {bytes} bytes)", error.message),
+                };
             }
             Err(error)
         }
