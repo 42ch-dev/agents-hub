@@ -16,8 +16,9 @@ implementations and `scripts/real-binary-matrix.json`. Hand-maintained tables dr
 silently on refactors and driver feature changes, and relative or internal links in
 crate READMEs break on crates.io and docs.rs.
 
-The docs-only CI classifier also treated `docs/` as non-documentation, so a
-documentation-only pull request would skip the lanes that lint or check that tree.
+The docs-only CI classifier previously treated `docs/` as non-documentation, so
+documentation-only pull requests ran all code lanes; the new `docs/` allowlist lets
+them skip those lanes while `corpus` still runs and checks the docs tree.
 The `claude` matrix row was missing while detection-only `pig` was tracked even
 though it is not a built-in manifest entry.
 

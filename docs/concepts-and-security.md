@@ -73,8 +73,9 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
 - `cwd` is canonicalized; a missing or non-directory path returns `INVALID_INPUT`.
 - `timeout` / `timeoutMs` must be non-zero and at most `3_600_000` milliseconds
   (one hour). A turn that exceeds its bound refuses `TIMEOUT` after cancel/reclaim.
-- `permission_mode` and `model` are valid only for `agentic`; using either on
-  `pure_reasoning` or `one_shot` returns `INVALID_INPUT`.
+- `permission_mode` and `model` are rejected on `pure_reasoning` and `one_shot`
+  (`INVALID_INPUT`): Rust rejects a non-default `permission_mode` or any `model`,
+  while Native Shell rejects any explicitly supplied `permissionMode` or `model`.
 - `model` (`{ provider?, modelId }`) requires a driver with `supports_model_selection`
   (`codex` only); otherwise `UNSUPPORTED`.
 - `one_shot` turns carry an `outputSchema` and a deadline (the Native Shell boundary

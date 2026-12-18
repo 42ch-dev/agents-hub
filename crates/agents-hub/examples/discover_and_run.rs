@@ -64,10 +64,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let Some((name, handle)) = report.candidates.iter().find_map(|(name, verdict)| match verdict {
-        Discovered::Verified(handle) => Some((name.as_str(), handle)),
-        _ => None,
-    }) else {
+    let Some((name, handle)) = report
+        .candidates
+        .iter()
+        .find_map(|(name, verdict)| match verdict {
+            Discovered::Verified(handle) => Some((name.as_str(), handle)),
+            _ => None,
+        })
+    else {
         return Ok(());
     };
 

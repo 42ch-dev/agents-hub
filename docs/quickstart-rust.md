@@ -39,9 +39,9 @@ Opening a session for a runtime whose driver feature is not enabled returns
 ## Minimal flow
 
 This matches `crates/agents-hub/examples/discover_and_run.rs`: build a hub and
-`ProbeEnv`, discover runtimes, inspect capabilities, probe, open a session, stream one
-turn, and close with a reclaim proof. No model prompt, credential or network call is
-required for discovery, probe and session open/close.
+`ProbeEnv`, discover runtimes, inspect capabilities, probe, open a session, and close
+with a reclaim proof. The repository example sends no prompt or credentials; the
+inline snippet below adds one streamed turn before closing.
 
 ```rust
 use std::collections::HashMap;

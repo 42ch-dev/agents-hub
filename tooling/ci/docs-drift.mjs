@@ -373,6 +373,33 @@ function parseCapabilities(block, label) {
   return { capabilities };
 }
 
+function checkDeclaredDelegation(impl, helperBlock, label) {
+  const declared = extractBlock(
+    impl.block,
+    /fn\s+declared\s*\(\s*&self\s*\)\s*->\s*Capabilities\s*\{/,
+    'fn declared',
+  );
+  if (declared.error) return `${label}: ${declared.error}`;
+  const body = stripRustComments(declared.block.slice(1, -1)).trim();
+  if (/^declared_capabilities\s*\(\s*\)$/.test(body)) return null;
+  const literalStart = /^Capabilities\s*\{/.exec(body);
+  const open = body.indexOf('{');
+  const literal = literalStart && open !== -1 ? findBalancedBlock(body, open) : null;
+  if (!literal || body.slice(open + literal.length).trim() !== '') {
+    return `${label}: unrecognized fn declared body`;
+  }
+  const helper = parseCapabilities(helperBlock, label);
+  if (helper.error) return helper.error;
+  const overridden = parseCapabilities(literal, label);
+  if (overridden.error) return overridden.error;
+  const diff = CAPABILITY_FIELDS.find(
+    (field) => helper.capabilities[field] !== overridden.capabilities[field],
+  );
+  return diff
+    ? `${label}: fn declared literal differs from declared_capabilities (${diff})`
+    : null;
+}
+
 function parseSupports(block, name, label) {
   const code = stripRustComments(block);
   const declarations = code.match(new RegExp(`\\bfn\\s+${name}\\s*\\(`, 'g')) || [];
@@ -613,6 +640,15 @@ function checkCapabilityMatrix(root) {
       );
       if (extracted.error) {
         errors.push(`${spec.feature}: ${spec.file}: ${extracted.error}`);
+        continue;
+      }
+      const declaredError = checkDeclaredDelegation(
+        impl,
+        extracted.block,
+        `${spec.feature}: ${spec.file}`,
+      );
+      if (declaredError) {
+        errors.push(declaredError);
         continue;
       }
       declaredBlock = extracted.block;
@@ -972,19 +1008,26 @@ function walkFiles(root, absDir, baseDir = absDir) {
   return files;
 }
 
-function publicLinkFiles(root) {
-  const files = ['README.md', 'README.zh-CN.md'];
-  for (const relPath of walkFiles(root, join(root, 'docs')).sort()) {
-    if (relPath.endsWith('.md')) files.push(`docs/${relPath}`);
+function publicDocFiles(root) {
+  const files = new Set(['README.md', 'README.zh-CN.md']);
+  for (const relPath of walkFiles(root, join(root, 'docs'))) {
+    if (relPath.endsWith('.md')) files.add(`docs/${relPath}`);
   }
   const cratesDir = join(root, 'crates');
   if (existsSync(cratesDir)) {
-    for (const name of readdirSync(cratesDir).sort()) {
+    for (const name of readdirSync(cratesDir)) {
       const relPath = `crates/${name}/README.md`;
-      if (existsSync(join(root, relPath))) files.push(relPath);
+      if (existsSync(join(root, relPath))) files.add(relPath);
     }
   }
-  return [...new Set(files)].sort();
+  const examplesDir = join(root, 'examples');
+  if (existsSync(examplesDir)) {
+    for (const name of readdirSync(examplesDir)) {
+      const relPath = `examples/${name}/README.md`;
+      if (existsSync(join(root, relPath))) files.add(relPath);
+    }
+  }
+  return [...files].sort();
 }
 
 function markdownLinkTargets(text) {
@@ -1040,7 +1083,7 @@ function markdownLinkTargets(text) {
 
 function checkPublicLinks(root) {
   const errors = [];
-  const files = publicLinkFiles(root);
+  const files = publicDocFiles(root);
   for (const file of files) {
     let text;
     try {
@@ -1099,32 +1142,10 @@ function checkPublicLinks(root) {
   return errors;
 }
 
-function hygieneFiles(root) {
-  const files = new Set(['README.md', 'README.zh-CN.md']);
-  for (const relPath of walkFiles(root, join(root, 'docs'))) {
-    if (relPath.endsWith('.md')) files.add(`docs/${relPath}`);
-  }
-  const cratesDir = join(root, 'crates');
-  if (existsSync(cratesDir)) {
-    for (const name of readdirSync(cratesDir)) {
-      const relPath = `crates/${name}/README.md`;
-      if (existsSync(join(root, relPath))) files.add(relPath);
-    }
-  }
-  const examplesDir = join(root, 'examples');
-  if (existsSync(examplesDir)) {
-    for (const name of readdirSync(examplesDir)) {
-      const relPath = `examples/${name}/README.md`;
-      if (existsSync(join(root, relPath))) files.add(relPath);
-    }
-  }
-  return [...files].sort();
-}
-
 function checkPublicHygiene(root) {
   const errors = [];
   const pattern = /\.agents\/|\.mstar\/|\bI-\d{6}\b/g;
-  for (const file of hygieneFiles(root)) {
+  for (const file of publicDocFiles(root)) {
     let text;
     try {
       text = read(root, file);

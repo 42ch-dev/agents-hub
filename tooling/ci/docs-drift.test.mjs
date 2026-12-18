@@ -160,6 +160,41 @@ test('A2 fails when a driver declaration drifts from the matrix', (t) => {
   assertFailsOn(runDrift(root), 'A2');
 });
 
+test('A2 fails on overridden or malformed Driver::declared bodies', async (t) => {
+  const cases = [
+    {
+      name: 'different literal override',
+      replacement: `Capabilities {
+            streaming: false,
+            cancel: true,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: false,
+            mcp_injection: false,
+            resume: false,
+        }`,
+    },
+    {
+      name: 'malformed declared body',
+      replacement: 'declared_capabilities();',
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, replacement }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, 'crates/agents-hub/src/native/shared/claude.rs', (text) =>
+          text.replace(
+            '    fn declared(&self) -> Capabilities {\n        declared_capabilities()\n    }',
+            `    fn declared(&self) -> Capabilities {\n        ${replacement}\n    }`,
+          ),
+        );
+        assertFailsOn(runDrift(root), 'A2');
+      });
+    }),
+  );
+});
+
 test('A2 fails when contracts.rs profile admission blocks drift or cannot be parsed', async (t) => {
   const cases = [
     {
@@ -417,6 +452,18 @@ test('A5 fails on broken, forbidden, escaping or crate-relative links', async (t
       file: 'crates/agents-hub/README.md',
       suffix: '\n[quickstart](docs/quickstart-rust.md)\n',
       pattern: /relative Markdown link not allowed in crate README/,
+    },
+    {
+      name: 'broken link in example README',
+      file: 'examples/mind-viewer-pure-reasoning/README.md',
+      suffix: '\n[missing](missing.md)\n',
+      pattern: /broken local link/,
+    },
+    {
+      name: 'forbidden link in example README',
+      file: 'examples/mind-viewer-pure-reasoning/README.md',
+      suffix: '\n[internal](../../.agents/specs/thing.md)\n',
+      pattern: /forbidden link target/,
     },
   ];
   await Promise.all(
