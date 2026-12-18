@@ -548,13 +548,15 @@ done
 
 #[tokio::test]
 async fn catalog_lists_available_models_without_prompt_or_models_file() {
-    let _lock = lock_env();
-    let _host_env = HostEnv::set(&[
-        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
-        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
-        ("HTTPS_PROXY", "http://127.0.0.1:9"),
-    ]);
     let fixture = Fixture::new();
+    let _host_env = HostEnv::set(
+        fixture.env_guard(),
+        &[
+            ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+            ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ],
+    );
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
@@ -659,23 +661,25 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
 
 #[tokio::test]
 async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
-    let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let ambient_home = tempfile::tempdir().expect("ambient home");
     fs::write(ambient_home.path().join("fixture-scenario"), "positive").expect("scenario");
-    let _host_env = HostEnv::set(&[
-        (
-            "HOME",
-            ambient_home.path().to_str().expect("utf8 ambient home"),
-        ),
-        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
-        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
-        ("HTTPS_PROXY", "http://127.0.0.1:9"),
-        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
-        ("OPENAI_API_KEY", "sk-proj-canary-secret"),
-    ]);
+    let _host_env = HostEnv::set(
+        fixture.env_guard(),
+        &[
+            (
+                "HOME",
+                ambient_home.path().to_str().expect("utf8 ambient home"),
+            ),
+            ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+            ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+            ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+            ("OPENAI_API_KEY", "sk-proj-canary-secret"),
+        ],
+    );
     let catalog = OmpRpcDriver::new()
         .list_models(&runtime, &registry)
         .await
