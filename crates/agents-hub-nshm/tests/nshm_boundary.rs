@@ -969,6 +969,95 @@ async fn pure_reasoning_accepts_explicit_deny_all_and_close_disposes() {
 
 #[cfg(feature = "fixture")]
 #[tokio::test]
+async fn close_disposes_while_turn_streams_without_panic() {
+    use agents_hub_nshm::{
+        AgentsHub, ContractView, DestinationView, FrameView, OpenOptions, PermissionMode, Session,
+        TurnRequestView,
+    };
+    use nsh_core::element::{Arg, Callback, Instance, JsIn, JsRaw};
+
+    let registry = agents_hub_nshm::registry();
+    let fake = registry
+        .fakes()
+        .into_iter()
+        .find(|(name, _)| *name == "agents-hub")
+        .expect("agents-hub fake")
+        .1;
+    fake.install();
+    fake.call("script", &[serde_json::json!("stream 2 1 5")])
+        .expect("stream plan");
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let view = AgentsHub::discover(instance.clone())
+        .await
+        .expect("discover");
+    let runtime = view
+        .runtimes
+        .into_iter()
+        .find(|runtime| runtime.entry == "fixture-scripted")
+        .expect("scripted runtime");
+    let session = AgentsHub::open_session(
+        instance.clone(),
+        runtime,
+        ContractView {
+            profile: "pure_reasoning".to_owned(),
+            permission_mode: Some(PermissionMode::DenyAll),
+            cwd: None,
+            timeout_ms: None,
+            model: None,
+        },
+    )
+    .await
+    .expect("pure reasoning session");
+    let session = Instance::new(session);
+    let host = JsonTestHost::new();
+    let input = JsIn::new(&host, JsRaw([0, 0]));
+    let on_frame = <Callback<FrameView, ()> as Arg>::from_js(input).expect("frame callback");
+    let request = TurnRequestView {
+        profile: "pure_reasoning".to_owned(),
+        consent: Some(DestinationView {
+            provider: "fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            api: "fixture".to_owned(),
+            base_url: "https://fixture.invalid".to_owned(),
+        }),
+        prompt: r#"{"ok":true}"#.to_owned(),
+        output_schema: None,
+        deadline_ms: None,
+    };
+    let (outcome, proof) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::LocalSet::new().run_until(async {
+            let turn_instance = session.clone();
+            let turn = tokio::task::spawn_local(async move {
+                Session::turn(turn_instance, request, on_frame).await
+            });
+            while fake.call("prompt_count", &[]).expect("prompt count") != serde_json::json!(1)
+            {
+                tokio::task::yield_now().await;
+            }
+            let proof = Session::close(session).await.expect("close");
+            let outcome = turn.await.expect("turn task").expect("turn settles");
+            (outcome, proof)
+        }),
+    )
+    .await
+    .expect("turn and close must settle");
+    assert_eq!(outcome.stop.reason, "end_turn");
+    assert_eq!(proof.class, "reclaimed");
+    assert_eq!(proof.tree_exit, "gone");
+    fake.install();
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(feature = "fixture")]
+#[tokio::test]
 async fn latency_profile_rejects_allow_all_and_model_but_accepts_explicit_deny_all() {
     use agents_hub_nshm::{
         AgentsHub, ContractView, ModelSelectionView, OpenOptions, PermissionMode, Session,
@@ -1104,6 +1193,13 @@ fn refusal_conversion_preserves_code_and_detail() {
     );
 }
 
+struct NoopCallback;
+
+impl nsh_core::element::CallbackHandle for NoopCallback {
+    fn call_now(&self, _call: nsh_core::element::JsCall) {}
+    fn post(&self, _call: nsh_core::element::JsCall) {}
+}
+
 struct JsonTestHost {
     values: std::cell::RefCell<Vec<serde_json::Value>>,
 }
@@ -1202,7 +1298,7 @@ impl nsh_core::element::JsHost for JsonTestHost {
         &self,
         _v: nsh_core::element::JsRaw,
     ) -> Option<std::rc::Rc<dyn nsh_core::element::CallbackHandle>> {
-        unimplemented!()
+        Some(std::rc::Rc::new(NoopCallback))
     }
     fn free(&self, _v: nsh_core::element::JsRaw) {}
     fn undefined(&self) -> nsh_core::element::JsRaw {

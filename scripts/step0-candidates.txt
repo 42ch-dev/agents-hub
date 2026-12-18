@@ -9,7 +9,7 @@ devin	devin	-	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registr
 opencode	opencode	opencode-v2	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 opencode-cli	opencode-cli	byok-opencode	detection-only	../nexus/crates/nexus-agent-host/src/discovery/path_scan.rs
 traecli	traecli	trae-cli	detection-only	../nexus/crates/nexus-agent-host/src/discovery/path_scan.rs
-grok	grok	grok-build	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
+grok	grok	-	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 kimi	kimi	kimi-code,kimicodecli	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 cursor-agent	cursor-agent	agent,cursor	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 qwen	qwen	qwen-code	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json

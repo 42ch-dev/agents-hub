@@ -218,19 +218,24 @@ impl AgentsHub {
         }
         #[cfg(feature = "fixture")]
         {
-            let executable = std::env::current_exe()
-                .map_err(|_| Refused::from(Refusal::UntrustedFile))
-                .map_err(refusal_to_js_error)?;
             let transport = Transport::Rpc {
                 protocol: "agents-hub-fixture".to_owned(),
                 args: Vec::new(),
             };
-            let verified = agents_hub::VerifiedRuntime::verify(
-                "fixture-scripted".to_owned(),
-                transport.clone(),
-                &executable,
-                Vec::new(),
-            )
+            let verify_transport = transport.clone();
+            let (verified, latency) = nsh_core::element::blocking(move || {
+                let executable = std::env::current_exe()
+                    .map_err(|_| Refused::from(Refusal::UntrustedFile))?;
+                let verified = agents_hub::VerifiedRuntime::verify(
+                    "fixture-scripted".to_owned(),
+                    verify_transport,
+                    &executable,
+                    Vec::new(),
+                )?;
+                Ok::<_, Refused>((verified, fixture_process::optional_fixture(&executable)))
+            })
+            .await
+            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
             .map_err(refusal_to_js_error)?;
             let handle = hub.registry().issue(verified);
             let token = handle.as_str().to_owned();
@@ -246,7 +251,7 @@ impl AgentsHub {
                 &hub,
             );
             view.adaptations.push(adaptation.into());
-            if let Some(verified) = fixture_process::optional_fixture(&executable) {
+            if let Some(verified) = latency {
                 let handle = hub.registry().issue(verified);
                 let token = handle.as_str().to_owned();
                 let transport = fixture_process::fixture_transport();

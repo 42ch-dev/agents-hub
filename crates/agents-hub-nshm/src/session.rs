@@ -174,24 +174,24 @@ impl Session {
         if this.is_disposed() {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
+        #[cfg(feature = "fixture")]
+        let (session, profile, latency) = this.with(|value| {
+            (
+                value.session.clone(),
+                value.profile.clone(),
+                value.latency.clone(),
+            )
+        });
+        #[cfg(not(feature = "fixture"))]
         let (session, profile) = this.with(|value| (value.session.clone(), value.profile.clone()));
         let request = Self::prepare_turn(&session, &profile, request).await?;
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        #[cfg(feature = "fixture")]
         let sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
             #[cfg(feature = "fixture")]
-            latency: this.with(|value| value.latency.frame_state()),
-        };
-        #[cfg(not(feature = "fixture"))]
-        let sink = JsFrameSink {
-            sender,
-            mapper: Mutex::new(EventMapper::default()),
-            budget: Mutex::new(FrameBudget::default()),
-            #[cfg(feature = "fixture")]
-            latency: this.with(|value| value.latency.frame_state()),
+            latency: latency.frame_state(),
         };
         let turn = session.turn(request, &sink);
         tokio::pin!(turn);
@@ -204,24 +204,24 @@ impl Session {
                         .map(TurnOutcomeView::from)
                         .map_err(refusal_to_js_error);
                     #[cfg(feature = "fixture")]
-                    this.with(|value| value.latency.finish());
+                    latency.finish();
                     receiver.close();
                     while let Ok(frame) = receiver.try_recv() {
                         on_frame.post(frame);
                         #[cfg(feature = "fixture")]
-                        this.with(|value| value.latency.post_enqueued());
+                        latency.post_enqueued();
                     }
                     return mapped;
                 }
                 frame = receiver.recv() => {
                     let Some(frame) = frame else {
                         #[cfg(feature = "fixture")]
-                        this.with(|value| value.latency.finish());
+                        latency.finish();
                         return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
                     };
                     on_frame.post(frame);
                     #[cfg(feature = "fixture")]
-                    this.with(|value| value.latency.post_enqueued());
+                    latency.post_enqueued();
                 }
             }
         }
