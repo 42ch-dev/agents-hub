@@ -106,9 +106,27 @@ const SECRET_ENV: [(&str, &str); 6] = [
 
 struct Fixture {
     _root: TempDir,
+    run_root: PathBuf,
     home: PathBuf,
     run_counter: Mutex<u32>,
     _run_lock: MutexGuard<'static, ()>,
+    saved_tmpdir: Option<std::ffi::OsString>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // SAFETY: RUN_LOCK is still held until the guard field drops after this body.
+        unsafe {
+            match &self.saved_tmpdir {
+                Some(value) => std::env::set_var("TMPDIR", value),
+                None => std::env::remove_var("TMPDIR"),
+            }
+        }
+        if !std::thread::panicking() {
+            let leaked = run_dirs_in(&self.run_root);
+            assert!(leaked.is_empty(), "fixture leaked run dirs: {leaked:?}");
+        }
+    }
 }
 
 impl Fixture {
@@ -130,10 +148,14 @@ impl Fixture {
         let run_lock = RUN_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for dir in temp_run_dirs_for_pid() {
-            let _ = fs::remove_dir_all(dir);
-        }
         let root = tempfile::tempdir().expect("temporary fixture");
+        let run_root = root.path().join("tmp");
+        fs::create_dir_all(&run_root).expect("run root");
+        let saved_tmpdir = std::env::var_os("TMPDIR");
+        // SAFETY: RUN_LOCK serializes fixture tests and their temp_dir readers.
+        unsafe {
+            std::env::set_var("TMPDIR", &run_root);
+        }
         let home = root.path().join("home");
         let bin = home.join("bin");
         fs::create_dir_all(&bin).expect("fixture bin");
@@ -164,9 +186,11 @@ impl Fixture {
         }
         Self {
             _root: root,
+            run_root,
             home,
             run_counter: Mutex::new(0),
             _run_lock: run_lock,
+            saved_tmpdir,
         }
     }
 
@@ -289,25 +313,27 @@ fn group_members(pgid: u32) -> Vec<u32> {
         .collect()
 }
 
-fn temp_run_dirs_for_pid() -> Vec<PathBuf> {
-    let prefix = format!("omp-run-{}-", std::process::id());
-    let mut dirs: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
-        .expect("temp dir")
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+fn run_dirs_in(root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_dir()
+                        && path
+                            .file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with("omp-run-"))
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
     dirs.sort();
     dirs
 }
 
 fn run_dirs(_caller: &Path) -> Vec<PathBuf> {
-    temp_run_dirs_for_pid()
+    run_dirs_in(&std::env::temp_dir())
 }
 
 fn private_run_dir(caller: &Path) -> PathBuf {
@@ -470,7 +496,7 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
     assert_eq!(error.code, Refusal::Unsupported);
     assert!(!caller.join("fixture-args.json").exists());
     assert!(!caller.join("fixture-pids").exists());
-    assert!(temp_run_dirs_for_pid().is_empty());
+    assert!(run_dirs(&caller).is_empty());
 }
 
 #[tokio::test]
@@ -1322,6 +1348,73 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     assert!(!overlay.contains("canary-secret-value"));
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
+}
+
+#[tokio::test]
+async fn authenticated_proxy_values_are_refused_for_spawn_path() {
+    let _lock = lock_env();
+    let mut vars = vec![
+        (
+            "HTTPS_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "https_proxy",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("http_proxy", "http://127.0.0.1:9"),
+    ];
+    vars.push(("OMP_AGENT_DIR", "/tmp/agents-hub-ambient-omp-agent"));
+    let _host_env = HostEnv::set(&vars);
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &recorder,
+        )
+        .await
+        .expect("turn");
+    let env_text =
+        fs::read_to_string(private_run_dir(&dir).join("fixture-env.json")).expect("fixture env");
+    let env: Value = serde_json::from_str(&env_text).expect("env json");
+    let env_object = env.as_object().expect("env object");
+    for key in ["HTTPS_PROXY", "https_proxy", "OMP_AGENT_DIR"] {
+        assert!(
+            !env_object.contains_key(key),
+            "isolated child inherited forbidden variable: {key}"
+        );
+    }
+    assert!(!env_text.contains("sentinel-proxy-pass"));
+    assert!(!env_text.contains("/tmp/agents-hub-ambient-omp-agent"));
+    assert_eq!(
+        env_object.get("HTTP_PROXY").and_then(Value::as_str),
+        Some("http://127.0.0.1:9")
+    );
+    assert_eq!(
+        env_object.get("http_proxy").and_then(Value::as_str),
+        Some("http://127.0.0.1:9")
+    );
+    let run_dir = private_run_dir(&dir);
+    assert_eq!(
+        fs::canonicalize(
+            env_object
+                .get("HOME")
+                .and_then(Value::as_str)
+                .expect("HOME env")
+        )
+        .expect("canonical child home"),
+        fs::canonicalize(&run_dir).expect("canonical run dir")
+    );
+    assert!(
+        run_dir.join(".omp/agent/models.yml").exists(),
+        "private model lookup file must live in the isolated run dir"
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
 }
 
 #[tokio::test]

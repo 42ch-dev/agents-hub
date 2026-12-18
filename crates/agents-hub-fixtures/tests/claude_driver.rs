@@ -465,6 +465,53 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
 }
 
 #[tokio::test]
+async fn authenticated_proxy_values_are_refused_for_spawn_command() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let _host_env = HostEnv::set(&[
+        (
+            "HTTPS_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "https_proxy",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("http_proxy", "http://127.0.0.1:9"),
+    ]);
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("turn");
+    let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
+    let env: Value = serde_json::from_str(&env_text).expect("env json");
+    let env = env.as_object().expect("env object");
+    for key in ["HTTPS_PROXY", "https_proxy"] {
+        assert!(
+            !env.contains_key(key),
+            "authenticated proxy variable leaked: {key}"
+        );
+    }
+    assert!(
+        !env_text.contains("sentinel-proxy-pass"),
+        "authenticated proxy value leaked"
+    );
+    assert_eq!(env.get("HTTP_PROXY"), Some(&json!("http://127.0.0.1:9")));
+    assert_eq!(env.get("http_proxy"), Some(&json!("http://127.0.0.1:9")));
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn stderr_flood_completes_turn_and_close_cleanly() {
     let _lock = lock_env();
     let fixture = Fixture::new();

@@ -684,10 +684,32 @@ fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
     }
 }
 
+struct AttemptDir {
+    path: PathBuf,
+}
+
+impl AttemptDir {
+    fn new() -> Result<Self, Refused> {
+        Ok(Self {
+            path: create_run_dir()?,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for AttemptDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 struct Connected {
     client: Client,
     tree: ProcessTree,
-    attempt_dir: PathBuf,
+    attempt_dir: AttemptDir,
 }
 
 fn initialize_params(cwd: &Path, model_config: &ModelConfig) -> InitializeParams {
@@ -711,11 +733,10 @@ async fn spawn_connected(
     timeouts: ClientTimeouts,
     model_config: &ModelConfig,
 ) -> Result<Connected, Refused> {
-    let attempt_dir = create_run_dir()?;
+    let attempt_dir = AttemptDir::new()?;
     if let ModelConfig::Loopback(config) = model_config
-        && let Err(error) = write_loopback_profile(&attempt_dir, config)
+        && let Err(error) = write_loopback_profile(attempt_dir.path(), config)
     {
-        let _ = std::fs::remove_dir_all(&attempt_dir);
         return Err(error);
     }
     let mut command = Command::new(&verified.canonical);
@@ -727,23 +748,20 @@ async fn spawn_connected(
         .stderr(Stdio::null());
     apply_non_secret_env(&mut command);
     command
-        .env("DSH_ATTEMPT_DIR", attempt_dir.as_os_str())
+        .env("DSH_ATTEMPT_DIR", attempt_dir.path().as_os_str())
         .env("DSH_ATTEMPT_ID", attempt_id);
     if matches!(model_config, ModelConfig::Loopback(_)) {
         command
-            .env("DSH_HOME", attempt_dir.as_os_str())
-            .env("HOME", attempt_dir.as_os_str());
+            .env("DSH_HOME", attempt_dir.path().as_os_str())
+            .env("HOME", attempt_dir.path().as_os_str());
     }
     let spawned = Supervisor::new()
         .spawn_command(command)
         .await
-        .map_err(|error| {
-            let _ = std::fs::remove_dir_all(&attempt_dir);
-            Refused {
-                code: error.code,
-                message: "DSH runtime failed to start".to_owned(),
-                source: Some(Box::new(error)),
-            }
+        .map_err(|error| Refused {
+            code: error.code,
+            message: "DSH runtime failed to start".to_owned(),
+            source: Some(Box::new(error)),
         })?;
     let (tree, pipes) = spawned.into_parts();
     Ok(Connected {
@@ -836,7 +854,7 @@ impl Driver for DshDriver {
         validate_transport(&verified.transport)?;
         let cwd = std::env::temp_dir();
         let attempt_id = SessionHandle::mint();
-        let mut connected = spawn_connected(
+        let connected = spawn_connected(
             &verified,
             &cwd,
             attempt_id.as_str(),
@@ -844,11 +862,15 @@ impl Driver for DshDriver {
             &self.model_config,
         )
         .await?;
-        let result = connected.client.initialize(&cwd, &self.model_config).await;
-        let attempt_dir = connected.attempt_dir;
-        let proof = reclaim_tree(connected.tree, ReclaimReason::Shutdown).await;
-        drop(connected.client);
-        let _ = std::fs::remove_dir_all(&attempt_dir);
+        let Connected {
+            mut client,
+            tree,
+            attempt_dir,
+        } = connected;
+        let result = client.initialize(&cwd, &self.model_config).await;
+        let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+        drop(client);
+        drop(attempt_dir);
         ensure_reclaimed(&proof)?;
         result?;
         Ok(ProbeReport {
@@ -910,11 +932,16 @@ impl DshDriver {
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
+        let Connected {
+            client,
+            tree,
+            attempt_dir,
+        } = connected;
         Ok(DshSession {
-            client: AsyncMutex::new(connected.client),
+            client: AsyncMutex::new(client),
             model_config: self.model_config.clone(),
-            tree: AsyncMutex::new(Some(connected.tree)),
-            attempt_dir: connected.attempt_dir,
+            tree: AsyncMutex::new(Some(tree)),
+            attempt_dir: std::sync::Mutex::new(Some(attempt_dir)),
             cwd,
             initialized: AtomicBool::new(false),
             handle,
@@ -1126,7 +1153,7 @@ pub struct DshSession {
     client: AsyncMutex<Client>,
     model_config: ModelConfig,
     tree: AsyncMutex<Option<ProcessTree>>,
-    attempt_dir: PathBuf,
+    attempt_dir: std::sync::Mutex<Option<AttemptDir>>,
     cwd: PathBuf,
     initialized: AtomicBool,
     handle: SessionHandle,
@@ -1145,6 +1172,12 @@ impl DshSession {
     /// Returns the final reclaim proof after cancellation, a failed turn, or close.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
         self.close_proof.lock().await.clone()
+    }
+
+    fn clear_attempt_dir(&self) {
+        if let Ok(mut guard) = self.attempt_dir.lock() {
+            *guard = None;
+        }
     }
 
     async fn run_turn_locked(
@@ -1168,12 +1201,6 @@ impl DshSession {
                 run_turn(client, prompt, sink).await
             } => result,
         }
-    }
-}
-
-impl Drop for DshSession {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.attempt_dir);
     }
 }
 
@@ -1232,7 +1259,7 @@ impl Session for DshSession {
             if let Some(tree) = self.tree.lock().await.take() {
                 let proof = reclaim_tree(tree, reason).await;
                 *self.close_proof.lock().await = Some(proof.clone());
-                let _ = std::fs::remove_dir_all(&self.attempt_dir);
+                self.clear_attempt_dir();
                 if let Err(error) = ensure_reclaimed(&proof) {
                     turn_result = Err(error);
                 }
@@ -1309,7 +1336,7 @@ impl Session for DshSession {
         };
         let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
         *self.close_proof.lock().await = Some(proof.clone());
-        let _ = std::fs::remove_dir_all(&self.attempt_dir);
+        self.clear_attempt_dir();
         ensure_reclaimed(&proof)?;
         Ok(proof)
     }
@@ -1526,7 +1553,7 @@ mod tests {
             client: AsyncMutex::new(client),
             model_config: ModelConfig::Official,
             tree: AsyncMutex::new(None),
-            attempt_dir: PathBuf::new(),
+            attempt_dir: std::sync::Mutex::new(None),
             cwd: PathBuf::new(),
             initialized: AtomicBool::new(false),
             handle: SessionHandle::mint(),

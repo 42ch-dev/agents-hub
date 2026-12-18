@@ -1759,6 +1759,7 @@ impl OmpRpcSession {
         let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
 
         let mut env = non_secret_env();
+        env.retain(|(name, _)| name != "OMP_AGENT_DIR");
         env.push(("HOME".to_owned(), cwd.as_os_str().to_owned()));
 
         let spawned = Supervisor::new()

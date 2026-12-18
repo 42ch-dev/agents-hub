@@ -77,7 +77,7 @@ fn baseline_spec(program: &str) -> AcpAgentSpec {
             name: "test-client".to_owned(),
             version: "1.0".to_owned(),
         }),
-        env_keys: vec!["CUSTOM_TOKEN".to_owned()],
+        env_keys: vec!["CUSTOM_MODE".to_owned()],
     }
 }
 
@@ -237,7 +237,28 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
     push("empty env key", |spec| spec.env_keys = vec![String::new()]);
     push("long env key", |spec| spec.env_keys = vec!["A".repeat(129)]);
     push("duplicate env key", |spec| {
-        spec.env_keys = vec!["CUSTOM_TOKEN".to_owned(), "CUSTOM_TOKEN".to_owned()];
+        spec.env_keys = vec!["CUSTOM_MODE".to_owned(), "CUSTOM_MODE".to_owned()];
+    });
+    push("api key env key", |spec| {
+        spec.env_keys = vec!["OPENAI_API_KEY".to_owned()];
+    });
+    push("token env key", |spec| {
+        spec.env_keys = vec!["SESSION_TOKEN".to_owned()];
+    });
+    push("secret env key", |spec| {
+        spec.env_keys = vec!["CLIENT_SECRET".to_owned()];
+    });
+    push("credential env key", |spec| {
+        spec.env_keys = vec!["AWS_CREDENTIAL".to_owned()];
+    });
+    push("password env key", |spec| {
+        spec.env_keys = vec!["DB_PASSWORD".to_owned()];
+    });
+    push("passwd env key", |spec| {
+        spec.env_keys = vec!["DB_PASSWD".to_owned()];
+    });
+    push("auth env key", |spec| {
+        spec.env_keys = vec!["AUTH_HEADER".to_owned()];
     });
     push("PATH env key", |spec| {
         spec.env_keys = vec!["PATH".to_owned()]

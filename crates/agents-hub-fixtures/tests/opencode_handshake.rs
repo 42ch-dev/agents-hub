@@ -210,6 +210,36 @@ async fn delayed_initialize_past_first_byte_bound_times_out_at_startup_stage() {
 }
 
 #[tokio::test]
+async fn delayed_first_byte_near_three_seconds_succeeds_for_probe_and_open() {
+    let harness = Harness::new("delay-init 3000").await;
+    let started = Instant::now();
+    let report = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect("delayed first byte near 3s must succeed under startup bound");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(2800) && elapsed < Duration::from_secs(9),
+        "probe first-byte latency outside expected range: {elapsed:?}"
+    );
+    assert!(report.handshake >= Duration::from_millis(2800));
+
+    let started = Instant::now();
+    let session = harness
+        .driver
+        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .await
+        .expect("delayed first byte near 3s must succeed for open");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(2800) && elapsed < Duration::from_secs(9),
+        "open first-byte latency outside expected range: {elapsed:?}"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn partial_initialize_frame_times_out_at_initialize_stage() {
     let harness = Harness::new("stall-init").await;
     let started = Instant::now();

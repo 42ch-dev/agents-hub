@@ -371,8 +371,25 @@ async fn oversized_stdout_line_is_refused() {
         .expect_err("oversized stdout line must be refused");
     assert_eq!(refusal.code, Refusal::ProtocolError);
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "oversized line refusal was not bounded: {:?}",
+        started.elapsed() < Duration::from_secs(4),
+        "oversized line refusal was not bounded before the withheld newline: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn padded_stdout_line_below_bound_succeeds() {
+    let harness = Harness::new("padded-init 1000000").await;
+    let started = Instant::now();
+    let report = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect("in-limit padded response must be accepted");
+    assert_eq!(report.driver, DriverId::Acp);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "in-limit response was not parsed promptly: {:?}",
         started.elapsed()
     );
 }
@@ -1177,6 +1194,43 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     assert_eq!(
         child.get("SSL_CERT_FILE").copied(),
         Some("/tmp/agents-hub-cert.pem")
+    );
+}
+
+#[tokio::test]
+async fn credential_shaped_env_key_is_refused_at_spawn_boundary() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let env_out = root.path().join("child-env.txt");
+    let fixture_path = PathBuf::from(env!("CARGO_BIN_EXE_acp-peer-fixture"));
+    let wrapper = root.path().join("env-wrapper");
+    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
+    set_mode(&wrapper, 0o755);
+    let _host_env = HostEnv::set(&[("OPENAI_API_KEY", "sentinel-openai-key")]);
+    let registry = RuntimeRegistry::new();
+    let transport = Transport::Acp {
+        args: vec![
+            env_out.to_string_lossy().into_owned(),
+            fixture_path.to_string_lossy().into_owned(),
+        ],
+    };
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "credential-env".to_owned(),
+        transport,
+        &wrapper,
+        Vec::new(),
+    )
+    .expect("verify env wrapper")
+    .with_launch(None, vec!["OPENAI_API_KEY".to_owned()]);
+    let runtime = registry.issue(verified);
+    let refusal = AcpDriver::new()
+        .probe(&runtime, &registry)
+        .await
+        .expect_err("credential-shaped env key must be refused");
+    assert_eq!(refusal.code, Refusal::InvalidInput);
+    assert!(
+        !env_out.exists(),
+        "refused spawn must not execute the wrapper"
     );
 }
 

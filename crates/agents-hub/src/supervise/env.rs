@@ -36,11 +36,54 @@ pub(crate) const ENV_ALLOWLIST: &[&str] = &[
     "PI_CODING_AGENT_DIR",
 ];
 
-/// Collects the present allowlisted pairs in declaration order.
+/// Returns whether `name` is a proxy variable whose value can embed URL userinfo.
+fn proxy_key(name: &str) -> bool {
+    matches!(
+        name.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+    )
+}
+
+/// Rejects proxy values that carry URL userinfo credentials, fail-closed.
+fn proxy_value_is_eligible(value: &std::ffi::OsStr) -> bool {
+    let Some(text) = value.to_str() else {
+        return false;
+    };
+    let rest = text
+        .trim()
+        .split_once("://")
+        .map_or(text.trim(), |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.contains('@')
+}
+
+/// Returns whether an environment key is credential-shaped and must not be forwarded.
+pub(crate) fn credential_shaped_env_key(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    [
+        "API_KEY",
+        "TOKEN",
+        "SECRET",
+        "CREDENTIAL",
+        "PASSWORD",
+        "PASSWD",
+        "AUTH",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+}
+
+/// Collects the present allowlisted non-credential pairs in declaration order.
 pub(crate) fn non_secret_env() -> Vec<(String, OsString)> {
     ENV_ALLOWLIST
         .iter()
-        .filter_map(|name| std::env::var_os(name).map(|value| ((*name).to_owned(), value)))
+        .filter_map(|name| {
+            let value = std::env::var_os(name)?;
+            if proxy_key(name) && !proxy_value_is_eligible(&value) {
+                return None;
+            }
+            Some(((*name).to_owned(), value))
+        })
         .collect()
 }
 
@@ -72,10 +115,10 @@ mod tests {
             assert!(ENV_ALLOWLIST.contains(&proxy), "missing {proxy}");
         }
         for key in ENV_ALLOWLIST {
-            let upper = key.to_ascii_uppercase();
-            for marker in ["API_KEY", "TOKEN", "SECRET", "CREDENTIAL", "AUTH"] {
-                assert!(!upper.contains(marker), "credential-shaped key: {key}");
-            }
+            assert!(
+                !super::credential_shaped_env_key(key),
+                "credential-shaped key: {key}"
+            );
         }
     }
 }

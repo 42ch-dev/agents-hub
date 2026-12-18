@@ -522,6 +522,50 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
 }
 
 #[tokio::test]
+async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let temp = std::env::temp_dir();
+    let scenario = temp.join("fixture-scenario");
+    let env_file = temp.join("fixture-env.json");
+    let pids_file = temp.join("fixture-pids");
+    let args_file = temp.join("fixture-args.json");
+    let _ = fs::remove_file(&env_file);
+    let _ = fs::remove_file(&pids_file);
+    let _ = fs::remove_file(&args_file);
+    fs::write(&scenario, "cancel-waiting").expect("scenario");
+    let before = temp_attempt_dirs();
+    let driver = loopback_driver("http://127.0.0.1:8080/v1");
+    let probe_task = tokio::spawn(async move { driver.probe(&runtime, &registry).await });
+    for _ in 0..1000 {
+        if env_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(env_file.exists(), "loopback child never started");
+    probe_task.abort();
+    let _ = probe_task.await;
+    for _ in 0..100 {
+        if temp_attempt_dirs() == before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        temp_attempt_dirs(),
+        before,
+        "abandoned probe leaked its attempt directory"
+    );
+    let _ = fs::remove_file(&scenario);
+    let _ = fs::remove_file(&env_file);
+    let _ = fs::remove_file(&pids_file);
+    let _ = fs::remove_file(&args_file);
+}
+
+#[tokio::test]
 async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     let _lock = lock_env();
     let mut vars = SECRET_ENV.to_vec();

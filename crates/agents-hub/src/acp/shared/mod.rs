@@ -540,6 +540,12 @@ async fn spawn_acp(
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let mut env = non_secret_env();
     for key in &verified.env_keys {
+        if crate::supervise::env::credential_shaped_env_key(key) {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "ACP runtime env_keys must not name credential-shaped variables",
+            ));
+        }
         if env.iter().any(|(name, _)| name == key) {
             continue;
         }
