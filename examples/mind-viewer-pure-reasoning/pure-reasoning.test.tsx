@@ -66,7 +66,7 @@ test("scripted prelude refusal matrix sends no prompt or frame", async () => {
   const { hub, discovery } = await discovered();
   const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-scripted");
   if (!runtime) throw new Error("scripted runtime missing");
-  const { session } = await openPureReasoning(runtime);
+  const { session } = await openPureReasoning(hub, runtime);
   try {
     for (const [field, code] of [
       ["state", "PRELUDE_STATE_MISSING"],
@@ -104,7 +104,7 @@ test("matching scripted attestation writes exactly one prompt", async () => {
   const { hub, discovery } = await discovered();
   const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-scripted");
   if (!runtime) throw new Error("scripted runtime missing");
-  const { session } = await openPureReasoning(runtime);
+  const { session } = await openPureReasoning(hub, runtime);
   try {
     const frames: string[] = [];
     const outcome = await turnPureReasoning(session, '{"ok":true}', (frame) => {
@@ -137,26 +137,22 @@ test("installed omp RPC runs loopback positive turn and full refusal matrix", as
     return;
   }
   try {
-    const positive = await openPureReasoning(runtime, "/tmp");
-    try {
-      const frames: FrameView[] = [];
-      const outcome = await turnPureReasoning(positive.session, '{"ok":true}', (frame) => {
-        frames.push(frame);
-      }, baseConsent);
-      expect(outcome.stop.reason).toBe("end_turn");
-      expect(frames.map((frame) => (frame.kind === "text" ? frame.delta : frame.kind))).toEqual(["loopback"]);
-      const writes = positive.session.rpcWrites();
-      expect(writes).not.toBeNull();
-      expect(writes!.prompts).toBe(1);
-      expect(writes!.writes).toBeGreaterThan(1);
-      const proof = await positive.session.close();
-      expect(proof.cleanup).toBe("done");
-      expect(["gone", "zombies_only"]).toContain(proof.treeExit);
-      expect(proof.class).toBe("reclaimed");
-      console.log(`OMP_LOOPBACK_POSITIVE promptWrites=${writes!.prompts} rpcWrites=${writes!.writes} observedFrames=${frames.length} frameKinds=${frames.map((frame) => frame.kind).join(",")} close=${proof.cleanup}/${proof.treeExit}`);
-    } finally {
-      await positive.hub.close();
-    }
+    const positive = await openPureReasoning(hub, runtime, "/tmp");
+    const frames: FrameView[] = [];
+    const outcome = await turnPureReasoning(positive.session, '{"ok":true}', (frame) => {
+      frames.push(frame);
+    }, baseConsent);
+    expect(outcome.stop.reason).toBe("end_turn");
+    expect(frames.map((frame) => (frame.kind === "text" ? frame.delta : frame.kind))).toEqual(["loopback"]);
+    const writes = positive.session.rpcWrites();
+    expect(writes).not.toBeNull();
+    expect(writes!.prompts).toBe(1);
+    expect(writes!.writes).toBeGreaterThan(1);
+    const proof = await positive.session.close();
+    expect(proof.cleanup).toBe("done");
+    expect(["gone", "zombies_only"]).toContain(proof.treeExit);
+    expect(proof.class).toBe("reclaimed");
+    console.log(`OMP_LOOPBACK_POSITIVE promptWrites=${writes!.prompts} rpcWrites=${writes!.writes} observedFrames=${frames.length} frameKinds=${frames.map((frame) => frame.kind).join(",")} close=${proof.cleanup}/${proof.treeExit}`);
 
     for (const [caseName, code] of [
       ["state-missing", "PRELUDE_STATE_MISSING"],
@@ -168,33 +164,28 @@ test("installed omp RPC runs loopback positive turn and full refusal matrix", as
       ["destination-changed", "DESTINATION_CHANGED"],
       ["upstream-changed", "UPSTREAM_CHANGED"],
     ] as const) {
-      const real = await openPureReasoning(runtime, "/tmp");
+      const { session } = await openPureReasoning(hub, runtime, "/tmp");
+      const frames: FrameView[] = [];
+      let refusal = null;
+      const consent = caseName === "model-unreadable" ? { ...baseConsent, baseUrl: "http://127.0.0.1:99999/v1" } : loopbackConsent(caseName);
       try {
-        const { session } = real;
-        const frames: FrameView[] = [];
-        let refusal = null;
-        const consent = caseName === "model-unreadable" ? { ...baseConsent, baseUrl: "http://127.0.0.1:99999/v1" } : loopbackConsent(caseName);
-        try {
-          await turnPureReasoning(session, '{"ok":true}', (frame) => {
-            frames.push(frame);
-          }, consent);
-        } catch (error) {
-          refusal = pureRefusal(error);
-        }
-        expect(refusal?.code).toBe(code);
-        expect(frames).toEqual([]);
-        const writes = session.rpcWrites();
-        expect(writes).not.toBeNull();
-        expect(writes!.prompts).toBe(0);
-        expect(writes!.writes).toBeGreaterThan(0);
-        const proof = await session.close();
-        expect(proof.cleanup).toBe("done");
-        expect(["gone", "zombies_only"]).toContain(proof.treeExit);
-        expect(proof.class).toBe("reclaimed");
-        console.log(`OMP_LOOPBACK_REFUSAL case=${caseName} code=${refusal?.code} promptWrites=${writes!.prompts} rpcWrites=${writes!.writes} observedFrames=${frames.length} close=${proof.cleanup}/${proof.treeExit}`);
-      } finally {
-        await real.hub.close();
+        await turnPureReasoning(session, '{"ok":true}', (frame) => {
+          frames.push(frame);
+        }, consent);
+      } catch (error) {
+        refusal = pureRefusal(error);
       }
+      expect(refusal?.code).toBe(code);
+      expect(frames).toEqual([]);
+      const writes = session.rpcWrites();
+      expect(writes).not.toBeNull();
+      expect(writes!.prompts).toBe(0);
+      expect(writes!.writes).toBeGreaterThan(0);
+      const proof = await session.close();
+      expect(proof.cleanup).toBe("done");
+      expect(["gone", "zombies_only"]).toContain(proof.treeExit);
+      expect(proof.class).toBe("reclaimed");
+      console.log(`OMP_LOOPBACK_REFUSAL case=${caseName} code=${refusal?.code} promptWrites=${writes!.prompts} rpcWrites=${writes!.writes} observedFrames=${frames.length} close=${proof.cleanup}/${proof.treeExit}`);
     }
     console.log("OMP_LOOPBACK_MATRIX positive=pass refusals=8 refusalPromptWrites=0 refusalFrames=0");
   } finally {
@@ -211,10 +202,8 @@ test("installed omp RPC early-exit launch returns the original refusal and clean
     await hub.close();
     return;
   }
-  const real = await openPureReasoning(runtime, "/tmp");
-  const hubWithCwd = real.hub;
+  const { session } = await openPureReasoning(hub, runtime, "/tmp");
   try {
-    const { session } = real;
     const frames: FrameView[] = [];
     let refusal = null;
     try {
@@ -241,7 +230,6 @@ test("installed omp RPC early-exit launch returns the original refusal and clean
     expect(proof.class).toBe("reclaimed");
     console.log(`OMP_EARLY_EXIT entry=omp launch=sealed promptWrites=${writes!.prompts} rpcWrites=${writes!.writes} refusal=${refusal?.code} close=${proof.cleanup}/${proof.treeExit} positiveTurn=false`);
   } finally {
-    await hubWithCwd.close();
     await hub.close();
   }
 }, 120_000);

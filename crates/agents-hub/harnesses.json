@@ -8,11 +8,11 @@
     { "id": "hermes", "display_name": "hermes", "command": "hermes", "transport": { "acp": { "args": ["acp"] } } },
     { "id": "devin", "command": "devin", "transport": { "acp": { "args": ["acp"] } } },
     { "id": "opencode", "display_name": "opencode", "command": "opencode", "aliases": ["opencode-v2"], "transport": { "acp": { "args": ["acp"] } } },
-    { "id": "grok", "command": "grok", "aliases": ["grok-build"], "transport": { "acp": { "args": ["agent", "stdio"] } } },
+    { "id": "grok", "command": "grok", "transport": { "acp": { "args": ["agent", "stdio"] } } },
     { "id": "kimi", "display_name": "kimi", "command": "kimi", "aliases": ["kimi-code", "kimicodecli"], "transport": { "acp": { "args": ["acp"] } } },
-    { "id": "cursor-agent", "display_name": "cursor-agent", "command": "cursor-agent", "aliases": ["agent", "cursor"], "transport": { "acp": { "args": ["acp"] } } },
+    { "id": "cursor-agent", "display_name": "cursor-agent", "command": "cursor-agent", "transport": { "acp": { "args": ["acp"] } } },
     { "id": "qwen", "command": "qwen", "aliases": ["qwen-code"], "transport": { "acp": { "args": ["--acp", "--experimental-skills"] } } },
-    { "id": "qodercli", "display_name": "qodercli", "command": "qodercli", "aliases": ["qoder"], "transport": { "acp": { "args": ["--acp"] } } },
+    { "id": "qodercli", "display_name": "qodercli", "command": "qodercli", "transport": { "acp": { "args": ["--acp"] } } },
     { "id": "copilot", "command": "copilot", "aliases": ["github-copilot"], "transport": { "acp": { "args": ["--acp"] } } },
     { "id": "amp", "command": "amp", "aliases": ["amp-acp"], "transport": { "acp": { "args": ["acp"] } } },
     { "id": "kiro-cli", "command": "kiro-cli", "aliases": ["kiro"], "transport": { "acp": { "args": ["acp"] } } },
@@ -25,7 +25,7 @@
     { "id": "gemini", "command": "gemini", "transport": { "acp": { "args": ["--acp"] } } },
     { "id": "mastracode", "command": "mastracode", "transport": { "acp": { "args": ["--acp"] } } },
     { "id": "muse", "command": "muse", "aliases": ["muse-code"], "transport": { "acp": { "args": ["acp"] } } },
-    { "id": "command-code", "command": "command-code", "aliases": ["cmd", "cmdc", "commandcode"], "transport": { "acp": { "args": ["acp"] } } },
+    { "id": "command-code", "command": "command-code", "aliases": ["cmdc", "commandcode"], "transport": { "acp": { "args": ["acp"] } } },
     { "id": "prime-agent", "command": "prime-agent", "aliases": ["prime"], "transport": { "acp": { "args": ["--mode", "acp", "--no-session"] } } }
   ]
 }

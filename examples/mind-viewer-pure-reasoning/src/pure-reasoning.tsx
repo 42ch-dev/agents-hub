@@ -34,15 +34,11 @@ export function loopbackConsent(caseName?: string): PureReasoningConsent {
   };
 }
 
-export async function openPureReasoning(runtime: RuntimeView, cwd?: string) {
-  const hub = await AgentsHub.open(cwd ? { cwd } : undefined);
-  let session: Session;
-  try {
-    session = await hub.openSession(runtime, { profile: "pure_reasoning" });
-  } catch (error) {
-    await hub.close();
-    throw error;
-  }
+export async function openPureReasoning(hub: AgentsHub, runtime: RuntimeView, cwd?: string) {
+  const session: Session = await hub.openSession(
+    runtime,
+    cwd ? { profile: "pure_reasoning", cwd } : { profile: "pure_reasoning" },
+  );
   return { hub, session };
 }
 
