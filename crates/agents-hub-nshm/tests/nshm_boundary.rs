@@ -155,6 +155,151 @@ fn discovery_view_documents_opaque_buckets() {
 }
 
 #[test]
+fn contract_view_carries_static_permission_mode_without_callbacks() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<agents_hub_nshm::ContractView>();
+    assert_send_sync::<agents_hub_nshm::PermissionMode>();
+    let declarations = declarations().declarations;
+    assert!(declarations.contains("export type PermissionMode = \"denyAll\" | \"allowAll\";"));
+    assert!(declarations.contains("permissionMode?: PermissionMode | null;"));
+    for removed in [
+        "PolicyCallback",
+        "PermissionRequestView",
+        "PermissionDecisionView",
+    ] {
+        assert!(!declarations.contains(removed));
+    }
+    let absent: agents_hub_nshm::ContractView =
+        nsh_core::element::from_json(&serde_json::json!({"profile": "agentic"}))
+            .expect("absent mode");
+    assert!(absent.permission_mode.is_none());
+    let allow: agents_hub_nshm::ContractView = nsh_core::element::from_json(
+        &serde_json::json!({"profile": "agentic", "permissionMode": "allowAll"}),
+    )
+    .expect("allow all");
+    assert_eq!(
+        allow.permission_mode,
+        Some(agents_hub_nshm::PermissionMode::AllowAll)
+    );
+    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
+        &serde_json::json!({"profile": "agentic", "permissionMode": "bogus"}),
+    )
+    .expect_err("unknown permission mode must fail");
+    assert!(
+        error.0.contains("permissionMode"),
+        "unexpected: {}",
+        error.0
+    );
+    assert!(error.0.contains("one of"), "unexpected: {}", error.0);
+}
+
+#[test]
+fn session_options_and_one_shot_views_parse_strictly() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<agents_hub_nshm::ModelSelectionView>();
+    assert_send_sync::<agents_hub_nshm::TurnRequestView>();
+    let declarations = declarations().declarations;
+    for field in [
+        "export interface ModelSelectionView {",
+        "provider?: string | null;",
+        "modelId: string;",
+        "cwd?: string | null;",
+        "timeoutMs?: number | null;",
+        "model?: ModelSelectionView | null;",
+        "deadlineMs?: number | null;",
+    ] {
+        assert!(
+            declarations.contains(field),
+            "missing session declaration {field}:\n{declarations}"
+        );
+    }
+    let contract: agents_hub_nshm::ContractView =
+        nsh_core::element::from_json(&serde_json::json!({
+            "profile": "one_shot",
+            "cwd": "/tmp/session",
+            "timeoutMs": 1500,
+            "model": {"provider": "provider", "modelId": "model"}
+        }))
+        .expect("options contract");
+    assert_eq!(contract.cwd.as_deref(), Some("/tmp/session"));
+    assert_eq!(contract.timeout_ms, Some(1500));
+    assert_eq!(
+        contract.model,
+        Some(agents_hub_nshm::ModelSelectionView {
+            provider: Some("provider".to_owned()),
+            model_id: "model".to_owned(),
+        })
+    );
+    let request: agents_hub_nshm::TurnRequestView =
+        nsh_core::element::from_json(&serde_json::json!({
+            "profile": "one_shot",
+            "prompt": "task",
+            "outputSchema": {"type": "object"},
+            "deadlineMs": 900
+        }))
+        .expect("one-shot request");
+    assert_eq!(request.deadline_ms, Some(900));
+    assert_eq!(
+        request.output_schema,
+        Some(serde_json::json!({"type": "object"}))
+    );
+    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
+        &serde_json::json!({"profile": "agentic", "timeoutMs": 1.5}),
+    )
+    .expect_err("fractional duration must fail");
+    assert!(error.0.contains("timeoutMs"), "unexpected: {}", error.0);
+    let error =
+        nsh_core::element::from_json::<agents_hub_nshm::TurnRequestView>(&serde_json::json!({
+            "profile": "one_shot",
+            "prompt": "task",
+            "deadlineMs": -1
+        }))
+        .expect_err("negative deadline must fail");
+    assert!(error.0.contains("deadlineMs"), "unexpected: {}", error.0);
+}
+
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn permission_mode_on_pure_reasoning_is_invalid_input() {
+    use agents_hub_nshm::{AgentsHub, ContractView, OpenOptions, PermissionMode};
+    use nsh_core::prelude::Instance;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let view = AgentsHub::discover(instance.clone())
+        .await
+        .expect("discover");
+    let runtime = view
+        .runtimes
+        .into_iter()
+        .find(|runtime| runtime.entry == "fixture-scripted")
+        .expect("scripted runtime");
+    let error = match AgentsHub::open_session(
+        instance.clone(),
+        runtime,
+        ContractView {
+            profile: "pure_reasoning".to_owned(),
+            permission_mode: Some(PermissionMode::AllowAll),
+            cwd: None,
+            timeout_ms: None,
+            model: None,
+        },
+    )
+    .await
+    {
+        Ok(_) => panic!("mode on pure reasoning must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), Some("INVALID_INPUT"));
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[test]
 fn runtime_tokens_are_opaque_and_shape_checked() {
     for token in [
         "rt_00000000000000000000000000000000",

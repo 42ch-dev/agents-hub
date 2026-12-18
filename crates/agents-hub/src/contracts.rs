@@ -1,7 +1,6 @@
 //! Execution profiles and the asynchronous headless-driver boundary.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -165,77 +164,87 @@ impl PureReasoning {
     }
 }
 
-/// The caller's decision for one tool permission request.
+/// Static permission mode for a driver session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionMode {
+    /// Reject every permission request the driver routes; never widens what the harness already allows.
+    #[default]
+    DenyAll,
+    /// Accept every permission request the driver routes.
+    AllowAll,
+}
+
+/// The calling mode a session is admitted for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PermissionDecision {
-    /// Permit this request once without changing future decisions.
-    AllowOnce,
-    /// Deny this request.
-    Deny,
+pub enum SessionProfile {
+    /// A resident multi-turn agent session.
+    Agentic,
+    /// A sealed zero-tool, zero-context reasoning turn.
+    PureReasoning,
+    /// A bounded stateless structured-execution task.
+    OneShot,
 }
 
-/// The tool details presented to the caller's permission policy.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PermissionRequest {
-    /// Tool identifier supplied by the session.
-    pub tool: String,
-    /// Human-readable summary of the requested tool call.
-    pub summary: String,
-}
-
-/// A caller-owned policy invoked for every tool permission request.
-pub type PermissionPolicy = Arc<dyn Fn(PermissionRequest) -> PermissionPolicyCall + Send + Sync>;
-
-/// A posted permission request whose decision is awaited by a driver.
-#[must_use = "a permission call does nothing unless awaited"]
-pub struct PermissionPolicyCall {
-    immediate: Option<PermissionDecision>,
-    receiver: Option<tokio::sync::oneshot::Receiver<PermissionDecision>>,
-}
-
-impl PermissionPolicyCall {
-    /// Creates an already answered permission call.
-    pub fn resolved(decision: PermissionDecision) -> Self {
-        Self {
-            immediate: Some(decision),
-            receiver: None,
-        }
-    }
-
-    /// Returns the sender for an asynchronously answered permission call.
-    pub fn channel() -> (tokio::sync::oneshot::Sender<PermissionDecision>, Self) {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        (
-            sender,
-            Self {
-                immediate: None,
-                receiver: Some(receiver),
-            },
-        )
-    }
-
-    /// Waits for the decision without blocking either thread.
-    pub async fn wait(self) -> PermissionDecision {
-        if let Some(decision) = self.immediate {
-            return decision;
-        }
-        self.receiver
-            .expect("permission receiver")
-            .await
-            .unwrap_or(PermissionDecision::Deny)
-    }
-}
-
-/// The default policy, which denies every permission request.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct DenyAll;
-
-impl DenyAll {
-    /// Returns a policy that always denies.
+impl SessionProfile {
+    /// Returns the stable snake_case literal for this profile.
     #[must_use]
-    pub fn policy() -> PermissionPolicy {
-        Arc::new(|_| PermissionPolicyCall::resolved(PermissionDecision::Deny))
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Agentic => "agentic",
+            Self::PureReasoning => "pure_reasoning",
+            Self::OneShot => "one_shot",
+        }
     }
+
+    /// Parses a profile literal; unknown names are `INVALID_INPUT`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_INPUT` when `value` is not a known profile literal.
+    pub fn parse(value: &str) -> Result<Self, Refused> {
+        match value {
+            "agentic" => Ok(Self::Agentic),
+            "pure_reasoning" => Ok(Self::PureReasoning),
+            "one_shot" => Ok(Self::OneShot),
+            _ => Err(Refusal::InvalidInput.into()),
+        }
+    }
+}
+
+impl std::fmt::Display for SessionProfile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SessionProfile {
+    type Err = Refused;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value)
+    }
+}
+
+impl From<SessionProfile> for &'static str {
+    fn from(profile: SessionProfile) -> Self {
+        profile.as_str()
+    }
+}
+
+impl From<SessionProfile> for String {
+    fn from(profile: SessionProfile) -> Self {
+        profile.as_str().to_owned()
+    }
+}
+
+/// A model and optional provider override for an agentic session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSelection {
+    /// Provider identifier; the runtime default applies when absent.
+    pub provider: Option<String>,
+    /// Exact model identifier.
+    pub model_id: String,
 }
 
 /// Transport used to start an MCP server.
@@ -277,10 +286,8 @@ impl Default for SessionBounds {
     }
 }
 
-/// A resident multi-turn session with an injectable permission policy.
+/// A resident multi-turn session.
 pub struct AgenticSession {
-    /// Caller policy used for every permission request.
-    policy: PermissionPolicy,
     /// MCP servers requested for the session; always empty while MCP is refused.
     mcp_servers: Vec<McpServer>,
     /// Bounds applied to the session.
@@ -293,12 +300,11 @@ impl AgenticSession {
     /// # Errors
     ///
     /// Returns `UNSUPPORTED` when any MCP server is requested.
-    pub fn new(policy: PermissionPolicy, mcp_servers: Vec<McpServer>) -> Result<Self, Refused> {
+    pub fn new(mcp_servers: Vec<McpServer>) -> Result<Self, Refused> {
         if !mcp_servers.is_empty() {
             return Err(Refused::from(Refusal::Unsupported));
         }
         Ok(Self {
-            policy,
             mcp_servers,
             bounds: SessionBounds::default(),
         })
@@ -309,12 +315,6 @@ impl AgenticSession {
     pub fn with_bounds(mut self, bounds: SessionBounds) -> Self {
         self.bounds = bounds;
         self
-    }
-
-    /// Returns the caller policy used for every permission request.
-    #[must_use]
-    pub fn policy(&self) -> &PermissionPolicy {
-        &self.policy
     }
 
     /// Returns the MCP servers requested for the session.
@@ -337,7 +337,7 @@ impl AgenticSession {
             cancel: true,
             zero_tool_seal: false,
             destination_attestation: false,
-            permission_policy: true,
+            permission_policy: false,
             mcp_injection: false,
             resume: false,
         }
@@ -348,7 +348,6 @@ impl std::fmt::Debug for AgenticSession {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("AgenticSession")
-            .field("policy", &"<caller policy>")
             .field("mcp_servers", &self.mcp_servers)
             .field("bounds", &self.bounds)
             .finish()
@@ -387,7 +386,7 @@ impl OneShotTask {
 pub enum TurnRequest {
     /// A sealed reasoning turn.
     PureReasoning(PureReasoning),
-    /// An agentic prompt using the session's permission policy.
+    /// An agentic prompt using the session's permission mode.
     Agentic { prompt: String },
     /// A stateless structured task.
     OneShot(OneShotTask),
@@ -543,18 +542,48 @@ pub struct ProbeReport {
 
 /// Caller-owned options used to open a driver session.
 pub struct SessionOptions {
-    /// Policy for every tool permission request.
-    pub policy: PermissionPolicy,
+    /// Execution profile admitted when the session opens.
+    pub profile: SessionProfile,
+    /// Static permission mode; agentic profiles only.
+    pub permission_mode: PermissionMode,
     /// Working directory owned by the caller.
     pub cwd: PathBuf,
+    /// Wall-clock bound for one turn when set.
+    pub timeout: Option<Duration>,
+    /// Optional model and provider override for an agentic session.
+    pub model: Option<ModelSelection>,
+}
+
+impl SessionOptions {
+    /// Creates default agentic options with `DenyAll`, no timeout and no model override.
+    #[must_use]
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            profile: SessionProfile::Agentic,
+            permission_mode: PermissionMode::DenyAll,
+            cwd: cwd.into(),
+            timeout: None,
+            model: None,
+        }
+    }
+
+    /// Replaces the execution profile admitted when the session opens.
+    #[must_use]
+    pub fn with_profile(mut self, profile: SessionProfile) -> Self {
+        self.profile = profile;
+        self
+    }
 }
 
 impl std::fmt::Debug for SessionOptions {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("SessionOptions")
-            .field("policy", &"<caller policy>")
+            .field("profile", &self.profile)
+            .field("permission_mode", &self.permission_mode)
             .field("cwd", &self.cwd)
+            .field("timeout", &self.timeout)
+            .field("model", &self.model)
             .finish()
     }
 }
@@ -659,6 +688,14 @@ pub trait Driver: Send + Sync {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ProbeReport, Refused>;
+    /// Returns whether the driver supports the `one_shot` profile.
+    fn supports_one_shot(&self) -> bool {
+        false
+    }
+    /// Returns whether the driver accepts a per-session model override.
+    fn supports_model_selection(&self) -> bool {
+        false
+    }
     /// Lists the models a runtime reports, without sending a prompt.
     ///
     /// # Errors

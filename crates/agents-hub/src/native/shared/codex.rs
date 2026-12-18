@@ -11,8 +11,8 @@ use crate::supervise::{
 };
 #[cfg(feature = "codex")]
 use crate::{
-    Attestation, Capabilities, CatalogSource, DenyAll, Driver, DriverId, FrameSink, ModelCatalog,
-    ModelInfo, OneShotTask, PermissionPolicy, ProbeReport, ProviderInfo, Refusal, Refused,
+    Attestation, Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelCatalog, ModelInfo,
+    ModelSelection, OneShotTask, PermissionMode, ProbeReport, ProviderInfo, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
     TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
@@ -67,8 +67,16 @@ impl Driver for CodexDriver {
             destination_attestation: false,
             permission_policy: true,
             mcp_injection: false,
-            resume: true,
+            resume: false,
         }
+    }
+
+    fn supports_one_shot(&self) -> bool {
+        true
+    }
+
+    fn supports_model_selection(&self) -> bool {
+        true
     }
 
     async fn probe(
@@ -77,7 +85,14 @@ impl Driver for CodexDriver {
         registry: &RuntimeRegistry,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
-        let connected = spawn_connected(runtime, registry, &std::env::temp_dir(), None).await?;
+        let connected = spawn_connected(
+            runtime,
+            registry,
+            &std::env::temp_dir(),
+            PermissionMode::DenyAll,
+            None,
+        )
+        .await?;
         let proof = connected.reclaim(ReclaimReason::Shutdown).await;
         ensure_reclaimed(proof)?;
         Ok(ProbeReport {
@@ -102,17 +117,24 @@ impl Driver for CodexDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        let connected =
-            spawn_connected(runtime, registry, &options.cwd, Some(options.policy)).await?;
+        let connected = spawn_connected(
+            runtime,
+            registry,
+            &options.cwd,
+            options.permission_mode,
+            options.model.as_ref(),
+        )
+        .await?;
         Ok(Box::new(CodexSession {
             client: AsyncMutex::new(connected.client),
             thread_id: connected.thread_id,
             tree: AsyncMutex::new(Some(connected.tree)),
-            policy: connected.policy,
+            mode: connected.mode,
             handle: SessionHandle::mint(),
             capabilities: self.declared(),
             closed: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
+            startup: AtomicBool::new(false),
             active_turn: AsyncMutex::new(None),
             cancel_done: Arc::new(Notify::new()),
             cancel_outcome: AsyncMutex::new(None),
@@ -129,7 +151,7 @@ pub struct Connected {
     client: AsyncClient,
     thread_id: String,
     tree: TreeGuard,
-    policy: PermissionPolicy,
+    mode: PermissionMode,
 }
 
 impl Connected {
@@ -197,12 +219,12 @@ pub(crate) async fn spawn_connected(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     cwd: &Path,
-    policy: Option<PermissionPolicy>,
+    mode: PermissionMode,
+    model: Option<&ModelSelection>,
 ) -> Result<Connected, Refused> {
     let reclaim_file = fixture_reclaim_file(None);
     let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None).await?;
 
-    let policy = policy.unwrap_or_else(DenyAll::policy);
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
         tokio::time::timeout(
             HANDSHAKE_REQUEST_BUDGET,
@@ -236,6 +258,8 @@ pub(crate) async fn spawn_connected(
             client.thread_start(&ThreadStartParams {
                 cwd: Some(cwd.to_string_lossy().into_owned()),
                 approval_policy: Some(codex_codes::AskForApproval::OnRequest),
+                model: model.map(|selection| selection.model_id.clone()),
+                model_provider: model.and_then(|selection| selection.provider.clone()),
                 ..Default::default()
             }),
         )
@@ -249,6 +273,15 @@ pub(crate) async fn spawn_connected(
                 source: None,
             });
         }
+        if let Some(selection) = model {
+            let provider_matches = selection
+                .provider
+                .as_deref()
+                .is_none_or(|provider| thread.model_provider == provider);
+            if thread.model != selection.model_id || !provider_matches {
+                return Err(Refusal::CapabilityUnproven.into());
+            }
+        }
 
         Ok::<_, Refused>(thread.thread.id)
     })
@@ -258,7 +291,7 @@ pub(crate) async fn spawn_connected(
             client: client.into_inner(),
             thread_id,
             tree,
-            policy,
+            mode,
         }),
         Ok(Err(error)) => {
             Err(
@@ -536,6 +569,14 @@ impl Driver for CodexCatalogDriver {
         CodexDriver.declared()
     }
 
+    fn supports_one_shot(&self) -> bool {
+        CodexDriver.supports_one_shot()
+    }
+
+    fn supports_model_selection(&self) -> bool {
+        CodexDriver.supports_model_selection()
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -698,11 +739,12 @@ pub struct CodexSession {
     client: AsyncMutex<AsyncClient>,
     thread_id: String,
     tree: AsyncMutex<Option<TreeGuard>>,
-    policy: PermissionPolicy,
+    mode: PermissionMode,
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
     cancel_requested: AtomicBool,
+    startup: AtomicBool,
     active_turn: AsyncMutex<Option<(String, String)>>,
     cancel_done: Arc<Notify>,
     cancel_outcome: AsyncMutex<Option<Result<(), Refused>>>,
@@ -717,6 +759,38 @@ impl CodexSession {
     /// Returns the final reclaim proof after [`Session::close`].
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
         self.close_proof.lock().await.clone()
+    }
+
+    async fn reclaim_tree(&self) -> Result<ReclaimProof, Refused> {
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
+        let tree = match self.tree.lock().await.take() {
+            Some(tree) => tree,
+            None => return Err(Refusal::HandleClosed.into()),
+        };
+        let proof = tokio::time::timeout(
+            Duration::from_secs(2),
+            tree.reclaim(ReclaimRequest {
+                reason: ReclaimReason::Shutdown,
+                abort: AbortObservation::NotRequested,
+                budget: RECLAIM_BUDGET,
+            }),
+        )
+        .await
+        .unwrap_or_else(|_| ReclaimProof {
+            pgid: None,
+            reason: ReclaimReason::Shutdown,
+            leader_exit: crate::supervise::LeaderExit::NotObserved,
+            tree_exit: crate::supervise::TreeExit::Unverified,
+            abort: AbortObservation::NotRequested,
+            cleanup: crate::supervise::Cleanup::Failed {
+                detail: "reclaim deadline elapsed".to_owned(),
+            },
+        });
+        *self.close_proof.lock().await = Some(proof.clone());
+        ensure_reclaimed(proof.clone())?;
+        Ok(proof)
     }
 }
 
@@ -757,9 +831,21 @@ impl Session for CodexSession {
                 ..
             }) => (prompt, Some(output_schema)),
         };
+        self.cancel_requested.store(false, Ordering::Release);
+        self.interrupt_expired.store(false, Ordering::Release);
+        *self.cancel_outcome.lock().await = None;
         let mut client = self.client.lock().await;
-        let response = client
-            .turn_start(&TurnStartParams {
+        enum Startup {
+            Done(Result<String, Refused>),
+            Close,
+            Cancel,
+        }
+        let startup = {
+            {
+                let _active = self.active_turn.lock().await;
+                self.startup.store(true, Ordering::Release);
+            }
+            let params = TurnStartParams {
                 thread_id: self.thread_id.clone(),
                 input: vec![UserInput::Text {
                     text: prompt,
@@ -767,14 +853,77 @@ impl Session for CodexSession {
                 }],
                 output_schema: schema,
                 ..Default::default()
-            })
-            .await
-            .map_err(sdk_error)?;
-        let turn_id = response.turn.id;
-        self.cancel_requested.store(false, Ordering::Release);
-        self.interrupt_expired.store(false, Ordering::Release);
-        *self.active_turn.lock().await = Some((self.thread_id.clone(), turn_id.clone()));
-        *self.cancel_outcome.lock().await = None;
+            };
+            let start = client.turn_start(&params);
+            tokio::pin!(start);
+            tokio::select! {
+                result = &mut start => Startup::Done(
+                    result
+                        .map(|response| response.turn.id)
+                        .map_err(sdk_error),
+                ),
+                () = self.close_notify.notified() => Startup::Close,
+                () = async {
+                    loop {
+                        self.cancel_notify.notified().await;
+                        if self.cancel_requested.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                } => Startup::Cancel,
+            }
+        };
+        let turn_id = match startup {
+            Startup::Done(Ok(turn_id)) => {
+                let mut active = self.active_turn.lock().await;
+                *active = Some((self.thread_id.clone(), turn_id.clone()));
+                self.startup.store(false, Ordering::Release);
+                drop(active);
+                turn_id
+            }
+            Startup::Done(Err(refusal)) => {
+                {
+                    let _active = self.active_turn.lock().await;
+                    self.startup.store(false, Ordering::Release);
+                }
+                if self.cancel_requested.load(Ordering::Acquire) {
+                    *self.cancel_outcome.lock().await = Some(Err(Refused {
+                        code: refusal.code,
+                        message: refusal.message.clone(),
+                        source: None,
+                    }));
+                    self.cancel_done.notify_one();
+                }
+                return Err(refusal);
+            }
+            Startup::Close => {
+                {
+                    let _active = self.active_turn.lock().await;
+                    self.startup.store(false, Ordering::Release);
+                }
+                drop(client);
+                return Ok(cancelled_outcome());
+            }
+            Startup::Cancel => {
+                {
+                    let _active = self.active_turn.lock().await;
+                    self.startup.store(false, Ordering::Release);
+                }
+                drop(client);
+                self.closed.store(true, Ordering::Release);
+                let cancel_result = match self.reclaim_tree().await {
+                    Ok(_) => Ok(()),
+                    Err(error) => Err(Refused {
+                        code: error.code,
+                        message: error.message.clone(),
+                        source: None,
+                    }),
+                };
+                *self.cancel_outcome.lock().await = Some(cancel_result);
+                self.cancel_done.notify_one();
+                return Ok(cancelled_outcome());
+            }
+        };
         let result = {
             enum Phase {
                 Done(Result<TurnOutcome, Refused>),
@@ -782,7 +931,7 @@ impl Session for CodexSession {
                 Close,
             }
             let phase = tokio::select! {
-                result = stream_turn(&mut client, &self.policy, sink) => Phase::Done(result),
+                result = stream_turn(&mut client, self.mode, sink) => Phase::Done(result),
                 () = self.close_notify.notified() => Phase::Close,
                 () = async {
                     loop {
@@ -809,7 +958,7 @@ impl Session for CodexSession {
                                 })
                                 .await
                                 .map_err(sdk_error)?;
-                            stream_turn(&mut client, &self.policy, sink).await
+                            stream_turn(&mut client, self.mode, sink).await
                         };
                         tokio::select! {
                             result = tokio::time::timeout(CANCEL_DRAIN_BUDGET, interrupt) => {
@@ -849,7 +998,10 @@ impl Session for CodexSession {
             return Err(Refusal::HandleClosed.into());
         }
         let active = self.active_turn.lock().await;
-        if active.is_none() || self.cancel_requested.swap(true, Ordering::AcqRel) {
+        if active.is_none() && !self.startup.load(Ordering::Acquire) {
+            return Err(Refusal::InvalidInput.into());
+        }
+        if self.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refusal::InvalidInput.into());
         }
         drop(active);
@@ -874,34 +1026,16 @@ impl Session for CodexSession {
         let _turning = tokio::time::timeout(Duration::from_secs(2), self.turning.lock())
             .await
             .map_err(|_| Refusal::Timeout)?;
+        if let Some(proof) = self.close_proof.lock().await.clone() {
+            return Ok(proof);
+        }
         self.close_notify.notify_waiters();
         self.close_notify.notify_one();
         *self.active_turn.lock().await = None;
         *self.cancel_outcome.lock().await = Some(Ok(()));
-        self.cancel_done.notify_waiters();
-        let tree = self.tree.lock().await.take().ok_or(Refusal::HandleClosed)?;
-        let proof = tokio::time::timeout(
-            Duration::from_secs(2),
-            tree.reclaim(ReclaimRequest {
-                reason: ReclaimReason::Shutdown,
-                abort: AbortObservation::NotRequested,
-                budget: RECLAIM_BUDGET,
-            }),
-        )
-        .await
-        .unwrap_or_else(|_| ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: crate::supervise::LeaderExit::NotObserved,
-            tree_exit: crate::supervise::TreeExit::Unverified,
-            abort: AbortObservation::NotRequested,
-            cleanup: crate::supervise::Cleanup::Failed {
-                detail: "reclaim deadline elapsed".to_owned(),
-            },
-        });
-        *self.close_proof.lock().await = Some(proof.clone());
+        self.cancel_done.notify_one();
+        let proof = self.reclaim_tree().await?;
         drop(self.client.lock().await);
-        ensure_reclaimed(proof.clone())?;
         Ok(proof)
     }
 }
@@ -915,7 +1049,7 @@ fn cancelled_outcome() -> TurnOutcome {
 
 async fn stream_turn(
     client: &mut AsyncClient,
-    policy: &PermissionPolicy,
+    mode: PermissionMode,
     sink: &dyn FrameSink,
 ) -> Result<TurnOutcome, Refused> {
     let mut usage = None;
@@ -925,7 +1059,7 @@ async fn stream_turn(
         };
         match message {
             ServerMessage::Request { id, request } => {
-                respond_request(client, id, request, policy).await?
+                respond_request(client, id, request, mode).await?
             }
             ServerMessage::Notification(notification) => {
                 if let Notification::ThreadTokenUsageUpdated(update) = &notification {

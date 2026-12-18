@@ -14,15 +14,15 @@ The app pins `agents-hub-nshm` by path with the `acp`, `codex`, `fixture` and `o
 
 ## Contract
 
-`openForemanHub()` discovers opaque runtime handles. `runForemanTurn()` probes the runtime, opens an `agentic` session, runs one turn, closes the session and returns the kernel's `ReclaimProofView`. A permission callback is optional: scripted sessions exercise `allowOnce` and `denyAll`; real-driver callbacks fail closed with `UNSUPPORTED` because `nsh-core` 0.10 has no public engine-thread scheduler for non-Send callbacks. No-policy real sessions explicitly use the kernel `DenyAll` policy.
+`openForemanHub()` discovers opaque runtime handles. `runForemanTurn()` probes the runtime, opens an `agentic` session, runs one turn, closes the session and returns the kernel's `ReclaimProofView`. A closed `PermissionMode` is optional: scripted sessions exercise `allowAll` and `denyAll`; omitting it uses the kernel `DenyAll` default, and `allowAll` on a driver with `permissionPolicy: false` refuses `UNSUPPORTED` before spawning.
 
 `injectMcp()` checks the runtime capability and refuses `UNSUPPORTED`. The current NSHM `ContractView` has no MCP request field, so no unsupported request is smuggled into `openSession`.
 
 The tests cover:
 
-- scripted allow/deny permission decisions, turn errors and all reclaim proof fields;
-- discovered real runtimes reporting MCP injection false and refusing unsupported contracts;
-- an installed Codex runtime completing its real probe, opening and closing an AgenticSession without sending a model prompt, with a real `ReclaimProof` and zero survivors;
+- scripted allowAll/denyAll permission decisions, turn errors and all reclaim proof fields;
+- discovered real runtimes reporting MCP injection false, refusing `allowAll` where `permissionPolicy` is false, and refusing unsupported contracts;
+- an installed Codex runtime completing its real probe, opening and closing an `allowAll` AgenticSession without sending a model prompt, with a real `ReclaimProof` and zero survivors;
 - `SKIPPED_NO_RUNTIME` when no installed Codex runtime is discovered.
 
 No live provider, credential or model call is made. The real Codex test stops after probe/session close; the scripted fixture supplies the turn-completion path.

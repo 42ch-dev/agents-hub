@@ -72,9 +72,23 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "missing capability field:\n{dts}"
     );
     assert!(
-        dts.contains("policy?: (value: PermissionRequestView) => PermissionDecisionView | null;"),
-        "missing input-only permission callback declaration:\n{dts}"
+        dts.contains("export type PermissionMode = \"denyAll\" | \"allowAll\";"),
+        "missing PermissionMode union declaration:\n{dts}"
     );
+    assert!(
+        dts.contains("permissionMode?: PermissionMode | null;"),
+        "missing ContractView permission mode field:\n{dts}"
+    );
+    for removed in [
+        "PolicyCallback",
+        "PermissionRequestView",
+        "PermissionDecisionView",
+    ] {
+        assert!(
+            !dts.contains(removed),
+            "removed permission callback type {removed} remains:\n{dts}"
+        );
+    }
     assert!(
         dts.contains("adaptations: (AdaptationView)[]"),
         "missing discovery adaptation declaration:\n{dts}"
@@ -88,6 +102,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "ModelCatalogView",
         "ProviderView",
         "ModelView",
+        "ModelSelectionView",
     ] {
         assert!(
             dts.contains(&format!("export interface {interface} {{")),
@@ -107,6 +122,18 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "baseUrl?: string | null;",
     ] {
         assert!(dts.contains(field), "missing catalog field {field}:\n{dts}");
+    }
+    for field in [
+        "profile: string;",
+        "cwd?: string | null;",
+        "timeoutMs?: number | null;",
+        "model?: ModelSelectionView | null;",
+        "provider?: string | null;",
+        "consent?: DestinationView | null;",
+        "outputSchema?: unknown | null;",
+        "deadlineMs?: number | null;",
+    ] {
+        assert!(dts.contains(field), "missing session field {field}:\n{dts}");
     }
 }
 

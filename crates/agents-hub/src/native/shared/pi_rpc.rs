@@ -909,7 +909,7 @@ impl Session for PiRpcSession {
         }
         let prompt = match request {
             TurnRequest::Agentic { prompt } => prompt,
-            TurnRequest::OneShot(task) => task.prompt,
+            TurnRequest::OneShot(_) => return Err(Refusal::Unsupported.into()),
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
         self.cancel_requested.store(false, Ordering::Release);

@@ -16,9 +16,9 @@ use crate::supervise::{
     StdioMode, Supervisor, TreeStdio,
 };
 use crate::{
-    Attestation, Capabilities, DenyAll, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest,
+    Attestation, Capabilities, Driver, DriverId, FrameSink, PermissionMode, ProbeReport, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason,
+    Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -363,7 +363,7 @@ fn map_acp_error(error: AcpError) -> Refused {
     }
 }
 
-fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
+fn observed_from_agent(_capabilities: &AgentCapabilities) -> Capabilities {
     Capabilities {
         streaming: true,
         cancel: true,
@@ -371,7 +371,7 @@ fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
         destination_attestation: false,
         permission_policy: true,
         mcp_injection: false,
-        resume: capabilities.load_session,
+        resume: false,
     }
 }
 
@@ -554,7 +554,7 @@ impl AcpDriver {
         let (ready_tx, mut ready_rx) =
             oneshot::channel::<Result<(ConnectionTo<Agent>, SessionId, Capabilities), Refused>>();
 
-        let policy = options.policy.clone();
+        let mode = options.permission_mode;
         let cwd = options.cwd.clone();
         let notify_shared = shared.clone();
         let init_shared = shared.clone();
@@ -576,7 +576,7 @@ impl AcpDriver {
             )
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _cx| {
-                    responder.respond(permission_response(&request, &policy).await)
+                    responder.respond(permission_response(&request, mode))
                 },
                 on_receive_request!(),
             );
@@ -707,7 +707,7 @@ impl Driver for AcpDriver {
         let (mut tree, stdio, runtime_handle) =
             spawn_acp(&self.supervisor, runtime, registry, &cwd).await?;
 
-        let policy = DenyAll::policy();
+        let mode = PermissionMode::DenyAll;
         let trace = HandshakeTrace::new(deadlines.started);
         let (ready_tx, mut ready_rx) =
             oneshot::channel::<Result<(Duration, Capabilities), Refused>>();
@@ -720,7 +720,7 @@ impl Driver for AcpDriver {
             )
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _cx| {
-                    responder.respond(permission_response(&request, &policy).await)
+                    responder.respond(permission_response(&request, mode))
                 },
                 on_receive_request!(),
             );
@@ -885,7 +885,7 @@ impl Session for AcpSession {
         let prompt = match request {
             TurnRequest::PureReasoning(pure) => crate::acp::pure::prepare_pure(pure).await?,
             TurnRequest::Agentic { prompt } => prompt,
-            TurnRequest::OneShot(task) => task.prompt,
+            TurnRequest::OneShot(_) => return Err(Refusal::Unsupported.into()),
         };
         let turn_id = self.shared.next_turn.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::unbounded_channel();

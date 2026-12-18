@@ -8,6 +8,7 @@ import type {
   FrameView,
   ModelCatalogView,
   ModelView,
+  PermissionMode,
   ProbeView,
   ReclaimProofView,
   RefusalView,
@@ -22,15 +23,17 @@ import type { InputStyle, TextStyle, ViewStyle } from "nsh";
 import type { JSX } from "nsh/jsx-runtime";
 
 type ExecutionMode = "real" | "loopback";
-type Profile = "agentic" | "pure_reasoning";
-type PolicyChoice = "none" | "allowOnce" | "denyAll";
+type Profile = "agentic" | "pure_reasoning" | "one_shot";
+type PolicyChoice = "none" | "allowAll" | "denyAll";
 type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed";
+
+const ONE_SHOT_DEADLINE_MS = 30_000;
 
 type SessionInfo = {
   entry: string;
   handle: string;
   profile: Profile;
-  policy: PolicyChoice;
+  mode: PermissionMode | null;
 };
 
 type Selection = {
@@ -517,12 +520,12 @@ function realDefaults(): DestinationView {
 }
 
 export const CATALOG_UNSUPPORTED_COPY =
-  "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; a no-policy session may still be available.";
+  "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; sessions may still be available.";
 
 export const NOT_PROVIDED_DESTINATION = "Not provided / runtime-managed";
 
 export const ZERO_COST_GUARD_COPY =
-  "Zero-cost mode only runs fixture-scripted flows and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for real agentic sessions.";
+  "Zero-cost mode only runs fixture-scripted agentic or pure_reasoning demos and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for one_shot or real agentic sessions.";
 
 export function destinationDisplay(value: string, editable: boolean): string {
   if (!editable && value === "") return NOT_PROVIDED_DESTINATION;
@@ -541,7 +544,7 @@ export function zeroCostBlock(
 ): string | null {
   if (mode !== "loopback") return null;
   if (entry === null) return ZERO_COST_GUARD_COPY;
-  if (isFixtureEntry(entry)) return null;
+  if (isFixtureEntry(entry)) return profile === "one_shot" ? ZERO_COST_GUARD_COPY : null;
   if (entry === "omp" && profile === "pure_reasoning" && isLoopbackUrl(consent.baseUrl)) {
     return null;
   }
@@ -594,20 +597,18 @@ function handlePrefix(handle: string): string {
   return handle.length > 11 ? `${handle.slice(0, 11)}…` : handle;
 }
 
-type AdaptationStatus = "ready" | "partial" | "unadapted" | "probe_failed";
-type AdaptationTone = "good" | "warn" | "bad";
-export type AdaptationControls = { probe: boolean; session: boolean; policyCallbacks: boolean };
+type AdaptationStatus = "ready" | "unadapted" | "probe_failed";
+type AdaptationTone = "good" | "bad";
+export type AdaptationControls = { probe: boolean; session: boolean };
 
 const ADAPTATION_ORDER: AdaptationStatus[] = [
   "ready",
-  "partial",
   "unadapted",
   "probe_failed",
 ];
 
 const ADAPTATION_META: Record<AdaptationStatus, { label: string; tone: AdaptationTone }> = {
   ready: { label: "Ready", tone: "good" },
-  partial: { label: "Partial", tone: "warn" },
   unadapted: { label: "Unadapted", tone: "bad" },
   probe_failed: { label: "Probe failed", tone: "bad" },
 };
@@ -620,9 +621,7 @@ function normalizeAdaptationStatus(status: string | null | undefined): Adaptatio
 export function adaptationCopy(status: string, reason: string): string {
   switch (normalizeAdaptationStatus(status)) {
     case "ready":
-      return "Fully adapted: every declared capability is available, including JS permission callbacks.";
-    case "partial":
-      return "No-policy agentic turns are available. nsh-core 0.10 cannot route JS permission callbacks on real drivers; sessions run with DenyAll.";
+      return "Fully adapted: every declared capability is available.";
     case "unadapted":
       return reason === "not_installed"
         ? "Not installed on this host."
@@ -638,12 +637,6 @@ export function adaptationCopy(status: string, reason: string): string {
 
 export const ADAPTATION_LEGEND_GROUPS: Record<AdaptationStatus, { reason: string; copy: string }[]> = {
   ready: [{ reason: "none", copy: adaptationCopy("ready", "none") }],
-  partial: [
-    {
-      reason: "js_permission_callbacks_unsupported",
-      copy: adaptationCopy("partial", "js_permission_callbacks_unsupported"),
-    },
-  ],
   unadapted: [
     { reason: "not_installed", copy: adaptationCopy("unadapted", "not_installed") },
     { reason: "driver_not_registered", copy: adaptationCopy("unadapted", "driver_not_registered") },
@@ -656,7 +649,7 @@ export const ADAPTATION_LEGEND_GROUPS: Record<AdaptationStatus, { reason: string
 
 function executionModeCopy(mode: ExecutionMode): string {
   return mode === "real"
-    ? "Real discovered runtimes only. PureReasoning needs consent; agentic uses the runtime's own policy."
+    ? "Real discovered runtimes only. PureReasoning needs consent; agentic uses the selected permission mode."
     : "Zero-cost: built-in fixture-scripted plus local omp pure_reasoning with the 127.0.0.1 loopback SSE helper.";
 }
 
@@ -693,10 +686,9 @@ function HintBadge(props: { testID: string; title: string; lines: string[] }) {
 
 export function adaptationControls(status: string | null): AdaptationControls {
   const normalized = normalizeAdaptationStatus(status);
-  if (normalized === "ready") return { probe: true, session: true, policyCallbacks: true };
-  if (normalized === "partial") return { probe: true, session: true, policyCallbacks: false };
-  if (normalized === "probe_failed") return { probe: true, session: false, policyCallbacks: false };
-  return { probe: false, session: false, policyCallbacks: false };
+  if (normalized === "ready") return { probe: true, session: true };
+  if (normalized === "probe_failed") return { probe: true, session: false };
+  return { probe: false, session: false };
 }
 
 export function resolveSpelling(discovery: DiscoveryView | null, spelling: string): string {
@@ -807,8 +799,8 @@ function Pills(props: { specs: PillSpec[] }) {
 
 function AdaptationTag(props: { status: string; testID?: string }) {
   const meta = ADAPTATION_META[normalizeAdaptationStatus(props.status) ?? "unadapted"];
-  const toneStyle = meta.tone === "good" ? styles.tagGood : meta.tone === "warn" ? styles.tagWarn : styles.tagBad;
-  const textTone = meta.tone === "good" ? styles.tagTextGood : meta.tone === "warn" ? styles.tagTextWarn : styles.tagTextBad;
+  const toneStyle = meta.tone === "good" ? styles.tagGood : styles.tagBad;
+  const textTone = meta.tone === "good" ? styles.tagTextGood : styles.tagTextBad;
   return (
     <View style={[styles.tag, toneStyle]}>
       <Text testID={props.testID} style={[styles.tagText, textTone]}>{meta.label}</Text>
@@ -1105,22 +1097,17 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     resetTarget(mode());
     setSelection({ entry, spelling, handle: null });
     if (mode() === "loopback" && entry === "fixture-scripted") setConsent(fixtureConsent());
-    if (!adaptationControls(adaptationFor(current, spelling)?.status ?? null).policyCallbacks) {
-      policyChoice.set("none");
-    }
+    policyChoice.set("none");
   }
 
   function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
     resetTarget(nextMode);
     if (!runtime) {
       setSelection(null);
+      policyChoice.set("none");
       return;
     }
     setSelection({ entry: runtime.entry, spelling: runtime.entry, handle: runtime.handle });
-    const adaptation = adaptationFor(discovery(), runtime.entry);
-    if (!adaptationControls(adaptation?.status ?? null).policyCallbacks) {
-      policyChoice.set("none");
-    }
     if (nextMode === "loopback" && runtime.entry === "omp") {
       profile.set("pure_reasoning");
       setConsent(loopbackDefaults());
@@ -1129,12 +1116,19 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     }
     if (hub) {
       try {
-        setCapabilities(hub.capabilities(runtime));
+        const nextCapabilities = hub.capabilities(runtime);
+        setCapabilities(nextCapabilities);
         setCapabilityError(null);
+        if (!nextCapabilities.permissionPolicy && policyChoice() === "allowAll") {
+          policyChoice.set("none");
+        }
       } catch (error) {
         setCapabilities(null);
         setCapabilityError(toRefusal(error));
+        if (policyChoice() === "allowAll") policyChoice.set("none");
       }
+    } else if (policyChoice() === "allowAll") {
+      policyChoice.set("none");
     }
     if (hub) void loadCatalog(runtime, nextMode);
   }
@@ -1308,10 +1302,15 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     setFrames([]);
     const requestedProfile = profile();
     const requestedPolicy = requestedProfile === "agentic" ? policyChoice() : "none";
+    const requestedMode: PermissionMode | null =
+      requestedProfile !== "agentic"
+        ? null
+        : requestedPolicy === "allowAll"
+          ? "allowAll"
+          : "denyAll";
     const contract: ContractView = { profile: requestedProfile };
-    if (requestedPolicy !== "none") {
-      const allow = requestedPolicy === "allowOnce";
-      contract.policy = () => ({ allow });
+    if (requestedProfile === "agentic" && requestedPolicy !== "none") {
+      contract.permissionMode = requestedMode ?? "denyAll";
     }
     try {
       const opened = await hub.openSession(runtime, contract);
@@ -1324,7 +1323,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
         entry: runtime.entry,
         handle: runtime.handle,
         profile: requestedProfile,
-        policy: requestedPolicy,
+        mode: requestedMode,
       });
       setSessionOpen(true);
     } catch (error) {
@@ -1352,6 +1351,9 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     if (requestedProfile === "pure_reasoning") {
       request.consent = effectiveConsent();
       request.outputSchema = { type: "object" };
+    } else if (requestedProfile === "one_shot") {
+      request.outputSchema = { type: "object" };
+      request.deadlineMs = ONE_SHOT_DEADLINE_MS;
     }
     setSending(true);
     setCancelling(false);
@@ -1497,8 +1499,11 @@ export function App() {
     return probeMode(selectedAdaptationRow()?.status ?? null, selectedRuntime() !== null);
   }
 
-  function zeroCostProfileLocked(): boolean {
-    return currentMode() === "loopback" && selected()?.entry === "omp";
+  function zeroCostProfileLocked(profile: Profile): boolean {
+    if (currentMode() !== "loopback") return false;
+    const entry = selected()?.entry ?? null;
+    if (entry === "omp") return profile !== "pure_reasoning";
+    return entry !== null && isFixtureEntry(entry) && profile === "one_shot";
   }
 
   effect(() => {
@@ -1512,31 +1517,30 @@ export function App() {
   }
 
   function policyNote(): string {
-    if (store.policyChoice() === "none") return "No JS callback (kernel DenyAll policy).";
-    if (currentMode() === "loopback") {
-      return store.selectedRuntime()?.entry === "fixture-scripted"
-        ? `Fixture callback: ${store.policyChoice()} (agentic permission demo).`
-        : `JS policy callback selected: nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED).`;
+    if (store.policyChoice() === "none") return "No permission mode is sent; the kernel uses DenyAll.";
+    if (store.policyChoice() === "allowAll") {
+      return "allowAll accepts every permission request the driver routes and requires the runtime's permissionPolicy capability.";
     }
-    return "nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED).";
-  }
-
-  function policyBoundaryText(): string {
-    return `nsh-core 0.10 refuses JS permission callbacks on real drivers (UNSUPPORTED). No-policy agentic turns still run with DenyAll. ${policyNote()}`;
+    return "denyAll rejects every permission request the driver routes.";
   }
 
   function policyTooltipLines(): string[] {
     const adaptation = selectedAdaptationRow();
     return [
-      policyBoundaryText(),
+      policyNote(),
       adaptation
         ? adaptationCopy(adaptation.status, adaptation.reason)
         : "Select a runtime to inspect adaptation status.",
     ];
   }
 
-  function policyCallbacksTooltip(): JSX.Element {
-    return <CopyTooltip title="Permission policy callbacks unavailable" lines={policyTooltipLines()} />;
+  function allowAllTooltip(): JSX.Element {
+    return (
+      <CopyTooltip
+        title="allowAll unavailable"
+        lines={["allowAll requires a runtime whose driver routes permission decisions (permissionPolicy)."]}
+      />
+    );
   }
 
   function selectedAdaptationText(): string {
@@ -1781,8 +1785,8 @@ export function App() {
               </View>
             </If>
             <View style={styles.row}>
-              <Text style={styles.label}>Permission policy</Text>
-              <HintBadge testID="policy-hint" title="Permission policy" lines={policyTooltipLines()} />
+              <Text style={styles.label}>Permission mode</Text>
+              <HintBadge testID="policy-hint" title="Permission mode" lines={policyTooltipLines()} />
               <ToggleButton
                 testID="policy-none"
                 label="none"
@@ -1791,19 +1795,24 @@ export function App() {
                 onPress={() => store.policyChoice.set("none")}
               />
               <ToggleButton
-                testID="policy-allowOnce"
-                label="allowOnce"
-                selected={store.policyChoice() === "allowOnce"}
-                disabled={store.sessionOpen() || store.opening() || !selectedControls().policyCallbacks}
-                tooltip={!selectedControls().policyCallbacks ? policyCallbacksTooltip() : undefined}
-                onPress={() => store.policyChoice.set("allowOnce")}
+                testID="policy-allowAll"
+                label="allowAll"
+                selected={store.policyChoice() === "allowAll"}
+                disabled={
+                  store.sessionOpen() ||
+                  store.opening() ||
+                  store.capabilities()?.permissionPolicy !== true
+                }
+                tooltip={
+                  store.capabilities()?.permissionPolicy !== true ? allowAllTooltip() : undefined
+                }
+                onPress={() => store.policyChoice.set("allowAll")}
               />
               <ToggleButton
                 testID="policy-denyAll"
                 label="denyAll"
                 selected={store.policyChoice() === "denyAll"}
-                disabled={store.sessionOpen() || store.opening() || !selectedControls().policyCallbacks}
-                tooltip={!selectedControls().policyCallbacks ? policyCallbacksTooltip() : undefined}
+                disabled={store.sessionOpen() || store.opening()}
                 onPress={() => store.policyChoice.set("denyAll")}
               />
             </View>
@@ -2047,7 +2056,7 @@ export function App() {
               {(caps) => <Pills specs={capabilityPills(caps())} />}
             </If>
             <Text style={styles.muted}>
-              pureReasoning is derived from streaming && zeroToolSeal && destinationAttestation; agentic from streaming && cancel (permissionPolicy is reported independently).
+              pureReasoning is derived from streaming && zeroToolSeal && destinationAttestation; agentic from streaming && cancel (permissionPolicy is reported independently and gates allowAll).
             </Text>
             <If when={store.capabilityError()}>
               {(error) => (
@@ -2075,7 +2084,7 @@ export function App() {
                 <If when={store.sessionInfo()}>
                   {(info) => (
                     <Text testID="session-open-badge" style={styles.muted}>
-                      {`Session open · ${info().entry} · ${info().profile} · policy ${info().policy}`}
+                      {`Session open · ${info().entry} · ${info().profile}${info().mode ? ` · mode ${info().mode}` : ""}`}
                     </Text>
                   )}
                 </If>
@@ -2088,7 +2097,7 @@ export function App() {
                   testID="profile-agentic"
                   label="agentic"
                   selected={store.profile() === "agentic"}
-                  disabled={store.sessionOpen() || store.opening() || zeroCostProfileLocked()}
+                  disabled={store.sessionOpen() || store.opening() || zeroCostProfileLocked("agentic")}
                   onPress={() => store.profile.set("agentic")}
                 />
                 <ToggleButton
@@ -2097,6 +2106,13 @@ export function App() {
                   selected={store.profile() === "pure_reasoning"}
                   disabled={store.sessionOpen() || store.opening()}
                   onPress={() => store.profile.set("pure_reasoning")}
+                />
+                <ToggleButton
+                  testID="profile-one_shot"
+                  label="one_shot"
+                  selected={store.profile() === "one_shot"}
+                  disabled={store.sessionOpen() || store.opening() || zeroCostProfileLocked("one_shot")}
+                  onPress={() => store.profile.set("one_shot")}
                 />
               </View>
             </View>
