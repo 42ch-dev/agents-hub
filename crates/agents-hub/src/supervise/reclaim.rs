@@ -563,17 +563,18 @@ mod unix {
                 "malformed stat for pid {pid}: missing state/ppid/pgrp"
             ));
         };
+        // A task dying during enumeration reports pgrp -1; it cannot belong to a live target group.
+        let pgrp = std::str::from_utf8(pgrp)
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .ok_or_else(|| format!("malformed stat for pid {pid}: invalid pgrp"))?;
+        if pgrp != i64::from(pgid) {
+            return Ok(None);
+        }
         let ppid = std::str::from_utf8(ppid)
             .ok()
             .and_then(|value| value.parse::<u32>().ok())
             .ok_or_else(|| format!("malformed stat for pid {pid}: invalid ppid"))?;
-        let pgrp = std::str::from_utf8(pgrp)
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-            .ok_or_else(|| format!("malformed stat for pid {pid}: invalid pgrp"))?;
-        if pgrp != pgid {
-            return Ok(None);
-        }
         let zombie = match state {
             b"Z" | b"X" | b"x" => true,
             b"R" | b"S" | b"D" | b"T" | b"t" | b"I" | b"K" | b"W" | b"P" => false,
@@ -858,7 +859,7 @@ mod unix {
     mod tests {
         use super::parse_proc_stat;
 
-        fn stat_line(pid: u32, comm: &[u8], state: &[u8], ppid: u32, pgrp: u32) -> Vec<u8> {
+        fn stat_line(pid: u32, comm: &[u8], state: &[u8], ppid: u32, pgrp: i64) -> Vec<u8> {
             let mut line = format!("{pid} (").into_bytes();
             line.extend_from_slice(comm);
             line.extend_from_slice(b") ");
@@ -888,6 +889,32 @@ mod unix {
             assert!(!entry.zombie);
             assert!(entry.comm.contains('\u{fffd}'));
             assert!(entry.comm.ends_with(")name"));
+        }
+
+        #[test]
+        fn proc_stat_skips_dying_and_unrelated_entries_but_keeps_target_checks() {
+            let dead = stat_line(77, b"claude_driver-6", b"X", 0, -1);
+            assert!(
+                parse_proc_stat(77, &dead, 4242)
+                    .expect("dying entry must parse")
+                    .is_none()
+            );
+            let unrelated = stat_line(88, b"future", b"Q", 1, 7);
+            assert!(
+                parse_proc_stat(88, &unrelated, 4242)
+                    .expect("unrelated entry must parse")
+                    .is_none()
+            );
+            let target_unknown = stat_line(123, b"target", b"Q", 1, 4242);
+            assert!(
+                parse_proc_stat(123, &target_unknown, 4242).is_err(),
+                "unknown target state must fail closed"
+            );
+            let malformed_pgrp = b"55 (bad) S 1 nope 0 0\n";
+            assert!(
+                parse_proc_stat(55, malformed_pgrp, 4242).is_err(),
+                "unparseable pgrp must fail closed"
+            );
         }
 
         #[test]

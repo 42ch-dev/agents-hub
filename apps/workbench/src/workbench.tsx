@@ -525,7 +525,7 @@ export const CATALOG_UNSUPPORTED_COPY =
 export const NOT_PROVIDED_DESTINATION = "Not provided / runtime-managed";
 
 export const ZERO_COST_GUARD_COPY =
-  "Zero-cost mode only runs fixture-scripted flows and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for real agentic sessions.";
+  "Zero-cost mode only runs fixture-scripted agentic or pure_reasoning demos and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for one_shot or real agentic sessions.";
 
 export function destinationDisplay(value: string, editable: boolean): string {
   if (!editable && value === "") return NOT_PROVIDED_DESTINATION;
@@ -544,7 +544,7 @@ export function zeroCostBlock(
 ): string | null {
   if (mode !== "loopback") return null;
   if (entry === null) return ZERO_COST_GUARD_COPY;
-  if (isFixtureEntry(entry)) return null;
+  if (isFixtureEntry(entry)) return profile === "one_shot" ? ZERO_COST_GUARD_COPY : null;
   if (entry === "omp" && profile === "pure_reasoning" && isLoopbackUrl(consent.baseUrl)) {
     return null;
   }
@@ -1499,8 +1499,11 @@ export function App() {
     return probeMode(selectedAdaptationRow()?.status ?? null, selectedRuntime() !== null);
   }
 
-  function zeroCostProfileLocked(): boolean {
-    return currentMode() === "loopback" && selected()?.entry === "omp";
+  function zeroCostProfileLocked(profile: Profile): boolean {
+    if (currentMode() !== "loopback") return false;
+    const entry = selected()?.entry ?? null;
+    if (entry === "omp") return profile !== "pure_reasoning";
+    return entry !== null && isFixtureEntry(entry) && profile === "one_shot";
   }
 
   effect(() => {
@@ -2094,7 +2097,7 @@ export function App() {
                   testID="profile-agentic"
                   label="agentic"
                   selected={store.profile() === "agentic"}
-                  disabled={store.sessionOpen() || store.opening() || zeroCostProfileLocked()}
+                  disabled={store.sessionOpen() || store.opening() || zeroCostProfileLocked("agentic")}
                   onPress={() => store.profile.set("agentic")}
                 />
                 <ToggleButton
@@ -2108,7 +2111,7 @@ export function App() {
                   testID="profile-one_shot"
                   label="one_shot"
                   selected={store.profile() === "one_shot"}
-                  disabled={store.sessionOpen() || store.opening() || zeroCostProfileLocked()}
+                  disabled={store.sessionOpen() || store.opening() || zeroCostProfileLocked("one_shot")}
                   onPress={() => store.profile.set("one_shot")}
                 />
               </View>
