@@ -163,7 +163,7 @@ async fn no_first_byte_times_out_at_startup_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(4),
+        elapsed >= Duration::from_millis(9900) && elapsed < Duration::from_secs(12),
         "startup timeout elapsed {elapsed:?}"
     );
 
@@ -182,14 +182,14 @@ async fn no_first_byte_times_out_at_startup_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(4),
+        elapsed >= Duration::from_millis(9900) && elapsed < Duration::from_secs(12),
         "startup timeout elapsed {elapsed:?}"
     );
 }
 
 #[tokio::test]
 async fn delayed_initialize_past_first_byte_bound_times_out_at_startup_stage() {
-    let harness = Harness::new("delay-init 2500").await;
+    let harness = Harness::new("delay-init 10500").await;
     let started = Instant::now();
     let refusal = harness
         .driver
@@ -204,9 +204,39 @@ async fn delayed_initialize_past_first_byte_bound_times_out_at_startup_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(1900) && elapsed < Duration::from_secs(4),
+        elapsed >= Duration::from_millis(9900) && elapsed < Duration::from_secs(12),
         "first-byte timeout elapsed {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn delayed_first_byte_near_three_seconds_succeeds_for_probe_and_open() {
+    let harness = Harness::new("delay-init 3000").await;
+    let started = Instant::now();
+    let report = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect("delayed first byte near 3s must succeed under startup bound");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(2800) && elapsed < Duration::from_secs(9),
+        "probe first-byte latency outside expected range: {elapsed:?}"
+    );
+    assert!(report.handshake >= Duration::from_millis(2800));
+
+    let started = Instant::now();
+    let session = harness
+        .driver
+        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .await
+        .expect("delayed first byte near 3s must succeed for open");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(2800) && elapsed < Duration::from_secs(9),
+        "open first-byte latency outside expected range: {elapsed:?}"
+    );
+    session.close().await.expect("close");
 }
 
 #[tokio::test]

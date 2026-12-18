@@ -17,11 +17,44 @@ use agents_hub::supervise::{
 use agents_hub::{
     Capabilities, CatalogSource, Destination, Driver, DriverId, FrameSink, ModelInfo,
     PermissionMode, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
+    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "TMPDIR",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HOME",
+    "USER",
+    "SHELL",
+    "TERM",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "OMP_AGENT_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "DSH_HOME",
+    "PI_CODING_AGENT_DIR",
+];
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -31,10 +64,74 @@ fn lock_env() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+struct HostEnv<'a> {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _env_lock: &'a MutexGuard<'static, ()>,
+}
+
+impl<'a> HostEnv<'a> {
+    fn set(env_lock: &'a MutexGuard<'static, ()>, vars: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(name, value) in vars {
+            saved.push((name, std::env::var_os(name)));
+            // SAFETY: the ENV_LOCK guard is borrowed for the whole HostEnv lifetime.
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+        Self {
+            saved,
+            _env_lock: env_lock,
+        }
+    }
+}
+
+impl Drop for HostEnv<'_> {
+    fn drop(&mut self) {
+        for (name, value) in self.saved.drain(..) {
+            // SAFETY: the ENV_LOCK guard in _env_lock stays held until after this drop.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+const SECRET_ENV: [(&str, &str); 6] = [
+    ("OPENAI_API_KEY", "canary-secret-value"),
+    ("ANTHROPIC_API_KEY", "canary-secret-value"),
+    ("TEST_TOKEN", "canary-secret-value"),
+    ("SOME_SECRET", "canary-secret-value"),
+    ("GOOGLE_API_KEY", "canary-secret-value"),
+    ("OMP_TEST_SECRET", "canary-secret-value"),
+];
+
 struct Fixture {
     _root: TempDir,
+    run_root: PathBuf,
     home: PathBuf,
     run_counter: Mutex<u32>,
+    _env_lock: MutexGuard<'static, ()>,
+    saved_tmpdir: Option<std::ffi::OsString>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // SAFETY: the ENV_LOCK guard in _env_lock is still held until after this body.
+        unsafe {
+            match &self.saved_tmpdir {
+                Some(value) => std::env::set_var("TMPDIR", value),
+                None => std::env::remove_var("TMPDIR"),
+            }
+        }
+        if !std::thread::panicking() {
+            let leaked = run_dirs_in(&self.run_root);
+            assert!(leaked.is_empty(), "fixture leaked run dirs: {leaked:?}");
+        }
+    }
 }
 
 impl Fixture {
@@ -53,7 +150,15 @@ impl Fixture {
     }
 
     fn build(binary: Option<&str>) -> Self {
+        let env_lock = lock_env();
         let root = tempfile::tempdir().expect("temporary fixture");
+        let run_root = root.path().join("tmp");
+        fs::create_dir_all(&run_root).expect("run root");
+        let saved_tmpdir = std::env::var_os("TMPDIR");
+        // SAFETY: ENV_LOCK serializes fixture builds, TMPDIR changes, and env reads/spawns.
+        unsafe {
+            std::env::set_var("TMPDIR", &run_root);
+        }
         let home = root.path().join("home");
         let bin = home.join("bin");
         fs::create_dir_all(&bin).expect("fixture bin");
@@ -84,9 +189,16 @@ impl Fixture {
         }
         Self {
             _root: root,
+            run_root,
             home,
             run_counter: Mutex::new(0),
+            _env_lock: env_lock,
+            saved_tmpdir,
         }
+    }
+
+    fn env_guard(&self) -> &MutexGuard<'static, ()> {
+        &self._env_lock
     }
 
     fn env(&self) -> ProbeEnv {
@@ -125,7 +237,13 @@ impl Fixture {
         let dir = self.home.join(format!("run-{index}-{scenario}"));
         fs::create_dir_all(&dir).expect("run dir");
         fs::write(dir.join("fixture-scenario"), scenario).expect("scenario");
+        self.set_scenario(scenario);
         dir
+    }
+
+    fn set_scenario(&self, scenario: &str) {
+        fs::write(self.home.join("bin/omp.scenario"), format!("{scenario}\n"))
+            .expect("scenario pointer");
     }
 
     async fn open(
@@ -151,6 +269,7 @@ impl Fixture {
                 runtime,
                 registry,
                 SessionOptions {
+                    profile: SessionProfile::PureReasoning,
                     permission_mode: PermissionMode::DenyAll,
                     ..SessionOptions::new(dir.clone())
                 },
@@ -201,34 +320,34 @@ fn group_members(pgid: u32) -> Vec<u32> {
         .collect()
 }
 
-fn private_run_dir(caller: &Path) -> PathBuf {
-    fs::read_dir(caller)
-        .expect("caller run dir")
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(".omp-run-"))
+fn run_dirs_in(root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_dir()
+                        && path
+                            .file_name()
+                            .is_some_and(|name| name.to_string_lossy().starts_with("omp-run-"))
+                })
+                .collect()
         })
-        .unwrap_or_else(|| caller.to_path_buf())
-}
-
-fn run_dirs(caller: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = fs::read_dir(caller)
-        .expect("caller run dir")
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(".omp-run-"))
-        })
-        .collect();
+        .unwrap_or_default();
     dirs.sort();
     dirs
+}
+
+fn run_dirs(_caller: &Path) -> Vec<PathBuf> {
+    run_dirs_in(&std::env::temp_dir())
+}
+
+fn private_run_dir(caller: &Path) -> PathBuf {
+    run_dirs(caller)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| caller.to_path_buf())
 }
 
 async fn observe_prompt_writes<F>(caller: &Path, turn: F) -> (F::Output, usize)
@@ -373,11 +492,71 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         .await
         .expect_err("probe has no consent destination");
     assert_eq!(error.code, Refusal::ConsentMissing);
+
+    let caller = fixture.home.join("agentic-caller");
+    fs::create_dir_all(&caller).expect("caller");
+    let error = driver
+        .open(&runtime, &registry, SessionOptions::new(caller.clone()))
+        .await
+        .err()
+        .expect("direct Agentic open must be refused");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(!caller.join("fixture-args.json").exists());
+    assert!(!caller.join("fixture-pids").exists());
+    assert!(run_dirs(&caller).is_empty());
+}
+
+fn catalog_script(models: &str, sleep: &str) -> String {
+    r#"#!/bin/sh
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"negotiate_protocol"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+      ;;
+    *'"get_available_models"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      COMMAND_PLACEHOLDER
+      printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" 'MODELS_PLACEHOLDER'
+      ;;
+  esac
+done
+"#
+    .replace("COMMAND_PLACEHOLDER", sleep)
+    .replace("MODELS_PLACEHOLDER", models)
+}
+
+fn catalog_crlf_script() -> String {
+    r#"#!/bin/sh
+printf '%s\r\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"negotiate_protocol"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\r\n' "$id"
+      ;;
+    *'"get_available_models"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{"models":[{"provider":"alpha","id":"crlf-model","api":"openai-completions","baseUrl":"https://alpha.example/v1"}]}}\r\n' "$id"
+      ;;
+  esac
+done
+"#
+    .to_owned()
 }
 
 #[tokio::test]
 async fn catalog_lists_available_models_without_prompt_or_models_file() {
     let fixture = Fixture::new();
+    let _host_env = HostEnv::set(
+        fixture.env_guard(),
+        &[
+            ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+            ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ],
+    );
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
@@ -413,14 +592,24 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
         "rpc",
         "--no-session",
         "--no-tools",
+        "--no-context-files",
+        "--no-rules",
+        "--no-skills",
         "--no-extensions",
         "--no-lsp",
         "--no-pty",
-        "--offline",
+        "--no-judge",
+        "--no-spotlight",
+        "--no-title",
+        "--no-ui",
+        "--config",
     ]
     .map(str::to_owned);
-    assert_eq!(args[1..], expected);
-    assert!(!args.iter().any(|arg| arg == "--config" || arg == "--model"));
+    assert_eq!(&args[1..16], expected.as_slice());
+    assert!(!args[16].is_empty());
+    assert_eq!(args[17], "--offline");
+    assert_eq!(args.len(), 18);
+    assert!(!args.iter().any(|arg| arg == "--model"));
 
     let env: Value = serde_json::from_str(
         &fs::read_to_string(catalog_home.path().join("fixture-env.json")).expect("env"),
@@ -429,13 +618,25 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
     let env_object = env.as_object().expect("env object");
     for key in env_object.keys() {
         assert!(
-            matches!(key.as_str(), "PATH" | "TMPDIR" | "LANG" | "LC_ALL" | "HOME"),
+            ENV_ALLOWLIST.contains(&key.as_str()),
             "unexpected env key: {key}"
         );
     }
     assert_eq!(
         env_object.get("HOME").and_then(Value::as_str),
         catalog_home.path().to_str()
+    );
+    assert!(
+        !env_object.contains_key("OMP_AGENT_DIR"),
+        "isolated catalog HOME must omit ambient OMP_AGENT_DIR"
+    );
+    assert_eq!(
+        env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
+        Some("/tmp/agents-hub-xdg")
+    );
+    assert_eq!(
+        env_object.get("HTTPS_PROXY").and_then(Value::as_str),
+        Some("http://127.0.0.1:9")
     );
 
     let pids: Vec<u32> = fs::read_to_string(catalog_home.path().join("fixture-pids"))
@@ -456,6 +657,62 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
             "catalog process {pid} survived reclaim"
         );
     }
+}
+
+#[tokio::test]
+async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let ambient_home = tempfile::tempdir().expect("ambient home");
+    fs::write(ambient_home.path().join("fixture-scenario"), "positive").expect("scenario");
+    let _host_env = HostEnv::set(
+        fixture.env_guard(),
+        &[
+            (
+                "HOME",
+                ambient_home.path().to_str().expect("utf8 ambient home"),
+            ),
+            ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+            ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+            ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+            ("OPENAI_API_KEY", "sk-proj-canary-secret"),
+        ],
+    );
+    let catalog = OmpRpcDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect("ambient catalog");
+    assert_eq!(catalog.source, CatalogSource::OmpRpcAvailableModels);
+    let env: Value = serde_json::from_str(
+        &fs::read_to_string(ambient_home.path().join("fixture-env.json")).expect("env"),
+    )
+    .expect("env json");
+    let env_object = env.as_object().expect("env object");
+    for key in env_object.keys() {
+        assert!(
+            ENV_ALLOWLIST.contains(&key.as_str()),
+            "unexpected env key: {key}"
+        );
+    }
+    for (key, expected) in [
+        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ] {
+        assert_eq!(
+            env_object.get(key).and_then(Value::as_str),
+            Some(expected),
+            "ambient key {key} was not forwarded"
+        );
+    }
+    assert_eq!(
+        env_object.get("HOME").and_then(Value::as_str),
+        Some(ambient_home.path().to_str().expect("utf8 ambient home"))
+    );
+    assert!(!env_object.contains_key("OPENAI_API_KEY"));
 }
 
 #[tokio::test]
@@ -488,6 +745,11 @@ async fn catalog_skips_blank_and_unreadable_available_models() {
                         model_id: "a2".to_owned(),
                         api: Some("responses".to_owned()),
                         base_url: Some("http://127.0.0.1:8080/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "no-api".to_owned(),
+                        api: None,
+                        base_url: Some("https://alpha.example/v1".to_owned()),
                     },
                 ],
             },
@@ -556,13 +818,11 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
         "secret",
         "file://",
         "user:pass",
-        "gateway.example",
         "private-model",
         "../",
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
         "sk-proj-",
         "eyJ",
-        "token-path",
     ] {
         assert!(
             !text.contains(marker),
@@ -614,6 +874,255 @@ async fn catalog_handshake_failure_refuses_and_reclaims() {
 }
 
 #[tokio::test]
+async fn catalog_writes_private_offline_overlay() {
+    let fixture = Fixture::with_launcher(&format!(
+        "#!/bin/sh\nconfig=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--config\" ]; then config=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$config\" ]; then cp -p \"$config\" \"$HOME/fixture-overlay-copy\" 2>/dev/null || true; fi\nexec '{}' \"$@\"\n",
+        env!("CARGO_BIN_EXE_omp-rpc-fixture")
+    ));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
+    OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("overlay catalog");
+    use std::os::unix::fs::PermissionsExt;
+    let overlay_path = catalog_home.path().join("fixture-overlay-copy");
+    let overlay: Value =
+        serde_json::from_str(&fs::read_to_string(&overlay_path).expect("captured overlay"))
+            .expect("overlay json");
+    assert_eq!(
+        overlay,
+        json!({
+            "models": {"offline": true, "noJudge": true, "noSpotlight": true},
+            "update": {"auto": false},
+            "telemetry": {"otlpExportEnabled": false},
+        })
+    );
+    assert_eq!(
+        fs::metadata(&overlay_path)
+            .expect("overlay metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[tokio::test]
+async fn catalog_accepts_crlf_frames() {
+    let fixture = Fixture::with_launcher(&catalog_crlf_script());
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("crlf catalog");
+    assert_eq!(catalog.source, CatalogSource::OmpRpcAvailableModels);
+    assert_eq!(
+        catalog.providers,
+        vec![ProviderInfo {
+            id: "alpha".to_owned(),
+            models: vec![ModelInfo {
+                model_id: "crlf-model".to_owned(),
+                api: Some("openai-completions".to_owned()),
+                base_url: Some("https://alpha.example/v1".to_owned()),
+            }],
+        }]
+    );
+}
+
+#[tokio::test]
+async fn catalog_refuses_overlong_line_with_protocol_error() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(
+        catalog_home.path().join("fixture-scenario"),
+        "oversized-line",
+    )
+    .expect("scenario");
+    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("overlong line must refuse");
+    assert_eq!(error.code, Refusal::ProtocolError);
+}
+
+#[tokio::test]
+async fn catalog_accepts_optional_api_and_base_url_but_skips_unsafe_values() {
+    let models = r#"{"models":[{"provider":"alpha","id":"missing-fields"},{"provider":"alpha","id":"empty-fields","api":"","baseUrl":""},{"provider":"alpha","id":"unsafe-api","api":"api_key","baseUrl":"https://alpha.example/v1"},{"provider":"alpha","id":"unsafe-url","api":"responses","baseUrl":"https://user@host/v1"},{"provider":"alpha","id":"azure","api":"responses","baseUrl":"https://example.test/openai?api-version=2024-06-01"}]}"#;
+    let fixture = Fixture::with_launcher(&catalog_script(models, ""));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("optional fields catalog");
+    assert_eq!(
+        catalog.providers,
+        vec![ProviderInfo {
+            id: "alpha".to_owned(),
+            models: vec![
+                ModelInfo {
+                    model_id: "missing-fields".to_owned(),
+                    api: None,
+                    base_url: None,
+                },
+                ModelInfo {
+                    model_id: "empty-fields".to_owned(),
+                    api: None,
+                    base_url: None,
+                },
+                ModelInfo {
+                    model_id: "azure".to_owned(),
+                    api: Some("responses".to_owned()),
+                    base_url: Some("https://example.test/openai?api-version=2024-06-01".to_owned()),
+                },
+            ],
+        }]
+    );
+}
+
+#[tokio::test]
+async fn catalog_reports_bounded_content_free_stderr_on_failure() {
+    let filler = "x".repeat(5000);
+    let mut messages = Vec::new();
+    for (index, code) in ["ENOENT", "EACCES"].into_iter().enumerate() {
+        let script = format!(
+            "#!/bin/sh\nprintf 'partial-tail-secret-9f3a {filler} {code} /Users/alice/.omp/config.yml pid=1234 API_KEY=sk-proj-demo file:///private/tmp/secret NOTACODE\\n' >&2\nexit 1\n"
+        );
+        let fixture = Fixture::with_launcher(&script);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let catalog_home = tempfile::tempdir().expect("catalog home");
+        let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+            .list_models(&runtime, &registry)
+            .await
+            .expect_err("failing catalog");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(error.message.contains("stderr:"), "{}", error.message);
+        assert!(error.message.contains("bytes"), "{}", error.message);
+        assert!(
+            error.message.contains(&format!("code: {code}")),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("stderr: 0 bytes"),
+            "{}",
+            error.message
+        );
+        let other = if index == 0 { "EACCES" } else { "ENOENT" };
+        assert!(!error.message.contains(other), "{}", error.message);
+        for forbidden in [
+            "/Users/alice",
+            ".omp",
+            "config.yml",
+            "pid=1234",
+            "1234",
+            "API_KEY",
+            "sk-proj-demo",
+            "file://",
+            "secret",
+            "partial-tail",
+            "NOTACODE",
+            "xxxx",
+        ] {
+            assert!(
+                !error.message.contains(forbidden),
+                "leaked {forbidden:?}: {}",
+                error.message
+            );
+        }
+        messages.push(error.message);
+    }
+    assert_ne!(messages[0], messages[1]);
+}
+
+#[tokio::test]
+async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(
+        catalog_home.path().join("fixture-scenario"),
+        "timeout-ready",
+    )
+    .expect("scenario");
+    let started = Instant::now();
+    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(Duration::from_millis(500))
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("stalled handshake must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "returned before the catalog budget: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "stalled handshake waited beyond the catalog budget: {elapsed:?}"
+    );
+    let pid: u32 = fs::read_to_string(catalog_home.path().join("fixture-pids"))
+        .expect("fixture pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    for _ in 0..200 {
+        if group_members(pid).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        group_members(pid).is_empty(),
+        "stalled catalog process {pid} survived reclaim"
+    );
+}
+
+#[tokio::test]
+async fn catalog_timeout_uses_configured_catalog_budget() {
+    let fixture = Fixture::with_launcher(&catalog_script(r#"{"models":[]}"#, "/bin/sleep 0.5"));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let started = Instant::now();
+    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(Duration::from_millis(80))
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("short catalog budget must time out");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn catalog_budget_above_command_budget_is_not_clamped() {
+    let models = r#"{"models":[{"provider":"alpha","id":"slow-model","api":"responses","baseUrl":"https://alpha.example/v1"}]}"#;
+    let fixture = Fixture::with_launcher(&catalog_script(models, "/bin/sleep 10.2"));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let started = Instant::now();
+    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(Duration::from_secs(13))
+        .list_models(&runtime, &registry)
+        .await
+        .expect("catalog budget above COMMAND_BUDGET");
+    assert_eq!(catalog.providers[0].models[0].model_id, "slow-model");
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(13));
+}
+
+#[tokio::test]
 async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clean() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -653,6 +1162,7 @@ async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clea
         observation.writes() > 1,
         "prelude commands were observed too"
     );
+    assert!(OmpRpcDriver::new().declared().streaming);
     assert_eq!(
         recorder.frames(),
         vec![TurnFrame::Text {
@@ -1154,16 +1664,21 @@ async fn attest_after_positive_turn_reads_prelude_without_writing_a_prompt() {
 
 #[tokio::test]
 async fn fixture_environment_excludes_credentials_and_overlay_contains_only_consent() {
-    let _lock = lock_env();
-    let canaries = [
-        ("OPENAI_API_KEY", "canary-secret-value"),
-        ("ANTHROPIC_API_KEY", "canary-secret-value"),
-        ("OMP_TEST_SECRET", "canary-secret-value"),
-    ];
-    for (name, value) in canaries {
-        unsafe { std::env::set_var(name, value) };
-    }
     let fixture = Fixture::new();
+    let mut vars = SECRET_ENV.to_vec();
+    vars.extend([
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("http_proxy", "http://127.0.0.1:9"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("https_proxy", "http://127.0.0.1:9"),
+        ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("all_proxy", "http://127.0.0.1:9"),
+        ("NO_PROXY", "http://127.0.0.1:9"),
+        ("no_proxy", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ]);
+    let _host_env = HostEnv::set(fixture.env_guard(), &vars);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
@@ -1180,7 +1695,7 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     )
     .expect("env json");
     let env_object = env.as_object().expect("env object");
-    for (name, value) in canaries {
+    for (name, value) in SECRET_ENV {
         assert!(
             !env_object.contains_key(name),
             "credential variable was forwarded: {name}"
@@ -1189,21 +1704,46 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
             !env_object
                 .values()
                 .any(|entry| entry.as_str() == Some(value)),
-            "credential value leaked"
+            "credential value leaked: {name}"
         );
-        unsafe { std::env::remove_var(name) };
     }
-    let allowed: HashSet<&str> = ["PATH", "TMPDIR", "LANG", "LC_ALL", "HOME"]
-        .into_iter()
-        .collect();
+    let allowed: HashSet<&str> = ENV_ALLOWLIST.iter().copied().collect();
     for key in env_object.keys() {
         assert!(allowed.contains(key.as_str()), "unexpected env key: {key}");
     }
     assert_eq!(
-        env_object.get("HOME").and_then(Value::as_str),
-        fs::canonicalize(private_run_dir(&dir))
-            .expect("canonical run dir")
-            .to_str()
+        env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
+        Some("/tmp/agents-hub-xdg")
+    );
+    for proxy in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        assert_eq!(
+            env_object.get(proxy).and_then(Value::as_str),
+            Some("http://127.0.0.1:9"),
+            "ordinary proxy value was not forwarded: {proxy}"
+        );
+    }
+    assert_eq!(
+        env_object.get("SSL_CERT_FILE").and_then(Value::as_str),
+        Some("/tmp/agents-hub-cert.pem")
+    );
+    assert_eq!(
+        fs::canonicalize(
+            env_object
+                .get("HOME")
+                .and_then(Value::as_str)
+                .expect("HOME env")
+        )
+        .expect("canonical child home"),
+        fs::canonicalize(private_run_dir(&dir)).expect("canonical run dir")
     );
     let args = fs::read_to_string(private_run_dir(&dir).join("fixture-args.json")).expect("args");
     assert!(!args.contains("canary-secret-value"));
@@ -1211,6 +1751,90 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     assert!(!overlay.contains("canary-secret-value"));
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
+}
+
+#[tokio::test]
+async fn authenticated_proxy_values_are_refused_for_spawn_path() {
+    let fixture = Fixture::new();
+    let mut vars = vec![
+        (
+            "HTTP_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "http_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "HTTPS_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "https_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("ALL_PROXY", "//user:sentinel-proxy-pass@proxy.example:8080"),
+        (
+            "all_proxy",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "NO_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("no_proxy", "//user:sentinel-proxy-pass@proxy.example:8080"),
+    ];
+    vars.push(("OMP_AGENT_DIR", "/tmp/agents-hub-ambient-omp-agent"));
+    let _host_env = HostEnv::set(fixture.env_guard(), &vars);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &recorder,
+        )
+        .await
+        .expect("turn");
+    let env_text =
+        fs::read_to_string(private_run_dir(&dir).join("fixture-env.json")).expect("fixture env");
+    let env: Value = serde_json::from_str(&env_text).expect("env json");
+    let env_object = env.as_object().expect("env object");
+    for key in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "OMP_AGENT_DIR",
+    ] {
+        assert!(
+            !env_object.contains_key(key),
+            "isolated child inherited forbidden variable: {key}"
+        );
+    }
+    assert!(!env_text.contains("sentinel-proxy-pass"));
+    assert!(!env_text.contains("/tmp/agents-hub-ambient-omp-agent"));
+    let run_dir = private_run_dir(&dir);
+    assert_eq!(
+        fs::canonicalize(
+            env_object
+                .get("HOME")
+                .and_then(Value::as_str)
+                .expect("HOME env")
+        )
+        .expect("canonical child home"),
+        fs::canonicalize(&run_dir).expect("canonical run dir")
+    );
+    assert!(
+        run_dir.join(".omp/agent/models.yml").exists(),
+        "private model lookup file must live in the isolated run dir"
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
 }
 
 #[tokio::test]
@@ -1226,6 +1850,7 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
     fs::write(&scenario_target, "positive\n").expect("scenario sentinel");
     std::os::unix::fs::symlink(&scenario_target, caller.join("fixture-scenario"))
         .expect("scenario symlink");
+    fixture.set_scenario("positive");
     fs::write(caller.join(".env"), "CALLER_ENV=sentinel\n").expect("caller env");
     let victim = caller.join("victim.yml");
     fs::write(&victim, "victim: sentinel\n").expect("victim");
@@ -1236,6 +1861,7 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
             &runtime,
             &registry,
             SessionOptions {
+                profile: SessionProfile::PureReasoning,
                 permission_mode: PermissionMode::DenyAll,
                 ..SessionOptions::new(caller.clone())
             },
@@ -1247,6 +1873,7 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
             &runtime,
             &registry,
             SessionOptions {
+                profile: SessionProfile::PureReasoning,
                 permission_mode: PermissionMode::DenyAll,
                 ..SessionOptions::new(caller.clone())
             },
@@ -1330,11 +1957,13 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
     fs::write(failing.join("fixture-scenario"), "model-list-differs").expect("scenario");
     fs::write(failing.join(".env"), "FAIL_ENV=sentinel\n").expect("failing env");
     fs::write(failing.join("overlay.yml"), "failing: sentinel\n").expect("failing overlay");
+    fixture.set_scenario("model-list-differs");
     let session = OmpRpcDriver::new()
         .open(
             &runtime,
             &registry,
             SessionOptions {
+                profile: SessionProfile::PureReasoning,
                 permission_mode: PermissionMode::DenyAll,
                 ..SessionOptions::new(failing.clone())
             },

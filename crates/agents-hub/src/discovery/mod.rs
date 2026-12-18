@@ -65,7 +65,10 @@ impl Discovery {
             .map(|dir| dir.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(":");
-        let staging = StagingDir::new();
+        let staging = match StagingDir::new() {
+            Ok(staging) => staging,
+            Err(failure) => return staging_failure_report(manifest, failure),
+        };
         write_startup_files(staging.path(), &startup);
         let probe_env = ProbeEnv {
             home: staging.path().to_path_buf(),
@@ -159,14 +162,34 @@ fn transport_arguments(transport: &crate::Transport) -> Vec<(&'static str, &[Str
     }
 }
 
+fn staging_failure_report(manifest: &Manifest, failure: ProbeFailure) -> DiscoveryReport {
+    let detail = failure.detail.clone();
+    let candidates = manifest
+        .probe_commands()
+        .into_iter()
+        .map(|(_, command)| (command, Discovered::ProbeFailed(detail.clone())))
+        .collect();
+    DiscoveryReport {
+        answers: vec![ShellAnswer::Failed(failure)],
+        candidates,
+    }
+}
+
 struct StagingDir(std::path::PathBuf);
 
 impl StagingDir {
-    fn new() -> Self {
-        let nonce = probe::Frame::random().expect("staging nonce").begin;
-        let path = std::env::temp_dir().join(format!("agents-hub-discovery-{nonce}"));
-        std::fs::create_dir(&path).expect("discovery staging directory");
-        Self(path)
+    fn new() -> Result<Self, ProbeFailure> {
+        Self::create_in(&std::env::temp_dir())
+    }
+
+    fn create_in(parent: &std::path::Path) -> Result<Self, ProbeFailure> {
+        let nonce = probe::Frame::random()?.begin;
+        let path = parent.join(format!("agents-hub-discovery-{nonce}"));
+        std::fs::create_dir(&path).map_err(|error| ProbeFailure {
+            shell: ProbeShell::Sh,
+            detail: format!("discovery staging directory failed: {error}"),
+        })?;
+        Ok(Self(path))
     }
 
     fn path(&self) -> &std::path::Path {
@@ -197,5 +220,40 @@ fn write_startup_files(home: &std::path::Path, path: &str) {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(fish, format!("set -gx PATH {path} /usr/bin /bin\n"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_failure_returns_failed_answers_and_probe_failed_candidates() {
+        let parent = tempfile::tempdir().expect("temporary parent");
+        let missing = parent.path().join("missing");
+        let failure = match StagingDir::create_in(&missing) {
+            Err(failure) => failure,
+            Ok(_) => panic!("staging under a missing directory must fail"),
+        };
+        assert_eq!(failure.shell, ProbeShell::Sh);
+        assert!(
+            failure
+                .detail
+                .contains("discovery staging directory failed"),
+            "{failure:?}"
+        );
+        let manifest = Manifest::parse(
+            r#"{"version":1,"entries":[{"id":"ke-missing","command":"ke-missing","transport":{"acp":{"args":[]}}}]}"#,
+        )
+        .expect("manifest");
+        let report = staging_failure_report(&manifest, failure);
+        assert_eq!(report.answers.len(), 1);
+        assert!(matches!(
+            &report.answers[0],
+            ShellAnswer::Failed(failure) if failure.detail.contains("discovery staging directory failed")
+        ));
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].0, "ke-missing");
+        assert!(matches!(report.candidates[0].1, Discovered::ProbeFailed(_)));
     }
 }

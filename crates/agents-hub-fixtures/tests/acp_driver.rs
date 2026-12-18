@@ -30,6 +30,45 @@ fn fixture_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
+struct HostEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl HostEnv {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(name, value) in vars {
+            saved.push((name, std::env::var_os(name)));
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for HostEnv {
+    fn drop(&mut self) {
+        for (name, value) in self.saved.drain(..) {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+const SECRET_ENV: [(&str, &str); 6] = [
+    ("OPENAI_API_KEY", "sentinel-openai-key"),
+    ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
+    ("TEST_TOKEN", "sentinel-test-token"),
+    ("SOME_SECRET", "sentinel-some-secret"),
+    ("GOOGLE_API_KEY", "sentinel-google-key"),
+    ("AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET", "must-not-leak"),
+];
+
 fn fixture_env_keys() -> Vec<String> {
     vec!["FIXTURE_PLAN".to_owned(), "FIXTURE_PID_FILE".to_owned()]
 }
@@ -316,9 +355,100 @@ async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
         .expect("silent session must time out");
     assert_eq!(refusal.code, Refusal::Timeout);
     assert!(
-        started.elapsed() < Duration::from_secs(25),
+        started.elapsed() < Duration::from_secs(30),
         "session was not bounded"
     );
+}
+
+#[tokio::test]
+async fn oversized_stdout_line_is_refused() {
+    let harness = Harness::new("oversized-line").await;
+    let started = Instant::now();
+    let refusal = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect_err("oversized stdout line must be refused");
+    assert_eq!(refusal.code, Refusal::ProtocolError);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "oversized line refusal was not bounded before the withheld newline: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn padded_stdout_line_below_bound_succeeds() {
+    let harness = Harness::new("padded-init 1000000").await;
+    let started = Instant::now();
+    let report = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect("in-limit padded response must be accepted");
+    assert_eq!(report.driver, DriverId::Acp);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "in-limit response was not parsed promptly: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn cancel_returns_timeout_when_turn_ignores_cancel() {
+    let harness = Harness::new("hang-ignore-cancel").await;
+    let session = Arc::new(
+        harness
+            .driver
+            .open_session(
+                &harness.runtime,
+                &harness.registry,
+                harness.options(PermissionMode::DenyAll),
+            )
+            .await
+            .expect("open ignore-cancel session"),
+    );
+    let sink = Arc::new(Collector::default());
+    let turn_task = tokio::spawn({
+        let session = session.clone();
+        let sink = sink.clone();
+        async move {
+            let sink_ref: &dyn FrameSink = sink.as_ref();
+            session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "ignore cancel".to_owned(),
+                    },
+                    sink_ref,
+                )
+                .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let started = Instant::now();
+    let refusal = session
+        .cancel()
+        .await
+        .expect_err("ignored cancel must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(refusal.code, Refusal::Timeout);
+    assert!(
+        elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
+        "cancel wait elapsed {elapsed:?}"
+    );
+    let proof = session
+        .reclaim(reclaim_request(
+            ReclaimReason::Timeout,
+            AbortObservation::Requested,
+        ))
+        .await
+        .expect("reclaim proof");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    let joined = tokio::time::timeout(Duration::from_secs(3), turn_task)
+        .await
+        .expect("turn task ends after reclaim")
+        .expect("turn task join");
+    assert!(joined.is_err(), "reclaimed turn returns a refusal");
 }
 
 #[tokio::test]
@@ -969,12 +1099,24 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     let wrapper = root.path().join("env-wrapper");
     fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
     set_mode(&wrapper, 0o755);
-    let secret = "AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET";
-    // SAFETY: the fixture lock serializes env mutation across this test binary.
-    unsafe {
-        std::env::set_var("FIXTURE_PLAN", "echo 1 1");
-        std::env::set_var(secret, "must-not-leak");
-    }
+    let mut vars = SECRET_ENV.to_vec();
+    vars.extend([
+        ("FIXTURE_PLAN", "echo 1 1"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        (
+            "HTTP_PROXY",
+            "//proxy.example:8080/?next=https://target.example",
+        ),
+        ("http_proxy", "http://127.0.0.1:9"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("https_proxy", "http://127.0.0.1:9"),
+        ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("all_proxy", "http://127.0.0.1:9"),
+        ("NO_PROXY", "http://127.0.0.1:9"),
+        ("no_proxy", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ]);
+    let _host_env = HostEnv::set(&vars);
     let registry = RuntimeRegistry::new();
     let transport = Transport::Acp {
         args: vec![
@@ -991,19 +1133,47 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     .expect("verify env wrapper")
     .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
     let runtime = registry.issue(verified);
-    let result = AcpDriver::new().probe(&runtime, &registry).await;
-    // SAFETY: the fixture lock serializes env mutation across this test binary.
-    unsafe {
-        std::env::remove_var(secret);
-        std::env::remove_var("FIXTURE_PLAN");
-    }
-    result.expect("probe through env wrapper");
+    AcpDriver::new()
+        .probe(&runtime, &registry)
+        .await
+        .expect("probe through env wrapper");
     let env_text = fs::read_to_string(&env_out).expect("child environment");
     let child: std::collections::HashMap<&str, &str> = env_text
         .lines()
         .filter_map(|line| line.split_once('='))
         .collect();
-    for key in ["PATH", "HOME"] {
+    for key in [
+        "PATH",
+        "TMPDIR",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "HOME",
+        "USER",
+        "SHELL",
+        "TERM",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "OMP_AGENT_DIR",
+        "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR",
+        "DSH_HOME",
+        "PI_CODING_AGENT_DIR",
+    ] {
         if let Ok(expected) = std::env::var(key) {
             assert_eq!(
                 child.get(key).copied(),
@@ -1013,10 +1183,165 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
         }
     }
     assert_eq!(child.get("FIXTURE_PLAN").copied(), Some("echo 1 1"));
-    assert!(
-        !child.contains_key(secret),
-        "unrelated secret env was forwarded"
+    for (name, value) in SECRET_ENV {
+        assert!(
+            !child.contains_key(name),
+            "secret env variable was forwarded: {name}"
+        );
+        assert!(
+            !env_text.contains(value),
+            "secret env value leaked to child: {name}"
+        );
+    }
+    assert_eq!(
+        child.get("XDG_CONFIG_HOME").copied(),
+        Some("/tmp/agents-hub-xdg")
     );
+    assert_eq!(
+        child.get("HTTP_PROXY").copied(),
+        Some("//proxy.example:8080/?next=https://target.example")
+    );
+    assert_eq!(
+        child.get("HTTPS_PROXY").copied(),
+        Some("http://127.0.0.1:9")
+    );
+    assert_eq!(
+        child.get("SSL_CERT_FILE").copied(),
+        Some("/tmp/agents-hub-cert.pem")
+    );
+}
+
+#[tokio::test]
+async fn credential_shaped_env_key_is_refused_at_spawn_boundary() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let env_out = root.path().join("child-env.txt");
+    let fixture_path = PathBuf::from(env!("CARGO_BIN_EXE_acp-peer-fixture"));
+    let wrapper = root.path().join("env-wrapper");
+    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
+    set_mode(&wrapper, 0o755);
+    let _host_env = HostEnv::set(&[
+        ("OPENAI_API_KEY", "sentinel-openai-key"),
+        ("GITHUB_PAT", "sentinel-github-pat"),
+        ("AGENTS_HUB_GITHUB_PAT", "sentinel-agents-hub-github-pat"),
+        ("FIXTURE_GITHUB_PAT", "sentinel-fixture-github-pat"),
+        (
+            "HTTPS_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("CUSTOM_MODE", "sentinel-custom-mode"),
+    ]);
+    let registry = RuntimeRegistry::new();
+    let transport = Transport::Acp {
+        args: vec![
+            env_out.to_string_lossy().into_owned(),
+            fixture_path.to_string_lossy().into_owned(),
+        ],
+    };
+    for key in [
+        "OPENAI_API_KEY",
+        "GITHUB_PAT",
+        "AGENTS_HUB_GITHUB_PAT",
+        "FIXTURE_GITHUB_PAT",
+        "HTTPS_PROXY",
+        "CUSTOM_MODE",
+    ] {
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "credential-env".to_owned(),
+            transport.clone(),
+            &wrapper,
+            Vec::new(),
+        )
+        .expect("verify env wrapper")
+        .with_launch(None, vec![key.to_owned()]);
+        let runtime = registry.issue(verified);
+        let refusal = AcpDriver::new()
+            .probe(&runtime, &registry)
+            .await
+            .expect_err("disallowed env key must be refused");
+        assert_eq!(refusal.code, Refusal::InvalidInput, "key {key}");
+    }
+    assert!(
+        !env_out.exists(),
+        "refused spawn must not execute the wrapper"
+    );
+}
+
+#[tokio::test]
+async fn authenticated_proxy_values_are_refused_for_acp_spawn() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let env_out = root.path().join("child-env.txt");
+    let fixture_path = PathBuf::from(env!("CARGO_BIN_EXE_acp-peer-fixture"));
+    let wrapper = root.path().join("env-wrapper");
+    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
+    set_mode(&wrapper, 0o755);
+    let unsafe_proxies = [
+        (
+            "HTTP_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "http_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "HTTPS_PROXY",
+            "//user:sentinel-proxy-pass@proxy.example:8080/?next=https://target.example",
+        ),
+        (
+            "https_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("ALL_PROXY", "//user:sentinel-proxy-pass@proxy.example:8080"),
+        (
+            "all_proxy",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "NO_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("no_proxy", "//user:sentinel-proxy-pass@proxy.example:8080"),
+        ("FIXTURE_PLAN", "echo 1 1"),
+    ];
+    let _host_env = HostEnv::set(&unsafe_proxies);
+    let registry = RuntimeRegistry::new();
+    let transport = Transport::Acp {
+        args: vec![
+            env_out.to_string_lossy().into_owned(),
+            fixture_path.to_string_lossy().into_owned(),
+        ],
+    };
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "proxy-env".to_owned(),
+        transport,
+        &wrapper,
+        Vec::new(),
+    )
+    .expect("verify env wrapper")
+    .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
+    let runtime = registry.issue(verified);
+    AcpDriver::new()
+        .probe(&runtime, &registry)
+        .await
+        .expect("probe through env wrapper");
+    let env_text = fs::read_to_string(&env_out).expect("child environment");
+    let child: std::collections::HashMap<&str, &str> = env_text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    for (name, _) in &unsafe_proxies[..8] {
+        assert!(
+            !child.contains_key(name),
+            "authenticated proxy variable leaked: {name}"
+        );
+    }
+    assert!(
+        !env_text.contains("sentinel-proxy-pass"),
+        "authenticated proxy value leaked"
+    );
+    assert_eq!(child.get("FIXTURE_PLAN").copied(), Some("echo 1 1"));
 }
 
 #[tokio::test]
@@ -1203,6 +1528,15 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
         spec.program = "bin/acp-peer-fixture".to_owned();
     });
     push("bad env key", |spec| {
+        spec.env_keys = vec!["GITHUB_PAT".to_owned()];
+    });
+    push("prefixed personal token env key", |spec| {
+        spec.env_keys = vec!["AGENTS_HUB_GITHUB_PAT".to_owned()];
+    });
+    push("fixture prefixed personal token env key", |spec| {
+        spec.env_keys = vec!["FIXTURE_GITHUB_PAT".to_owned()];
+    });
+    push("reserved fixture env key", |spec| {
         spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
     });
     for (label, spec) in cases {

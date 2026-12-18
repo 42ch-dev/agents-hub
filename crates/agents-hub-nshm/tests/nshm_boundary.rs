@@ -373,7 +373,7 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
             name: "nshm-client-marker".to_owned(),
             version: "9.9.9".to_owned(),
         }),
-        env_keys: vec!["NSHM_CUSTOM_TOKEN".to_owned()],
+        env_keys: vec!["AGENTS_HUB_TEST_FORWARD".to_owned()],
     };
     let view = AgentsHub::register_acp_agent(instance.clone(), spec.clone())
         .await
@@ -403,7 +403,7 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
         "arg-value-marker",
         "nshm-client-marker",
         "9.9.9",
-        "NSHM_CUSTOM_TOKEN",
+        "AGENTS_HUB_TEST_FORWARD",
         root.path().to_string_lossy().as_ref(),
     ] {
         assert!(
@@ -454,7 +454,7 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
             name: "client-marker".to_owned(),
             version: "1.0".to_owned(),
         }),
-        env_keys: vec!["NSHM_CUSTOM_TOKEN".to_owned()],
+        env_keys: vec!["AGENTS_HUB_TEST_FORWARD".to_owned()],
     };
     let mut cases = Vec::new();
     let mut push = |label: &'static str, mutate: fn(&mut AcpAgentSpecView)| {
@@ -616,7 +616,7 @@ async fn register_acp_agent_refuses_missing_and_failed_probes() {
             name: "client-marker".to_owned(),
             version: "1.0".to_owned(),
         }),
-        env_keys: vec!["NSHM_CUSTOM_TOKEN".to_owned()],
+        env_keys: vec!["AGENTS_HUB_TEST_FORWARD".to_owned()],
     };
     let error = AgentsHub::register_acp_agent(
         instance.clone(),

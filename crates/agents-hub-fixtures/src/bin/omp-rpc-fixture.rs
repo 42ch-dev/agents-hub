@@ -34,23 +34,23 @@ fn run() {
     let observe_home = home
         .as_deref()
         .filter(|home| *home != cwd.as_path() && home.join("fixture-scenario").exists());
-    let scenario_path = {
-        let local = cwd.join("fixture-scenario");
-        let parent = cwd.parent().map(|parent| parent.join("fixture-scenario"));
-        let home_scenario = home.as_ref().map(|home| home.join("fixture-scenario"));
-        if local.exists() {
-            local
-        } else if let Some(parent) = parent.filter(|path| path.exists()) {
-            parent
-        } else if let Some(home_scenario) = home_scenario.filter(|path| path.exists()) {
-            home_scenario
-        } else {
-            local
-        }
-    };
-    let scenario = fs::read_to_string(scenario_path)
+    let scenario_path = [
+        Some(cwd.join("fixture-scenario")),
+        cwd.parent().map(|parent| parent.join("fixture-scenario")),
+        home.as_ref().map(|home| home.join("fixture-scenario")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|path| path.exists());
+    let scenario = scenario_path
+        .and_then(|path| fs::read_to_string(path).ok())
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| fs::read_to_string(exe.with_extension("scenario")).ok())
+        })
         .map(|value| value.trim().to_owned())
-        .unwrap_or_else(|_| "positive".to_owned());
+        .unwrap_or_else(|| "positive".to_owned());
     write_json_observed(&cwd, observe_home, "fixture-args.json", &json!(args));
     let mut env_map = Map::new();
     for (key, value) in std::env::vars_os() {

@@ -64,7 +64,7 @@ The manifest file is `crates/agents-hub/harnesses.json`.
 
 | Feature | Transport | streaming | cancel | zero_tool_seal | destination_attestation | permission_policy | mcp_injection | resume | agentic | pure_reasoning | one_shot | listModels | model_selection |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `acp` | `acp` | yes | yes | no | no | yes | no | no | yes | no | no | no | no |
+| `acp` | `acp` | yes | yes | no | no | yes | no | no | yes | no | no | yes | no |
 | `claude` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
 | `codex` | `native_sdk` | yes | yes | no | no | yes | no | no | yes | no | yes | yes | yes |
 | `dsh` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | yes (loopback profile only) | no |
@@ -81,10 +81,11 @@ Column meaning and derivation:
   `destination_attestation`; only `omp-rpc` declares all three.
 - `one_shot` and `model_selection` follow the driver's `supports_one_shot()` and
   `supports_model_selection()` answers; only `codex` returns `true`.
-- `listModels` is `yes` when the driver overrides `list_models`: `codex` reads
-  `model/list`, `omp-rpc` reads available models, and `dsh` only serves its explicitly
-  configured loopback profile (`DshDriver::with_model_config`); `dsh` otherwise refuses
-  `UNSUPPORTED`.
+- `listModels` is `yes` when the driver overrides `list_models`: `acp` supports
+  read-only catalog adapters for `kimi` and `opencode` while other ACP entries return
+  `UNSUPPORTED`; `codex` reads `model/list`, `omp-rpc` reads available models, and
+  `dsh` only serves its explicitly configured loopback profile
+  (`DshDriver::with_model_config`); `dsh` otherwise refuses `UNSUPPORTED`.
 - `permission_policy` means the driver routes harness permission requests and enforces
   `PermissionMode`; `AllowAll` is refused unless it is `true` (`acp`, `codex`).
 - `zero_tool_seal` and `destination_attestation` are declared only by `omp-rpc`.

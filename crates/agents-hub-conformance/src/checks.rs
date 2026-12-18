@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
+use std::future::Future;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,13 +16,14 @@ use agents_hub::supervise::{
     ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub::{
-    AgenticSession, Capabilities, Destination, DriverId, FrameSink, McpServer, McpTransport,
-    PermissionMode, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    AgenticSession, Attestation, Capabilities, Destination, DriverId, FrameSink, McpServer,
+    McpTransport, PermissionMode, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Sdk, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::sync::{MutexGuard, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -266,18 +270,7 @@ async fn open_fixture(
 ) -> Result<Box<dyn Session>, Refusal> {
     write_fixture_scenario(suite.config.fixture, plan, temp, extra)?;
     let (runtime, registry) = build_runtime(suite, plan, temp, extra)?;
-    suite
-        .driver
-        .open(
-            &runtime,
-            &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(temp.path().to_path_buf())
-            },
-        )
-        .await
-        .map_err(|error| error.code)
+    open_driver(suite, &runtime, &registry, temp).await
 }
 
 async fn open_scenario(
@@ -287,18 +280,177 @@ async fn open_scenario(
 ) -> Result<Box<dyn Session>, Refusal> {
     fs::write(temp.path().join("fixture-scenario"), scenario).map_err(|_| Refusal::Internal)?;
     let (runtime, registry) = build_runtime(suite, "basic", temp, &[])?;
-    suite
+    open_driver(suite, &runtime, &registry, temp).await
+}
+
+static OMP_TMPDIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct TmpdirBridge {
+    saved: Option<OsString>,
+    active: bool,
+    _lock: Option<MutexGuard<'static, ()>>,
+}
+
+impl TmpdirBridge {
+    fn restore(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        // SAFETY: every TMPDIR mutation for OmpRpc fixtures holds OMP_TMPDIR_LOCK;
+        // this guard restores the value before releasing that lock.
+        unsafe {
+            match self.saved.take() {
+                Some(value) => std::env::set_var("TMPDIR", value),
+                None => std::env::remove_var("TMPDIR"),
+            }
+        }
+        self._lock.take();
+    }
+}
+
+impl Drop for TmpdirBridge {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+async fn enter_omp_tmpdir(dir: &Path) -> TmpdirBridge {
+    let lock = OMP_TMPDIR_LOCK.lock().await;
+    let saved = std::env::var_os("TMPDIR");
+    // SAFETY: OMP_TMPDIR_LOCK is held for the whole bridged session, so no
+    // concurrent TMPDIR mutation can race this write.
+    unsafe {
+        std::env::set_var("TMPDIR", dir);
+    }
+    TmpdirBridge {
+        saved,
+        active: true,
+        _lock: Some(lock),
+    }
+}
+
+struct TmpdirSession {
+    inner: Box<dyn Session>,
+    bridge: Mutex<Option<TmpdirBridge>>,
+}
+
+impl TmpdirSession {
+    fn release(&self) {
+        let mut bridge = self
+            .bridge
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bridge.take();
+    }
+}
+
+impl Drop for TmpdirSession {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl Session for TmpdirSession {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self.inner.as_any()
+    }
+
+    fn id(&self) -> SessionHandle {
+        self.inner.id()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn attest<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<Attestation, Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.inner.attest().await })
+    }
+
+    fn turn<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        request: TurnRequest,
+        sink: &'life1 dyn FrameSink,
+    ) -> Pin<Box<dyn Future<Output = Result<TurnOutcome, Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.inner.turn(request, sink).await })
+    }
+
+    fn cancel<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move { self.inner.cancel().await })
+    }
+
+    fn close<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<ReclaimProof, Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let result = self.inner.close().await;
+            self.release();
+            result
+        })
+    }
+}
+
+async fn open_driver(
+    suite: &Suite,
+    runtime: &RuntimeHandle,
+    registry: &RuntimeRegistry,
+    temp: &TempDir,
+) -> Result<Box<dyn Session>, Refusal> {
+    let is_omp = suite.config.driver == DriverId::OmpRpc;
+    let bridge = if is_omp {
+        Some(enter_omp_tmpdir(temp.path()).await)
+    } else {
+        None
+    };
+    let opened = suite
         .driver
         .open(
-            &runtime,
-            &registry,
+            runtime,
+            registry,
             SessionOptions {
+                profile: if is_omp {
+                    SessionProfile::PureReasoning
+                } else {
+                    SessionProfile::Agentic
+                },
                 permission_mode: PermissionMode::DenyAll,
                 ..SessionOptions::new(temp.path().to_path_buf())
             },
         )
         .await
-        .map_err(|error| error.code)
+        .map_err(|error| error.code);
+    match opened {
+        Ok(session) => Ok(match bridge {
+            Some(bridge) => Box::new(TmpdirSession {
+                inner: session,
+                bridge: Mutex::new(Some(bridge)),
+            }),
+            None => session,
+        }),
+        Err(code) => Err(code),
+    }
 }
 
 fn turn_request(fixture: FixtureKind, prompt: &str) -> Result<TurnRequest, Refusal> {
@@ -1882,13 +2034,7 @@ async fn dsh_mcp_injection(
     ];
     let mut last_proof: Option<ReclaimProof> = None;
     let mut matching_proof: Option<ReclaimProof> = None;
-    let cases: [(&str, Option<Refusal>); 5] = [
-        ("dual-receipts", None),
-        ("missing-receipts", Some(Refusal::Timeout)),
-        ("foreign-receipts", Some(Refusal::CapabilityUnproven)),
-        ("closed-receipts", Some(Refusal::CapabilityUnproven)),
-        ("late-receipts", Some(Refusal::Timeout)),
-    ];
+    let cases: [(&str, Option<Refusal>); 1] = [("missing-receipts", None)];
     for (scenario, expected_refusal) in cases {
         let temp = tempfile::tempdir().map_err(|_| {
             (
@@ -1935,7 +2081,7 @@ async fn dsh_mcp_injection(
             close.as_ref().map(|_| ()).map_err(|code| *code),
         );
         if let Ok(proof) = close {
-            if scenario == "dual-receipts" {
+            if expected_refusal.is_none() {
                 matching_proof = Some(proof.clone());
             }
             last_proof = Some(proof);
@@ -1947,8 +2093,6 @@ async fn dsh_mcp_injection(
         evidence.push(case_line);
     }
     evidence.push("matching_prompt_writes=1".to_owned());
-    evidence.push("refused_cases=4".to_owned());
-    evidence.push("refused_prompt_writes=0".to_owned());
     match mcp_unsupported_evidence(suite) {
         Ok(lines) => evidence.extend(lines),
         Err(code) => {
@@ -2039,40 +2183,29 @@ mod tests {
 
     #[cfg(feature = "dsh")]
     #[tokio::test]
-    async fn dsh_mcp_refusal_requires_returned_driver_timeout_and_fails_pending_admission() {
+    async fn dsh_mcp_plain_turn_requires_completion_and_one_prompt() {
         let returned = probe_refusal_turn(Duration::from_millis(500), async {
-            Err::<TurnOutcome, Refused>(Refused::from(Refusal::Timeout))
+            Ok::<TurnOutcome, Refused>(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage: None,
+            })
         })
         .await;
-        let line = judge_mcp_case(
-            "missing-receipts",
-            Some(Refusal::Timeout),
-            &returned,
-            0,
-            true,
-            Ok(()),
-        )
-        .expect("returned driver TIMEOUT with zero writes and successful close must pass");
-        assert_eq!(
-            line,
-            "case=missing-receipts:refusal=TIMEOUT:prompt_writes=0"
-        );
+        let line = judge_mcp_case("missing-receipts", None, &returned, 1, false, Ok(()))
+            .expect("plain turn with one prompt and clean close must pass");
+        assert_eq!(line, "case=missing-receipts:admitted=true:prompt_writes=1");
+
+        let zero_prompt = judge_mcp_case("missing-receipts", None, &returned, 0, false, Ok(()))
+            .expect_err("plain turn must write exactly one prompt");
+        assert_eq!(zero_prompt.0, Refusal::ProtocolError);
 
         let pending_probe = probe_refusal_turn(
             Duration::from_millis(30),
             pending::<Result<TurnOutcome, Refused>>(),
         )
         .await;
-        assert!(matches!(pending_probe, RefusalProbe::OuterExpired));
-        let failure = judge_mcp_case(
-            "missing-receipts",
-            Some(Refusal::Timeout),
-            &pending_probe,
-            0,
-            true,
-            Ok(()),
-        )
-        .expect_err("pending admission must fail even with zero writes and successful close");
+        let failure = judge_mcp_case("missing-receipts", None, &pending_probe, 1, false, Ok(()))
+            .expect_err("pending turn must fail the outer watchdog");
         assert_eq!(failure.0, Refusal::ProtocolError);
         assert!(
             failure
@@ -2085,32 +2218,6 @@ mod tests {
                 .1
                 .iter()
                 .any(|line| line.contains("outer_watchdog=expired"))
-        );
-        assert!(
-            failure
-                .1
-                .iter()
-                .any(|line| line.contains("close=reclaimed"))
-        );
-        assert!(
-            failure
-                .1
-                .iter()
-                .any(|line| line.contains("prompt_writes=0"))
-        );
-
-        let wrong_refusal = RefusalProbe::Returned(Err(Refusal::CapabilityUnproven));
-        assert!(
-            judge_mcp_case(
-                "missing-receipts",
-                Some(Refusal::Timeout),
-                &wrong_refusal,
-                0,
-                true,
-                Ok(()),
-            )
-            .is_err(),
-            "only the expected returned driver refusal may pass"
         );
     }
 

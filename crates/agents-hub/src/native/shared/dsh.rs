@@ -1,20 +1,19 @@
-//! Supervised DeepSeek Harness driver with attempt-scoped MCP carrier admission.
+//! Supervised DeepSeek Harness driver with attempt-scoped private run directories.
 //!
 //! The SDK supplies protocol types and line framing only. The kernel owns the
 //! child, environment, deadlines, and process-group reclaim proof.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, Supervisor, TreeExit,
+    ReclaimRequest, Supervisor, TreeExit, apply_non_secret_env,
 };
 use crate::{
     Attestation, Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelCatalog, ModelInfo,
@@ -25,8 +24,8 @@ use crate::{
 use async_trait::async_trait;
 use deepseek_harness_sdk::{
     ClientTimeouts, ContentBlock, Error as DshError, IncomingFrame, InitializeParams,
-    InitializeResult, JsonRpcId, JsonRpcLineTransport, JsonRpcResponse, LaunchSpec,
-    SessionPromptParams, SessionPromptResult,
+    InitializeResult, JsonRpcId, JsonRpcLineTransport, JsonRpcResponse, SessionPromptParams,
+    SessionPromptResult,
 };
 use serde_json::{Value, json};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -34,7 +33,6 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::native::lifecycle::ensure_reclaimed;
-use crate::native::pure::dsh;
 
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
@@ -136,10 +134,10 @@ fn client_timeouts(timeouts: Timeouts) -> ClientTimeouts {
     }
 }
 
-/// Explicit admission and request deadline budgets.
+/// Explicit request deadline budgets.
 #[derive(Debug, Clone, Copy)]
 pub struct DshTimeouts {
-    /// Launch-relative carrier admission budget.
+    /// Retained for API compatibility; no longer gates turns.
     pub admission: Duration,
     /// Bound for one SDK request and the terminal event wait.
     pub request: Duration,
@@ -147,14 +145,12 @@ pub struct DshTimeouts {
 
 #[derive(Debug, Clone, Copy)]
 struct Timeouts {
-    admission: Duration,
     request: Duration,
 }
 
 impl Default for Timeouts {
     fn default() -> Self {
         Self {
-            admission: dsh::ADMISSION_BOUND,
             request: REQUEST_BUDGET,
         }
     }
@@ -271,6 +267,25 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+fn create_run_dir() -> Result<PathBuf, Refused> {
+    use std::os::unix::fs::DirBuilderExt;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    for _ in 0..100 {
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("dsh-attempt-{}-{nonce}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    Err(refused(
+        Refusal::InvalidInput,
+        "cannot create DSH attempt directory",
+    ))
+}
+
 fn write_loopback_profile(attempt_dir: &Path, config: &DshModelConfig) -> Result<(), Refused> {
     let profile_dir = attempt_dir.join("profiles/sdk");
     create_private_dir(&profile_dir).map_err(|_| {
@@ -377,7 +392,6 @@ impl DshDriver {
     pub fn with_timeouts(timeouts: DshTimeouts) -> Self {
         Self {
             timeouts: Timeouts {
-                admission: timeouts.admission,
                 request: timeouts.request,
             },
             model_config: ModelConfig::Official,
@@ -670,12 +684,32 @@ fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
     }
 }
 
+struct AttemptDir {
+    path: PathBuf,
+}
+
+impl AttemptDir {
+    fn new() -> Result<Self, Refused> {
+        Ok(Self {
+            path: create_run_dir()?,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for AttemptDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 struct Connected {
     client: Client,
     tree: ProcessTree,
-    attempt_dir: PathBuf,
-    attempt_id: String,
-    launch: Instant,
+    attempt_dir: AttemptDir,
 }
 
 fn initialize_params(cwd: &Path, model_config: &ModelConfig) -> InitializeParams {
@@ -699,57 +733,28 @@ async fn spawn_connected(
     timeouts: ClientTimeouts,
     model_config: &ModelConfig,
 ) -> Result<Connected, Refused> {
-    let attempt_dir = cwd.join(format!(".dsh-attempt-{attempt_id}"));
-    create_private_dir(&attempt_dir)
-        .map_err(|_| refused(Refusal::InvalidInput, "cannot create DSH attempt directory"))?;
-    if let ModelConfig::Loopback(config) = model_config {
-        write_loopback_profile(&attempt_dir, config)?;
+    let attempt_dir = AttemptDir::new()?;
+    if let ModelConfig::Loopback(config) = model_config
+        && let Err(error) = write_loopback_profile(attempt_dir.path(), config)
+    {
+        return Err(error);
     }
-    let launch_ns = monotonic_ns();
-    let launch = Instant::now();
-    let spec = LaunchSpec {
-        program: verified.canonical.clone(),
-        args: vec![OsString::from("--profile"), OsString::from("sdk")],
-        envs: [
-            (
-                "DSH_ATTEMPT_DIR".to_owned(),
-                attempt_dir.to_string_lossy().into_owned(),
-            ),
-            ("DSH_ATTEMPT_ID".to_owned(), attempt_id.to_owned()),
-            ("DSH_LAUNCH_MONO_NS".to_owned(), launch_ns.to_string()),
-            (
-                "DSH_HOME".to_owned(),
-                attempt_dir.to_string_lossy().into_owned(),
-            ),
-            (
-                "PATH".to_owned(),
-                std::env::var_os("PATH")
-                    .unwrap_or_else(|| OsString::from("/usr/bin:/bin"))
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            (
-                "HOME".to_owned(),
-                attempt_dir.to_string_lossy().into_owned(),
-            ),
-            (
-                "TMPDIR".to_owned(),
-                std::env::temp_dir().to_string_lossy().into_owned(),
-            ),
-        ]
-        .into_iter()
-        .collect(),
-        cwd: Some(cwd.to_owned()),
-    };
-    let mut command = Command::new(spec.program);
+    let mut command = Command::new(&verified.canonical);
     command
-        .args(spec.args)
-        .env_clear()
-        .envs(spec.envs)
-        .current_dir(spec.cwd.expect("launch cwd"))
+        .args(["--profile", "sdk"])
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    apply_non_secret_env(&mut command);
+    command
+        .env("DSH_ATTEMPT_DIR", attempt_dir.path().as_os_str())
+        .env("DSH_ATTEMPT_ID", attempt_id);
+    if matches!(model_config, ModelConfig::Loopback(_)) {
+        command
+            .env("DSH_HOME", attempt_dir.path().as_os_str())
+            .env("HOME", attempt_dir.path().as_os_str());
+    }
     let spawned = Supervisor::new()
         .spawn_command(command)
         .await
@@ -763,8 +768,6 @@ async fn spawn_connected(
         client: Client::new(pipes.stdout, pipes.stdin, timeouts),
         tree,
         attempt_dir,
-        attempt_id: attempt_id.to_owned(),
-        launch,
     })
 }
 
@@ -851,7 +854,7 @@ impl Driver for DshDriver {
         validate_transport(&verified.transport)?;
         let cwd = std::env::temp_dir();
         let attempt_id = SessionHandle::mint();
-        let mut connected = spawn_connected(
+        let connected = spawn_connected(
             &verified,
             &cwd,
             attempt_id.as_str(),
@@ -859,10 +862,17 @@ impl Driver for DshDriver {
             &self.model_config,
         )
         .await?;
-        let result = connected.client.initialize(&cwd, &self.model_config).await;
-        let proof = reclaim_tree(connected.tree, ReclaimReason::Shutdown).await;
-        drop(connected.client);
-        ensure_reclaimed(&proof)?;
+        let Connected {
+            mut client,
+            tree,
+            attempt_dir,
+        } = connected;
+        let result = client.initialize(&cwd, &self.model_config).await;
+        let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+        drop(client);
+        let reclaim = ensure_reclaimed(&proof);
+        drop(attempt_dir);
+        reclaim?;
         result?;
         Ok(ProbeReport {
             runtime: runtime.clone(),
@@ -923,16 +933,18 @@ impl DshDriver {
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
+        let Connected {
+            client,
+            tree,
+            attempt_dir,
+        } = connected;
         Ok(DshSession {
-            client: AsyncMutex::new(connected.client),
+            client: AsyncMutex::new(client),
             model_config: self.model_config.clone(),
-            tree: AsyncMutex::new(Some(connected.tree)),
-            attempt_dir: connected.attempt_dir,
-            attempt_id: connected.attempt_id,
+            tree: AsyncMutex::new(Some(tree)),
+            attempt_dir: std::sync::Mutex::new(Some(attempt_dir)),
             cwd,
             initialized: AtomicBool::new(false),
-            launch: connected.launch,
-            admission: self.timeouts.admission,
             handle,
             capabilities: declared_capabilities(),
             closed: AtomicBool::new(false),
@@ -1142,12 +1154,9 @@ pub struct DshSession {
     client: AsyncMutex<Client>,
     model_config: ModelConfig,
     tree: AsyncMutex<Option<ProcessTree>>,
-    attempt_dir: PathBuf,
-    attempt_id: String,
+    attempt_dir: std::sync::Mutex<Option<AttemptDir>>,
     cwd: PathBuf,
     initialized: AtomicBool,
-    launch: Instant,
-    admission: Duration,
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
@@ -1166,6 +1175,12 @@ impl DshSession {
         self.close_proof.lock().await.clone()
     }
 
+    fn clear_attempt_dir(&self) {
+        if let Ok(mut guard) = self.attempt_dir.lock() {
+            *guard = None;
+        }
+    }
+
     async fn run_turn_locked(
         &self,
         client: &mut Client,
@@ -1180,66 +1195,12 @@ impl DshSession {
             biased;
             _ = cancelled.changed() => Err(refused(Refusal::Cancelled, "DSH turn cancelled")),
             result = async {
-                self.admission_wait().await?;
                 if !self.initialized.load(Ordering::Acquire) {
                     client.initialize(&self.cwd, &self.model_config).await?;
                     self.initialized.store(true, Ordering::Release);
                 }
-                if dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.admission)?.is_none() {
-                    return Err(refused(Refusal::CapabilityUnproven, "carrier proofs disappeared before prompt"));
-                }
                 run_turn(client, prompt, sink).await
             } => result,
-        }
-    }
-
-    async fn admission_wait(&self) -> Result<(), Refused> {
-        let mut closed = self.closed_rx.clone();
-        if *closed.borrow_and_update() {
-            return Err(refused(Refusal::Cancelled, "carrier admission cancelled"));
-        }
-        let deadline = self.launch + self.admission;
-        if Instant::now() >= deadline {
-            return match dsh::poll_with_bound(
-                &self.attempt_dir,
-                &self.attempt_id,
-                self.launch,
-                self.admission,
-            )? {
-                Some(_) => Ok(()),
-                None => Err(refused(
-                    Refusal::Timeout,
-                    "carrier admission deadline elapsed",
-                )),
-            };
-        }
-        let admission = tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), async {
-            loop {
-                if dsh::poll_with_bound(&self.attempt_dir, &self.attempt_id, self.launch, self.admission)?.is_some() {
-                    return Ok(());
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(dsh::POLL_INTERVAL) => {}
-                    _ = closed.changed() => return Err(refused(Refusal::Cancelled, "carrier admission cancelled")),
-                }
-            }
-        })
-        .await;
-        match admission {
-            Ok(result) => result,
-            Err(_) => match dsh::poll_with_bound(
-                &self.attempt_dir,
-                &self.attempt_id,
-                self.launch,
-                self.admission,
-            ) {
-                Ok(Some(_)) => Ok(()),
-                Ok(None) => Err(refused(
-                    Refusal::Timeout,
-                    "carrier admission deadline elapsed",
-                )),
-                Err(error) => Err(error),
-            },
         }
     }
 }
@@ -1299,7 +1260,9 @@ impl Session for DshSession {
             if let Some(tree) = self.tree.lock().await.take() {
                 let proof = reclaim_tree(tree, reason).await;
                 *self.close_proof.lock().await = Some(proof.clone());
-                if let Err(error) = ensure_reclaimed(&proof) {
+                let reclaim = ensure_reclaimed(&proof);
+                self.clear_attempt_dir();
+                if let Err(error) = reclaim {
                     turn_result = Err(error);
                 }
             }
@@ -1375,7 +1338,9 @@ impl Session for DshSession {
         };
         let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
         *self.close_proof.lock().await = Some(proof.clone());
-        ensure_reclaimed(&proof)?;
+        let reclaim = ensure_reclaimed(&proof);
+        self.clear_attempt_dir();
+        reclaim?;
         Ok(proof)
     }
 }
@@ -1591,12 +1556,9 @@ mod tests {
             client: AsyncMutex::new(client),
             model_config: ModelConfig::Official,
             tree: AsyncMutex::new(None),
-            attempt_dir: PathBuf::new(),
-            attempt_id: String::new(),
+            attempt_dir: std::sync::Mutex::new(None),
             cwd: PathBuf::new(),
             initialized: AtomicBool::new(false),
-            launch: Instant::now(),
-            admission: Duration::from_secs(1),
             handle: SessionHandle::mint(),
             capabilities: Capabilities::default(),
             closed: AtomicBool::new(false),

@@ -86,6 +86,20 @@ fn main() {
                 append_line(&cwd.join("fixture-prompts.log"), &line);
                 match scenario.as_str() {
                     "positive" => positive_turn(&mut out),
+                    "stderr-flood" => {
+                        let stderr = io::stderr();
+                        let mut err = stderr.lock();
+                        let block = vec![b'x'; 4096];
+                        let mut written = 0_usize;
+                        for _ in 0..48 {
+                            if err.write_all(&block).is_ok() {
+                                written += block.len();
+                            }
+                        }
+                        let _ = err.flush();
+                        let _ = fs::write(cwd.join("fixture-stderr-bytes"), written.to_string());
+                        positive_turn(&mut out);
+                    }
                     "cancel" | "cancel-held" if !cancel_interrupted => {
                         send_line(&mut out, &assistant_text("partial"));
                         wait_for_interrupt(&mut lines, &mut out, &cwd);

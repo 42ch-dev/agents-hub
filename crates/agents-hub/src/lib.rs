@@ -25,6 +25,7 @@
 mod acp_agent;
 mod adaptation;
 mod capability;
+pub mod catalog;
 mod contracts;
 pub mod discovery;
 mod handles;
@@ -62,6 +63,8 @@ mod native;
 
 #[cfg(feature = "acp")]
 pub use acp::{AcpDriver, AcpSession};
+#[cfg(feature = "omp-rpc")]
+pub use native::drivers::omp_rpc::RpcWriteObservation;
 #[cfg(feature = "dsh")]
 #[doc(hidden)]
 pub use native::dsh_monotonic_ns;

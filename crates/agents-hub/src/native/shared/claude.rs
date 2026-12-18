@@ -6,13 +6,14 @@
 //! interrupt cancellation.
 
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, Supervisor, TreeExit, TreeGuard,
+    ReclaimRequest, Supervisor, TreeExit, TreeGuard, apply_non_secret_env,
 };
 use crate::{
     Attestation, Capabilities, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
@@ -77,8 +78,11 @@ async fn spawn_connected(verified: &VerifiedRuntime, cwd: &Path) -> Result<Conne
         .command(verified.canonical.clone())
         .working_directory(cwd);
     let mut command = builder.build_command().map_err(sdk_error)?;
-    // Keep the child isolated from the caller's credentials and environment.
-    command.env_clear();
+    // Keep the child isolated from the caller's credentials while retaining
+    // only the non-secret allowlist; stderr is discarded because the SDK
+    // stores a piped stderr without ever draining it.
+    apply_non_secret_env(&mut command);
+    command.stderr(Stdio::null());
 
     let spawned = Supervisor::new()
         .spawn_command(command)

@@ -1380,6 +1380,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("OmpRpcDriver", "feature-gated omp RPC driver"),
     ("OmpRpcSession", "feature-gated omp RPC session"),
     ("OmpRpcTimeouts", "feature-gated omp RPC timeouts"),
+    (
+        "RpcWriteObservation",
+        "feature-gated omp RPC write observation counters",
+    ),
     ("PiRpcDriver", "feature-gated pi RPC driver"),
     ("PiRpcSession", "feature-gated pi RPC session"),
     ("PiRpcTimeouts", "feature-gated pi RPC timeouts"),
@@ -1939,6 +1943,8 @@ fn rust_projection_sources_are_anchored() {
     let _ = |source: agents_hub::CatalogSource| match source {
         agents_hub::CatalogSource::CodexModelList
         | agents_hub::CatalogSource::OmpRpcAvailableModels
+        | agents_hub::CatalogSource::KimiProviderList
+        | agents_hub::CatalogSource::OpencodeModels
         | agents_hub::CatalogSource::DshDriverProfile
         | agents_hub::CatalogSource::Fixture => {}
     };

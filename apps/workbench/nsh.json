@@ -3,6 +3,7 @@
   "id": "dev.42ch.agents-hub.workbench",
   "version": "1.0.0",
   "build": 1,
+  "locales": ["en", "zh-CN"],
   "capabilities": {
     "fs": {
       "write": ["${dataDir}"]

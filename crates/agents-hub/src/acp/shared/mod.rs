@@ -16,9 +16,10 @@ use crate::supervise::{
     StdioMode, Supervisor, TreeStdio,
 };
 use crate::{
-    Attestation, Capabilities, Driver, DriverId, FrameSink, PermissionMode, ProbeReport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason,
-    Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Attestation, Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelCatalog,
+    PermissionMode, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    readonly_reason,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -35,12 +36,15 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::acp::agentic::permission_response;
-use crate::acp_agent::{BASE_ENV_ALLOWLIST, ClientInfo};
+use crate::acp_agent::ClientInfo;
+use crate::supervise::env::{acp_spawn_env_key_allowed, credential_shaped_env_key, non_secret_env};
 
-const STARTUP_BUDGET: Duration = Duration::from_secs(2);
+const STARTUP_BUDGET: Duration = Duration::from_secs(10);
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const SESSION_BUDGET: Duration = Duration::from_secs(5);
-const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(30);
+const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
+const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct Deadlines {
@@ -160,6 +164,7 @@ struct HandshakeTrace {
     started: Instant,
     stage: AtomicU8,
     first_byte: AtomicBool,
+    first_byte_watch: watch::Sender<bool>,
     startup_timed_out: AtomicBool,
     first_byte_ms: AtomicU64,
     initialize_ms: AtomicU64,
@@ -172,6 +177,7 @@ impl HandshakeTrace {
             started,
             stage: AtomicU8::new(HandshakeStage::Startup.code()),
             first_byte: AtomicBool::new(false),
+            first_byte_watch: watch::channel(false).0,
             startup_timed_out: AtomicBool::new(false),
             first_byte_ms: AtomicU64::new(UNSET_MS),
             initialize_ms: AtomicU64::new(UNSET_MS),
@@ -193,6 +199,7 @@ impl HandshakeTrace {
         {
             self.set_stage(HandshakeStage::Initialize);
         }
+        self.first_byte_watch.send_replace(true);
     }
 
     fn mark_stage(&self, stage: HandshakeStage) {
@@ -265,6 +272,7 @@ struct FirstByteReader {
     inner: ChildStdout,
     trace: Arc<HandshakeTrace>,
     startup: Option<Pin<Box<tokio::time::Sleep>>>,
+    line_bytes: usize,
 }
 
 impl FirstByteReader {
@@ -273,6 +281,7 @@ impl FirstByteReader {
             inner,
             trace,
             startup: Some(Box::pin(tokio::time::sleep_until(startup.into()))),
+            line_bytes: 0,
         }
     }
 }
@@ -283,6 +292,12 @@ impl AsyncRead for FirstByteReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
+        if self.line_bytes > MAX_ACP_LINE_BYTES {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ACP stdout line exceeded bound",
+            )));
+        }
         if let Some(startup) = self.startup.as_mut()
             && startup.as_mut().poll(cx).is_ready()
         {
@@ -303,9 +318,44 @@ impl AsyncRead for FirstByteReader {
         {
             self.trace.mark_first_byte();
             self.startup = None;
+            for &byte in &buf.filled()[before..] {
+                if byte == b'\n' {
+                    self.line_bytes = 0;
+                } else {
+                    self.line_bytes += 1;
+                    if self.line_bytes > MAX_ACP_LINE_BYTES {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "ACP stdout line exceeded bound",
+                        )));
+                    }
+                }
+            }
         }
         poll
     }
+}
+
+/// Bounds the initialize request budget from the first byte, so a silent peer is
+/// classified by the startup first-byte bound rather than preempting it.
+async fn await_initialize_response<T>(
+    trace: &HandshakeTrace,
+    budget: impl FnOnce() -> Duration,
+    response: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(response);
+    if !trace.first_byte.load(Ordering::SeqCst) {
+        let mut seen = trace.first_byte_watch.subscribe();
+        let early = tokio::select! {
+            biased;
+            result = &mut response => Some(result),
+            _ = seen.wait_for(|seen| *seen) => None,
+        };
+        if let Some(result) = early {
+            return Some(result);
+        }
+    }
+    tokio::time::timeout(budget(), &mut response).await.ok()
 }
 
 async fn wait_handshake<T>(
@@ -364,7 +414,15 @@ fn map_acp_error(error: AcpError) -> Refused {
     }
 }
 
-fn observed_from_agent(_capabilities: &AgentCapabilities) -> Capabilities {
+fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
+    // v1 advertises load_session, prompt, MCP and session capabilities; none can
+    // widen what this driver implements, and v1 has no session capability gate.
+    let _ = (
+        capabilities.load_session,
+        &capabilities.prompt_capabilities,
+        &capabilities.mcp_capabilities,
+        &capabilities.session_capabilities,
+    );
     Capabilities {
         streaming: true,
         cancel: true,
@@ -481,15 +539,27 @@ async fn spawn_acp(
     let program = verified.canonical.clone();
     let client_info = verified.client_info.clone();
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let env: Vec<(String, OsString)> = std::env::vars_os()
-        .filter(|(key, _)| {
-            key.to_str().is_some_and(|key| {
-                BASE_ENV_ALLOWLIST.contains(&key)
-                    || verified.env_keys.iter().any(|name| name == key)
-            })
-        })
-        .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
-        .collect();
+    let mut env = non_secret_env();
+    for key in &verified.env_keys {
+        if credential_shaped_env_key(key) {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "ACP runtime env_keys must not name credential-shaped variables",
+            ));
+        }
+        if !acp_spawn_env_key_allowed(key) {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "ACP runtime env_keys must name only explicitly approved non-secret extension variables",
+            ));
+        }
+        if env.iter().any(|(name, _)| name == key) {
+            continue;
+        }
+        if let Some(value) = std::env::var_os(key) {
+            env.push((key.clone(), value));
+        }
+    }
     let spec = SpawnSpec {
         program: &program,
         args: &os_args,
@@ -594,20 +664,21 @@ impl AcpDriver {
         let join = tokio::spawn(async move {
             let result = builder
                 .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
-                    let init = match tokio::time::timeout(
-                        deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+                    let init = match await_initialize_response(
+                        &task_trace,
+                        || deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
                         connection
                             .send_request(initialize_request(client_info.as_ref()))
                             .block_task(),
                     )
                     .await
                     {
-                        Ok(Ok(response)) => response,
-                        Ok(Err(error)) => {
+                        Some(Ok(response)) => response,
+                        Some(Err(error)) => {
                             let _ = ready_tx.send(Err(task_trace.classify_error(error)));
                             return Ok(());
                         }
-                        Err(_) => {
+                        None => {
                             let _ =
                                 ready_tx.send(Err(task_trace.timeout(HandshakeStage::Initialize)));
                             return Ok(());
@@ -740,23 +811,24 @@ impl Driver for AcpDriver {
         let join = tokio::spawn(async move {
             let result = builder
                 .connect_with(transport, |connection: ConnectionTo<Agent>| async move {
-                    let outcome = match tokio::time::timeout(
-                        deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
+                    let outcome = match await_initialize_response(
+                        &task_trace,
+                        || deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
                         connection
                             .send_request(initialize_request(client_info.as_ref()))
                             .block_task(),
                     )
                     .await
                     {
-                        Ok(Ok(init)) => {
+                        Some(Ok(init)) => {
                             task_trace.mark_stage(HandshakeStage::Initialize);
                             Ok((
                                 deadlines.handshake_latency(),
                                 declared.narrow(observed_from_agent(&init.agent_capabilities)),
                             ))
                         }
-                        Ok(Err(error)) => Err(task_trace.classify_error(error)),
-                        Err(_) => Err(task_trace.timeout(HandshakeStage::Initialize)),
+                        Some(Err(error)) => Err(task_trace.classify_error(error)),
+                        None => Err(task_trace.timeout(HandshakeStage::Initialize)),
                     };
                     let _ = ready_tx.send(outcome);
                     Ok(())
@@ -809,6 +881,40 @@ impl Driver for AcpDriver {
         })
     }
 
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        if !matches!(&verified.transport, Transport::Acp { .. }) {
+            return Err(refused(
+                Refusal::Unsupported,
+                "runtime transport is not ACP",
+            ));
+        }
+        match verified.entry_id.as_str() {
+            "kimi" => {
+                let providers = crate::catalog::cli::list_kimi(&verified).await?;
+                Ok(ModelCatalog::readonly(
+                    CatalogSource::KimiProviderList,
+                    providers,
+                    readonly_reason::RUNTIME_MANAGED_DESTINATION,
+                ))
+            }
+            "opencode" => {
+                let providers = crate::catalog::cli::list_opencode(&verified).await?;
+                Ok(ModelCatalog::readonly(
+                    CatalogSource::OpencodeModels,
+                    providers,
+                    readonly_reason::RUNTIME_MANAGED_DESTINATION,
+                ))
+            }
+            _ => Err(Refusal::Unsupported.into()),
+        }
+    }
+
     async fn open(
         &self,
         runtime: &RuntimeHandle,
@@ -836,6 +942,15 @@ pub struct AcpSession {
     close_proof: Mutex<Option<ReclaimProof>>,
 }
 
+fn ensure_reclaimed(proof: &ReclaimProof) -> Result<(), Refused> {
+    use crate::supervise::{Cleanup, TreeExit};
+    match (&proof.tree_exit, &proof.cleanup) {
+        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
+        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
+        _ => Err(Refusal::ReclaimUnverified.into()),
+    }
+}
+
 impl AcpSession {
     /// Returns the runtime handle this session was opened on.
     #[must_use]
@@ -846,7 +961,9 @@ impl AcpSession {
     /// Reclaims the process tree and returns the supervisor's proof.
     pub async fn reclaim(&self, request: ReclaimRequest) -> Result<ReclaimProof, Refused> {
         if let Some(proof) = self.close_proof.lock().expect("close proof lock").as_ref() {
-            return Ok(proof.clone());
+            let proof = proof.clone();
+            ensure_reclaimed(&proof)?;
+            return Ok(proof);
         }
         let tree = self.process.lock().expect("process lock").take();
         let proof = match tree {
@@ -857,7 +974,7 @@ impl AcpSession {
         if let Some(handle) = self.connection_task.lock().expect("task lock").take() {
             handle.abort();
         }
-
+        ensure_reclaimed(&proof)?;
         Ok(proof)
     }
 }
@@ -949,8 +1066,12 @@ impl Session for AcpSession {
             .send_notification_to(Agent, CancelNotification::new(self.session_id.clone()))
             .map_err(map_acp_error)?;
         let mut active = self.shared.active.subscribe();
-        if *active.borrow() {
-            let _ = active.wait_for(|active| !*active).await;
+        if *active.borrow()
+            && tokio::time::timeout(CANCEL_WAIT_BUDGET, active.wait_for(|active| !*active))
+                .await
+                .is_err()
+        {
+            return Err(Refusal::Timeout.into());
         }
         Ok(())
     }
@@ -984,6 +1105,71 @@ mod tests {
         assert_eq!(sent.name, "custom-client");
         assert_eq!(sent.version, "2.5.1");
         assert!(sent.title.is_none());
+    }
+
+    #[test]
+    fn observed_capabilities_use_v1_fields_and_never_exceed_driver() {
+        use agent_client_protocol::v1::schema::{McpCapabilities, PromptCapabilities};
+        let declared = declared_capabilities();
+        let empty = observed_from_agent(&AgentCapabilities::new());
+        assert_eq!(empty, declared);
+        assert!(empty.streaming && empty.cancel && empty.permission_policy);
+        assert!(!empty.zero_tool_seal && !empty.destination_attestation);
+        assert!(!empty.mcp_injection && !empty.resume);
+        let advertised = AgentCapabilities::new()
+            .load_session(true)
+            .prompt_capabilities(
+                PromptCapabilities::new()
+                    .image(true)
+                    .audio(true)
+                    .embedded_context(true),
+            )
+            .mcp_capabilities(McpCapabilities::new().http(true).sse(true));
+        let observed = observed_from_agent(&advertised);
+        assert_eq!(observed, declared);
+        assert_eq!(declared.narrow(observed), declared);
+    }
+
+    #[test]
+    fn reclaim_verdict_rejects_unclean_proofs() {
+        let clean = ReclaimProof {
+            pgid: Some(42),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::Exited,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        };
+        assert!(ensure_reclaimed(&clean).is_ok());
+        let alive = ReclaimProof {
+            tree_exit: TreeExit::Alive { survivors: vec![] },
+            ..clean.clone()
+        };
+        assert_eq!(
+            ensure_reclaimed(&alive).expect_err("alive").code,
+            Refusal::DescendantsAlive
+        );
+        let unverified = ReclaimProof {
+            tree_exit: TreeExit::Unverified,
+            cleanup: Cleanup::Failed {
+                detail: "cleanup failed".to_owned(),
+            },
+            ..clean.clone()
+        };
+        assert_eq!(
+            ensure_reclaimed(&unverified).expect_err("unverified").code,
+            Refusal::ReclaimUnverified
+        );
+        let skipped = ReclaimProof {
+            cleanup: Cleanup::Skipped,
+            ..clean
+        };
+        assert_eq!(
+            ensure_reclaimed(&skipped).expect_err("skipped").code,
+            Refusal::ReclaimUnverified
+        );
     }
 
     #[test]

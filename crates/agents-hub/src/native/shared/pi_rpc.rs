@@ -7,11 +7,12 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use crate::supervise::env::non_secret_env;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
@@ -45,7 +46,6 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     poll: Duration::from_millis(10),
 };
 const MAX_LINE_BYTES: usize = 1024 * 1024;
-const ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "LANG", "LC_ALL"];
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
@@ -176,8 +176,8 @@ impl Driver for PiRpcDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
-        let probe_dir = create_private_dir(&std::env::temp_dir(), "pi-rpc-probe")?;
-        let (stdin, process) = spawn_process(&verified, &probe_dir, probe_dir.clone()).await?;
+        let cwd = std::env::temp_dir();
+        let (stdin, process) = spawn_process(&verified, &cwd).await?;
         let session = PiRpcSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
@@ -247,8 +247,7 @@ impl Driver for PiRpcDriver {
                 "pi RPC working directory is not a directory",
             ));
         }
-        let run_dir = create_private_dir(&cwd, "pi-rpc-home")?;
-        let (stdin, process) = spawn_process(&verified, &cwd, run_dir).await?;
+        let (stdin, process) = spawn_process(&verified, &cwd).await?;
         let session = PiRpcSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
@@ -294,10 +293,15 @@ enum FrameEvent {
 }
 
 struct Process {
-    run_dir: Option<PathBuf>,
     tree: Option<ProcessTree>,
     frames: mpsc::Receiver<FrameEvent>,
     reader: JoinHandle<()>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
 }
 
 async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, ()> {
@@ -370,37 +374,12 @@ async fn read_frames(stdout: ChildStdout, sender: mpsc::Sender<FrameEvent>) {
     }
 }
 
-fn create_private_dir(base: &Path, prefix: &str) -> Result<PathBuf, Refused> {
-    use std::os::unix::fs::DirBuilderExt;
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    for _ in 0..100 {
-        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!(".{prefix}-{}-{nonce}", std::process::id()));
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => break,
-        }
-    }
-    Err(refused(
-        Refusal::SpawnFailed,
-        "pi RPC private directory cannot be created",
-    ))
-}
-
 async fn spawn_process(
     verified: &VerifiedRuntime,
     cwd: &Path,
-    run_dir: PathBuf,
 ) -> Result<(ChildStdin, Process), Refused> {
     let args: Vec<OsString> = RPC_ARGS.iter().map(OsString::from).collect();
-    let mut env: Vec<(String, OsString)> = Vec::new();
-    for name in ENV_ALLOWLIST {
-        if let Some(value) = std::env::var_os(name) {
-            env.push(((*name).to_owned(), value));
-        }
-    }
-    env.push(("HOME".to_owned(), run_dir.as_os_str().to_owned()));
+    let env = non_secret_env();
     let spawned = match Supervisor::new()
         .spawn(SpawnSpec {
             program: verified.canonical.as_path(),
@@ -415,7 +394,6 @@ async fn spawn_process(
     {
         Ok(spawned) => spawned,
         Err(error) => {
-            let _ = fs::remove_dir_all(&run_dir);
             return Err(Refused {
                 code: Refusal::SpawnFailed,
                 message: "pi RPC process failed to start".to_owned(),
@@ -429,7 +407,6 @@ async fn spawn_process(
     Ok((
         stdio.stdin,
         Process {
-            run_dir: Some(run_dir),
             tree: Some(tree),
             frames,
             reader,
@@ -537,14 +514,14 @@ async fn send_prompt(
     id: &str,
     message: &str,
     sink: &dyn FrameSink,
-    budget: Duration,
+    timeouts: Timeouts,
 ) -> Result<TurnOutcome, Refused> {
     let mut fields = Map::new();
     fields.insert("id".to_owned(), Value::String(id.to_owned()));
     fields.insert("type".to_owned(), Value::String("prompt".to_owned()));
     fields.insert("message".to_owned(), Value::String(message.to_owned()));
-    write_command(stdin, &Value::Object(fields), COMMAND_BUDGET).await?;
-    let deadline = Instant::now() + budget;
+    write_command(stdin, &Value::Object(fields), timeouts.command).await?;
+    let deadline = Instant::now() + timeouts.result;
     let mut accepted = false;
     loop {
         let frame = next_frame(&mut process.frames, deadline).await?;
@@ -673,7 +650,7 @@ async fn reclaim_process(
     abort: AbortObservation,
 ) -> ReclaimProof {
     process.reader.abort();
-    let proof = match process.tree.take() {
+    match process.tree.take() {
         Some(tree) => {
             tree.reclaim(ReclaimRequest {
                 reason,
@@ -683,11 +660,7 @@ async fn reclaim_process(
             .await
         }
         None => missing_proof(reason, abort),
-    };
-    if let Some(run_dir) = process.run_dir.take() {
-        let _ = fs::remove_dir_all(run_dir);
     }
-    proof
 }
 
 fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
@@ -836,7 +809,7 @@ impl PiRpcSession {
             &id,
             &prompt,
             sink,
-            self.timeouts.result,
+            self.timeouts,
         )
         .await
     }
