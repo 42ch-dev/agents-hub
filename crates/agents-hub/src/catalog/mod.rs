@@ -167,7 +167,19 @@ fn catalog_strict_credential_word(segment: &str) -> bool {
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
         .collect();
-    if matches!(compact.as_str(), "token" | "auth" | "key") {
+    if matches!(
+        compact.as_str(),
+        "token"
+            | "auth"
+            | "key"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "authorization"
+    ) {
         return true;
     }
     lower
@@ -245,7 +257,7 @@ pub fn safe_catalog_model_id(value: &str) -> bool {
 /// Returns whether `authority` is a safe host with optional port.
 #[must_use]
 pub fn safe_catalog_authority(authority: &str) -> bool {
-    if authority.is_empty() {
+    if authority.is_empty() || catalog_strict_long_unbroken_alnum(authority) {
         return false;
     }
     if let Some(rest) = authority.strip_prefix('[') {
@@ -407,7 +419,13 @@ mod tests {
 
     #[test]
     fn catalog_sanitizer_accepts_benign_catalog_values() {
-        for value in ["openai", "provider:scoped", "auth0-model", "sk-chat"] {
+        for value in [
+            "openai",
+            "provider:scoped",
+            "auth0-model",
+            "sk-chat",
+            "gpt-5.4",
+        ] {
             assert!(safe_catalog_name(value), "name should accept: {value}");
         }
         let lowercase40 = "a".repeat(40);
@@ -427,7 +445,12 @@ mod tests {
                 "model id should accept: {value}"
             );
         }
-        for value in ["alpha.example", "127.0.0.1:43117", "[::1]:8080"] {
+        for value in [
+            "alpha.example",
+            "127.0.0.1:43117",
+            "host:8080",
+            "[::1]:8080",
+        ] {
             assert!(
                 safe_catalog_authority(value),
                 "authority should accept: {value}"
@@ -531,12 +554,42 @@ mod tests {
             "file://localhost/x",
             "https://host/\n",
             "https://host:0/v1",
+            "https://host/se-cret",
+            "https://host/pass.word",
+            "https://host/be-arer",
+            "https://host/to-ken",
+            "https://host/?api-version=se-cret",
+            "https://host/?api-version=pass.word",
+            "https://host/?api-version=be-arer",
+            "https://host/?api-version=to-ken",
         ] {
             assert!(
                 !safe_catalog_base_url(value),
                 "base url should reject: {value}"
             );
         }
+        let long_zero_port = format!("{}1", "0".repeat(31));
+        for value in [
+            "se-cret".to_owned(),
+            "pass.word".to_owned(),
+            "be-arer".to_owned(),
+            "to-ken".to_owned(),
+        ] {
+            assert!(!safe_catalog_name(&value), "name should reject: {value}");
+        }
+        for value in [
+            format!("host:{long_zero_port}"),
+            format!("[::1]:{long_zero_port}"),
+            "a".repeat(32),
+        ] {
+            assert!(
+                !safe_catalog_authority(&value),
+                "authority should reject: {value}"
+            );
+        }
+        assert!(!safe_catalog_base_url(&format!(
+            "https://host:{long_zero_port}/v1"
+        )));
     }
 
     #[test]
