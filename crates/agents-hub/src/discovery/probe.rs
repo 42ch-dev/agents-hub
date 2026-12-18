@@ -17,7 +17,7 @@ const MAX_PROBE_STDOUT_BYTES: usize = 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
-    static FORCE_OBSERVATION_FAILURE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+    static FORCE_OBSERVATION_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A shell dialect with a supported batch-probe script.
@@ -226,13 +226,13 @@ async fn run_batch(
             });
         }
     };
-    let (mut process, mut pipes) = tree.into_parts();
+    let (mut process, pipes) = tree.into_parts();
     drop(pipes.stdin);
     let mut output = Vec::new();
     let read = {
-        let mut limited = (&mut pipes.stdout).take((MAX_PROBE_STDOUT_BYTES + 1) as u64);
-        let mut output = &mut output;
-        async move { limited.read_to_end(&mut output).await }
+        let mut limited = pipes.stdout.take((MAX_PROBE_STDOUT_BYTES + 1) as u64);
+        let output = &mut output;
+        async move { limited.read_to_end(output).await }
     };
     let read_result = tokio::time::timeout_at(deadline.into(), read).await;
     if read_result.is_err() {
