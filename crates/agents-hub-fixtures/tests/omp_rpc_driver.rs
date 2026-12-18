@@ -57,7 +57,6 @@ const ENV_ALLOWLIST: &[&str] = &[
 ];
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
-static RUN_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_env() -> MutexGuard<'static, ()> {
     ENV_LOCK
@@ -65,26 +64,32 @@ fn lock_env() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-struct HostEnv {
+struct HostEnv<'a> {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _env_lock: &'a MutexGuard<'static, ()>,
 }
 
-impl HostEnv {
-    fn set(vars: &[(&'static str, &str)]) -> Self {
+impl<'a> HostEnv<'a> {
+    fn set(env_lock: &'a MutexGuard<'static, ()>, vars: &[(&'static str, &str)]) -> Self {
         let mut saved = Vec::with_capacity(vars.len());
         for &(name, value) in vars {
             saved.push((name, std::env::var_os(name)));
+            // SAFETY: the ENV_LOCK guard is borrowed for the whole HostEnv lifetime.
             unsafe {
                 std::env::set_var(name, value);
             }
         }
-        Self { saved }
+        Self {
+            saved,
+            _env_lock: env_lock,
+        }
     }
 }
 
-impl Drop for HostEnv {
+impl Drop for HostEnv<'_> {
     fn drop(&mut self) {
         for (name, value) in self.saved.drain(..) {
+            // SAFETY: the ENV_LOCK guard in _env_lock stays held until after this drop.
             unsafe {
                 match value {
                     Some(value) => std::env::set_var(name, value),
@@ -109,13 +114,13 @@ struct Fixture {
     run_root: PathBuf,
     home: PathBuf,
     run_counter: Mutex<u32>,
-    _run_lock: MutexGuard<'static, ()>,
+    _env_lock: MutexGuard<'static, ()>,
     saved_tmpdir: Option<std::ffi::OsString>,
 }
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // SAFETY: RUN_LOCK is still held until the guard field drops after this body.
+        // SAFETY: the ENV_LOCK guard in _env_lock is still held until after this body.
         unsafe {
             match &self.saved_tmpdir {
                 Some(value) => std::env::set_var("TMPDIR", value),
@@ -145,14 +150,12 @@ impl Fixture {
     }
 
     fn build(binary: Option<&str>) -> Self {
-        let run_lock = RUN_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let env_lock = lock_env();
         let root = tempfile::tempdir().expect("temporary fixture");
         let run_root = root.path().join("tmp");
         fs::create_dir_all(&run_root).expect("run root");
         let saved_tmpdir = std::env::var_os("TMPDIR");
-        // SAFETY: RUN_LOCK serializes fixture tests and their temp_dir readers.
+        // SAFETY: ENV_LOCK serializes fixture builds, TMPDIR changes, and env reads/spawns.
         unsafe {
             std::env::set_var("TMPDIR", &run_root);
         }
@@ -189,9 +192,13 @@ impl Fixture {
             run_root,
             home,
             run_counter: Mutex::new(0),
-            _run_lock: run_lock,
+            _env_lock: env_lock,
             saved_tmpdir,
         }
+    }
+
+    fn env_guard(&self) -> &MutexGuard<'static, ()> {
+        &self._env_lock
     }
 
     fn env(&self) -> ProbeEnv {
@@ -1279,7 +1286,7 @@ async fn attest_after_positive_turn_reads_prelude_without_writing_a_prompt() {
 
 #[tokio::test]
 async fn fixture_environment_excludes_credentials_and_overlay_contains_only_consent() {
-    let _lock = lock_env();
+    let fixture = Fixture::new();
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
@@ -1293,8 +1300,7 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
         ("no_proxy", "http://127.0.0.1:9"),
         ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
     ]);
-    let _host_env = HostEnv::set(&vars);
-    let fixture = Fixture::new();
+    let _host_env = HostEnv::set(fixture.env_guard(), &vars);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
@@ -1371,7 +1377,7 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
 
 #[tokio::test]
 async fn authenticated_proxy_values_are_refused_for_spawn_path() {
-    let _lock = lock_env();
+    let fixture = Fixture::new();
     let mut vars = vec![
         (
             "HTTP_PROXY",
@@ -1401,8 +1407,7 @@ async fn authenticated_proxy_values_are_refused_for_spawn_path() {
         ("no_proxy", "//user:sentinel-proxy-pass@proxy.example:8080"),
     ];
     vars.push(("OMP_AGENT_DIR", "/tmp/agents-hub-ambient-omp-agent"));
-    let _host_env = HostEnv::set(&vars);
-    let fixture = Fixture::new();
+    let _host_env = HostEnv::set(fixture.env_guard(), &vars);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
