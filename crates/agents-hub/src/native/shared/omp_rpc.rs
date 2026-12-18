@@ -464,7 +464,7 @@ async fn read_catalog(
     let cancel_requested = AtomicBool::new(false);
     let cancel_notify = Notify::new();
     let observation = RpcWriteObservation::default();
-    let result = async {
+    let result = tokio::time::timeout(timeouts.catalog, async {
         handshake(
             &mut process,
             timeouts,
@@ -487,8 +487,9 @@ async fn read_catalog(
         )
         .await?;
         parse_available_models(&data)
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|_| Err(Refused::from(Refusal::Timeout)));
     match result {
         Ok(providers) => {
             stderr_task.abort();

@@ -1050,6 +1050,50 @@ async fn catalog_reports_bounded_content_free_stderr_on_failure() {
 }
 
 #[tokio::test]
+async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(
+        catalog_home.path().join("fixture-scenario"),
+        "timeout-ready",
+    )
+    .expect("scenario");
+    let started = Instant::now();
+    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(Duration::from_millis(500))
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("stalled handshake must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "returned before the catalog budget: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "stalled handshake waited beyond the catalog budget: {elapsed:?}"
+    );
+    let pid: u32 = fs::read_to_string(catalog_home.path().join("fixture-pids"))
+        .expect("fixture pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    for _ in 0..200 {
+        if group_members(pid).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        group_members(pid).is_empty(),
+        "stalled catalog process {pid} survived reclaim"
+    );
+}
+
+#[tokio::test]
 async fn catalog_timeout_uses_configured_catalog_budget() {
     let fixture = Fixture::with_launcher(&catalog_script(r#"{"models":[]}"#, "/bin/sleep 0.5"));
     let registry = RuntimeRegistry::new();
