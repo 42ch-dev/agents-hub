@@ -521,8 +521,8 @@ async fn registered_runtime_is_usable_through_hub_probe_and_open() {
 async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
     use agents_hub::AcpDriver;
 
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = ENV_LOCK.lock().await;
     let fixture = Fixture::new();
     let capture = fixture.cwd.join("child-env.txt");
     let capture_path = capture.to_string_lossy().into_owned();

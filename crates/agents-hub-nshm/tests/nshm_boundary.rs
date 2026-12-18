@@ -7,7 +7,7 @@ fn declarations() -> SetDescription {
 }
 
 #[cfg(all(feature = "fixture", unix))]
-static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static HOME_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(feature = "fixture")]
 const FORBIDDEN_HOST_WORDS: &[&str] = &[
@@ -581,9 +581,7 @@ async fn register_acp_agent_refuses_an_untrusted_program_without_host_details() 
     use agents_hub_nshm::{AcpAgentSpecView, OpenOptions};
     use nsh_core::prelude::Instance;
 
-    let _guard = HOME_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let _guard = HOME_ENV_LOCK.lock().await;
     let root = tempfile::tempdir().expect("temporary directory");
     let home = root.path().join("home");
     let bin = home.join("bin");
@@ -645,9 +643,7 @@ async fn register_acp_agent_fixture_round_trip() {
         fixture.is_file(),
         "AGENTS_HUB_TEST_ACP_FIXTURE must name the built acp-peer-fixture binary"
     );
-    let _guard = HOME_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    let _guard = HOME_ENV_LOCK.lock().await;
     let root = tempfile::tempdir().expect("temporary directory");
     let home = root.path().join("home");
     let bin = home.join("bin");
