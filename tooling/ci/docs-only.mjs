@@ -11,11 +11,11 @@
 import { spawnSync } from 'node:child_process';
 
 // Documentation is Markdown only where Markdown is documentation — the root
-// README files and the .agents/ tree — plus the files that are documentation by
-// exact name. Markdown elsewhere is source or test input (crates/**/fixtures/*.md),
-// so it runs every job.
+// README files, the .agents/ tree and the public docs/ tree — plus the files
+// that are documentation by exact name. Markdown elsewhere is source or test
+// input (crates/**/fixtures/*.md), so it runs every job.
 const DOCUMENTATION_FILES = new Set(['LICENSE', 'NOTICE']);
-const DOCUMENTATION_ROOTS = ['.agents/'];
+const DOCUMENTATION_ROOTS = ['.agents/', 'docs/'];
 // Path lists are small, but a pathological PR must not turn into a spawn error.
 const MAX_OUTPUT = 64 * 1024 * 1024;
 

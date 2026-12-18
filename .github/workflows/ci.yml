@@ -25,15 +25,16 @@ jobs:
 # of its head and its base) are all documentation cannot change the result of
 # `lint`, `tests` or `nshm`: they check Rust sources, manifests, tooling scripts
 # and the consumer fixture, none of which read Markdown.
-# `corpus` does read Markdown — it lints `.agents/specs` and `.agents/adr` — so it
-# runs on every pull request, merge group and main push, pure documentation
-# included: a malformed spec or ADR must fail before merge, not after.
+# `corpus` does read Markdown — it lints `.agents/specs` and `.agents/adr` and
+# checks public docs drift/links — so it runs on every pull request, merge group
+# and main push, pure documentation included: a malformed spec, ADR or drifted
+# public doc table must fail before merge, not after.
 #
 # "Documentation" is the narrow allowlist in tooling/ci/docs-only.mjs — `README*.md`
-# at the root, Markdown under .agents/, exactly the root `LICENSE` and `NOTICE`,
-# and `.gitkeep` under .agents/. Markdown anywhere else (crates/ test fixtures,
-# tooling/, .github/, other root files) is source or test input, and so is any
-# executable, workflow, script or config file below those trees.
+# at the root, Markdown under .agents/ and docs/, exactly the root `LICENSE` and
+# `NOTICE`, and `.gitkeep` under .agents/ and docs/. Markdown anywhere else (crates/
+# test fixtures, tooling/, .github/, other root files) is source or test input, and
+# so is any executable, workflow, script or config file below those trees.
 #
 # The judgement comes from tooling/ci/docs-only-gate.sh running the classifier
 # the BASE commit carries, never the head's copy, and it fails closed: an empty
@@ -114,10 +115,10 @@ jobs:
               while IFS= read -r -d '' path; do
                 count=$((count + 1))
                 case "$path" in
-                  .agents/*.md | LICENSE | NOTICE) ;;
+                  .agents/*.md | docs/*.md | LICENSE | NOTICE) ;;
                   */.gitkeep)
                     case "$path" in
-                      .agents/*) ;;
+                      .agents/* | docs/*) ;;
                       *) docs_only=false ;;
                     esac
                     ;;
@@ -629,7 +630,8 @@ jobs:
 
   # Runs on every pull request, merge group, main push and schedule, pure
   # documentation included: this job lints the Markdown that the `docs-only`
-  # gate would otherwise skip, and the tooling tests the narrow allowlist.
+  # gate would otherwise skip, checks public docs drift/links, and runs the
+  # tooling tests for the narrow allowlist and drift guard.
   corpus:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -648,6 +650,8 @@ jobs:
         run: mstar-harness lint .agents/specs --type specs
       - name: Lint ADR corpus
         run: mstar-harness lint .agents/adr --type adr
+      - name: Check public docs drift and links
+        run: node tooling/ci/docs-drift.mjs
       # The release test renders a real tagged range; it skips without this binary.
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
@@ -656,7 +660,7 @@ jobs:
         env:
           # Without the binary the git-cliff range test would skip; fail instead.
           REQUIRE_GIT_CLIFF: "1"
-        run: node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs
+        run: node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
       - name: Upload supervisor fixture diagnostics

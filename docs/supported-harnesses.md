@@ -54,7 +54,7 @@ handle is not a capability or conformance claim.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `acp` | `acp` | yes | yes | no | no | yes | no | no | yes | no | no | no | no |
 | `claude` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
-| `codex` | `native_sdk` | yes | yes | no | no | yes | no | no | yes | no | no | yes | yes |
+| `codex` | `native_sdk` | yes | yes | no | no | yes | no | no | yes | no | yes | yes | yes |
 | `dsh` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | yes (loopback profile only) | no |
 | `omp-rpc` | `rpc` | yes | yes | yes | yes | no | no | no | no | yes | no | yes | no |
 | `pi-rpc` | `rpc` | yes | yes | no | no | no | no | no | yes | no | no | no | no |

@@ -1,0 +1,304 @@
+// The drift guard is exercised through its CLI against repository fixtures:
+// one clean pass, one failed-closed case per axis (A1-A6), and a live run
+// against the checkout.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, '..', '..');
+const SCRIPT = join(HERE, 'docs-drift.mjs');
+
+const FIXTURE_FILES = [
+  'Cargo.toml',
+  'README.md',
+  'README.zh-CN.md',
+  'LICENSE',
+  'NOTICE',
+  'apps/workbench/README.md',
+  'crates/agents-hub/harnesses.json',
+  'crates/agents-hub/Cargo.toml',
+  'crates/agents-hub/README.md',
+  'crates/agents-hub/src/acp/shared/mod.rs',
+  'crates/agents-hub/src/native/shared/claude.rs',
+  'crates/agents-hub/src/native/shared/codex.rs',
+  'crates/agents-hub/src/native/shared/dsh.rs',
+  'crates/agents-hub/src/native/shared/omp_rpc.rs',
+  'crates/agents-hub/src/native/shared/pi_rpc.rs',
+  'crates/agents-hub-nshm/Cargo.toml',
+  'crates/agents-hub-nshm/README.md',
+  'scripts/real-binary-matrix.json',
+];
+
+function copyFixtureFile(root, relPath) {
+  const source = join(REPO_ROOT, relPath);
+  if (!existsSync(source)) return;
+  const destination = join(root, relPath);
+  mkdirSync(dirname(destination), { recursive: true });
+  copyFileSync(source, destination);
+}
+
+function makeFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'docs-drift-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const relPath of FIXTURE_FILES) copyFixtureFile(root, relPath);
+  cpSync(join(REPO_ROOT, 'docs'), join(root, 'docs'), { recursive: true });
+  const examplesDir = join(REPO_ROOT, 'examples');
+  for (const name of readdirSync(examplesDir)) {
+    copyFixtureFile(root, join('examples', name, 'README.md'));
+  }
+  return root;
+}
+
+function runDrift(root) {
+  return spawnSync(process.execPath, [SCRIPT, '--root', root], { encoding: 'utf8' });
+}
+
+function mutate(root, relPath, transform) {
+  const file = join(root, relPath);
+  const before = readFileSync(file, 'utf8');
+  const after = transform(before);
+  assert.notEqual(after, before, `mutation did not change ${relPath}`);
+  writeFileSync(file, after);
+}
+
+function assertFailsOn(result, axis) {
+  assert.equal(
+    result.status,
+    1,
+    `expected exit 1; stdout=${JSON.stringify(result.stdout)} stderr=${JSON.stringify(result.stderr)}`,
+  );
+  assert.match(result.stdout, new RegExp(`^FAIL ${axis}: `, 'm'));
+}
+
+test('a clean fixture passes with one summary line', (t) => {
+  const root = makeFixture(t);
+  const result = runDrift(root);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^docs-drift: ok \(A1-A6\)\n$/);
+});
+
+test('the repository checkout passes from any working directory', () => {
+  const result = spawnSync(process.execPath, [SCRIPT], {
+    cwd: tmpdir(),
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /^docs-drift: ok /);
+  assert.equal(result.stdout.trim().split('\n').length, 1);
+});
+
+test('usage errors exit 2 without a summary', () => {
+  for (const args of [['--unknown'], ['--root']]) {
+    const result = spawnSync(process.execPath, [SCRIPT, ...args], { encoding: 'utf8' });
+    assert.equal(result.status, 2);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /usage/);
+  }
+});
+
+test('A1 fails when the harness table drifts from harnesses.json', (t) => {
+  const root = makeFixture(t);
+  mutate(root, 'docs/supported-harnesses.md', (text) =>
+    text.replace(
+      '| `codex` | `native_sdk` (`codex`) | `codex` | — | — |',
+      '| `codex` | `native_sdk` (`codex`) | `codex-old` | — | — |',
+    ),
+  );
+  assertFailsOn(runDrift(root), 'A1');
+});
+
+test('A1 fails when the manifest gains an unlisted harness', (t) => {
+  const root = makeFixture(t);
+  mutate(root, 'crates/agents-hub/harnesses.json', (text) => {
+    const manifest = JSON.parse(text);
+    manifest.entries.push({
+      id: 'new-harness',
+      command: 'new-harness',
+      transport: { acp: { args: ['acp'] } },
+    });
+    return `${JSON.stringify(manifest, null, 2)}\n`;
+  });
+  assertFailsOn(runDrift(root), 'A1');
+});
+
+test('A2 fails when a capability-matrix cell drifts', (t) => {
+  const root = makeFixture(t);
+  mutate(root, 'docs/supported-harnesses.md', (text) =>
+    text.replace(
+      '| `claude` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | no | no |',
+      '| `claude` | `native_sdk` | no | yes | no | no | no | no | no | yes | no | no | no | no |',
+    ),
+  );
+  assertFailsOn(runDrift(root), 'A2');
+});
+
+test('A2 fails when a driver declaration drifts from the matrix', (t) => {
+  const root = makeFixture(t);
+  mutate(root, 'crates/agents-hub/src/native/shared/claude.rs', (text) =>
+    text.replace(
+      'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        zero_tool_seal: false,\n        destination_attestation: false,\n        permission_policy: false,',
+      'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        zero_tool_seal: false,\n        destination_attestation: false,\n        permission_policy: true,',
+    ),
+  );
+  assertFailsOn(runDrift(root), 'A2');
+});
+
+test('A3 fails when version, MSRV, features or nsh-core drift', async (t) => {
+  const cases = [
+    {
+      name: 'workspace version',
+      file: 'Cargo.toml',
+      transform: (text) =>
+        text.replace(
+          /(\[workspace\.package\][\s\S]*?version = ")0\.1\.0-alpha\.0(")/,
+          '$19.9.9$2',
+        ),
+    },
+    {
+      name: 'MSRV',
+      file: 'Cargo.toml',
+      transform: (text) => text.replace('rust-version = "1.97"', 'rust-version = "1.98"'),
+    },
+    {
+      name: 'agents-hub features',
+      file: 'crates/agents-hub/Cargo.toml',
+      transform: (text) => text.replace('pi-rpc = []\n', ''),
+    },
+    {
+      name: 'nsh-core version',
+      file: 'crates/agents-hub-nshm/Cargo.toml',
+      transform: (text) => text.replace('nsh-core = "0.10"', 'nsh-core = "0.11"'),
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, file, transform }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, file, transform);
+        assertFailsOn(runDrift(root), 'A3');
+      });
+    }),
+  );
+});
+
+test('A4 fails when matrix entries drift from the manifest', async (t) => {
+  await t.test('missing entry', (subtest) => {
+    const root = makeFixture(subtest);
+    mutate(root, 'scripts/real-binary-matrix.json', (text) => {
+      const matrix = JSON.parse(text);
+      matrix.runtimes = matrix.runtimes.filter((runtime) => runtime.entry !== 'claude');
+      return `${JSON.stringify(matrix, null, 2)}\n`;
+    });
+    assertFailsOn(runDrift(root), 'A4');
+  });
+
+  await t.test('command mismatch', (subtest) => {
+    const root = makeFixture(subtest);
+    mutate(root, 'scripts/real-binary-matrix.json', (text) => {
+      const matrix = JSON.parse(text);
+      const row = matrix.runtimes.find((runtime) => runtime.entry === 'claude');
+      row.command = 'claude-old';
+      return `${JSON.stringify(matrix, null, 2)}\n`;
+    });
+    assertFailsOn(runDrift(root), 'A4');
+  });
+
+  await t.test('duplicate entry', (subtest) => {
+    const root = makeFixture(subtest);
+    mutate(root, 'scripts/real-binary-matrix.json', (text) => {
+      const matrix = JSON.parse(text);
+      matrix.runtimes.push({ ...matrix.runtimes[0] });
+      return `${JSON.stringify(matrix, null, 2)}\n`;
+    });
+    assertFailsOn(runDrift(root), 'A4');
+  });
+});
+
+test('A5 fails on broken, forbidden, escaping or crate-relative links', async (t) => {
+  const cases = [
+    {
+      name: 'broken local link',
+      file: 'README.md',
+      suffix: '\n[missing](docs/missing.md)\n',
+      pattern: /broken local link/,
+    },
+    {
+      name: 'forbidden .agents target',
+      file: 'README.md',
+      suffix: '\n[internal](.agents/specs/thing.md)\n',
+      pattern: /forbidden link target/,
+    },
+    {
+      name: 'escaping link',
+      file: 'README.md',
+      suffix: '\n[outside](../../../outside.md)\n',
+      pattern: /link escapes repository root/,
+    },
+    {
+      name: 'relative crate README link',
+      file: 'crates/agents-hub/README.md',
+      suffix: '\n[quickstart](docs/quickstart-rust.md)\n',
+      pattern: /relative Markdown link not allowed in crate README/,
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, file, suffix, pattern }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, file, (text) => `${text}${suffix}`);
+        const result = runDrift(root);
+        assertFailsOn(result, 'A5');
+        assert.match(result.stdout, pattern);
+      });
+    }),
+  );
+});
+
+test('A6 fails on internal-path or issue-id references in public docs', async (t) => {
+  const cases = [
+    {
+      name: '.agents reference',
+      file: 'docs/quickstart-rust.md',
+      suffix: '\nInternal notes: .agents/specs/thing.md\n',
+    },
+    {
+      name: '.mstar reference',
+      file: 'docs/hosts-and-platforms.md',
+      suffix: '\nPlan: .mstar/plans/example.md\n',
+    },
+    {
+      name: 'issue-shaped id',
+      file: 'README.md',
+      suffix: '\nTracking I-000123.\n',
+    },
+    {
+      name: 'example README issue id',
+      file: 'examples/mind-viewer-pure-reasoning/README.md',
+      suffix: '\nWaiver I-123456.\n',
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, file, suffix }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, file, (text) => `${text}${suffix}`);
+        assertFailsOn(runDrift(root), 'A6');
+      });
+    }),
+  );
+});

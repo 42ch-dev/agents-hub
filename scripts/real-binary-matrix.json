@@ -13,13 +13,13 @@
       "env_allowlist": ["PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "DSH_HOME"]
     },
     {
-      "entry": "pig",
-      "command": "pig",
-      "version": "0.9.5",
+      "entry": "claude",
+      "command": "claude",
+      "version": "2.1.348",
       "tier": "tier1",
       "required": false,
       "platforms": ["x86_64-linux", "aarch64-linux", "x86_64-darwin", "aarch64-darwin"],
-      "nix_package": "github:Pi-in-Go/PiG/v0.9.5",
+      "nix_package": "npm:@anthropic-ai/claude-code@2.1.348",
       "probe_args": ["--version"],
       "env_allowlist": ["PATH", "HOME", "USER", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "SHELL", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "DSH_HOME"]
     },
