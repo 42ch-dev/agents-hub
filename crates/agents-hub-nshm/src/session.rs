@@ -392,6 +392,7 @@ impl Session {
         if let Some(error) = cancel_error.or(stored_cancel_error) {
             return Err(refusal_to_js_error(error));
         }
+        this.dispose();
         Ok(proof)
     }
 }

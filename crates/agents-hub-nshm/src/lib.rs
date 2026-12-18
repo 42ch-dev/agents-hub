@@ -37,13 +37,13 @@ use agents_hub::discovery::{Discovered, ProbeEnv};
 use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
-use agents_hub::{Capabilities, Refusal, Refused, SessionOptions, Transport};
+use agents_hub::{Capabilities, DriverId, Refusal, Refused, SessionOptions, Transport};
 #[cfg(feature = "fixture")]
 use agents_hub::{CatalogSource, Destination, ModelCatalog, ModelInfo, ProviderInfo, StopReason};
 #[cfg(any(feature = "fixture", test))]
 use agents_hub::{
-    Driver, DriverId, FrameSink, ProbeReport, RuntimeRegistry, Session as DriverSession,
-    SessionHandle, TurnFrame, TurnOutcome, TurnRequest,
+    Driver, FrameSink, ProbeReport, RuntimeRegistry, Session as DriverSession, SessionHandle,
+    TurnFrame, TurnOutcome, TurnRequest,
 };
 #[cfg(any(feature = "fixture", test))]
 use async_trait::async_trait;
@@ -159,19 +159,18 @@ impl AgentsHub {
         }
         let hub = this.with(|value| value.hub.clone());
         let manifest = hub.manifest().map_err(refusal_to_js_error)?;
-        let report = hub
-            .discover(&probe_env())
-            .await
-            .map_err(refusal_to_js_error)?;
-        let spellings: Vec<SpellingView> = report
-            .candidates
-            .iter()
-            .filter_map(|(spelling, _)| {
-                manifest.normalize(spelling).map(|entry| SpellingView {
-                    spelling: spelling.clone(),
-                    entry: entry.id.clone(),
-                })
-            })
+        let env = probe_env();
+        let discover_hub = hub.clone();
+        let report = nsh_core::element::background(async move {
+            discover_hub.discover(&env).await
+        })
+        .await
+        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+        .map_err(refusal_to_js_error)?;
+        let spellings: Vec<SpellingView> = manifest
+            .probe_commands()
+            .into_iter()
+            .map(|(entry, spelling)| SpellingView { spelling, entry })
             .collect();
         let mut view = DiscoveryView {
             runtimes: Vec::new(),
@@ -183,23 +182,20 @@ impl AgentsHub {
         };
         let verdicts = agents_hub::collapse_verdicts(&manifest, &report.candidates);
         let mut handles = std::collections::BTreeSet::new();
+        let mut runtime_entries = std::collections::BTreeSet::new();
         for (command, discovered) in report.candidates {
-            match discovered {
-                Discovered::Verified(handle) => {
-                    let entry = manifest
-                        .normalize(&command)
-                        .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::Unsupported)))?;
-                    let token = handle.as_str().to_owned();
-                    if handles.insert(token.clone()) {
-                        view.runtimes.push(RuntimeView {
-                            handle: token,
-                            entry: entry.id.clone(),
-                        });
-                    }
+            if let Discovered::Verified(handle) = discovered {
+                let entry = manifest
+                    .normalize(&command)
+                    .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::Unsupported)))?;
+                runtime_entries.insert(entry.id.clone());
+                let token = handle.as_str().to_owned();
+                if handles.insert(token.clone()) {
+                    view.runtimes.push(RuntimeView {
+                        handle: token,
+                        entry: entry.id.clone(),
+                    });
                 }
-                Discovered::NotInstalled => view.not_installed.push(command),
-                Discovered::ProbeFailed(_) => view.probe_failed.push(command),
-                Discovered::UntrustedFile(_) => view.untrusted.push(command),
             }
         }
         for entry in &manifest.entries {
@@ -209,6 +205,15 @@ impl AgentsHub {
                 .unwrap_or(Discovered::NotInstalled);
             let adaptation = agents_hub::classify(&entry.id, &entry.transport, &discovered, &hub);
             view.adaptations.push(adaptation.into());
+            if runtime_entries.contains(&entry.id) {
+                continue;
+            }
+            match discovered {
+                Discovered::UntrustedFile(_) => view.untrusted.push(entry.id.clone()),
+                Discovered::ProbeFailed(_) => view.probe_failed.push(entry.id.clone()),
+                Discovered::NotInstalled => view.not_installed.push(entry.id.clone()),
+                Discovered::Verified(_) => {}
+            }
         }
         #[cfg(feature = "fixture")]
         {
@@ -275,10 +280,13 @@ impl AgentsHub {
         let hub = this.with(|value| value.hub.clone());
         let spec: agents_hub::AcpAgentSpec = spec.into();
         let entry = spec.id.clone();
-        let handle = hub
-            .register_acp_agent(spec, &probe_env())
-            .await
-            .map_err(refusal_to_js_error)?;
+        let env = probe_env();
+        let handle = nsh_core::element::background(async move {
+            hub.register_acp_agent(spec, &env).await
+        })
+        .await
+        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+        .map_err(refusal_to_js_error)?;
         Ok(RuntimeView {
             handle: handle.as_str().to_owned(),
             entry,
@@ -323,22 +331,29 @@ impl AgentsHub {
         let handle = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let report = driver
-            .probe(&handle, hub.registry())
-            .await
-            .map_err(refusal_to_js_error)?;
-        let verified = hub
-            .registry()
+        let registry = hub.registry().clone();
+        let probe_registry = registry.clone();
+        let report = nsh_core::element::background(async move {
+            driver.probe(&handle, &probe_registry).await
+        })
+        .await
+        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+        .map_err(refusal_to_js_error)?;
+        let verified = registry
             .resolve(&report.runtime)
             .map_err(refusal_to_js_error)?;
+        let runtime = RuntimeView {
+            handle: report.runtime.as_str().to_owned(),
+            entry: verified.entry_id.clone(),
+        };
+        let driver = driver_name(report.driver).to_owned();
+        let negotiated = report.negotiated.into();
+        let handshake_ms = report.handshake.as_secs_f64() * 1000.0;
         Ok(ProbeView {
-            runtime: RuntimeView {
-                handle: report.runtime.as_str().to_owned(),
-                entry: verified.entry_id.clone(),
-            },
-            driver: format!("{:?}", report.driver).to_ascii_lowercase(),
-            negotiated: report.negotiated.into(),
-            handshake_ms: report.handshake.as_secs_f64() * 1000.0,
+            runtime,
+            driver,
+            negotiated,
+            handshake_ms,
         })
     }
 
@@ -361,10 +376,12 @@ impl AgentsHub {
         let handle = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let catalog = driver
-            .list_models(&handle, hub.registry())
-            .await
-            .map_err(refusal_to_js_error)?;
+        let catalog = nsh_core::element::background(async move {
+            driver.list_models(&handle, hub.registry()).await
+        })
+        .await
+        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+        .map_err(refusal_to_js_error)?;
         Ok(catalog.into())
     }
 
@@ -401,11 +418,6 @@ impl AgentsHub {
                 .parse::<agents_hub::SessionProfile>()
                 .map_err(|_| invalid())?
         };
-        if contract.profile != "agentic"
-            && (contract.permission_mode.is_some() || contract.model.is_some())
-        {
-            return Err(invalid());
-        }
         let timeout = match contract.timeout_ms {
             Some(ms) if (1..=3_600_000).contains(&ms) => Some(Duration::from_millis(ms)),
             Some(_) => return Err(invalid()),
@@ -414,9 +426,16 @@ impl AgentsHub {
         let permission_mode = contract
             .permission_mode
             .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
+        if profile != agents_hub::SessionProfile::Agentic
+            && (permission_mode != agents_hub::PermissionMode::DenyAll
+                || contract.model.is_some())
+        {
+            return Err(invalid());
+        }
         let model = contract.model.map(Into::into);
-        let session = hub
-            .open_session(
+        let profile_name = contract.profile;
+        let session = nsh_core::element::background(async move {
+            hub.open_session(
                 &runtime,
                 SessionOptions {
                     profile,
@@ -427,8 +446,11 @@ impl AgentsHub {
                 },
             )
             .await
-            .map_err(refusal_to_js_error)?;
-        Ok(Session::new(session, contract.profile))
+        })
+        .await
+        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+        .map_err(refusal_to_js_error)?;
+        Ok(Session::new(session, profile_name))
     }
 
     /// Synchronously records the JavaScript acknowledgement clock reading.
@@ -475,14 +497,25 @@ fn probe_env() -> ProbeEnv {
     }
 }
 
+fn driver_name(driver: DriverId) -> &'static str {
+    match driver {
+        DriverId::Acp => "acp",
+        DriverId::Claude => "claude",
+        DriverId::Codex => "codex",
+        DriverId::Dsh => "dsh",
+        DriverId::OmpRpc => "omp_rpc",
+        DriverId::PiRpc => "pi_rpc",
+    }
+}
+
 #[cfg(unix)]
 fn current_uid() -> u32 {
-    // SAFETY: getuid takes no arguments and has no memory-safety preconditions.
+    // SAFETY: geteuid takes no arguments and has no memory-safety preconditions.
     unsafe {
         unsafe extern "C" {
-            fn getuid() -> u32;
+            fn geteuid() -> u32;
         }
-        getuid()
+        geteuid()
     }
 }
 
@@ -1222,14 +1255,18 @@ mod tests {
         })
         .await
         .expect("retained cancel completed");
-        let error = Session::close(instance)
+        let error = Session::close(instance.clone())
             .await
             .expect_err("late cancel refusal");
         assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+        let proof = Session::close(instance)
+            .await
+            .expect("retry after failed close");
+        assert_eq!(proof.tree_exit, "gone");
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn cancel_close_first_preserves_late_refusal() {
+    async fn cancel_close_first_disposes_after_success() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let release = Arc::new(tokio::sync::Barrier::new(2));
@@ -1268,8 +1305,9 @@ mod tests {
                 .expect("late cancel completed");
                 let error = Session::close(instance)
                     .await
-                    .expect_err("retained late refusal");
-                assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
+                    .expect_err("closed session is disposed");
+                assert_eq!(error.code(), None);
+                assert_eq!(error.message(), "Session is disposed");
             })
             .await;
     }
@@ -1324,13 +1362,42 @@ mod tests {
                     .expect("first close deadline")
                     .expect_err("unread cancellation refusal");
                 assert_eq!(error.code(), Some("DESCENDANTS_ALIVE"));
-                let proof = tokio::time::timeout(Duration::from_secs(2), Session::close(instance))
-                    .await
-                    .expect("second close deadline")
-                    .expect("refusal is consumed once");
+                let proof =
+                    tokio::time::timeout(Duration::from_secs(2), Session::close(instance.clone()))
+                        .await
+                        .expect("second close deadline")
+                        .expect("refusal is consumed once");
                 assert_eq!(proof.tree_exit, "gone");
+                let error = Session::close(instance)
+                    .await
+                    .expect_err("successful close disposes the session");
+                assert_eq!(error.code(), None);
+                assert_eq!(error.message(), "Session is disposed");
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn successful_close_then_close_returns_disposed_type_error() {
+        let state = Arc::new(CancelState {
+            calls: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            survivors: false,
+            cancel_error: None,
+            release_cancel: None,
+            release_close: std::sync::Mutex::new(None),
+            close_ready: AtomicBool::new(false),
+            cancel_completed: AtomicBool::new(false),
+        });
+        let instance = test_session(state);
+        Session::close(instance.clone())
+            .await
+            .expect("first close");
+        let error = Session::close(instance)
+            .await
+            .expect_err("second close");
+        assert_eq!(error.code(), None);
+        assert_eq!(error.message(), "Session is disposed");
     }
 
     #[cfg(any(
@@ -1966,6 +2033,30 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn current_uid_is_the_effective_uid() {
+        // SAFETY: geteuid takes no arguments and has no memory-safety preconditions.
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        assert_eq!(current_uid(), unsafe { geteuid() });
+    }
+
+    #[test]
+    fn probe_driver_names_are_snake_case() {
+        for (driver, expected) in [
+            (DriverId::Acp, "acp"),
+            (DriverId::Claude, "claude"),
+            (DriverId::Codex, "codex"),
+            (DriverId::Dsh, "dsh"),
+            (DriverId::OmpRpc, "omp_rpc"),
+            (DriverId::PiRpc, "pi_rpc"),
+        ] {
+            assert_eq!(driver_name(driver), expected);
+        }
+    }
+
     #[test]
     fn contract_view_is_send_sync_and_permission_callback_types_are_gone() {
         fn assert_send_sync<T: Send + Sync>() {}
@@ -2296,10 +2387,45 @@ mod tests {
         )
         .await
         {
-            Ok(_) => panic!("mode on a non-agentic profile must be refused"),
+            Ok(_) => panic!("boundary driver lacks pure reasoning capabilities"),
             Err(error) => error,
         };
-        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        assert_eq!(error.code(), Some("UNSUPPORTED"));
+        assert_eq!(state.opened.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "fixture")]
+    #[tokio::test]
+    async fn pure_reasoning_accepts_explicit_deny_all_when_driver_admits_profile() {
+        let _fixture_guard = FIXTURE_PLAN_LOCK.lock().await;
+        let hub = AgentsHub::open(None).await.expect("hub");
+        fixture::HubFake.install();
+        let instance = Instance::new(hub);
+        let view = AgentsHub::discover(instance.clone())
+            .await
+            .expect("discover");
+        let runtime = view
+            .runtimes
+            .into_iter()
+            .find(|runtime| runtime.entry == "fixture-scripted")
+            .expect("scripted runtime");
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime,
+            ContractView {
+                profile: "pure_reasoning".to_owned(),
+                permission_mode: Some(PermissionMode::DenyAll),
+                cwd: None,
+                timeout_ms: None,
+                model: None,
+            },
+        )
+        .await
+        .expect("explicit denyAll pure reasoning session");
+        Session::close(Instance::new(session))
+            .await
+            .expect("close");
+        AgentsHub::close(instance).await.expect("close hub");
     }
 
     #[cfg(feature = "fixture")]

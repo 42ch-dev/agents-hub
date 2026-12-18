@@ -805,13 +805,17 @@ impl ProviderView {
         if !safe_catalog_name(&provider.id) {
             return None;
         }
+        let models: Vec<ModelView> = provider
+            .models
+            .into_iter()
+            .filter_map(ModelView::safe_from)
+            .collect();
+        if models.is_empty() {
+            return None;
+        }
         Some(Self {
             id: provider.id,
-            models: provider
-                .models
-                .into_iter()
-                .filter_map(ModelView::safe_from)
-                .collect(),
+            models,
         })
     }
 }

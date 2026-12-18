@@ -126,6 +126,7 @@ async fn probe_reports_the_verified_registry_entry_id() {
         .expect("probe");
     assert_eq!(probed.runtime.handle, fixture.handle);
     assert_eq!(probed.runtime.entry, "fixture-scripted");
+    assert_eq!(probed.driver, "acp");
     AgentsHub::close(instance).await.expect("close hub");
 }
 
@@ -176,6 +177,50 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
             .iter()
             .any(|row| row.spelling == "claude-code" && row.entry == "claude")
     );
+    let manifest_ids: std::collections::BTreeSet<&str> =
+        manifest.entries.iter().map(|entry| entry.id.as_str()).collect();
+    let manifest_order: std::collections::BTreeMap<&str, usize> = manifest
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.id.as_str(), index))
+        .collect();
+    let runtime_entries: std::collections::BTreeSet<&str> =
+        view.runtimes.iter().map(|runtime| runtime.entry.as_str()).collect();
+    let mut handles = std::collections::BTreeSet::new();
+    for runtime in &view.runtimes {
+        assert!(
+            handles.insert(runtime.handle.as_str()),
+            "duplicate runtime handle {}",
+            runtime.handle
+        );
+    }
+    let mut bucket_ids = std::collections::BTreeSet::new();
+    for bucket in [&view.not_installed, &view.probe_failed, &view.untrusted] {
+        let mut previous = None;
+        for id in bucket {
+            assert!(
+                manifest_ids.contains(id.as_str()),
+                "bucket id {id} is not a canonical manifest entry id"
+            );
+            assert!(
+                bucket_ids.insert(id.as_str()),
+                "duplicate canonical bucket id {id}"
+            );
+            assert!(
+                !runtime_entries.contains(id.as_str()),
+                "entry {id} appears in both runtimes and a non-verified bucket"
+            );
+            let order = manifest_order[id.as_str()];
+            if let Some(previous) = previous {
+                assert!(
+                    previous < order,
+                    "bucket id {id} is out of manifest order"
+                );
+            }
+            previous = Some(order);
+        }
+    }
     AgentsHub::close(instance).await.expect("close hub");
 }
 
@@ -838,7 +883,7 @@ async fn permission_mode_on_pure_reasoning_is_invalid_input() {
         .expect("scripted runtime");
     let error = match AgentsHub::open_session(
         instance.clone(),
-        runtime,
+        runtime.clone(),
         ContractView {
             profile: "pure_reasoning".to_owned(),
             permission_mode: Some(PermissionMode::AllowAll),
@@ -853,6 +898,72 @@ async fn permission_mode_on_pure_reasoning_is_invalid_input() {
         Err(error) => error,
     };
     assert_eq!(error.code(), Some("INVALID_INPUT"));
+    let error = match AgentsHub::open_session(
+        instance.clone(),
+        runtime,
+        ContractView {
+            profile: "pure_reasoning".to_owned(),
+            permission_mode: None,
+            cwd: None,
+            timeout_ms: None,
+            model: Some(agents_hub_nshm::ModelSelectionView {
+                provider: Some("provider".to_owned()),
+                model_id: "model".to_owned(),
+            }),
+        },
+    )
+    .await
+    {
+        Ok(_) => panic!("model on pure reasoning must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), Some("INVALID_INPUT"));
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn pure_reasoning_accepts_explicit_deny_all_and_close_disposes() {
+    use agents_hub_nshm::{AgentsHub, ContractView, OpenOptions, PermissionMode, Session};
+    use nsh_core::prelude::Instance;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let view = AgentsHub::discover(instance.clone())
+        .await
+        .expect("discover");
+    let runtime = view
+        .runtimes
+        .into_iter()
+        .find(|runtime| runtime.entry == "fixture-scripted")
+        .expect("scripted runtime");
+    let session = AgentsHub::open_session(
+        instance.clone(),
+        runtime,
+        ContractView {
+            profile: "pure_reasoning".to_owned(),
+            permission_mode: Some(PermissionMode::DenyAll),
+            cwd: None,
+            timeout_ms: None,
+            model: None,
+        },
+    )
+    .await
+    .expect("explicit denyAll pure reasoning session");
+    let session = Instance::new(session);
+    Session::close(session.clone())
+        .await
+        .expect("close session");
+    let error = Session::close(session)
+        .await
+        .expect_err("successful close disposes session");
+    assert_eq!(error.code(), None);
+    assert_eq!(error.message(), "Session is disposed");
     AgentsHub::close(instance).await.expect("close hub");
 }
 
@@ -1334,6 +1445,14 @@ fn model_catalog_conversion_filters_unsafe_values() {
                 ],
             },
             ProviderInfo {
+                id: "empty-after-filter".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "/Users/alice/private-model".to_owned(),
+                    api: Some("responses".to_owned()),
+                    base_url: Some("https://alpha.example/v1".to_owned()),
+                }],
+            },
+            ProviderInfo {
                 id: "/Users/alice".to_owned(),
                 models: vec![ModelInfo {
                     model_id: "safe-model".to_owned(),
@@ -1380,6 +1499,7 @@ fn model_catalog_conversion_filters_unsafe_values() {
     let text = to_json(&view).to_string();
     for marker in [
         "alice",
+        "empty-after-filter",
         "api_key",
         "api-key",
         "secret",
