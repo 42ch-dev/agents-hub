@@ -44,18 +44,22 @@ fn proxy_key(name: &str) -> bool {
     )
 }
 
+/// Returns whether `scheme` matches the RFC 3986 scheme grammar.
+fn valid_url_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
 /// Rejects proxy values that carry URL userinfo credentials, fail-closed.
 fn proxy_value_is_eligible(value: &std::ffi::OsStr) -> bool {
     let Some(text) = value.to_str() else {
         return false;
     };
     let trimmed = text.trim();
-    let rest = if let Some((_, authority)) = trimmed.split_once("://") {
-        authority
-    } else if let Some(authority) = trimmed.strip_prefix("//") {
-        authority
-    } else {
-        trimmed
+    let rest = match trimmed.split_once("://") {
+        Some((scheme, after)) if valid_url_scheme(scheme) => after,
+        _ => trimmed.strip_prefix("//").unwrap_or(trimmed),
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     !authority.contains('@')
@@ -77,15 +81,36 @@ pub(crate) fn credential_shaped_env_key(name: &str) -> bool {
     .any(|marker| upper.contains(marker))
 }
 
-/// Returns whether a custom ACP environment extension key is in the approved non-secret namespace.
-pub(crate) fn acp_extension_env_key_allowed(name: &str) -> bool {
-    let Some(rest) = name
-        .strip_prefix("FIXTURE_")
-        .or_else(|| name.strip_prefix("AGENTS_HUB_"))
-    else {
-        return false;
-    };
-    !rest.is_empty() && !ENV_ALLOWLIST.contains(&name) && !credential_shaped_env_key(name)
+/// Explicitly approved non-secret extension names for custom ACP runtimes.
+pub(crate) const ACP_EXTENSION_ENV_ALLOWLIST: &[&str] = &[
+    "AGENTS_HUB_TEST_FORWARD",
+    "FIXTURE_PID_FILE",
+    "FIXTURE_PLAN",
+    "FIXTURE_PLAN_FILE",
+    "FIXTURE_RECLAIM_FILE",
+    "FIXTURE_REQUESTS_FILE",
+];
+
+/// Returns whether `name` is reserved for the shared allowlist or runtime namespaces.
+pub(crate) fn reserved_env_key(name: &str) -> bool {
+    ENV_ALLOWLIST.contains(&name)
+        || name.starts_with("FIXTURE_")
+        || name.starts_with("LD_")
+        || name.starts_with("DYLD_")
+}
+
+fn approved_acp_extension_env_key(name: &str) -> bool {
+    ACP_EXTENSION_ENV_ALLOWLIST.contains(&name) && !credential_shaped_env_key(name)
+}
+
+/// Registration accepts only explicitly approved non-secret extensions outside reserved namespaces.
+pub(crate) fn acp_registration_env_key_allowed(name: &str) -> bool {
+    !reserved_env_key(name) && approved_acp_extension_env_key(name)
+}
+
+/// Final spawn accepts explicitly approved extensions, including fixture names for preverified launches.
+pub(crate) fn acp_spawn_env_key_allowed(name: &str) -> bool {
+    approved_acp_extension_env_key(name)
 }
 
 /// Collects the present allowlisted non-credential pairs in declaration order.
@@ -149,6 +174,7 @@ mod tests {
             "https://user:sentinel@proxy.example:8080",
             "socks5://user:pass@proxy.example:1080",
             "//user:sentinel@proxy.example:8080",
+            "//user:sentinel@proxy.example:8080/?next=https://target.example",
             "  //user@proxy.example  ",
             "http://user@host",
         ] {
@@ -162,6 +188,7 @@ mod tests {
             "http://127.0.0.1:9",
             "https://proxy.example:8080",
             "//proxy.example:8080",
+            "//proxy.example:8080/?next=https://target.example",
             "proxy.example:8080",
         ] {
             assert!(
@@ -172,16 +199,21 @@ mod tests {
     }
 
     #[test]
-    fn acp_extension_policy_admits_only_approved_non_secret_names() {
+    fn acp_extension_policy_admits_only_explicitly_approved_non_secret_names() {
         for key in [
             "FIXTURE_PLAN",
             "FIXTURE_PID_FILE",
             "AGENTS_HUB_TEST_FORWARD",
         ] {
-            assert!(super::acp_extension_env_key_allowed(key), "{key}");
+            assert!(super::acp_spawn_env_key_allowed(key), "{key}");
         }
+        assert!(super::acp_registration_env_key_allowed(
+            "AGENTS_HUB_TEST_FORWARD"
+        ));
         for key in [
             "GITHUB_PAT",
+            "AGENTS_HUB_GITHUB_PAT",
+            "FIXTURE_GITHUB_PAT",
             "CUSTOM_MODE",
             "PATH",
             "HTTPS_PROXY",
@@ -193,7 +225,20 @@ mod tests {
             "AGENTS_HUB_TOKEN",
             "AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET",
         ] {
-            assert!(!super::acp_extension_env_key_allowed(key), "{key}");
+            assert!(!super::acp_spawn_env_key_allowed(key), "{key}");
+            assert!(!super::acp_registration_env_key_allowed(key), "{key}");
+        }
+        for key in [
+            "FIXTURE_PLAN",
+            "FIXTURE_PID_FILE",
+            "FIXTURE_GITHUB_PAT",
+            "PATH",
+            "HTTPS_PROXY",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+        ] {
+            assert!(super::reserved_env_key(key), "{key}");
+            assert!(!super::acp_registration_env_key_allowed(key), "{key}");
         }
     }
 }

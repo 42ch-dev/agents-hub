@@ -1103,7 +1103,10 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     vars.extend([
         ("FIXTURE_PLAN", "echo 1 1"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
-        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        (
+            "HTTP_PROXY",
+            "//proxy.example:8080/?next=https://target.example",
+        ),
         ("http_proxy", "http://127.0.0.1:9"),
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
         ("https_proxy", "http://127.0.0.1:9"),
@@ -1195,6 +1198,10 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
         Some("/tmp/agents-hub-xdg")
     );
     assert_eq!(
+        child.get("HTTP_PROXY").copied(),
+        Some("//proxy.example:8080/?next=https://target.example")
+    );
+    assert_eq!(
         child.get("HTTPS_PROXY").copied(),
         Some("http://127.0.0.1:9")
     );
@@ -1216,6 +1223,8 @@ async fn credential_shaped_env_key_is_refused_at_spawn_boundary() {
     let _host_env = HostEnv::set(&[
         ("OPENAI_API_KEY", "sentinel-openai-key"),
         ("GITHUB_PAT", "sentinel-github-pat"),
+        ("AGENTS_HUB_GITHUB_PAT", "sentinel-agents-hub-github-pat"),
+        ("FIXTURE_GITHUB_PAT", "sentinel-fixture-github-pat"),
         (
             "HTTPS_PROXY",
             "http://user:sentinel-proxy-pass@proxy.example:8080",
@@ -1229,7 +1238,14 @@ async fn credential_shaped_env_key_is_refused_at_spawn_boundary() {
             fixture_path.to_string_lossy().into_owned(),
         ],
     };
-    for key in ["OPENAI_API_KEY", "GITHUB_PAT", "HTTPS_PROXY", "CUSTOM_MODE"] {
+    for key in [
+        "OPENAI_API_KEY",
+        "GITHUB_PAT",
+        "AGENTS_HUB_GITHUB_PAT",
+        "FIXTURE_GITHUB_PAT",
+        "HTTPS_PROXY",
+        "CUSTOM_MODE",
+    ] {
         let verified = agents_hub::VerifiedRuntime::verify(
             "credential-env".to_owned(),
             transport.clone(),
@@ -1271,7 +1287,7 @@ async fn authenticated_proxy_values_are_refused_for_acp_spawn() {
         ),
         (
             "HTTPS_PROXY",
-            "http://user:sentinel-proxy-pass@proxy.example:8080",
+            "//user:sentinel-proxy-pass@proxy.example:8080/?next=https://target.example",
         ),
         (
             "https_proxy",
@@ -1513,6 +1529,15 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
     });
     push("bad env key", |spec| {
         spec.env_keys = vec!["GITHUB_PAT".to_owned()];
+    });
+    push("prefixed personal token env key", |spec| {
+        spec.env_keys = vec!["AGENTS_HUB_GITHUB_PAT".to_owned()];
+    });
+    push("fixture prefixed personal token env key", |spec| {
+        spec.env_keys = vec!["FIXTURE_GITHUB_PAT".to_owned()];
+    });
+    push("reserved fixture env key", |spec| {
+        spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
     });
     for (label, spec) in cases {
         let error = hub

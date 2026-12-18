@@ -77,7 +77,7 @@ fn baseline_spec(program: &str) -> AcpAgentSpec {
             name: "test-client".to_owned(),
             version: "1.0".to_owned(),
         }),
-        env_keys: vec!["FIXTURE_PLAN".to_owned()],
+        env_keys: vec!["AGENTS_HUB_TEST_FORWARD".to_owned()],
     }
 }
 
@@ -237,7 +237,10 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
     push("empty env key", |spec| spec.env_keys = vec![String::new()]);
     push("long env key", |spec| spec.env_keys = vec!["A".repeat(129)]);
     push("duplicate env key", |spec| {
-        spec.env_keys = vec!["FIXTURE_PLAN".to_owned(), "FIXTURE_PLAN".to_owned()];
+        spec.env_keys = vec![
+            "AGENTS_HUB_TEST_FORWARD".to_owned(),
+            "AGENTS_HUB_TEST_FORWARD".to_owned(),
+        ];
     });
     push("api key env key", |spec| {
         spec.env_keys = vec!["OPENAI_API_KEY".to_owned()];
@@ -280,6 +283,15 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
     });
     push("personal token env key", |spec| {
         spec.env_keys = vec!["GITHUB_PAT".to_owned()];
+    });
+    push("agents-hub prefixed personal token env key", |spec| {
+        spec.env_keys = vec!["AGENTS_HUB_GITHUB_PAT".to_owned()];
+    });
+    push("fixture prefixed personal token env key", |spec| {
+        spec.env_keys = vec!["FIXTURE_GITHUB_PAT".to_owned()];
+    });
+    push("reserved fixture env key", |spec| {
+        spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
     });
     push("unrecognized env key", |spec| {
         spec.env_keys = vec!["CUSTOM_MODE".to_owned()];
