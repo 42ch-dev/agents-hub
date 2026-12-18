@@ -743,9 +743,10 @@ async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
     );
 }
 
-#[cfg(all(feature = "acp", not(feature = "fixture")))]
+// Fixture env keys are compiled out only when debug assertions are off (release builds).
+#[cfg(all(feature = "acp", not(debug_assertions)))]
 #[tokio::test]
-async fn direct_launch_refuses_fixture_env_keys_without_fixture_feature() {
+async fn direct_launch_refuses_fixture_env_keys_in_release_builds() {
     use agents_hub::{AcpDriver, VerifiedRuntime};
 
     let _guard = ENV_LOCK.lock().await;
@@ -776,7 +777,7 @@ async fn direct_launch_refuses_fixture_env_keys_without_fixture_feature() {
     let refusal = AcpDriver::new()
         .probe(&runtime, &registry)
         .await
-        .expect_err("fixture env key must be refused without fixture feature");
+        .expect_err("fixture env key must be refused in release builds");
     // SAFETY: the static lock serializes process-environment mutation in this test binary.
     unsafe {
         std::env::remove_var("FIXTURE_PLAN");

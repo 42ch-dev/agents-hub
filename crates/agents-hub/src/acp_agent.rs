@@ -152,7 +152,7 @@ pub(crate) fn validate_acp_agent_spec(
         if credential_shaped_env_key(key) {
             return Err(invalid_input(
                 &spec.id,
-                "env_keys must not name credential-shaped variables",
+                "env_keys are not permitted; use approved extension names",
             ));
         }
         if reserved_env_key(key) {

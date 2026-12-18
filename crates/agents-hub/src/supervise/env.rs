@@ -85,7 +85,8 @@ pub(crate) fn credential_shaped_env_key(name: &str) -> bool {
 const ACP_EXTENSION_ENV_ALLOWLIST: &[&str] = &["AGENTS_HUB_TEST_FORWARD"];
 
 /// Fixture-only extension names, compiled out of production builds.
-#[cfg(any(test, feature = "fixture"))]
+/// Gated on test/debug builds instead of a feature so the published crate ships no fixture feature.
+#[cfg(any(test, debug_assertions))]
 const ACP_FIXTURE_EXTENSION_ENV_ALLOWLIST: &[&str] = &[
     "FIXTURE_PID_FILE",
     "FIXTURE_PLAN",
@@ -106,7 +107,7 @@ fn approved_acp_extension_env_key(name: &str) -> bool {
     if credential_shaped_env_key(name) {
         return false;
     }
-    #[cfg(any(test, feature = "fixture"))]
+    #[cfg(any(test, debug_assertions))]
     if ACP_FIXTURE_EXTENSION_ENV_ALLOWLIST.contains(&name) {
         return true;
     }
@@ -118,7 +119,7 @@ pub(crate) fn acp_registration_env_key_allowed(name: &str) -> bool {
     !reserved_env_key(name) && approved_acp_extension_env_key(name)
 }
 
-/// Final spawn accepts explicitly approved extensions, including fixture names in test or fixture builds.
+/// Final spawn accepts explicitly approved extensions, including fixture names in test or debug builds.
 pub(crate) fn acp_spawn_env_key_allowed(name: &str) -> bool {
     approved_acp_extension_env_key(name)
 }

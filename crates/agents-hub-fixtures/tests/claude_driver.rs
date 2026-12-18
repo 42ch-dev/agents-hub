@@ -426,7 +426,7 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
             "child environment key is not allowlisted: {key}"
         );
     }
-    for secret in [
+    for key_name in [
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
         "TEST_TOKEN",
@@ -434,11 +434,11 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         "GOOGLE_API_KEY",
     ] {
         assert!(
-            !env.contains_key(secret),
-            "secret env variable leaked to child: {secret}"
+            !env.contains_key(key_name),
+            "restricted child environment key was forwarded"
         );
     }
-    for sentinel in [
+    for marker in [
         "sentinel-openai-key",
         "sentinel-anthropic-key",
         "sentinel-test-token",
@@ -446,8 +446,8 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         "sentinel-google-key",
     ] {
         assert!(
-            !env_text.contains(sentinel),
-            "secret value leaked to child: {sentinel}"
+            !env_text.contains(marker),
+            "restricted child environment value was forwarded"
         );
     }
     assert_eq!(
