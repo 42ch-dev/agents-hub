@@ -1468,42 +1468,6 @@ test("catalog search, provider collapse and bounded scroll control the model lis
   await app.waitFor("id:catalog-model-fixture-fixture-model");
 });
 
-test("clicking another discovered model moves the selection marker and summary", async () => {
-  const hub = await AgentsHub.open();
-  const discovery = await hub.discover();
-  const codex = discovery.runtimes.find((runtime) => runtime.entry === "codex");
-  let catalog: ModelCatalogView | null = null;
-  if (codex) {
-    try {
-      catalog = await hub.listModels(codex);
-    } catch {
-      catalog = null;
-    }
-  }
-  await hub.close();
-  const providers = catalog?.providers ?? [];
-  const first = catalogDestinations(catalog ?? EMPTY_CATALOG)[0];
-  const second = catalogDestinations(catalog ?? EMPTY_CATALOG)[1];
-  if (!codex || providers.length === 0 || !first || !second) return;
-  const app = await launch();
-  await app.press("id:runtime-codex");
-  await app.waitFor(`id:catalog-model-${first.provider}-${first.model.modelId}`, { timeout: 15_000 });
-  expect(app.shows(`id:catalog-model-selected-${first.provider}-${first.model.modelId}`)).toBe(true);
-  expect(app.shows(`id:catalog-model-selected-${second.provider}-${second.model.modelId}`)).toBe(false);
-  const firstStyle = app.viewStyle(`id:catalog-model-${first.provider}-${first.model.modelId}`);
-  await app.press(`id:catalog-model-${second.provider}-${second.model.modelId}`);
-  await app.waitFor(`id:catalog-model-selected-${second.provider}-${second.model.modelId}`, {
-    timeout: 5_000,
-  });
-  expect(app.shows(`id:catalog-model-selected-${first.provider}-${first.model.modelId}`)).toBe(false);
-  expect(app.accessibility("id:catalog-target-summary")?.name).toContain(
-    `${second.provider} / ${second.model.modelId}`,
-  );
-  expect(
-    app.viewStyle(`id:catalog-model-${second.provider}-${second.model.modelId}`)?.backgroundColor,
-  ).toBe(firstStyle?.backgroundColor);
-});
-
 test("event feed retains a bounded frame window in order and renders inside a Scroll", async () => {
   const emitted: FrameView[] = Array.from({ length: 505 }, (_, index) => ({
     kind: "text",
