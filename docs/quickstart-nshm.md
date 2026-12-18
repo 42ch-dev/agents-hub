@@ -118,8 +118,10 @@ Call shapes:
   structured refusal.
 - `hub.openSession(runtime, contract)` accepts `{ profile, permissionMode, cwd,
   timeoutMs, model }`. `permissionMode` (`"denyAll"` or `"allowAll"`) and `model`
-  (`{ provider?, modelId }`) are valid only for `agentic`; `timeoutMs` is `1` to
-  `3_600_000` milliseconds.
+  (`{ provider?, modelId }`) are agentic-only overrides: on non-agentic profiles
+  (`pure_reasoning`, `one_shot`) an omitted or explicit `denyAll` is accepted, while
+  `allowAll` and `model` return `INVALID_INPUT`. `timeoutMs` is `1` to `3_600_000`
+  milliseconds.
 - `session.turn(request, onFrame)` streams sanitized `FrameView` events
   (`text`, `thought`, `tool_call`, `tool_call_update`, `status`) with a per-turn `seq`.
   Call `hub.ack(frame.seq)` for each frame. `TurnRequestView` accepts `{ profile,

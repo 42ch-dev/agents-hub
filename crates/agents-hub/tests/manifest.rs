@@ -289,7 +289,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
         (
             "cursor-agent",
             "cursor-agent",
-            &["agent", "cursor"][..],
+            &[][..],
             "acp",
             "acp",
             &["acp"][..],
@@ -297,7 +297,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
         (
             "qodercli",
             "qodercli",
-            &["qoder"][..],
+            &[][..],
             "acp",
             "acp",
             &["--acp"][..],
@@ -313,7 +313,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
         (
             "command-code",
             "command-code",
-            &["cmd", "cmdc", "commandcode"][..],
+            &["cmdc", "commandcode"][..],
             "acp",
             "acp",
             &["acp"][..],

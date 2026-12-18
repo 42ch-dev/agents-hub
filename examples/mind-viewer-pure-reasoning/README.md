@@ -14,7 +14,7 @@ The app pins `agents-hub-nshm` by path with the `acp`, `codex`, `fixture` and `o
 
 ## Contract
 
-`openPureReasoning()` opens `AgentsHub`, accepts a discovered opaque runtime handle and opens a `pure_reasoning` session. `turnPureReasoning()` submits consent, a JSON-object prompt and an output schema while collecting structured frames. The app never reconstructs session state, tools or history.
+`openPureReasoning(hub, runtime, cwd?)` accepts the `AgentsHub` that discovered the opaque runtime handle, opens a `pure_reasoning` session on it with an optional `cwd` contract override, and returns `{ hub, session }`. `turnPureReasoning()` submits consent, a JSON-object prompt and an output schema while collecting structured frames. The app never reconstructs session state, tools or history.
 
 The tests cover:
 

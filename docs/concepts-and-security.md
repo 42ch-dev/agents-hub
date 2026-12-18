@@ -14,9 +14,12 @@ kernel and the Native Shell boundary.
 
 There are no JavaScript permission callbacks. The Native Shell `ContractView` carries
 permission policy only as the static `permissionMode` field (`"denyAll"` or
-`"allowAll"`, absent means `"denyAll"`). `AllowAll` requires the driver to declare `permission_policy: true`
-(`acp` and `codex`); requesting it on any other driver returns `UNSUPPORTED` before a
-session process is spawned. `permissionMode` is valid only on `agentic` sessions.
+`"allowAll"`, absent means `"denyAll"`). On an `agentic` session, `AllowAll` requires
+the driver to declare `permission_policy: true` (`acp` and `codex`); requesting it on
+any other driver returns `UNSUPPORTED` before a session process is spawned.
+`permissionMode` and `model` are agentic-only overrides; on non-agentic profiles
+(`pure_reasoning`, `one_shot`) an omitted or explicit `denyAll` is accepted, while
+`allowAll` and `model` are rejected with `INVALID_INPUT`.
 
 Driver-specific behavior:
 
@@ -73,9 +76,9 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
 - `cwd` is canonicalized; a missing or non-directory path returns `INVALID_INPUT`.
 - `timeout` / `timeoutMs` must be non-zero and at most `3_600_000` milliseconds
   (one hour). A turn that exceeds its bound refuses `TIMEOUT` after cancel/reclaim.
-- `permission_mode` and `model` are rejected on `pure_reasoning` and `one_shot`
-  (`INVALID_INPUT`): Rust rejects a non-default `permission_mode` or any `model`,
-  while Native Shell rejects any explicitly supplied `permissionMode` or `model`.
+- `permission_mode` and `model` are agentic-only overrides: on `pure_reasoning` and
+  `one_shot`, an omitted or explicit `denyAll` is accepted, while `allowAll` or any
+  `model` returns `INVALID_INPUT`.
 - `model` (`{ provider?, modelId }`) requires a driver with `supports_model_selection`
   (`codex` only); otherwise `UNSUPPORTED`.
 - `one_shot` turns carry an `outputSchema` and a deadline (the Native Shell boundary

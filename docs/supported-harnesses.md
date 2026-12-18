@@ -28,11 +28,11 @@ handle is not a capability or conformance claim.
 | `hermes` | `acp` | `hermes` | — | `acp` |
 | `devin` | `acp` | `devin` | — | `acp` |
 | `opencode` | `acp` | `opencode` | `opencode-v2` | `acp` |
-| `grok` | `acp` | `grok` | `grok-build` | `agent stdio` |
+| `grok` | `acp` | `grok` | — | `agent stdio` |
 | `kimi` | `acp` | `kimi` | `kimi-code`, `kimicodecli` | `acp` |
-| `cursor-agent` | `acp` | `cursor-agent` | `agent`, `cursor` | `acp` |
+| `cursor-agent` | `acp` | `cursor-agent` | — | `acp` |
 | `qwen` | `acp` | `qwen` | `qwen-code` | `--acp --experimental-skills` |
-| `qodercli` | `acp` | `qodercli` | `qoder` | `--acp` |
+| `qodercli` | `acp` | `qodercli` | — | `--acp` |
 | `copilot` | `acp` | `copilot` | `github-copilot` | `--acp` |
 | `amp` | `acp` | `amp` | `amp-acp` | `acp` |
 | `kiro-cli` | `acp` | `kiro-cli` | `kiro` | `acp` |
@@ -45,7 +45,7 @@ handle is not a capability or conformance claim.
 | `gemini` | `acp` | `gemini` | — | `--acp` |
 | `mastracode` | `acp` | `mastracode` | — | `--acp` |
 | `muse` | `acp` | `muse` | `muse-code` | `acp` |
-| `command-code` | `acp` | `command-code` | `cmd`, `cmdc`, `commandcode` | `acp` |
+| `command-code` | `acp` | `command-code` | `cmdc`, `commandcode` | `acp` |
 | `prime-agent` | `acp` | `prime-agent` | `prime` | `--mode acp --no-session` |
 
 ## Runtime manifest and discovery queries
