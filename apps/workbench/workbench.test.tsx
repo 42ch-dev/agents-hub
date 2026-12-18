@@ -533,8 +533,9 @@ test("bucket aliases resolve through spellings without reordering", () => {
     reason: "not_installed",
   });
   const rows = bucketRows(discovery, "notInstalled");
-  expect(rows.map((row) => row.spelling)).toEqual(["claude-code", "hermes"]);
+  expect(rows.map((row) => row.spelling)).toEqual(["claude", "hermes"]);
   expect(rows[0].entry).toBe("claude");
+  expect(rows[0].aliases).toEqual(["claude-code"]);
   expect(rows[0].adaptation?.reason).toBe("not_installed");
   expect(rows[1].entry).toBe("hermes");
   expect(rows[1].adaptation?.reason).toBe("not_installed");
