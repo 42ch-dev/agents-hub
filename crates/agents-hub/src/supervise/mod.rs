@@ -96,33 +96,7 @@ impl Supervisor {
         {
             use tokio::io::AsyncReadExt;
 
-            fn stdio(mode: StdioMode) -> std::process::Stdio {
-                match mode {
-                    StdioMode::Piped => std::process::Stdio::piped(),
-                    StdioMode::Null => std::process::Stdio::null(),
-                }
-            }
-
-            let mut command = spawn::detached_command(spec.program);
-            command.args(spec.args);
-            command.current_dir(spec.cwd);
-            command.env_clear();
-            for (key, value) in spec.env {
-                command.env(key, value);
-            }
-            command
-                .stdin(stdio(spec.stdin))
-                .stdout(stdio(spec.stdout))
-                .stderr(stdio(spec.stderr));
-
-            let mut child = tokio::process::Command::from(command)
-                .spawn()
-                .map_err(|error| Refused {
-                    code: Refusal::SpawnFailed,
-                    message: format!("failed to spawn process: {error}"),
-                    source: Some(Box::new(error)),
-                })?;
-            let pid = child.id().ok_or(Refusal::SpawnFailed)?;
+            let (mut child, id) = Self::spawn_child(spec)?;
             if let Some(mut stderr) = child.stderr.take() {
                 tokio::spawn(async move {
                     let mut buffer = [0u8; 4096];
@@ -134,11 +108,69 @@ impl Supervisor {
                     }
                 });
             }
-            Ok(SpawnedTree {
-                leader: child,
-                id: TreeId { pid, pgid: pid },
-            })
+            Ok(SpawnedTree { leader: child, id })
         }
+    }
+
+    /// Spawns a detached tree and returns its piped stderr for bounded diagnostics.
+    pub async fn spawn_with_stderr(
+        &self,
+        spec: SpawnSpec<'_>,
+    ) -> Result<(SpawnedTree, tokio::process::ChildStderr), Refused> {
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = spec;
+            return Err(Refusal::Unsupported.into());
+        }
+        #[cfg(any(unix, windows))]
+        {
+            if spec.stderr != StdioMode::Piped {
+                return Err(Refused {
+                    code: Refusal::SpawnFailed,
+                    message: "spawn_with_stderr requires piped stderr".to_owned(),
+                    source: None,
+                });
+            }
+            let (mut child, id) = Self::spawn_child(spec)?;
+            let stderr = child.stderr.take().ok_or_else(|| Refused {
+                code: Refusal::SpawnFailed,
+                message: "spawned process has no stderr pipe".to_owned(),
+                source: None,
+            })?;
+            Ok((SpawnedTree { leader: child, id }, stderr))
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn spawn_child(spec: SpawnSpec<'_>) -> Result<(Child, TreeId), Refused> {
+        fn stdio(mode: StdioMode) -> std::process::Stdio {
+            match mode {
+                StdioMode::Piped => std::process::Stdio::piped(),
+                StdioMode::Null => std::process::Stdio::null(),
+            }
+        }
+
+        let mut command = spawn::detached_command(spec.program);
+        command.args(spec.args);
+        command.current_dir(spec.cwd);
+        command.env_clear();
+        for (key, value) in spec.env {
+            command.env(key, value);
+        }
+        command
+            .stdin(stdio(spec.stdin))
+            .stdout(stdio(spec.stdout))
+            .stderr(stdio(spec.stderr));
+
+        let child = tokio::process::Command::from(command)
+            .spawn()
+            .map_err(|error| Refused {
+                code: Refusal::SpawnFailed,
+                message: format!("failed to spawn process: {error}"),
+                source: Some(Box::new(error)),
+            })?;
+        let pid = child.id().ok_or(Refusal::SpawnFailed)?;
+        Ok((child, TreeId { pid, pgid: pid }))
     }
 
     /// Spawns an SDK-configured command without replacing its stdio wiring.

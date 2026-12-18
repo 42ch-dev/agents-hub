@@ -12,6 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::catalog::{
+    CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_base_url, safe_catalog_model_id,
+    safe_catalog_name,
+};
 use crate::supervise::env::non_secret_env;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
@@ -26,7 +30,7 @@ use crate::{
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -46,6 +50,9 @@ const MAX_REASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PENDING_CHUNKS: usize = 64;
 const ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "LANG", "LC_ALL"];
 const RPC_PROTOCOL: &str = "omp-rpc";
+const MAX_STDERR_TAIL_BYTES: usize = 4 * 1024;
+const MAX_STDERR_DIAGNOSTIC_CHARS: usize = 256;
+const OFFLINE_OVERLAY: &str = r#"{"models": {"offline": true, "noJudge": true, "noSpotlight": true}, "update": {"auto": false}, "telemetry": {"otlpExportEnabled": false}}"#;
 
 /// Counts completed RPC writes and the prompt subset at the transport boundary.
 #[derive(Debug, Default)]
@@ -87,229 +94,17 @@ fn protocol_error(message: impl Into<String>) -> Refused {
     refused(Refusal::ProtocolError, message)
 }
 
-const MAX_CATALOG_NAME_BYTES: usize = 128;
-const MAX_CATALOG_MODEL_BYTES: usize = 256;
-const MAX_CATALOG_URL_BYTES: usize = 2048;
-const MAX_CATALOG_UNBROKEN_ALNUM: usize = 32;
-
-fn catalog_credential_prefixed(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    [
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "xoxs-",
-        "xoxc-",
-        "xoxe-",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
-        || segment.starts_with("AKIA")
-        || segment.starts_with("ASIA")
-        || segment.starts_with("AIza")
-        || segment.starts_with("ya29.")
-        || (segment.starts_with("eyJ") && segment.len() > 16)
-}
-
-fn catalog_credential_word(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    let compact: String = lower
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .collect();
-    if matches!(
-        compact.as_str(),
-        "apikey" | "privatekey" | "accesskey" | "secretkey" | "sessionkey"
-    ) {
-        return true;
+fn optional_catalog_field(
+    object: &Map<String, Value>,
+    key: &str,
+    safe: fn(&str) -> bool,
+) -> Result<Option<String>, ()> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.is_empty() => Ok(None),
+        Some(Value::String(value)) if safe(value) => Ok(Some(value.clone())),
+        _ => Err(()),
     }
-    let parts: Vec<&str> = lower
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.iter().any(|part| {
-        matches!(
-            *part,
-            "secret"
-                | "password"
-                | "passwd"
-                | "token"
-                | "credential"
-                | "credentials"
-                | "bearer"
-                | "auth"
-                | "authorization"
-        )
-    }) {
-        return true;
-    }
-    parts.windows(2).any(|pair| {
-        matches!(
-            (pair[0], pair[1]),
-            ("api", "key")
-                | ("private", "key")
-                | ("access", "key")
-                | ("secret", "key")
-                | ("session", "key")
-        )
-    })
-}
-
-fn catalog_long_unbroken_alnum(segment: &str) -> bool {
-    let mut run = 0_usize;
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() {
-            run += 1;
-            if run >= MAX_CATALOG_UNBROKEN_ALNUM {
-                return true;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    false
-}
-
-fn catalog_credential_like(segment: &str) -> bool {
-    catalog_credential_prefixed(segment)
-        || catalog_credential_word(segment)
-        || catalog_long_unbroken_alnum(segment)
-}
-
-fn safe_catalog_name(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > MAX_CATALOG_NAME_BYTES
-        || value.trim() != value
-        || value.starts_with('.')
-        || value.ends_with('.')
-        || value.contains("..")
-        || catalog_credential_like(value)
-    {
-        return false;
-    }
-    value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
-}
-
-fn safe_catalog_model_id(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > MAX_CATALOG_MODEL_BYTES
-        || value.trim() != value
-        || value.starts_with('/')
-        || value.starts_with('.')
-        || value.contains("..")
-        || value.contains("://")
-        || value.contains(":/")
-    {
-        return false;
-    }
-    if !value.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/')
-    }) {
-        return false;
-    }
-    if value.split(['/', ':']).any(catalog_credential_like) {
-        return false;
-    }
-    !value.split('/').any(str::is_empty)
-}
-
-fn safe_catalog_authority(authority: &str) -> bool {
-    if authority.is_empty() {
-        return false;
-    }
-    if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, suffix)) = rest.split_once(']') else {
-            return false;
-        };
-        if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        return suffix.is_empty()
-            || suffix
-                .strip_prefix(':')
-                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if host.is_empty()
-        || host.len() > 253
-        || host.starts_with('.')
-        || host.ends_with('.')
-        || host.contains("..")
-        || !host
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-    {
-        return false;
-    }
-    match port {
-        Some(port) => port.parse::<u16>().is_ok_and(|port| port > 0),
-        None => true,
-    }
-}
-
-fn safe_catalog_base_url(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > MAX_CATALOG_URL_BYTES
-        || value.trim() != value
-        || value.chars().any(|ch| {
-            ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#' | '\\' | '@' | '%')
-        })
-    {
-        return false;
-    }
-    let Some((scheme, rest)) = value.split_once("://") else {
-        return false;
-    };
-    if !matches!(scheme, "http" | "https") {
-        return false;
-    }
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, path)) => (authority, Some(path)),
-        None => (rest, None),
-    };
-    if !safe_catalog_authority(authority) {
-        return false;
-    }
-    let Some(path) = path else {
-        return true;
-    };
-    if path.is_empty() {
-        return true;
-    }
-    if path.starts_with('/') {
-        return false;
-    }
-    let mut segments = path.split('/').peekable();
-    while let Some(segment) = segments.next() {
-        if segment == "." || segment == ".." {
-            return false;
-        }
-        if segment.is_empty() && segments.peek().is_some() {
-            return false;
-        }
-        if !segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
-        {
-            return false;
-        }
-        if catalog_credential_like(segment) {
-            return false;
-        }
-    }
-    true
 }
 
 fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
@@ -327,25 +122,19 @@ fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let model_id = object.get("id").and_then(Value::as_str).unwrap_or_default();
-        let api = object
-            .get("api")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let base_url = object
-            .get("baseUrl")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !safe_catalog_name(provider)
-            || !safe_catalog_model_id(model_id)
-            || !safe_catalog_name(api)
-            || !safe_catalog_base_url(base_url)
-        {
+        if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
             continue;
         }
+        let Ok(api) = optional_catalog_field(object, "api", safe_catalog_name) else {
+            continue;
+        };
+        let Ok(base_url) = optional_catalog_field(object, "baseUrl", safe_catalog_base_url) else {
+            continue;
+        };
         let model = ModelInfo {
             model_id: model_id.to_owned(),
-            api: Some(api.to_owned()),
-            base_url: Some(base_url.to_owned()),
+            api,
+            base_url,
         };
         if let Some(existing) = providers
             .iter_mut()
@@ -367,6 +156,7 @@ struct Timeouts {
     command: Duration,
     ready: Duration,
     result: Duration,
+    catalog: Duration,
 }
 
 impl Default for Timeouts {
@@ -375,6 +165,7 @@ impl Default for Timeouts {
             command: COMMAND_BUDGET,
             ready: READY_BUDGET,
             result: RESULT_BUDGET,
+            catalog: DEFAULT_CATALOG_BUDGET,
         }
     }
 }
@@ -396,6 +187,7 @@ impl From<OmpRpcTimeouts> for Timeouts {
             command: timeouts.command,
             ready: timeouts.ready,
             result: timeouts.result,
+            catalog: DEFAULT_CATALOG_BUDGET,
         }
     }
 }
@@ -436,6 +228,13 @@ impl OmpRpcDriver {
         }
     }
 
+    /// Overrides the catalog read budget without changing command/ready/result bounds.
+    #[must_use]
+    pub fn with_catalog_timeout(mut self, catalog: Duration) -> Self {
+        self.timeouts.catalog = catalog;
+        self
+    }
+
     /// Creates a test driver whose catalog read uses `home` instead of the ambient `HOME`.
     #[must_use]
     pub fn with_catalog_home(home: impl Into<PathBuf>) -> OmpRpcCatalogDriver {
@@ -447,11 +246,107 @@ impl OmpRpcDriver {
 }
 
 impl OmpRpcCatalogDriver {
+    /// Overrides the catalog read budget without changing command/ready/result bounds.
+    #[must_use]
+    pub fn with_catalog_timeout(mut self, catalog: Duration) -> Self {
+        self.timeouts.catalog = catalog;
+        self
+    }
+
     fn base(&self) -> OmpRpcDriver {
         OmpRpcDriver {
             timeouts: self.timeouts,
         }
     }
+}
+
+fn write_private_overlay(path: &Path) -> Result<(), Refused> {
+    use std::io::Write;
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC offline overlay cannot be written"))?;
+    file.write_all(OFFLINE_OVERLAY.as_bytes())
+        .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC offline overlay cannot be written"))
+}
+
+async fn drain_stderr(mut stderr: ChildStderr, tail: Arc<std::sync::Mutex<Vec<u8>>>) {
+    use tokio::io::AsyncReadExt;
+
+    let mut buffer = [0_u8; 4096];
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let Ok(mut guard) = tail.lock() else {
+                    break;
+                };
+                guard.extend_from_slice(&buffer[..read]);
+                let excess = guard.len().saturating_sub(MAX_STDERR_TAIL_BYTES);
+                if excess > 0 {
+                    guard.drain(..excess);
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_stderr_tail(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let https: [char; 8] = ['h', 't', 't', 'p', 's', ':', '/', '/'];
+        let http: [char; 7] = ['h', 't', 't', 'p', ':', '/', '/'];
+        let is_https = chars[index..].starts_with(&https);
+        let is_http = !is_https && chars[index..].starts_with(&http);
+        if is_https || is_http {
+            index += if is_https { https.len() } else { http.len() };
+            while index < chars.len()
+                && !chars[index].is_whitespace()
+                && !chars[index].is_control()
+            {
+                index += 1;
+            }
+            out.push_str("[url]");
+            continue;
+        }
+        let ch = chars[index];
+        if ch.is_ascii_alphanumeric() {
+            let mut end = index + 1;
+            while end < chars.len() && chars[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end - index >= 24 {
+                out.push_str("[redacted]");
+            } else {
+                out.extend(&chars[index..end]);
+            }
+            index = end;
+            continue;
+        }
+        if ch.is_control() {
+            index += 1;
+            continue;
+        }
+        out.push(ch);
+        index += 1;
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let start = chars.len().saturating_sub(MAX_STDERR_DIAGNOSTIC_CHARS);
+    Some(chars[start..].iter().collect())
 }
 
 async fn read_catalog(
@@ -469,15 +364,28 @@ async fn read_catalog(
             "runtime transport is not omp RPC",
         ));
     }
-    let cwd = crate::native::catalog_dir::CatalogCwd::new()?;
+    let cwd = CatalogCwd::new()?;
+    let overlay_file = cwd.path().join("offline-overlay.yml");
+    write_private_overlay(&overlay_file)?;
+    let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
+    let overlay_arg = overlay_path.to_string_lossy().into_owned();
     let raw_args = [
         "--mode",
         "rpc",
         "--no-session",
         "--no-tools",
+        "--no-context-files",
+        "--no-rules",
+        "--no-skills",
         "--no-extensions",
         "--no-lsp",
         "--no-pty",
+        "--no-judge",
+        "--no-spotlight",
+        "--no-title",
+        "--no-ui",
+        "--config",
+        overlay_arg.as_str(),
         "--offline",
     ];
     let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
@@ -493,8 +401,8 @@ async fn read_catalog(
     if let Some(home) = home {
         env.push(("HOME".to_owned(), home));
     }
-    let spawned = Supervisor::new()
-        .spawn(SpawnSpec {
+    let (spawned, stderr) = Supervisor::new()
+        .spawn_with_stderr(SpawnSpec {
             program: verified.canonical.as_path(),
             args: &args,
             cwd: cwd.path(),
@@ -510,6 +418,8 @@ async fn read_catalog(
             source: Some(Box::new(error)),
         })?;
     let (tree, stdio) = spawned.into_parts();
+    let stderr_tail = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail)));
     let (sender, frames) = mpsc::channel(64);
     let reader = tokio::spawn(read_frames(stdio.stdout, sender));
     /* Catalog read never sends an assistant message; identity observation is inert. */
@@ -549,7 +459,7 @@ async fn read_catalog(
             "models",
             "get_available_models",
             Map::new(),
-            timeouts.command,
+            timeouts.catalog,
             &cancel_requested,
             &cancel_notify,
             &consent,
@@ -561,6 +471,7 @@ async fn read_catalog(
     .await;
     match result {
         Ok(providers) => {
+            stderr_task.abort();
             let proof = reclaim_process(
                 process,
                 ReclaimReason::Shutdown,
@@ -580,7 +491,21 @@ async fn read_catalog(
                 AbortObservation::NotRequested,
             )
             .await;
-            Err(with_reclaim_verdict(error, ensure_reclaimed(proof)))
+            if tokio::time::timeout(Duration::from_millis(100), &mut stderr_task)
+                .await
+                .is_err()
+            {
+                stderr_task.abort();
+            }
+            let tail = stderr_tail
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default();
+            let mut error = with_reclaim_verdict(error, ensure_reclaimed(proof));
+            if let Some(diagnostic) = sanitize_stderr_tail(&tail) {
+                error.message = format!("{} (stderr: {diagnostic})", error.message);
+            }
+            Err(error)
         }
     }
 }

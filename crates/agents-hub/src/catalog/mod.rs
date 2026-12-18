@@ -1,0 +1,505 @@
+//! Shared model catalog sanitizers, budget and private working directory.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use crate::{Refusal, Refused};
+
+/// Maximum byte length of a catalog provider/name-like value.
+pub const MAX_CATALOG_NAME_BYTES: usize = 128;
+/// Maximum byte length of a catalog model identifier.
+pub const MAX_CATALOG_MODEL_BYTES: usize = 256;
+/// Maximum byte length of a catalog base URL.
+pub const MAX_CATALOG_URL_BYTES: usize = 2048;
+/// Default bound for one headless catalog read.
+pub const DEFAULT_CATALOG_BUDGET: Duration = Duration::from_secs(60);
+
+const MAX_CATALOG_UNBROKEN_ALNUM: usize = 48;
+const MAX_CATALOG_MIXED_ALNUM: usize = 32;
+
+fn catalog_credential_prefixed(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    if lower.starts_with("sk-") {
+        return lower.starts_with("sk-proj-")
+            || lower.starts_with("sk-ant-")
+            || segment.len() >= 20;
+    }
+    [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxr-",
+        "xoxs-",
+        "xoxc-",
+        "xoxe-",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        || segment.starts_with("AKIA")
+        || segment.starts_with("ASIA")
+        || segment.starts_with("AIza")
+        || segment.starts_with("ya29.")
+        || (segment.starts_with("eyJ") && segment.len() > 16)
+}
+
+fn catalog_credential_word(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if matches!(
+        compact.as_str(),
+        "apikey"
+            | "privatekey"
+            | "accesskey"
+            | "secretkey"
+            | "sessionkey"
+            | "accesstoken"
+            | "authtoken"
+            | "authsecret"
+            | "authkey"
+            | "refreshtoken"
+            | "idtoken"
+    ) {
+        return true;
+    }
+    let parts: Vec<&str> = lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| {
+        matches!(
+            *part,
+            "secret"
+                | "password"
+                | "passwd"
+                | "credential"
+                | "credentials"
+                | "bearer"
+                | "authorization"
+        )
+    }) {
+        return true;
+    }
+    parts.windows(2).any(|pair| {
+        matches!(
+            (pair[0], pair[1]),
+            ("api", "key")
+                | ("private", "key")
+                | ("access", "key")
+                | ("secret", "key")
+                | ("session", "key")
+                | ("access", "token")
+                | ("auth", "token")
+                | ("auth", "secret")
+                | ("auth", "key")
+                | ("refresh", "token")
+                | ("id", "token")
+        )
+    })
+}
+
+fn catalog_long_unbroken_alnum(segment: &str) -> bool {
+    let mut run = 0_usize;
+    let mut upper = false;
+    let mut lower = false;
+    let mut digit = false;
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            run += 1;
+            upper |= byte.is_ascii_uppercase();
+            lower |= byte.is_ascii_lowercase();
+            digit |= byte.is_ascii_digit();
+            if run >= MAX_CATALOG_UNBROKEN_ALNUM
+                || (run >= MAX_CATALOG_MIXED_ALNUM && upper && lower && digit)
+            {
+                return true;
+            }
+        } else {
+            run = 0;
+            upper = false;
+            lower = false;
+            digit = false;
+        }
+    }
+    false
+}
+
+fn catalog_credential_like(segment: &str) -> bool {
+    catalog_credential_prefixed(segment)
+        || catalog_credential_word(segment)
+        || catalog_long_unbroken_alnum(segment)
+}
+
+fn catalog_userinfo_like(value: &str) -> bool {
+    value
+        .split_once('@')
+        .is_some_and(|(before, _)| before.contains(':'))
+}
+
+/// Returns whether `value` is a safe catalog provider name or API label.
+#[must_use]
+pub fn safe_catalog_name(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_NAME_BYTES
+        || value.trim() != value
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || value.starts_with('/')
+        || value.contains("..")
+        || value.contains("://")
+        || catalog_userinfo_like(value)
+        || catalog_credential_like(value)
+    {
+        return false;
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'@' | b':'))
+    {
+        return false;
+    }
+    !value.split([':', '@']).any(catalog_credential_like)
+}
+
+/// Returns whether `value` is a safe catalog model identifier.
+#[must_use]
+pub fn safe_catalog_model_id(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_MODEL_BYTES
+        || value.trim() != value
+        || value.starts_with('/')
+        || value.starts_with('.')
+        || value.contains("..")
+        || value.contains("://")
+        || value.contains(":/")
+        || catalog_userinfo_like(value)
+    {
+        return false;
+    }
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/' | b'@')
+    }) {
+        return false;
+    }
+    if value.split(['/', ':', '@']).any(catalog_credential_like) {
+        return false;
+    }
+    !value.split('/').any(str::is_empty)
+}
+
+/// Returns whether `authority` is a safe host with optional port.
+#[must_use]
+pub fn safe_catalog_authority(authority: &str) -> bool {
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port > 0));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+    {
+        return false;
+    }
+    match port {
+        Some(port) => port.parse::<u16>().is_ok_and(|port| port > 0),
+        None => true,
+    }
+}
+
+/// Returns whether `value` is a safe `http`/`https` catalog base URL.
+#[must_use]
+pub fn safe_catalog_base_url(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > MAX_CATALOG_URL_BYTES
+        || value.trim() != value
+        || value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '#' | '\\' | '%'))
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = value.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let boundary = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(boundary);
+    if authority.contains('@') || !safe_catalog_authority(authority) {
+        return false;
+    }
+    if tail.is_empty() {
+        return true;
+    }
+    let (path, query) = match tail.split_once('?') {
+        Some((path, query)) => {
+            if query.is_empty() || query.contains('?') {
+                return false;
+            }
+            (path, Some(query))
+        }
+        None => (tail, None),
+    };
+    if !path.is_empty() {
+        let Some(path) = path.strip_prefix('/') else {
+            return false;
+        };
+        if !path.is_empty() {
+            if path.starts_with('/') {
+                return false;
+            }
+            let mut segments = path.split('/').peekable();
+            while let Some(segment) = segments.next() {
+                if segment == "." || segment == ".." {
+                    return false;
+                }
+                if segment.is_empty() && segments.peek().is_some() {
+                    return false;
+                }
+                if !segment.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'@')
+                }) {
+                    return false;
+                }
+                if catalog_credential_like(segment) {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(query) = query {
+        let Some(version) = query.strip_prefix("api-version=") else {
+            return false;
+        };
+        if version.is_empty()
+            || !version.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// A fresh private working directory for one headless catalog call.
+pub(crate) struct CatalogCwd(PathBuf);
+
+impl CatalogCwd {
+    pub(crate) fn new() -> Result<Self, Refused> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        for _ in 0..100 {
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("agents-hub-catalog-{}-{nonce}", std::process::id()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+        Err(Refused {
+            code: Refusal::SpawnFailed,
+            message: "catalog working directory cannot be created".to_owned(),
+            source: None,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for CatalogCwd {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_sanitizer_accepts_benign_catalog_values() {
+        for value in [
+            "openai",
+            "provider:scoped",
+            "auth0-model",
+            "sk-chat",
+            "gpt-token",
+        ] {
+            assert!(safe_catalog_name(value), "name should accept: {value}");
+        }
+        let lowercase40 = "a".repeat(40);
+        for value in [
+            "openai/gpt-5.4",
+            "alibaba-cn/antdigital/Ling-3.1-flash",
+            "sk-chat",
+            "gpt-token",
+            "auth0-model",
+            "provider:scoped",
+            "anthropic/claude@latest",
+            lowercase40.as_str(),
+        ] {
+            assert!(
+                safe_catalog_model_id(value),
+                "model id should accept: {value}"
+            );
+        }
+        for value in [
+            "alpha.example",
+            "127.0.0.1:43117",
+            "[::1]:8080",
+        ] {
+            assert!(
+                safe_catalog_authority(value),
+                "authority should accept: {value}"
+            );
+        }
+        for value in [
+            "http://127.0.0.1:43117/v1",
+            "http://[::1]:8080/v1",
+            "https://example.test/openai?api-version=2024-06-01",
+        ] {
+            assert!(
+                safe_catalog_base_url(value),
+                "base url should accept: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_sanitizer_rejects_credentials_and_unsafe_values() {
+        let lowercase48 = "a".repeat(48);
+        let mixed = format!("aB3{}", "a".repeat(29));
+        for value in [
+            "sk-proj-abcdef",
+            "sk-aaaaaaaaaaaaaaaaa",
+            "ghp_x",
+            "AKIA",
+            "AIza",
+            "eyJaaaaaaaaaaaaaa",
+            "api_key",
+            "secret",
+            "password",
+            "passwd",
+            "credentials",
+            "bearer",
+            "authorization",
+            lowercase48.as_str(),
+            mixed.as_str(),
+            "user:pass@gateway.example",
+            "/absolute",
+            ".leading",
+            "..",
+            "https://host",
+        ] {
+            assert!(
+                !safe_catalog_name(value),
+                "name should reject: {value}"
+            );
+        }
+        for value in [
+            "sk-proj-abcdef",
+            "sk-aaaaaaaaaaaaaaaaa",
+            "ghp_x",
+            "AKIA",
+            "AIza",
+            "eyJaaaaaaaaaaaaaa",
+            "api_key",
+            "access_token",
+            "auth_secret",
+            lowercase48.as_str(),
+            mixed.as_str(),
+            "user:pass@gateway.example",
+            "/absolute",
+            "../escape",
+            "https://host/v1",
+            "org/secret-token",
+        ] {
+            assert!(
+                !safe_catalog_model_id(value),
+                "model id should reject: {value}"
+            );
+        }
+        for value in [
+            "https://user@host/",
+            "https://user:pass@host/",
+            "https://host/?token=x",
+            "https://host/#frag",
+            "https://host/?api-version=x&sig=y",
+            "https://host/?api-version=",
+            "https://host/?api-version=a?b",
+            "https://host/%2e",
+            "https://host\\path",
+            "https://host/secret/v1",
+            "file://localhost/x",
+            "https://host/\n",
+            "https://host:0/v1",
+        ] {
+            assert!(
+                !safe_catalog_base_url(value),
+                "base url should reject: {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_cwd_is_private_and_removed_on_drop() {
+        let cwd = CatalogCwd::new().expect("catalog cwd");
+        let path = cwd.path().to_path_buf();
+        assert!(path.starts_with(std::env::temp_dir()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path)
+                    .expect("cwd metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
+        drop(cwd);
+        assert!(!path.exists());
+    }
+}

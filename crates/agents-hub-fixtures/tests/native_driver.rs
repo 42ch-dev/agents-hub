@@ -578,6 +578,117 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
     assert_no_group_members(catalog_pid(catalog_home.path())).await;
 }
 
+async fn codex_catalog_from_script(script: &str) -> Result<agents_hub::ModelCatalog, Refused> {
+    let fixture = Fixture::new("script");
+    let executable = fixture.home.join("bin/codex");
+    fs::write(&executable, script).expect("install codex script");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("script mode");
+    let transport = Transport::NativeSdk {
+        sdk: agents_hub::Sdk::Codex,
+        args: Vec::new(),
+    };
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "codex".to_owned(),
+        transport,
+        &executable,
+        Vec::new(),
+    )
+    .expect("verified codex script");
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(verified);
+    let catalog_home = catalog_home_for("script");
+    CodexDriver::with_catalog_home(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+}
+
+#[tokio::test]
+async fn catalog_model_list_paginates_sixteen_pages_within_catalog_budget() {
+    let script = r#"#!/bin/sh
+page=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"codexHome":"/fixture","platformFamily":"unix","platformOs":"macos","userAgent":"codex-fixture"}}\n' "$id"
+      ;;
+    *'"method":"model/list"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
+      page=$((page+1))
+      /bin/sleep 0.65
+      if [ "$page" -lt 16 ]; then
+        next="page-$((page+1))"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"page-%d","model":"page-%d","displayName":"page-%d","description":"fixture","defaultReasoningEffort":"medium","hidden":false}],"nextCursor":"%s"}}\n' "$id" "$page" "$page" "$page" "$next"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"page-%d","model":"page-%d","displayName":"page-%d","description":"fixture","defaultReasoningEffort":"medium","hidden":false}],"nextCursor":null}}\n' "$id" "$page" "$page" "$page"
+      fi
+      ;;
+  esac
+done
+"#;
+    let started = std::time::Instant::now();
+    let catalog = codex_catalog_from_script(script)
+        .await
+        .expect("16 pages must fit the 60s catalog budget");
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(10), "elapsed {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(60), "elapsed {elapsed:?}");
+    assert_eq!(catalog.providers.len(), 1);
+    assert_eq!(catalog.providers[0].models.len(), 16);
+    assert_eq!(catalog.providers[0].models[0].model_id, "page-1");
+    assert_eq!(catalog.providers[0].models[15].model_id, "page-16");
+}
+
+#[tokio::test]
+async fn catalog_model_list_page_cap_guard_still_refused() {
+    let script = r#"#!/bin/sh
+page=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"codexHome":"/fixture","platformFamily":"unix","platformOs":"macos","userAgent":"codex-fixture"}}\n' "$id"
+      ;;
+    *'"method":"model/list"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
+      page=$((page+1))
+      next="page-$((page+1))"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"page-%d","model":"page-%d","displayName":"page-%d","description":"fixture","defaultReasoningEffort":"medium","hidden":false}],"nextCursor":"%s"}}\n' "$id" "$page" "$page" "$page" "$next"
+      ;;
+  esac
+done
+"#;
+    let error = codex_catalog_from_script(script)
+        .await
+        .expect_err("page cap must refuse");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(error.message.contains("page bound"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn catalog_model_list_repeated_cursor_guard_still_refused() {
+    let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"codexHome":"/fixture","platformFamily":"unix","platformOs":"macos","userAgent":"codex-fixture"}}\n' "$id"
+      ;;
+    *'"method":"model/list"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"same-page","model":"same-page","displayName":"same-page","description":"fixture","defaultReasoningEffort":"medium","hidden":false}],"nextCursor":"same-page"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    let error = codex_catalog_from_script(script)
+        .await
+        .expect_err("repeated cursor must refuse");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(error.message.contains("repeated its cursor"), "{}", error.message);
+}
+
 async fn probe_failure_peer(
     fixture: &Fixture,
     script: &str,

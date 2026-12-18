@@ -25,6 +25,7 @@
 mod acp_agent;
 mod adaptation;
 mod capability;
+pub mod catalog;
 mod contracts;
 pub mod discovery;
 mod handles;
@@ -71,6 +72,8 @@ pub use native::{ClaudeDriver, ClaudeSession};
 pub use native::{CodexCatalogDriver, CodexDriver, CodexSession};
 #[cfg(feature = "dsh")]
 pub use native::{DshApi, DshDriver, DshModelConfig, DshSession, DshTimeouts};
+#[cfg(feature = "omp-rpc")]
+pub use native::drivers::omp_rpc::RpcWriteObservation;
 #[cfg(feature = "omp-rpc")]
 pub use native::{OmpRpcCatalogDriver, OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 #[cfg(feature = "pi-rpc")]
