@@ -21,6 +21,7 @@ use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{AbortObservation, ReclaimRequest, Supervisor};
 use agents_hub::{
     Driver, PermissionMode, Refusal, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
+    VerifiedRuntime,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -102,7 +103,7 @@ impl Harness {
             env: HashMap::new(),
         };
         let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
-        let runtime = report
+        let discovered = report
             .candidates
             .iter()
             .find_map(|(command, verdict)| match (command.as_str(), verdict) {
@@ -110,6 +111,22 @@ impl Harness {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("fixture not discovered: {:?}", report.candidates));
+        let verified = registry
+            .resolve(&discovered)
+            .expect("discovered fixture runtime");
+        let runtime = registry.issue(
+            VerifiedRuntime::verify(
+                verified.entry_id.clone(),
+                verified.transport.clone(),
+                &verified.canonical,
+                verified.args.clone(),
+            )
+            .expect("re-verify fixture runtime")
+            .with_launch(
+                None,
+                vec!["FIXTURE_PLAN".to_owned(), "FIXTURE_PID_FILE".to_owned()],
+            ),
+        );
         Self {
             _root: root,
             _guard: guard,

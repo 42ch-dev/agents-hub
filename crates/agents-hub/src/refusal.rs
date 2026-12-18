@@ -17,8 +17,8 @@ pub enum Refusal {
     /// The runtime probe did not complete successfully.
     #[error("probe failed")]
     ProbeFailed,
-    /// The runtime file is not a trusted executable.
-    #[error("file is not a trusted executable")]
+    /// The runtime file is not a trusted file.
+    #[error("file is not trusted")]
     UntrustedFile,
     /// The runtime handle was never issued or is no longer valid.
     #[error("unknown runtime handle")]

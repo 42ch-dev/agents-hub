@@ -1176,6 +1176,29 @@ const PAIRS: &[Pair] = &[
         ],
     ),
     Pair::dto(
+        "ClientInfo",
+        "ClientInfoView",
+        &[
+            field!(agents_hub::ClientInfo, name, "name: string"),
+            field!(agents_hub::ClientInfo, version, "version: string"),
+        ],
+    ),
+    Pair::dto(
+        "AcpAgentSpec",
+        "AcpAgentSpecView",
+        &[
+            field!(agents_hub::AcpAgentSpec, id, "id: string"),
+            field!(agents_hub::AcpAgentSpec, program, "program: string"),
+            field!(agents_hub::AcpAgentSpec, argv, "argv: (string)[]"),
+            field!(
+                agents_hub::AcpAgentSpec,
+                client_info,
+                "clientInfo?: ClientInfoView | null"
+            ),
+            field!(agents_hub::AcpAgentSpec, env_keys, "envKeys: (string)[]"),
+        ],
+    ),
+    Pair::dto(
         "TurnRequestView",
         "TurnRequestView",
         &[
@@ -1222,6 +1245,11 @@ const PAIRS: &[Pair] = &[
         "AgentsHub::open_session",
         "AgentsHub::openSession",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
+    ),
+    Pair::method(
+        "AgentsHub::register_acp_agent",
+        "AgentsHub::registerAcpAgent",
+        "registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>",
     ),
     Pair::dto(
         "AgentsHub::cwd",
@@ -1723,9 +1751,11 @@ fn rust_nshm_parity_has_zero_gaps() {
 
 #[test]
 fn rust_names_exist() {
+    let _ = TypeId::of::<agents_hub::AcpAgentSpec>();
     let _ = TypeId::of::<agents_hub::Adaptation>();
     let _ = TypeId::of::<agents_hub::AdaptationReason>();
     let _ = TypeId::of::<agents_hub::AdaptationStatus>();
+    let _ = TypeId::of::<agents_hub::ClientInfo>();
     let _ = TypeId::of::<agents_hub::Capabilities>();
     let _ = TypeId::of::<agents_hub::AgenticSession>();
     let _ = TypeId::of::<agents_hub::Attestation>();
@@ -1800,6 +1830,7 @@ fn rust_names_exist() {
     let _ = agents_hub::AgentsHub::probe;
     let _ = agents_hub::AgentsHub::list_models;
     let _ = agents_hub::AgentsHub::open_session;
+    let _ = agents_hub::AgentsHub::register_acp_agent;
     let _ = std::any::type_name::<agents_hub_nshm::ContractView>();
     let _ = std::any::type_name::<agents_hub_nshm::TurnRequestView>();
     let _ = std::any::type_name::<agents_hub_nshm::ModelSelectionView>();
@@ -2078,6 +2109,34 @@ fn rust_projection_sources_are_anchored() {
         "pure_reasoning"
     );
     assert_eq!(agents_hub::SessionProfile::OneShot.as_str(), "one_shot");
+
+    // AcpAgentSpec/ClientInfo -> AcpAgentSpecView/ClientInfoView
+    let _ = |spec: &agents_hub::AcpAgentSpec| {
+        let _: &String = &spec.id;
+        let _: &String = &spec.program;
+        let _: &Vec<String> = &spec.argv;
+        let _: &Option<agents_hub::ClientInfo> = &spec.client_info;
+        let _: &Vec<String> = &spec.env_keys;
+    };
+    let _ = |info: &agents_hub::ClientInfo| {
+        let _: &String = &info.name;
+        let _: &String = &info.version;
+    };
+    let _ = |view: &agents_hub_nshm::AcpAgentSpecView| {
+        let _: &String = &view.id;
+        let _: &String = &view.program;
+        let _: &Vec<String> = &view.argv;
+        let _: &Option<agents_hub_nshm::ClientInfoView> = &view.client_info;
+        let _: &Vec<String> = &view.env_keys;
+    };
+    let _ = |view: &agents_hub_nshm::ClientInfoView| {
+        let _: &String = &view.name;
+        let _: &String = &view.version;
+    };
+    let _: fn(agents_hub_nshm::AcpAgentSpecView) -> agents_hub::AcpAgentSpec =
+        agents_hub::AcpAgentSpec::from;
+    let _: fn(agents_hub_nshm::ClientInfoView) -> agents_hub::ClientInfo =
+        agents_hub::ClientInfo::from;
 
     // NSHM input views -> their generated declarations
     let _ = |view: &agents_hub_nshm::ContractView| {
