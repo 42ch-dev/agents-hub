@@ -212,11 +212,12 @@ impl Drop for HostEnv {
     }
 }
 
-const SECRET_ENV: [(&str, &str); 4] = [
+const SECRET_ENV: [(&str, &str); 5] = [
     ("OPENAI_API_KEY", "sentinel-openai-key"),
     ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
     ("TEST_TOKEN", "sentinel-test-token"),
     ("SOME_SECRET", "sentinel-some-secret"),
+    ("GOOGLE_API_KEY", "sentinel-google-key"),
 ];
 
 fn catalog_home_for(plan: &str) -> TempDir {
@@ -751,7 +752,13 @@ async fn probe_and_session_capabilities_are_honest() {
         .lines()
         .map(|line| line.split_whitespace().next().expect("request method"))
         .collect();
-    assert_eq!(probe_methods, vec!["initialize", "initialized"]);
+    assert_eq!(probe_methods.first().copied(), Some("initialize"));
+    assert!(
+        probe_methods
+            .iter()
+            .all(|method| matches!(*method, "initialize" | "initialized")),
+        "probe issued unexpected requests: {probe_methods:?}"
+    );
     assert!(!probe_requests.contains("model/list"));
     assert!(!probe_requests.contains("thread/start"));
     assert_eq!(

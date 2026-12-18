@@ -61,6 +61,44 @@ fn lock_env() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+struct HostEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl HostEnv {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(name, value) in vars {
+            saved.push((name, std::env::var_os(name)));
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for HostEnv {
+    fn drop(&mut self) {
+        for (name, value) in self.saved.drain(..) {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+const SECRET_ENV: [(&str, &str); 5] = [
+    ("OPENAI_API_KEY", "sentinel-openai-key"),
+    ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
+    ("TEST_TOKEN", "sentinel-test-token"),
+    ("SOME_SECRET", "sentinel-some-secret"),
+    ("GOOGLE_API_KEY", "sentinel-google-key"),
+];
+
 struct Fixture {
     _root: TempDir,
     home: PathBuf,
@@ -264,6 +302,22 @@ fn assert_no_private_home(dir: &Path) {
     );
 }
 
+fn temp_probe_dirs() -> Vec<PathBuf> {
+    let prefix = format!(".pi-rpc-probe-{}-", std::process::id());
+    let mut dirs: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
+        .expect("temp dir")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
 fn read_args(dir: &Path) -> Vec<String> {
     let value: Value =
         serde_json::from_str(&fs::read_to_string(dir.join("fixture-args.json")).expect("args"))
@@ -366,6 +420,7 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
             resume: false,
         }
     );
+    let before = temp_probe_dirs();
     let report = driver
         .probe(&runtime, &registry)
         .await
@@ -373,6 +428,11 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
     assert_eq!(report.driver, DriverId::PiRpc);
     assert_eq!(report.runtime, runtime);
     assert_eq!(report.negotiated, driver.declared());
+    assert_eq!(
+        temp_probe_dirs(),
+        before,
+        "probe directory was not cleaned up"
+    );
 
     let wrong = agents_hub::VerifiedRuntime::verify(
         "wrong".to_owned(),
@@ -392,6 +452,13 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
 #[tokio::test]
 async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_file_args() {
     let _env = lock_env();
+    let mut vars = SECRET_ENV.to_vec();
+    vars.extend([
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ]);
+    let _host_env = HostEnv::set(&vars);
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -443,6 +510,28 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
             "allowlisted env mismatch: {name}"
         );
     }
+    for (name, value) in SECRET_ENV {
+        assert!(
+            !env.contains_key(name),
+            "secret env variable forwarded: {name}"
+        );
+        assert!(
+            !env.values().any(|candidate| candidate == value),
+            "secret env value leaked: {name}"
+        );
+    }
+    assert_eq!(
+        env.get("XDG_CONFIG_HOME").map(String::as_str),
+        Some("/tmp/agents-hub-xdg")
+    );
+    assert_eq!(
+        env.get("HTTPS_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:9")
+    );
+    assert_eq!(
+        env.get("SSL_CERT_FILE").map(String::as_str),
+        Some("/tmp/agents-hub-cert.pem")
+    );
     assert_no_private_home(&dir);
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);

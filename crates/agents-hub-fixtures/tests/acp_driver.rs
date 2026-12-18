@@ -30,6 +30,45 @@ fn fixture_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
+struct HostEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl HostEnv {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(name, value) in vars {
+            saved.push((name, std::env::var_os(name)));
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for HostEnv {
+    fn drop(&mut self) {
+        for (name, value) in self.saved.drain(..) {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+const SECRET_ENV: [(&str, &str); 6] = [
+    ("OPENAI_API_KEY", "sentinel-openai-key"),
+    ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
+    ("TEST_TOKEN", "sentinel-test-token"),
+    ("SOME_SECRET", "sentinel-some-secret"),
+    ("GOOGLE_API_KEY", "sentinel-google-key"),
+    ("AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET", "must-not-leak"),
+];
+
 fn fixture_env_keys() -> Vec<String> {
     vec!["FIXTURE_PLAN".to_owned(), "FIXTURE_PID_FILE".to_owned()]
 }
@@ -1043,12 +1082,14 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     let wrapper = root.path().join("env-wrapper");
     fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
     set_mode(&wrapper, 0o755);
-    let secret = "AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET";
-    // SAFETY: the fixture lock serializes env mutation across this test binary.
-    unsafe {
-        std::env::set_var("FIXTURE_PLAN", "echo 1 1");
-        std::env::set_var(secret, "must-not-leak");
-    }
+    let mut vars = SECRET_ENV.to_vec();
+    vars.extend([
+        ("FIXTURE_PLAN", "echo 1 1"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ]);
+    let _host_env = HostEnv::set(&vars);
     let registry = RuntimeRegistry::new();
     let transport = Transport::Acp {
         args: vec![
@@ -1065,13 +1106,10 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     .expect("verify env wrapper")
     .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
     let runtime = registry.issue(verified);
-    let result = AcpDriver::new().probe(&runtime, &registry).await;
-    // SAFETY: the fixture lock serializes env mutation across this test binary.
-    unsafe {
-        std::env::remove_var(secret);
-        std::env::remove_var("FIXTURE_PLAN");
-    }
-    result.expect("probe through env wrapper");
+    AcpDriver::new()
+        .probe(&runtime, &registry)
+        .await
+        .expect("probe through env wrapper");
     let env_text = fs::read_to_string(&env_out).expect("child environment");
     let child: std::collections::HashMap<&str, &str> = env_text
         .lines()
@@ -1118,9 +1156,27 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
         }
     }
     assert_eq!(child.get("FIXTURE_PLAN").copied(), Some("echo 1 1"));
-    assert!(
-        !child.contains_key(secret),
-        "unrelated secret env was forwarded"
+    for (name, value) in SECRET_ENV {
+        assert!(
+            !child.contains_key(name),
+            "secret env variable was forwarded: {name}"
+        );
+        assert!(
+            !env_text.contains(value),
+            "secret env value leaked to child: {name}"
+        );
+    }
+    assert_eq!(
+        child.get("XDG_CONFIG_HOME").copied(),
+        Some("/tmp/agents-hub-xdg")
+    );
+    assert_eq!(
+        child.get("HTTPS_PROXY").copied(),
+        Some("http://127.0.0.1:9")
+    );
+    assert_eq!(
+        child.get("SSL_CERT_FILE").copied(),
+        Some("/tmp/agents-hub-cert.pem")
     );
 }
 

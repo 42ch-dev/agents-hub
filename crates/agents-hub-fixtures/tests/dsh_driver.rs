@@ -60,6 +60,44 @@ fn lock_env() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+struct HostEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl HostEnv {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(name, value) in vars {
+            saved.push((name, std::env::var_os(name)));
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for HostEnv {
+    fn drop(&mut self) {
+        for (name, value) in self.saved.drain(..) {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+const SECRET_ENV: [(&str, &str); 5] = [
+    ("OPENAI_API_KEY", "sentinel-openai-key"),
+    ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
+    ("TEST_TOKEN", "sentinel-test-token"),
+    ("SOME_SECRET", "sentinel-some-secret"),
+    ("GOOGLE_API_KEY", "sentinel-google-key"),
+];
+
 struct Fixture {
     _root: TempDir,
     home: PathBuf,
@@ -486,6 +524,13 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
 #[tokio::test]
 async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     let _lock = lock_env();
+    let mut vars = SECRET_ENV.to_vec();
+    vars.extend([
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ]);
+    let _host_env = HostEnv::set(&vars);
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -531,6 +576,30 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     assert!(env_object.contains_key("DSH_ATTEMPT_ID"));
     assert!(!env_object.contains_key("DSH_LAUNCH_MONO_NS"));
     assert!(!env_object.contains_key("DEEPSEEK_API_KEY"));
+    for (name, value) in SECRET_ENV {
+        assert!(
+            !env_object.contains_key(name),
+            "secret env variable leaked to child: {name}"
+        );
+        assert!(
+            !env_object
+                .values()
+                .any(|entry| entry.as_str() == Some(value)),
+            "secret env value leaked to child: {name}"
+        );
+    }
+    assert_eq!(
+        env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
+        Some("/tmp/agents-hub-xdg")
+    );
+    assert_eq!(
+        env_object.get("HTTPS_PROXY").and_then(Value::as_str),
+        Some("http://127.0.0.1:9")
+    );
+    assert_eq!(
+        env_object.get("SSL_CERT_FILE").and_then(Value::as_str),
+        Some("/tmp/agents-hub-cert.pem")
+    );
     let attempt = attempt_dir(&env);
     assert!(attempt.starts_with(std::env::temp_dir()));
     assert_ne!(env["HOME"].as_str(), attempt.to_str());

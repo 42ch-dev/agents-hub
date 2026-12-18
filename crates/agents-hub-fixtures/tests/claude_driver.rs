@@ -346,6 +346,7 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
         ("TEST_TOKEN", "sentinel-test-token"),
         ("SOME_SECRET", "sentinel-some-secret"),
+        ("GOOGLE_API_KEY", "sentinel-google-key"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
         ("http_proxy", "http://127.0.0.1:9"),
@@ -424,6 +425,7 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         "ANTHROPIC_API_KEY",
         "TEST_TOKEN",
         "SOME_SECRET",
+        "GOOGLE_API_KEY",
     ] {
         assert!(
             !env.contains_key(secret),
@@ -435,6 +437,7 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         "sentinel-anthropic-key",
         "sentinel-test-token",
         "sentinel-some-secret",
+        "sentinel-google-key",
     ] {
         assert!(
             !env_text.contains(sentinel),
