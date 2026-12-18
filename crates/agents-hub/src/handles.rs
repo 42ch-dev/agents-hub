@@ -170,21 +170,52 @@ pub(crate) fn validate_owner(owner: u32, caller: u32) -> Result<(), String> {
     Ok(())
 }
 
+const SHEBANG_LINE_LIMIT: usize = 4096;
+
 fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
     use std::io::Read as _;
+
     let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
     let mut prefix = [0_u8; 2];
-    if file.read_exact(&mut prefix).is_err() {
+    let mut filled = 0;
+    while filled < prefix.len() {
+        let count = file
+            .read(&mut prefix[filled..])
+            .map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        filled += count;
+    }
+    if filled < 2 || prefix != *b"#!" {
         return Ok(None);
     }
-    if prefix != *b"#!" {
-        return Ok(None);
+    let mut line = Vec::new();
+    let mut chunk = [0_u8; 512];
+    loop {
+        let count = file.read(&mut chunk).map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        let bytes = &chunk[..count];
+        if let Some(index) = bytes.iter().position(|byte| *byte == b'\n') {
+            if line.len() + index > SHEBANG_LINE_LIMIT {
+                return Err("shebang line exceeds 4096 bytes".to_owned());
+            }
+            line.extend_from_slice(&bytes[..index]);
+            break;
+        }
+        if line.len() + count > SHEBANG_LINE_LIMIT {
+            return Err("shebang line exceeds 4096 bytes".to_owned());
+        }
+        line.extend_from_slice(bytes);
     }
-    let mut line = String::new();
-    file.take(4096)
-        .read_to_string(&mut line)
-        .map_err(|error| error.to_string())?;
-    let interpreter = line.split_whitespace().next().ok_or("empty shebang")?;
+    let text = std::str::from_utf8(&line).map_err(|_| "shebang line is not UTF-8".to_owned())?;
+    let trimmed = text.trim_start_matches([' ', '\t']);
+    let interpreter = trimmed.split([' ', '\t']).next().unwrap_or("");
+    if interpreter.is_empty() {
+        return Err("empty shebang".to_owned());
+    }
     if !Path::new(interpreter).is_absolute() {
         return Err("shebang interpreter is not absolute".to_owned());
     }
@@ -490,6 +521,61 @@ mod tests {
                 .expect_err("group-writable fixture")
                 .code,
             Refusal::UntrustedFile
+        );
+    }
+
+    #[test]
+    fn shebang_parses_only_the_bounded_first_line() {
+        use std::fs;
+
+        use super::shebang_interpreter;
+
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let script = |body: &[u8]| {
+            let path = directory.path().join(format!("script-{}", body.len()));
+            fs::write(&path, body).expect("write script");
+            path
+        };
+        assert_eq!(
+            shebang_interpreter(&script(b"#!/bin/sh\nexit 0\n")).expect("plain shebang"),
+            Some(std::path::PathBuf::from("/bin/sh"))
+        );
+        assert_eq!(
+            shebang_interpreter(&script(b"#!\t/usr/bin/env python\r\n")).expect("tab separator"),
+            Some(std::path::PathBuf::from("/usr/bin/env"))
+        );
+        for (label, body) in [
+            ("empty first line", b"#!\n/usr/bin/env\n".as_slice()),
+            ("whitespace first line", b"#!   \n/bin/sh\n"),
+            ("bare shebang", b"#!"),
+            ("relative interpreter", b"#!bin/sh\n"),
+            ("non-UTF8 first line", b"#!/bin/\xffsh\n"),
+            ("overlong first line", b"#!/bin/sh # long\n"),
+        ] {
+            if label == "overlong first line" {
+                let mut long = b"#!".to_vec();
+                long.extend(std::iter::repeat_n(b'a', 4097));
+                assert!(shebang_interpreter(&script(&long)).is_err(), "{label}");
+                continue;
+            }
+            assert!(
+                shebang_interpreter(&script(body)).is_err(),
+                "{label} must be rejected"
+            );
+        }
+        assert!(
+            shebang_interpreter(&script(b"#!/bin/sh\n\xff\xfe body\n")).is_ok(),
+            "non-UTF8 body after the first line is ignored"
+        );
+        assert!(
+            shebang_interpreter(directory.path()).is_err(),
+            "read error must propagate"
+        );
+        assert_eq!(
+            shebang_interpreter(&script(b"ex"))
+                .expect("short file without shebang")
+                .map(|path| path.to_string_lossy().into_owned()),
+            None
         );
     }
 

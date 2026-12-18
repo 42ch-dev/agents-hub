@@ -554,6 +554,33 @@ mod tests {
     }
 
     #[test]
+    fn trusted_file_parses_only_the_first_shebang_line() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let root = temp.path();
+        let interpreter = root.join("interpreter");
+        fs::write(&interpreter, "#!/bin/sh\nexit 0\n").expect("write interpreter");
+        fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o755)).expect("set mode");
+        let empty_first = root.join("empty-first");
+        fs::write(
+            &empty_first,
+            format!("#!\n{}\nexit 0\n", interpreter.display()),
+        )
+        .expect("write script");
+        fs::set_permissions(&empty_first, fs::Permissions::from_mode(0o755)).expect("set mode");
+        assert!(
+            trusted_file(&empty_first, current_uid())
+                .expect_err("empty first line")
+                .contains("empty shebang")
+        );
+        let non_utf8_body = root.join("non-utf8-body");
+        let mut body = format!("#!{}\n", interpreter.display()).into_bytes();
+        body.extend_from_slice(&[0xff, 0xfe, 0x0a]);
+        fs::write(&non_utf8_body, body).expect("write script");
+        fs::set_permissions(&non_utf8_body, fs::Permissions::from_mode(0o755)).expect("set mode");
+        assert!(trusted_file(&non_utf8_body, current_uid()).is_ok());
+    }
+
+    #[test]
     fn trusted_file_rejects_shebang_chains_longer_than_four_files() {
         let temp = tempfile::tempdir().expect("temporary directory");
         let root = temp.path();

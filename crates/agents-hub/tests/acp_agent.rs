@@ -186,6 +186,9 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
         spec.program = "/usr/bin/env".to_owned()
     });
     push("long program", |spec| spec.program = "p".repeat(257));
+    push("nul in argv", |spec| {
+        spec.argv = vec!["bad\0argv-marker".to_owned()]
+    });
     push("empty client name", |spec| {
         spec.client_info = Some(ClientInfo {
             name: String::new(),
@@ -270,7 +273,7 @@ async fn spec_validation_rejects_bad_id_program_and_env_keys() {
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
         assert!(
-            error.message.contains("entry `"),
+            error.message.starts_with("entry `") || error.message.starts_with("entry id: "),
             "{label}: {}",
             error.message
         );
@@ -514,6 +517,94 @@ async fn registered_runtime_is_usable_through_hub_probe_and_open() {
         hub.probe(&handle).await.expect_err("closed handle").code,
         Refusal::UnknownRuntime
     );
+    let reissued = hub
+        .register_acp_agent(baseline_spec("custom-acp-bin"), &fixture.env())
+        .await
+        .expect("re-register after invalidation");
+    assert_ne!(reissued, handle);
+    assert!(hub.registry().resolve(&reissued).is_ok());
+    hub.probe(&reissued)
+        .await
+        .expect("re-verified runtime probes");
+}
+
+#[tokio::test]
+async fn invalid_id_refusal_does_not_echo_the_supplied_value() {
+    let fixture = Fixture::new();
+    fixture.write_program("custom-acp-bin", "#!/bin/sh\nexit 0\n", 0o755);
+    let (hub, _, _, _) = recording_hub(&fixture.cwd);
+    for id in [
+        "custom/agent",
+        "custom\nagent",
+        "custom agent",
+        "custom\u{7}agent",
+    ] {
+        let mut spec = baseline_spec("custom-acp-bin");
+        spec.id = id.to_owned();
+        let error = hub
+            .register_acp_agent(spec, &fixture.env())
+            .await
+            .expect_err(id);
+        assert_eq!(error.code, Refusal::InvalidInput, "{id}");
+        assert!(error.message.starts_with("entry id: "), "{id}: {error}");
+        assert!(!error.message.contains(id), "{id} echoed: {error}");
+        assert!(
+            !error.message.contains(&fixture.root_path()),
+            "{id}: {error}"
+        );
+    }
+    assert!(hub.registry().list().is_empty());
+}
+
+#[tokio::test]
+async fn argv_with_nul_is_invalid_input_without_echo_and_allows_retry() {
+    let fixture = Fixture::new();
+    fixture.write_program("custom-acp-bin", "#!/bin/sh\nexit 0\n", 0o755);
+    let (hub, _, _, _) = recording_hub(&fixture.cwd);
+    let mut spec = baseline_spec("custom-acp-bin");
+    spec.argv = vec!["safe-arg".to_owned(), "bad\0argv-marker".to_owned()];
+    let error = hub
+        .register_acp_agent(spec.clone(), &fixture.env())
+        .await
+        .expect_err("NUL argv");
+    assert_eq!(error.code, Refusal::InvalidInput, "{error}");
+    assert!(error.message.contains("entry `custom-agent`"), "{error}");
+    assert!(
+        !error.message.contains("argv-marker") && !error.message.contains('\0'),
+        "{}",
+        error.message
+    );
+    assert!(hub.registry().list().is_empty());
+    let fixed = AcpAgentSpec {
+        argv: vec![String::new(), "with space".to_owned()],
+        ..spec
+    };
+    let handle = hub
+        .register_acp_agent(fixed, &fixture.env())
+        .await
+        .expect("corrected retry");
+    let verified = hub.registry().resolve(&handle).expect("resolves");
+    assert_eq!(verified.args, vec![String::new(), "with space".to_owned()]);
+}
+
+#[tokio::test]
+async fn invalidated_registration_is_reverified_before_succeeding() {
+    let fixture = Fixture::new();
+    let program = fixture.write_program("custom-acp-bin", "#!/bin/sh\nexit 0\n", 0o755);
+    let (hub, _, _, _) = recording_hub(&fixture.cwd);
+    let spec = baseline_spec("custom-acp-bin");
+    let handle = hub
+        .register_acp_agent(spec.clone(), &fixture.env())
+        .await
+        .expect("registration");
+    hub.registry().invalidate(&handle);
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o775)).expect("program mode");
+    let error = hub
+        .register_acp_agent(spec, &fixture.env())
+        .await
+        .expect_err("re-verification refuses an untrusted program");
+    assert_eq!(error.code, Refusal::UntrustedFile, "{error}");
+    assert!(hub.registry().list().is_empty());
 }
 
 #[cfg(feature = "acp")]

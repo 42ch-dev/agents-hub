@@ -54,6 +54,14 @@ fn invalid_input(id: &str, rule: &str) -> Refused {
     refusal(Refusal::InvalidInput, id, rule)
 }
 
+fn invalid_id(rule: &str) -> Refused {
+    Refused {
+        code: Refusal::InvalidInput,
+        message: format!("entry id: {rule}"),
+        source: None,
+    }
+}
+
 fn normalize_spelling(name: &str) -> String {
     name.trim().to_lowercase()
 }
@@ -103,8 +111,7 @@ pub(crate) fn validate_acp_agent_spec(
     builtin: &Manifest,
 ) -> Result<(), Refused> {
     if !valid_id(&spec.id) {
-        return Err(invalid_input(
-            &spec.id,
+        return Err(invalid_id(
             "id must be non-empty, at most 64 bytes, and match [a-z0-9][a-z0-9-_]*",
         ));
     }
@@ -126,6 +133,12 @@ pub(crate) fn validate_acp_agent_spec(
         return Err(invalid_input(
             &spec.id,
             "program must be a bare name of at most 256 bytes",
+        ));
+    }
+    if spec.argv.iter().any(|arg| arg.contains('\0')) {
+        return Err(invalid_input(
+            &spec.id,
+            "argv entries must not contain NUL bytes",
         ));
     }
     if let Some(info) = &spec.client_info {
@@ -158,7 +171,7 @@ pub(crate) fn validate_acp_agent_spec(
         if reserved_env_key(key) {
             return Err(invalid_input(
                 &spec.id,
-                "env_keys must not name loader, fixture, or base environment variables",
+                "env_keys must not name loader, fixture, or base host variables",
             ));
         }
     }

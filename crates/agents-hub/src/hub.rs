@@ -202,15 +202,18 @@ impl AgentsHub {
         env: &ProbeEnv,
     ) -> Result<RuntimeHandle, Refused> {
         let mut registered = self.registered_acp_agents.lock().await;
-        if let Some((existing, handle)) = registered.get(&spec.id) {
-            if *existing == spec {
-                return Ok(handle.clone());
+        if let Some((existing, handle)) = registered.get(&spec.id).cloned() {
+            if existing != spec {
+                return Err(refusal(
+                    Refusal::InvalidInput,
+                    &spec.id,
+                    "id is already registered with a different specification",
+                ));
             }
-            return Err(refusal(
-                Refusal::InvalidInput,
-                &spec.id,
-                "id is already registered with a different specification",
-            ));
+            if self.registry.resolve(&handle).is_ok() {
+                return Ok(handle);
+            }
+            registered.remove(&spec.id);
         }
         let builtin = self.manifest()?;
         validate_acp_agent_spec(&spec, &builtin)?;
@@ -242,7 +245,7 @@ impl AgentsHub {
                         refusal(
                             Refusal::UntrustedFile,
                             &spec.id,
-                            "program or shebang interpreter is not a trusted executable",
+                            "program or shebang interpreter is not a trusted file",
                         )
                     })?
                     .canonical
@@ -259,7 +262,7 @@ impl AgentsHub {
                     refusal(
                         Refusal::UntrustedFile,
                         &spec.id,
-                        "program or shebang interpreter is not a trusted executable",
+                        "program or shebang interpreter is not a trusted file",
                     )
                 })?;
                 let handle = self
@@ -291,7 +294,7 @@ impl AgentsHub {
                 return Err(refusal(
                     Refusal::UntrustedFile,
                     &spec.id,
-                    "program or shebang interpreter is not a trusted executable",
+                    "program or shebang interpreter is not a trusted file",
                 ));
             }
             None => {

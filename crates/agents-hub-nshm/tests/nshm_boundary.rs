@@ -44,13 +44,9 @@ fn assert_refusal_redacted(
             "refusal leaked a host location: {message}"
         );
     }
-    // Core rule prose names "trusted executable" and "environment variables"; neither is a host detail.
-    let scrubbed = message
-        .replace("trusted executable", "")
-        .replace("environment variables", "");
     for word in FORBIDDEN_HOST_WORDS {
         assert!(
-            !scrubbed.contains(word),
+            !message.contains(word),
             "refusal leaked forbidden term {word:?}: {message}"
         );
     }
@@ -427,6 +423,8 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     push("leading dash id", |spec| spec.id = "-custom".to_owned());
     push("space in id", |spec| spec.id = "custom agent".to_owned());
     push("slash in id", |spec| spec.id = "custom/agent".to_owned());
+    push("newline in id", |spec| spec.id = "custom\nagent".to_owned());
+    push("control id", |spec| spec.id = "custom\u{7}agent".to_owned());
     push("built-in id", |spec| spec.id = "claude".to_owned());
     push("built-in command", |spec| spec.id = "codex".to_owned());
     push("built-in alias", |spec| spec.id = "claude-code".to_owned());
@@ -443,6 +441,9 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
         spec.program = "/usr/bin/env".to_owned()
     });
     push("long program", |spec| spec.program = "p".repeat(257));
+    push("nul in argv", |spec| {
+        spec.argv = vec!["safe-arg".to_owned(), "bad\0argv-marker".to_owned()]
+    });
     push("empty client name", |spec| {
         spec.client_info = Some(ClientInfoView {
             name: String::new(),
@@ -511,13 +512,37 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     push("dyld env key", |spec| {
         spec.env_keys = vec!["DYLD_INSERT_LIBRARIES".to_owned()];
     });
+    let invalid_id_cases = [
+        "empty id",
+        "long id",
+        "uppercase id",
+        "leading dash id",
+        "space in id",
+        "slash in id",
+        "newline in id",
+        "control id",
+    ];
     for (label, spec) in cases {
+        let id = spec.id.clone();
         let program = spec.program.clone();
         let argv: Vec<String> = spec.argv.clone();
         let error = AgentsHub::register_acp_agent(instance.clone(), spec)
             .await
             .expect_err(label);
         assert_eq!(error.code(), Some("INVALID_INPUT"), "{label}: {error:?}");
+        if invalid_id_cases.contains(&label) {
+            let message = error.message();
+            assert!(
+                message.starts_with("entry id: "),
+                "{label} did not use fixed rule wording: {message}"
+            );
+            if !id.is_empty() {
+                assert!(
+                    !message.contains(&id),
+                    "{label} echoed the supplied id: {message}"
+                );
+            }
+        }
         let mut supplied: Vec<&str> = vec![program.as_str()];
         supplied.extend(argv.iter().map(String::as_str));
         assert_refusal_redacted(&error, &supplied, Some(root.path()));
