@@ -86,8 +86,18 @@ pub struct Adaptation {
     pub reason: AdaptationReason,
 }
 
+fn verdict_rank(discovered: &Discovered) -> u8 {
+    match discovered {
+        Discovered::Verified(_) => 3,
+        Discovered::UntrustedFile(_) => 2,
+        Discovered::ProbeFailed(_) => 1,
+        Discovered::NotInstalled => 0,
+    }
+}
+
 /// Collapses per-spelling discovery verdicts into one verdict per manifest entry.
-/// A verified alias outranks any non-verified verdict for the same entry.
+/// Precedence is `Verified > UntrustedFile > ProbeFailed > NotInstalled`; ties keep
+/// the first verdict.
 #[must_use]
 pub fn collapse_verdicts(
     manifest: &Manifest,
@@ -99,7 +109,7 @@ pub fn collapse_verdicts(
             verdicts
                 .entry(entry.id.clone())
                 .and_modify(|current| {
-                    if matches!(discovered, Discovered::Verified(_)) {
+                    if verdict_rank(discovered) > verdict_rank(current) {
                         *current = discovered.clone();
                     }
                 })
@@ -145,4 +155,78 @@ pub fn classify(
         return verdict(AdaptationStatus::Unadapted, AdaptationReason::NotInstalled);
     }
     verdict(AdaptationStatus::Ready, AdaptationReason::None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RuntimeHandle;
+    use crate::manifest::Entry;
+
+    fn test_manifest() -> Manifest {
+        Manifest {
+            version: 1,
+            entries: vec![Entry {
+                id: "tool".to_owned(),
+                display_name: None,
+                command: Some("tool".to_owned()),
+                aliases: vec!["tool-alias".to_owned()],
+                transport: Transport::Acp { args: Vec::new() },
+                probe: None,
+            }],
+        }
+    }
+
+    fn verdict(rank: u8) -> Discovered {
+        match rank {
+            3 => Discovered::Verified(RuntimeHandle::mint()),
+            2 => Discovered::UntrustedFile("untrusted".to_owned()),
+            1 => Discovered::ProbeFailed("failed".to_owned()),
+            _ => Discovered::NotInstalled,
+        }
+    }
+
+    #[test]
+    fn collapse_prefers_higher_rank_for_every_pair_in_both_orders() {
+        let manifest = test_manifest();
+        for first_rank in 0..=3 {
+            for second_rank in 0..=3 {
+                for spellings in [["tool", "tool-alias"], ["tool-alias", "tool"]] {
+                    let first = verdict(first_rank);
+                    let second = verdict(second_rank);
+                    let expected = if first_rank >= second_rank {
+                        first.clone()
+                    } else {
+                        second.clone()
+                    };
+                    let candidates = vec![
+                        (spellings[0].to_owned(), first),
+                        (spellings[1].to_owned(), second),
+                    ];
+                    assert_eq!(
+                        collapse_verdicts(&manifest, &candidates).get("tool"),
+                        Some(&expected),
+                        "pair {first_rank}/{second_rank} in order {}",
+                        spellings[0]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn collapse_keeps_first_verdict_on_a_tie() {
+        let manifest = test_manifest();
+        let candidates = vec![
+            ("tool".to_owned(), Discovered::UntrustedFile("first".to_owned())),
+            (
+                "tool-alias".to_owned(),
+                Discovered::UntrustedFile("second".to_owned()),
+            ),
+        ];
+        assert_eq!(
+            collapse_verdicts(&manifest, &candidates).get("tool"),
+            Some(&Discovered::UntrustedFile("first".to_owned()))
+        );
+    }
 }

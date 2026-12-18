@@ -2470,6 +2470,21 @@ fn diff_reports_a_second_impl_block_method() {
 }
 
 #[test]
+fn driver_id_spellings_are_snake_case() {
+    for (driver, expected) in [
+        (agents_hub::DriverId::Acp, "acp"),
+        (agents_hub::DriverId::Claude, "claude"),
+        (agents_hub::DriverId::Codex, "codex"),
+        (agents_hub::DriverId::Dsh, "dsh"),
+        (agents_hub::DriverId::OmpRpc, "omp_rpc"),
+        (agents_hub::DriverId::PiRpc, "pi_rpc"),
+    ] {
+        let value = serde_json::to_value(driver).expect("driver id json");
+        assert_eq!(value.as_str(), Some(expected));
+    }
+}
+
+#[test]
 fn scanner_fails_when_required_block_is_absent() {
     assert!(
         scan_impl_methods("pub struct Empty;", "impl AgentsHub {", "AgentsHub::", true).is_err()

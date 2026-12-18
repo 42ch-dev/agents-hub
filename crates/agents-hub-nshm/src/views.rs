@@ -101,17 +101,17 @@ impl From<AcpAgentSpecView> for AcpAgentSpec {
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
 pub struct DiscoveryView {
-    /// Verified runtime handles.
+    /// Verified runtime handles deduplicated by handle, with canonical manifest entry ids.
     pub runtimes: Vec<RuntimeView>,
-    /// Command or alias spellings that were not installed.
+    /// Canonical manifest entry ids not installed, at most one per entry, omitting entries in `runtimes`.
     pub not_installed: Vec<String>,
-    /// Command or alias spellings whose runtime probe failed.
+    /// Canonical manifest entry ids whose runtime probe failed, at most one per entry, omitting entries in `runtimes`.
     pub probe_failed: Vec<String>,
-    /// Command or alias spellings whose runtime failed trust checks.
+    /// Canonical manifest entry ids whose runtime failed trust checks, at most one per entry, omitting entries in `runtimes`.
     pub untrusted: Vec<String>,
     /// One adaptation verdict per manifest entry, in manifest order.
     pub adaptations: Vec<AdaptationView>,
-    /// Discovery spellings in report order, mapped to manifest entries.
+    /// Every manifest spelling and alias mapped to its canonical entry id, in manifest order.
     pub spellings: Vec<SpellingView>,
 }
 
@@ -805,13 +805,17 @@ impl ProviderView {
         if !safe_catalog_name(&provider.id) {
             return None;
         }
+        let models: Vec<ModelView> = provider
+            .models
+            .into_iter()
+            .filter_map(ModelView::safe_from)
+            .collect();
+        if models.is_empty() {
+            return None;
+        }
         Some(Self {
             id: provider.id,
-            models: provider
-                .models
-                .into_iter()
-                .filter_map(ModelView::safe_from)
-                .collect(),
+            models,
         })
     }
 }
