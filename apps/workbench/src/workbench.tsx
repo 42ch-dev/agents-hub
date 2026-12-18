@@ -572,8 +572,21 @@ export function destinationDisplay(value: string, editable: boolean): string {
   return value;
 }
 
+function parseHttpUrl(url: string): URL | null {
+  try {
+    const parsed = new URL(url.trim());
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function isLoopbackUrl(url: string): boolean {
-  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(url.trim());
+  const parsed = parseHttpUrl(url);
+  return parsed !== null && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
 }
 
 export function validateDestination(
@@ -582,20 +595,18 @@ export function validateDestination(
   entry: string | null,
 ): string | null {
   const baseUrl = destination.baseUrl.trim();
-  if (mode === "loopback" && (entry === null || !isFixtureEntry(entry))) {
-    if (!isLoopbackUrl(baseUrl)) return t("catalog.invalidLoopback");
-    return null;
+  const loopbackOnly = mode === "loopback" && (entry === null || !isFixtureEntry(entry));
+  if (baseUrl === "") return loopbackOnly ? t("catalog.invalidLoopback") : null;
+  const parsed = parseHttpUrl(baseUrl);
+  if (parsed === null) return t("catalog.invalidUrl");
+  if (
+    loopbackOnly &&
+    parsed.hostname !== "127.0.0.1" &&
+    parsed.hostname !== "localhost"
+  ) {
+    return t("catalog.invalidLoopback");
   }
-  if (baseUrl === "") return null;
-  try {
-    const parsed = new URL(baseUrl);
-    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
-      return t("catalog.invalidUrl");
-    }
-    return null;
-  } catch {
-    return t("catalog.invalidUrl");
-  }
+  return null;
 }
 
 export function zeroCostBlock(
@@ -2151,8 +2162,8 @@ function CapabilityTable(props: {
   );
 }
 
-export function App() {
-  const store = createStore();
+export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
+  const store = createStore(props.openHub);
   const selected = () => store.selected();
   const selectedRuntime = () => store.selectedRuntime();
   const currentMode = () => store.mode();

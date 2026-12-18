@@ -41,6 +41,24 @@ async function launch() {
   return app;
 }
 
+async function launchHarness(scenario: string) {
+  return open("./workbench.harness.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "macos",
+    host: { params: { scenario } },
+  });
+}
+
+function countLayoutTestIDs(nodes: LayoutTreeNode[], prefix: string): number {
+  let count = 0;
+  for (const node of nodes) {
+    if (node.testID?.startsWith(prefix)) count += 1;
+    count += countLayoutTestIDs(node.children, prefix);
+  }
+  return count;
+}
+
 async function tooltipTexts(app: App, selector: string): Promise<string[]> {
   await app.hover(selector);
   await app.wait(300);
@@ -1195,102 +1213,121 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
   }
 });
 
-test("canonical sidebar renders one row per entry with aliases and no Ready tag in non-verified buckets", async () => {
-  const hub = await AgentsHub.open();
-  const discovery = await hub.discover();
-  await hub.close();
+test("canonical sidebar mounts identical raw and pre-deduplicated discovery rows with explicit expectations", async () => {
   const expected = {
-    runtimes: canonicalRuntimeRows(discovery),
-    notInstalled: canonicalBucketRows(discovery, "notInstalled"),
-    untrusted: canonicalBucketRows(discovery, "untrusted"),
-    probeFailed: canonicalBucketRows(discovery, "probeFailed"),
+    runtimes: [{ entry: "omp", aliases: ["oh-my-pi"] }],
+    notInstalled: [
+      { entry: "kimi", aliases: ["kimi-code", "kimicodecli"] },
+      { entry: "claude", aliases: ["claude-code"] },
+      { entry: "dsh", aliases: [] as string[] },
+    ],
+    untrusted: [{ entry: "grok", aliases: ["grok-cli"] }],
+    probeFailed: [
+      { entry: "hermes", aliases: ["hermes-cli"] },
+      { entry: "pi", aliases: [] as string[] },
+    ],
   };
-  const app = await launch();
-  const texts = app.texts();
-  expect(texts).toContain(
-    `Discovered ${expected.runtimes.length} verified · ${expected.notInstalled.length} not installed · ${expected.untrusted.length} untrusted · ${expected.probeFailed.length} probe failed`,
-  );
-  for (const bucket of ["runtimes", "notInstalled", "untrusted", "probeFailed"] as const) {
-    const index = texts.indexOf(bucket);
-    expect(index).toBeGreaterThanOrEqual(0);
-    expect(texts[index + 1]).toBe(String(expected[bucket].length));
-  }
-
-  for (const row of expected.runtimes) {
-    expect(app.count(`id:runtime-${row.entry}`)).toBe(1);
-    expect(app.accessibility(`id:adaptation-${row.entry}`)?.name).toBe("Ready");
-    if (row.aliases.length > 0) {
+  const suppressed = [
+    "bucket-row-notInstalled-omp",
+    "bucket-row-notInstalled-oh-my-pi",
+    "bucket-row-notInstalled-kimi-code",
+    "bucket-row-notInstalled-kimicodecli",
+    "bucket-row-notInstalled-claude-code",
+    "bucket-row-untrusted-grok-cli",
+    "bucket-row-probeFailed-hermes-cli",
+  ];
+  const raw = await launchHarness("discovery-raw");
+  await raw.waitFor("id:bucket-row-notInstalled-kimi", { timeout: 30_000 });
+  const deduped = await launchHarness("discovery-deduped");
+  await deduped.waitFor("id:bucket-row-notInstalled-kimi", { timeout: 30_000 });
+  for (const app of [raw, deduped]) {
+    const texts = app.texts();
+    expect(texts).toContain("Discovered 1 verified · 3 not installed · 1 untrusted · 2 probe failed");
+    for (const [bucket, count] of [
+      ["runtimes", 1],
+      ["notInstalled", 3],
+      ["untrusted", 1],
+      ["probeFailed", 2],
+    ] as const) {
+      const index = texts.indexOf(bucket);
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(texts[index + 1]).toBe(String(count));
+    }
+    for (const row of expected.runtimes) {
+      expect(app.count(`id:runtime-${row.entry}`)).toBe(1);
+      expect(app.accessibility(`id:adaptation-${row.entry}`)?.name).toBe("Ready");
       expect(app.shows(`id:runtime-aliases-${row.entry}`)).toBe(true);
       expect(texts).toContain(`aliases: ${row.aliases.join(", ")}`);
     }
-  }
-
-  for (const bucket of ["notInstalled", "untrusted", "probeFailed"] as const) {
-    for (const row of expected[bucket]) {
-      expect(app.count(`id:bucket-row-${bucket}-${row.entry}`)).toBe(1);
-      for (const alias of row.aliases) {
-        expect(app.shows(`id:bucket-row-${bucket}-${alias}`)).toBe(false);
+    for (const bucket of ["notInstalled", "untrusted", "probeFailed"] as const) {
+      for (const row of expected[bucket]) {
+        expect(app.count(`id:bucket-row-${bucket}-${row.entry}`)).toBe(1);
+        expect(app.shows(`id:adaptation-${row.entry}`)).toBe(true);
+        expect(app.accessibility(`id:adaptation-${row.entry}`)?.name).not.toBe("Ready");
+        if (row.aliases.length > 0) {
+          expect(app.shows(`id:bucket-aliases-${bucket}-${row.entry}`)).toBe(true);
+          expect(texts).toContain(`aliases: ${row.aliases.join(", ")}`);
+        } else {
+          expect(app.shows(`id:bucket-aliases-${bucket}-${row.entry}`)).toBe(false);
+        }
+        for (const alias of row.aliases) {
+          expect(app.shows(`id:bucket-row-${bucket}-${alias}`)).toBe(false);
+        }
       }
-      if (row.aliases.length > 0) {
-        expect(app.shows(`id:bucket-aliases-${bucket}-${row.entry}`)).toBe(true);
-        expect(texts).toContain(`aliases: ${row.aliases.join(", ")}`);
-      }
-      const tagName = app.accessibility(`id:adaptation-${row.spelling}`)?.name;
-      expect(tagName === "Ready").toBe(false);
+    }
+    for (const selector of suppressed) {
+      expect(app.shows(`id:${selector}`)).toBe(false);
     }
   }
-  if (discovery.notInstalled.includes("oh-my-pi")) {
-    expect(app.shows("id:bucket-row-notInstalled-oh-my-pi")).toBe(false);
-  }
+  expect(raw.texts()).toEqual(deduped.texts());
 });
 
-test("inspection selection disables the console, permission mode, prompt and unavailable catalog", async () => {
-  const hub = await AgentsHub.open();
-  const discovery = await hub.discover();
-  await hub.close();
-  let bucket: "notInstalled" | "untrusted" | "probeFailed" = "notInstalled";
-  let row = canonicalBucketRows(discovery, bucket)[0];
-  if (!row) {
-    bucket = "untrusted";
-    row = canonicalBucketRows(discovery, bucket)[0];
+test("inspection selection disables console, permission and prompt for every bucket with bucket-specific probe state", async () => {
+  const app = await launchHarness("inspection-matrix");
+  const cases = [
+    { bucket: "notInstalled", entry: "kimi", probeLabel: "Probe", probeEnabled: false },
+    { bucket: "untrusted", entry: "grok", probeLabel: "Probe", probeEnabled: false },
+    { bucket: "probeFailed", entry: "hermes", probeLabel: "Retry Probe", probeEnabled: true },
+  ] as const;
+  for (const item of cases) {
+    await app.waitFor(`id:bucket-row-${item.bucket}-${item.entry}`, { timeout: 30_000 });
+    await app.press(`id:bucket-row-${item.bucket}-${item.entry}`);
+    await app.waitUntil(
+      () => app.texts().some((text) => text.includes(`${item.entry} · inspection only (no runtime handle)`)),
+      { timeout: 5_000 },
+    );
+    await app.waitFor("id:selected-adaptation-copy");
+    const texts = app.texts();
+    expect(texts).toContain(
+      "Inspection only: no runtime handle; Probe, Open Session and the catalog follow the adaptation status.",
+    );
+    expect(texts).not.toContain("Select a runtime to inspect capabilities.");
+    for (const id of [
+      "profile-agentic",
+      "profile-pure_reasoning",
+      "profile-one_shot",
+      "open-session",
+      "close-session",
+      "send-button",
+      "cancel-button",
+      "prompt-input",
+      "policy-none",
+      "policy-allowAll",
+      "policy-denyAll",
+      "catalog-customize",
+      "catalog-refresh",
+      "consent-provider",
+      "consent-modelId",
+      "consent-api",
+      "consent-baseUrl",
+    ]) {
+      expect(app.enabled(`id:${id}`)).toBe(false);
+    }
+    expect(app.accessibility("id:probe-button")?.name).toBe(item.probeLabel);
+    expect(app.enabled("id:probe-button")).toBe(item.probeEnabled);
+    if (!item.probeEnabled) expect(texts).not.toContain("Retry Probe");
+    expect(app.accessibility("id:catalog-status")?.name).toBe("Unavailable");
   }
-  if (!row) {
-    bucket = "probeFailed";
-    row = canonicalBucketRows(discovery, bucket)[0];
-  }
-  if (!row) throw new Error("expected an unverified discovery row for inspection");
-  const app = await launch();
-  await app.press(`id:bucket-row-${bucket}-${row.entry}`);
-  await app.waitFor("id:selected-adaptation-copy");
-  const texts = app.texts();
-  expect(texts.some((text) => text.includes(`${row.entry} · inspection only (no runtime handle)`))).toBe(true);
-  expect(texts).toContain("Inspection only: no runtime handle; Probe, Open Session and the catalog follow the adaptation status.");
-  expect(texts).not.toContain("Select a runtime to inspect capabilities.");
-  for (const id of [
-    "profile-agentic",
-    "profile-pure_reasoning",
-    "profile-one_shot",
-    "open-session",
-    "close-session",
-    "send-button",
-    "cancel-button",
-    "prompt-input",
-    "policy-none",
-    "policy-allowAll",
-    "policy-denyAll",
-    "probe-button",
-    "catalog-customize",
-    "catalog-refresh",
-    "consent-provider",
-    "consent-modelId",
-    "consent-api",
-    "consent-baseUrl",
-  ]) {
-    expect(app.enabled(`id:${id}`)).toBe(false);
-  }
-  expect(app.accessibility("id:probe-button")?.name).toBe("Probe");
-  expect(app.accessibility("id:catalog-status")?.name).toBe("Unavailable");
-  expect(texts).not.toContain("Retry Probe");
 });
 
 test("UNSUPPORTED catalog disables the whole Provider & Model card with status tag", async () => {
@@ -1559,6 +1596,75 @@ test("381-model catalog fixture keeps provider groups and unique destinations", 
   store.dispose();
 });
 
+test("mounted 381-model catalog renders provider groups, collapse, search, bounded scroll and selection", async () => {
+  const app = await launchHarness("catalog-381");
+  await app.waitFor("id:catalog-provider-toggle-provider-0", { timeout: 30_000 });
+  const texts = app.texts();
+  for (const provider of ["provider-0", "provider-1", "provider-2"]) {
+    expect(app.count(`id:catalog-provider-toggle-${provider}`)).toBe(1);
+    expect(texts).toContain(`provider: ${provider}`);
+    expect(app.accessibility(`id:catalog-provider-toggle-${provider}`)?.expanded).toBe(true);
+  }
+  expect(countLayoutTestIDs(app.layoutTree(), "catalog-model-provider-")).toBe(381);
+  const scroll = findLayoutNode(app.layoutTree(), "catalog-scroll");
+  expect(scroll?.type).toBe("scroll");
+  expect(scroll!.frame.height).toBeLessThanOrEqual(320);
+  expect(app.accessibility("id:catalog-target-summary")?.name).toBe("Target: provider-0 / model-0-0 · Catalog");
+  expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(true);
+  const selectedStyle = app.viewStyle("id:catalog-model-provider-0-model-0-0");
+  expect(selectedStyle?.backgroundColor).toBeDefined();
+
+  await app.press("id:catalog-provider-toggle-provider-0");
+  await app.waitUntil(() => !app.shows("id:catalog-model-provider-0-model-0-0"), { timeout: 5_000 });
+  expect(app.accessibility("id:catalog-provider-toggle-provider-0")?.expanded).toBe(false);
+  await app.press("id:catalog-provider-toggle-provider-0");
+  await app.waitFor("id:catalog-model-provider-0-model-0-0");
+  expect(app.accessibility("id:catalog-provider-toggle-provider-0")?.expanded).toBe(true);
+
+  await app.type("id:catalog-search", "model-1-127");
+  await app.waitUntil(
+    () =>
+      app.shows("id:catalog-model-provider-1-model-1-127") &&
+      !app.shows("id:catalog-provider-toggle-provider-0"),
+    { timeout: 5_000 },
+  );
+  expect(app.shows("id:catalog-provider-toggle-provider-2")).toBe(false);
+  expect(app.shows("id:catalog-model-provider-0-model-0-0")).toBe(false);
+  await app.clear("id:catalog-search");
+  await app.waitFor("id:catalog-provider-toggle-provider-0");
+
+  await app.press("id:catalog-model-provider-0-model-0-1");
+  await app.waitFor("id:catalog-model-selected-provider-0-model-0-1", { timeout: 5_000 });
+  expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(false);
+  expect(app.accessibility("id:catalog-target-summary")?.name).toBe("Target: provider-0 / model-0-1 · Catalog");
+  expect(app.viewStyle("id:catalog-model-provider-0-model-0-1")?.backgroundColor).toBe(
+    selectedStyle?.backgroundColor,
+  );
+});
+
+test("mounted duplicate provider, model and frame rows are all rendered", async () => {
+  const app = await launchHarness("duplicates");
+  await app.waitFor("id:catalog-provider-toggle-dup", { timeout: 30_000 });
+  expect(app.count("id:catalog-provider-toggle-dup")).toBe(2);
+  expect(app.count("id:catalog-provider-models-dup")).toBe(2);
+  expect(app.count("id:catalog-model-dup-same")).toBe(3);
+  const catalogTexts = app.texts();
+  expect(catalogTexts.filter((text) => text === "same · a · https://one.invalid/v1").length).toBe(2);
+  expect(catalogTexts.filter((text) => text === "same · b · https://two.invalid/v1").length).toBe(1);
+
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.press("id:send-button");
+  await app.waitFor("id:turn-outcome", { timeout: 15_000 });
+  expect(app.count("id:frame-row")).toBe(3);
+  const frameTexts = app.texts();
+  expect(frameTexts.filter((text) => text === "#1").length).toBe(3);
+  expect(frameTexts).toContain("first");
+  expect(frameTexts).toContain("second");
+  expect(frameTexts).toContain("third");
+  expect(app.accessibility("id:frame-count")?.name).toBe("3 frame(s)");
+});
+
 test("catalog destinations preserve duplicate provider and model ids without dropping rows", () => {
   const catalog: ModelCatalogView = {
     providers: [
@@ -1618,6 +1724,19 @@ test("validateDestination and probeMode enforce loopback, URL and untrusted-prob
   ).toBeNull();
   expect(
     validateDestination({ provider: "", modelId: "", api: "", baseUrl: "not-a-url" }, "real", "codex"),
+  ).toBe("Base URL must be an http:// or https:// URL.");
+  expect(
+    validateDestination({ ...loop, baseUrl: "http://127.0.0.1:65536/v1" }, "loopback", "omp"),
+  ).toBe("Base URL must be an http:// or https:// URL.");
+  expect(
+    validateDestination({ ...loop, baseUrl: "http://localhost:65536/v1" }, "loopback", null),
+  ).toBe("Base URL must be an http:// or https:// URL.");
+  expect(
+    validateDestination(
+      { provider: "", modelId: "", api: "", baseUrl: "http://127.0.0.1:65536/v1" },
+      "real",
+      "codex",
+    ),
   ).toBe("Base URL must be an http:// or https:// URL.");
   expect(probeMode("probe_failed", false, "untrusted_file")).toBe("disabled");
   expect(probeMode("probe_failed", false, "discovery_probe_failed")).toBe("retry");
