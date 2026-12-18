@@ -226,10 +226,26 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
         ),
     },
     {
+      name: 'Agentic covers contract changed',
+      transform: (text) =>
+        text.replace(
+          '!declared.covers(AgenticSession::required_capabilities())',
+          '!declared.covers(OneShotTask::required_capabilities())',
+        ),
+    },
+    {
       name: 'PureReasoning covers contract changed',
       transform: (text) =>
         text.replace(
           '!declared.covers(PureReasoning::required_capabilities())',
+          '!declared.covers(AgenticSession::required_capabilities())',
+        ),
+    },
+    {
+      name: 'OneShot covers contract changed',
+      transform: (text) =>
+        text.replace(
+          '!declared.covers(OneShotTask::required_capabilities())',
           '!declared.covers(AgenticSession::required_capabilities())',
         ),
     },
