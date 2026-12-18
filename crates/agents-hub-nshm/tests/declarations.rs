@@ -51,6 +51,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "probe(runtime: RuntimeView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
+        "registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>",
         "ack(seq: number): void",
         "close(): Promise<void>",
         "turn(request: TurnRequestView, onFrame: (onFrame: FrameView) => void): Promise<TurnOutcomeView>",
@@ -103,6 +104,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "ProviderView",
         "ModelView",
         "ModelSelectionView",
+        "ClientInfoView",
+        "AcpAgentSpecView",
     ] {
         assert!(
             dts.contains(&format!("export interface {interface} {{")),
@@ -112,6 +115,13 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
     for field in [
         "spelling: string;",
         "entry: string;",
+        "name: string;",
+        "version: string;",
+        "id: string;",
+        "program: string;",
+        "argv: (string)[];",
+        "clientInfo?: ClientInfoView | null;",
+        "envKeys: (string)[];",
         "providers: (ProviderView)[];",
         "source: string;",
         "customizable: boolean;",

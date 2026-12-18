@@ -4,8 +4,8 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
 use agents_hub::{
-    Adaptation, Capabilities, CatalogSource, ModelCatalog, ModelInfo, ProviderInfo, Refusal,
-    StopReason, TurnOutcome,
+    AcpAgentSpec, Adaptation, Capabilities, CatalogSource, ClientInfo, ModelCatalog, ModelInfo,
+    ProviderInfo, Refusal, StopReason, TurnOutcome,
 };
 use nsh_core::element::{JsError, JsObject, PropEnum};
 use serde_json::Value;
@@ -48,6 +48,53 @@ pub struct SpellingView {
 pub struct OpenOptions {
     /// Isolated working location for harness sessions.
     pub cwd: Option<String>,
+}
+
+/// Optional ACP client identity supplied for the handshake.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct ClientInfoView {
+    /// Client implementation name.
+    pub name: String,
+    /// Client implementation version.
+    pub version: String,
+}
+
+/// Custom ACP agent registration input; host details stay in the kernel.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct AcpAgentSpecView {
+    /// Stable entry identifier; unique within the hub.
+    pub id: String,
+    /// Bare program name; the kernel resolves and trusts the file.
+    pub program: String,
+    /// Argument vector handed to the agent process.
+    pub argv: Vec<String>,
+    /// Optional client identity for the handshake.
+    pub client_info: Option<ClientInfoView>,
+    /// Environment variable names forwarded from the host; values stay in the kernel.
+    pub env_keys: Vec<String>,
+}
+
+impl From<ClientInfoView> for ClientInfo {
+    fn from(info: ClientInfoView) -> Self {
+        Self {
+            name: info.name,
+            version: info.version,
+        }
+    }
+}
+
+impl From<AcpAgentSpecView> for AcpAgentSpec {
+    fn from(spec: AcpAgentSpecView) -> Self {
+        Self {
+            id: spec.id,
+            program: spec.program,
+            argv: spec.argv,
+            client_info: spec.client_info.map(Into::into),
+            env_keys: spec.env_keys,
+        }
+    }
 }
 
 /// Opaque discovery facts; host runtime details stay in the kernel.
