@@ -1,7 +1,10 @@
 //! Host-owned child-tree spawn and process-group supervision.
 
+pub(crate) mod env;
 mod reclaim;
 mod spawn;
+
+pub(crate) use env::apply_non_secret_env;
 
 pub use reclaim::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,

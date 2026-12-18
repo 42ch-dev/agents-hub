@@ -355,7 +355,10 @@ async fn missing_fish_records_gap_and_uses_fallback() {
         &RuntimeRegistry::new(),
     )
     .await;
-    if !Path::new("/usr/bin/fish").exists() {
+    let fish_in_candidates = ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+        .iter()
+        .any(|dir| Path::new(dir).join("fish").exists());
+    if !fish_in_candidates {
         assert!(report.answers.iter().any(|answer| matches!(
             answer,
             agents_hub::discovery::ShellAnswer::Failed(agents_hub::discovery::ProbeFailure {

@@ -20,6 +20,39 @@ use agents_hub::{PiRpcDriver, PiRpcTimeouts};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "TMPDIR",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HOME",
+    "USER",
+    "SHELL",
+    "TERM",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "OMP_AGENT_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "DSH_HOME",
+    "PI_CODING_AGENT_DIR",
+];
+
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_env() -> MutexGuard<'static, ()> {
@@ -27,6 +60,44 @@ fn lock_env() -> MutexGuard<'static, ()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+struct HostEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl HostEnv {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(name, value) in vars {
+            saved.push((name, std::env::var_os(name)));
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for HostEnv {
+    fn drop(&mut self) {
+        for (name, value) in self.saved.drain(..) {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+const SECRET_ENV: [(&str, &str); 5] = [
+    ("OPENAI_API_KEY", "sentinel-openai-key"),
+    ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
+    ("TEST_TOKEN", "sentinel-test-token"),
+    ("SOME_SECRET", "sentinel-some-secret"),
+    ("GOOGLE_API_KEY", "sentinel-google-key"),
+];
 
 struct Fixture {
     _root: TempDir,
@@ -231,6 +302,22 @@ fn assert_no_private_home(dir: &Path) {
     );
 }
 
+fn temp_probe_dirs() -> Vec<PathBuf> {
+    let prefix = format!(".pi-rpc-probe-{}-", std::process::id());
+    let mut dirs: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
+        .expect("temp dir")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
 fn read_args(dir: &Path) -> Vec<String> {
     let value: Value =
         serde_json::from_str(&fs::read_to_string(dir.join("fixture-args.json")).expect("args"))
@@ -333,6 +420,7 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
             resume: false,
         }
     );
+    let before = temp_probe_dirs();
     let report = driver
         .probe(&runtime, &registry)
         .await
@@ -340,6 +428,11 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
     assert_eq!(report.driver, DriverId::PiRpc);
     assert_eq!(report.runtime, runtime);
     assert_eq!(report.negotiated, driver.declared());
+    assert_eq!(
+        temp_probe_dirs(),
+        before,
+        "probe directory was not cleaned up"
+    );
 
     let wrong = agents_hub::VerifiedRuntime::verify(
         "wrong".to_owned(),
@@ -359,6 +452,20 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
 #[tokio::test]
 async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_file_args() {
     let _env = lock_env();
+    let mut vars = SECRET_ENV.to_vec();
+    vars.extend([
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTP_PROXY", "http://127.0.0.1:9"),
+        ("http_proxy", "http://127.0.0.1:9"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("https_proxy", "http://127.0.0.1:9"),
+        ("ALL_PROXY", "http://127.0.0.1:9"),
+        ("all_proxy", "http://127.0.0.1:9"),
+        ("NO_PROXY", "http://127.0.0.1:9"),
+        ("no_proxy", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ]);
+    let _host_env = HostEnv::set(&vars);
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -397,38 +504,110 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
     );
     assert_eq!(prompt_messages(&dir), vec!["Hello @file.txt".to_owned()]);
     let env = read_env(&dir);
-    let canonical_dir = fs::canonicalize(&dir).expect("canonical caller dir");
-    let expected_home = fs::read_dir(&canonical_dir)
-        .expect("caller dir")
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(".pi-rpc-home-"))
-        })
-        .expect("private home")
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(
-        fs::canonicalize(env.get("HOME").expect("home")).expect("canonical home"),
-        expected_home
-    );
-    assert_ne!(
-        env.get("HOME").map(String::as_str),
-        Some(dir.to_string_lossy().as_ref())
-    );
     for key in env.keys() {
         assert!(
-            matches!(key.as_str(), "PATH" | "TMPDIR" | "LANG" | "LC_ALL" | "HOME"),
+            ENV_ALLOWLIST.contains(&key.as_str()),
             "unexpected environment variable forwarded: {key}"
         );
     }
+    for name in ENV_ALLOWLIST {
+        assert_eq!(
+            env.get(*name),
+            std::env::var(name).ok().as_ref(),
+            "allowlisted env mismatch: {name}"
+        );
+    }
+    for (name, value) in SECRET_ENV {
+        assert!(
+            !env.contains_key(name),
+            "secret env variable forwarded: {name}"
+        );
+        assert!(
+            !env.values().any(|candidate| candidate == value),
+            "secret env value leaked: {name}"
+        );
+    }
+    assert_eq!(
+        env.get("XDG_CONFIG_HOME").map(String::as_str),
+        Some("/tmp/agents-hub-xdg")
+    );
+    assert_eq!(
+        env.get("HTTPS_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:9")
+    );
+    assert_eq!(
+        env.get("SSL_CERT_FILE").map(String::as_str),
+        Some("/tmp/agents-hub-cert.pem")
+    );
+    assert_no_private_home(&dir);
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
     assert!(
         dir.join("fixture-eof").exists(),
         "stdin EOF was not observed"
     );
+    assert_no_private_home(&dir);
+}
+
+#[tokio::test]
+async fn authenticated_proxy_values_are_refused_for_pi_spawn() {
+    let _env = lock_env();
+    let unsafe_proxies = [
+        (
+            "HTTP_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "http_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "HTTPS_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "https_proxy",
+            "//user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("ALL_PROXY", "//user:sentinel-proxy-pass@proxy.example:8080"),
+        (
+            "all_proxy",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        (
+            "NO_PROXY",
+            "http://user:sentinel-proxy-pass@proxy.example:8080",
+        ),
+        ("no_proxy", "//user:sentinel-proxy-pass@proxy.example:8080"),
+    ];
+    let _host_env = HostEnv::set(&unsafe_proxies);
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let recorder = Arc::new(Recorder::default());
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "Hello @file.txt".to_owned(),
+            },
+            recorder.as_ref(),
+        )
+        .await
+        .expect("positive turn");
+    let env = read_env(&dir);
+    for (name, _) in unsafe_proxies {
+        assert!(
+            !env.contains_key(name),
+            "authenticated proxy variable leaked: {name}"
+        );
+    }
+    assert!(
+        !env.values()
+            .any(|value| value.contains("sentinel-proxy-pass")),
+        "authenticated proxy value leaked"
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
 }
 
 #[tokio::test]
@@ -556,6 +735,50 @@ async fn handshake_and_protocol_refusals_map_to_protocol_error() {
         .err()
         .expect("hung handshake must time out");
     assert_eq!(error.code, Refusal::Timeout);
+}
+
+#[tokio::test]
+async fn custom_command_timeout_bounds_prompt_write() {
+    let _env = lock_env();
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let executable = fixture.home.join("bin/pi");
+    fs::write(
+        &executable,
+        "#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' '{\"type\":\"response\",\"id\":\"state-1\",\"command\":\"get_state\",\"success\":true,\"data\":{\"isStreaming\":false}}'\nexec /bin/sleep 30\n",
+    )
+    .expect("launcher script");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("launcher mode");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("custom-command-timeout");
+    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
+        handshake: Duration::from_secs(5),
+        command: Duration::from_millis(200),
+        result: Duration::from_secs(1),
+    });
+    let session = fixture
+        .open_in(driver, &registry, &runtime, dir.clone())
+        .await
+        .expect("open stalled-pipe session");
+    let prompt = "x".repeat(2 * 1024 * 1024);
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        session.turn(TurnRequest::Agentic { prompt }, &Recorder::default()),
+    )
+    .await
+    .expect("command write stayed bounded")
+    .expect_err("stalled pipe must hit the configured command timeout");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "hardcoded COMMAND_BUDGET was used: {:?}",
+        started.elapsed()
+    );
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert_no_private_home(&dir);
 }
 
 #[tokio::test]

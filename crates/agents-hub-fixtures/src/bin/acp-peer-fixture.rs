@@ -32,6 +32,8 @@ enum Plan {
     Malformed,
     Eof,
     LoadSession,
+    OversizedLine,
+    PaddedInit { bytes: usize },
 }
 
 fn parse_plan() -> std::result::Result<(Plan, bool), String> {
@@ -83,6 +85,13 @@ fn parse_plan() -> std::result::Result<(Plan, bool), String> {
             "malformed" => Plan::Malformed,
             "eof" => Plan::Eof,
             "load-session" => Plan::LoadSession,
+            "oversized-line" => Plan::OversizedLine,
+            "padded-init" => Plan::PaddedInit {
+                bytes: tokens
+                    .get(1)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(900_000),
+            },
             "hang" => Plan::Hang {
                 ignore_cancel: false,
             },
@@ -137,6 +146,29 @@ struct State {
     plan: Plan,
     pending: Mutex<Option<agent_client_protocol::v1::Responder<PromptResponse>>>,
     pid_file: Option<PathBuf>,
+}
+
+fn first_initialize_id() -> String {
+    use std::io::BufRead as _;
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    line.find("\"id\":")
+        .map(|index| {
+            let rest = line[index + 5..].trim_start();
+            if let Some(stripped) = rest.strip_prefix('"') {
+                stripped
+                    .split_once('"')
+                    .map(|(value, _)| format!("\"{value}\""))
+                    .unwrap_or_else(|| "null".to_owned())
+            } else {
+                rest.split([',', '}'])
+                    .next()
+                    .unwrap_or("null")
+                    .trim()
+                    .to_owned()
+            }
+        })
+        .unwrap_or_else(|| "null".to_owned())
 }
 
 fn echo_text(index: usize, bytes: usize) -> String {
@@ -237,7 +269,9 @@ fn handle_prompt(
         | Plan::Version { .. }
         | Plan::Malformed
         | Plan::Eof
-        | Plan::LoadSession => {
+        | Plan::LoadSession
+        | Plan::OversizedLine
+        | Plan::PaddedInit { .. } => {
             responder.respond(PromptResponse::new(StopReason::EndTurn))?;
             Ok(())
         }
@@ -285,6 +319,37 @@ async fn run() -> Result<()> {
         let _ = out.write_all(b"not-json\n");
         let _ = out.flush();
         std::thread::sleep(Duration::from_millis(200));
+        return Ok(());
+    }
+    if matches!(plan, Plan::OversizedLine) {
+        use std::io::Write as _;
+        let id = first_initialize_id();
+        let body = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{}}}}}}"
+        );
+        let pad = 1024 * 1024 + 512 - body.len();
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(body.as_bytes());
+        let _ = out.write_all(&vec![b' '; pad]);
+        let _ = out.flush();
+        std::thread::sleep(Duration::from_secs(8));
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
+        return Ok(());
+    }
+    if let Plan::PaddedInit { bytes } = plan {
+        use std::io::Write as _;
+        let id = first_initialize_id();
+        let body = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":1,\"agentCapabilities\":{{}}}}}}"
+        );
+        let pad = bytes.saturating_sub(body.len());
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(body.as_bytes());
+        let _ = out.write_all(&vec![b' '; pad]);
+        let _ = out.write_all(b"\n");
+        let _ = out.flush();
+        std::thread::sleep(Duration::from_secs(2));
         return Ok(());
     }
     if matches!(plan, Plan::StallInit) {

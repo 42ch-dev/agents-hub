@@ -24,7 +24,7 @@ use agents_hub::{
     Destination, FrameSink, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry, Session,
     StopReason, TurnFrame, TurnRequest,
 };
-use agents_hub::{PermissionMode, Refusal, SessionOptions, Transport};
+use agents_hub::{PermissionMode, Refusal, SessionOptions, SessionProfile, Transport};
 #[cfg(feature = "tier2")]
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -401,6 +401,11 @@ async fn run_tier1_with_env(
             &runtime,
             &registry,
             SessionOptions {
+                profile: if selected.id == "omp" {
+                    SessionProfile::PureReasoning
+                } else {
+                    SessionProfile::Agentic
+                },
                 permission_mode: PermissionMode::DenyAll,
                 ..SessionOptions::new(cwd)
             },
@@ -1751,6 +1756,11 @@ async fn run_positive_phase(
             runtime,
             registry,
             SessionOptions {
+                profile: if entry == "omp" {
+                    SessionProfile::PureReasoning
+                } else {
+                    SessionProfile::Agentic
+                },
                 permission_mode: PermissionMode::DenyAll,
                 ..SessionOptions::new(cwd.to_path_buf())
             },
@@ -1930,6 +1940,11 @@ async fn run_cancel_phase(
             runtime,
             registry,
             SessionOptions {
+                profile: if entry == "omp" {
+                    SessionProfile::PureReasoning
+                } else {
+                    SessionProfile::Agentic
+                },
                 permission_mode: PermissionMode::DenyAll,
                 ..SessionOptions::new(cwd.to_path_buf())
             },

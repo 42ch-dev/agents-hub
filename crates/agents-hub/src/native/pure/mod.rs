@@ -1,8 +1,6 @@
 #[cfg(feature = "codex")]
 use crate::{Attestation, Refusal, Refused};
 
-#[cfg(feature = "dsh")]
-pub(crate) mod dsh;
 #[cfg(feature = "omp-rpc")]
 pub(crate) mod omp_rpc;
 
