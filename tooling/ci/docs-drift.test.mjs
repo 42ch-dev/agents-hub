@@ -34,6 +34,8 @@ const FIXTURE_FILES = [
   'crates/agents-hub/Cargo.toml',
   'crates/agents-hub/README.md',
   'crates/agents-hub/src/acp/shared/mod.rs',
+  'crates/agents-hub/src/contracts.rs',
+  'crates/agents-hub/src/hub.rs',
   'crates/agents-hub/src/native/shared/claude.rs',
   'crates/agents-hub/src/native/shared/codex.rs',
   'crates/agents-hub/src/native/shared/dsh.rs',
@@ -158,6 +160,151 @@ test('A2 fails when a driver declaration drifts from the matrix', (t) => {
   assertFailsOn(runDrift(root), 'A2');
 });
 
+test('A2 fails when contracts.rs profile admission blocks drift or cannot be parsed', async (t) => {
+  const cases = [
+    {
+      name: 'AgenticSession required capability changes',
+      transform: (text) =>
+        text.replace(
+          'super::Capabilities {\n            streaming: true,\n            cancel: true,\n            zero_tool_seal: false,\n            destination_attestation: false,\n            permission_policy: false,',
+          'super::Capabilities {\n            streaming: true,\n            cancel: true,\n            zero_tool_seal: false,\n            destination_attestation: false,\n            permission_policy: true,',
+        ),
+    },
+    {
+      name: 'PureReasoning required capability changes',
+      transform: (text) =>
+        text.replace(
+          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: true,\n            destination_attestation: true,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: false,',
+          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: true,\n            destination_attestation: true,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: true,',
+        ),
+    },
+    {
+      name: 'OneShotTask required capability changes',
+      transform: (text) =>
+        text.replace(
+          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: false,\n            destination_attestation: false,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: false,',
+          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: false,\n            destination_attestation: false,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: true,',
+        ),
+    },
+    {
+      name: 'unrecognized contract block',
+      transform: (text) => text.replace('impl PureReasoning {', 'impl PureReasoningRenamed {'),
+    },
+    {
+      name: 'non-literal required capability',
+      transform: (text) =>
+        text.replace(
+          'streaming: true,\n            cancel: true,',
+          'streaming: enabled(),\n            cancel: true,',
+        ),
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, transform }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, 'crates/agents-hub/src/contracts.rs', transform);
+        assertFailsOn(runDrift(root), 'A2');
+      });
+    }),
+  );
+});
+
+test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t) => {
+  const cases = [
+    {
+      name: 'omp-rpc rejection changed',
+      transform: (text) =>
+        text.replace('driver.id() == DriverId::OmpRpc', 'driver.id() == DriverId::Acp'),
+    },
+    {
+      name: 'AllowAll permission policy rule changed',
+      transform: (text) =>
+        text.replace(
+          'options.permission_mode == PermissionMode::AllowAll\n                    && !declared.permission_policy',
+          'options.permission_mode == PermissionMode::DenyAll\n                    && !declared.permission_policy',
+        ),
+    },
+    {
+      name: 'PureReasoning covers contract changed',
+      transform: (text) =>
+        text.replace(
+          '!declared.covers(PureReasoning::required_capabilities())',
+          '!declared.covers(AgenticSession::required_capabilities())',
+        ),
+    },
+    {
+      name: 'OneShot supports_one_shot check removed',
+      transform: (text) =>
+        text.replace('\n                    || !driver.supports_one_shot()', ''),
+    },
+    {
+      name: 'model/supports_model_selection rule changed',
+      transform: (text) =>
+        text.replace(
+          'if options.model.is_some() && !driver.supports_model_selection()',
+          'if options.model.is_some() && !driver.supports_one_shot()',
+        ),
+    },
+    {
+      name: 'unrecognized profile match',
+      transform: (text) => text.replace('match options.profile {', 'match options.timeout {'),
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, transform }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, 'crates/agents-hub/src/hub.rs', transform);
+        assertFailsOn(runDrift(root), 'A2');
+      });
+    }),
+  );
+});
+
+test('A2 fails on present but unrecognized supports_* overrides', async (t) => {
+  const cases = [
+    {
+      name: 'non-literal supports_one_shot override',
+      file: 'crates/agents-hub/src/native/shared/codex.rs',
+      transform: (text) =>
+        text.replace(
+          'fn supports_one_shot(&self) -> bool {\n        true\n    }',
+          'fn supports_one_shot(&self) -> bool {\n        true && true\n    }',
+        ),
+    },
+    {
+      name: 'non-literal supports_model_selection override',
+      file: 'crates/agents-hub/src/native/shared/codex.rs',
+      transform: (text) =>
+        text.replace(
+          'fn supports_model_selection(&self) -> bool {\n        true\n    }',
+          'fn supports_model_selection(&self) -> bool {\n        cfg!(feature = "codex")\n    }',
+        ),
+    },
+    {
+      name: 'malformed override on a driver with the default',
+      file: 'crates/agents-hub/src/native/shared/claude.rs',
+      transform: (text) =>
+        text.replace(
+          '    fn declared(&self) -> Capabilities {\n        declared_capabilities()\n    }\n',
+          '    fn declared(&self) -> Capabilities {\n        declared_capabilities()\n    }\n\n    fn supports_one_shot(&self) -> bool {\n        self.declared().streaming\n    }\n',
+        ),
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, file, transform }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, file, transform);
+        const result = runDrift(root);
+        assertFailsOn(result, 'A2');
+        assert.match(result.stdout, /unrecognized supports_/);
+      });
+    }),
+  );
+});
+
 test('A3 fails when version, MSRV, features or nsh-core drift', async (t) => {
   const cases = [
     {
@@ -264,6 +411,37 @@ test('A5 fails on broken, forbidden, escaping or crate-relative links', async (t
         const result = runDrift(root);
         assertFailsOn(result, 'A5');
         assert.match(result.stdout, pattern);
+      });
+    }),
+  );
+});
+
+test('A5 parses multiline Markdown links with source line numbers', async (t) => {
+  const cases = [
+    {
+      name: 'broken multiline link',
+      replacement: 'quickstart-missing.md',
+      pattern: /broken local link/,
+    },
+    {
+      name: 'forbidden multiline link',
+      replacement: '../.agents/specs/thing.md',
+      pattern: /forbidden link target/,
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, replacement, pattern }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        const before = readFileSync(join(root, 'docs/supported-harnesses.md'), 'utf8');
+        const line = before.slice(0, before.indexOf('[Native Shell')).split('\n').length;
+        mutate(root, 'docs/supported-harnesses.md', (text) =>
+          text.replace('quickstart-nshm.md', replacement),
+        );
+        const result = runDrift(root);
+        assertFailsOn(result, 'A5');
+        assert.match(result.stdout, pattern);
+        assert.match(result.stdout, new RegExp(`docs/supported-harnesses\\.md:${line}: `));
       });
     }),
   );

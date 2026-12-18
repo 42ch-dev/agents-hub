@@ -34,6 +34,9 @@
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | 内核契约、发现、监督、host traits 与按 feature 门控的驱动。 |
 | Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | 不透明 Native Shell 0.10 模块边界，只暴露 `AgentsHub` 与 `Session`。 |
 
+Rust 服务、CLI 或嵌入式集成使用 `agents-hub`；需要不透明 JavaScript 边界的
+Native Shell 0.10 应用使用 `agents-hub-nshm`。两者封装同一内核。
+
 ## Features
 
 只有 `agents-hub` 拥有 `all-drivers`。`agents-hub-nshm` 逐个转发驱动 feature，并

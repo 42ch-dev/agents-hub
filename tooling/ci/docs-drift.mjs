@@ -292,21 +292,231 @@ function extractBlock(source, pattern, label) {
   return { block };
 }
 
+function stripRustComments(source) {
+  let out = '';
+  let index = 0;
+  while (index < source.length) {
+    const char = source[index];
+    if (char === '/' && source[index + 1] === '/') {
+      while (index < source.length && source[index] !== '\n') {
+        out += ' ';
+        index += 1;
+      }
+      continue;
+    }
+    if (char === '/' && source[index + 1] === '*') {
+      let depth = 1;
+      out += '  ';
+      index += 2;
+      while (index < source.length && depth > 0) {
+        if (source[index] === '/' && source[index + 1] === '*') {
+          depth += 1;
+          out += '  ';
+          index += 2;
+        } else if (source[index] === '*' && source[index + 1] === '/') {
+          depth -= 1;
+          out += '  ';
+          index += 2;
+        } else {
+          out += source[index] === '\n' ? '\n' : ' ';
+          index += 1;
+        }
+      }
+      continue;
+    }
+    if (char === '"') {
+      out += char;
+      index += 1;
+      while (index < source.length) {
+        out += source[index];
+        if (source[index] === '\\' && index + 1 < source.length) {
+          out += source[index + 1];
+          index += 2;
+          continue;
+        }
+        if (source[index] === '"') {
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      continue;
+    }
+    if (char === "'") {
+      if (source[index + 1] === '\\') {
+        const end = source.indexOf("'", index + 2);
+        if (end !== -1 && end - index <= 8) {
+          out += source.slice(index, end + 1);
+          index = end + 1;
+          continue;
+        }
+      } else if (source[index + 2] === "'") {
+        out += source.slice(index, index + 3);
+        index += 3;
+        continue;
+      }
+    }
+    out += char;
+    index += 1;
+  }
+  return out;
+}
+
 function parseCapabilities(block, label) {
+  const code = stripRustComments(block);
   const capabilities = {};
   for (const field of CAPABILITY_FIELDS) {
-    const match = new RegExp(`\\b${field}\\s*:\\s*(true|false)\\b`).exec(block);
+    const match = new RegExp(`\\b${field}\\s*:\\s*(true|false)\\b`).exec(code);
     if (!match) return { error: `${label}: missing ${field}` };
     capabilities[field] = match[1] === 'true';
   }
   return { capabilities };
 }
 
-function parseSupports(block, name) {
+function parseSupports(block, name, label) {
+  const code = stripRustComments(block);
+  const declarations = code.match(new RegExp(`\\bfn\\s+${name}\\s*\\(`, 'g')) || [];
+  if (declarations.length === 0) return { value: false };
   const match = new RegExp(
-    `fn\\s+${name}\\s*\\(\\s*&self\\s*\\)\\s*->\\s*bool\\s*\\{\\s*(true|false)\\s*\\}`,
-  ).exec(block);
-  return match ? match[1] === 'true' : false;
+    `\\bfn\\s+${name}\\s*\\(\\s*&self\\s*\\)\\s*->\\s*bool\\s*\\{\\s*(true|false)\\s*\\}`,
+  ).exec(code);
+  if (declarations.length !== 1 || !match) {
+    return { error: `${label}: unrecognized ${name} override` };
+  }
+  return { value: match[1] === 'true' };
+}
+
+const CONTRACTS_SOURCE = 'crates/agents-hub/src/contracts.rs';
+const HUB_SOURCE = 'crates/agents-hub/src/hub.rs';
+const PROFILE_CONTRACTS = ['AgenticSession', 'PureReasoning', 'OneShotTask'];
+
+function parseContractRequiredCapabilities(source, contract) {
+  const impl = extractBlock(source, new RegExp(`impl\\s+${contract}\\s*\\{`), `impl ${contract}`);
+  if (impl.error) return { error: impl.error };
+  const block = extractBlock(
+    impl.block,
+    /fn\s+required_capabilities\s*\(\s*\)\s*->\s*super::Capabilities\s*\{/,
+    `${contract}::required_capabilities`,
+  );
+  if (block.error) return { error: block.error };
+  return parseCapabilities(block.block, `${contract}::required_capabilities`);
+}
+
+function recognizeAdmissionArm(body, label, patterns, skeleton, expectedRejects) {
+  let remainder = body;
+  for (const [name, pattern] of patterns) {
+    const global = new RegExp(pattern.source, 'g');
+    const matches = remainder.match(global) || [];
+    if (matches.length !== 1) {
+      return { error: `${label}: expected one ${name} rule, found ${matches.length}` };
+    }
+    remainder = remainder.replace(global, ' ');
+  }
+  const reject = /return Err\(Refusal::Unsupported\.into\(\)\);/g;
+  const rejects = (remainder.match(reject) || []).length;
+  if (rejects !== expectedRejects) {
+    return { error: `${label}: expected ${expectedRejects} Unsupported rejection(s), found ${rejects}` };
+  }
+  remainder = remainder.replace(reject, ' ').replace(/\s+/g, ' ').trim();
+  if (!skeleton.test(remainder)) {
+    return { error: `${label}: unrecognized admission structure ${JSON.stringify(remainder)}` };
+  }
+  return {};
+}
+
+function parseAdmissionRules(source) {
+  const code = stripRustComments(source);
+  const open = extractBlock(
+    code,
+    /pub\s+async\s+fn\s+open_session\b[^{]*\{/,
+    'AgentsHub::open_session',
+  );
+  if (open.error) return { error: open.error };
+  const fnCode = open.block.replace(/\s+/g, ' ');
+  const match = extractBlock(fnCode, /match\s+options\.profile\s*\{/, 'open_session profile match');
+  if (match.error) return { error: match.error };
+  const matchCode = match.block.replace(/\s+/g, ' ');
+  const arms = [];
+  const armPattern = /SessionProfile::([A-Za-z_]\w*)\s*=>/g;
+  let found;
+  while ((found = armPattern.exec(matchCode)) !== null) {
+    arms.push({ name: found[1], start: found.index, bodyStart: found.index + found[0].length });
+  }
+  const expectedNames = ['Agentic', 'PureReasoning', 'OneShot'];
+  if (
+    arms.length !== expectedNames.length ||
+    expectedNames.some((name) => arms.filter((arm) => arm.name === name).length !== 1)
+  ) {
+    return {
+      error: `unrecognized open_session match arms: ${arms.map((arm) => arm.name).join(', ') || 'none'}`,
+    };
+  }
+  const bodies = {};
+  for (let index = 0; index < arms.length; index += 1) {
+    const end = index + 1 < arms.length ? arms[index + 1].start : matchCode.length - 1;
+    bodies[arms[index].name] = matchCode.slice(arms[index].bodyStart, end);
+  }
+  const armChecks = [
+    [
+      'Agentic',
+      [
+        ['omp-rpc rejection', /driver\.id\(\) == DriverId::OmpRpc/],
+        ['agentic covers', /!declared\.covers\(AgenticSession::required_capabilities\(\)\)/],
+        [
+          'AllowAll permission policy',
+          /options\.permission_mode == PermissionMode::AllowAll && !declared\.permission_policy/,
+        ],
+      ],
+      /^\{\s*if\s*\|\|\s*\{\s*\}\s*if\s*\{\s*\}\s*\}$/,
+      2,
+    ],
+    [
+      'PureReasoning',
+      [['pure reasoning covers', /!declared\.covers\(PureReasoning::required_capabilities\(\)\)/]],
+      /^\{\s*if\s*\{\s*\}\s*\}$/,
+      1,
+    ],
+    [
+      'OneShot',
+      [
+        ['one shot covers', /!declared\.covers\(OneShotTask::required_capabilities\(\)\)/],
+        ['one shot driver support', /!driver\.supports_one_shot\(\)/],
+      ],
+      /^\{\s*if\s*\|\|\s*\{\s*\}\s*\}$/,
+      1,
+    ],
+  ];
+  for (const [name, patterns, skeleton, expectedRejects] of armChecks) {
+    const result = recognizeAdmissionArm(
+      bodies[name],
+      `SessionProfile::${name}`,
+      patterns,
+      skeleton,
+      expectedRejects,
+    );
+    if (result.error) return { error: result.error };
+  }
+  const modelRule =
+    /if options\.model\.is_some\(\) && !driver\.supports_model_selection\(\) \{ return Err\(Refusal::Unsupported\.into\(\)\); \}/g;
+  const modelMatches = fnCode.match(modelRule) || [];
+  if (modelMatches.length !== 1) {
+    return {
+      error: `expected one model/supports_model_selection admission rule, found ${modelMatches.length}`,
+    };
+  }
+  const withoutModel = fnCode
+    .replace(matchCode, ' ')
+    .replace(modelRule, ' ')
+    .replace(/let declared = driver\.declared\(\);/, ' ')
+    .replace(/driver\.open\(/, ' ');
+  if (
+    /\bdriver\.|\bdeclared\.|DriverId::|supports_one_shot|supports_model_selection|required_capabilities/.test(
+      withoutModel,
+    )
+  ) {
+    return { error: 'unrecognized admission rule outside the profile match' };
+  }
+  return { agenticExcludedFeature: 'omp-rpc' };
 }
 
 function transportKindFor(spec, entries) {
@@ -336,6 +546,32 @@ function checkCapabilityMatrix(root) {
     return [`cannot read docs/supported-harnesses.md: ${error.message}`];
   }
   const entries = Array.isArray(manifest.entries) ? manifest.entries : [];
+  let contractsSource;
+  let hubSource;
+  try {
+    contractsSource = read(root, CONTRACTS_SOURCE);
+  } catch (error) {
+    errors.push(`cannot read ${CONTRACTS_SOURCE}: ${error.message}`);
+  }
+  try {
+    hubSource = read(root, HUB_SOURCE);
+  } catch (error) {
+    errors.push(`cannot read ${HUB_SOURCE}: ${error.message}`);
+  }
+  const requiredCapabilities = {};
+  if (contractsSource !== undefined) {
+    for (const contract of PROFILE_CONTRACTS) {
+      const parsed = parseContractRequiredCapabilities(contractsSource, contract);
+      if (parsed.error) errors.push(`${CONTRACTS_SOURCE}: ${parsed.error}`);
+      else requiredCapabilities[contract] = parsed.capabilities;
+    }
+  }
+  let admission;
+  if (hubSource !== undefined) {
+    admission = parseAdmissionRules(hubSource);
+    if (admission.error) errors.push(`${HUB_SOURCE}: ${admission.error}`);
+  }
+  if (errors.length > 0) return errors;
   const parsed = parseTable(doc, '## Driver capability matrix');
   if (parsed.error) return [parsed.error];
   if (
@@ -398,8 +634,24 @@ function checkCapabilityMatrix(root) {
       continue;
     }
     const caps = capabilities.capabilities;
-    const oneShot = parseSupports(impl.block, 'supports_one_shot');
-    const modelSelection = parseSupports(impl.block, 'supports_model_selection');
+    const oneShotSupport = parseSupports(
+      impl.block,
+      'supports_one_shot',
+      `${spec.feature} ${spec.file}`,
+    );
+    if (oneShotSupport.error) {
+      errors.push(oneShotSupport.error);
+      continue;
+    }
+    const modelSelectionSupport = parseSupports(
+      impl.block,
+      'supports_model_selection',
+      `${spec.feature} ${spec.file}`,
+    );
+    if (modelSelectionSupport.error) {
+      errors.push(modelSelectionSupport.error);
+      continue;
+    }
     const listModels = /fn\s+list_models\s*\(/.test(impl.block);
     const transportKind = transportKindFor(spec, entries);
     if (!transportKind) {
@@ -408,9 +660,15 @@ function checkCapabilityMatrix(root) {
     }
 
     const yesNo = (value) => (value ? 'yes' : 'no');
-    const agentic = spec.feature !== 'omp-rpc' && caps.streaming && caps.cancel;
-    const pureReasoning =
-      caps.streaming && caps.zero_tool_seal && caps.destination_attestation;
+    const covers = (declaredCaps, required) =>
+      CAPABILITY_FIELDS.every((field) => !required[field] || declaredCaps[field]);
+    const agentic =
+      spec.feature !== admission.agenticExcludedFeature &&
+      covers(caps, requiredCapabilities.AgenticSession);
+    const pureReasoning = covers(caps, requiredCapabilities.PureReasoning);
+    const oneShot =
+      covers(caps, requiredCapabilities.OneShotTask) && oneShotSupport.value;
+    const modelSelection = modelSelectionSupport.value;
     const expected = {
       Transport: `\`${transportKind}\``,
       streaming: yesNo(caps.streaming),
@@ -732,6 +990,7 @@ function publicLinkFiles(root) {
 function markdownLinkTargets(text) {
   const targets = [];
   const lines = text.split(/\r?\n/);
+  const masked = [];
   let fenced = false;
   let fenceMarker = '';
   for (let index = 0; index < lines.length; index += 1) {
@@ -745,26 +1004,35 @@ function markdownLinkTargets(text) {
         fenced = false;
         fenceMarker = '';
       }
+      masked.push(' '.repeat(line.length));
       continue;
     }
-    if (fenced) continue;
-    const inline = /!?\[[^\]]*\]\(([^)]+)\)/g;
-    let match;
-    while ((match = inline.exec(line)) !== null) {
-      let raw = match[1].trim();
-      if (raw.startsWith('<')) {
-        const end = raw.indexOf('>');
-        if (end !== -1) raw = raw.slice(1, end);
-      } else {
-        raw = raw.split(/\s+/)[0];
-      }
-      if (raw !== '') targets.push({ target: raw, line: index + 1 });
+    if (fenced) {
+      masked.push(' '.repeat(line.length));
+      continue;
     }
+    masked.push(line);
     const reference = /^\s{0,3}\[[^\]]+\]:\s*(\S+)/.exec(line);
     if (reference) {
       let raw = reference[1].trim();
       if (raw.startsWith('<') && raw.endsWith('>')) raw = raw.slice(1, -1);
       if (raw !== '') targets.push({ target: raw, line: index + 1 });
+    }
+  }
+  const body = masked.join('\n');
+  const inline = /!?\[[^\]]*\]\(([^)]+)\)/g;
+  let match;
+  while ((match = inline.exec(body)) !== null) {
+    let raw = match[1].trim();
+    if (raw.startsWith('<')) {
+      const end = raw.indexOf('>');
+      if (end !== -1) raw = raw.slice(1, end);
+    } else {
+      raw = raw.split(/\s+/)[0];
+    }
+    if (raw !== '') {
+      const line = body.slice(0, match.index).split('\n').length;
+      targets.push({ target: raw, line });
     }
   }
   return targets;

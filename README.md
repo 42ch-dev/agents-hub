@@ -40,6 +40,9 @@ Apache-2.0 licensed. The workspace uses Rust edition 2024 with MSRV `1.97`.
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | Kernel contracts, discovery, supervision, host traits and feature-gated drivers. |
 | Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | Opaque Native Shell 0.10 module boundary exposing only `AgentsHub` and `Session`. |
 
+Use `agents-hub` for Rust services, CLIs or embedding; use `agents-hub-nshm` for Native
+Shell 0.10 apps that need the opaque JavaScript boundary. Both wrap the same kernel.
+
 ## Features
 
 Only `agents-hub` has `all-drivers`. `agents-hub-nshm` forwards each driver feature

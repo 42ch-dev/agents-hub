@@ -22,6 +22,10 @@ Declare `agents-hub-nshm` in the Native Shell app's `nsh.json`:
 For an in-repo app, add `"path": "../../crates/agents-hub-nshm"` alongside `version`
 (see `apps/workbench/nsh.json`).
 
+- The `nsh.json` dependency key is `agents-hub-nshm` (the crate name), while the
+  registered Native Shell module name is `agents-hub`
+  (`#[native_module("agents-hub")]` in `crates/agents-hub-nshm/src/lib.rs`); TypeScript
+  therefore imports from `"agents-hub"`.
 - There is **no `all-drivers` feature** in `agents-hub-nshm`; list the driver features
   you need explicitly.
 - `fixture` is a **test-only** feature that adds scripted fixture drivers for

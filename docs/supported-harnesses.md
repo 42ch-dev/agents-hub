@@ -48,6 +48,18 @@ handle is not a capability or conformance claim.
 | `command-code` | `acp` | `command-code` | `cmd`, `cmdc`, `commandcode` | `acp` |
 | `prime-agent` | `acp` | `prime-agent` | `prime` | `--mode acp --no-session` |
 
+## Runtime manifest and discovery queries
+
+The manifest file is `crates/agents-hub/harnesses.json`.
+
+- Rust: `AgentsHub::manifest()` returns
+  `Manifest { version, entries: Vec<Entry> }`. Each `Entry` has `id`, optional
+  `display_name`, optional `command`, `aliases`, `transport` and optional `probe`.
+- Native Shell: `hub.discover()` returns `spellings` rows
+  (`{ spelling, entry }`, mapping each command and alias spelling to a manifest
+  entry) and `adaptations` rows (`{ entry, status, reason }`, where `status` is
+  `ready`, `unadapted` or `probe_failed`) for the manifest entries.
+
 ## Driver capability matrix
 
 | Feature | Transport | streaming | cancel | zero_tool_seal | destination_attestation | permission_policy | mcp_injection | resume | agentic | pure_reasoning | one_shot | listModels | model_selection |

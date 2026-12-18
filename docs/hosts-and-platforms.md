@@ -25,6 +25,12 @@ roles, platform support, the desktop workbench, and the workspace crate layout.
 | Rust | `agents-hub` | Kernel contracts, manifest and discovery runtime, executable trust and opaque runtime handles, supervision and reclaim proofs, host traits, and feature-gated drivers (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `all-drivers`). |
 | Native Shell | `agents-hub-nshm` | Opaque Native Shell 0.10 module exposing only `AgentsHub` and `Session`. It forwards driver features explicitly (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`) and adds the test-only `fixture` feature; there is no `all-drivers` feature. |
 
+Choose the Rust crate `agents-hub` for Rust services, CLIs and applications that embed
+the kernel in-process. Choose `agents-hub-nshm` for Native Shell 0.10 apps that need the
+opaque JavaScript boundary and must not see host details such as commands, paths,
+processes, environment or credentials. Both hosts wrap the same kernel, manifest,
+discovery and driver implementations.
+
 ## OS, architecture, shells and CI
 
 | Platform | Status | Details |
@@ -44,6 +50,14 @@ acceptance app `dev.42ch.agents-hub.workbench` (manifest name `agents-hub-workbe
 It discovers runtimes, inspects capabilities, probes runtimes, and runs Agentic,
 PureReasoning and OneShot sessions with streaming frames, refusal cards and reclaim
 proofs.
+
+Key paths:
+
+- `apps/workbench/nsh.json` — Native Shell app manifest and `agents-hub-nshm`
+  dependency.
+- `apps/workbench/App.tsx` — app entry that mounts the workbench UI.
+- `apps/workbench/src/workbench.tsx` — workbench component and session flows.
+- `apps/workbench/scripts/loopback-server.ts` — standalone loopback helper.
 
 Run from `apps/workbench`:
 
