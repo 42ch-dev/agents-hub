@@ -799,11 +799,6 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
                         api: Some("openai-completions".to_owned()),
                         base_url: Some("https://models.example/api/v1".to_owned()),
                     },
-                    ModelInfo {
-                        model_id: "token-path".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://gateway.example/v1/token".to_owned()),
-                    },
                 ],
             },
             ProviderInfo {

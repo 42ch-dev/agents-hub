@@ -20,6 +20,8 @@ pub const DEFAULT_CATALOG_BUDGET: Duration = Duration::from_secs(60);
 
 const MAX_CATALOG_UNBROKEN_ALNUM: usize = 48;
 const MAX_CATALOG_MIXED_ALNUM: usize = 32;
+const MAX_CATALOG_STRICT_UNBROKEN_ALNUM: usize = 32;
+const MAX_CATALOG_QUERY_VALUE_BYTES: usize = 64;
 
 fn catalog_credential_prefixed(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
@@ -141,6 +143,45 @@ fn catalog_credential_like(segment: &str) -> bool {
         || catalog_long_unbroken_alnum(segment)
 }
 
+fn catalog_strict_long_unbroken_alnum(segment: &str) -> bool {
+    let mut run = 0_usize;
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            run += 1;
+            if run >= MAX_CATALOG_STRICT_UNBROKEN_ALNUM {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+fn catalog_strict_credential_word(segment: &str) -> bool {
+    if catalog_credential_word(segment) {
+        return true;
+    }
+    let lower = segment.to_ascii_lowercase();
+    let compact: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if matches!(compact.as_str(), "token" | "auth" | "key") {
+        return true;
+    }
+    lower
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .any(|part| matches!(part, "token" | "auth" | "key"))
+}
+
+fn catalog_strict_credential_like(segment: &str) -> bool {
+    catalog_credential_prefixed(segment)
+        || catalog_strict_credential_word(segment)
+        || catalog_strict_long_unbroken_alnum(segment)
+}
+
 fn catalog_userinfo_like(value: &str) -> bool {
     value
         .split_once('@')
@@ -159,7 +200,7 @@ pub fn safe_catalog_name(value: &str) -> bool {
         || value.contains("..")
         || value.contains("://")
         || catalog_userinfo_like(value)
-        || catalog_credential_like(value)
+        || catalog_strict_credential_like(value)
     {
         return false;
     }
@@ -168,7 +209,7 @@ pub fn safe_catalog_name(value: &str) -> bool {
     }) {
         return false;
     }
-    !value.split([':', '@']).any(catalog_credential_like)
+    !value.split([':', '@']).any(catalog_strict_credential_like)
 }
 
 /// Returns whether `value` is a safe catalog model identifier.
@@ -231,6 +272,7 @@ pub fn safe_catalog_authority(authority: &str) -> bool {
         || !host
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+        || catalog_strict_credential_like(host)
     {
         return false;
     }
@@ -296,7 +338,7 @@ pub fn safe_catalog_base_url(value: &str) -> bool {
                 }) {
                     return false;
                 }
-                if catalog_credential_like(segment) {
+                if catalog_strict_credential_like(segment) {
                     return false;
                 }
             }
@@ -307,10 +349,11 @@ pub fn safe_catalog_base_url(value: &str) -> bool {
             return false;
         };
         if version.is_empty()
+            || version.len() > MAX_CATALOG_QUERY_VALUE_BYTES
             || !version
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-            || catalog_credential_like(version)
+            || catalog_strict_credential_like(version)
         {
             return false;
         }
@@ -364,13 +407,7 @@ mod tests {
 
     #[test]
     fn catalog_sanitizer_accepts_benign_catalog_values() {
-        for value in [
-            "openai",
-            "provider:scoped",
-            "auth0-model",
-            "sk-chat",
-            "gpt-token",
-        ] {
+        for value in ["openai", "provider:scoped", "auth0-model", "sk-chat"] {
             assert!(safe_catalog_name(value), "name should accept: {value}");
         }
         let lowercase40 = "a".repeat(40);
@@ -400,6 +437,7 @@ mod tests {
             "http://127.0.0.1:43117/v1",
             "http://[::1]:8080/v1",
             "https://example.test/openai?api-version=2024-06-01",
+            "https://host/?api-version=2024-06-01",
         ] {
             assert!(
                 safe_catalog_base_url(value),
@@ -410,8 +448,10 @@ mod tests {
 
     #[test]
     fn catalog_sanitizer_rejects_credentials_and_unsafe_values() {
+        let lowercase40 = "a".repeat(40);
         let lowercase48 = "a".repeat(48);
         let mixed = format!("aB3{}", "a".repeat(29));
+        let lowercase_path = format!("https://host/{lowercase40}");
         for value in [
             "sk-proj-abcdef",
             "sk-aaaaaaaaaaaaaaaaa",
@@ -426,6 +466,11 @@ mod tests {
             "credentials",
             "bearer",
             "authorization",
+            "gpt-token",
+            "token",
+            "auth",
+            "key",
+            lowercase40.as_str(),
             lowercase48.as_str(),
             mixed.as_str(),
             "user:pass@gateway.example",
@@ -475,6 +520,11 @@ mod tests {
             "https://example.test/v1?api-version=ghp_x",
             "https://example.test/v1?api-version=access_token",
             "https://example.test/v1?api-version=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "https://host/token",
+            "https://host/auth/v1",
+            "https://host/key",
+            lowercase_path.as_str(),
+            "https://host/?api-version=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "https://host/%2e",
             "https://host\\path",
             "https://host/secret/v1",
