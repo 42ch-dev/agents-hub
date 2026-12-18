@@ -737,6 +737,8 @@ struct MatrixDriver {
     model_selection: bool,
     hang: bool,
     gated: bool,
+    cancel_hangs: bool,
+    cancel_entered: Arc<tokio::sync::Notify>,
     opened: Arc<AtomicUsize>,
     cancelled: Arc<AtomicUsize>,
     started: Arc<AtomicUsize>,
@@ -792,6 +794,8 @@ impl Driver for MatrixDriver {
             declared: self.declared,
             hang: self.hang,
             gated: self.gated,
+            cancel_hangs: self.cancel_hangs,
+            cancel_entered: Arc::clone(&self.cancel_entered),
             cancelled: Arc::clone(&self.cancelled),
             started: Arc::clone(&self.started),
             release: Arc::clone(&self.release),
@@ -803,6 +807,8 @@ struct MatrixSession {
     declared: Capabilities,
     hang: bool,
     gated: bool,
+    cancel_hangs: bool,
+    cancel_entered: Arc<tokio::sync::Notify>,
     cancelled: Arc<AtomicUsize>,
     started: Arc<AtomicUsize>,
     release: Arc<tokio::sync::Notify>,
@@ -843,6 +849,10 @@ impl Session for MatrixSession {
 
     async fn cancel(&self) -> Result<(), Refused> {
         self.cancelled.fetch_add(1, Ordering::SeqCst);
+        self.cancel_entered.notify_one();
+        if self.cancel_hangs {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 
@@ -871,6 +881,7 @@ struct MatrixFixture {
     handle: RuntimeHandle,
     opened: Arc<AtomicUsize>,
     cancelled: Arc<AtomicUsize>,
+    cancel_entered: Arc<tokio::sync::Notify>,
     started: Arc<AtomicUsize>,
     release: Arc<tokio::sync::Notify>,
     last: Arc<Mutex<Option<OpenedOptions>>>,
@@ -883,7 +894,7 @@ fn matrix_fixture(
     model_selection: bool,
     hang: bool,
 ) -> MatrixFixture {
-    matrix_fixture_with_gate(id, declared, one_shot, model_selection, hang, false)
+    matrix_fixture_with_gate(id, declared, one_shot, model_selection, hang, false, false)
 }
 
 fn matrix_fixture_with_gate(
@@ -893,6 +904,7 @@ fn matrix_fixture_with_gate(
     model_selection: bool,
     hang: bool,
     gated: bool,
+    cancel_hangs: bool,
 ) -> MatrixFixture {
     let transport = Transport::Rpc {
         protocol: "matrix".to_owned(),
@@ -900,6 +912,7 @@ fn matrix_fixture_with_gate(
     };
     let opened = Arc::new(AtomicUsize::new(0));
     let cancelled = Arc::new(AtomicUsize::new(0));
+    let cancel_entered = Arc::new(tokio::sync::Notify::new());
     let started = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(tokio::sync::Notify::new());
     let last = Arc::new(Mutex::new(None));
@@ -912,6 +925,8 @@ fn matrix_fixture_with_gate(
             model_selection,
             hang,
             gated,
+            cancel_hangs,
+            cancel_entered: Arc::clone(&cancel_entered),
             opened: Arc::clone(&opened),
             cancelled: Arc::clone(&cancelled),
             started: Arc::clone(&started),
@@ -927,6 +942,7 @@ fn matrix_fixture_with_gate(
         handle,
         opened,
         cancelled,
+        cancel_entered,
         started,
         release,
         last,
@@ -1221,6 +1237,67 @@ async fn bounded_session_returns_timeout_and_cancels() {
 }
 
 #[tokio::test]
+async fn bounded_session_times_out_cancel_join_when_cancel_never_settles() {
+    let fixture = matrix_fixture_with_gate(
+        DriverId::Acp,
+        streaming_and_cancel(),
+        false,
+        false,
+        true,
+        false,
+        true,
+    );
+    let session = fixture
+        .hub
+        .open_session(
+            &fixture.handle,
+            SessionOptions {
+                timeout: Some(Duration::from_millis(20)),
+                ..SessionOptions::new(fixture.hub.cwd())
+            },
+        )
+        .await
+        .expect("open bounded session");
+    let cancel_entered = Arc::clone(&fixture.cancel_entered);
+    let watch = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(1), cancel_entered.notified())
+            .await
+            .expect("cancel must be entered after the turn timeout");
+    });
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        session.turn(
+            TurnRequest::Agentic {
+                prompt: "hang".to_owned(),
+            },
+            &NoopSink,
+        ),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let error = match result {
+        Ok(Err(error)) => error,
+        Ok(Ok(outcome)) => panic!("hanging cancel unexpectedly succeeded: {outcome:?}"),
+        Err(_) => panic!(
+            "independent 10s watchdog expired before turn returned; inner Timeout was not observed after {elapsed:?}"
+        ),
+    };
+    assert_eq!(error.code, Refusal::Timeout);
+    assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 1);
+    assert!(
+        elapsed >= Duration::from_millis(4900),
+        "cancel join must wait the 5s budget: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "cancel join was not bounded: {elapsed:?}"
+    );
+    watch.await.expect("cancel watch");
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
 async fn queued_turn_deadline_does_not_cancel_owner_turn() {
     let fixture = matrix_fixture_with_gate(
         DriverId::Codex,
@@ -1229,6 +1306,7 @@ async fn queued_turn_deadline_does_not_cancel_owner_turn() {
         true,
         false,
         true,
+        false,
     );
     let session = Arc::new(
         fixture
@@ -1286,6 +1364,7 @@ async fn waiter_resumed_after_deadline_and_admission_returns_timeout_without_sta
         true,
         false,
         true,
+        false,
     );
     let session = Arc::new(
         fixture

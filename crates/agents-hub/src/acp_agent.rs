@@ -2,21 +2,9 @@
 
 use crate::manifest::Manifest;
 use crate::refusal::{Refusal, Refused};
-
-/// Environment variable names every ACP child process inherits.
-pub(crate) const BASE_ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "HOME",
-    "USER",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TERM",
-    "TMPDIR",
-    "SHELL",
-    "XDG_CONFIG_HOME",
-    "XDG_DATA_HOME",
-];
+use crate::supervise::env::{
+    acp_registration_env_key_allowed, credential_shaped_env_key, reserved_env_key,
+};
 
 /// Optional ACP client identity sent in the `initialize` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,13 +86,6 @@ fn valid_env_key(key: &str) -> bool {
             .all(|byte| matches!(byte, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
 }
 
-fn reserved_env_key(key: &str) -> bool {
-    BASE_ENV_ALLOWLIST.contains(&key)
-        || key.starts_with("FIXTURE_")
-        || key.starts_with("LD_")
-        || key.starts_with("DYLD_")
-}
-
 /// Validates the non-discovery registration rules in pinned order.
 pub(crate) fn validate_acp_agent_spec(
     spec: &AcpAgentSpec,
@@ -168,10 +149,22 @@ pub(crate) fn validate_acp_agent_spec(
                 "env_keys must not contain duplicate names",
             ));
         }
+        if credential_shaped_env_key(key) {
+            return Err(invalid_input(
+                &spec.id,
+                "env_keys must not name credential-shaped variables",
+            ));
+        }
         if reserved_env_key(key) {
             return Err(invalid_input(
                 &spec.id,
                 "env_keys must not name loader, fixture, or base host variables",
+            ));
+        }
+        if !acp_registration_env_key_allowed(key) {
+            return Err(invalid_input(
+                &spec.id,
+                "env_keys must name only explicitly approved non-secret extension variables outside reserved namespaces",
             ));
         }
     }

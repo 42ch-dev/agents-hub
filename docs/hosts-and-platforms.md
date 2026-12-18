@@ -14,7 +14,7 @@ roles, platform support, the desktop workbench, and the workspace crate layout.
 | MSRV (rust-version) | `1.97` |
 | Rust edition | `2024` |
 | agents-hub default features | `none` |
-| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `all-drivers` |
+| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `all-drivers`, `fixture` |
 | agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `fixture` |
 | nsh-core | `0.10` |
 

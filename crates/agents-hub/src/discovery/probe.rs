@@ -13,9 +13,12 @@ use crate::supervise::{
     AbortObservation, LeaderState, ReclaimBudget, ReclaimReason, ReclaimRequest, Supervisor,
 };
 
+const MAX_PROBE_STDOUT_BYTES: usize = 1024 * 1024;
+
 #[cfg(test)]
-static FORCE_OBSERVATION_FAILURE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static FORCE_OBSERVATION_FAILURE: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
 
 /// A shell dialect with a supported batch-probe script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +132,7 @@ pub(crate) async fn probe(
     let requested = ProbeShell::from_path(&env.shell);
     let mut answers = Vec::new();
     for shell in ProbeShell::ALL {
-        let resolved = resolve_shell(shell);
+        let resolved = resolve_shell(shell, env);
         let Some(program) = resolved else {
             answers.push(ShellAnswer::Failed(ProbeFailure {
                 shell,
@@ -185,6 +188,7 @@ async fn run_batch(
     supervisor: &Supervisor,
 ) -> ShellAnswer {
     let started = Instant::now();
+    let deadline = started + env.deadline;
     let frame = match Frame::random() {
         Ok(frame) => frame,
         Err(failure) => return ShellAnswer::Failed(failure),
@@ -225,8 +229,12 @@ async fn run_batch(
     let (mut process, mut pipes) = tree.into_parts();
     drop(pipes.stdin);
     let mut output = Vec::new();
-    let mut read = Box::pin(pipes.stdout.read_to_end(&mut output));
-    let read_result = tokio::time::timeout(env.deadline, &mut read).await;
+    let read = {
+        let mut limited = (&mut pipes.stdout).take((MAX_PROBE_STDOUT_BYTES + 1) as u64);
+        let mut output = &mut output;
+        async move { limited.read_to_end(&mut output).await }
+    };
+    let read_result = tokio::time::timeout_at(deadline.into(), read).await;
     if read_result.is_err() {
         process
             .reclaim(ReclaimRequest {
@@ -240,11 +248,24 @@ async fn run_batch(
             detail: format!("probe exceeded deadline {:?}", env.deadline),
         });
     }
+    if output.len() > MAX_PROBE_STDOUT_BYTES {
+        process
+            .reclaim(ReclaimRequest {
+                reason: ReclaimReason::Timeout,
+                abort: AbortObservation::NotRequested,
+                budget: ReclaimBudget::default(),
+            })
+            .await;
+        return ShellAnswer::Failed(ProbeFailure {
+            shell,
+            detail: format!("probe stdout exceeded {MAX_PROBE_STDOUT_BYTES} bytes"),
+        });
+    }
     let (status, observation_failure) = loop {
         let state = {
             #[cfg(test)]
             {
-                if FORCE_OBSERVATION_FAILURE.load(std::sync::atomic::Ordering::SeqCst) {
+                if FORCE_OBSERVATION_FAILURE.with(std::cell::Cell::get) {
                     LeaderState::ObservationFailed
                 } else {
                     process.leader()
@@ -257,7 +278,28 @@ async fn run_batch(
         };
         match state {
             LeaderState::Exited(status) => break (Some(status), None),
-            LeaderState::Alive => tokio::time::sleep(Duration::from_millis(5)).await,
+            LeaderState::Alive => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let proof = process
+                        .reclaim(ReclaimRequest {
+                            reason: ReclaimReason::Timeout,
+                            abort: AbortObservation::NotRequested,
+                            budget: ReclaimBudget::default(),
+                        })
+                        .await;
+                    return ShellAnswer::Failed(ProbeFailure {
+                        shell,
+                        detail: format!(
+                            "probe exceeded deadline {:?} waiting for leader; reclaim cleanup={:?} proof={proof:?}",
+                            env.deadline,
+                            proof.class()
+                        ),
+                    });
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                tokio::time::sleep(remaining.min(Duration::from_millis(5))).await;
+            }
             LeaderState::AlreadyReaped => {
                 break (None, Some("probe leader was already reaped".to_owned()));
             }
@@ -353,33 +395,26 @@ fn script_for(shell: ProbeShell, commands: &[String], frame: &Frame) -> String {
                     .join(" ")
             ),
         );
-    }
-    for command in commands {
-        let quoted = quote(command);
-        match shell {
-            ProbeShell::Fish => {
-                push_line(&mut script, "set -l p (command -v $c 2>/dev/null)");
-                push_line(
-                    &mut script,
-                    "string match -q '/*' -- $p; and printf '%s\\t%s\\n' $c $p",
-                );
-            }
-            ProbeShell::Zsh | ProbeShell::Bash | ProbeShell::Sh => {
-                push_line(
-                    &mut script,
-                    &format!("unalias -- {quoted} 2>/dev/null; command -v {quoted} 2>/dev/null"),
-                );
-                push_line(
-                    &mut script,
-                    &format!(
-                        "p=$(command -v {quoted} 2>/dev/null); rc=$?; if [ \"$rc\" -eq 0 ]; then case \"$p\" in /*) printf '%s\\t%s\\n' {quoted} \"$p\";; esac; fi"
-                    ),
-                );
-            }
-        }
-    }
-    if shell == ProbeShell::Fish {
+        push_line(&mut script, "set -l p (command -v $c 2>/dev/null)");
+        push_line(
+            &mut script,
+            "string match -q '/*' -- $p; and printf '%s\\t%s\\n' $c $p",
+        );
         push_line(&mut script, "end");
+    } else {
+        for command in commands {
+            let quoted = quote(command);
+            push_line(
+                &mut script,
+                &format!("unalias -- {quoted} 2>/dev/null; command -v {quoted} 2>/dev/null"),
+            );
+            push_line(
+                &mut script,
+                &format!(
+                    "p=$(command -v {quoted} 2>/dev/null); rc=$?; if [ \"$rc\" -eq 0 ]; then case \"$p\" in /*) printf '%s\\t%s\\n' {quoted} \"$p\";; esac; fi"
+                ),
+            );
+        }
     }
     push_line(
         &mut script,
@@ -424,22 +459,30 @@ fn parse_frame(
     Ok(found)
 }
 
-fn resolve_shell(shell: ProbeShell) -> Option<PathBuf> {
+fn resolve_shell(shell: ProbeShell, env: &ProbeEnv) -> Option<PathBuf> {
     let name = match shell {
         ProbeShell::Zsh => "zsh",
         ProbeShell::Bash => "bash",
         ProbeShell::Fish => "fish",
         ProbeShell::Sh => "sh",
     };
-    let path = PathBuf::from(format!("/usr/bin/{name}"));
-
-    if path.exists() {
-        return Some(path);
-    }
-    if name == "zsh" {
-        return Some(PathBuf::from("/bin/zsh"));
-    }
-    None
+    let mut dirs: Vec<PathBuf> = env
+        .env
+        .get("PATH")
+        .map(|path| {
+            std::env::split_paths(path)
+                .filter(|dir| dir.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+    dirs.extend(
+        ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+            .into_iter()
+            .map(PathBuf::from),
+    );
+    dirs.into_iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
 }
 
 fn quote(value: &str) -> String {
@@ -679,13 +722,13 @@ mod tests {
         struct ForceGuard;
         impl ForceGuard {
             fn new() -> Self {
-                FORCE_OBSERVATION_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
+                FORCE_OBSERVATION_FAILURE.with(|flag| flag.set(true));
                 Self
             }
         }
         impl Drop for ForceGuard {
             fn drop(&mut self) {
-                FORCE_OBSERVATION_FAILURE.store(false, std::sync::atomic::Ordering::SeqCst);
+                FORCE_OBSERVATION_FAILURE.with(|flag| flag.set(false));
             }
         }
 
@@ -814,5 +857,156 @@ mod tests {
             failure.detail.contains("invalid sentinel framing"),
             "{failure:?}"
         );
+    }
+
+    fn probe_env(home: &Path, deadline: Duration) -> ProbeEnv {
+        ProbeEnv {
+            shell: PathBuf::from("/bin/sh"),
+            home: home.to_path_buf(),
+            uid: current_uid(),
+            deadline,
+            env: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn fish_script_emits_loop_body_once_for_any_command_count() {
+        let frame = frame();
+        let body = "set -l p (command -v $c 2>/dev/null)";
+        let print = "string match -q '/*' -- $p; and printf '%s\\t%s\\n' $c $p";
+        for count in [1usize, 16, 128] {
+            let commands: Vec<String> =
+                (0..count).map(|index| format!("ke-fish-{index}")).collect();
+            let script = script_for(ProbeShell::Fish, &commands, &frame);
+            let lines: Vec<&str> = script.lines().collect();
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with("for c in "))
+                    .count(),
+                1
+            );
+            assert_eq!(lines.iter().filter(|line| **line == body).count(), 1);
+            assert_eq!(lines.iter().filter(|line| **line == print).count(), 1);
+            assert_eq!(lines.iter().filter(|line| **line == "end").count(), 1);
+            assert_eq!(lines.len(), 6, "{script}");
+            assert!(lines[1].contains("'ke-fish-0'"), "{script}");
+        }
+    }
+
+    #[test]
+    fn resolve_shell_searches_env_path_then_fixed_directories() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        for dir in [&first, &second] {
+            fs::create_dir_all(dir).expect("candidate dir");
+        }
+        let first_fish = first.join("fish");
+        let second_fish = second.join("fish");
+        for path in [&first_fish, &second_fish] {
+            fs::write(path, "#!/bin/sh\nexit 0\n").expect("fake fish");
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("set mode");
+        }
+        let mut env = probe_env(dir.path(), Duration::from_secs(1));
+        env.env.insert(
+            "PATH".to_owned(),
+            format!("{}:{}", first.display(), second.display()),
+        );
+        assert_eq!(resolve_shell(ProbeShell::Fish, &env), Some(first_fish));
+
+        env.env
+            .insert("PATH".to_owned(), first.display().to_string());
+        let expected = ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"]
+            .iter()
+            .map(|dir| Path::new(dir).join("sh"))
+            .find(|path| path.is_file())
+            .expect("system sh");
+        assert_eq!(resolve_shell(ProbeShell::Sh, &env), Some(expected));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_batch_bounds_stdout_at_one_mebibyte() {
+        let dir = tempfile::tempdir().expect("probe temp dir");
+        let program = dir.path().join("oversized-shell.sh");
+        fs::write(&program, "#!/bin/sh\n/usr/bin/head -c 1200000 /dev/zero\n")
+            .expect("write probe shell");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("chmod probe shell");
+        let env = probe_env(dir.path(), Duration::from_secs(5));
+        let started = Instant::now();
+        let answer = run_batch(
+            ProbeShell::Sh,
+            true,
+            &program,
+            &commands(),
+            &env,
+            &Supervisor::new(),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        match answer {
+            ShellAnswer::Failed(failure) => assert!(
+                failure.detail.contains(&format!(
+                    "probe stdout exceeded {MAX_PROBE_STDOUT_BYTES} bytes"
+                )),
+                "{failure:?}"
+            ),
+            ShellAnswer::Clean(probe) => panic!("oversized stdout must fail: {probe:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_batch_bounds_leader_wait_by_shared_deadline_and_reclaims() {
+        let dir = tempfile::tempdir().expect("probe temp dir");
+        let program = dir.path().join("eof-ignoring-shell.sh");
+        fs::write(
+            &program,
+            "#!/bin/sh\necho $$ > leader.pid\nexec 1>/dev/null\n/bin/sleep 30\n",
+        )
+        .expect("write probe shell");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("chmod probe shell");
+        let env = probe_env(dir.path(), Duration::from_secs(1));
+        let started = Instant::now();
+        let answer = run_batch(
+            ProbeShell::Sh,
+            true,
+            &program,
+            &commands(),
+            &env,
+            &Supervisor::new(),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        match answer {
+            ShellAnswer::Failed(failure) => {
+                assert!(
+                    failure.detail.contains("probe exceeded deadline"),
+                    "{failure:?}"
+                );
+                assert!(failure.detail.contains("reclaim cleanup="), "{failure:?}");
+            }
+            ShellAnswer::Clean(probe) => panic!("leader timeout must fail: {probe:?}"),
+        }
+        let leader = fs::read_to_string(dir.path().join("leader.pid"))
+            .expect("leader pid recorded")
+            .trim()
+            .parse::<u32>()
+            .expect("numeric leader pid");
+        match observe_descendant_alive(leader) {
+            Ok(alive) => {
+                if alive {
+                    let _ = rustix::process::kill_process(
+                        rustix::process::Pid::from_raw(leader as i32).expect("valid leader pid"),
+                        rustix::process::Signal::KILL,
+                    );
+                }
+                assert!(!alive, "leader pid {leader} survived the deadline reclaim");
+            }
+            Err(detail) => panic!("{detail}"),
+        }
     }
 }

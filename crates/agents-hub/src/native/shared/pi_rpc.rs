@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use crate::supervise::env::non_secret_env;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
@@ -45,7 +46,6 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     poll: Duration::from_millis(10),
 };
 const MAX_LINE_BYTES: usize = 1024 * 1024;
-const ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "LANG", "LC_ALL"];
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
@@ -177,7 +177,8 @@ impl Driver for PiRpcDriver {
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
         let probe_dir = create_private_dir(&std::env::temp_dir(), "pi-rpc-probe")?;
-        let (stdin, process) = spawn_process(&verified, &probe_dir, probe_dir.clone()).await?;
+        let (stdin, process) =
+            spawn_process(&verified, &probe_dir, Some(probe_dir.clone())).await?;
         let session = PiRpcSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
@@ -247,8 +248,7 @@ impl Driver for PiRpcDriver {
                 "pi RPC working directory is not a directory",
             ));
         }
-        let run_dir = create_private_dir(&cwd, "pi-rpc-home")?;
-        let (stdin, process) = spawn_process(&verified, &cwd, run_dir).await?;
+        let (stdin, process) = spawn_process(&verified, &cwd, None).await?;
         let session = PiRpcSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
@@ -298,6 +298,15 @@ struct Process {
     tree: Option<ProcessTree>,
     frames: mpsc::Receiver<FrameEvent>,
     reader: JoinHandle<()>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.reader.abort();
+        if let Some(run_dir) = self.run_dir.take() {
+            let _ = fs::remove_dir_all(run_dir);
+        }
+    }
 }
 
 async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, ()> {
@@ -391,16 +400,10 @@ fn create_private_dir(base: &Path, prefix: &str) -> Result<PathBuf, Refused> {
 async fn spawn_process(
     verified: &VerifiedRuntime,
     cwd: &Path,
-    run_dir: PathBuf,
+    run_dir: Option<PathBuf>,
 ) -> Result<(ChildStdin, Process), Refused> {
     let args: Vec<OsString> = RPC_ARGS.iter().map(OsString::from).collect();
-    let mut env: Vec<(String, OsString)> = Vec::new();
-    for name in ENV_ALLOWLIST {
-        if let Some(value) = std::env::var_os(name) {
-            env.push(((*name).to_owned(), value));
-        }
-    }
-    env.push(("HOME".to_owned(), run_dir.as_os_str().to_owned()));
+    let env = non_secret_env();
     let spawned = match Supervisor::new()
         .spawn(SpawnSpec {
             program: verified.canonical.as_path(),
@@ -415,7 +418,9 @@ async fn spawn_process(
     {
         Ok(spawned) => spawned,
         Err(error) => {
-            let _ = fs::remove_dir_all(&run_dir);
+            if let Some(run_dir) = run_dir {
+                let _ = fs::remove_dir_all(run_dir);
+            }
             return Err(Refused {
                 code: Refusal::SpawnFailed,
                 message: "pi RPC process failed to start".to_owned(),
@@ -429,7 +434,7 @@ async fn spawn_process(
     Ok((
         stdio.stdin,
         Process {
-            run_dir: Some(run_dir),
+            run_dir,
             tree: Some(tree),
             frames,
             reader,
@@ -537,13 +542,14 @@ async fn send_prompt(
     id: &str,
     message: &str,
     sink: &dyn FrameSink,
+    command_budget: Duration,
     budget: Duration,
 ) -> Result<TurnOutcome, Refused> {
     let mut fields = Map::new();
     fields.insert("id".to_owned(), Value::String(id.to_owned()));
     fields.insert("type".to_owned(), Value::String("prompt".to_owned()));
     fields.insert("message".to_owned(), Value::String(message.to_owned()));
-    write_command(stdin, &Value::Object(fields), COMMAND_BUDGET).await?;
+    write_command(stdin, &Value::Object(fields), command_budget).await?;
     let deadline = Instant::now() + budget;
     let mut accepted = false;
     loop {
@@ -836,6 +842,7 @@ impl PiRpcSession {
             &id,
             &prompt,
             sink,
+            self.timeouts.command,
             self.timeouts.result,
         )
         .await

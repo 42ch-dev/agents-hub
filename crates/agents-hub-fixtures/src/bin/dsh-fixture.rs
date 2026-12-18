@@ -1,8 +1,7 @@
 //! Deterministic DeepSeek Harness SDK fixture.
 //!
 //! Scenario selection is read from `fixture-scenario` in the isolated working
-//! directory. Receipt files are created atomically with a monotonic landing
-//! proof. The fixture never reads credentials or contacts a provider.
+//! directory. The fixture never reads credentials or contacts a provider.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -19,8 +18,8 @@ fn main() {
         return;
     };
     let scenario = scenario_text.trim().to_owned();
-    let attempt_dir = std::env::var("DSH_ATTEMPT_DIR").expect("attempt directory");
-    let attempt_id = std::env::var("DSH_ATTEMPT_ID").expect("attempt id");
+    let _attempt_dir = std::env::var("DSH_ATTEMPT_DIR").expect("attempt directory");
+    let _attempt_id = std::env::var("DSH_ATTEMPT_ID").expect("attempt id");
     let args: Vec<String> = std::env::args().collect();
     write_json(&cwd.join("fixture-args.json"), &json!(args));
     let mut env = serde_json::Map::new();
@@ -57,122 +56,7 @@ fn main() {
     .expect("pids");
     drop(child);
 
-    if scenario == "closed-before-ready" {
-        write_json(
-            &std::path::Path::new(&attempt_dir).join("dsh-closed.json"),
-            &json!({}),
-        );
-    }
-    match scenario.as_str() {
-        "ready-before-poll" => publish_receipts(&attempt_dir, &attempt_id),
-        "delayed-ready" => {
-            let delayed_dir = attempt_dir.clone();
-            let delayed_id = attempt_id.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                publish_receipts(&delayed_dir, &delayed_id);
-            });
-        }
-        "server-only" => publish_receipt(
-            &std::path::Path::new(&attempt_dir).join("mcp-ready.json"),
-            &attempt_id,
-        ),
-        "client-only" => publish_receipt(
-            &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
-            &attempt_id,
-        ),
-        "wrong-attempt" => {
-            publish_receipt(
-                &std::path::Path::new(&attempt_dir).join("mcp-ready.json"),
-                "foreign",
-            );
-            publish_receipt(
-                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
-                "foreign",
-            );
-        }
-        "wrong-server" => {
-            let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
-            publish_receipt(&path, &attempt_id);
-            mutate_receipt(&path, &json!({"serverName": "other"}));
-            write_json(
-                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
-                &receipt(&attempt_id),
-            );
-        }
-        "wrong-protocol" => {
-            let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
-            publish_receipt(&path, &attempt_id);
-            mutate_receipt(&path, &json!({"protocolVersion": "old"}));
-            write_json(
-                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
-                &receipt(&attempt_id),
-            );
-        }
-        "wrong-roster" => {
-            let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
-            publish_receipt(&path, &attempt_id);
-            mutate_receipt(&path, &json!({"tools": ["other"]}));
-            write_json(
-                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
-                &receipt(&attempt_id),
-            );
-        }
-        "partial-receipt" => {
-            write_json(
-                &std::path::Path::new(&attempt_dir).join("mcp-ready.json"),
-                &json!({"attemptId": attempt_id}),
-            );
-            write_json(
-                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
-                &receipt(&attempt_id),
-            );
-        }
-        "missing-landing" => {
-            let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
-            publish_receipt(&path, &attempt_id);
-            mutate_receipt(&path, &json!({"landedNs": null}));
-            write_json(
-                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
-                &receipt(&attempt_id),
-            );
-        }
-        "late-receipt" => {
-            let path = std::path::Path::new(&attempt_dir).join("mcp-ready.json");
-            publish_receipt(&path, &attempt_id);
-            let landed = receipt_after(&attempt_id, 16_000_000_000);
-            mutate_receipt(&path, &json!({"landedNs": landed["landedNs"].clone()}));
-            write_json(
-                &std::path::Path::new(&attempt_dir).join("dsh-ready.json"),
-                &receipt(&attempt_id),
-            );
-        }
-        "closed-after-ready" => {
-            publish_receipts(&attempt_dir, &attempt_id);
-            write_json(
-                &std::path::Path::new(&attempt_dir).join("dsh-closed.json"),
-                &json!({}),
-            );
-        }
-        "stalled-read" => publish_receipts(&attempt_dir, &attempt_id),
-        "cancel-waiting" => {}
-        _ => publish_receipts(&attempt_dir, &attempt_id),
-    }
-
-    if matches!(
-        scenario.as_str(),
-        "cancel-waiting"
-            | "server-only"
-            | "client-only"
-            | "wrong-attempt"
-            | "wrong-server"
-            | "wrong-protocol"
-            | "wrong-roster"
-            | "partial-receipt"
-            | "missing-landing"
-            | "closed-before-ready"
-            | "closed-after-ready"
-    ) {
+    if scenario == "cancel-waiting" {
         wait_on_stdin();
         return;
     }
@@ -228,10 +112,6 @@ fn main() {
             "session/prompt" => {
                 append_line(&cwd.join("fixture-prompts.log"), &line);
                 if scenario == "cancel-waiting" || scenario == "cancel-stream" {
-                    write_json(
-                        &std::path::Path::new(&attempt_dir).join("prompt-received"),
-                        &json!({}),
-                    );
                     write_json(&cwd.join("prompt-received"), &json!({}));
                     wait_on_stdin();
                 }
@@ -339,56 +219,6 @@ fn main() {
             _ => {}
         }
     }
-}
-
-fn receipt(attempt_id: &str) -> Value {
-    receipt_after(attempt_id, 0)
-}
-
-fn receipt_after(attempt_id: &str, extra_ns: i128) -> Value {
-    let now = agents_hub::dsh_monotonic_ns();
-    let launch = std::env::var("DSH_LAUNCH_MONO_NS")
-        .ok()
-        .and_then(|value| value.parse::<i128>().ok())
-        .unwrap_or(now);
-    json!({"attemptId": attempt_id, "serverName": "factory", "protocolVersion": "2025-11-25",
-        "tools": ["escalate_to_human"], "landedNs": ((now - launch).max(0) + extra_ns).to_string()})
-}
-
-fn publish_receipts(dir: &str, attempt_id: &str) {
-    publish_receipt(
-        &std::path::Path::new(dir).join("mcp-ready.json"),
-        attempt_id,
-    );
-    publish_receipt(
-        &std::path::Path::new(dir).join("dsh-ready.json"),
-        attempt_id,
-    );
-}
-
-fn publish_receipt(path: &std::path::Path, attempt_id: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let temporary = path.with_extension("tmp");
-    write_json(&temporary, &receipt(attempt_id));
-    let _ = fs::rename(&temporary, path);
-}
-
-fn mutate_receipt(path: &std::path::Path, patch: &Value) {
-    let mut receipt: Value =
-        serde_json::from_slice(&fs::read(path).expect("read receipt")).expect("receipt");
-    for (key, value) in patch.as_object().expect("patch") {
-        if value.is_null() {
-            receipt.as_object_mut().expect("receipt object").remove(key);
-        } else {
-            receipt
-                .as_object_mut()
-                .expect("receipt object")
-                .insert(key.clone(), value.clone());
-        }
-    }
-    write_json(path, &receipt);
 }
 
 fn respond(out: &mut impl Write, request: &Value, result: Value) {

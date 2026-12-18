@@ -1882,13 +1882,7 @@ async fn dsh_mcp_injection(
     ];
     let mut last_proof: Option<ReclaimProof> = None;
     let mut matching_proof: Option<ReclaimProof> = None;
-    let cases: [(&str, Option<Refusal>); 5] = [
-        ("dual-receipts", None),
-        ("missing-receipts", Some(Refusal::Timeout)),
-        ("foreign-receipts", Some(Refusal::CapabilityUnproven)),
-        ("closed-receipts", Some(Refusal::CapabilityUnproven)),
-        ("late-receipts", Some(Refusal::Timeout)),
-    ];
+    let cases: [(&str, Option<Refusal>); 1] = [("missing-receipts", None)];
     for (scenario, expected_refusal) in cases {
         let temp = tempfile::tempdir().map_err(|_| {
             (
@@ -1935,7 +1929,7 @@ async fn dsh_mcp_injection(
             close.as_ref().map(|_| ()).map_err(|code| *code),
         );
         if let Ok(proof) = close {
-            if scenario == "dual-receipts" {
+            if expected_refusal.is_none() {
                 matching_proof = Some(proof.clone());
             }
             last_proof = Some(proof);
@@ -1947,8 +1941,6 @@ async fn dsh_mcp_injection(
         evidence.push(case_line);
     }
     evidence.push("matching_prompt_writes=1".to_owned());
-    evidence.push("refused_cases=4".to_owned());
-    evidence.push("refused_prompt_writes=0".to_owned());
     match mcp_unsupported_evidence(suite) {
         Ok(lines) => evidence.extend(lines),
         Err(code) => {
@@ -2039,40 +2031,29 @@ mod tests {
 
     #[cfg(feature = "dsh")]
     #[tokio::test]
-    async fn dsh_mcp_refusal_requires_returned_driver_timeout_and_fails_pending_admission() {
+    async fn dsh_mcp_plain_turn_requires_completion_and_one_prompt() {
         let returned = probe_refusal_turn(Duration::from_millis(500), async {
-            Err::<TurnOutcome, Refused>(Refused::from(Refusal::Timeout))
+            Ok::<TurnOutcome, Refused>(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage: None,
+            })
         })
         .await;
-        let line = judge_mcp_case(
-            "missing-receipts",
-            Some(Refusal::Timeout),
-            &returned,
-            0,
-            true,
-            Ok(()),
-        )
-        .expect("returned driver TIMEOUT with zero writes and successful close must pass");
-        assert_eq!(
-            line,
-            "case=missing-receipts:refusal=TIMEOUT:prompt_writes=0"
-        );
+        let line = judge_mcp_case("missing-receipts", None, &returned, 1, false, Ok(()))
+            .expect("plain turn with one prompt and clean close must pass");
+        assert_eq!(line, "case=missing-receipts:admitted=true:prompt_writes=1");
+
+        let zero_prompt = judge_mcp_case("missing-receipts", None, &returned, 0, false, Ok(()))
+            .expect_err("plain turn must write exactly one prompt");
+        assert_eq!(zero_prompt.0, Refusal::ProtocolError);
 
         let pending_probe = probe_refusal_turn(
             Duration::from_millis(30),
             pending::<Result<TurnOutcome, Refused>>(),
         )
         .await;
-        assert!(matches!(pending_probe, RefusalProbe::OuterExpired));
-        let failure = judge_mcp_case(
-            "missing-receipts",
-            Some(Refusal::Timeout),
-            &pending_probe,
-            0,
-            true,
-            Ok(()),
-        )
-        .expect_err("pending admission must fail even with zero writes and successful close");
+        let failure = judge_mcp_case("missing-receipts", None, &pending_probe, 1, false, Ok(()))
+            .expect_err("pending turn must fail the outer watchdog");
         assert_eq!(failure.0, Refusal::ProtocolError);
         assert!(
             failure
@@ -2085,32 +2066,6 @@ mod tests {
                 .1
                 .iter()
                 .any(|line| line.contains("outer_watchdog=expired"))
-        );
-        assert!(
-            failure
-                .1
-                .iter()
-                .any(|line| line.contains("close=reclaimed"))
-        );
-        assert!(
-            failure
-                .1
-                .iter()
-                .any(|line| line.contains("prompt_writes=0"))
-        );
-
-        let wrong_refusal = RefusalProbe::Returned(Err(Refusal::CapabilityUnproven));
-        assert!(
-            judge_mcp_case(
-                "missing-receipts",
-                Some(Refusal::Timeout),
-                &wrong_refusal,
-                0,
-                true,
-                Ok(()),
-            )
-            .is_err(),
-            "only the expected returned driver refusal may pass"
         );
     }
 

@@ -77,7 +77,7 @@ fn baseline_spec(program: &str) -> AcpAgentSpec {
             name: "test-client".to_owned(),
             version: "1.0".to_owned(),
         }),
-        env_keys: vec!["CUSTOM_TOKEN".to_owned()],
+        env_keys: vec!["AGENTS_HUB_TEST_FORWARD".to_owned()],
     }
 }
 
@@ -237,7 +237,31 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
     push("empty env key", |spec| spec.env_keys = vec![String::new()]);
     push("long env key", |spec| spec.env_keys = vec!["A".repeat(129)]);
     push("duplicate env key", |spec| {
-        spec.env_keys = vec!["CUSTOM_TOKEN".to_owned(), "CUSTOM_TOKEN".to_owned()];
+        spec.env_keys = vec![
+            "AGENTS_HUB_TEST_FORWARD".to_owned(),
+            "AGENTS_HUB_TEST_FORWARD".to_owned(),
+        ];
+    });
+    push("api key env key", |spec| {
+        spec.env_keys = vec!["OPENAI_API_KEY".to_owned()];
+    });
+    push("token env key", |spec| {
+        spec.env_keys = vec!["SESSION_TOKEN".to_owned()];
+    });
+    push("secret env key", |spec| {
+        spec.env_keys = vec!["CLIENT_SECRET".to_owned()];
+    });
+    push("credential env key", |spec| {
+        spec.env_keys = vec!["AWS_CREDENTIAL".to_owned()];
+    });
+    push("password env key", |spec| {
+        spec.env_keys = vec!["DB_PASSWORD".to_owned()];
+    });
+    push("passwd env key", |spec| {
+        spec.env_keys = vec!["DB_PASSWD".to_owned()];
+    });
+    push("auth env key", |spec| {
+        spec.env_keys = vec!["AUTH_HEADER".to_owned()];
     });
     push("PATH env key", |spec| {
         spec.env_keys = vec!["PATH".to_owned()]
@@ -248,8 +272,29 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
     push("XDG env key", |spec| {
         spec.env_keys = vec!["XDG_CONFIG_HOME".to_owned()];
     });
-    push("fixture env key", |spec| {
+    push("HTTPS_PROXY env key", |spec| {
+        spec.env_keys = vec!["HTTPS_PROXY".to_owned()];
+    });
+    push("CODEX_HOME env key", |spec| {
+        spec.env_keys = vec!["CODEX_HOME".to_owned()];
+    });
+    push("lowercase proxy env key", |spec| {
+        spec.env_keys = vec!["https_proxy".to_owned()];
+    });
+    push("personal token env key", |spec| {
+        spec.env_keys = vec!["GITHUB_PAT".to_owned()];
+    });
+    push("agents-hub prefixed personal token env key", |spec| {
+        spec.env_keys = vec!["AGENTS_HUB_GITHUB_PAT".to_owned()];
+    });
+    push("fixture prefixed personal token env key", |spec| {
+        spec.env_keys = vec!["FIXTURE_GITHUB_PAT".to_owned()];
+    });
+    push("reserved fixture env key", |spec| {
         spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
+    });
+    push("unrecognized env key", |spec| {
+        spec.env_keys = vec!["CUSTOM_MODE".to_owned()];
     });
     push("ld env key", |spec| {
         spec.env_keys = vec!["LD_PRELOAD".to_owned()];
@@ -608,11 +653,13 @@ async fn invalidated_registration_is_reverified_before_succeeding() {
 }
 
 #[cfg(feature = "acp")]
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(feature = "acp")]
 #[tokio::test]
 async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
     use agents_hub::AcpDriver;
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = ENV_LOCK.lock().await;
     let fixture = Fixture::new();
     let capture = fixture.cwd.join("child-env.txt");
@@ -693,5 +740,50 @@ async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
     assert_eq!(
         verified.env_keys,
         vec!["AGENTS_HUB_TEST_FORWARD".to_owned()]
+    );
+}
+
+#[cfg(all(feature = "acp", not(feature = "fixture")))]
+#[tokio::test]
+async fn direct_launch_refuses_fixture_env_keys_without_fixture_feature() {
+    use agents_hub::{AcpDriver, VerifiedRuntime};
+
+    let _guard = ENV_LOCK.lock().await;
+    let fixture = Fixture::new();
+    let capture = fixture.cwd.join("child-env.txt");
+    let capture_path = capture.to_string_lossy().into_owned();
+    let program = fixture.write_program(
+        "capture-acp",
+        "#!/bin/sh\n/usr/bin/env > \"$1\" || exit 1\nexit 1\n",
+        0o755,
+    );
+    // SAFETY: the static lock serializes process-environment mutation in this test binary.
+    unsafe {
+        std::env::set_var("FIXTURE_PLAN", "echo 1 1");
+    }
+    let verified = VerifiedRuntime::verify(
+        "fixture-env-sentinel".to_owned(),
+        Transport::Acp {
+            args: vec![capture_path],
+        },
+        &program,
+        Vec::new(),
+    )
+    .expect("verify capture program")
+    .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(verified);
+    let refusal = AcpDriver::new()
+        .probe(&runtime, &registry)
+        .await
+        .expect_err("fixture env key must be refused without fixture feature");
+    // SAFETY: the static lock serializes process-environment mutation in this test binary.
+    unsafe {
+        std::env::remove_var("FIXTURE_PLAN");
+    }
+    assert_eq!(refusal.code, Refusal::InvalidInput, "{refusal}");
+    assert!(
+        !capture.exists(),
+        "refused direct launch must not execute the program"
     );
 }
