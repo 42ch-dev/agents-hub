@@ -238,7 +238,10 @@ impl Session {
         }
         let session = this.with(|value| value.session.clone());
         #[cfg(feature = "fixture")]
-        this.with(|value| value.latency.cancel_started());
+        let latency = this.with(|value| {
+            value.latency.cancel_started();
+            value.latency.clone()
+        });
         let cancel = this.with(|value| value.cancel.clone());
         let mut slot = cancel.lock().await;
         if slot
@@ -273,7 +276,7 @@ impl Session {
             },
         };
         #[cfg(feature = "fixture")]
-        this.with(|value| value.latency.cancel_acknowledged());
+        latency.cancel_acknowledged();
         outcome
     }
 
@@ -326,8 +329,8 @@ impl Session {
         }
         let session = this.with(|value| value.session.clone());
         let cancel = this.with(|value| value.cancel.clone());
-        let mut pending = cancel.lock().await.take();
         let late_cancel_error = this.with(|value| value.late_cancel_error.clone());
+        let mut pending = cancel.lock().await.take();
         let stored_cancel_error = late_cancel_error.lock().await.take();
         let close = session.close();
         tokio::pin!(close);
@@ -437,5 +440,104 @@ impl FrameSink for JsFrameSink {
         self.sender
             .send(frame)
             .map_err(|_| Refusal::Cancelled.into())
+    }
+}
+
+#[cfg(all(test, feature = "fixture"))]
+mod tests {
+    use super::*;
+    use agents_hub::supervise::{
+        AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
+    };
+    use agents_hub::{Attestation, Capabilities, SessionHandle, TurnOutcome};
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    struct GatedDriver {
+        cancel_entered: Arc<Notify>,
+        close_entered: Arc<Notify>,
+        release_cancel: Arc<Notify>,
+        release_close: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl DriverSession for GatedDriver {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            self.cancel_entered.notify_one();
+            self.release_cancel.notified().await;
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<ReclaimProof, Refused> {
+            self.close_entered.notify_one();
+            self.release_close.notified().await;
+            Ok(ReclaimProof {
+                pgid: None,
+                reason: ReclaimReason::Shutdown,
+                leader_exit: LeaderExit::Gone,
+                tree_exit: TreeExit::Gone,
+                abort: AbortObservation::NotRequested,
+                cleanup: Cleanup::Done {
+                    escalated_to_kill: false,
+                },
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancel_after_close_releases_lock_does_not_panic_past_dispose() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let cancel_entered = Arc::new(Notify::new());
+                let close_entered = Arc::new(Notify::new());
+                let release_cancel = Arc::new(Notify::new());
+                let release_close = Arc::new(Notify::new());
+                let instance = Instance::new(Session::new(
+                    Box::new(GatedDriver {
+                        cancel_entered: cancel_entered.clone(),
+                        close_entered: close_entered.clone(),
+                        release_cancel: release_cancel.clone(),
+                        release_close: release_close.clone(),
+                    }),
+                    "agentic".to_owned(),
+                ));
+                let close_instance = instance.clone();
+                let close =
+                    tokio::task::spawn_local(async move { Session::close(close_instance).await });
+                close_entered.notified().await;
+                let cancel_instance = instance.clone();
+                let cancel =
+                    tokio::task::spawn_local(async move { Session::cancel(cancel_instance).await });
+                cancel_entered.notified().await;
+                release_close.notify_one();
+                let proof = close.await.expect("close task").expect("close proof");
+                assert_eq!(proof.tree_exit, "gone");
+                release_cancel.notify_one();
+                cancel
+                    .await
+                    .expect("cancel task")
+                    .expect("cancel after dispose");
+            })
+            .await;
     }
 }

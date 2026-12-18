@@ -11,9 +11,9 @@ opencode-cli	opencode-cli	byok-opencode	detection-only	../nexus/crates/nexus-age
 traecli	traecli	trae-cli	detection-only	../nexus/crates/nexus-agent-host/src/discovery/path_scan.rs
 grok	grok	-	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 kimi	kimi	kimi-code,kimicodecli	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
-cursor-agent	cursor-agent	agent,cursor	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
+cursor-agent	cursor-agent	-	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 qwen	qwen	qwen-code	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
-qodercli	qodercli	qoder	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
+qodercli	qodercli	-	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 copilot	copilot	github-copilot	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 amp	amp	amp-acp	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
 kiro-cli	kiro-cli	kiro	acp	https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json
