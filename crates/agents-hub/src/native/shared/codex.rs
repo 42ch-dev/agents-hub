@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_model_id};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
     TreeGuard, apply_non_secret_env,
@@ -357,131 +358,16 @@ pub(crate) async fn spawn_connected(
     }
 }
 
-const MAX_CATALOG_UNBROKEN_ALNUM: usize = 32;
-
-fn catalog_credential_prefixed(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    [
-        "sk-",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "xoxb-",
-        "xoxp-",
-        "xoxa-",
-        "xoxr-",
-        "xoxs-",
-        "xoxc-",
-        "xoxe-",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
-        || segment.starts_with("AKIA")
-        || segment.starts_with("ASIA")
-        || segment.starts_with("AIza")
-        || segment.starts_with("ya29.")
-        || (segment.starts_with("eyJ") && segment.len() > 16)
-}
-
-fn catalog_credential_word(segment: &str) -> bool {
-    let lower = segment.to_ascii_lowercase();
-    let compact: String = lower
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .collect();
-    if matches!(
-        compact.as_str(),
-        "apikey" | "privatekey" | "accesskey" | "secretkey" | "sessionkey"
-    ) {
-        return true;
-    }
-    let parts: Vec<&str> = lower
-        .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .collect();
-    if parts.iter().any(|part| {
-        matches!(
-            *part,
-            "secret"
-                | "password"
-                | "passwd"
-                | "token"
-                | "credential"
-                | "credentials"
-                | "bearer"
-                | "auth"
-                | "authorization"
-        )
-    }) {
-        return true;
-    }
-    parts.windows(2).any(|pair| {
-        matches!(
-            (pair[0], pair[1]),
-            ("api", "key")
-                | ("private", "key")
-                | ("access", "key")
-                | ("secret", "key")
-                | ("session", "key")
-        )
-    })
-}
-
-fn catalog_long_unbroken_alnum(segment: &str) -> bool {
-    let mut run = 0_usize;
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() {
-            run += 1;
-            if run >= MAX_CATALOG_UNBROKEN_ALNUM {
-                return true;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    false
-}
-
-fn catalog_credential_like(segment: &str) -> bool {
-    catalog_credential_prefixed(segment)
-        || catalog_credential_word(segment)
-        || catalog_long_unbroken_alnum(segment)
-}
-
-fn safe_catalog_model_id(value: &str) -> bool {
-    if value.is_empty()
-        || value.len() > 256
-        || value.trim() != value
-        || value.starts_with('/')
-        || value.starts_with('.')
-        || value.contains("..")
-        || value.contains("://")
-        || value.contains(":/")
-    {
-        return false;
-    }
-    if !value.bytes().all(|byte| {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b':' | b'/')
-    }) {
-        return false;
-    }
-    if value.split(['/', ':']).any(catalog_credential_like) {
-        return false;
-    }
-    !value.split('/').any(str::is_empty)
-}
-
 async fn list_codex_models(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     catalog_home: Option<&Path>,
 ) -> Result<ModelCatalog, Refused> {
-    let cwd = crate::native::catalog_dir::CatalogCwd::new()?;
+    let cwd = CatalogCwd::new()?;
     let reclaim_file = fixture_reclaim_file(catalog_home);
     let (mut client, tree) = spawn_app_client(runtime, registry, cwd.path(), catalog_home).await?;
-    let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
+    let deadline = Instant::now() + DEFAULT_CATALOG_BUDGET;
+    let result = tokio::time::timeout(DEFAULT_CATALOG_BUDGET, async {
         tokio::time::timeout(
             HANDSHAKE_REQUEST_BUDGET,
             client.initialize(&InitializeParams {
@@ -509,8 +395,13 @@ async fn list_codex_models(
                 });
             }
             pages += 1;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Refused::from(Refusal::Timeout));
+            }
+            let page_budget = HANDSHAKE_REQUEST_BUDGET.min(remaining);
             let response = tokio::time::timeout(
-                HANDSHAKE_REQUEST_BUDGET,
+                page_budget,
                 client.request::<_, ModelListResponse>(
                     codex_codes::protocol::methods::MODEL_LIST,
                     &ModelListParams {

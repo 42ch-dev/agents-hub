@@ -821,6 +821,8 @@ impl From<ModelCatalog> for ModelCatalogView {
         let source = match catalog.source {
             CatalogSource::CodexModelList => "codex_model_list",
             CatalogSource::OmpRpcAvailableModels => "omp_rpc_available_models",
+            CatalogSource::KimiProviderList => "kimi_provider_list",
+            CatalogSource::OpencodeModels => "opencode_models",
             CatalogSource::DshDriverProfile => "dsh_driver_profile",
             CatalogSource::Fixture => "fixture",
         };

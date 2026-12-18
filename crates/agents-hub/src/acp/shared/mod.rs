@@ -16,9 +16,10 @@ use crate::supervise::{
     StdioMode, Supervisor, TreeStdio,
 };
 use crate::{
-    Attestation, Capabilities, Driver, DriverId, FrameSink, PermissionMode, ProbeReport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason,
-    Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Attestation, Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelCatalog,
+    PermissionMode, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    readonly_reason,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -878,6 +879,40 @@ impl Driver for AcpDriver {
             negotiated,
             handshake,
         })
+    }
+
+    async fn list_models(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        if !matches!(&verified.transport, Transport::Acp { .. }) {
+            return Err(refused(
+                Refusal::Unsupported,
+                "runtime transport is not ACP",
+            ));
+        }
+        match verified.entry_id.as_str() {
+            "kimi" => {
+                let providers = crate::catalog::cli::list_kimi(&verified).await?;
+                Ok(ModelCatalog::readonly(
+                    CatalogSource::KimiProviderList,
+                    providers,
+                    readonly_reason::RUNTIME_MANAGED_DESTINATION,
+                ))
+            }
+            "opencode" => {
+                let providers = crate::catalog::cli::list_opencode(&verified).await?;
+                Ok(ModelCatalog::readonly(
+                    CatalogSource::OpencodeModels,
+                    providers,
+                    readonly_reason::RUNTIME_MANAGED_DESTINATION,
+                ))
+            }
+            _ => Err(Refusal::Unsupported.into()),
+        }
     }
 
     async fn open(

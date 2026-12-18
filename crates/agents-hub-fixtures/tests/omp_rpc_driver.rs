@@ -506,9 +506,57 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
     assert!(run_dirs(&caller).is_empty());
 }
 
+fn catalog_script(models: &str, sleep: &str) -> String {
+    r#"#!/bin/sh
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"negotiate_protocol"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id"
+      ;;
+    *'"get_available_models"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      COMMAND_PLACEHOLDER
+      printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$id" 'MODELS_PLACEHOLDER'
+      ;;
+  esac
+done
+"#
+    .replace("COMMAND_PLACEHOLDER", sleep)
+    .replace("MODELS_PLACEHOLDER", models)
+}
+
+fn catalog_crlf_script() -> String {
+    r#"#!/bin/sh
+printf '%s\r\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"negotiate_protocol"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\r\n' "$id"
+      ;;
+    *'"get_available_models"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","success":true,"data":{"models":[{"provider":"alpha","id":"crlf-model","api":"openai-completions","baseUrl":"https://alpha.example/v1"}]}}\r\n' "$id"
+      ;;
+  esac
+done
+"#
+    .to_owned()
+}
+
 #[tokio::test]
 async fn catalog_lists_available_models_without_prompt_or_models_file() {
     let fixture = Fixture::new();
+    let _host_env = HostEnv::set(
+        fixture.env_guard(),
+        &[
+            ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+            ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ],
+    );
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
@@ -544,14 +592,24 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
         "rpc",
         "--no-session",
         "--no-tools",
+        "--no-context-files",
+        "--no-rules",
+        "--no-skills",
         "--no-extensions",
         "--no-lsp",
         "--no-pty",
-        "--offline",
+        "--no-judge",
+        "--no-spotlight",
+        "--no-title",
+        "--no-ui",
+        "--config",
     ]
     .map(str::to_owned);
-    assert_eq!(args[1..], expected);
-    assert!(!args.iter().any(|arg| arg == "--config" || arg == "--model"));
+    assert_eq!(&args[1..16], expected.as_slice());
+    assert!(!args[16].is_empty());
+    assert_eq!(args[17], "--offline");
+    assert_eq!(args.len(), 18);
+    assert!(!args.iter().any(|arg| arg == "--model"));
 
     let env: Value = serde_json::from_str(
         &fs::read_to_string(catalog_home.path().join("fixture-env.json")).expect("env"),
@@ -560,13 +618,25 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
     let env_object = env.as_object().expect("env object");
     for key in env_object.keys() {
         assert!(
-            matches!(key.as_str(), "PATH" | "TMPDIR" | "LANG" | "LC_ALL" | "HOME"),
+            ENV_ALLOWLIST.contains(&key.as_str()),
             "unexpected env key: {key}"
         );
     }
     assert_eq!(
         env_object.get("HOME").and_then(Value::as_str),
         catalog_home.path().to_str()
+    );
+    assert!(
+        !env_object.contains_key("OMP_AGENT_DIR"),
+        "isolated catalog HOME must omit ambient OMP_AGENT_DIR"
+    );
+    assert_eq!(
+        env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
+        Some("/tmp/agents-hub-xdg")
+    );
+    assert_eq!(
+        env_object.get("HTTPS_PROXY").and_then(Value::as_str),
+        Some("http://127.0.0.1:9")
     );
 
     let pids: Vec<u32> = fs::read_to_string(catalog_home.path().join("fixture-pids"))
@@ -587,6 +657,62 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
             "catalog process {pid} survived reclaim"
         );
     }
+}
+
+#[tokio::test]
+async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let ambient_home = tempfile::tempdir().expect("ambient home");
+    fs::write(ambient_home.path().join("fixture-scenario"), "positive").expect("scenario");
+    let _host_env = HostEnv::set(
+        fixture.env_guard(),
+        &[
+            (
+                "HOME",
+                ambient_home.path().to_str().expect("utf8 ambient home"),
+            ),
+            ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+            ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+            ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+            ("OPENAI_API_KEY", "sk-proj-canary-secret"),
+        ],
+    );
+    let catalog = OmpRpcDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect("ambient catalog");
+    assert_eq!(catalog.source, CatalogSource::OmpRpcAvailableModels);
+    let env: Value = serde_json::from_str(
+        &fs::read_to_string(ambient_home.path().join("fixture-env.json")).expect("env"),
+    )
+    .expect("env json");
+    let env_object = env.as_object().expect("env object");
+    for key in env_object.keys() {
+        assert!(
+            ENV_ALLOWLIST.contains(&key.as_str()),
+            "unexpected env key: {key}"
+        );
+    }
+    for (key, expected) in [
+        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ] {
+        assert_eq!(
+            env_object.get(key).and_then(Value::as_str),
+            Some(expected),
+            "ambient key {key} was not forwarded"
+        );
+    }
+    assert_eq!(
+        env_object.get("HOME").and_then(Value::as_str),
+        Some(ambient_home.path().to_str().expect("utf8 ambient home"))
+    );
+    assert!(!env_object.contains_key("OPENAI_API_KEY"));
 }
 
 #[tokio::test]
@@ -619,6 +745,11 @@ async fn catalog_skips_blank_and_unreadable_available_models() {
                         model_id: "a2".to_owned(),
                         api: Some("responses".to_owned()),
                         base_url: Some("http://127.0.0.1:8080/v1".to_owned()),
+                    },
+                    ModelInfo {
+                        model_id: "no-api".to_owned(),
+                        api: None,
+                        base_url: Some("https://alpha.example/v1".to_owned()),
                     },
                 ],
             },
@@ -687,13 +818,11 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
         "secret",
         "file://",
         "user:pass",
-        "gateway.example",
         "private-model",
         "../",
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV",
         "sk-proj-",
         "eyJ",
-        "token-path",
     ] {
         assert!(
             !text.contains(marker),
@@ -742,6 +871,255 @@ async fn catalog_handshake_failure_refuses_and_reclaims() {
             "catalog process {pid} survived reclaim"
         );
     }
+}
+
+#[tokio::test]
+async fn catalog_writes_private_offline_overlay() {
+    let fixture = Fixture::with_launcher(&format!(
+        "#!/bin/sh\nconfig=''\nprev=''\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--config\" ]; then config=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nif [ -n \"$config\" ]; then cp -p \"$config\" \"$HOME/fixture-overlay-copy\" 2>/dev/null || true; fi\nexec '{}' \"$@\"\n",
+        env!("CARGO_BIN_EXE_omp-rpc-fixture")
+    ));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
+    OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("overlay catalog");
+    use std::os::unix::fs::PermissionsExt;
+    let overlay_path = catalog_home.path().join("fixture-overlay-copy");
+    let overlay: Value =
+        serde_json::from_str(&fs::read_to_string(&overlay_path).expect("captured overlay"))
+            .expect("overlay json");
+    assert_eq!(
+        overlay,
+        json!({
+            "models": {"offline": true, "noJudge": true, "noSpotlight": true},
+            "update": {"auto": false},
+            "telemetry": {"otlpExportEnabled": false},
+        })
+    );
+    assert_eq!(
+        fs::metadata(&overlay_path)
+            .expect("overlay metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[tokio::test]
+async fn catalog_accepts_crlf_frames() {
+    let fixture = Fixture::with_launcher(&catalog_crlf_script());
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("crlf catalog");
+    assert_eq!(catalog.source, CatalogSource::OmpRpcAvailableModels);
+    assert_eq!(
+        catalog.providers,
+        vec![ProviderInfo {
+            id: "alpha".to_owned(),
+            models: vec![ModelInfo {
+                model_id: "crlf-model".to_owned(),
+                api: Some("openai-completions".to_owned()),
+                base_url: Some("https://alpha.example/v1".to_owned()),
+            }],
+        }]
+    );
+}
+
+#[tokio::test]
+async fn catalog_refuses_overlong_line_with_protocol_error() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(
+        catalog_home.path().join("fixture-scenario"),
+        "oversized-line",
+    )
+    .expect("scenario");
+    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("overlong line must refuse");
+    assert_eq!(error.code, Refusal::ProtocolError);
+}
+
+#[tokio::test]
+async fn catalog_accepts_optional_api_and_base_url_but_skips_unsafe_values() {
+    let models = r#"{"models":[{"provider":"alpha","id":"missing-fields"},{"provider":"alpha","id":"empty-fields","api":"","baseUrl":""},{"provider":"alpha","id":"unsafe-api","api":"api_key","baseUrl":"https://alpha.example/v1"},{"provider":"alpha","id":"unsafe-url","api":"responses","baseUrl":"https://user@host/v1"},{"provider":"alpha","id":"azure","api":"responses","baseUrl":"https://example.test/openai?api-version=2024-06-01"}]}"#;
+    let fixture = Fixture::with_launcher(&catalog_script(models, ""));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("optional fields catalog");
+    assert_eq!(
+        catalog.providers,
+        vec![ProviderInfo {
+            id: "alpha".to_owned(),
+            models: vec![
+                ModelInfo {
+                    model_id: "missing-fields".to_owned(),
+                    api: None,
+                    base_url: None,
+                },
+                ModelInfo {
+                    model_id: "empty-fields".to_owned(),
+                    api: None,
+                    base_url: None,
+                },
+                ModelInfo {
+                    model_id: "azure".to_owned(),
+                    api: Some("responses".to_owned()),
+                    base_url: Some("https://example.test/openai?api-version=2024-06-01".to_owned()),
+                },
+            ],
+        }]
+    );
+}
+
+#[tokio::test]
+async fn catalog_reports_bounded_content_free_stderr_on_failure() {
+    let filler = "x".repeat(5000);
+    let mut messages = Vec::new();
+    for (index, code) in ["ENOENT", "EACCES"].into_iter().enumerate() {
+        let script = format!(
+            "#!/bin/sh\nprintf 'partial-tail-secret-9f3a {filler} {code} /Users/alice/.omp/config.yml pid=1234 API_KEY=sk-proj-demo file:///private/tmp/secret NOTACODE\\n' >&2\nexit 1\n"
+        );
+        let fixture = Fixture::with_launcher(&script);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let catalog_home = tempfile::tempdir().expect("catalog home");
+        let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+            .list_models(&runtime, &registry)
+            .await
+            .expect_err("failing catalog");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert!(error.message.contains("stderr:"), "{}", error.message);
+        assert!(error.message.contains("bytes"), "{}", error.message);
+        assert!(
+            error.message.contains(&format!("code: {code}")),
+            "{}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("stderr: 0 bytes"),
+            "{}",
+            error.message
+        );
+        let other = if index == 0 { "EACCES" } else { "ENOENT" };
+        assert!(!error.message.contains(other), "{}", error.message);
+        for forbidden in [
+            "/Users/alice",
+            ".omp",
+            "config.yml",
+            "pid=1234",
+            "1234",
+            "API_KEY",
+            "sk-proj-demo",
+            "file://",
+            "secret",
+            "partial-tail",
+            "NOTACODE",
+            "xxxx",
+        ] {
+            assert!(
+                !error.message.contains(forbidden),
+                "leaked {forbidden:?}: {}",
+                error.message
+            );
+        }
+        messages.push(error.message);
+    }
+    assert_ne!(messages[0], messages[1]);
+}
+
+#[tokio::test]
+async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(
+        catalog_home.path().join("fixture-scenario"),
+        "timeout-ready",
+    )
+    .expect("scenario");
+    let started = Instant::now();
+    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(Duration::from_millis(500))
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("stalled handshake must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(
+        elapsed >= Duration::from_millis(500),
+        "returned before the catalog budget: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "stalled handshake waited beyond the catalog budget: {elapsed:?}"
+    );
+    let pid: u32 = fs::read_to_string(catalog_home.path().join("fixture-pids"))
+        .expect("fixture pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    for _ in 0..200 {
+        if group_members(pid).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        group_members(pid).is_empty(),
+        "stalled catalog process {pid} survived reclaim"
+    );
+}
+
+#[tokio::test]
+async fn catalog_timeout_uses_configured_catalog_budget() {
+    let fixture = Fixture::with_launcher(&catalog_script(r#"{"models":[]}"#, "/bin/sleep 0.5"));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let started = Instant::now();
+    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(Duration::from_millis(80))
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("short catalog budget must time out");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn catalog_budget_above_command_budget_is_not_clamped() {
+    let models = r#"{"models":[{"provider":"alpha","id":"slow-model","api":"responses","baseUrl":"https://alpha.example/v1"}]}"#;
+    let fixture = Fixture::with_launcher(&catalog_script(models, "/bin/sleep 10.2"));
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let started = Instant::now();
+    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(Duration::from_secs(13))
+        .list_models(&runtime, &registry)
+        .await
+        .expect("catalog budget above COMMAND_BUDGET");
+    assert_eq!(catalog.providers[0].models[0].model_id, "slow-model");
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(13));
 }
 
 #[tokio::test]
