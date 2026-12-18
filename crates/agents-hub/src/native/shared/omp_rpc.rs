@@ -48,10 +48,7 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_REASSEMBLED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PENDING_CHUNKS: usize = 64;
-const ENV_ALLOWLIST: &[&str] = &["PATH", "TMPDIR", "LANG", "LC_ALL"];
 const RPC_PROTOCOL: &str = "omp-rpc";
-const MAX_STDERR_TAIL_BYTES: usize = 4 * 1024;
-const MAX_STDERR_DIAGNOSTIC_CHARS: usize = 256;
 const OFFLINE_OVERLAY: &str = r#"{"models": {"offline": true, "noJudge": true, "noSpotlight": true}, "update": {"auto": false}, "telemetry": {"otlpExportEnabled": false}}"#;
 
 /// Counts completed RPC writes and the prompt subset at the transport boundary.
@@ -277,7 +274,7 @@ fn write_private_overlay(path: &Path) -> Result<(), Refused> {
         .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC offline overlay cannot be written"))
 }
 
-async fn drain_stderr(mut stderr: ChildStderr, tail: Arc<std::sync::Mutex<Vec<u8>>>) {
+async fn drain_stderr(mut stderr: ChildStderr, bytes: Arc<AtomicU64>) {
     use tokio::io::AsyncReadExt;
 
     let mut buffer = [0_u8; 4096];
@@ -285,68 +282,10 @@ async fn drain_stderr(mut stderr: ChildStderr, tail: Arc<std::sync::Mutex<Vec<u8
         match stderr.read(&mut buffer).await {
             Ok(0) | Err(_) => break,
             Ok(read) => {
-                let Ok(mut guard) = tail.lock() else {
-                    break;
-                };
-                guard.extend_from_slice(&buffer[..read]);
-                let excess = guard.len().saturating_sub(MAX_STDERR_TAIL_BYTES);
-                if excess > 0 {
-                    guard.drain(..excess);
-                }
+                bytes.fetch_add(read as u64, Ordering::SeqCst);
             }
         }
     }
-}
-
-fn sanitize_stderr_tail(bytes: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(bytes);
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    let mut index = 0;
-    while index < chars.len() {
-        let https: [char; 8] = ['h', 't', 't', 'p', 's', ':', '/', '/'];
-        let http: [char; 7] = ['h', 't', 't', 'p', ':', '/', '/'];
-        let is_https = chars[index..].starts_with(&https);
-        let is_http = !is_https && chars[index..].starts_with(&http);
-        if is_https || is_http {
-            index += if is_https { https.len() } else { http.len() };
-            while index < chars.len()
-                && !chars[index].is_whitespace()
-                && !chars[index].is_control()
-            {
-                index += 1;
-            }
-            out.push_str("[url]");
-            continue;
-        }
-        let ch = chars[index];
-        if ch.is_ascii_alphanumeric() {
-            let mut end = index + 1;
-            while end < chars.len() && chars[end].is_ascii_alphanumeric() {
-                end += 1;
-            }
-            if end - index >= 24 {
-                out.push_str("[redacted]");
-            } else {
-                out.extend(&chars[index..end]);
-            }
-            index = end;
-            continue;
-        }
-        if ch.is_control() {
-            index += 1;
-            continue;
-        }
-        out.push(ch);
-        index += 1;
-    }
-    let trimmed = out.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let chars: Vec<char> = trimmed.chars().collect();
-    let start = chars.len().saturating_sub(MAX_STDERR_DIAGNOSTIC_CHARS);
-    Some(chars[start..].iter().collect())
 }
 
 async fn read_catalog(
@@ -389,17 +328,10 @@ async fn read_catalog(
         "--offline",
     ];
     let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
-    let mut env: Vec<(String, OsString)> = Vec::new();
-    for name in ENV_ALLOWLIST {
-        if let Some(value) = std::env::var_os(name) {
-            env.push(((*name).to_owned(), value));
-        }
-    }
-    let home = catalog_home
-        .map(|home| home.as_os_str().to_owned())
-        .or_else(|| std::env::var_os("HOME"));
-    if let Some(home) = home {
-        env.push(("HOME".to_owned(), home));
+    let mut env = crate::supervise::env::non_secret_env();
+    if let Some(home) = catalog_home {
+        env.retain(|(key, _)| key != "HOME" && key != "OMP_AGENT_DIR");
+        env.push(("HOME".to_owned(), home.as_os_str().to_owned()));
     }
     let (spawned, stderr) = Supervisor::new()
         .spawn_with_stderr(SpawnSpec {
@@ -418,8 +350,8 @@ async fn read_catalog(
             source: Some(Box::new(error)),
         })?;
     let (tree, stdio) = spawned.into_parts();
-    let stderr_tail = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail)));
+    let stderr_bytes = Arc::new(AtomicU64::new(0));
+    let mut stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_bytes)));
     let (sender, frames) = mpsc::channel(64);
     let reader = tokio::spawn(read_frames(stdio.stdout, sender));
     /* Catalog read never sends an assistant message; identity observation is inert. */
@@ -497,13 +429,10 @@ async fn read_catalog(
             {
                 stderr_task.abort();
             }
-            let tail = stderr_tail
-                .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or_default();
+            let bytes = stderr_bytes.load(Ordering::SeqCst);
             let mut error = with_reclaim_verdict(error, ensure_reclaimed(proof));
-            if let Some(diagnostic) = sanitize_stderr_tail(&tail) {
-                error.message = format!("{} (stderr: {diagnostic})", error.message);
+            if bytes > 0 {
+                error.message = format!("{} (stderr: {bytes} bytes)", error.message);
             }
             Err(error)
         }

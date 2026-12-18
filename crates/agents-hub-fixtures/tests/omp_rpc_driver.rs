@@ -548,6 +548,12 @@ done
 
 #[tokio::test]
 async fn catalog_lists_available_models_without_prompt_or_models_file() {
+    let _lock = lock_env();
+    let _host_env = HostEnv::set(&[
+        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+    ]);
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
@@ -610,13 +616,25 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
     let env_object = env.as_object().expect("env object");
     for key in env_object.keys() {
         assert!(
-            matches!(key.as_str(), "PATH" | "TMPDIR" | "LANG" | "LC_ALL" | "HOME"),
+            ENV_ALLOWLIST.contains(&key.as_str()),
             "unexpected env key: {key}"
         );
     }
     assert_eq!(
         env_object.get("HOME").and_then(Value::as_str),
         catalog_home.path().to_str()
+    );
+    assert!(
+        !env_object.contains_key("OMP_AGENT_DIR"),
+        "isolated catalog HOME must omit ambient OMP_AGENT_DIR"
+    );
+    assert_eq!(
+        env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
+        Some("/tmp/agents-hub-xdg")
+    );
+    assert_eq!(
+        env_object.get("HTTPS_PROXY").and_then(Value::as_str),
+        Some("http://127.0.0.1:9")
     );
 
     let pids: Vec<u32> = fs::read_to_string(catalog_home.path().join("fixture-pids"))
@@ -637,6 +655,60 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
             "catalog process {pid} survived reclaim"
         );
     }
+}
+
+#[tokio::test]
+async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let ambient_home = tempfile::tempdir().expect("ambient home");
+    fs::write(ambient_home.path().join("fixture-scenario"), "positive").expect("scenario");
+    let _host_env = HostEnv::set(&[
+        (
+            "HOME",
+            ambient_home.path().to_str().expect("utf8 ambient home"),
+        ),
+        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+        ("OPENAI_API_KEY", "sk-proj-canary-secret"),
+    ]);
+    let catalog = OmpRpcDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect("ambient catalog");
+    assert_eq!(catalog.source, CatalogSource::OmpRpcAvailableModels);
+    let env: Value = serde_json::from_str(
+        &fs::read_to_string(ambient_home.path().join("fixture-env.json")).expect("env"),
+    )
+    .expect("env json");
+    let env_object = env.as_object().expect("env object");
+    for key in env_object.keys() {
+        assert!(
+            ENV_ALLOWLIST.contains(&key.as_str()),
+            "unexpected env key: {key}"
+        );
+    }
+    for (key, expected) in [
+        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ] {
+        assert_eq!(
+            env_object.get(key).and_then(Value::as_str),
+            Some(expected),
+            "ambient key {key} was not forwarded"
+        );
+    }
+    assert_eq!(
+        env_object.get("HOME").and_then(Value::as_str),
+        Some(ambient_home.path().to_str().expect("utf8 ambient home"))
+    );
+    assert!(!env_object.contains_key("OPENAI_API_KEY"));
 }
 
 #[tokio::test]
@@ -918,12 +990,9 @@ async fn catalog_accepts_optional_api_and_base_url_but_skips_unsafe_values() {
 }
 
 #[tokio::test]
-async fn catalog_reports_bounded_sanitized_stderr_on_failure() {
-    let filler = "*".repeat(400);
-    let script = format!(
-        "#!/bin/sh\nprintf 'start-marker{filler}\\r\\nhttps://user:secret@host/path?token=abc\\r\\nabcdefghijklmnopqrstuvwxyz0123456789\\r\\ndiagnostic-visible end-marker\\r\\n' >&2\nexit 1\n"
-    );
-    let fixture = Fixture::with_launcher(&script);
+async fn catalog_reports_bounded_content_free_stderr_on_failure() {
+    let script = "#!/bin/sh\nprintf 'ENOENT /Users/alice/.omp/config.yml pid=1234 API_KEY=sk-proj-demo file:///private/tmp/secret partial-tail-secret-9f3a\\n' >&2\nexit 1\n";
+    let fixture = Fixture::with_launcher(script);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
@@ -932,20 +1001,24 @@ async fn catalog_reports_bounded_sanitized_stderr_on_failure() {
         .await
         .expect_err("failing catalog");
     assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(error.message.contains("stderr:"), "{}", error.message);
+    assert!(error.message.contains("bytes"), "{}", error.message);
     assert!(
-        error.message.contains("diagnostic-visible end-marker"),
+        !error.message.contains("stderr: 0 bytes"),
         "{}",
         error.message
     );
-    assert!(error.message.contains("[url]"), "{}", error.message);
-    assert!(error.message.contains("[redacted]"), "{}", error.message);
-    assert!(!error.message.contains("start-marker"), "{}", error.message);
     for forbidden in [
-        "https://",
-        "user:secret",
-        "abcdefghijklmnopqrstuvwxyz0123456789",
-        "\r",
-        "\n",
+        "/Users/alice",
+        ".omp",
+        "config.yml",
+        "pid=1234",
+        "1234",
+        "API_KEY",
+        "sk-proj-demo",
+        "file://",
+        "secret",
+        "partial-tail",
     ] {
         assert!(
             !error.message.contains(forbidden),
@@ -1581,6 +1654,10 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     for key in env_object.keys() {
         assert!(allowed.contains(key.as_str()), "unexpected env key: {key}");
     }
+    assert!(
+        !env_object.contains_key("OMP_AGENT_DIR"),
+        "isolated run HOME must omit ambient OMP_AGENT_DIR"
+    );
     assert_eq!(
         env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
         Some("/tmp/agents-hub-xdg")

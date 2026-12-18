@@ -1,6 +1,7 @@
 //! Shared model catalog sanitizers, budget and private working directory.
 
-pub mod cli;
+#[cfg(feature = "acp")]
+pub(crate) mod cli;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -182,7 +183,6 @@ pub fn safe_catalog_model_id(value: &str) -> bool {
         || value.contains("..")
         || value.contains("://")
         || value.contains(":/")
-        || catalog_userinfo_like(value)
     {
         return false;
     }
@@ -192,7 +192,11 @@ pub fn safe_catalog_model_id(value: &str) -> bool {
     }) {
         return false;
     }
-    if value.split(['/', ':', '@']).any(catalog_credential_like) {
+    if value.split('/').any(|segment| {
+        catalog_userinfo_like(segment)
+            || catalog_credential_like(segment)
+            || segment.split([':', '@']).any(catalog_credential_like)
+    }) {
         return false;
     }
     !value.split('/').any(str::is_empty)
@@ -290,7 +294,7 @@ pub fn safe_catalog_base_url(value: &str) -> bool {
                 }
                 if !segment.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric()
-                        || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'@')
+                        || matches!(byte, b'-' | b'_' | b'.' | b'~')
                 }) {
                     return false;
                 }
@@ -308,6 +312,7 @@ pub fn safe_catalog_base_url(value: &str) -> bool {
             || !version.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
             })
+            || catalog_credential_like(version)
         {
             return false;
         }
@@ -378,6 +383,7 @@ mod tests {
             "gpt-token",
             "auth0-model",
             "provider:scoped",
+            "provider:scoped/model@latest",
             "anthropic/claude@latest",
             lowercase40.as_str(),
         ] {
@@ -449,6 +455,9 @@ mod tests {
             "api_key",
             "access_token",
             "auth_secret",
+            "openai/access:token",
+            "openai/auth@key",
+            "user:pass@host/v1",
             lowercase48.as_str(),
             mixed.as_str(),
             "user:pass@gateway.example",
@@ -470,6 +479,11 @@ mod tests {
             "https://host/?api-version=x&sig=y",
             "https://host/?api-version=",
             "https://host/?api-version=a?b",
+            "https://example.test/v1?api-version=sk-proj-abcdef",
+            "https://example.test/v1@ghp_x",
+            "https://example.test/v1?api-version=ghp_x",
+            "https://example.test/v1?api-version=access_token",
+            "https://example.test/v1?api-version=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "https://host/%2e",
             "https://host\\path",
             "https://host/secret/v1",

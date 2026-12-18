@@ -152,6 +152,12 @@ const KIMI_JSON: &str = r#"{
     "other": {
       "baseUrl": "http://user@host/v1",
       "apiKey": "secret-key-sentinel"
+    },
+    "at-path": {
+      "baseUrl": "https://example.test/v1@ghp_x"
+    },
+    "unsafe-query": {
+      "baseUrl": "https://example.test/v1?api-version=sk-proj-abcdef"
     }
   },
   "models": {
@@ -161,6 +167,10 @@ const KIMI_JSON: &str = r#"{
       "maxContextSize": 128000,
       "capabilities": ["chat"],
       "displayName": "Kimi K2"
+    },
+    "managed:kimi-code/kimi-k2-duplicate": {
+      "provider": "managed:kimi-code",
+      "model": "kimi-k2"
     },
     "managed:kimi-code/kimi-k2.5": {
       "provider": "managed:kimi-code",
@@ -178,6 +188,14 @@ const KIMI_JSON: &str = r#"{
     "other/model-x": {
       "provider": "other",
       "model": "model-x"
+    },
+    "at-path/model-p": {
+      "provider": "at-path",
+      "model": "model-p"
+    },
+    "unsafe-query/model-q": {
+      "provider": "unsafe-query",
+      "model": "model-q"
     }
   }
 }"#;
@@ -203,6 +221,14 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
         catalog.providers,
         vec![
             ProviderInfo {
+                id: "at-path".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "model-p".to_owned(),
+                    api: None,
+                    base_url: None,
+                }],
+            },
+            ProviderInfo {
                 id: "managed:kimi-code".to_owned(),
                 models: vec![
                     ModelInfo {
@@ -221,6 +247,14 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
                 id: "other".to_owned(),
                 models: vec![ModelInfo {
                     model_id: "model-x".to_owned(),
+                    api: None,
+                    base_url: None,
+                }],
+            },
+            ProviderInfo {
+                id: "unsafe-query".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "model-q".to_owned(),
                     api: None,
                     base_url: None,
                 }],
@@ -272,6 +306,10 @@ openai/gpt-5.4
 alibaba-cn/antdigital/Ling-3.1-flash
 
 openai/gpt-5.4-mini
+openai/gpt-5.4
+provider:scoped/model@latest
+openai/access:token
+openai/auth@key
 bad
 openai/bad model
 sk-proj-abcdef/model-y
@@ -325,6 +363,14 @@ async fn opencode_adapter_parses_and_sanitizes_lines_without_secrets() {
                     base_url: None,
                 }],
             },
+            ProviderInfo {
+                id: "provider:scoped".to_owned(),
+                models: vec![ModelInfo {
+                    model_id: "provider:scoped/model@latest".to_owned(),
+                    api: None,
+                    base_url: None,
+                }],
+            },
         ]
     );
 
@@ -332,6 +378,40 @@ async fn opencode_adapter_parses_and_sanitizes_lines_without_secrets() {
     assert_eq!(recorded_args(&lines), vec!["models"]);
     assert_catalog_cwd(&lines);
     assert_no_sentinel_env(&lines);
+}
+
+#[tokio::test]
+async fn opencode_adapter_refuses_malformed_only_and_accepts_blank_output() {
+    let _env = EnvSentinels::install();
+    let root = tempfile::tempdir().expect("temp root");
+
+    let malformed = write_script(
+        root.path(),
+        "opencode-malformed-only",
+        "printf 'Usage: opencode models\\n'\n",
+    );
+    let refused = list_models("opencode", acp_transport(), &malformed)
+        .await
+        .expect_err("malformed-only output refuses");
+    assert_eq!(refused.code, Refusal::ProtocolError);
+    assert!(!refused.message.contains("Usage"), "{}", refused.message);
+    assert!(
+        !refused.message.contains("opencode models"),
+        "{}",
+        refused.message
+    );
+
+    for (name, body) in [
+        ("opencode-empty", ":\n"),
+        ("opencode-blank", "printf '\\n   \\n'\n"),
+    ] {
+        let script = write_script(root.path(), name, body);
+        let catalog = list_models("opencode", acp_transport(), &script)
+            .await
+            .expect("blank output is an empty catalog");
+        assert_eq!(catalog.source, CatalogSource::OpencodeModels);
+        assert!(catalog.providers.is_empty());
+    }
 }
 
 #[tokio::test]

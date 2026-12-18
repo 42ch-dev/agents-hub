@@ -1,6 +1,6 @@
 //! Read-only, zero-credential model catalog adapters for ACP CLIs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::time::Duration;
 
@@ -119,7 +119,7 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
 ///
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected JSON shape.
-pub async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
+pub(crate) async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
     let output = run_cli(runtime, &["provider", "list", "--json"]).await?;
     parse_kimi(&output)
 }
@@ -130,7 +130,7 @@ pub async fn list_kimi(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, R
 ///
 /// Returns `TIMEOUT` when the CLI deadline elapses and `PROTOCOL_ERROR` when the
 /// process fails or its output is not the expected line shape.
-pub async fn list_opencode(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
+pub(crate) async fn list_opencode(runtime: &VerifiedRuntime) -> Result<Vec<ProviderInfo>, Refused> {
     let output = run_cli(runtime, &["models"]).await?;
     parse_opencode(&output)
 }
@@ -149,7 +149,7 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         .get("models")
         .and_then(Value::as_object)
         .ok_or_else(|| protocol_error("kimi catalog output is missing models"))?;
-    let mut grouped: BTreeMap<String, (Option<String>, Vec<ModelInfo>)> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, (Option<String>, BTreeSet<String>)> = BTreeMap::new();
     for entry in models.values() {
         let Some(model) = entry.as_object() else {
             continue;
@@ -163,35 +163,30 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         if !safe_catalog_name(provider) || !safe_catalog_model_id(model_id) {
             continue;
         }
-        let base_url = providers
-            .get(provider)
-            .and_then(Value::as_object)
-            .and_then(|provider_entry| provider_entry.get("baseUrl"))
-            .and_then(Value::as_str)
-            .filter(|url| safe_catalog_base_url(url))
-            .map(str::to_owned);
-        let slot = grouped
-            .entry(provider.to_owned())
-            .or_insert_with(|| (base_url, Vec::new()));
-        let base_url = slot.0.clone();
-        if slot
-            .1
-            .iter()
-            .any(|existing| existing.model_id == model_id)
-        {
-            continue;
-        }
-        slot.1.push(ModelInfo {
-            model_id: model_id.to_owned(),
-            api: None,
-            base_url,
+        let slot = grouped.entry(provider.to_owned()).or_insert_with(|| {
+            let base_url = providers
+                .get(provider)
+                .and_then(Value::as_object)
+                .and_then(|provider_entry| provider_entry.get("baseUrl"))
+                .and_then(Value::as_str)
+                .filter(|url| safe_catalog_base_url(url))
+                .map(str::to_owned);
+            (base_url, BTreeSet::new())
         });
+        slot.1.insert(model_id.to_owned());
     }
     Ok(grouped
         .into_iter()
-        .map(|(id, (_, mut models))| {
-            models.sort_by(|left, right| left.model_id.cmp(&right.model_id));
-            ProviderInfo { id, models }
+        .map(|(id, (base_url, models))| ProviderInfo {
+            id,
+            models: models
+                .into_iter()
+                .map(|model_id| ModelInfo {
+                    model_id,
+                    api: None,
+                    base_url: base_url.clone(),
+                })
+                .collect(),
         })
         .collect())
 }
@@ -199,14 +194,18 @@ fn parse_kimi(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
 fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
     let text = std::str::from_utf8(output)
         .map_err(|_| protocol_error("opencode catalog output is not UTF-8"))?;
-    let mut providers: Vec<ProviderInfo> = Vec::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut saw_nonblank = false;
+    let mut valid = 0_usize;
     for (index, line) in text.lines().enumerate() {
         if index >= MAX_OPENCODE_LINES {
             return Err(protocol_error("opencode catalog output exceeded line cap"));
         }
-        if line.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
+        saw_nonblank = true;
         let segments: Vec<&str> = line.split('/').collect();
         if !(2..=3).contains(&segments.len()) {
             continue;
@@ -215,19 +214,32 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
         if !safe_catalog_name(provider) || !safe_catalog_model_id(line) {
             continue;
         }
-        let model = ModelInfo {
-            model_id: line.to_owned(),
-            api: None,
-            base_url: None,
-        };
-        if let Some(existing) = providers.iter_mut().find(|entry| entry.id == provider) {
-            existing.models.push(model);
-        } else {
-            providers.push(ProviderInfo {
-                id: provider.to_owned(),
-                models: vec![model],
-            });
+        if !grouped.contains_key(provider) {
+            order.push(provider.to_owned());
         }
+        grouped
+            .entry(provider.to_owned())
+            .or_default()
+            .insert(line.to_owned());
+        valid += 1;
     }
-    Ok(providers)
+    if saw_nonblank && valid == 0 {
+        return Err(protocol_error("opencode catalog output has no valid models"));
+    }
+    Ok(order
+        .into_iter()
+        .map(|id| {
+            let models = grouped
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|model_id| ModelInfo {
+                    model_id,
+                    api: None,
+                    base_url: None,
+                })
+                .collect();
+            ProviderInfo { id, models }
+        })
+        .collect())
 }
