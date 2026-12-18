@@ -710,6 +710,8 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
         CatalogSource::OmpRpcAvailableModels,
         CatalogSource::DshDriverProfile,
         CatalogSource::Fixture,
+        CatalogSource::KimiProviderList,
+        CatalogSource::OpencodeModels,
     ];
     let sources: Vec<String> = catalogs
         .iter()
@@ -722,7 +724,9 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
             "codex_model_list",
             "omp_rpc_available_models",
             "dsh_driver_profile",
-            "fixture"
+            "fixture",
+            "kimi_provider_list",
+            "opencode_models"
         ]
     );
     for source in catalogs {
