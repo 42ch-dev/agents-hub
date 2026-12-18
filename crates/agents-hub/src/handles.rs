@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use super::acp_agent::ClientInfo;
 use super::contracts::Transport;
 use super::refusal::{Refusal, Refused};
 
@@ -117,23 +118,108 @@ pub struct VerifiedRuntime {
     pub args: Vec<String>,
     /// The executable identity observed during verification.
     pub file_id: FileId,
+    /// Optional ACP client identity applied at the initialize handshake.
+    pub client_info: Option<ClientInfo>,
+    /// Host environment variable names forwarded to the child process.
+    pub env_keys: Vec<String>,
 }
 
-#[cfg(unix)]
-fn is_trusted(metadata: &fs::Metadata) -> bool {
+/// Applies the executable trust rules and bounded shebang chain validation.
+pub(crate) fn trusted_file_chain(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
+    let mut current = path.to_path_buf();
+    let mut root: Option<(PathBuf, FileId)> = None;
+    for depth in 0..4 {
+        let metadata = fs::metadata(&current).map_err(|error| error.to_string())?;
+        validate_mode(&metadata, uid)?;
+        let canonical = fs::canonicalize(&current).map_err(|error| error.to_string())?;
+        if !canonical.is_file() {
+            return Err("not a regular file".to_owned());
+        }
+        let identity =
+            FileId::observe(&canonical).ok_or_else(|| "cannot observe file identity".to_owned())?;
+        let entry = root.get_or_insert_with(|| (canonical.clone(), identity));
+        let Some(interpreter) = shebang_interpreter(&canonical)? else {
+            return Ok(entry.clone());
+        };
+        if depth == 3 {
+            return Err("shebang interpreter chain exceeds four files".to_owned());
+        }
+        current = interpreter;
+    }
+    Err("shebang interpreter chain exceeds four files".to_owned())
+}
+
+fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-
-    let mode = metadata.mode();
-    let owner = metadata.uid();
-    metadata.is_file()
-        && mode & 0o111 != 0
-        && mode & 0o022 == 0
-        && (owner == 0 || owner == rustix::process::geteuid().as_raw())
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    if metadata.mode() & 0o111 == 0 {
+        return Err("not executable".to_owned());
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err("group or other writable".to_owned());
+    }
+    validate_owner(metadata.uid(), uid)
 }
 
-#[cfg(not(unix))]
-fn is_trusted(metadata: &fs::Metadata) -> bool {
-    metadata.is_file()
+pub(crate) fn validate_owner(owner: u32, caller: u32) -> Result<(), String> {
+    if owner != 0 && owner != caller {
+        return Err("foreign owner".to_owned());
+    }
+    Ok(())
+}
+
+const SHEBANG_LINE_LIMIT: usize = 4096;
+
+fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut prefix = [0_u8; 2];
+    let mut filled = 0;
+    while filled < prefix.len() {
+        let count = file
+            .read(&mut prefix[filled..])
+            .map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        filled += count;
+    }
+    if filled < 2 || prefix != *b"#!" {
+        return Ok(None);
+    }
+    let mut line = Vec::new();
+    let mut chunk = [0_u8; 512];
+    loop {
+        let count = file.read(&mut chunk).map_err(|error| error.to_string())?;
+        if count == 0 {
+            break;
+        }
+        let bytes = &chunk[..count];
+        if let Some(index) = bytes.iter().position(|byte| *byte == b'\n') {
+            if line.len() + index > SHEBANG_LINE_LIMIT {
+                return Err("shebang line exceeds 4096 bytes".to_owned());
+            }
+            line.extend_from_slice(&bytes[..index]);
+            break;
+        }
+        if line.len() + count > SHEBANG_LINE_LIMIT {
+            return Err("shebang line exceeds 4096 bytes".to_owned());
+        }
+        line.extend_from_slice(bytes);
+    }
+    let text = std::str::from_utf8(&line).map_err(|_| "shebang line is not UTF-8".to_owned())?;
+    let trimmed = text.trim_start_matches([' ', '\t']);
+    let interpreter = trimmed.split([' ', '\t']).next().unwrap_or("");
+    if interpreter.is_empty() {
+        return Err("empty shebang".to_owned());
+    }
+    if !Path::new(interpreter).is_absolute() {
+        return Err("shebang interpreter is not absolute".to_owned());
+    }
+    Ok(Some(PathBuf::from(interpreter)))
 }
 
 impl VerifiedRuntime {
@@ -149,15 +235,9 @@ impl VerifiedRuntime {
         path: &Path,
         args: Vec<String>,
     ) -> Result<Self, Refused> {
-        let canonical =
-            fs::canonicalize(path).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
-        let metadata =
-            fs::metadata(&canonical).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
-        if !is_trusted(&metadata) {
-            return Err(Refused::from(Refusal::UntrustedFile));
-        }
-        let file_id =
-            FileId::observe(&canonical).ok_or_else(|| Refused::from(Refusal::UntrustedFile))?;
+        let uid = rustix::process::geteuid().as_raw();
+        let (canonical, file_id) =
+            trusted_file_chain(path, uid).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
         Ok(Self {
             handle: RuntimeHandle::mint(),
             entry_id,
@@ -165,7 +245,17 @@ impl VerifiedRuntime {
             canonical,
             args,
             file_id,
+            client_info: None,
+            env_keys: Vec::new(),
         })
+    }
+
+    /// Attaches launch-only settings before the runtime is issued.
+    #[must_use]
+    pub fn with_launch(mut self, client_info: Option<ClientInfo>, env_keys: Vec<String>) -> Self {
+        self.client_info = client_info;
+        self.env_keys = env_keys;
+        self
     }
 }
 
@@ -232,14 +322,10 @@ impl RuntimeRegistry {
     /// canonical path or file identity no longer matches verification.
     pub fn revalidate(&self, handle: &RuntimeHandle) -> Result<(), Refused> {
         let runtime = self.resolve(handle)?;
-        let canonical = fs::canonicalize(&runtime.canonical)
+        let uid = rustix::process::geteuid().as_raw();
+        let (canonical, file_id) = trusted_file_chain(&runtime.canonical, uid)
             .map_err(|_| Refused::from(Refusal::UntrustedFile))?;
-        let metadata =
-            fs::metadata(&canonical).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
-        if canonical != runtime.canonical
-            || !is_trusted(&metadata)
-            || FileId::observe(&canonical) != Some(runtime.file_id)
-        {
+        if canonical != runtime.canonical || file_id != runtime.file_id {
             return Err(Refused::from(Refusal::UntrustedFile));
         }
         Ok(())
@@ -435,6 +521,61 @@ mod tests {
                 .expect_err("group-writable fixture")
                 .code,
             Refusal::UntrustedFile
+        );
+    }
+
+    #[test]
+    fn shebang_parses_only_the_bounded_first_line() {
+        use std::fs;
+
+        use super::shebang_interpreter;
+
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let script = |body: &[u8]| {
+            let path = directory.path().join(format!("script-{}", body.len()));
+            fs::write(&path, body).expect("write script");
+            path
+        };
+        assert_eq!(
+            shebang_interpreter(&script(b"#!/bin/sh\nexit 0\n")).expect("plain shebang"),
+            Some(std::path::PathBuf::from("/bin/sh"))
+        );
+        assert_eq!(
+            shebang_interpreter(&script(b"#!\t/usr/bin/env python\r\n")).expect("tab separator"),
+            Some(std::path::PathBuf::from("/usr/bin/env"))
+        );
+        for (label, body) in [
+            ("empty first line", b"#!\n/usr/bin/env\n".as_slice()),
+            ("whitespace first line", b"#!   \n/bin/sh\n"),
+            ("bare shebang", b"#!"),
+            ("relative interpreter", b"#!bin/sh\n"),
+            ("non-UTF8 first line", b"#!/bin/\xffsh\n"),
+            ("overlong first line", b"#!/bin/sh # long\n"),
+        ] {
+            if label == "overlong first line" {
+                let mut long = b"#!".to_vec();
+                long.extend(std::iter::repeat_n(b'a', 4097));
+                assert!(shebang_interpreter(&script(&long)).is_err(), "{label}");
+                continue;
+            }
+            assert!(
+                shebang_interpreter(&script(body)).is_err(),
+                "{label} must be rejected"
+            );
+        }
+        assert!(
+            shebang_interpreter(&script(b"#!/bin/sh\n\xff\xfe body\n")).is_ok(),
+            "non-UTF8 body after the first line is ignored"
+        );
+        assert!(
+            shebang_interpreter(directory.path()).is_err(),
+            "read error must propagate"
+        );
+        assert_eq!(
+            shebang_interpreter(&script(b"ex"))
+                .expect("short file without shebang")
+                .map(|path| path.to_string_lossy().into_owned()),
+            None
         );
     }
 

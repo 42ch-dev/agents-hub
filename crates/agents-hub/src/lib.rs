@@ -1,5 +1,6 @@
 //! Kernel contracts for verified runtimes, capabilities and headless sessions.
 
+mod acp_agent;
 mod adaptation;
 mod capability;
 mod contracts;
@@ -10,6 +11,7 @@ pub mod manifest;
 mod refusal;
 pub mod supervise;
 
+pub use acp_agent::{AcpAgentSpec, ClientInfo};
 pub use adaptation::{Adaptation, AdaptationReason, AdaptationStatus, classify, collapse_verdicts};
 pub use capability::Capabilities;
 pub use contracts::{

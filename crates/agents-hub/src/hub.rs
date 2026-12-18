@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
 use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
-use crate::handles::{RuntimeHandle, RuntimeRegistry};
-use crate::manifest::Manifest;
+use crate::handles::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
+use crate::manifest::{Entry, Manifest};
 use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{
@@ -26,6 +27,7 @@ pub struct AgentsHub {
     registry: RuntimeRegistry,
     runtimes: Arc<Mutex<BTreeMap<String, Transport>>>,
     drivers: DriverEntries,
+    registered_acp_agents: Arc<tokio::sync::Mutex<BTreeMap<String, (AcpAgentSpec, RuntimeHandle)>>>,
     cwd: PathBuf,
 }
 
@@ -62,6 +64,7 @@ impl AgentsHub {
             registry: RuntimeRegistry::new(),
             runtimes: Arc::new(Mutex::new(BTreeMap::new())),
             drivers: Arc::new(Mutex::new(Vec::new())),
+            registered_acp_agents: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             cwd: cwd.into(),
         };
         for driver in drivers {
@@ -185,6 +188,125 @@ impl AgentsHub {
             }
         }
         Ok(report)
+    }
+
+    /// Registers a custom ACP agent subprocess after validation and trust checks.
+    ///
+    /// # Errors
+    /// Returns `INVALID_INPUT` for an invalid or conflicting specification,
+    /// `NOT_INSTALLED` or `PROBE_FAILED` when login-`PATH` resolution fails, and
+    /// `UNTRUSTED_FILE` when the program or its shebang chain is not trusted.
+    pub async fn register_acp_agent(
+        &self,
+        spec: AcpAgentSpec,
+        env: &ProbeEnv,
+    ) -> Result<RuntimeHandle, Refused> {
+        let mut registered = self.registered_acp_agents.lock().await;
+        if let Some((existing, handle)) = registered.get(&spec.id).cloned() {
+            if existing != spec {
+                return Err(refusal(
+                    Refusal::InvalidInput,
+                    &spec.id,
+                    "id is already registered with a different specification",
+                ));
+            }
+            if self.registry.resolve(&handle).is_ok() {
+                return Ok(handle);
+            }
+            registered.remove(&spec.id);
+        }
+        let builtin = self.manifest()?;
+        validate_acp_agent_spec(&spec, &builtin)?;
+        let manifest = Manifest {
+            version: 1,
+            entries: vec![Entry {
+                id: spec.id.clone(),
+                display_name: None,
+                command: Some(spec.program.clone()),
+                aliases: Vec::new(),
+                transport: Transport::Acp {
+                    args: spec.argv.clone(),
+                },
+                probe: None,
+            }],
+        };
+        let staging = RuntimeRegistry::new();
+        let report = Discovery::run(&manifest, env, &Supervisor::new(), &staging).await;
+        let verdict = report
+            .candidates
+            .into_iter()
+            .next()
+            .map(|(_, verdict)| verdict);
+        let handle = match verdict {
+            Some(Discovered::Verified(staged)) => {
+                let program = staging
+                    .resolve(&staged)
+                    .map_err(|_| {
+                        refusal(
+                            Refusal::UntrustedFile,
+                            &spec.id,
+                            "program or shebang interpreter is not a trusted file",
+                        )
+                    })?
+                    .canonical
+                    .clone();
+                let verified = VerifiedRuntime::verify(
+                    spec.id.clone(),
+                    Transport::Acp {
+                        args: spec.argv.clone(),
+                    },
+                    &program,
+                    spec.argv.clone(),
+                )
+                .map_err(|_| {
+                    refusal(
+                        Refusal::UntrustedFile,
+                        &spec.id,
+                        "program or shebang interpreter is not a trusted file",
+                    )
+                })?;
+                let handle = self
+                    .registry
+                    .issue(verified.with_launch(spec.client_info.clone(), spec.env_keys.clone()));
+                self.register_runtime(
+                    &handle,
+                    Transport::Acp {
+                        args: spec.argv.clone(),
+                    },
+                );
+                handle
+            }
+            Some(Discovered::NotInstalled) => {
+                return Err(refusal(
+                    Refusal::NotInstalled,
+                    &spec.id,
+                    "program is not installed on the login PATH",
+                ));
+            }
+            Some(Discovered::ProbeFailed(_)) => {
+                return Err(refusal(
+                    Refusal::ProbeFailed,
+                    &spec.id,
+                    "login PATH resolution probe failed",
+                ));
+            }
+            Some(Discovered::UntrustedFile(_)) => {
+                return Err(refusal(
+                    Refusal::UntrustedFile,
+                    &spec.id,
+                    "program or shebang interpreter is not a trusted file",
+                ));
+            }
+            None => {
+                return Err(refusal(
+                    Refusal::ProbeFailed,
+                    &spec.id,
+                    "login PATH resolution produced no verdict",
+                ));
+            }
+        };
+        registered.insert(spec.id.clone(), (spec, handle.clone()));
+        Ok(handle)
     }
 
     /// Returns the declared capabilities of the runtime's driver.

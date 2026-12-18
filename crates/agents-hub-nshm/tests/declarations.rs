@@ -5,6 +5,17 @@ fn declarations() -> SetDescription {
     SetDescription::of(&agents_hub_nshm::registry()).expect("agents-hub registry")
 }
 
+fn interface_fields<'a>(dts: &'a str, interface: &str) -> &'a str {
+    let header = format!("export interface {interface} {{");
+    let (_, body) = dts
+        .split_once(&header)
+        .unwrap_or_else(|| panic!("missing interface {interface}:\n{dts}"));
+    let (fields, _) = body
+        .split_once("\n}")
+        .unwrap_or_else(|| panic!("unterminated interface {interface}:\n{dts}"));
+    fields
+}
+
 #[test]
 fn opaque_declaration_surface_has_only_the_two_classes() {
     let set = declarations();
@@ -51,6 +62,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "probe(runtime: RuntimeView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
+        "registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>",
         "ack(seq: number): void",
         "close(): Promise<void>",
         "turn(request: TurnRequestView, onFrame: (onFrame: FrameView) => void): Promise<TurnOutcomeView>",
@@ -97,43 +109,68 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    for interface in [
-        "SpellingView",
-        "ModelCatalogView",
-        "ProviderView",
-        "ModelView",
-        "ModelSelectionView",
-    ] {
-        assert!(
-            dts.contains(&format!("export interface {interface} {{")),
-            "missing interface {interface}:\n{dts}"
-        );
-    }
-    for field in [
-        "spelling: string;",
-        "entry: string;",
-        "providers: (ProviderView)[];",
-        "source: string;",
-        "customizable: boolean;",
-        "readonlyReason?: string | null;",
-        "models: (ModelView)[];",
-        "modelId: string;",
-        "api?: string | null;",
-        "baseUrl?: string | null;",
-    ] {
-        assert!(dts.contains(field), "missing catalog field {field}:\n{dts}");
-    }
-    for field in [
-        "profile: string;",
-        "cwd?: string | null;",
-        "timeoutMs?: number | null;",
-        "model?: ModelSelectionView | null;",
-        "provider?: string | null;",
-        "consent?: DestinationView | null;",
-        "outputSchema?: unknown | null;",
-        "deadlineMs?: number | null;",
-    ] {
-        assert!(dts.contains(field), "missing session field {field}:\n{dts}");
+    let expectations: [(&str, &[&str]); 9] = [
+        ("SpellingView", &["spelling: string;", "entry: string;"]),
+        (
+            "ModelCatalogView",
+            &[
+                "providers: (ProviderView)[];",
+                "source: string;",
+                "customizable: boolean;",
+                "readonlyReason?: string | null;",
+            ],
+        ),
+        ("ProviderView", &["id: string;", "models: (ModelView)[];"]),
+        (
+            "ModelView",
+            &[
+                "modelId: string;",
+                "api?: string | null;",
+                "baseUrl?: string | null;",
+            ],
+        ),
+        (
+            "ModelSelectionView",
+            &["modelId: string;", "provider?: string | null;"],
+        ),
+        ("ClientInfoView", &["name: string;", "version: string;"]),
+        (
+            "AcpAgentSpecView",
+            &[
+                "id: string;",
+                "program: string;",
+                "argv: (string)[];",
+                "clientInfo?: ClientInfoView | null;",
+                "envKeys: (string)[];",
+            ],
+        ),
+        (
+            "ContractView",
+            &[
+                "profile: string;",
+                "cwd?: string | null;",
+                "timeoutMs?: number | null;",
+                "model?: ModelSelectionView | null;",
+            ],
+        ),
+        (
+            "TurnRequestView",
+            &[
+                "profile: string;",
+                "consent?: DestinationView | null;",
+                "outputSchema?: unknown | null;",
+                "deadlineMs?: number | null;",
+            ],
+        ),
+    ];
+    for (interface, expected) in expectations {
+        let block = interface_fields(&dts, interface);
+        for field in expected {
+            assert!(
+                block.contains(field),
+                "missing {interface} field {field}:\n{block}"
+            );
+        }
     }
 }
 

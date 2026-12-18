@@ -54,10 +54,11 @@ use session::JsFrameSink;
 pub use session::RpcWriteView;
 pub use session::Session;
 pub use views::{
-    AdaptationView, CapabilityView, ContractView, DestinationView, DiscoveryView, ModelCatalogView,
-    ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView, ProviderView,
-    ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView, SpellingView, StopView,
-    TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime, refusal_to_js_error,
+    AcpAgentSpecView, AdaptationView, CapabilityView, ClientInfoView, ContractView,
+    DestinationView, DiscoveryView, ModelCatalogView, ModelSelectionView, ModelView, OpenOptions,
+    PermissionMode, ProbeView, ProviderView, ReclaimProofView, RefusalCode, RefusalProbe,
+    RefusalView, RuntimeView, SpellingView, StopView, TurnOutcomeView, TurnRequestView,
+    parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -139,20 +140,8 @@ impl AgentsHub {
         }
         let hub = this.with(|value| value.hub.clone());
         let manifest = hub.manifest().map_err(refusal_to_js_error)?;
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
-        let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
-        let probe_env = ProbeEnv {
-            shell: PathBuf::from(shell),
-            home,
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: ["VOLTA_HOME", "NVM_DIR"]
-                .into_iter()
-                .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
-                .collect(),
-        };
         let report = hub
-            .discover(&probe_env)
+            .discover(&probe_env())
             .await
             .map_err(refusal_to_js_error)?;
         let spellings: Vec<SpellingView> = report
@@ -251,6 +240,30 @@ impl AgentsHub {
             }
         }
         Ok(view)
+    }
+
+    /// Registers a custom ACP agent and returns its opaque runtime view.
+    ///
+    /// # Errors
+    /// Returns a stable refusal when the specification is invalid, unresolved, or untrusted.
+    pub async fn register_acp_agent(
+        this: Instance<Self>,
+        spec: AcpAgentSpecView,
+    ) -> Result<RuntimeView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let hub = this.with(|value| value.hub.clone());
+        let spec: agents_hub::AcpAgentSpec = spec.into();
+        let entry = spec.id.clone();
+        let handle = hub
+            .register_acp_agent(spec, &probe_env())
+            .await
+            .map_err(refusal_to_js_error)?;
+        Ok(RuntimeView {
+            handle: handle.as_str().to_owned(),
+            entry,
+        })
     }
 
     /// Returns a runtime driver's declared capabilities.
@@ -425,6 +438,21 @@ impl AgentsHub {
         }
         this.dispose();
         Ok(())
+    }
+}
+
+fn probe_env() -> ProbeEnv {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+    let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
+    ProbeEnv {
+        shell: PathBuf::from(shell),
+        home,
+        uid: current_uid(),
+        deadline: Duration::from_secs(5),
+        env: ["VOLTA_HOME", "NVM_DIR"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+            .collect(),
     }
 }
 

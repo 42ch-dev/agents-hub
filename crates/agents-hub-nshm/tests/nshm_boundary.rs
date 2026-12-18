@@ -6,6 +6,52 @@ fn declarations() -> SetDescription {
     SetDescription::of(&agents_hub_nshm::registry()).expect("one specifier")
 }
 
+#[cfg(all(feature = "fixture", unix))]
+static HOME_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(feature = "fixture")]
+const FORBIDDEN_HOST_WORDS: &[&str] = &[
+    "command",
+    "shell",
+    "path",
+    "exec",
+    "spawn",
+    "environ",
+    "credential",
+    "pid",
+];
+
+#[cfg(feature = "fixture")]
+fn assert_refusal_redacted(
+    error: &nsh_core::element::JsError,
+    supplied: &[&str],
+    root: Option<&std::path::Path>,
+) {
+    let message = error.message();
+    for value in supplied {
+        if value.is_empty() {
+            continue;
+        }
+        assert!(
+            !message.contains(value),
+            "refusal leaked supplied value {value:?}: {message}"
+        );
+    }
+    if let Some(root) = root {
+        let root = root.to_string_lossy();
+        assert!(
+            !message.contains(root.as_ref()),
+            "refusal leaked a host location: {message}"
+        );
+    }
+    for word in FORBIDDEN_HOST_WORDS {
+        assert!(
+            !message.contains(word),
+            "refusal leaked forbidden term {word:?}: {message}"
+        );
+    }
+}
+
 #[test]
 fn exposes_only_the_documented_agents_hub_class() {
     let set = declarations();
@@ -256,6 +302,517 @@ fn session_options_and_one_shot_views_parse_strictly() {
         }))
         .expect_err("negative deadline must fail");
     assert!(error.0.contains("deadlineMs"), "unexpected: {}", error.0);
+}
+
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
+    use agents_hub_nshm::{AcpAgentSpecView, ClientInfoView, OpenOptions};
+    use nsh_core::prelude::Instance;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let spec = AcpAgentSpecView {
+        id: "custom-acp-nshm".to_owned(),
+        program: "ls".to_owned(),
+        argv: vec![
+            "--nshm-argv-marker".to_owned(),
+            "arg-value-marker".to_owned(),
+        ],
+        client_info: Some(ClientInfoView {
+            name: "nshm-client-marker".to_owned(),
+            version: "9.9.9".to_owned(),
+        }),
+        env_keys: vec!["NSHM_CUSTOM_TOKEN".to_owned()],
+    };
+    let view = AgentsHub::register_acp_agent(instance.clone(), spec.clone())
+        .await
+        .expect("register custom agent");
+    assert_eq!(view.entry, "custom-acp-nshm");
+    assert!(view.handle.starts_with("rt_"));
+    assert_eq!(view.handle.len(), 35);
+    let repeated = AgentsHub::register_acp_agent(instance.clone(), spec.clone())
+        .await
+        .expect("identical registration");
+    assert_eq!(repeated, view);
+    let json = to_json(&view);
+    assert_eq!(
+        json,
+        serde_json::json!({"handle": view.handle, "entry": "custom-acp-nshm"})
+    );
+    let text = json.to_string();
+    for word in FORBIDDEN_HOST_WORDS {
+        assert!(
+            !text.contains(word),
+            "runtime view leaked forbidden term {word:?}: {text}"
+        );
+    }
+    for value in [
+        "ls",
+        "--nshm-argv-marker",
+        "arg-value-marker",
+        "nshm-client-marker",
+        "9.9.9",
+        "NSHM_CUSTOM_TOKEN",
+        root.path().to_string_lossy().as_ref(),
+    ] {
+        assert!(
+            !text.contains(value),
+            "runtime view leaked supplied value {value:?}: {text}"
+        );
+    }
+    let mut conflicting = spec;
+    conflicting
+        .argv
+        .push("--conflicting-argv-marker".to_owned());
+    let error = AgentsHub::register_acp_agent(instance.clone(), conflicting)
+        .await
+        .expect_err("conflicting registration");
+    assert_eq!(error.code(), Some("INVALID_INPUT"));
+    assert_refusal_redacted(
+        &error,
+        &["ls", "--nshm-argv-marker", "--conflicting-argv-marker"],
+        Some(root.path()),
+    );
+    #[cfg(feature = "acp")]
+    {
+        let capabilities =
+            AgentsHub::capabilities(instance.clone(), view.clone()).expect("capabilities");
+        assert!(capabilities.streaming);
+    }
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
+    use agents_hub_nshm::{AcpAgentSpecView, ClientInfoView, OpenOptions};
+    use nsh_core::prelude::Instance;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let base = AcpAgentSpecView {
+        id: "custom-acp-nshm".to_owned(),
+        program: "ls".to_owned(),
+        argv: vec!["--secret-argv-marker".to_owned()],
+        client_info: Some(ClientInfoView {
+            name: "client-marker".to_owned(),
+            version: "1.0".to_owned(),
+        }),
+        env_keys: vec!["NSHM_CUSTOM_TOKEN".to_owned()],
+    };
+    let mut cases = Vec::new();
+    let mut push = |label: &'static str, mutate: fn(&mut AcpAgentSpecView)| {
+        let mut spec = base.clone();
+        mutate(&mut spec);
+        cases.push((label, spec));
+    };
+    push("empty id", |spec| spec.id.clear());
+    push("long id", |spec| spec.id = "a".repeat(65));
+    push("uppercase id", |spec| spec.id = "Custom".to_owned());
+    push("leading dash id", |spec| spec.id = "-custom".to_owned());
+    push("space in id", |spec| spec.id = "custom agent".to_owned());
+    push("slash in id", |spec| spec.id = "custom/agent".to_owned());
+    push("newline in id", |spec| spec.id = "custom\nagent".to_owned());
+    push("control id", |spec| spec.id = "custom\u{7}agent".to_owned());
+    push("built-in id", |spec| spec.id = "claude".to_owned());
+    push("built-in command", |spec| spec.id = "codex".to_owned());
+    push("built-in alias", |spec| spec.id = "claude-code".to_owned());
+    push("built-in alias spelling", |spec| {
+        spec.id = "oh-my-pi".to_owned();
+    });
+    push("empty program", |spec| spec.program.clear());
+    push("dot program", |spec| spec.program = ".".to_owned());
+    push("dotdot program", |spec| spec.program = "..".to_owned());
+    push("relative program", |spec| {
+        spec.program = "bin/tool".to_owned()
+    });
+    push("absolute program", |spec| {
+        spec.program = "/usr/bin/env".to_owned()
+    });
+    push("long program", |spec| spec.program = "p".repeat(257));
+    push("nul in argv", |spec| {
+        spec.argv = vec!["safe-arg".to_owned(), "bad\0argv-marker".to_owned()]
+    });
+    push("empty client name", |spec| {
+        spec.client_info = Some(ClientInfoView {
+            name: String::new(),
+            version: "1".to_owned(),
+        });
+    });
+    push("long client name", |spec| {
+        spec.client_info = Some(ClientInfoView {
+            name: "n".repeat(129),
+            version: "1".to_owned(),
+        });
+    });
+    push("control client name", |spec| {
+        spec.client_info = Some(ClientInfoView {
+            name: "bad\nname".to_owned(),
+            version: "1".to_owned(),
+        });
+    });
+    push("empty client version", |spec| {
+        spec.client_info = Some(ClientInfoView {
+            name: "client".to_owned(),
+            version: String::new(),
+        });
+    });
+    push("long client version", |spec| {
+        spec.client_info = Some(ClientInfoView {
+            name: "client".to_owned(),
+            version: "v".repeat(129),
+        });
+    });
+    push("control client version", |spec| {
+        spec.client_info = Some(ClientInfoView {
+            name: "client".to_owned(),
+            version: "1\u{7}".to_owned(),
+        });
+    });
+    push("lowercase env key", |spec| {
+        spec.env_keys = vec!["custom_token".to_owned()];
+    });
+    push("digit env key", |spec| {
+        spec.env_keys = vec!["1TOKEN".to_owned()];
+    });
+    push("hyphen env key", |spec| {
+        spec.env_keys = vec!["CUSTOM-TOKEN".to_owned()];
+    });
+    push("empty env key", |spec| spec.env_keys = vec![String::new()]);
+    push("long env key", |spec| spec.env_keys = vec!["A".repeat(129)]);
+    push("duplicate env key", |spec| {
+        spec.env_keys = vec!["CUSTOM_TOKEN".to_owned(), "CUSTOM_TOKEN".to_owned()];
+    });
+    push("PATH env key", |spec| {
+        spec.env_keys = vec!["PATH".to_owned()]
+    });
+    push("HOME env key", |spec| {
+        spec.env_keys = vec!["HOME".to_owned()]
+    });
+    push("XDG env key", |spec| {
+        spec.env_keys = vec!["XDG_CONFIG_HOME".to_owned()];
+    });
+    push("fixture env key", |spec| {
+        spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
+    });
+    push("ld env key", |spec| {
+        spec.env_keys = vec!["LD_PRELOAD".to_owned()];
+    });
+    push("dyld env key", |spec| {
+        spec.env_keys = vec!["DYLD_INSERT_LIBRARIES".to_owned()];
+    });
+    let invalid_id_cases = [
+        "empty id",
+        "long id",
+        "uppercase id",
+        "leading dash id",
+        "space in id",
+        "slash in id",
+        "newline in id",
+        "control id",
+    ];
+    for (label, spec) in cases {
+        let id = spec.id.clone();
+        let program = spec.program.clone();
+        let argv: Vec<String> = spec.argv.clone();
+        let error = AgentsHub::register_acp_agent(instance.clone(), spec)
+            .await
+            .expect_err(label);
+        assert_eq!(error.code(), Some("INVALID_INPUT"), "{label}: {error:?}");
+        if invalid_id_cases.contains(&label) {
+            let message = error.message();
+            assert!(
+                message.starts_with("entry id: "),
+                "{label} did not use fixed rule wording: {message}"
+            );
+            if !id.is_empty() {
+                assert!(
+                    !message.contains(&id),
+                    "{label} echoed the supplied id: {message}"
+                );
+            }
+        }
+        let mut supplied: Vec<&str> = vec![program.as_str()];
+        supplied.extend(argv.iter().map(String::as_str));
+        assert_refusal_redacted(&error, &supplied, Some(root.path()));
+    }
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn register_acp_agent_refuses_missing_and_failed_probes() {
+    use agents_hub_nshm::{AcpAgentSpecView, ClientInfoView, OpenOptions};
+    use nsh_core::prelude::Instance;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let spec = |program: &str, argv: &str| AcpAgentSpecView {
+        id: "custom-acp-nshm".to_owned(),
+        program: program.to_owned(),
+        argv: vec![argv.to_owned()],
+        client_info: Some(ClientInfoView {
+            name: "client-marker".to_owned(),
+            version: "1.0".to_owned(),
+        }),
+        env_keys: vec!["NSHM_CUSTOM_TOKEN".to_owned()],
+    };
+    let error = AgentsHub::register_acp_agent(
+        instance.clone(),
+        spec("missing-nshm-custom-acp-program", "--missing-argv-marker"),
+    )
+    .await
+    .expect_err("missing program");
+    assert_eq!(error.code(), Some("NOT_INSTALLED"));
+    assert_refusal_redacted(
+        &error,
+        &["missing-nshm-custom-acp-program", "--missing-argv-marker"],
+        Some(root.path()),
+    );
+    let error =
+        AgentsHub::register_acp_agent(instance.clone(), spec("\0", "--probe-failed-argv-marker"))
+            .await
+            .expect_err("probe failure");
+    assert_eq!(error.code(), Some("PROBE_FAILED"));
+    assert_refusal_redacted(
+        &error,
+        &["\0", "--probe-failed-argv-marker"],
+        Some(root.path()),
+    );
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(all(feature = "fixture", unix))]
+#[tokio::test]
+async fn register_acp_agent_refuses_an_untrusted_program_without_host_details() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use agents_hub_nshm::{AcpAgentSpecView, OpenOptions};
+    use nsh_core::prelude::Instance;
+
+    let _guard = HOME_ENV_LOCK.lock().await;
+    let root = tempfile::tempdir().expect("temporary directory");
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin directory");
+    let program = bin.join("untrusted-nshm-program");
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o775))
+        .expect("program mode");
+    let previous_home = std::env::var_os("HOME");
+    // SAFETY: the static lock serializes process-environment mutation in this test binary.
+    unsafe {
+        std::env::set_var("HOME", &home);
+    }
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let spec = AcpAgentSpecView {
+        id: "custom-acp-nshm".to_owned(),
+        program: "untrusted-nshm-program".to_owned(),
+        argv: vec!["--untrusted-argv-marker".to_owned()],
+        client_info: None,
+        env_keys: Vec::new(),
+    };
+    let result = AgentsHub::register_acp_agent(instance.clone(), spec).await;
+    // SAFETY: restore the process environment under the same lock.
+    unsafe {
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+    let error = result.expect_err("untrusted program");
+    assert_eq!(error.code(), Some("UNTRUSTED_FILE"));
+    assert_refusal_redacted(
+        &error,
+        &["untrusted-nshm-program", "--untrusted-argv-marker"],
+        Some(root.path()),
+    );
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(all(feature = "fixture", feature = "acp", unix))]
+#[tokio::test]
+async fn register_acp_agent_fixture_round_trip() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use agents_hub_nshm::{AcpAgentSpecView, ClientInfoView, ContractView, OpenOptions};
+    use nsh_core::prelude::Instance;
+
+    let Some(fixture) = std::env::var_os("AGENTS_HUB_TEST_ACP_FIXTURE") else {
+        return;
+    };
+    let fixture = PathBuf::from(fixture);
+    assert!(
+        fixture.is_file(),
+        "AGENTS_HUB_TEST_ACP_FIXTURE must name the built acp-peer-fixture binary"
+    );
+    let _guard = HOME_ENV_LOCK.lock().await;
+    let root = tempfile::tempdir().expect("temporary directory");
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).expect("bin directory");
+    let program = bin.join("acp-peer-fixture");
+    std::fs::copy(&fixture, &program).expect("copy fixture");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+        .expect("fixture mode");
+    let cwd = root.path().join("work");
+    std::fs::create_dir_all(&cwd).expect("working directory");
+    let previous_home = std::env::var_os("HOME");
+    // SAFETY: HOME_ENV_LOCK serializes process-environment mutation in this test binary.
+    unsafe {
+        std::env::set_var("HOME", &home);
+    }
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(cwd.display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let spec = AcpAgentSpecView {
+        id: "nshm-acp-roundtrip".to_owned(),
+        program: "acp-peer-fixture".to_owned(),
+        argv: Vec::new(),
+        client_info: Some(ClientInfoView {
+            name: "nshm-client-marker".to_owned(),
+            version: "1.0.0".to_owned(),
+        }),
+        env_keys: Vec::new(),
+    };
+    let registered = AgentsHub::register_acp_agent(instance.clone(), spec.clone()).await;
+    // SAFETY: restore the process environment under the same lock.
+    unsafe {
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+    let view = registered.expect("register fixture");
+    assert_eq!(view.entry, "nshm-acp-roundtrip");
+    assert!(view.handle.starts_with("rt_"));
+    assert_eq!(view.handle.len(), 35);
+    let json = to_json(&view);
+    assert_eq!(
+        json,
+        serde_json::json!({"handle": view.handle, "entry": "nshm-acp-roundtrip"})
+    );
+    let text = json.to_string();
+    for word in FORBIDDEN_HOST_WORDS {
+        assert!(
+            !text.contains(word),
+            "runtime view leaked forbidden term {word:?}: {text}"
+        );
+    }
+    for value in [
+        "acp-peer-fixture",
+        "nshm-client-marker",
+        "1.0.0",
+        root.path().to_string_lossy().as_ref(),
+    ] {
+        assert!(
+            !text.contains(value),
+            "runtime view leaked supplied value {value:?}: {text}"
+        );
+    }
+    let repeated = AgentsHub::register_acp_agent(instance.clone(), spec)
+        .await
+        .expect("identical registration");
+    assert_eq!(repeated, view);
+    let capabilities =
+        AgentsHub::capabilities(instance.clone(), view.clone()).expect("capabilities");
+    assert!(capabilities.streaming);
+    assert!(capabilities.cancel);
+    assert!(capabilities.permission_policy);
+    let probed = AgentsHub::probe(instance.clone(), view.clone())
+        .await
+        .expect("probe fixture");
+    assert_eq!(probed.runtime.handle, view.handle);
+    assert_eq!(probed.runtime.entry, "nshm-acp-roundtrip");
+    assert_eq!(probed.driver, "acp");
+    assert!(probed.negotiated.streaming);
+    let session = AgentsHub::open_session(
+        instance.clone(),
+        view,
+        ContractView {
+            profile: "agentic".to_owned(),
+            permission_mode: None,
+            cwd: None,
+            timeout_ms: None,
+            model: None,
+        },
+    )
+    .await
+    .expect("open fixture session");
+    let proof = agents_hub_nshm::Session::close(Instance::new(session))
+        .await
+        .expect("close and reclaim");
+    assert!(
+        matches!(proof.class.as_str(), "reclaimed" | "cancelled"),
+        "unexpected reclaim class: {}",
+        proof.class
+    );
+    assert_eq!(proof.survivors, 0);
+    assert!(
+        matches!(proof.tree_exit.as_str(), "gone" | "zombies_only"),
+        "unexpected tree exit: {}",
+        proof.tree_exit
+    );
+    assert_eq!(proof.cleanup, "done");
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn register_acp_agent_keeps_unknown_runtime_refusals_stable() {
+    use agents_hub_nshm::{OpenOptions, RuntimeView};
+    use nsh_core::prelude::Instance;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let unknown = RuntimeView {
+        handle: "rt_00000000000000000000000000000000".to_owned(),
+        entry: "custom-acp-nshm".to_owned(),
+    };
+    let error = AgentsHub::probe(instance.clone(), unknown.clone())
+        .await
+        .expect_err("unknown runtime probe");
+    assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
+    assert_eq!(error.message(), "unknown runtime handle");
+    let error = AgentsHub::capabilities(instance.clone(), unknown.clone())
+        .expect_err("unknown runtime capabilities");
+    assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
+    let error = AgentsHub::list_models(instance.clone(), unknown)
+        .await
+        .expect_err("unknown runtime models");
+    assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
+    assert_refusal_redacted(&error, &[], Some(root.path()));
+    AgentsHub::close(instance).await.expect("close hub");
 }
 
 #[cfg(feature = "fixture")]

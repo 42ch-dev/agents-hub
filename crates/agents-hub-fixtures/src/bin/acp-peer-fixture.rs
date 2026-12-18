@@ -345,10 +345,17 @@ async fn run() -> Result<()> {
                     tokio::time::sleep(Duration::from_millis(millis)).await;
                 }
                 if let Some(path) = std::env::var_os("FIXTURE_PID_FILE") {
+                    let path = PathBuf::from(path);
                     record_line(
-                        &PathBuf::from(path),
+                        &path,
                         &format!("initialize_version={}", initialize.protocol_version),
                     );
+                    if let Some(info) = initialize.client_info.as_ref() {
+                        record_line(
+                            &path,
+                            &format!("client_info={}@{}", info.name, info.version),
+                        );
+                    }
                 }
                 let capabilities = match init_plan {
                     Plan::LoadSession => AgentCapabilities::new().load_session(true),
