@@ -37,6 +37,7 @@ dsh = ["dep:deepseek-harness-sdk"]
 omp-rpc = []
 pi-rpc = []
 all-drivers = ["acp", "claude", "codex", "dsh", "omp-rpc", "pi-rpc"]
+fixture = []
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -182,6 +182,43 @@ impl Drop for FixtureEnv {
     }
 }
 
+struct HostEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl HostEnv {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(name, value) in vars {
+            saved.push((name, std::env::var_os(name)));
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for HostEnv {
+    fn drop(&mut self) {
+        for (name, value) in self.saved.drain(..) {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+const SECRET_ENV: [(&str, &str); 4] = [
+    ("OPENAI_API_KEY", "sentinel-openai-key"),
+    ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
+    ("TEST_TOKEN", "sentinel-test-token"),
+    ("SOME_SECRET", "sentinel-some-secret"),
+];
+
 fn catalog_home_for(plan: &str) -> TempDir {
     let home = tempfile::tempdir().expect("catalog home");
     fs::write(home.path().join("fixture-plan"), plan).expect("catalog fixture plan");
@@ -210,6 +247,47 @@ fn catalog_pid(home: &Path) -> u32 {
         .next()
         .and_then(|value| value.parse().ok())
         .expect("fixture pid")
+}
+
+fn env_capture_wrapper(fixture: &Fixture, capture: &Path, name: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = fixture.home.join("bin").join(name);
+    let fixture_binary = fixture.home.join("bin/codex");
+    fs::write(
+        &executable,
+        format!(
+            "#!/bin/sh\n/usr/bin/env > '{}'\nexec '{}' \"$@\"\n",
+            capture.display(),
+            fixture_binary.display()
+        ),
+    )
+    .expect("env capture wrapper");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("wrapper mode");
+    executable
+}
+
+fn read_env_capture(path: &Path) -> std::collections::HashMap<String, String> {
+    fs::read_to_string(path)
+        .expect("env capture")
+        .lines()
+        .filter_map(|line| {
+            line.split_once('=')
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+fn assert_no_secrets(env: &std::collections::HashMap<String, String>) {
+    for (name, value) in SECRET_ENV {
+        assert!(
+            !env.contains_key(name),
+            "secret env variable leaked to child: {name}"
+        );
+        assert!(
+            !env.values().any(|candidate| candidate == value),
+            "secret env value leaked to child: {name}"
+        );
+    }
 }
 
 #[derive(Default)]
@@ -667,6 +745,15 @@ async fn probe_and_session_capabilities_are_honest() {
     let runtime = fixture.discover(&registry).await;
     let report = CodexDriver.probe(&runtime, &registry).await.expect("probe");
     assert_eq!(report.driver, DriverId::Codex);
+    let probe_requests =
+        fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+    let probe_methods: Vec<&str> = probe_requests
+        .lines()
+        .map(|line| line.split_whitespace().next().expect("request method"))
+        .collect();
+    assert_eq!(probe_methods, vec!["initialize", "initialized"]);
+    assert!(!probe_requests.contains("model/list"));
+    assert!(!probe_requests.contains("thread/start"));
     assert_eq!(
         report.negotiated,
         Capabilities {
@@ -695,6 +782,186 @@ async fn probe_and_session_capabilities_are_honest() {
         Refusal::Unsupported
     );
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn with_catalog_home_ignores_ambient_codex_home_and_secrets() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("models");
+    let catalog_home = catalog_home_for("models");
+    let capture = fixture.home.join("catalog-env.txt");
+    let wrapper = env_capture_wrapper(&fixture, &capture, "codex-catalog-env-capture");
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(
+        agents_hub::VerifiedRuntime::verify(
+            "codex".to_owned(),
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Codex,
+                args: Vec::new(),
+            },
+            &wrapper,
+            Vec::new(),
+        )
+        .expect("verified wrapper"),
+    );
+    let mut vars = SECRET_ENV.to_vec();
+    vars.extend([
+        ("CODEX_HOME", "/tmp/agents-hub-ambient-codex"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ]);
+    let _host_env = HostEnv::set(&vars);
+    let catalog = CodexDriver::with_catalog_home(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("codex catalog with ambient CODEX_HOME");
+    assert_eq!(catalog.source, CatalogSource::CodexModelList);
+    assert_catalog_home_witness(catalog_home.path());
+    let env = read_env_capture(&capture);
+    assert_eq!(
+        env.get("HOME").map(String::as_str),
+        Some(catalog_home.path().to_string_lossy().as_ref())
+    );
+    assert!(
+        !env.contains_key("CODEX_HOME"),
+        "ambient CODEX_HOME leaked to catalog child"
+    );
+    assert_no_secrets(&env);
+    assert_eq!(
+        env.get("HTTPS_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:9")
+    );
+    assert_eq!(
+        env.get("XDG_CONFIG_HOME").map(String::as_str),
+        Some("/tmp/agents-hub-xdg")
+    );
+    assert_eq!(
+        env.get("SSL_CERT_FILE").map(String::as_str),
+        Some("/tmp/agents-hub-cert.pem")
+    );
+}
+
+#[tokio::test]
+async fn open_isolates_secrets_and_forwards_allowlist() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let capture = fixture.home.join("open-env.txt");
+    let wrapper = env_capture_wrapper(&fixture, &capture, "codex-open-env-capture");
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(
+        agents_hub::VerifiedRuntime::verify(
+            "codex".to_owned(),
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Codex,
+                args: Vec::new(),
+            },
+            &wrapper,
+            Vec::new(),
+        )
+        .expect("verified wrapper"),
+    );
+    let _fixture_env = FixtureEnv::set(&fixture, "echo 1 1");
+    let mut vars = SECRET_ENV.to_vec();
+    vars.extend([
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ]);
+    let _host_env = HostEnv::set(&vars);
+    let session = CodexDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                permission_mode: PermissionMode::DenyAll,
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await
+        .expect("open codex wrapper session");
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("wrapper turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    session.close().await.expect("close");
+    let env = read_env_capture(&capture);
+    assert_no_secrets(&env);
+    assert_eq!(
+        env.get("HTTPS_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:9")
+    );
+    assert_eq!(
+        env.get("XDG_CONFIG_HOME").map(String::as_str),
+        Some("/tmp/agents-hub-xdg")
+    );
+    assert_eq!(
+        env.get("SSL_CERT_FILE").map(String::as_str),
+        Some("/tmp/agents-hub-cert.pem")
+    );
+    assert_eq!(
+        env.get("FIXTURE_PLAN").map(String::as_str),
+        Some("echo 1 1")
+    );
+}
+
+#[tokio::test]
+async fn codex_validates_transport_before_spawning() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let marker = fixture.home.join("wrong-transport-spawned");
+    let peer = fixture.home.join("bin/wrong-transport");
+    fs::write(
+        &peer,
+        format!("#!/bin/sh\ntouch '{}'\n/bin/sleep 30\n", marker.display()),
+    )
+    .expect("wrong transport peer");
+    fs::set_permissions(&peer, fs::Permissions::from_mode(0o755)).expect("peer mode");
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(
+        agents_hub::VerifiedRuntime::verify(
+            "codex".to_owned(),
+            Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Claude,
+                args: Vec::new(),
+            },
+            &peer,
+            Vec::new(),
+        )
+        .expect("verified wrong transport"),
+    );
+    let probe = CodexDriver
+        .probe(&runtime, &registry)
+        .await
+        .err()
+        .expect("probe wrong transport");
+    assert_eq!(probe.code, Refusal::Unsupported);
+    let open = CodexDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(fixture.home.clone()),
+        )
+        .await
+        .err()
+        .expect("open wrong transport");
+    assert_eq!(open.code, Refusal::Unsupported);
+    let catalog_home = catalog_home_for("models");
+    let models = CodexDriver::with_catalog_home(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .err()
+        .expect("list wrong transport");
+    assert_eq!(models.code, Refusal::Unsupported);
+    assert!(!marker.exists(), "wrong transport spawned a child process");
 }
 
 #[tokio::test]

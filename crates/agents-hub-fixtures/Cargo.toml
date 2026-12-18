@@ -9,7 +9,7 @@ publish = false
 description = "Deterministic peer fixtures and fixture-driven driver tests for agents-hub"
 
 [dependencies]
-agents-hub = { path = "../agents-hub", features = ["all-drivers"] }
+agents-hub = { path = "../agents-hub", features = ["all-drivers", "fixture"] }
 agent-client-protocol = { version = "=5.9.0", default-features = false, features = ["stdio"] }
 codex-codes = { version = "0.169", default-features = false, features = ["async-client"] }
 serde.workspace = true

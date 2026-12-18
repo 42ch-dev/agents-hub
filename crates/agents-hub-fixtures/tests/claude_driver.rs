@@ -28,6 +28,69 @@ fn lock_env() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+struct HostEnv {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl HostEnv {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &(name, value) in vars {
+            saved.push((name, std::env::var_os(name)));
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for HostEnv {
+    fn drop(&mut self) {
+        for (name, value) in self.saved.drain(..) {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+}
+
+const ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "TMPDIR",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HOME",
+    "USER",
+    "SHELL",
+    "TERM",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "OMP_AGENT_DIR",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "DSH_HOME",
+    "PI_CODING_AGENT_DIR",
+];
+
 struct Fixture {
     _root: TempDir,
     home: PathBuf,
@@ -278,6 +341,16 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
+    let _host_env = HostEnv::set(&[
+        ("OPENAI_API_KEY", "sentinel-openai-key"),
+        ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
+        ("TEST_TOKEN", "sentinel-test-token"),
+        ("SOME_SECRET", "sentinel-some-secret"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+        ("http_proxy", "http://127.0.0.1:9"),
+        ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+    ]);
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
     assert_eq!(session.capabilities(), ClaudeDriver.declared());
     let recorder = Recorder::default();
@@ -337,15 +410,84 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
     ] {
         assert!(text_args.contains(&flag), "missing {flag}: {text_args:?}");
     }
-    let env: Value = serde_json::from_str(
-        &fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env"),
-    )
-    .expect("env json");
-    assert_eq!(env, json!({}), "child environment must be cleared");
+    let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
+    let env: Value = serde_json::from_str(&env_text).expect("env json");
+    let env = env.as_object().expect("env object");
+    for key in env.keys() {
+        assert!(
+            ENV_ALLOWLIST.contains(&key.as_str()),
+            "child environment key is not allowlisted: {key}"
+        );
+    }
+    for secret in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "TEST_TOKEN",
+        "SOME_SECRET",
+    ] {
+        assert!(
+            !env.contains_key(secret),
+            "secret env variable leaked to child: {secret}"
+        );
+    }
+    for sentinel in [
+        "sentinel-openai-key",
+        "sentinel-anthropic-key",
+        "sentinel-test-token",
+        "sentinel-some-secret",
+    ] {
+        assert!(
+            !env_text.contains(sentinel),
+            "secret value leaked to child: {sentinel}"
+        );
+    }
+    assert_eq!(
+        env.get("XDG_CONFIG_HOME"),
+        Some(&json!("/tmp/agents-hub-xdg"))
+    );
+    assert_eq!(env.get("HTTPS_PROXY"), Some(&json!("http://127.0.0.1:9")));
+    assert_eq!(env.get("http_proxy"), Some(&json!("http://127.0.0.1:9")));
+    assert_eq!(
+        env.get("SSL_CERT_FILE"),
+        Some(&json!("/tmp/agents-hub-cert.pem"))
+    );
     let lines = prompt_lines(&dir);
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains("hello fixture"));
     let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    if let Some(pgid) = proof.pgid {
+        assert_no_group_members(pgid).await;
+    }
+}
+
+#[tokio::test]
+async fn stderr_flood_completes_turn_and_close_cleanly() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, dir) = fixture.open(&registry, &runtime, "stderr-flood").await;
+    let recorder = Recorder::default();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        session.turn(
+            TurnRequest::Agentic {
+                prompt: "flood stderr".to_owned(),
+            },
+            &recorder,
+        ),
+    )
+    .await
+    .expect("stderr flood turn stayed bounded")
+    .expect("stderr flood turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let written: usize = fs::read_to_string(dir.join("fixture-stderr-bytes"))
+        .expect("stderr flood witness")
+        .parse()
+        .expect("stderr byte count");
+    assert!(written >= 128 * 1024, "stderr flood too small: {written}");
+    let proof = session.close().await.expect("close after stderr flood");
     assert_clean_proof(&proof);
     if let Some(pgid) = proof.pgid {
         assert_no_group_members(pgid).await;
