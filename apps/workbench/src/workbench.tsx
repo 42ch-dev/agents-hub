@@ -9,8 +9,10 @@ import type {
   ModelCatalogView,
   ModelView,
   PermissionMode,
+  ProviderView,
   ProbeView,
   ReclaimProofView,
+  RefusalCode,
   RefusalView,
   RuntimeView,
   Session,
@@ -18,7 +20,8 @@ import type {
   TurnRequestView,
 } from "agents-hub";
 import { Scroll, Text, View, effect, signal } from "nsh";
-import { Button, Input, Tooltip } from "nsh/base";
+import { Button, Collapsible, Input, Tooltip } from "nsh/base";
+import { setLocale, t } from "nsh/i18n";
 import type { InputStyle, TextStyle, ViewStyle } from "nsh";
 import type { JSX } from "nsh/jsx-runtime";
 
@@ -28,6 +31,7 @@ type PolicyChoice = "none" | "allowAll" | "denyAll";
 type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed";
 
 const ONE_SHOT_DEADLINE_MS = 30_000;
+const MAX_FRAMES = 500;
 
 type SessionInfo = {
   entry: string;
@@ -485,6 +489,42 @@ const styles = {
   errorBadgeText: {
     color: COLORS.red,
   } satisfies TextStyle,
+  cardDisabled: {
+    opacity: 0.45,
+  } satisfies ViewStyle,
+  disabledInput: {
+    backgroundColor: COLORS.neutralSoft,
+    color: COLORS.muted,
+    placeholderColor: COLORS.muted,
+  } satisfies InputStyle,
+  catalogScroll: {
+    maxHeight: 320,
+  } satisfies ViewStyle,
+  selectedMark: {
+    fontSize: 12,
+    fontWeight: "bold",
+    color: COLORS.green,
+  } satisfies TextStyle,
+  tableRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 8,
+    paddingVertical: 4,
+    borderBottomWidth: 1,
+    borderBottomColor: COLORS.hairline,
+  } satisfies ViewStyle,
+  tableCellCapability: {
+    width: 150,
+  } satisfies ViewStyle,
+  tableCellState: {
+    width: 76,
+  } satisfies ViewStyle,
+  tableCellFlex: {
+    flex: 1,
+  } satisfies ViewStyle,
+  tableCellKind: {
+    width: 64,
+  } satisfies ViewStyle,
 };
 
 function envString(key: string): string {
@@ -528,12 +568,45 @@ export const ZERO_COST_GUARD_COPY =
   "Zero-cost mode only runs fixture-scripted agentic or pure_reasoning demos and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for one_shot or real agentic sessions.";
 
 export function destinationDisplay(value: string, editable: boolean): string {
-  if (!editable && value === "") return NOT_PROVIDED_DESTINATION;
+  if (!editable && value === "") return t("catalog.notProvided");
   return value;
 }
 
+function parseHttpUrl(url: string): URL | null {
+  try {
+    const parsed = new URL(url.trim());
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function isLoopbackUrl(url: string): boolean {
-  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(url.trim());
+  const parsed = parseHttpUrl(url);
+  return parsed !== null && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
+}
+
+export function validateDestination(
+  destination: DestinationView,
+  mode: ExecutionMode,
+  entry: string | null,
+): string | null {
+  const baseUrl = destination.baseUrl.trim();
+  const loopbackOnly = mode === "loopback" && (entry === null || !isFixtureEntry(entry));
+  if (baseUrl === "") return loopbackOnly ? t("catalog.invalidLoopback") : null;
+  const parsed = parseHttpUrl(baseUrl);
+  if (parsed === null) return t("catalog.invalidUrl");
+  if (
+    loopbackOnly &&
+    parsed.hostname !== "127.0.0.1" &&
+    parsed.hostname !== "localhost"
+  ) {
+    return t("catalog.invalidLoopback");
+  }
+  return null;
 }
 
 export function zeroCostBlock(
@@ -543,12 +616,13 @@ export function zeroCostBlock(
   consent: DestinationView,
 ): string | null {
   if (mode !== "loopback") return null;
-  if (entry === null) return ZERO_COST_GUARD_COPY;
-  if (isFixtureEntry(entry)) return profile === "one_shot" ? ZERO_COST_GUARD_COPY : null;
+  const copy = t("policy.zeroCostGuard");
+  if (entry === null) return copy;
+  if (isFixtureEntry(entry)) return profile === "one_shot" ? copy : null;
   if (entry === "omp" && profile === "pure_reasoning" && isLoopbackUrl(consent.baseUrl)) {
     return null;
   }
-  return ZERO_COST_GUARD_COPY;
+  return copy;
 }
 
 function catalogDestination(providerId: string, model: ModelView): DestinationView {
@@ -572,8 +646,22 @@ export function catalogDestinations(
   );
 }
 
+function readonlyReasonCopy(readonlyReason: string | null): string {
+  if (readonlyReason === null) return "";
+  switch (readonlyReason) {
+    case "fixture_managed_destination":
+      return t("readonly_reason.fixture_managed_destination");
+    case "runtime_managed_destination":
+      return t("readonly_reason.runtime_managed_destination");
+    case "driver_pinned_destination":
+      return t("readonly_reason.driver_pinned_destination");
+    default:
+      return readonlyReason;
+  }
+}
+
 export function catalogReadonlyCopy(readonlyReason: string | null): string {
-  return `Read-only: ${readonlyReason ?? ""}`;
+  return t("catalog.readonly", { reason: readonlyReasonCopy(readonlyReason) });
 }
 
 function isFixtureEntry(entry: string): boolean {
@@ -607,62 +695,91 @@ const ADAPTATION_ORDER: AdaptationStatus[] = [
   "probe_failed",
 ];
 
-const ADAPTATION_META: Record<AdaptationStatus, { label: string; tone: AdaptationTone }> = {
-  ready: { label: "Ready", tone: "good" },
-  unadapted: { label: "Unadapted", tone: "bad" },
-  probe_failed: { label: "Probe failed", tone: "bad" },
+const ADAPTATION_TONES: Record<AdaptationStatus, AdaptationTone> = {
+  ready: "good",
+  unadapted: "bad",
+  probe_failed: "bad",
 };
 
 function normalizeAdaptationStatus(status: string | null | undefined): AdaptationStatus | null {
   if (!status) return null;
-  return status in ADAPTATION_META ? (status as AdaptationStatus) : "unadapted";
+  return status in ADAPTATION_TONES ? (status as AdaptationStatus) : "unadapted";
+}
+
+function adaptationLabel(status: string | null | undefined): string {
+  const normalized = normalizeAdaptationStatus(status) ?? "unadapted";
+  switch (normalized) {
+    case "ready":
+      return t("legend.status.ready");
+    case "probe_failed":
+      return t("legend.status.probe_failed");
+    default:
+      return t("legend.status.unadapted");
+  }
 }
 
 export function adaptationCopy(status: string, reason: string): string {
   switch (normalizeAdaptationStatus(status)) {
     case "ready":
-      return "Fully adapted: every declared capability is available.";
+      return t("adaptation.reason.none");
     case "unadapted":
       return reason === "not_installed"
-        ? "Not installed on this host."
-        : "No headless driver is registered for this runtime in this build.";
+        ? t("adaptation.reason.not_installed")
+        : t("adaptation.reason.driver_not_registered");
     case "probe_failed":
       return reason === "untrusted_file"
-        ? "The runtime file failed trust checks."
-        : "Probe failed: capabilities are unconfirmed. Probe again.";
+        ? t("adaptation.reason.untrusted_file")
+        : t("adaptation.reason.discovery_probe_failed");
     default:
-      return "No headless driver is registered for this runtime in this build.";
+      return t("adaptation.reason.driver_not_registered");
   }
 }
 
+function legendRow(status: AdaptationStatus, reason: string) {
+  return {
+    reason,
+    get copy(): string {
+      return adaptationCopy(status, reason);
+    },
+  };
+}
+
 export const ADAPTATION_LEGEND_GROUPS: Record<AdaptationStatus, { reason: string; copy: string }[]> = {
-  ready: [{ reason: "none", copy: adaptationCopy("ready", "none") }],
+  ready: [legendRow("ready", "none")],
   unadapted: [
-    { reason: "not_installed", copy: adaptationCopy("unadapted", "not_installed") },
-    { reason: "driver_not_registered", copy: adaptationCopy("unadapted", "driver_not_registered") },
+    legendRow("unadapted", "not_installed"),
+    legendRow("unadapted", "driver_not_registered"),
   ],
   probe_failed: [
-    { reason: "untrusted_file", copy: adaptationCopy("probe_failed", "untrusted_file") },
-    { reason: "discovery_probe_failed", copy: adaptationCopy("probe_failed", "discovery_probe_failed") },
+    legendRow("probe_failed", "untrusted_file"),
+    legendRow("probe_failed", "discovery_probe_failed"),
   ],
 };
 
+const ADAPTATION_REASONS: Record<AdaptationStatus, string[]> = {
+  ready: ["none"],
+  unadapted: ["not_installed", "driver_not_registered"],
+  probe_failed: ["untrusted_file", "discovery_probe_failed"],
+};
+
 function executionModeCopy(mode: ExecutionMode): string {
-  return mode === "real"
-    ? "Real discovered runtimes only. PureReasoning needs consent; agentic uses the selected permission mode."
-    : "Zero-cost: built-in fixture-scripted plus local omp pure_reasoning with the 127.0.0.1 loopback SSE helper.";
+  return mode === "real" ? t("mode.realCopy") : t("mode.loopbackCopy");
 }
 
 function loopbackHelperCopy(): string {
-  return `Loopback helper defaults: ${envString("AGENTS_HUB_LOOPBACK_BASE_URL") || "http://127.0.0.1:43117/v1"} · model ${envString("AGENTS_HUB_LOOPBACK_MODEL") || "synthetic-model"} · start with: bun scripts/loopback-server.ts`;
+  const baseUrl = envString("AGENTS_HUB_LOOPBACK_BASE_URL") || "http://127.0.0.1:43117/v1";
+  const model = envString("AGENTS_HUB_LOOPBACK_MODEL") || "synthetic-model";
+  return t("mode.loopbackHelper", { baseUrl, model });
 }
 
-function CopyTooltip(props: { title: string; lines: string[] }) {
+function CopyTooltip(props: { title: string | (() => string); lines: string[] | (() => string[]) }) {
+  const readTitle = () => (typeof props.title === "function" ? props.title() : props.title);
+  const readLines = () => (typeof props.lines === "function" ? props.lines() : props.lines);
   return (
     <Tooltip placement="bottom" delay={150} style={styles.tooltip}>
       <View style={styles.tooltipContent}>
-        <Text style={styles.tooltipTitle}>{props.title}</Text>
-        <Each of={props.lines} key={(line) => line}>
+        <Text style={styles.tooltipTitle}>{readTitle()}</Text>
+        <Each of={readLines()} key="index">
           {(line) => <Text style={styles.tooltipText}>{line()}</Text>}
         </Each>
       </View>
@@ -670,7 +787,11 @@ function CopyTooltip(props: { title: string; lines: string[] }) {
   );
 }
 
-function HintBadge(props: { testID: string; title: string; lines: string[] }) {
+function HintBadge(props: {
+  testID: string;
+  title: string | (() => string);
+  lines: string[] | (() => string[]);
+}) {
   return (
     <View
       testID={props.testID}
@@ -700,31 +821,122 @@ export function adaptationFor(discovery: DiscoveryView | null, spelling: string)
   return discovery?.adaptations.find((item) => item.entry === entry) ?? null;
 }
 
+export type CanonicalRuntimeRow = {
+  entry: string;
+  handle: string;
+  aliases: string[];
+  adaptation: AdaptationView | null;
+};
+
 export type BucketRow = {
   spelling: string;
   entry: string;
+  aliases: string[];
   adaptation: AdaptationView | null;
 };
+
+function aliasesForEntry(discovery: DiscoveryView, entry: string): string[] {
+  const aliases: string[] = [];
+  for (const row of discovery.spellings ?? []) {
+    if (row.entry !== entry || row.spelling === entry || aliases.includes(row.spelling)) continue;
+    aliases.push(row.spelling);
+  }
+  return aliases;
+}
+
+export function canonicalRuntimeRows(discovery: DiscoveryView | null): CanonicalRuntimeRow[] {
+  if (!discovery) return [];
+  const seen = new Set<string>();
+  const rows: CanonicalRuntimeRow[] = [];
+  for (const runtime of discovery.runtimes) {
+    if (seen.has(runtime.entry)) continue;
+    seen.add(runtime.entry);
+    rows.push({
+      entry: runtime.entry,
+      handle: runtime.handle,
+      aliases: aliasesForEntry(discovery, runtime.entry),
+      adaptation: discovery.adaptations.find((item) => item.entry === runtime.entry) ?? null,
+    });
+  }
+  return rows;
+}
+
+function bucketAdaptation(
+  bucket: "notInstalled" | "untrusted" | "probeFailed",
+  entry: string,
+  adaptation: AdaptationView | null,
+): AdaptationView | null {
+  if (adaptation && adaptation.status !== "ready") return adaptation;
+  if (bucket === "notInstalled") {
+    return {
+      entry,
+      status: "unadapted",
+      reason: adaptation?.reason && adaptation.reason !== "none" ? adaptation.reason : "not_installed",
+    };
+  }
+  const fallback = bucket === "untrusted" ? "untrusted_file" : "discovery_probe_failed";
+  const reason = adaptation?.reason && adaptation.reason !== "none" ? adaptation.reason : fallback;
+  return { entry, status: "probe_failed", reason };
+}
+
+export function canonicalBucketRows(
+  discovery: DiscoveryView | null,
+  bucket: "notInstalled" | "untrusted" | "probeFailed",
+): BucketRow[] {
+  if (!discovery) return [];
+  const verified = new Set(discovery.runtimes.map((runtime) => runtime.entry));
+  const seen = new Set<string>();
+  const rows: BucketRow[] = [];
+  for (const rawSpelling of discovery[bucket]) {
+    const entry = resolveSpelling(discovery, rawSpelling);
+    if (verified.has(entry) || seen.has(entry)) continue;
+    seen.add(entry);
+    rows.push({
+      spelling: entry,
+      entry,
+      aliases: aliasesForEntry(discovery, entry),
+      adaptation: bucketAdaptation(
+        bucket,
+        entry,
+        discovery.adaptations.find((item) => item.entry === entry) ?? null,
+      ),
+    });
+  }
+  return rows;
+}
 
 export function bucketRows(
   discovery: DiscoveryView | null,
   bucket: "notInstalled" | "untrusted" | "probeFailed",
 ): BucketRow[] {
-  if (!discovery) return [];
-  return discovery[bucket].map((spelling) => ({
-    spelling,
-    entry: resolveSpelling(discovery, spelling),
-    adaptation: adaptationFor(discovery, spelling),
-  }));
+  return canonicalBucketRows(discovery, bucket);
+}
+
+function selectionAdaptation(discovery: DiscoveryView | null, spelling: string): AdaptationView | null {
+  if (!discovery) return null;
+  const entry = resolveSpelling(discovery, spelling);
+  if (discovery.runtimes.some((runtime) => runtime.entry === entry)) {
+    return adaptationFor(discovery, spelling);
+  }
+  for (const bucket of ["notInstalled", "untrusted", "probeFailed"] as const) {
+    if (discovery[bucket].some((raw) => resolveSpelling(discovery, raw) === entry)) {
+      return bucketAdaptation(bucket, entry, adaptationFor(discovery, spelling));
+    }
+  }
+  return adaptationFor(discovery, spelling);
 }
 
 export function probeMode(
   status: string | null,
   hasHandle: boolean,
+  reason?: string | null,
 ): "probe" | "retry" | "disabled" {
   if (!adaptationControls(status).probe) return "disabled";
   if (hasHandle) return "probe";
-  return normalizeAdaptationStatus(status) === "probe_failed" ? "retry" : "disabled";
+  if (normalizeAdaptationStatus(status) === "probe_failed") {
+    return reason === "untrusted_file" ? "disabled" : "retry";
+  }
+  return "disabled";
 }
 
 function toRefusal(error: unknown): RefusalView {
@@ -750,7 +962,7 @@ function frameDetail(frame: FrameView): string {
 
 type PillSpec = { key: string; label: string; on: boolean; derived?: boolean };
 
-export function capabilityPills(capabilities: CapabilityView): PillSpec[] {
+export function capabilityPills(capabilities: CapabilityView, entry?: string | null): PillSpec[] {
   return [
     {
       key: "pureReasoning",
@@ -761,7 +973,7 @@ export function capabilityPills(capabilities: CapabilityView): PillSpec[] {
     {
       key: "agentic",
       label: "agentic",
-      on: capabilities.streaming && capabilities.cancel,
+      on: capabilities.streaming && capabilities.cancel && entry !== "omp",
       derived: true,
     },
     { key: "streaming", label: "streaming", on: capabilities.streaming },
@@ -774,76 +986,158 @@ export function capabilityPills(capabilities: CapabilityView): PillSpec[] {
   ];
 }
 
-function Pill(props: { spec: PillSpec }) {
+export type CapabilityTableRow = {
+  key: string;
+  label: string;
+  onText: string;
+  offText: string;
+  kind: "core" | "derived";
+};
+
+export function capabilityTableRows(): CapabilityTableRow[] {
+  return [
+    {
+      key: "pureReasoning",
+      label: t("capabilities.pureReasoning.label"),
+      onText: t("capabilities.pureReasoning.on"),
+      offText: t("capabilities.pureReasoning.off"),
+      kind: "derived",
+    },
+    {
+      key: "agentic",
+      label: t("capabilities.agentic.label"),
+      onText: t("capabilities.agentic.on"),
+      offText: t("capabilities.agentic.off"),
+      kind: "derived",
+    },
+    {
+      key: "streaming",
+      label: t("capabilities.streaming.label"),
+      onText: t("capabilities.streaming.on"),
+      offText: t("capabilities.streaming.off"),
+      kind: "core",
+    },
+    {
+      key: "cancel",
+      label: t("capabilities.cancel.label"),
+      onText: t("capabilities.cancel.on"),
+      offText: t("capabilities.cancel.off"),
+      kind: "core",
+    },
+    {
+      key: "zeroToolSeal",
+      label: t("capabilities.zeroToolSeal.label"),
+      onText: t("capabilities.zeroToolSeal.on"),
+      offText: t("capabilities.zeroToolSeal.off"),
+      kind: "core",
+    },
+    {
+      key: "destinationAttestation",
+      label: t("capabilities.destinationAttestation.label"),
+      onText: t("capabilities.destinationAttestation.on"),
+      offText: t("capabilities.destinationAttestation.off"),
+      kind: "core",
+    },
+    {
+      key: "permissionPolicy",
+      label: t("capabilities.permissionPolicy.label"),
+      onText: t("capabilities.permissionPolicy.on"),
+      offText: t("capabilities.permissionPolicy.off"),
+      kind: "core",
+    },
+    {
+      key: "mcpInjection",
+      label: t("capabilities.mcpInjection.label"),
+      onText: t("capabilities.mcpInjection.on"),
+      offText: t("capabilities.mcpInjection.off"),
+      kind: "core",
+    },
+    {
+      key: "resume",
+      label: t("capabilities.resume.label"),
+      onText: t("capabilities.resume.on"),
+      offText: t("capabilities.resume.off"),
+      kind: "core",
+    },
+  ];
+}
+
+function Pill(props: { spec: () => PillSpec }) {
   return (
     <View
-      testID={`cap-${props.spec.key}`}
-      style={[styles.pill, props.spec.on ? styles.pillOn : styles.pillOff]}
+      testID={`cap-${props.spec().key}`}
+      style={[styles.pill, props.spec().on ? styles.pillOn : styles.pillOff]}
     >
-      <Text style={props.spec.on ? styles.pillTextOn : styles.pillTextOff}>
-        {`${props.spec.label} ${props.spec.on ? "✓" : "✗"}`}
+      <Text style={props.spec().on ? styles.pillTextOn : styles.pillTextOff}>
+        {`${props.spec().label} ${props.spec().on ? "✓" : "✗"}`}
       </Text>
     </View>
   );
 }
 
-function Pills(props: { specs: PillSpec[] }) {
+function Pills(props: { capabilities: () => CapabilityView; entry: () => string | null }) {
   return (
     <View style={styles.wrapRow}>
-      <Each of={props.specs} key={(spec) => spec.key}>
-        {(spec) => <Pill spec={spec()} />}
+      <Each
+        of={capabilityPills(props.capabilities(), props.entry())}
+        key={(spec, index) => `${spec.key}-${String(index)}`}
+      >
+        {(spec) => <Pill spec={spec} />}
       </Each>
     </View>
   );
 }
 
-function AdaptationTag(props: { status: string; testID?: string }) {
-  const meta = ADAPTATION_META[normalizeAdaptationStatus(props.status) ?? "unadapted"];
-  const toneStyle = meta.tone === "good" ? styles.tagGood : styles.tagBad;
-  const textTone = meta.tone === "good" ? styles.tagTextGood : styles.tagTextBad;
+function AdaptationTag(props: { status: string | (() => string); testID?: string }) {
+  const readStatus = () => (typeof props.status === "function" ? props.status() : props.status);
+  const tone = () => ADAPTATION_TONES[normalizeAdaptationStatus(readStatus()) ?? "unadapted"];
   return (
-    <View style={[styles.tag, toneStyle]}>
-      <Text testID={props.testID} style={[styles.tagText, textTone]}>{meta.label}</Text>
+    <View style={[styles.tag, tone() === "good" ? styles.tagGood : styles.tagBad]}>
+      <Text testID={props.testID} style={[styles.tagText, tone() === "good" ? styles.tagTextGood : styles.tagTextBad]}>
+        {adaptationLabel(readStatus())}
+      </Text>
     </View>
+  );
+}
+
+function AdaptationLegendTooltip(props: { status: AdaptationStatus }) {
+  const reasons = ADAPTATION_REASONS[props.status];
+  return (
+    <Tooltip placement="bottom" delay={150} style={styles.tooltip}>
+      <View style={styles.tooltipContent}>
+        <Text style={styles.tooltipTitle}>{adaptationLabel(props.status)}</Text>
+        <Each of={reasons} key="index">
+          {(reason) => (
+            <Text style={styles.tooltipText}>
+              {reasons.length > 1
+                ? `${reason()}: ${adaptationCopy(props.status, reason())}`
+                : adaptationCopy(props.status, reason())}
+            </Text>
+          )}
+        </Each>
+      </View>
+    </Tooltip>
   );
 }
 
 function AdaptationLegend() {
   return (
     <View testID="adaptation-legend" style={styles.card}>
-      <Text style={styles.sectionTitle}>Adaptation status legend</Text>
+      <Text style={styles.sectionTitle}>{t("legend.title")}</Text>
       <View style={styles.legendRow}>
-        <Each of={ADAPTATION_ORDER} key={(status) => status}>
-          {(status) => {
-            const current = status();
-            const meta = ADAPTATION_META[current];
-            const rows = ADAPTATION_LEGEND_GROUPS[current];
-            return (
-              <View
-                testID={`legend-tooltip-${current}`}
-                style={styles.legendItem}
-                tooltip={
-                  <Tooltip placement="bottom" delay={150} style={styles.tooltip}>
-                    <View style={styles.tooltipContent}>
-                      <Text style={styles.tooltipTitle}>{meta.label}</Text>
-                      <Each of={rows} key={(row) => row.reason}>
-                        {(row) => (
-                          <Text style={styles.tooltipText}>
-                            {rows.length > 1 ? `${row().reason}: ${row().copy}` : row().copy}
-                          </Text>
-                        )}
-                      </Each>
-                    </View>
-                  </Tooltip>
-                }
-              >
-                <AdaptationTag status={current} testID={`legend-tag-${current}`} />
-                <View testID={`legend-hint-${current}`} style={styles.hintBadge}>
-                  <Text style={styles.hintText}>!</Text>
-                </View>
+        <Each of={ADAPTATION_ORDER} key={(status, index) => `${status}-${String(index)}`}>
+          {(status) => (
+            <View
+              testID={`legend-tooltip-${status()}`}
+              style={styles.legendItem}
+              tooltip={<AdaptationLegendTooltip status={status()} />}
+            >
+              <AdaptationTag status={status} testID={`legend-tag-${status()}`} />
+              <View testID={`legend-hint-${status()}`} style={styles.hintBadge}>
+                <Text style={styles.hintText}>!</Text>
               </View>
-            );
-          }}
+            </View>
+          )}
         </Each>
       </View>
     </View>
@@ -852,30 +1146,44 @@ function AdaptationLegend() {
 
 function AdaptationEntryRow(props: {
   bucket: BucketName;
-  row: BucketRow;
-  selected: boolean;
-  disabled: boolean;
+  row: () => BucketRow;
+  selected: boolean | (() => boolean);
+  disabled: boolean | (() => boolean);
   onPress: () => void;
 }) {
+  const readSelected = () => (typeof props.selected === "function" ? props.selected() : props.selected);
+  const readDisabled = () => (typeof props.disabled === "function" ? props.disabled() : props.disabled);
   return (
     <Button
-      testID={`bucket-row-${props.bucket}-${props.row.spelling}`}
+      testID={`bucket-row-${props.bucket}-${props.row().spelling}`}
       onPress={props.onPress}
-      disabled={props.disabled}
-      selected={props.selected}
-      style={[styles.runtimeRow, props.selected && styles.runtimeRowSelected]}
+      disabled={readDisabled()}
+      selected={readSelected()}
+      style={[styles.runtimeRow, readSelected() && styles.runtimeRowSelected]}
       disabledStyle={styles.disabledStyle}
     >
-      <Text style={styles.body}>{props.row.spelling}</Text>
-      <If when={props.row.adaptation}>
+      <View style={styles.field}>
+        <Text style={styles.body}>{props.row().entry}</Text>
+        <If when={props.row().aliases.length > 0 ? props.row().aliases : null}>
+          {(aliases) => (
+            <Text
+              testID={`bucket-aliases-${props.bucket}-${props.row().entry}`}
+              style={styles.muted}
+            >
+              {t("discovery.aliases", { aliases: aliases().join(", ") })}
+            </Text>
+          )}
+        </If>
+      </View>
+      <If when={props.row().adaptation}>
         {(adaptation) => (
           <View
-            testID={`adaptation-tooltip-${props.row.spelling}`}
+            testID={`adaptation-tooltip-${props.row().spelling}`}
             style={styles.legendItem}
             tooltip={
               <Tooltip placement="bottom" delay={150} style={styles.tooltip}>
                 <View style={styles.tooltipContent}>
-                  <Text style={styles.tooltipTitle}>{props.row.spelling}</Text>
+                  <Text style={styles.tooltipTitle}>{props.row().spelling}</Text>
                   <Text style={styles.tooltipText}>
                     {adaptationCopy(adaptation().status, adaptation().reason)}
                   </Text>
@@ -884,10 +1192,10 @@ function AdaptationEntryRow(props: {
             }
           >
             <AdaptationTag
-              status={adaptation().status}
-              testID={`adaptation-${props.row.spelling}`}
+              status={() => adaptation().status}
+              testID={`adaptation-${props.row().spelling}`}
             />
-            <View testID={`adaptation-hint-${props.row.spelling}`} style={styles.hintBadge}>
+            <View testID={`adaptation-hint-${props.row().spelling}`} style={styles.hintBadge}>
               <Text style={styles.hintText}>!</Text>
             </View>
           </View>
@@ -897,25 +1205,87 @@ function AdaptationEntryRow(props: {
   );
 }
 
-function RefusalCard(props: { title: string; refusal: RefusalView; testID: string }) {
+function refusalCopy(code: RefusalCode): string {
+  switch (code) {
+    case "NOT_INSTALLED":
+      return t("refusal.NOT_INSTALLED");
+    case "PROBE_FAILED":
+      return t("refusal.PROBE_FAILED");
+    case "UNTRUSTED_FILE":
+      return t("refusal.UNTRUSTED_FILE");
+    case "UNKNOWN_RUNTIME":
+      return t("refusal.UNKNOWN_RUNTIME");
+    case "UNSUPPORTED":
+      return t("refusal.UNSUPPORTED");
+    case "CAPABILITY_UNPROVEN":
+      return t("refusal.CAPABILITY_UNPROVEN");
+    case "CONSENT_MISSING":
+      return t("refusal.CONSENT_MISSING");
+    case "PRELUDE_STATE_MISSING":
+      return t("refusal.PRELUDE_STATE_MISSING");
+    case "SEAL_SYSTEM_PROMPT_NOT_EMPTY":
+      return t("refusal.SEAL_SYSTEM_PROMPT_NOT_EMPTY");
+    case "SEAL_TOOLS_NOT_EMPTY":
+      return t("refusal.SEAL_TOOLS_NOT_EMPTY");
+    case "SEAL_HISTORY_NOT_EMPTY":
+      return t("refusal.SEAL_HISTORY_NOT_EMPTY");
+    case "PRELUDE_MODEL_UNREADABLE":
+      return t("refusal.PRELUDE_MODEL_UNREADABLE");
+    case "PRELUDE_MODEL_LIST_NOT_PINNED":
+      return t("refusal.PRELUDE_MODEL_LIST_NOT_PINNED");
+    case "DESTINATION_CHANGED":
+      return t("refusal.DESTINATION_CHANGED");
+    case "UPSTREAM_CHANGED":
+      return t("refusal.UPSTREAM_CHANGED");
+    case "SPAWN_FAILED":
+      return t("refusal.SPAWN_FAILED");
+    case "PROTOCOL_ERROR":
+      return t("refusal.PROTOCOL_ERROR");
+    case "TIMEOUT":
+      return t("refusal.TIMEOUT");
+    case "CANCELLED":
+      return t("refusal.CANCELLED");
+    case "DESCENDANTS_ALIVE":
+      return t("refusal.DESCENDANTS_ALIVE");
+    case "RECLAIM_UNVERIFIED":
+      return t("refusal.RECLAIM_UNVERIFIED");
+    case "INVALID_INPUT":
+      return t("refusal.INVALID_INPUT");
+    case "HANDLE_CLOSED":
+      return t("refusal.HANDLE_CLOSED");
+    case "INTERNAL":
+      return t("refusal.INTERNAL");
+  }
+}
+
+function RefusalCard(props: { title: string | (() => string); refusal: RefusalView; testID: string }) {
+  const readTitle = () => (typeof props.title === "function" ? props.title() : props.title);
   return (
     <View testID={props.testID} style={styles.refusalCard}>
-      <Text style={styles.refusalTitle}>{props.title}</Text>
+      <Text style={styles.refusalTitle}>{readTitle()}</Text>
       <Text testID={`${props.testID}-code`} style={styles.refusalCode}>
         {props.refusal.code}
+      </Text>
+      <Text testID={`${props.testID}-human`} style={styles.refusalMessage}>
+        {refusalCopy(props.refusal.code)}
       </Text>
       <Text style={styles.refusalMessage}>{props.refusal.message}</Text>
     </View>
   );
 }
 
-function Bucket(props: { name: BucketName; count: number; children?: JSX.Element }) {
+function Bucket(props: {
+  name: BucketName;
+  count: number | (() => number);
+  children?: JSX.Element;
+}) {
+  const readCount = () => (typeof props.count === "function" ? props.count() : props.count);
   return (
     <View testID={`bucket-${props.name}`} style={styles.sidebarCard}>
       <View style={styles.row}>
         <Text style={styles.label}>{props.name}</Text>
         <View style={styles.spacer} />
-        <Text style={styles.muted}>{String(props.count)}</Text>
+        <Text style={styles.muted}>{String(readCount())}</Text>
       </View>
       {props.children}
     </View>
@@ -923,28 +1293,34 @@ function Bucket(props: { name: BucketName; count: number; children?: JSX.Element
 }
 
 function EmptyBucket() {
-  return <Text style={styles.muted}>none</Text>;
+  return <Text style={styles.muted}>{t("discovery.empty")}</Text>;
 }
 
 function ToggleButton(props: {
   testID: string;
-  label: string;
-  selected: boolean;
-  disabled?: boolean;
+  label: string | (() => string);
+  selected: boolean | (() => boolean);
+  disabled?: boolean | (() => boolean);
   tooltip?: JSX.Element;
   onPress: () => void;
 }) {
+  const readLabel = () => (typeof props.label === "function" ? props.label() : props.label);
+  const readSelected = () => (typeof props.selected === "function" ? props.selected() : props.selected);
+  const readDisabled = () => (typeof props.disabled === "function" ? props.disabled() : props.disabled);
   return (
     <Button
       testID={props.testID}
       onPress={props.onPress}
-      disabled={props.disabled}
-      selected={props.selected}
+      disabled={readDisabled()}
+      selected={readSelected()}
       tooltip={props.tooltip}
-      style={[styles.button, props.selected && styles.buttonSelected]}
+      style={[styles.button, readSelected() && styles.buttonSelected]}
+      selectedStyle={styles.buttonSelected}
       disabledStyle={styles.disabledStyle}
     >
-      <Text style={[styles.buttonText, props.selected && styles.buttonTextSelected]}>{props.label}</Text>
+      <Text style={[styles.buttonText, readSelected() && styles.buttonTextSelected]}>
+        {readLabel()}
+      </Text>
     </Button>
   );
 }
@@ -980,10 +1356,20 @@ function ProbeResult(props: { probe: ProbeView }) {
   return (
     <View testID="probe-result" style={styles.infoBox}>
       <Text style={styles.sectionTitle}>ProbeView</Text>
-      <Text style={styles.body}>{`runtime: ${props.probe.runtime.entry} · ${handlePrefix(props.probe.runtime.handle)}`}</Text>
-      <Text style={styles.body}>{`driver: ${props.probe.driver}`}</Text>
-      <Text style={styles.body}>{`handshake: ${props.probe.handshakeMs.toFixed(1)} ms`}</Text>
-      <Pills specs={capabilityPills(props.probe.negotiated)} />
+      <Text style={styles.body}>
+        {t("inspector.probeRuntime", {
+          entry: props.probe.runtime.entry,
+          handle: handlePrefix(props.probe.runtime.handle),
+        })}
+      </Text>
+      <Text style={styles.body}>{t("inspector.probeDriver", { driver: props.probe.driver })}</Text>
+      <Text style={styles.body}>
+        {t("inspector.probeHandshake", { ms: props.probe.handshakeMs.toFixed(1) })}
+      </Text>
+      <Pills
+        capabilities={() => props.probe.negotiated}
+        entry={() => props.probe.runtime.entry}
+      />
     </View>
   );
 }
@@ -1050,10 +1436,15 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
   const setClosing = closing.set;
 
   let hub: AgentsHub | null = null;
+  let hubOpening: Promise<AgentsHub> | null = null;
   let session: Session | null = null;
   let disposed = false;
   let catalogToken = 0;
   let probeToken = 0;
+  let discoverToken = 0;
+  let openToken = 0;
+  let turnToken = 0;
+  let closeToken = 0;
 
   function effectiveConsent(): DestinationView {
     return override() ?? consent();
@@ -1061,6 +1452,11 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
 
   function inputsEditable(): boolean {
     return catalog()?.customizable === true && customize();
+  }
+
+  function customizeError(): string | null {
+    if (override() === null) return null;
+    return validateDestination(effectiveConsent(), mode(), selected()?.entry ?? null);
   }
 
   function selected(): Selection | null {
@@ -1088,20 +1484,38 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     setCapabilities(null);
     setCapabilityError(null);
     setConsent(nextMode === "loopback" ? loopbackDefaults() : realDefaults());
+    setFrames([]);
+    setOutcome(null);
+    setReclaim(null);
+    setOpenRefusal(null);
+    setTurnRefusal(null);
+    setCloseRefusal(null);
   }
 
   function selectInspection(spelling: string) {
-    if (sessionOpen() || opening()) return;
+    if (sessionOpen() || opening() || closing()) return;
     const current = discovery();
     const entry = resolveSpelling(current, spelling);
     resetTarget(mode());
     setSelection({ entry, spelling, handle: null });
-    if (mode() === "loopback" && entry === "fixture-scripted") setConsent(fixtureConsent());
+    if (mode() === "loopback") {
+      const controls = adaptationControls(selectionAdaptation(current, spelling)?.status ?? null);
+      if (controls.session && entry === "fixture-scripted") setConsent(fixtureConsent());
+      else if (!controls.session) setConsent(realDefaults());
+    }
     policyChoice.set("none");
   }
 
   function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
+    if (sessionOpen() || opening() || closing()) return;
     resetTarget(nextMode);
+    if (nextMode === "loopback") {
+      if (runtime?.entry === "omp") {
+        profile.set("pure_reasoning");
+      } else if (profile() === "one_shot") {
+        profile.set("agentic");
+      }
+    }
     if (!runtime) {
       setSelection(null);
       policyChoice.set("none");
@@ -1109,7 +1523,6 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     }
     setSelection({ entry: runtime.entry, spelling: runtime.entry, handle: runtime.handle });
     if (nextMode === "loopback" && runtime.entry === "omp") {
-      profile.set("pure_reasoning");
       setConsent(loopbackDefaults());
     } else if (nextMode === "loopback" && runtime.entry === "fixture-scripted") {
       setConsent(fixtureConsent());
@@ -1135,6 +1548,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
 
   async function loadCatalog(runtime: RuntimeView, nextMode: ExecutionMode, refresh = false) {
     if (!hub) return;
+    if (sessionOpen() || opening() || closing()) return;
     const adaptation = adaptationFor(discovery(), runtime.entry);
     if (!adaptationControls(adaptation?.status ?? null).session) return;
     const token = ++catalogToken;
@@ -1143,9 +1557,17 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     setCatalog(null);
     if (refresh) setCustomize(false);
     setOverride(null);
+    const stillCurrent = () =>
+      !disposed &&
+      token === catalogToken &&
+      !sessionOpen() &&
+      !opening() &&
+      !closing() &&
+      selectedRuntime()?.handle === runtime.handle &&
+      selectedRuntime()?.entry === runtime.entry;
     try {
       const result = await hub.listModels(runtime);
-      if (disposed || token !== catalogToken) return;
+      if (!stillCurrent()) return;
       setCatalog(result);
       setCustomize(false);
       setOverride(null);
@@ -1155,7 +1577,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
         setConsent(catalogDestinations(result)[0]?.destination ?? realDefaults());
       }
     } catch (error) {
-      if (disposed || token !== catalogToken) return;
+      if (!stillCurrent()) return;
       setCatalog(null);
       setCatalogRefusal(toRefusal(error));
       setCustomize(false);
@@ -1174,19 +1596,19 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
 
   async function refreshCatalog() {
     const runtime = selectedRuntime();
-    if (!hub || !runtime || catalogLoading() || sessionOpen() || opening()) return;
+    if (!hub || !runtime || catalogLoading() || sessionOpen() || opening() || closing()) return;
     await loadCatalog(runtime, mode(), true);
   }
 
   function selectCatalogDestination(destination: DestinationView) {
-    if (sessionOpen() || opening()) return;
+    if (sessionOpen() || opening() || closing()) return;
     setConsent(destination);
     setOverride(null);
     setCustomize(false);
   }
 
   function toggleCustomize() {
-    if (catalog()?.customizable !== true || sessionOpen() || opening()) return;
+    if (catalog()?.customizable !== true || sessionOpen() || opening() || closing()) return;
     setCustomize(!customize());
     setOverride(null);
   }
@@ -1197,7 +1619,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
   }
 
   function chooseMode(next: ExecutionMode) {
-    if (sessionOpen() || opening()) return;
+    if (sessionOpen() || opening() || closing()) return;
     mode.set(next);
     const list = allowedRuntimes(next, discovery());
     const current = selectedRuntime();
@@ -1210,32 +1632,60 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
 
   async function discover() {
     if (disposed) return;
+    const token = ++discoverToken;
     if (!hub) {
-      try {
-        hub = await (openHub ?? (() => AgentsHub.open()))();
-      } catch (error) {
-        setDiscoveryError(toRefusal(error));
-        return;
+      if (hubOpening) {
+        try {
+          await hubOpening;
+        } catch (error) {
+          if (!disposed && token === discoverToken) setDiscoveryError(toRefusal(error));
+          return;
+        }
+        if (disposed || token !== discoverToken) return;
+      } else {
+        const pending = (openHub ?? (() => AgentsHub.open()))();
+        hubOpening = pending;
+        try {
+          const opened = await pending;
+          hubOpening = null;
+          if (disposed) {
+            await opened.close().catch(() => undefined);
+            return;
+          }
+          if (!hub) hub = opened;
+          else if (opened !== hub) await opened.close().catch(() => undefined);
+        } catch (error) {
+          hubOpening = null;
+          if (!disposed && token === discoverToken) setDiscoveryError(toRefusal(error));
+          return;
+        }
+        if (token !== discoverToken) return;
       }
+      if (!hub) return;
     }
     setDiscovering(true);
     setDiscoveryError(null);
     try {
-      const result = await hub.discover();
-      if (disposed) return;
+      const activeHub = hub;
+      if (!activeHub) return;
+      const result = await activeHub.discover();
+      if (disposed || token !== discoverToken) return;
       setDiscovery(result);
+      if (sessionOpen() || opening()) return;
       const list = allowedRuntimes(mode(), result);
       const currentSelection = selection();
       if (currentSelection && !currentSelection.handle) {
         const spelling = currentSelection.spelling;
+        const mapped = resolveSpelling(result, spelling);
         const stillInBucket = (
           ["notInstalled", "untrusted", "probeFailed"] as const
-        ).some((bucket) => result[bucket].includes(spelling));
+        ).some((bucket) =>
+          canonicalBucketRows(result, bucket).some((row) => row.entry === mapped),
+        );
         if (stillInBucket) {
           selectInspection(spelling);
           return;
         }
-        const mapped = resolveSpelling(result, spelling);
         const promoted = list.find((runtime) => runtime.entry === mapped) ?? list[0] ?? null;
         selectRuntime(promoted, mode());
         return;
@@ -1245,9 +1695,9 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
         list.find((runtime) => runtime.handle === currentHandle) ?? list[0] ?? null;
       selectRuntime(nextRuntime, mode());
     } catch (error) {
-      if (!disposed) setDiscoveryError(toRefusal(error));
+      if (!disposed && token === discoverToken) setDiscoveryError(toRefusal(error));
     } finally {
-      if (!disposed) setDiscovering(false);
+      if (!disposed && token === discoverToken) setDiscovering(false);
     }
   }
 
@@ -1255,8 +1705,11 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     if (probing() || discovering()) return;
     const active = selection();
     const runtime = selectedRuntime();
+    const activeAdaptation = active ? selectionAdaptation(discovery(), active.spelling) : null;
     const modeForInspection =
-      active && !runtime ? probeMode(adaptationFor(discovery(), active.spelling)?.status ?? null, false) : "disabled";
+      active && !runtime
+        ? probeMode(activeAdaptation?.status ?? null, false, activeAdaptation?.reason ?? null)
+        : "disabled";
     if (!runtime) {
       if (modeForInspection === "retry") await discover();
       return;
@@ -1284,8 +1737,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
 
   async function openSession() {
     const runtime = selectedRuntime();
-    if (!hub || !runtime || sessionOpen() || opening()) return;
+    if (!hub || !runtime || sessionOpen() || opening() || closing()) return;
     if (!adaptationControls(adaptationFor(discovery(), runtime.entry)?.status ?? null).session) {
+      return;
+    }
+    const invalid = customizeError();
+    if (invalid) {
+      setOpenRefusal({ code: "INVALID_INPUT", message: invalid });
       return;
     }
     const blocked = zeroCostBlock(mode(), runtime.entry, profile(), effectiveConsent());
@@ -1293,6 +1751,12 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
       setOpenRefusal({ code: "UNSUPPORTED", message: blocked });
       return;
     }
+    const destinationInvalid = validateDestination(effectiveConsent(), mode(), runtime.entry);
+    if (destinationInvalid) {
+      setOpenRefusal({ code: "INVALID_INPUT", message: destinationInvalid });
+      return;
+    }
+    const token = ++openToken;
     setOpening(true);
     setOpenRefusal(null);
     setTurnRefusal(null);
@@ -1314,7 +1778,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     }
     try {
       const opened = await hub.openSession(runtime, contract);
-      if (disposed) {
+      if (disposed || token !== openToken) {
         await opened.close().catch(() => undefined);
         return;
       }
@@ -1327,14 +1791,19 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
       });
       setSessionOpen(true);
     } catch (error) {
-      if (!disposed) setOpenRefusal(toRefusal(error));
+      if (!disposed && token === openToken) setOpenRefusal(toRefusal(error));
     } finally {
-      if (!disposed) setOpening(false);
+      if (!disposed && token === openToken) setOpening(false);
     }
   }
 
   async function sendPrompt() {
-    if (!hub || !session || sending()) return;
+    if (!hub || !session || sending() || closing() || opening()) return;
+    const invalid = customizeError();
+    if (invalid) {
+      setTurnRefusal({ code: "INVALID_INPUT", message: invalid });
+      return;
+    }
     const info = sessionInfo();
     const requestedProfile = info?.profile ?? profile();
     const blocked = zeroCostBlock(
@@ -1347,6 +1816,15 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
       setTurnRefusal({ code: "UNSUPPORTED", message: blocked });
       return;
     }
+    const destinationInvalid = validateDestination(
+      effectiveConsent(),
+      mode(),
+      info?.entry ?? selected()?.entry ?? null,
+    );
+    if (destinationInvalid) {
+      setTurnRefusal({ code: "INVALID_INPUT", message: destinationInvalid });
+      return;
+    }
     const request: TurnRequestView = { profile: requestedProfile, prompt: prompt() };
     if (requestedProfile === "pure_reasoning") {
       request.consent = effectiveConsent();
@@ -1355,6 +1833,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
       request.outputSchema = { type: "object" };
       request.deadlineMs = ONE_SHOT_DEADLINE_MS;
     }
+    const token = ++turnToken;
     setSending(true);
     setCancelling(false);
     setTurnRefusal(null);
@@ -1364,46 +1843,65 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     const activeSession = session;
     try {
       const result = await activeSession.turn(request, (frame) => {
-        activeHub.ack(frame.seq);
-        if (!disposed) frames.update((previous) => [...previous, frame]);
+        if (disposed) return;
+        try {
+          activeHub.ack(frame.seq);
+        } catch {
+          // Ack errors must not abort a turn that is already streaming.
+        }
+        if (!disposed) {
+          frames.update((previous) => {
+            const next = previous.length >= MAX_FRAMES ? previous.slice(1) : previous.slice();
+            next.push(frame);
+            return next;
+          });
+        }
       });
-      if (!disposed) setOutcome(result);
+      if (!disposed && token === turnToken && session === activeSession) setOutcome(result);
     } catch (error) {
-      if (!disposed) setTurnRefusal(toRefusal(error));
+      if (!disposed && token === turnToken && session === activeSession) {
+        setTurnRefusal(toRefusal(error));
+      }
     } finally {
-      if (!disposed) setSending(false);
+      if (!disposed && token === turnToken && session === activeSession) setSending(false);
     }
   }
 
   async function cancelTurn() {
     if (!session || !sending() || cancelling()) return;
+    const activeSession = session;
+    const token = turnToken;
     setCancelling(true);
     try {
-      await session.cancel();
+      await activeSession.cancel();
     } catch (error) {
-      if (!disposed) setTurnRefusal(toRefusal(error));
+      if (!disposed && token === turnToken && session === activeSession) {
+        setTurnRefusal(toRefusal(error));
+      }
     } finally {
-      if (!disposed) setCancelling(false);
+      if (!disposed && token === turnToken && session === activeSession) setCancelling(false);
     }
   }
 
   async function closeSession() {
     if (!session || closing() || sending()) return;
+    const activeSession = session;
+    const token = ++closeToken;
+    turnToken += 1;
     setClosing(true);
     setCloseRefusal(null);
     setReclaim(null);
     try {
-      const proof = await session.close();
-      session = null;
-      if (!disposed) {
-        setReclaim(proof);
-        setSessionOpen(false);
-        setSessionInfo(null);
-      }
+      const proof = await activeSession.close();
+      if (disposed || token !== closeToken) return;
+      if (session === activeSession) session = null;
+      setReclaim(proof);
+      setSessionOpen(false);
+      setSessionInfo(null);
     } catch (error) {
-      if (!disposed) setCloseRefusal(toRefusal(error));
+      if (!disposed && token === closeToken) setCloseRefusal(toRefusal(error));
     } finally {
-      if (!disposed) setClosing(false);
+      if (!disposed && token === closeToken) setClosing(false);
     }
   }
 
@@ -1413,6 +1911,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
 
   function dispose() {
     disposed = true;
+    hubOpening = null;
+    discoverToken += 1;
+    catalogToken += 1;
+    probeToken += 1;
+    openToken += 1;
+    turnToken += 1;
+    closeToken += 1;
     const activeSession = session;
     const activeHub = hub;
     session = null;
@@ -1455,6 +1960,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     prompt,
     effectiveConsent,
     inputsEditable,
+    customizeError,
     selected,
     selectedRuntime,
     selectRuntime,
@@ -1475,28 +1981,267 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
   };
 }
 
-export function App() {
-  const store = createStore();
+function filteredCatalogProviders(catalog: ModelCatalogView, query: string): ProviderView[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return catalog.providers;
+  const result: ProviderView[] = [];
+  for (const provider of catalog.providers) {
+    const providerMatch = provider.id.toLowerCase().includes(needle);
+    const models = providerMatch
+      ? provider.models
+      : provider.models.filter((model) => model.modelId.toLowerCase().includes(needle));
+    if (providerMatch || models.length > 0) {
+      result.push({ id: provider.id, models });
+    }
+  }
+  return result;
+}
+
+function CatalogModelRow(props: {
+  providerId: string;
+  model: () => ModelView;
+  effectiveConsent: () => DestinationView;
+  selectDestination: (destination: DestinationView) => void;
+  loopbackLocalOnly: () => boolean;
+  disabled: () => boolean;
+}) {
+  const destination = () => catalogDestination(props.providerId, props.model());
+  const selectedModel = () => {
+    const effective = props.effectiveConsent();
+    const d = destination();
+    return (
+      effective.provider === d.provider &&
+      effective.modelId === d.modelId &&
+      effective.api === d.api &&
+      effective.baseUrl === d.baseUrl
+    );
+  };
+  const detail = () => {
+    const entry = props.model();
+    return `${entry.modelId}${entry.api ? ` · ${entry.api}` : ""}${entry.baseUrl ? ` · ${entry.baseUrl}` : ""}`;
+  };
+  return (
+    <View style={styles.row}>
+      <ToggleButton
+        testID={`catalog-model-${props.providerId}-${props.model().modelId}`}
+        label={detail}
+        selected={selectedModel}
+        disabled={() =>
+          props.disabled() ||
+          (props.loopbackLocalOnly() && !isLoopbackUrl(props.model().baseUrl ?? ""))
+        }
+        onPress={() => props.selectDestination(destination())}
+      />
+      <If when={selectedModel()}>
+        {() => (
+          <Text
+            testID={`catalog-model-selected-${props.providerId}-${props.model().modelId}`}
+            style={styles.selectedMark}
+          >
+            ✓
+          </Text>
+        )}
+      </If>
+    </View>
+  );
+}
+
+function CatalogProviderGroup(props: {
+  provider: () => ProviderView;
+  open: () => boolean;
+  onToggleOpen: () => void;
+  effectiveConsent: () => DestinationView;
+  selectDestination: (destination: DestinationView) => void;
+  loopbackLocalOnly: () => boolean;
+  disabled: () => boolean;
+}) {
+  return (
+    <Collapsible
+      open={props.open()}
+      content={
+        <View
+          testID={`catalog-provider-models-${props.provider().id}`}
+          style={styles.entryRow}
+        >
+          <Each
+            of={props.provider().models}
+            key={(model, index) => `${model.modelId}-${String(index)}`}
+          >
+            {(model) => (
+              <CatalogModelRow
+                providerId={props.provider().id}
+                model={model}
+                effectiveConsent={props.effectiveConsent}
+                selectDestination={props.selectDestination}
+                loopbackLocalOnly={props.loopbackLocalOnly}
+                disabled={props.disabled}
+              />
+            )}
+          </Each>
+        </View>
+      }
+    >
+      <Button
+        testID={`catalog-provider-toggle-${props.provider().id}`}
+        onPress={props.onToggleOpen}
+        accessibilityState={{ expanded: props.open() }}
+        style={styles.button}
+        disabledStyle={styles.disabledStyle}
+      >
+        <View style={styles.row}>
+          <Text style={styles.muted}>{props.open() ? "▾" : "▸"}</Text>
+          <Text style={styles.buttonText}>
+            {t("catalog.providerGroup", { provider: props.provider().id })}
+          </Text>
+        </View>
+      </Button>
+    </Collapsible>
+  );
+}
+
+function CapabilityTable(props: {
+  capabilities: () => CapabilityView | null;
+  entry: () => string | null;
+}) {
+  return (
+    <View testID="capability-table" style={styles.entryRow}>
+      <View style={styles.tableRow}>
+        <View style={styles.tableCellCapability}>
+          <Text style={styles.label}>{t("capabilities.columnCapability")}</Text>
+        </View>
+        <View style={styles.tableCellState}>
+          <Text style={styles.label}>{t("capabilities.columnState")}</Text>
+        </View>
+        <View style={styles.tableCellFlex}>
+          <Text style={styles.label}>{t("capabilities.columnOn")}</Text>
+        </View>
+        <View style={styles.tableCellFlex}>
+          <Text style={styles.label}>{t("capabilities.columnOff")}</Text>
+        </View>
+        <View style={styles.tableCellKind}>
+          <Text style={styles.label}>{t("capabilities.columnKind")}</Text>
+        </View>
+      </View>
+      <Each
+        of={capabilityTableRows()}
+        key={(row, index) => `${row.key}-${String(index)}`}
+      >
+        {(row) => {
+          const state = () => {
+            const caps = props.capabilities();
+            if (!caps) return "✗";
+            const pill = capabilityPills(caps, props.entry()).find((item) => item.key === row().key);
+            return pill?.on ? "✓" : "✗";
+          };
+          return (
+            <View testID={`capability-row-${row().key}`} style={styles.tableRow}>
+              <View style={styles.tableCellCapability}>
+                <Text style={styles.body}>{row().label}</Text>
+              </View>
+              <View style={styles.tableCellState}>
+                <Text testID={`capability-state-${row().key}`} style={styles.body}>
+                  {state()}
+                </Text>
+              </View>
+              <View style={styles.tableCellFlex}>
+                <Text style={styles.body}>{row().onText}</Text>
+              </View>
+              <View style={styles.tableCellFlex}>
+                <Text style={styles.body}>{row().offText}</Text>
+              </View>
+              <View style={styles.tableCellKind}>
+                <Text style={styles.muted}>
+                  {row().kind === "derived" ? t("capabilities.kindDerived") : t("capabilities.kindCore")}
+                </Text>
+              </View>
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
+}
+
+export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
+  const store = createStore(props.openHub);
   const selected = () => store.selected();
   const selectedRuntime = () => store.selectedRuntime();
   const currentMode = () => store.mode();
+  const language = signal<"en" | "zh-CN">("en");
+  const catalogQuery = signal("");
+  const providerOpen = signal<Record<string, boolean>>({});
+  const capabilitiesOpen = signal(false);
+  setLocale(language());
+
+  function selectLanguage(next: "en" | "zh-CN") {
+    language.set(next);
+    setLocale(next);
+  }
+
+  function toggleProvider(id: string, index: number) {
+    const key = `${id}-${String(index)}`;
+    providerOpen.update((previous) => ({ ...previous, [key]: !(previous[key] ?? true) }));
+  }
 
   function selectedAdaptationRow(): AdaptationView | null {
     const current = selected();
     if (!current) return null;
-    return adaptationFor(store.discovery(), current.spelling);
+    return selectionAdaptation(store.discovery(), current.spelling);
   }
 
   function selectedControls(): AdaptationControls {
     return adaptationControls(selectedAdaptationRow()?.status ?? null);
   }
 
+  function sessionTargetAvailable(): boolean {
+    return selectedRuntime() !== null && selectedControls().session;
+  }
+
   function inputsEditable(): boolean {
     return store.inputsEditable();
   }
 
+  function catalogUnsupported(): boolean {
+    return store.catalogRefusal()?.code === "UNSUPPORTED";
+  }
+
+  function catalogDisabled(): boolean {
+    return !sessionTargetAvailable() || catalogUnsupported();
+  }
+
+  function catalogStatusLabel(): string {
+    if (!sessionTargetAvailable()) return t("catalog.statusUnavailable");
+    if (catalogUnsupported()) return t("catalog.statusUnsupported");
+    return t("catalog.statusReady");
+  }
+
+  function consoleDisabled(): boolean {
+    return !sessionTargetAvailable();
+  }
+
+  function destinationInputsDisabled(): boolean {
+    return (
+      !inputsEditable() ||
+      catalogDisabled() ||
+      store.sessionOpen() ||
+      store.opening() ||
+      store.closing()
+    );
+  }
+
+  function policyDisabled(): boolean {
+    return (
+      consoleDisabled() ||
+      store.profile() !== "agentic" ||
+      store.sessionOpen() ||
+      store.opening() ||
+      store.closing()
+    );
+  }
+
   function probeState(): "probe" | "retry" | "disabled" {
-    return probeMode(selectedAdaptationRow()?.status ?? null, selectedRuntime() !== null);
+    const adaptation = selectedAdaptationRow();
+    return probeMode(adaptation?.status ?? null, selectedRuntime() !== null, adaptation?.reason ?? null);
   }
 
   function zeroCostProfileLocked(profile: Profile): boolean {
@@ -1513,15 +2258,41 @@ export function App() {
 
   function bucketRowSelected(spelling: string): boolean {
     const current = selected();
-    return current !== null && current.handle === null && current.spelling === spelling;
+    return current !== null && current.handle === null && (current.spelling === spelling || current.entry === spelling);
+  }
+
+  function discoverySummaryText(): string {
+    if (store.discovering()) return t("discovery.discovering");
+    const current = store.discovery();
+    if (!current) return t("discovery.waiting");
+    return t("discovery.status", {
+      verified: canonicalRuntimeRows(current).length,
+      notInstalled: canonicalBucketRows(current, "notInstalled").length,
+      untrusted: canonicalBucketRows(current, "untrusted").length,
+      probeFailed: canonicalBucketRows(current, "probeFailed").length,
+    });
+  }
+
+  function targetSource(): string {
+    if (store.customize() && store.override() !== null) return t("catalog.sourceCustomize");
+    if (currentMode() === "loopback") return t("catalog.sourceLoopback");
+    if (store.catalog() && store.catalog()?.customizable !== true) return t("catalog.sourceReadonly");
+    return t("catalog.sourceCatalog");
+  }
+
+  function targetSummaryText(): string {
+    const effective = store.effectiveConsent();
+    return t("catalog.targetSummary", {
+      provider: effective.provider || t("catalog.notProvided"),
+      modelId: effective.modelId || t("catalog.notProvided"),
+      source: targetSource(),
+    });
   }
 
   function policyNote(): string {
-    if (store.policyChoice() === "none") return "No permission mode is sent; the kernel uses DenyAll.";
-    if (store.policyChoice() === "allowAll") {
-      return "allowAll accepts every permission request the driver routes and requires the runtime's permissionPolicy capability.";
-    }
-    return "denyAll rejects every permission request the driver routes.";
+    if (store.policyChoice() === "none") return t("policy.noteNone");
+    if (store.policyChoice() === "allowAll") return t("policy.noteAllowAll");
+    return t("policy.noteDenyAll");
   }
 
   function policyTooltipLines(): string[] {
@@ -1530,15 +2301,15 @@ export function App() {
       policyNote(),
       adaptation
         ? adaptationCopy(adaptation.status, adaptation.reason)
-        : "Select a runtime to inspect adaptation status.",
+        : t("policy.selectRuntime"),
     ];
   }
 
   function allowAllTooltip(): JSX.Element {
     return (
       <CopyTooltip
-        title="allowAll unavailable"
-        lines={["allowAll requires a runtime whose driver routes permission decisions (permissionPolicy)."]}
+        title={() => t("policy.allowAllUnavailable")}
+        lines={() => [t("policy.allowAllRequires")]}
       />
     );
   }
@@ -1547,25 +2318,45 @@ export function App() {
     const adaptation = selectedAdaptationRow();
     return adaptation
       ? adaptationCopy(adaptation.status, adaptation.reason)
-      : "Select a runtime to inspect adaptation status.";
+      : t("policy.selectRuntime");
   }
 
   function probeTooltip(): JSX.Element | undefined {
     if (!selected()) {
-      return <CopyTooltip title="Probe unavailable" lines={["Select a runtime to inspect before probing."]} />;
+      return (
+        <CopyTooltip
+          title={() => t("inspector.probeUnavailable")}
+          lines={() => [t("inspector.probeSelectRuntime")]}
+        />
+      );
     }
     if (probeState() === "disabled") {
-      return <CopyTooltip title="Probe unavailable" lines={[selectedAdaptationText()]} />;
+      return (
+        <CopyTooltip
+          title={() => t("inspector.probeUnavailable")}
+          lines={() => [selectedAdaptationText()]}
+        />
+      );
     }
     return undefined;
   }
 
   function catalogRefreshTooltip(): JSX.Element | undefined {
     if (!selected()) {
-      return <CopyTooltip title="Refresh unavailable" lines={["Select a runtime to read its model catalog."]} />;
+      return (
+        <CopyTooltip
+          title={() => t("catalog.refreshUnavailable")}
+          lines={() => [t("catalog.selectRuntime")]}
+        />
+      );
     }
     if (!selectedControls().session || !selectedRuntime()) {
-      return <CopyTooltip title="Refresh unavailable" lines={[selectedAdaptationText()]} />;
+      return (
+        <CopyTooltip
+          title={() => t("catalog.refreshUnavailable")}
+          lines={() => [selectedAdaptationText()]}
+        />
+      );
     }
     return undefined;
   }
@@ -1576,22 +2367,37 @@ export function App() {
         ? zeroCostBlock(currentMode(), selected()?.entry ?? null, store.profile(), store.effectiveConsent())
         : null;
     if (selected() && zeroCost !== null) {
-      return <CopyTooltip title="Open Session unavailable" lines={[zeroCost]} />;
+      return (
+        <CopyTooltip
+          title={() => t("console.openSessionUnavailable")}
+          lines={() => [zeroCost]}
+        />
+      );
     }
     if (selected() && !selectedControls().session) {
-      return <CopyTooltip title="Open Session unavailable" lines={[selectedAdaptationText()]} />;
+      return (
+        <CopyTooltip
+          title={() => t("console.openSessionUnavailable")}
+          lines={() => [selectedAdaptationText()]}
+        />
+      );
     }
     if (!selectedRuntime()) {
-      return <CopyTooltip title="Open Session unavailable" lines={["Select a runtime before opening a session."]} />;
+      return (
+        <CopyTooltip
+          title={() => t("console.openSessionUnavailable")}
+          lines={() => [t("console.selectRuntimeOpen")]}
+        />
+      );
     }
     return undefined;
   }
 
   function sessionStatusText(): string {
-    if (store.closing()) return "Closing…";
-    if (store.sending()) return store.cancelling() ? "Cancelling…" : "Turn active…";
-    if (store.sessionOpen()) return "Session open";
-    return "No session";
+    if (store.closing()) return t("console.closing");
+    if (store.sending()) return store.cancelling() ? t("console.cancelling") : t("console.turnActive");
+    if (store.sessionOpen()) return t("console.sessionOpenStatus");
+    return t("console.noSession");
   }
 
   return (
@@ -1599,136 +2405,152 @@ export function App() {
       <View testID="discovery-panel" style={styles.sidebar}>
         <View style={styles.headerRow}>
           <View>
-            <Text style={styles.title}>Discovery</Text>
-            <Text style={styles.subtitle}>opaque runtime boundary · auto on launch</Text>
+            <Text style={styles.title}>{t("discovery.title")}</Text>
+            <Text style={styles.subtitle}>{t("discovery.subtitle")}</Text>
           </View>
           <Button
             testID="refresh-discovery"
             onPress={() => void store.discover()}
-            disabled={store.discovering() || store.sessionOpen() || store.opening()}
+            disabled={store.discovering() || store.sessionOpen() || store.opening() || store.closing()}
             style={styles.button}
             disabledStyle={styles.disabledStyle}
           >
-            <Text style={styles.buttonText}>{store.discovering() ? "Refreshing…" : "Refresh"}</Text>
+            <Text style={styles.buttonText}>
+              {store.discovering() ? t("app.refreshing") : t("app.refresh")}
+            </Text>
           </Button>
         </View>
         <Text testID="discovery-status" style={styles.muted}>
-          {store.discovering()
-            ? "Discovering runtimes…"
-            : store.discovery()
-              ? `Discovered ${String(store.discovery()!.runtimes.length)} verified · ${String(store.discovery()!.notInstalled.length)} not installed · ${String(store.discovery()!.untrusted.length)} untrusted · ${String(store.discovery()!.probeFailed.length)} probe failed`
-              : "Waiting for discovery"}
+          {discoverySummaryText()}
         </Text>
         <If when={store.discoveryError()}>
           {(error) => (
-            <RefusalCard title="Discovery error" refusal={error()} testID="discovery-error" />
+            <RefusalCard
+              title={() => t("discovery.errorTitle")}
+              refusal={error()}
+              testID="discovery-error"
+            />
           )}
         </If>
         <Scroll testID="discovery-scroll" style={styles.spacer} contentStyle={{ gap: 8 }}>
-          <Bucket name="runtimes" count={store.discovery()?.runtimes.length ?? 0}>
-            <If
-              when={(store.discovery()?.runtimes.length ?? 0) > 0}
-              else={<EmptyBucket />}
+          <Bucket name="runtimes" count={() => canonicalRuntimeRows(store.discovery()).length}>
+            <Each
+              of={canonicalRuntimeRows(store.discovery())}
+              key={(runtime, index) => `${runtime.entry}-${String(index)}`}
             >
-              <Each
-                of={store.discovery()?.runtimes ?? []}
-                key={(runtime) => runtime.handle}
-              >
-                {(runtime) => {
-                  const item = runtime();
-                  return (
-                    <Button
-                      testID={`runtime-${item.entry}`}
-                      onPress={() => store.selectRuntime(item, store.mode())}
-                      disabled={
-                        store.sessionOpen() ||
-                        store.opening() ||
-                        (store.mode() === "real" && isFixtureEntry(item.entry)) ||
-                        (store.mode() === "loopback" &&
-                          item.entry !== "fixture-scripted" &&
-                          item.entry !== "omp") ||
-                        item.entry === "fixture-latency-process"
-                      }
-                      style={[
-                        styles.runtimeRow,
-                        selected()?.handle === item.handle && styles.runtimeRowSelected,
-                      ]}
-                      disabledStyle={styles.disabledStyle}
-                    >
-                      <View style={styles.field}>
-                        <Text style={styles.body}>{item.entry}</Text>
-                        <Text style={styles.mono}>{handlePrefix(item.handle)}</Text>
-                      </View>
-                      <AdaptationTag
-                        status={adaptationFor(store.discovery(), item.entry)?.status ?? ""}
-                        testID={`adaptation-${item.entry}`}
-                      />
-                      <View style={styles.badge}>
-                        <Text style={styles.badgeText}>
-                          {isFixtureEntry(item.entry) ? "fixture" : "real"}
+              {(runtime) => (
+                <Button
+                  testID={`runtime-${runtime().entry}`}
+                  onPress={() =>
+                    store.selectRuntime(
+                      { handle: runtime().handle, entry: runtime().entry },
+                      store.mode(),
+                    )
+                  }
+                  disabled={
+                    store.sessionOpen() ||
+                    store.opening() ||
+                    store.closing() ||
+                    (store.mode() === "real" && isFixtureEntry(runtime().entry)) ||
+                    (store.mode() === "loopback" &&
+                      runtime().entry !== "fixture-scripted" &&
+                      runtime().entry !== "omp") ||
+                    runtime().entry === "fixture-latency-process"
+                  }
+                  style={[
+                    styles.runtimeRow,
+                    selected()?.handle === runtime().handle && styles.runtimeRowSelected,
+                  ]}
+                  disabledStyle={styles.disabledStyle}
+                >
+                  <View style={styles.field}>
+                    <Text style={styles.body}>{runtime().entry}</Text>
+                    <Text style={styles.mono}>{handlePrefix(runtime().handle)}</Text>
+                    <If when={runtime().aliases.length > 0 ? runtime().aliases : null}>
+                      {(aliases) => (
+                        <Text
+                          testID={`runtime-aliases-${runtime().entry}`}
+                          style={styles.muted}
+                        >
+                          {t("discovery.aliases", { aliases: aliases().join(", ") })}
                         </Text>
-                      </View>
-                    </Button>
-                  );
-                }}
-              </Each>
+                      )}
+                    </If>
+                  </View>
+                  <AdaptationTag
+                    status={() => runtime().adaptation?.status ?? ""}
+                    testID={`adaptation-${runtime().entry}`}
+                  />
+                  <View style={styles.badge}>
+                    <Text style={styles.badgeText}>
+                      {isFixtureEntry(runtime().entry) ? t("discovery.fixture") : t("discovery.real")}
+                    </Text>
+                  </View>
+                </Button>
+              )}
+            </Each>
+            <If when={canonicalRuntimeRows(store.discovery()).length === 0}>
+              {() => <EmptyBucket />}
             </If>
           </Bucket>
 
-          <Bucket name="notInstalled" count={bucketRows(store.discovery(), "notInstalled").length}>
-            <If
-              when={bucketRows(store.discovery(), "notInstalled").length > 0}
-              else={<EmptyBucket />}
+          <Bucket name="notInstalled" count={() => canonicalBucketRows(store.discovery(), "notInstalled").length}>
+            <Each
+              of={canonicalBucketRows(store.discovery(), "notInstalled")}
+              key={(row, index) => `${row.entry}-${String(index)}`}
             >
-              <Each of={bucketRows(store.discovery(), "notInstalled")} key={(row) => row.spelling}>
-                {(row) => (
-                  <AdaptationEntryRow
-                    bucket="notInstalled"
-                    row={row()}
-                    selected={bucketRowSelected(row().spelling)}
-                    disabled={store.sessionOpen() || store.opening()}
-                    onPress={() => store.selectInspection(row().spelling)}
-                  />
-                )}
-              </Each>
+              {(row) => (
+                <AdaptationEntryRow
+                  bucket="notInstalled"
+                  row={row}
+                  selected={() => bucketRowSelected(row().spelling)}
+                  disabled={() => store.sessionOpen() || store.opening() || store.closing()}
+                  onPress={() => store.selectInspection(row().spelling)}
+                />
+              )}
+            </Each>
+            <If when={canonicalBucketRows(store.discovery(), "notInstalled").length === 0}>
+              {() => <EmptyBucket />}
             </If>
           </Bucket>
 
-          <Bucket name="untrusted" count={bucketRows(store.discovery(), "untrusted").length}>
-            <If
-              when={bucketRows(store.discovery(), "untrusted").length > 0}
-              else={<EmptyBucket />}
+          <Bucket name="untrusted" count={() => canonicalBucketRows(store.discovery(), "untrusted").length}>
+            <Each
+              of={canonicalBucketRows(store.discovery(), "untrusted")}
+              key={(row, index) => `${row.entry}-${String(index)}`}
             >
-              <Each of={bucketRows(store.discovery(), "untrusted")} key={(row) => row.spelling}>
-                {(row) => (
-                  <AdaptationEntryRow
-                    bucket="untrusted"
-                    row={row()}
-                    selected={bucketRowSelected(row().spelling)}
-                    disabled={store.sessionOpen() || store.opening()}
-                    onPress={() => store.selectInspection(row().spelling)}
-                  />
-                )}
-              </Each>
+              {(row) => (
+                <AdaptationEntryRow
+                  bucket="untrusted"
+                  row={row}
+                  selected={() => bucketRowSelected(row().spelling)}
+                  disabled={() => store.sessionOpen() || store.opening() || store.closing()}
+                  onPress={() => store.selectInspection(row().spelling)}
+                />
+              )}
+            </Each>
+            <If when={canonicalBucketRows(store.discovery(), "untrusted").length === 0}>
+              {() => <EmptyBucket />}
             </If>
           </Bucket>
 
-          <Bucket name="probeFailed" count={bucketRows(store.discovery(), "probeFailed").length}>
-            <If
-              when={bucketRows(store.discovery(), "probeFailed").length > 0}
-              else={<EmptyBucket />}
+          <Bucket name="probeFailed" count={() => canonicalBucketRows(store.discovery(), "probeFailed").length}>
+            <Each
+              of={canonicalBucketRows(store.discovery(), "probeFailed")}
+              key={(row, index) => `${row.entry}-${String(index)}`}
             >
-              <Each of={bucketRows(store.discovery(), "probeFailed")} key={(row) => row.spelling}>
-                {(row) => (
-                  <AdaptationEntryRow
-                    bucket="probeFailed"
-                    row={row()}
-                    selected={bucketRowSelected(row().spelling)}
-                    disabled={store.sessionOpen() || store.opening()}
-                    onPress={() => store.selectInspection(row().spelling)}
-                  />
-                )}
-              </Each>
+              {(row) => (
+                <AdaptationEntryRow
+                  bucket="probeFailed"
+                  row={row}
+                  selected={() => bucketRowSelected(row().spelling)}
+                  disabled={() => store.sessionOpen() || store.opening() || store.closing()}
+                  onPress={() => store.selectInspection(row().spelling)}
+                />
+              )}
+            </Each>
+            <If when={canonicalBucketRows(store.discovery(), "probeFailed").length === 0}>
+              {() => <EmptyBucket />}
             </If>
           </Bucket>
         </Scroll>
@@ -1738,13 +2560,25 @@ export function App() {
         <Scroll testID="main-scroll" style={styles.spacer} contentStyle={styles.mainContent}>
           <View style={styles.headerRow}>
             <View>
-              <Text style={styles.title}>agents-hub workbench</Text>
-              <Text style={styles.subtitle}>
-                Native Shell 0.10 · opaque handles · zero PTY/TUI/OSC scraping
-              </Text>
+              <Text style={styles.title}>{t("app.title")}</Text>
+              <Text style={styles.subtitle}>{t("app.subtitle")}</Text>
             </View>
-            <View style={styles.badge}>
-              <Text style={styles.badgeText}>desktop acceptance</Text>
+            <View style={styles.row}>
+              <View style={styles.badge}>
+                <Text style={styles.badgeText}>{t("app.badge")}</Text>
+              </View>
+              <ToggleButton
+                testID="language-en"
+                label={() => t("language.en")}
+                selected={() => language() === "en"}
+                onPress={() => selectLanguage("en")}
+              />
+              <ToggleButton
+                testID="language-zh-CN"
+                label={() => t("language.zh-CN")}
+                selected={() => language() === "zh-CN"}
+                onPress={() => selectLanguage("zh-CN")}
+              />
             </View>
           </View>
 
@@ -1753,56 +2587,58 @@ export function App() {
           <View testID="mode-card" style={styles.card}>
             <View style={styles.headerRow}>
               <View style={styles.row}>
-                <Text style={styles.sectionTitle}>Execution Mode</Text>
+                <Text style={styles.sectionTitle}>{t("mode.title")}</Text>
                 <HintBadge
                   testID="mode-hint"
-                  title="Execution Mode"
-                  lines={[executionModeCopy(currentMode()), loopbackHelperCopy()]}
+                  title={() => t("mode.title")}
+                  lines={() => [executionModeCopy(currentMode()), loopbackHelperCopy()]}
                 />
               </View>
               <View style={styles.row}>
                 <ToggleButton
                   testID="mode-real"
-                  label="Real (default)"
+                  label={() => t("mode.real")}
                   selected={currentMode() === "real"}
-                  disabled={store.sessionOpen() || store.opening()}
+                  disabled={store.sessionOpen() || store.opening() || store.closing()}
                   onPress={() => store.chooseMode("real")}
                 />
                 <ToggleButton
                   testID="mode-loopback"
-                  label="Loopback / Mock (zero-cost)"
+                  label={() => t("mode.loopback")}
                   selected={currentMode() === "loopback"}
-                  disabled={store.sessionOpen() || store.opening()}
+                  disabled={store.sessionOpen() || store.opening() || store.closing()}
                   onPress={() => store.chooseMode("loopback")}
                 />
               </View>
             </View>
             <If when={currentMode() === "loopback"}>
-              <View style={styles.infoBox}>
-                <Text testID="loopback-helper-defaults" style={styles.muted}>
-                  {loopbackHelperCopy()}
-                </Text>
-              </View>
+              {() => (
+                <View style={styles.infoBox}>
+                  <Text testID="loopback-helper-defaults" style={styles.muted}>
+                    {loopbackHelperCopy()}
+                  </Text>
+                </View>
+              )}
             </If>
             <View style={styles.row}>
-              <Text style={styles.label}>Permission mode</Text>
-              <HintBadge testID="policy-hint" title="Permission mode" lines={policyTooltipLines()} />
+              <Text style={styles.label}>{t("policy.title")}</Text>
+              <HintBadge
+                testID="policy-hint"
+                title={() => t("policy.title")}
+                lines={() => policyTooltipLines()}
+              />
               <ToggleButton
                 testID="policy-none"
                 label="none"
                 selected={store.policyChoice() === "none"}
-                disabled={store.sessionOpen() || store.opening()}
+                disabled={policyDisabled()}
                 onPress={() => store.policyChoice.set("none")}
               />
               <ToggleButton
                 testID="policy-allowAll"
                 label="allowAll"
                 selected={store.policyChoice() === "allowAll"}
-                disabled={
-                  store.sessionOpen() ||
-                  store.opening() ||
-                  store.capabilities()?.permissionPolicy !== true
-                }
+                disabled={policyDisabled() || store.capabilities()?.permissionPolicy !== true}
                 tooltip={
                   store.capabilities()?.permissionPolicy !== true ? allowAllTooltip() : undefined
                 }
@@ -1812,28 +2648,58 @@ export function App() {
                 testID="policy-denyAll"
                 label="denyAll"
                 selected={store.policyChoice() === "denyAll"}
-                disabled={store.sessionOpen() || store.opening()}
+                disabled={policyDisabled()}
                 onPress={() => store.policyChoice.set("denyAll")}
               />
             </View>
             <If when={currentMode() === "loopback"}>
-              <View testID="zero-cost-guard" style={styles.warningBox}>
-                <Text style={styles.warningText}>{ZERO_COST_GUARD_COPY}</Text>
-              </View>
-              <Text testID="fixture-plan-note" style={styles.muted}>
-                fixture-scripted plans are installed by nsh test via app.fake("agents-hub", "script", [...]); nsh dev leaves the plan unset and shows an INTERNAL refusal. Use real omp + the loopback helper for interactive zero-cost turns.
-              </Text>
+              {() => (
+                <View style={styles.entryRow}>
+                  <View testID="zero-cost-guard" style={styles.warningBox}>
+                    <Text style={styles.warningText}>{t("policy.zeroCostGuard")}</Text>
+                  </View>
+                  <Text testID="fixture-plan-note" style={styles.muted}>
+                    {t("mode.fixturePlanNote")}
+                  </Text>
+                </View>
+              )}
             </If>
           </View>
 
-          <View testID="catalog-card" style={styles.card}>
+          <View testID="catalog-card" style={[styles.card, catalogDisabled() && styles.cardDisabled]}>
             <View style={styles.headerRow}>
               <View>
-                <Text style={styles.sectionTitle}>Provider & Model</Text>
+                <View style={styles.row}>
+                  <Text style={styles.sectionTitle}>{t("catalog.title")}</Text>
+                  <View
+                    style={[
+                      styles.tag,
+                      !sessionTargetAvailable()
+                        ? styles.tagWarn
+                        : catalogUnsupported()
+                          ? styles.tagBad
+                          : styles.tagGood,
+                    ]}
+                  >
+                    <Text
+                      testID="catalog-status"
+                      style={[
+                        styles.tagText,
+                        !sessionTargetAvailable()
+                          ? styles.tagTextWarn
+                          : catalogUnsupported()
+                            ? styles.tagTextBad
+                            : styles.tagTextGood,
+                      ]}
+                    >
+                      {catalogStatusLabel()}
+                    </Text>
+                  </View>
+                </View>
                 <If when={store.catalog()}>
                   {(current) => (
                     <Text testID="catalog-source" style={styles.muted}>
-                      {`source: ${current().source}`}
+                      {t("catalog.source", { source: current().source })}
                     </Text>
                   )}
                 </If>
@@ -1841,9 +2707,15 @@ export function App() {
               <View style={styles.row}>
                 <ToggleButton
                   testID="catalog-customize"
-                  label="Customize"
+                  label={() => t("catalog.customize")}
                   selected={store.customize()}
-                  disabled={store.catalog()?.customizable !== true || store.sessionOpen() || store.opening()}
+                  disabled={
+                    store.catalog()?.customizable !== true ||
+                    catalogDisabled() ||
+                    store.sessionOpen() ||
+                    store.opening() ||
+                    store.closing()
+                  }
                   onPress={() => store.toggleCustomize()}
                 />
                 <Button
@@ -1853,160 +2725,202 @@ export function App() {
                     !selectedRuntime() ||
                     store.catalogLoading() ||
                     !selectedControls().session ||
+                    catalogUnsupported() ||
                     store.sessionOpen() ||
-                    store.opening()
+                    store.opening() ||
+                    store.closing()
                   }
                   tooltip={catalogRefreshTooltip()}
                   style={styles.button}
                   disabledStyle={styles.disabledStyle}
                 >
                   <Text style={styles.buttonText}>
-                    {store.catalogLoading() ? "Refreshing…" : "Refresh"}
+                    {store.catalogLoading() ? t("catalog.refreshing") : t("catalog.refresh")}
                   </Text>
                 </Button>
               </View>
             </View>
+            <Text testID="catalog-target-summary" style={styles.body}>
+              {targetSummaryText()}
+            </Text>
             <View style={styles.fieldRow}>
               <View style={styles.field}>
-                <Text style={styles.label}>Provider</Text>
+                <Text style={styles.label}>{t("catalog.provider")}</Text>
                 <Input
                   testID="consent-provider"
                   value={store.effectiveConsent().provider}
                   readonly={!inputsEditable()}
+                  disabled={destinationInputsDisabled()}
                   onChange={(event) => store.editDestination("provider", event.value)}
-                  placeholder="provider"
-                  style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
+                  placeholder={t("catalog.providerPlaceholder")}
+                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                  disabledStyle={styles.disabledInput}
                 />
               </View>
               <View style={styles.field}>
-                <Text style={styles.label}>Model ID</Text>
+                <Text style={styles.label}>{t("catalog.modelId")}</Text>
                 <Input
                   testID="consent-modelId"
                   value={store.effectiveConsent().modelId}
                   readonly={!inputsEditable()}
+                  disabled={destinationInputsDisabled()}
                   onChange={(event) => store.editDestination("modelId", event.value)}
-                  placeholder="model-id"
-                  style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
+                  placeholder={t("catalog.modelIdPlaceholder")}
+                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                  disabledStyle={styles.disabledInput}
                 />
               </View>
             </View>
             <View style={styles.fieldRow}>
               <View style={styles.field}>
-                <Text style={styles.label}>API</Text>
+                <Text style={styles.label}>{t("catalog.api")}</Text>
                 <Input
                   testID="consent-api"
                   value={destinationDisplay(store.effectiveConsent().api, inputsEditable())}
                   readonly={!inputsEditable()}
+                  disabled={destinationInputsDisabled()}
                   onChange={(event) => store.editDestination("api", event.value)}
-                  placeholder={NOT_PROVIDED_DESTINATION}
-                  style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
+                  placeholder={t("catalog.notProvided")}
+                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                  disabledStyle={styles.disabledInput}
                 />
               </View>
               <View style={styles.field}>
-                <Text style={styles.label}>Base URL</Text>
+                <Text style={styles.label}>{t("catalog.baseUrl")}</Text>
                 <Input
                   testID="consent-baseUrl"
                   value={destinationDisplay(store.effectiveConsent().baseUrl, inputsEditable())}
                   readonly={!inputsEditable()}
+                  disabled={destinationInputsDisabled()}
                   onChange={(event) => store.editDestination("baseUrl", event.value)}
-                  placeholder={NOT_PROVIDED_DESTINATION}
-                  style={[styles.input, !inputsEditable() && styles.readOnlyInput]}
+                  placeholder={t("catalog.notProvided")}
+                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                  disabledStyle={styles.disabledInput}
                 />
               </View>
             </View>
+            <If when={store.customizeError()}>
+              {(error) => (
+                <View testID="customize-error" style={styles.warningBox}>
+                  <Text style={styles.warningText}>{error()}</Text>
+                </View>
+              )}
+            </If>
             <If when={store.catalog()}>
               {(current) => (
                 <View style={styles.entryRow}>
-                  <Each of={current().providers} key={(provider) => provider.id}>
-                    {(provider) => {
-                      const item = provider();
-                      return (
-                        <View style={styles.entryRow}>
-                          <Text style={styles.label}>{`provider: ${item.id}`}</Text>
-                          <Each of={item.models} key={(model) => model.modelId}>
-                            {(model) => {
-                              const entry = model();
-                              const destination = catalogDestination(item.id, entry);
-                              const effective = store.effectiveConsent();
-                              const selectedModel =
-                                effective.provider === destination.provider &&
-                                effective.modelId === destination.modelId &&
-                                effective.api === destination.api &&
-                                effective.baseUrl === destination.baseUrl;
-                              const detail = `${entry.modelId}${entry.api ? ` · ${entry.api}` : ""}${entry.baseUrl ? ` · ${entry.baseUrl}` : ""}`;
-                              const loopbackLocalOnly =
-                                currentMode() === "loopback" && selected()?.entry !== "fixture-scripted";
-                              return (
-                                <ToggleButton
-                                  testID={`catalog-model-${item.id}-${entry.modelId}`}
-                                  label={detail}
-                                  selected={selectedModel}
-                                  disabled={
-                                    store.sessionOpen() ||
-                                    store.opening() ||
-                                    (loopbackLocalOnly && !isLoopbackUrl(destination.baseUrl))
-                                  }
-                                  onPress={() => store.selectCatalogDestination(destination)}
-                                />
-                              );
-                            }}
-                          </Each>
-                        </View>
-                      );
-                    }}
-                  </Each>
+                  <Input
+                    testID="catalog-search"
+                    value={catalogQuery()}
+                    onChange={(event) => catalogQuery.set(event.value)}
+                    placeholder={t("catalog.searchPlaceholder")}
+                    readonly={catalogDisabled()}
+                    disabled={catalogDisabled()}
+                    style={[styles.input, catalogDisabled() && styles.readOnlyInput]}
+                    disabledStyle={styles.disabledInput}
+                  />
+                  <Scroll
+                    testID="catalog-scroll"
+                    style={styles.catalogScroll}
+                    contentStyle={{ gap: 6 }}
+                  >
+                    <Each
+                      of={filteredCatalogProviders(current(), catalogQuery())}
+                      key={(provider, index) => `${provider.id}-${String(index)}`}
+                    >
+                      {(provider, index) => (
+                        <CatalogProviderGroup
+                          provider={provider}
+                          effectiveConsent={() => store.effectiveConsent()}
+                          selectDestination={(destination) => store.selectCatalogDestination(destination)}
+                          open={() =>
+                            providerOpen()[`${provider().id}-${String(index())}`] ?? true
+                          }
+                          onToggleOpen={() => toggleProvider(provider().id, index())}
+                          loopbackLocalOnly={() =>
+                            currentMode() === "loopback" && selected()?.entry !== "fixture-scripted"
+                          }
+                          disabled={() =>
+                            catalogDisabled() ||
+                            store.sessionOpen() ||
+                            store.opening() ||
+                            store.closing()
+                          }
+                        />
+                      )}
+                    </Each>
+                  </Scroll>
                   <If when={!current().customizable}>
-                    <Text testID="catalog-readonly" style={styles.muted}>
-                      {catalogReadonlyCopy(current().readonlyReason ?? null)}
-                    </Text>
+                    {() => (
+                      <Text testID="catalog-readonly" style={styles.muted}>
+                        {catalogReadonlyCopy(current().readonlyReason ?? null)}
+                      </Text>
+                    )}
                   </If>
                   <If when={current().customizable}>
-                    <Text style={styles.muted}>
-                      {store.customize()
-                        ? "Customize enabled: editing the four destination fields above overrides the catalog entry until Customize is turned off, the selection changes or Refresh runs."
-                        : "Customizable catalog: toggle Customize to override Provider, Model ID, API and Base URL."}
-                    </Text>
+                    {() => (
+                      <Text style={styles.muted}>
+                        {store.customize()
+                          ? t("catalog.customizeEnabled")
+                          : t("catalog.customizeHint")}
+                      </Text>
+                    )}
                   </If>
                   <If when={currentMode() === "loopback" && selected()?.entry !== "fixture-scripted"}>
-                    <Text testID="loopback-catalog-note" style={styles.muted}>
-                      Zero-cost mode keeps local omp on the loopback destination; non-local catalog entries are disabled. Customize accepts only a 127.0.0.1/localhost URL.
-                    </Text>
+                    {() => (
+                      <Text testID="loopback-catalog-note" style={styles.muted}>
+                        {t("catalog.loopbackNote")}
+                      </Text>
+                    )}
                   </If>
                 </View>
               )}
             </If>
             <If when={store.catalogLoading()}>
-              <Text style={styles.muted}>Loading model catalog…</Text>
+              {() => <Text style={styles.muted}>{t("catalog.loading")}</Text>}
             </If>
             <If when={store.catalogRefusal()}>
-              {(refusal) => {
-                const current = refusal();
-                return current.code === "UNSUPPORTED" ? (
+              {(refusal) =>
+                refusal().code === "UNSUPPORTED" ? (
                   <View testID="catalog-unsupported" style={styles.warningBox}>
-                    <Text style={styles.warningText}>{CATALOG_UNSUPPORTED_COPY}</Text>
+                    <Text style={styles.warningText}>{t("catalog.unsupported")}</Text>
                   </View>
                 ) : (
-                  <RefusalCard title="Model catalog refused" refusal={current} testID="catalog-refusal" />
-                );
-              }}
+                  <RefusalCard
+                    title={() => t("catalog.refusedTitle")}
+                    refusal={refusal()}
+                    testID="catalog-refusal"
+                  />
+                )
+              }
             </If>
             <If when={!selected()}>
-              <Text style={styles.muted}>Select a runtime to read its model catalog.</Text>
+              {() => (
+                <Text style={styles.muted}>{t("catalog.selectRuntime")}</Text>
+              )}
             </If>
           </View>
 
           <View testID="inspector-card" style={styles.card}>
             <View style={styles.headerRow}>
               <View>
-                <Text style={styles.sectionTitle}>Runtime Inspector</Text>
-                <If when={selected()} else={<Text style={styles.muted}>No runtime selected</Text>}>
+                <Text style={styles.sectionTitle}>{t("inspector.title")}</Text>
+                <If when={selected()}>
                   {(current) => (
                     <Text testID="selected-runtime" style={styles.body}>
                       {current().handle
-                        ? `${current().entry} · ${handlePrefix(current().handle ?? "")}`
-                        : `${current().spelling} · inspection only (no runtime handle)`}
+                        ? t("inspector.selectedRuntimeHandle", {
+                            entry: current().entry,
+                            handle: handlePrefix(current().handle ?? ""),
+                          })
+                        : t("inspector.selectedRuntimeInspection", {
+                            spelling: current().spelling,
+                          })}
                     </Text>
                   )}
+                </If>
+                <If when={!selected()}>
+                  {() => <Text style={styles.muted}>{t("inspector.noRuntime")}</Text>}
                 </If>
               </View>
               <Button
@@ -2023,45 +2937,67 @@ export function App() {
                 disabledStyle={styles.disabledStyle}
               >
                 <Text style={styles.primaryButtonText}>
-                  {store.probing() ? "Probing…" : probeState() === "retry" ? "Retry Probe" : "Probe"}
+                  {store.probing()
+                    ? t("inspector.probing")
+                    : probeState() === "retry"
+                      ? t("inspector.retryProbe")
+                      : t("inspector.probe")}
                 </Text>
               </Button>
             </View>
             <If when={selectedAdaptationRow()}>
-              <View testID="selected-adaptation-box" style={styles.infoBox}>
-                <View style={styles.row}>
-                  <Text style={styles.label}>adaptation</Text>
-                  <Each
-                    of={[selectedAdaptationRow()?.status ?? "unadapted"]}
-                    key={(status) => status}
-                  >
-                    {(status) => <AdaptationTag status={status()} testID="selected-adaptation" />}
-                  </Each>
+              {(row) => (
+                <View testID="selected-adaptation-box" style={styles.infoBox}>
+                  <View style={styles.row}>
+                    <Text style={styles.label}>{t("inspector.adaptation")}</Text>
+                    <AdaptationTag status={() => row().status} testID="selected-adaptation" />
+                  </View>
+                  <Text testID="selected-adaptation-copy" style={styles.body}>
+                    {adaptationCopy(row().status, row().reason)}
+                  </Text>
                 </View>
-                <Text testID="selected-adaptation-copy" style={styles.body}>
-                  {adaptationCopy(selectedAdaptationRow()?.status ?? "", selectedAdaptationRow()?.reason ?? "")}
-                </Text>
-              </View>
+              )}
             </If>
-            <If
-              when={store.capabilities()}
-              else={
+            <If when={store.capabilities()}>
+              {(caps) => (
+                <Pills
+                  capabilities={caps}
+                  entry={() => selectedRuntime()?.entry ?? selected()?.entry ?? null}
+                />
+              )}
+            </If>
+            <If when={!store.capabilities()}>
+              {() => (
                 <Text style={styles.muted}>
-                  {selectedRuntime()
-                    ? "Select a runtime to inspect capabilities."
-                    : "Inspection only: no runtime handle; Probe, Open Session and the catalog follow the adaptation status."}
+                  {selectedRuntime() ? t("inspector.selectRuntime") : t("inspector.inspectionOnly")}
                 </Text>
+              )}
+            </If>
+            <Text style={styles.muted}>{t("inspector.formulaNote")}</Text>
+            <Collapsible
+              open={capabilitiesOpen()}
+              content={
+                <CapabilityTable
+                  capabilities={() => store.capabilities()}
+                  entry={() => selectedRuntime()?.entry ?? selected()?.entry ?? null}
+                />
               }
             >
-              {(caps) => <Pills specs={capabilityPills(caps())} />}
-            </If>
-            <Text style={styles.muted}>
-              pureReasoning is derived from streaming && zeroToolSeal && destinationAttestation; agentic from streaming && cancel (permissionPolicy is reported independently and gates allowAll).
-            </Text>
+              <Button
+                testID="capability-table-toggle"
+                onPress={() => capabilitiesOpen.set(!capabilitiesOpen())}
+                accessibilityState={{ expanded: capabilitiesOpen() }}
+                expanded={capabilitiesOpen()}
+                style={styles.button}
+                disabledStyle={styles.disabledStyle}
+              >
+                <Text style={styles.buttonText}>{t("inspector.capabilityTable")}</Text>
+              </Button>
+            </Collapsible>
             <If when={store.capabilityError()}>
               {(error) => (
                 <RefusalCard
-                  title="Capabilities refused"
+                  title={() => t("inspector.capabilitiesRefused")}
                   refusal={error()}
                   testID="capability-refusal"
                 />
@@ -2072,24 +3008,37 @@ export function App() {
             </If>
             <If when={store.probeRefusal()}>
               {(error) => (
-                <RefusalCard title="Probe refused" refusal={error()} testID="probe-refusal" />
+                <RefusalCard
+                  title={() => t("inspector.probeRefused")}
+                  refusal={error()}
+                  testID="probe-refusal"
+                />
               )}
             </If>
           </View>
 
-          <View testID="console-card" style={styles.card}>
+          <View testID="console-card" style={[styles.card, consoleDisabled() && styles.cardDisabled]}>
             <View style={styles.headerRow}>
               <View>
-                <Text style={styles.sectionTitle}>Interactive Session Console</Text>
+                <Text style={styles.sectionTitle}>{t("console.title")}</Text>
                 <If when={store.sessionInfo()}>
                   {(info) => (
                     <Text testID="session-open-badge" style={styles.muted}>
-                      {`Session open · ${info().entry} · ${info().profile}${info().mode ? ` · mode ${info().mode}` : ""}`}
+                      {info().mode
+                        ? t("console.sessionOpen", {
+                            entry: info().entry,
+                            profile: info().profile,
+                            mode: info().mode ?? "",
+                          })
+                        : t("console.sessionOpenNoMode", {
+                            entry: info().entry,
+                            profile: info().profile,
+                          })}
                     </Text>
                   )}
                 </If>
                 <If when={!store.sessionInfo()}>
-                  <Text style={styles.muted}>{sessionStatusText()}</Text>
+                  {() => <Text style={styles.muted}>{sessionStatusText()}</Text>}
                 </If>
               </View>
               <View style={styles.row}>
@@ -2097,32 +3046,56 @@ export function App() {
                   testID="profile-agentic"
                   label="agentic"
                   selected={store.profile() === "agentic"}
-                  disabled={store.sessionOpen() || store.opening() || zeroCostProfileLocked("agentic")}
+                  disabled={
+                    consoleDisabled() ||
+                    store.sessionOpen() ||
+                    store.opening() ||
+                    store.closing() ||
+                    zeroCostProfileLocked("agentic")
+                  }
                   onPress={() => store.profile.set("agentic")}
                 />
                 <ToggleButton
                   testID="profile-pure_reasoning"
                   label="pure_reasoning"
                   selected={store.profile() === "pure_reasoning"}
-                  disabled={store.sessionOpen() || store.opening()}
+                  disabled={
+                    consoleDisabled() ||
+                    store.sessionOpen() ||
+                    store.opening() ||
+                    store.closing()
+                  }
                   onPress={() => store.profile.set("pure_reasoning")}
                 />
                 <ToggleButton
                   testID="profile-one_shot"
                   label="one_shot"
                   selected={store.profile() === "one_shot"}
-                  disabled={store.sessionOpen() || store.opening() || zeroCostProfileLocked("one_shot")}
+                  disabled={
+                    consoleDisabled() ||
+                    store.sessionOpen() ||
+                    store.opening() ||
+                    store.closing() ||
+                    zeroCostProfileLocked("one_shot")
+                  }
                   onPress={() => store.profile.set("one_shot")}
                 />
               </View>
             </View>
 
             <If when={selectedRuntime() !== null && zeroCostBlock(currentMode(), selected()?.entry ?? null, store.profile(), store.effectiveConsent()) !== null}>
-              <View testID="zero-cost-session-note" style={styles.warningBox}>
-                <Text style={styles.warningText}>
-                  {zeroCostBlock(currentMode(), selected()?.entry ?? null, store.profile(), store.effectiveConsent())}
-                </Text>
-              </View>
+              {() => (
+                <View testID="zero-cost-session-note" style={styles.warningBox}>
+                  <Text style={styles.warningText}>
+                    {zeroCostBlock(
+                      currentMode(),
+                      selected()?.entry ?? null,
+                      store.profile(),
+                      store.effectiveConsent(),
+                    )}
+                  </Text>
+                </View>
+              )}
             </If>
 
             <View style={styles.row}>
@@ -2130,10 +3103,11 @@ export function App() {
                 testID="open-session"
                 onPress={() => void store.openSession()}
                 disabled={
-                  !selectedRuntime() ||
+                  consoleDisabled() ||
                   store.sessionOpen() ||
                   store.opening() ||
-                  !selectedControls().session ||
+                  store.closing() ||
+                  store.customizeError() !== null ||
                   zeroCostBlock(
                     currentMode(),
                     selected()?.entry ?? null,
@@ -2146,18 +3120,23 @@ export function App() {
                 disabledStyle={styles.disabledStyle}
               >
                 <Text style={styles.primaryButtonText}>
-                  {store.opening() ? "Opening…" : "Open Session"}
+                  {store.opening() ? t("console.opening") : t("console.openSession")}
                 </Text>
               </Button>
               <Button
                 testID="close-session"
                 onPress={() => void store.closeSession()}
-                disabled={!store.sessionOpen() || store.closing() || store.sending()}
+                disabled={
+                  consoleDisabled() ||
+                  !store.sessionOpen() ||
+                  store.closing() ||
+                  store.sending()
+                }
                 style={styles.button}
                 disabledStyle={styles.disabledStyle}
               >
                 <Text style={styles.buttonText}>
-                  {store.closing() ? "Closing…" : "Close Session"}
+                  {store.closing() ? t("console.closing") : t("console.closeSession")}
                 </Text>
               </Button>
               <View style={styles.spacer} />
@@ -2183,26 +3162,37 @@ export function App() {
 
             <If when={store.openRefusal()}>
               {(error) => (
-                <RefusalCard title="Open session refused" refusal={error()} testID="open-refusal" />
+                <RefusalCard
+                  title={() => t("console.openRefused")}
+                  refusal={error()}
+                  testID="open-refusal"
+                />
               )}
             </If>
 
-            <Text style={styles.label}>Prompt</Text>
+            <Text style={styles.label}>{t("console.prompt")}</Text>
             <Input
               testID="prompt-input"
               value={store.prompt()}
               onChange={(event) => store.prompt.set(event.value)}
               multiline
               placeholder='{"ok":true}'
-              style={styles.promptInput}
+              readonly={consoleDisabled()}
+              disabled={consoleDisabled()}
+              style={[styles.promptInput, consoleDisabled() && styles.readOnlyInput]}
+              disabledStyle={styles.disabledInput}
             />
             <View style={styles.row}>
               <Button
                 testID="send-button"
                 onPress={() => void store.sendPrompt()}
                 disabled={
+                  consoleDisabled() ||
                   !store.sessionOpen() ||
                   store.sending() ||
+                  store.closing() ||
+                  store.opening() ||
+                  store.customizeError() !== null ||
                   zeroCostBlock(
                     currentMode(),
                     store.sessionInfo()?.entry ?? selected()?.entry ?? null,
@@ -2214,47 +3204,60 @@ export function App() {
                 disabledStyle={styles.disabledStyle}
               >
                 <Text style={styles.primaryButtonText}>
-                  {store.sending() ? "Streaming…" : "Send"}
+                  {store.sending() ? t("console.streaming") : t("console.send")}
                 </Text>
               </Button>
               <Button
                 testID="cancel-button"
                 onPress={() => void store.cancelTurn()}
-                disabled={!store.sending() || store.cancelling()}
+                disabled={consoleDisabled() || !store.sending() || store.cancelling()}
                 style={styles.dangerButton}
                 disabledStyle={styles.disabledStyle}
               >
                 <Text style={styles.dangerButtonText}>
-                  {store.cancelling() ? "Cancelling…" : "Cancel"}
+                  {store.cancelling() ? t("console.cancelling") : t("console.cancel")}
                 </Text>
               </Button>
               <View style={styles.spacer} />
               <Text testID="frame-count" style={styles.muted}>
-                {`${String(store.frames().length)} frame(s)`}
+                {t("console.frameCount", { count: store.frames().length })}
               </Text>
             </View>
 
-            <Text style={styles.label}>Streaming events (hub.ack on each frame)</Text>
-            <View testID="event-feed" style={styles.feedBox}>
-              <If when={store.frames().length > 0} else={<Text style={styles.muted}>No frames yet.</Text>}>
-                <Each of={store.frames()} key={(frame) => `${String(frame.seq)}-${frame.kind}`}>
-                  {(frame) => {
-                    const item = frame();
-                    return (
-                      <View testID="frame-row" style={styles.frameRow}>
-                        <Text style={styles.frameSeq}>{`#${String(item.seq)}`}</Text>
-                        <Text style={styles.frameKind}>{item.kind}</Text>
-                        <Text style={styles.frameDetail}>{frameDetail(item)}</Text>
-                      </View>
-                    );
-                  }}
+            <Text style={styles.label}>{t("console.eventsLabel")}</Text>
+            <Scroll
+              testID="event-feed-scroll"
+              style={styles.feedBox}
+              contentStyle={{ gap: 0 }}
+            >
+              <View testID="event-feed">
+                <Each
+                  of={store.frames()}
+                  key={(frame, index) =>
+                    `${String(frame.seq)}-${frame.kind}-${String(index)}`
+                  }
+                >
+                  {(frame) => (
+                    <View testID="frame-row" style={styles.frameRow}>
+                      <Text style={styles.frameSeq}>{`#${String(frame().seq)}`}</Text>
+                      <Text style={styles.frameKind}>{frame().kind}</Text>
+                      <Text style={styles.frameDetail}>{frameDetail(frame())}</Text>
+                    </View>
+                  )}
                 </Each>
-              </If>
-            </View>
+                <If when={store.frames().length === 0}>
+                  {() => <Text style={styles.muted}>{t("console.noFrames")}</Text>}
+                </If>
+              </View>
+            </Scroll>
 
             <If when={store.turnRefusal()}>
               {(error) => (
-                <RefusalCard title="Turn refused" refusal={error()} testID="turn-refusal" />
+                <RefusalCard
+                  title={() => t("console.turnRefused")}
+                  refusal={error()}
+                  testID="turn-refusal"
+                />
               )}
             </If>
 
@@ -2263,7 +3266,12 @@ export function App() {
                 <View testID="turn-outcome" style={styles.infoBox}>
                   <Text style={styles.sectionTitle}>TurnOutcomeView</Text>
                   <Text testID="outcome-reason" style={styles.body}>
-                    {`stop.reason: ${result().stop.reason}${result().stop.code ? ` · code: ${result().stop.code}` : ""}`}
+                    {result().stop.code
+                      ? t("console.stopReasonCode", {
+                          reason: result().stop.reason,
+                          code: result().stop.code ?? "",
+                        })
+                      : t("console.stopReason", { reason: result().stop.reason })}
                   </Text>
                 </View>
               )}
@@ -2274,7 +3282,11 @@ export function App() {
             </If>
             <If when={store.closeRefusal()}>
               {(error) => (
-                <RefusalCard title="Close refused" refusal={error()} testID="close-refusal" />
+                <RefusalCard
+                  title={() => t("console.closeRefused")}
+                  refusal={error()}
+                  testID="close-refusal"
+                />
               )}
             </If>
           </View>
