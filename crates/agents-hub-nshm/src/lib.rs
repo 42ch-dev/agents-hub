@@ -158,11 +158,12 @@ impl AgentsHub {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
         let hub = this.with(|value| value.hub.clone());
-        let manifest = hub.manifest().map_err(refusal_to_js_error)?;
         let env = probe_env();
         let discover_hub = hub.clone();
-        let report = nsh_core::element::background(async move {
-            discover_hub.discover(&env).await
+        let (manifest, report) = nsh_core::element::background(async move {
+            let manifest = discover_hub.manifest()?;
+            let report = discover_hub.discover(&env).await?;
+            Ok::<_, Refused>((manifest, report))
         })
         .await
         .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
@@ -399,9 +400,11 @@ impl AgentsHub {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
         let (hub, hub_cwd) = this.with(|value| (value.hub.clone(), value.hub.cwd().to_path_buf()));
-        let cwd =
-            agents_hub::canonical_cwd(&contract.cwd.clone().map_or_else(|| hub_cwd, PathBuf::from))
-                .map_err(refusal_to_js_error)?;
+        let cwd_input = contract.cwd.clone().map_or_else(|| hub_cwd, PathBuf::from);
+        let cwd = nsh_core::element::blocking(move || agents_hub::canonical_cwd(&cwd_input))
+            .await
+            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+            .map_err(refusal_to_js_error)?;
         let runtime = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
@@ -426,7 +429,7 @@ impl AgentsHub {
         let permission_mode = contract
             .permission_mode
             .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
-        if profile != agents_hub::SessionProfile::Agentic
+        if (profile != agents_hub::SessionProfile::Agentic || is_latency)
             && (permission_mode != agents_hub::PermissionMode::DenyAll
                 || contract.model.is_some())
         {

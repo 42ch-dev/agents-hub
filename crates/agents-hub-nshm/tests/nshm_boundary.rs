@@ -967,6 +967,75 @@ async fn pure_reasoning_accepts_explicit_deny_all_and_close_disposes() {
     AgentsHub::close(instance).await.expect("close hub");
 }
 
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn latency_profile_rejects_allow_all_and_model_but_accepts_explicit_deny_all() {
+    use agents_hub_nshm::{
+        AgentsHub, ContractView, ModelSelectionView, OpenOptions, PermissionMode, Session,
+    };
+    use nsh_core::prelude::Instance;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let view = AgentsHub::discover(instance.clone())
+        .await
+        .expect("discover");
+    let runtime = view
+        .runtimes
+        .into_iter()
+        .find(|runtime| runtime.entry == "fixture-scripted")
+        .expect("scripted runtime");
+    for contract in [
+        ContractView {
+            profile: "latency".to_owned(),
+            permission_mode: Some(PermissionMode::AllowAll),
+            cwd: None,
+            timeout_ms: None,
+            model: None,
+        },
+        ContractView {
+            profile: "latency".to_owned(),
+            permission_mode: None,
+            cwd: None,
+            timeout_ms: None,
+            model: Some(ModelSelectionView {
+                provider: Some("provider".to_owned()),
+                model_id: "model".to_owned(),
+            }),
+        },
+    ] {
+        let error = match AgentsHub::open_session(instance.clone(), runtime.clone(), contract)
+            .await
+        {
+            Ok(_) => panic!("latency non-agentic options must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+    }
+    let session = AgentsHub::open_session(
+        instance.clone(),
+        runtime,
+        ContractView {
+            profile: "latency".to_owned(),
+            permission_mode: Some(PermissionMode::DenyAll),
+            cwd: None,
+            timeout_ms: None,
+            model: None,
+        },
+    )
+    .await
+    .expect("explicit denyAll latency session");
+    Session::close(Instance::new(session))
+        .await
+        .expect("close latency session");
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
 #[test]
 fn runtime_tokens_are_opaque_and_shape_checked() {
     for token in [
