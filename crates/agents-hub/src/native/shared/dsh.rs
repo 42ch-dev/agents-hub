@@ -870,8 +870,9 @@ impl Driver for DshDriver {
         let result = client.initialize(&cwd, &self.model_config).await;
         let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
         drop(client);
+        let reclaim = ensure_reclaimed(&proof);
         drop(attempt_dir);
-        ensure_reclaimed(&proof)?;
+        reclaim?;
         result?;
         Ok(ProbeReport {
             runtime: runtime.clone(),
@@ -1259,8 +1260,9 @@ impl Session for DshSession {
             if let Some(tree) = self.tree.lock().await.take() {
                 let proof = reclaim_tree(tree, reason).await;
                 *self.close_proof.lock().await = Some(proof.clone());
+                let reclaim = ensure_reclaimed(&proof);
                 self.clear_attempt_dir();
-                if let Err(error) = ensure_reclaimed(&proof) {
+                if let Err(error) = reclaim {
                     turn_result = Err(error);
                 }
             }
@@ -1336,8 +1338,9 @@ impl Session for DshSession {
         };
         let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
         *self.close_proof.lock().await = Some(proof.clone());
+        let reclaim = ensure_reclaimed(&proof);
         self.clear_attempt_dir();
-        ensure_reclaimed(&proof)?;
+        reclaim?;
         Ok(proof)
     }
 }
