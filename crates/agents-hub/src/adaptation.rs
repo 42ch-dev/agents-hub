@@ -218,7 +218,10 @@ mod tests {
     fn collapse_keeps_first_verdict_on_a_tie() {
         let manifest = test_manifest();
         let candidates = vec![
-            ("tool".to_owned(), Discovered::UntrustedFile("first".to_owned())),
+            (
+                "tool".to_owned(),
+                Discovered::UntrustedFile("first".to_owned()),
+            ),
             (
                 "tool-alias".to_owned(),
                 Discovered::UntrustedFile("second".to_owned()),

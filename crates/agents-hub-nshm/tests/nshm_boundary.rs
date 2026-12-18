@@ -177,16 +177,22 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
             .iter()
             .any(|row| row.spelling == "claude-code" && row.entry == "claude")
     );
-    let manifest_ids: std::collections::BTreeSet<&str> =
-        manifest.entries.iter().map(|entry| entry.id.as_str()).collect();
+    let manifest_ids: std::collections::BTreeSet<&str> = manifest
+        .entries
+        .iter()
+        .map(|entry| entry.id.as_str())
+        .collect();
     let manifest_order: std::collections::BTreeMap<&str, usize> = manifest
         .entries
         .iter()
         .enumerate()
         .map(|(index, entry)| (entry.id.as_str(), index))
         .collect();
-    let runtime_entries: std::collections::BTreeSet<&str> =
-        view.runtimes.iter().map(|runtime| runtime.entry.as_str()).collect();
+    let runtime_entries: std::collections::BTreeSet<&str> = view
+        .runtimes
+        .iter()
+        .map(|runtime| runtime.entry.as_str())
+        .collect();
     let mut handles = std::collections::BTreeSet::new();
     for runtime in &view.runtimes {
         assert!(
@@ -213,10 +219,7 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
             );
             let order = manifest_order[id.as_str()];
             if let Some(previous) = previous {
-                assert!(
-                    previous < order,
-                    "bucket id {id} is out of manifest order"
-                );
+                assert!(previous < order, "bucket id {id} is out of manifest order");
             }
             previous = Some(order);
         }
@@ -1038,8 +1041,7 @@ async fn close_disposes_while_turn_streams_without_panic() {
             let turn = tokio::task::spawn_local(async move {
                 Session::turn(turn_instance, request, on_frame).await
             });
-            while fake.call("prompt_count", &[]).expect("prompt count") != serde_json::json!(1)
-            {
+            while fake.call("prompt_count", &[]).expect("prompt count") != serde_json::json!(1) {
                 tokio::task::yield_now().await;
             }
             let proof = Session::close(session).await.expect("close");
@@ -1098,8 +1100,7 @@ async fn latency_profile_rejects_allow_all_and_model_but_accepts_explicit_deny_a
             }),
         },
     ] {
-        let error = match AgentsHub::open_session(instance.clone(), runtime.clone(), contract)
-            .await
+        let error = match AgentsHub::open_session(instance.clone(), runtime.clone(), contract).await
         {
             Ok(_) => panic!("latency non-agentic options must be refused"),
             Err(error) => error,

@@ -1,8 +1,6 @@
 //! Opaque runtime, capability, discovery and refusal views for Native Shell.
 
-use agents_hub::catalog::{
-    safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name,
-};
+use agents_hub::catalog::{safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name};
 use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };

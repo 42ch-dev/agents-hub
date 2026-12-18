@@ -224,8 +224,8 @@ impl AgentsHub {
             };
             let verify_transport = transport.clone();
             let (verified, latency) = nsh_core::element::blocking(move || {
-                let executable = std::env::current_exe()
-                    .map_err(|_| Refused::from(Refusal::UntrustedFile))?;
+                let executable =
+                    std::env::current_exe().map_err(|_| Refused::from(Refusal::UntrustedFile))?;
                 let verified = agents_hub::VerifiedRuntime::verify(
                     "fixture-scripted".to_owned(),
                     verify_transport,
@@ -287,12 +287,11 @@ impl AgentsHub {
         let spec: agents_hub::AcpAgentSpec = spec.into();
         let entry = spec.id.clone();
         let env = probe_env();
-        let handle = nsh_core::element::background(async move {
-            hub.register_acp_agent(spec, &env).await
-        })
-        .await
-        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-        .map_err(refusal_to_js_error)?;
+        let handle =
+            nsh_core::element::background(async move { hub.register_acp_agent(spec, &env).await })
+                .await
+                .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+                .map_err(refusal_to_js_error)?;
         Ok(RuntimeView {
             handle: handle.as_str().to_owned(),
             entry,
@@ -339,12 +338,13 @@ impl AgentsHub {
             .map_err(refusal_to_js_error)?;
         let registry = hub.registry().clone();
         let probe_registry = registry.clone();
-        let report = nsh_core::element::background(async move {
-            driver.probe(&handle, &probe_registry).await
-        })
-        .await
-        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-        .map_err(refusal_to_js_error)?;
+        let report =
+            nsh_core::element::background(
+                async move { driver.probe(&handle, &probe_registry).await },
+            )
+            .await
+            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+            .map_err(refusal_to_js_error)?;
         let verified = registry
             .resolve(&report.runtime)
             .map_err(refusal_to_js_error)?;
@@ -435,8 +435,7 @@ impl AgentsHub {
             .permission_mode
             .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
         if (profile != agents_hub::SessionProfile::Agentic || is_latency)
-            && (permission_mode != agents_hub::PermissionMode::DenyAll
-                || contract.model.is_some())
+            && (permission_mode != agents_hub::PermissionMode::DenyAll || contract.model.is_some())
         {
             return Err(invalid());
         }
@@ -1398,12 +1397,8 @@ mod tests {
             cancel_completed: AtomicBool::new(false),
         });
         let instance = test_session(state);
-        Session::close(instance.clone())
-            .await
-            .expect("first close");
-        let error = Session::close(instance)
-            .await
-            .expect_err("second close");
+        Session::close(instance.clone()).await.expect("first close");
+        let error = Session::close(instance).await.expect_err("second close");
         assert_eq!(error.code(), None);
         assert_eq!(error.message(), "Session is disposed");
     }
@@ -2430,9 +2425,7 @@ mod tests {
         )
         .await
         .expect("explicit denyAll pure reasoning session");
-        Session::close(Instance::new(session))
-            .await
-            .expect("close");
+        Session::close(Instance::new(session)).await.expect("close");
         AgentsHub::close(instance).await.expect("close hub");
     }
 
