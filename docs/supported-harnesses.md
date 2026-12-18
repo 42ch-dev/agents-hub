@@ -1,0 +1,122 @@
+# Supported harnesses
+
+The built-in harness manifest (`crates/agents-hub/harnesses.json`, schema version 1)
+declares **26 harnesses**: 21 `acp`, 3 `native_sdk` (`claude`, `codex`, `dsh`) and
+2 `rpc` (`omp-rpc`, `pi-rpc`). Manifest entries are declarations; an entry does not
+assert that the executable is installed, adapted, or real-binary verified.
+
+## Transport kinds
+
+- `acp` — Agent Client Protocol over stdio, with manifest `args` appended to the
+  executable.
+- `native_sdk` — in-process native SDK adapters (`claude`, `codex`, `dsh`).
+- `rpc` — versioned JSONL RPC protocols (`omp-rpc` for `omp --mode rpc`, `pi-rpc` for
+  `pi --mode rpc --no-session`).
+
+Discovery resolves each command and alias through login shells, verifies executable
+trust, and issues an opaque runtime handle for each verified executable. A verified
+handle is not a capability or conformance claim.
+
+## Built-in harnesses
+
+| ID | Transport | Command | Aliases | Args |
+|---|---|---|---|---|
+| `claude` | `native_sdk` (`claude`) | `claude` | `claude-code` | — |
+| `codex` | `native_sdk` (`codex`) | `codex` | — | — |
+| `dsh` | `native_sdk` (`dsh`) | `dsh` | — | — |
+| `omp` | `rpc` (`omp-rpc`) | `omp` | `oh-my-pi` | — |
+| `hermes` | `acp` | `hermes` | — | `acp` |
+| `devin` | `acp` | `devin` | — | `acp` |
+| `opencode` | `acp` | `opencode` | `opencode-v2` | `acp` |
+| `grok` | `acp` | `grok` | `grok-build` | `agent stdio` |
+| `kimi` | `acp` | `kimi` | `kimi-code`, `kimicodecli` | `acp` |
+| `cursor-agent` | `acp` | `cursor-agent` | `agent`, `cursor` | `acp` |
+| `qwen` | `acp` | `qwen` | `qwen-code` | `--acp --experimental-skills` |
+| `qodercli` | `acp` | `qodercli` | `qoder` | `--acp` |
+| `copilot` | `acp` | `copilot` | `github-copilot` | `--acp` |
+| `amp` | `acp` | `amp` | `amp-acp` | `acp` |
+| `kiro-cli` | `acp` | `kiro-cli` | `kiro` | `acp` |
+| `kilo` | `acp` | `kilo` | — | `acp` |
+| `vibe-acp` | `acp` | `vibe-acp` | `vibe`, `mistral-vibe` | `acp` |
+| `agy` | `acp` | `agy` | `antigravity` | `acp --process-per-session` |
+| `codebuddy` | `acp` | `codebuddy` | `codebuddy-code` | `--acp` |
+| `pi` | `rpc` (`pi-rpc`) | `pi` | — | `--mode rpc --no-session` |
+| `goose` | `acp` | `goose` | — | `acp` |
+| `gemini` | `acp` | `gemini` | — | `--acp` |
+| `mastracode` | `acp` | `mastracode` | — | `--acp` |
+| `muse` | `acp` | `muse` | `muse-code` | `acp` |
+| `command-code` | `acp` | `command-code` | `cmd`, `cmdc`, `commandcode` | `acp` |
+| `prime-agent` | `acp` | `prime-agent` | `prime` | `--mode acp --no-session` |
+
+## Runtime manifest and discovery queries
+
+The manifest file is `crates/agents-hub/harnesses.json`.
+
+- Rust: `AgentsHub::manifest()` returns
+  `Manifest { version, entries: Vec<Entry> }`. Each `Entry` has `id`, optional
+  `display_name`, optional `command`, `aliases`, `transport` and optional `probe`.
+- Native Shell: `hub.discover()` returns `spellings` rows
+  (`{ spelling, entry }`, mapping each command and alias spelling to a manifest
+  entry) and `adaptations` rows (`{ entry, status, reason }`, where `status` is
+  `ready`, `unadapted` or `probe_failed`) for the manifest entries.
+
+## Driver capability matrix
+
+| Feature | Transport | streaming | cancel | zero_tool_seal | destination_attestation | permission_policy | mcp_injection | resume | agentic | pure_reasoning | one_shot | listModels | model_selection |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `acp` | `acp` | yes | yes | no | no | yes | no | no | yes | no | no | no | no |
+| `claude` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
+| `codex` | `native_sdk` | yes | yes | no | no | yes | no | no | yes | no | yes | yes | yes |
+| `dsh` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | yes (loopback profile only) | no |
+| `omp-rpc` | `rpc` | yes | yes | yes | yes | no | no | no | no | yes | no | yes | no |
+| `pi-rpc` | `rpc` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
+
+Column meaning and derivation:
+
+- The seven capability columns (`streaming` through `resume`) are the driver's
+  `Driver::declared()` values; a probe narrows them with observed evidence.
+- `agentic` is admitted when the driver is not `omp-rpc` and declares `streaming` plus
+  `cancel`.
+- `pure_reasoning` requires `streaming`, `zero_tool_seal` and
+  `destination_attestation`; only `omp-rpc` declares all three.
+- `one_shot` and `model_selection` follow the driver's `supports_one_shot()` and
+  `supports_model_selection()` answers; only `codex` returns `true`.
+- `listModels` is `yes` when the driver overrides `list_models`: `codex` reads
+  `model/list`, `omp-rpc` reads available models, and `dsh` only serves its explicitly
+  configured loopback profile (`DshDriver::with_model_config`); `dsh` otherwise refuses
+  `UNSUPPORTED`.
+- `permission_policy` means the driver routes harness permission requests and enforces
+  `PermissionMode`; `AllowAll` is refused unless it is `true` (`acp`, `codex`).
+- `zero_tool_seal` and `destination_attestation` are declared only by `omp-rpc`.
+
+## Verification tiers
+
+- **Manifest-declared (all 26):** every entry is part of the built-in manifest and
+  manifest validation. This says nothing about whether a binary is installed on a host.
+- **Fixture-verified:** deterministic fixture tests under
+  `crates/agents-hub-fixtures/tests/` exercise wire behavior for ACP, Claude, Codex, DSH,
+  `omp-rpc` and `pi-rpc`, including handshakes, streaming frames, cancellation,
+  refusals, reclaim proofs and PureReasoning prelude seals. Fixture tests use no real
+  harness binaries, credentials or network and never count as real-binary verification.
+- **Real-binary-verified:** per-host runs use `scripts/real-binary-matrix.sh` in `host`,
+  `container` (requires `nix develop`) or `dry-run` mode, driven by pinned rows in
+  `scripts/real-binary-matrix.json` and the `agents-hub-conformance` runner with a
+  private HOME and minimal environment allowlist. Results are reported per host and per
+  entry. Absent binaries, dry-run rows and `unsupported` results are never passes. CI
+  does not execute real harness binaries. The `claude` entry's real conformance
+  currently reports `unsupported`. `pig` is detection-only and is not a built-in
+  harness in `harnesses.json`.
+
+## Custom ACP agents
+
+Custom ACP agents are registered explicitly instead of editing the built-in manifest:
+
+- Rust: `AgentsHub::register_acp_agent(AcpAgentSpec, &ProbeEnv)` validates the id,
+  bare program name, argv, client identity and forwarded environment keys, resolves the
+  program on the login PATH, verifies executable trust, and returns an opaque
+  `RuntimeHandle`.
+- Native Shell: `AgentsHub.registerAcpAgent(spec)` accepts the same fields as
+  `AcpAgentSpecView` and returns an opaque `RuntimeView`.
+
+See the [Rust quickstart](quickstart-rust.md) and [Native Shell
+quickstart](quickstart-nshm.md) for call shapes.

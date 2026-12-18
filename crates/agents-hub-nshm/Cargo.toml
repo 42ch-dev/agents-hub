@@ -5,10 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 publish = true
 description = "Opaque Native Shell (nsh) module boundary for agents-hub streaming, cancel and reclaim"
 keywords = ["nshm", "agents", "native-shell", "harness"]
-include = ["src/**", "LICENSE", "NOTICE", "Cargo.toml"]
+include = ["src/**", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
 
 [features]
 default = []

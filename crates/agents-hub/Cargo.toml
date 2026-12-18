@@ -5,11 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "README.md"
 publish = true
 description = "Capability-typed local harness kernel: verified runtimes, headless sessions and optional ACP/native drivers"
 keywords = ["agents", "harness", "acp", "cli", "tokio"]
 categories = ["concurrency", "development-tools"]
-include = ["src/**", "harnesses.json", "LICENSE", "NOTICE", "Cargo.toml"]
+include = ["src/**", "harnesses.json", "examples/**", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
 
 [dependencies]
 serde.workspace = true

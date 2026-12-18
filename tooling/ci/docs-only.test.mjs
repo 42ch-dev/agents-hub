@@ -76,10 +76,12 @@ test('a change confined to documentation is true', (t) => {
   s.write('README.md');
   s.write('README.zh-CN.md');
   s.write('.agents/specs/thing.md');
+  s.write('docs/guide.md');
   s.write('LICENSE', 'license\n');
   s.write('NOTICE', 'notice\n');
   s.write('.agents/.gitkeep', '');
   s.write('.agents/specs/.gitkeep', '');
+  s.write('docs/.gitkeep', '');
   const head = s.commit('docs');
 
   const result = s.run([s.base, head]);
@@ -107,9 +109,9 @@ for (const path of [
   '.agents/specs/x.rs',
   '.agents/data.json',
   '.gitkeep',
-  // docs/ and its architecture assets are not on the agents-hub allowlist.
-  'docs/guide.md',
+  // Non-Markdown files below docs/ are not documentation.
   'docs/assets/architecture.svg',
+  'docs/run.sh',
   // Markdown is documentation only under the documentation tree; a fixture,
   // tooling or workflow path is source or test input.
   'crates/agents-hub-fixtures/tests/fixtures/answer.md',
@@ -399,12 +401,21 @@ test('the embedded fallback classifies with the same allowlist', (t) => {
   assert.equal(result.stdout, 'true\n');
 
   // The allowlist is the classifier's: a script below .agents/ is code, a
-  // .gitkeep below .agents/ is documentation, and docs/ is not on it.
+  // .gitkeep below .agents/ or docs/ is documentation, Markdown below docs/
+  // is documentation, and non-Markdown assets below docs/ are not.
   result = runFallback(scenario({ '.agents/tool.mjs': undefined }));
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'false\n');
 
   result = runFallback(scenario({ 'docs/guide.md': undefined }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
+
+  result = runFallback(scenario({ 'docs/.gitkeep': '' }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
+
+  result = runFallback(scenario({ 'docs/assets/architecture.svg': '<svg/>\n' }));
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'false\n');
 

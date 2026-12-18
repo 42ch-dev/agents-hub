@@ -1,5 +1,7 @@
 # Reproducible real-binary CLI matrix
 
+<!-- version-pin-exempt: observed-environment -->
+
 ## Scope
 
 Describes the tracked matrix manifest, runner and devshell used to locate, verify versions of and execute real-binary conformance rows for the `herdr`/ACP CLI catalog on a host or container/devshell. Raw host inventories, per-runtime logs, evidence and shortfall decisions stay under `.mstar/`; this page defines the reproducible tracked interface.
@@ -12,6 +14,8 @@ Describes the tracked matrix manifest, runner and devshell used to locate, verif
 - **Version and timeout gates.** Version matching uses a bounded/anchored token match, not an unanchored substring; the version-probe watchdog derives from the validated `TIMEOUT_MS`. Missing optional rows are `skipped_missing_binary` (not passes); missing required rows fail with `NOT_INSTALLED`; version mismatch fails with `VERSION_MISMATCH`; installed-but-executor `skipped_missing_binary` is a discovery-mismatch failure and returns nonzero. Selected-row temp files are covered by an EXIT trap installed before row construction.
 - **Coverage honesty.** Host evidence records the verified real harness count and Tier-2 count separately from host-absent `skipped_missing_binary` rows; the current iteration evidence records a documented owner-authorized shortfall against target counts rather than claiming the target. Rows that exceed the 20 ms per-call cancel bound fail honestly after clean reclaim; unknown or unsupported runtimes are reported without counting as passes; independent guardrail measurements (latency p95, 100-cycle reclaim, credential touches, glue LOC and shared ratio) live in the iteration evidence, not in this page.
 - **Verification limits.** Nix/container provisioning was unavailable on the implementation host; container mode remains defined but unexecuted. Host coverage and shortfall are Task 3/evidence facts, not spec claims.
+- **Manifest parity and drift guard.** `scripts/real-binary-matrix.json` maps 1:1 to the built-in manifest `crates/agents-hub/harnesses.json`: every row's `entry` and `command` match a manifest entry, and the two entry sets are equal with no duplicates. Detection-only candidates are not matrix rows, so `pig` is absent. `tooling/ci/docs-drift.mjs` (run in the CI `corpus` job) fails on missing, extra or duplicate matrix rows or command drift.
+- **Pinned `claude` row.** The `claude` row is pinned to `2.1.348` (`npm:@anthropic-ai/claude-code@2.1.348`), grounded in the local `claude-codes` `2.1.349` CHANGELOG statement "Tested against Claude CLI 2.1.348". The `agents-hub-conformance` real runner returns `UNSUPPORTED` for `Sdk::Claude` (`crates/agents-hub-conformance/src/real.rs`), so host runs report that row honestly as unsupported rather than verified.
 
 ## Invariants
 
@@ -28,6 +32,7 @@ Describes the tracked matrix manifest, runner and devshell used to locate, verif
 
 ## Change obligations
 
-- Update manifest and this page together when adding/removing a runtime row, changing a pin, or changing mode/flag behavior.
+ - Update manifest and this page together when adding/removing a runtime row, changing a pin, or changing mode/flag behavior.
+- Keep the matrix entry set and commands in 1:1 parity with `crates/agents-hub/harnesses.json`; add or remove manifest entries and matrix rows in the same change. `tooling/ci/docs-drift.mjs` enforces the parity check in CI.
 - Any change to isolation, symlink discovery, version matching, timeout handling or aggregate exit rules adds a script-level regression case.
 - Coverage shortfalls stay transparent in iteration evidence; target numbers are never promoted as pass claims without recorded command output.

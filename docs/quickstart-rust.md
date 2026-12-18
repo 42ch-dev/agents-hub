@@ -1,0 +1,193 @@
+# Quickstart: Rust (`agents-hub`)
+
+Add the `agents-hub` kernel crate, enable the driver features you need, then discover
+installed harnesses, inspect capabilities, probe, open a session and reclaim it.
+
+## Add the dependency
+
+Use the current workspace version (MSRV `1.97`, Rust edition `2024`). Enable the
+specific drivers you need, or `all-drivers` for all six:
+
+```toml
+[dependencies]
+agents-hub = { version = "0.1.0-alpha.0", features = ["all-drivers"] }
+```
+
+Path or git equivalent:
+
+```toml
+[dependencies]
+agents-hub = { git = "https://github.com/42ch-dev/agents-hub", tag = "v0.1.0-alpha.0", features = ["all-drivers"] }
+```
+
+### Features
+
+| Feature | Effect |
+|---|---|
+| `default = []` | Kernel only; no built-in drivers. Discovery and capability inspection still work. |
+| `acp` | ACP over stdio driver. |
+| `claude` | Native Claude Code SDK driver. |
+| `codex` | Native Codex app-server driver. |
+| `dsh` | Native DeepSeek Harness SDK driver. |
+| `omp-rpc` | `omp --mode rpc` PureReasoning driver. |
+| `pi-rpc` | Pi JSONL RPC driver. |
+| `all-drivers` | Enables all six drivers above. |
+
+Opening a session for a runtime whose driver feature is not enabled returns
+`UNSUPPORTED`.
+
+## Minimal flow
+
+This matches `crates/agents-hub/examples/discover_and_run.rs`: build a hub and
+`ProbeEnv`, discover runtimes, inspect capabilities, probe, open a session, and close
+with a reclaim proof. The repository example sends no prompt or credentials; the
+inline snippet below adds one streamed turn before closing.
+
+```rust
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use agents_hub::discovery::{Discovered, ProbeEnv};
+use agents_hub::{
+    AgentsHub, FrameSink, Refused, SessionOptions, SessionProfile, TurnFrame, TurnRequest,
+};
+
+struct Frames;
+
+impl FrameSink for Frames {
+    fn push(&self, _frame: TurnFrame) -> Result<(), Refused> {
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid takes no arguments and has no memory-safety preconditions.
+    unsafe { getuid() }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cwd = std::env::current_dir()?;
+    let hub = AgentsHub::new().with_cwd(cwd.clone());
+    let env = ProbeEnv {
+        shell: std::env::var("SHELL").map_or_else(|_| PathBuf::from("/bin/sh"), PathBuf::from),
+        home: std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from),
+        uid: current_uid(),
+        deadline: Duration::from_secs(5),
+        env: HashMap::new(),
+    };
+
+    let report = hub.discover(&env).await?;
+    for (name, verdict) in &report.candidates {
+        match verdict {
+            Discovered::Verified(handle) => {
+                let capabilities = hub.capabilities(handle)?;
+                println!("{name}: verified, streaming={}", capabilities.streaming);
+                match hub.probe(handle).await {
+                    Ok(probe) => println!("{name}: probe ok, driver={:?}", probe.driver),
+                    Err(error) => println!("{name}: probe refused: {}", error.code.as_str()),
+                }
+                let options =
+                    SessionOptions::new(cwd.clone()).with_profile(SessionProfile::Agentic);
+                match hub.open_session(handle, options).await {
+                    Ok(session) => {
+                        let outcome = session
+                            .turn(
+                                TurnRequest::Agentic {
+                                    prompt: "Hello".to_owned(),
+                                },
+                                &Frames,
+                            )
+                            .await?;
+                        println!("{name}: turn stopped at {:?}", outcome.stop);
+                        let proof = session.close().await?;
+                        println!("{name}: reclaim class {:?}", proof.class());
+                    }
+                    Err(error) => {
+                        println!("{name}: open refused: {}", error.code.as_str());
+                    }
+                }
+                break;
+            }
+            Discovered::NotInstalled
+            | Discovered::ProbeFailed(_)
+            | Discovered::UntrustedFile(_) => {}
+        }
+    }
+    Ok(())
+}
+```
+
+Notes:
+
+- `ProbeEnv { shell, home, uid, deadline, env }` feeds discovery: `shell` selects the
+  login shell probe, `home` is used for PATH enrichment, `uid` drives executable trust
+  checks, `deadline` bounds the shell batch, and `env` supplies PATH-enrichment
+  variables (for example `VOLTA_HOME`, `NVM_DIR`).
+- `Discovered` has four buckets: `Verified(RuntimeHandle)`, `NotInstalled`,
+  `ProbeFailed(String)` and `UntrustedFile(String)`.
+- A `FrameSink::push` call receives each ordered `TurnFrame` (`Text`, `Thought`,
+  `ToolCall`, `ToolCallUpdate`, `Status`). Keep delivery ordered and return a refusal if
+  you can no longer accept frames.
+- `SessionOptions::new(cwd)` defaults to `SessionProfile::Agentic`,
+  `PermissionMode::DenyAll`, no timeout and no model. Builder methods:
+  `with_profile`, and the public struct fields `permission_mode`, `cwd`, `timeout`,
+  `model`. Non-agentic profiles reject a non-default permission mode or model.
+- `session.cancel().await` requests cooperative cancellation while a turn is active.
+  `session.close().await` returns a `ReclaimProof` for the supervised process tree;
+  inspect it instead of assuming cleanup succeeded.
+- The example builds with the crate's dev-dependencies; in your own binary add
+  `tokio = { version = "1", features = ["macros", "rt-multi-thread"] }`.
+
+For `pure_reasoning`, use `SessionProfile::PureReasoning` with an `omp-rpc` runtime
+and a `TurnRequest::PureReasoning(PureReasoning::new(destination, prompt, schema)?)`.
+For `one_shot`, use `SessionProfile::OneShot` with `codex` and `TurnRequest::OneShot`.
+See [concepts and security](concepts-and-security.md) for the admission rules and seal
+checks.
+
+## Custom ACP agent
+
+Register a custom ACP agent instead of editing the built-in manifest:
+
+```rust
+use agents_hub::{AcpAgentSpec, ClientInfo};
+
+let handle = hub
+    .register_acp_agent(
+        AcpAgentSpec {
+            id: "my-agent".to_owned(),
+            program: "my-agent".to_owned(),
+            argv: vec!["acp".to_owned()],
+            client_info: Some(ClientInfo {
+                name: "my-app".to_owned(),
+                version: "0.1.0".to_owned(),
+            }),
+            env_keys: Vec::new(),
+        },
+        &env,
+    )
+    .await?;
+```
+
+`register_acp_agent` validates the specification, resolves `program` (a bare name) on
+the login PATH, verifies executable trust, and returns an opaque `RuntimeHandle` bound
+to the ACP transport. The id must not collide with a built-in entry or spelling.
+`env_keys` may forward only validated host environment variable names; base allowlist
+names and `FIXTURE_`/`LD_`/`DYLD_` prefixes are reserved.
+
+## Run the repository example
+
+From the repository root:
+
+```sh
+cargo run -p agents-hub --example discover_and_run --features all-drivers
+```
+
+When no supported harness is installed, the example prints the empty-install state
+cleanly. See [supported harnesses](supported-harnesses.md) for the 26 built-in entries,
+capabilities and verification tiers.
