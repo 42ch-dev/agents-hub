@@ -44,25 +44,15 @@ fn proxy_key(name: &str) -> bool {
     )
 }
 
-/// Returns whether `scheme` matches the RFC 3986 scheme grammar.
-fn valid_url_scheme(scheme: &str) -> bool {
-    let mut bytes = scheme.bytes();
-    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
-        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-}
-
 /// Rejects proxy values that carry URL userinfo credentials, fail-closed.
 fn proxy_value_is_eligible(value: &std::ffi::OsStr) -> bool {
     let Some(text) = value.to_str() else {
         return false;
     };
-    let trimmed = text.trim();
-    let rest = match trimmed.split_once("://") {
-        Some((scheme, after)) if valid_url_scheme(scheme) => after,
-        _ => trimmed.strip_prefix("//").unwrap_or(trimmed),
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !authority.contains('@')
+    !text.contains('@')
+        && !text
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
 }
 
 /// Returns whether an environment key is credential-shaped and must not be forwarded.
@@ -188,6 +178,12 @@ mod tests {
             "//user:sentinel@proxy.example:8080/?next=https://target.example",
             "  //user@proxy.example  ",
             "http://user@host",
+            "foo_bar://user:pass@proxy.example:8080",
+            "////user:pass@proxy.example:8080",
+            "//user:pass@proxy.example:8080/path",
+            " https://proxy.example:8080",
+            "https://proxy.example:8080\n",
+            "http://proxy.example:8080\u{7}",
         ] {
             assert!(
                 !super::proxy_value_is_eligible(OsStr::new(value)),
@@ -201,6 +197,8 @@ mod tests {
             "//proxy.example:8080",
             "//proxy.example:8080/?next=https://target.example",
             "proxy.example:8080",
+            "socks5://proxy.example:1080",
+            "socks5h://proxy.example:1080",
         ] {
             assert!(
                 super::proxy_value_is_eligible(OsStr::new(value)),

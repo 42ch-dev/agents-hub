@@ -482,7 +482,7 @@ fn resolve_shell(shell: ProbeShell, env: &ProbeEnv) -> Option<PathBuf> {
     );
     dirs.into_iter()
         .map(|dir| dir.join(name))
-        .find(|path| path.is_file())
+        .find(|path| trusted_file(path, env.uid).is_ok())
 }
 
 fn quote(value: &str) -> String {
@@ -923,6 +923,33 @@ mod tests {
             .find(|path| path.is_file())
             .expect("system sh");
         assert_eq!(resolve_shell(ProbeShell::Sh, &env), Some(expected));
+    }
+
+    #[test]
+    fn resolve_shell_skips_non_executable_and_untrusted_candidates() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        for dir in [&first, &second] {
+            fs::create_dir_all(dir).expect("candidate dir");
+        }
+        let non_executable = first.join("fish");
+        let valid = second.join("fish");
+        fs::write(&non_executable, "#!/bin/sh\nexit 0\n").expect("non executable fish");
+        fs::set_permissions(&non_executable, fs::Permissions::from_mode(0o644)).expect("set mode");
+        fs::write(&valid, "#!/bin/sh\nexit 0\n").expect("valid fish");
+        fs::set_permissions(&valid, fs::Permissions::from_mode(0o755)).expect("set mode");
+        let mut env = probe_env(dir.path(), Duration::from_secs(1));
+        env.env.insert(
+            "PATH".to_owned(),
+            format!("{}:{}", first.display(), second.display()),
+        );
+        assert_eq!(resolve_shell(ProbeShell::Fish, &env), Some(valid.clone()));
+
+        let untrusted = first.join("fish");
+        fs::write(&untrusted, "#!/bin/sh\nexit 0\n").expect("untrusted fish");
+        fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o777)).expect("set mode");
+        assert_eq!(resolve_shell(ProbeShell::Fish, &env), Some(valid));
     }
 
     #[cfg(unix)]
