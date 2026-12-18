@@ -1008,7 +1008,11 @@ async fn catalog_reports_bounded_content_free_stderr_on_failure() {
         assert_eq!(error.code, Refusal::ProtocolError);
         assert!(error.message.contains("stderr:"), "{}", error.message);
         assert!(error.message.contains("bytes"), "{}", error.message);
-        assert!(error.message.contains(&format!("code: {code}")), "{}", error.message);
+        assert!(
+            error.message.contains(&format!("code: {code}")),
+            "{}",
+            error.message
+        );
         assert!(
             !error.message.contains("stderr: 0 bytes"),
             "{}",
@@ -1043,10 +1047,7 @@ async fn catalog_reports_bounded_content_free_stderr_on_failure() {
 
 #[tokio::test]
 async fn catalog_timeout_uses_configured_catalog_budget() {
-    let fixture = Fixture::with_launcher(&catalog_script(
-        r#"{"models":[]}"#,
-        "/bin/sleep 0.5",
-    ));
+    let fixture = Fixture::with_launcher(&catalog_script(r#"{"models":[]}"#, "/bin/sleep 0.5"));
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");

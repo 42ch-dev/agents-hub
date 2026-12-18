@@ -311,11 +311,18 @@ fn write_private_overlay(path: &Path) -> Result<(), Refused> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
-        .open(path)
-        .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC offline overlay cannot be written"))?;
-    file.write_all(OFFLINE_OVERLAY.as_bytes())
-        .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC offline overlay cannot be written"))
+    let mut file = options.open(path).map_err(|_| {
+        refused(
+            Refusal::SpawnFailed,
+            "omp RPC offline overlay cannot be written",
+        )
+    })?;
+    file.write_all(OFFLINE_OVERLAY.as_bytes()).map_err(|_| {
+        refused(
+            Refusal::SpawnFailed,
+            "omp RPC offline overlay cannot be written",
+        )
+    })
 }
 
 #[derive(Default)]
@@ -343,7 +350,12 @@ impl StderrTail {
     fn safe_code(&self) -> Option<&'static str> {
         let text = String::from_utf8_lossy(&self.tail);
         text.split(|c: char| !c.is_ascii_alphanumeric())
-            .find_map(|token| SAFE_STDERR_CODES.iter().copied().find(|code| *code == token))
+            .find_map(|token| {
+                SAFE_STDERR_CODES
+                    .iter()
+                    .copied()
+                    .find(|code| *code == token)
+            })
     }
 }
 
@@ -514,7 +526,9 @@ async fn read_catalog(
             let mut error = with_reclaim_verdict(error, ensure_reclaimed(proof));
             if bytes > 0 {
                 error.message = match code {
-                    Some(code) => format!("{} (stderr: {bytes} bytes, code: {code})", error.message),
+                    Some(code) => {
+                        format!("{} (stderr: {bytes} bytes, code: {code})", error.message)
+                    }
                     None => format!("{} (stderr: {bytes} bytes)", error.message),
                 };
             }

@@ -588,13 +588,9 @@ async fn codex_catalog_from_script(script: &str) -> Result<agents_hub::ModelCata
         sdk: agents_hub::Sdk::Codex,
         args: Vec::new(),
     };
-    let verified = agents_hub::VerifiedRuntime::verify(
-        "codex".to_owned(),
-        transport,
-        &executable,
-        Vec::new(),
-    )
-    .expect("verified codex script");
+    let verified =
+        agents_hub::VerifiedRuntime::verify("codex".to_owned(), transport, &executable, Vec::new())
+            .expect("verified codex script");
     let registry = RuntimeRegistry::new();
     let runtime = registry.issue(verified);
     let catalog_home = catalog_home_for("script");
@@ -686,7 +682,11 @@ done
         .await
         .expect_err("repeated cursor must refuse");
     assert_eq!(error.code, Refusal::ProtocolError);
-    assert!(error.message.contains("repeated its cursor"), "{}", error.message);
+    assert!(
+        error.message.contains("repeated its cursor"),
+        "{}",
+        error.message
+    );
 }
 
 async fn probe_failure_peer(

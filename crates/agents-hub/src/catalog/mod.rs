@@ -163,10 +163,9 @@ pub fn safe_catalog_name(value: &str) -> bool {
     {
         return false;
     }
-    if !value
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'@' | b':'))
-    {
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+' | b'@' | b':')
+    }) {
         return false;
     }
     !value.split([':', '@']).any(catalog_credential_like)
@@ -293,8 +292,7 @@ pub fn safe_catalog_base_url(value: &str) -> bool {
                     return false;
                 }
                 if !segment.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric()
-                        || matches!(byte, b'-' | b'_' | b'.' | b'~')
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
                 }) {
                     return false;
                 }
@@ -309,9 +307,9 @@ pub fn safe_catalog_base_url(value: &str) -> bool {
             return false;
         };
         if version.is_empty()
-            || !version.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-            })
+            || !version
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
             || catalog_credential_like(version)
         {
             return false;
@@ -392,11 +390,7 @@ mod tests {
                 "model id should accept: {value}"
             );
         }
-        for value in [
-            "alpha.example",
-            "127.0.0.1:43117",
-            "[::1]:8080",
-        ] {
+        for value in ["alpha.example", "127.0.0.1:43117", "[::1]:8080"] {
             assert!(
                 safe_catalog_authority(value),
                 "authority should accept: {value}"
@@ -440,10 +434,7 @@ mod tests {
             "..",
             "https://host",
         ] {
-            assert!(
-                !safe_catalog_name(value),
-                "name should reject: {value}"
-            );
+            assert!(!safe_catalog_name(value), "name should reject: {value}");
         }
         for value in [
             "sk-proj-abcdef",

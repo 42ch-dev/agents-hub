@@ -51,7 +51,10 @@ async fn dsh_official_catalog_refuses_without_spawning_and_loopback_catalog_rema
     let root = tempfile::tempdir().expect("temp root");
     let marker = root.path().join("spawned");
     let wrapper = root.path().join("dsh-spawn-recorder");
-    let script = format!("#!/bin/sh\nprintf spawned > '{}'\nexit 0\n", marker.display());
+    let script = format!(
+        "#!/bin/sh\nprintf spawned > '{}'\nexit 0\n",
+        marker.display()
+    );
     write_executable(&wrapper, &script);
 
     let registry = RuntimeRegistry::new();

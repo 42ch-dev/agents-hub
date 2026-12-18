@@ -9,7 +9,8 @@ use tokio::io::AsyncReadExt;
 
 use crate::catalog::{CatalogCwd, safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name};
 use crate::supervise::{
-    AbortObservation, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor,
+    AbortObservation, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode,
+    Supervisor,
 };
 use crate::{ModelInfo, ProviderInfo, Refusal, Refused, VerifiedRuntime};
 
@@ -100,9 +101,7 @@ async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Re
             Err(error)
         }
         Err(_) => {
-            let _ = guard
-                .reclaim(reclaim_request(ReclaimReason::Timeout))
-                .await;
+            let _ = guard.reclaim(reclaim_request(ReclaimReason::Timeout)).await;
             let _ = child.wait().await;
             Err(Refused {
                 code: Refusal::Timeout,
@@ -226,7 +225,9 @@ fn parse_opencode(output: &[u8]) -> Result<Vec<ProviderInfo>, Refused> {
             .insert(line.to_owned());
     }
     if saw_nonblank && !saw_structural {
-        return Err(protocol_error("opencode catalog output has no valid models"));
+        return Err(protocol_error(
+            "opencode catalog output has no valid models",
+        ));
     }
     Ok(order
         .into_iter()

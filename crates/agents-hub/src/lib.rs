@@ -63,6 +63,8 @@ mod native;
 
 #[cfg(feature = "acp")]
 pub use acp::{AcpDriver, AcpSession};
+#[cfg(feature = "omp-rpc")]
+pub use native::drivers::omp_rpc::RpcWriteObservation;
 #[cfg(feature = "dsh")]
 #[doc(hidden)]
 pub use native::dsh_monotonic_ns;
@@ -72,8 +74,6 @@ pub use native::{ClaudeDriver, ClaudeSession};
 pub use native::{CodexCatalogDriver, CodexDriver, CodexSession};
 #[cfg(feature = "dsh")]
 pub use native::{DshApi, DshDriver, DshModelConfig, DshSession, DshTimeouts};
-#[cfg(feature = "omp-rpc")]
-pub use native::drivers::omp_rpc::RpcWriteObservation;
 #[cfg(feature = "omp-rpc")]
 pub use native::{OmpRpcCatalogDriver, OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 #[cfg(feature = "pi-rpc")]

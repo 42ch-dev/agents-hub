@@ -206,7 +206,11 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
     let root = tempfile::tempdir().expect("temp root");
     let record = root.path().join("kimi-record");
     let output = format!("cat <<'KIMI_JSON'\n{KIMI_JSON}\nKIMI_JSON");
-    let script = write_script(root.path(), "not-kimi-binary", &record_body(&record, &output));
+    let script = write_script(
+        root.path(),
+        "not-kimi-binary",
+        &record_body(&record, &output),
+    );
 
     let catalog = list_models("kimi", acp_transport(), &script)
         .await
