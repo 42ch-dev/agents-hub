@@ -948,8 +948,7 @@ async fn codex_validates_transport_before_spawning() {
     let probe = CodexDriver
         .probe(&runtime, &registry)
         .await
-        .err()
-        .expect("probe wrong transport");
+        .expect_err("probe wrong transport");
     assert_eq!(probe.code, Refusal::Unsupported);
     let open = CodexDriver
         .open(
@@ -958,15 +957,14 @@ async fn codex_validates_transport_before_spawning() {
             SessionOptions::new(fixture.home.clone()),
         )
         .await
-        .err()
-        .expect("open wrong transport");
+        .map(|_| ())
+        .expect_err("open wrong transport");
     assert_eq!(open.code, Refusal::Unsupported);
     let catalog_home = catalog_home_for("models");
     let models = CodexDriver::with_catalog_home(catalog_home.path())
         .list_models(&runtime, &registry)
         .await
-        .err()
-        .expect("list wrong transport");
+        .expect_err("list wrong transport");
     assert_eq!(models.code, Refusal::Unsupported);
     assert!(!marker.exists(), "wrong transport spawned a child process");
 }
