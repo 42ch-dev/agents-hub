@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use super::acp_agent::ClientInfo;
 use super::contracts::Transport;
 use super::refusal::{Refusal, Refused};
 
@@ -117,23 +118,77 @@ pub struct VerifiedRuntime {
     pub args: Vec<String>,
     /// The executable identity observed during verification.
     pub file_id: FileId,
+    /// Optional ACP client identity applied at the initialize handshake.
+    pub client_info: Option<ClientInfo>,
+    /// Host environment variable names forwarded to the child process.
+    pub env_keys: Vec<String>,
 }
 
-#[cfg(unix)]
-fn is_trusted(metadata: &fs::Metadata) -> bool {
+/// Applies the executable trust rules and bounded shebang chain validation.
+pub(crate) fn trusted_file_chain(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
+    let mut current = path.to_path_buf();
+    let mut root: Option<(PathBuf, FileId)> = None;
+    for depth in 0..4 {
+        let metadata = fs::metadata(&current).map_err(|error| error.to_string())?;
+        validate_mode(&metadata, uid)?;
+        let canonical = fs::canonicalize(&current).map_err(|error| error.to_string())?;
+        if !canonical.is_file() {
+            return Err("not a regular file".to_owned());
+        }
+        let identity =
+            FileId::observe(&canonical).ok_or_else(|| "cannot observe file identity".to_owned())?;
+        let entry = root.get_or_insert_with(|| (canonical.clone(), identity));
+        let Some(interpreter) = shebang_interpreter(&canonical)? else {
+            return Ok(entry.clone());
+        };
+        if depth == 3 {
+            return Err("shebang interpreter chain exceeds four files".to_owned());
+        }
+        current = interpreter;
+    }
+    Err("shebang interpreter chain exceeds four files".to_owned())
+}
+
+fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-
-    let mode = metadata.mode();
-    let owner = metadata.uid();
-    metadata.is_file()
-        && mode & 0o111 != 0
-        && mode & 0o022 == 0
-        && (owner == 0 || owner == rustix::process::geteuid().as_raw())
+    if !metadata.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    if metadata.mode() & 0o111 == 0 {
+        return Err("not executable".to_owned());
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err("group or other writable".to_owned());
+    }
+    validate_owner(metadata.uid(), uid)
 }
 
-#[cfg(not(unix))]
-fn is_trusted(metadata: &fs::Metadata) -> bool {
-    metadata.is_file()
+pub(crate) fn validate_owner(owner: u32, caller: u32) -> Result<(), String> {
+    if owner != 0 && owner != caller {
+        return Err("foreign owner".to_owned());
+    }
+    Ok(())
+}
+
+fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut prefix = [0_u8; 2];
+    if file.read_exact(&mut prefix).is_err() {
+        return Ok(None);
+    }
+    if prefix != *b"#!" {
+        return Ok(None);
+    }
+    let mut line = String::new();
+    file.take(4096)
+        .read_to_string(&mut line)
+        .map_err(|error| error.to_string())?;
+    let interpreter = line.split_whitespace().next().ok_or("empty shebang")?;
+    if !Path::new(interpreter).is_absolute() {
+        return Err("shebang interpreter is not absolute".to_owned());
+    }
+    Ok(Some(PathBuf::from(interpreter)))
 }
 
 impl VerifiedRuntime {
@@ -149,15 +204,9 @@ impl VerifiedRuntime {
         path: &Path,
         args: Vec<String>,
     ) -> Result<Self, Refused> {
-        let canonical =
-            fs::canonicalize(path).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
-        let metadata =
-            fs::metadata(&canonical).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
-        if !is_trusted(&metadata) {
-            return Err(Refused::from(Refusal::UntrustedFile));
-        }
-        let file_id =
-            FileId::observe(&canonical).ok_or_else(|| Refused::from(Refusal::UntrustedFile))?;
+        let uid = rustix::process::geteuid().as_raw();
+        let (canonical, file_id) =
+            trusted_file_chain(path, uid).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
         Ok(Self {
             handle: RuntimeHandle::mint(),
             entry_id,
@@ -165,7 +214,17 @@ impl VerifiedRuntime {
             canonical,
             args,
             file_id,
+            client_info: None,
+            env_keys: Vec::new(),
         })
+    }
+
+    /// Attaches launch-only settings before the runtime is issued.
+    #[must_use]
+    pub fn with_launch(mut self, client_info: Option<ClientInfo>, env_keys: Vec<String>) -> Self {
+        self.client_info = client_info;
+        self.env_keys = env_keys;
+        self
     }
 }
 
@@ -232,14 +291,10 @@ impl RuntimeRegistry {
     /// canonical path or file identity no longer matches verification.
     pub fn revalidate(&self, handle: &RuntimeHandle) -> Result<(), Refused> {
         let runtime = self.resolve(handle)?;
-        let canonical = fs::canonicalize(&runtime.canonical)
+        let uid = rustix::process::geteuid().as_raw();
+        let (canonical, file_id) = trusted_file_chain(&runtime.canonical, uid)
             .map_err(|_| Refused::from(Refusal::UntrustedFile))?;
-        let metadata =
-            fs::metadata(&canonical).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
-        if canonical != runtime.canonical
-            || !is_trusted(&metadata)
-            || FileId::observe(&canonical) != Some(runtime.file_id)
-        {
+        if canonical != runtime.canonical || file_id != runtime.file_id {
             return Err(Refused::from(Refusal::UntrustedFile));
         }
         Ok(())

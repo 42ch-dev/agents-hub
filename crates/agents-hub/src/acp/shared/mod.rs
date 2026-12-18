@@ -23,9 +23,9 @@ use crate::{
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest,
-    PromptRequest, RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate,
-    StopReason as AcpStopReason, TextContent, ToolCallContent, ToolCallUpdate,
+    AgentCapabilities, CancelNotification, ContentBlock, Implementation, InitializeRequest,
+    NewSessionRequest, PromptRequest, RequestPermissionRequest, SessionId, SessionNotification,
+    SessionUpdate, StopReason as AcpStopReason, TextContent, ToolCallContent, ToolCallUpdate,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
@@ -35,6 +35,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::acp::agentic::permission_response;
+use crate::acp_agent::{BASE_ENV_ALLOWLIST, ClientInfo};
 
 const STARTUP_BUDGET: Duration = Duration::from_secs(2);
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
@@ -468,7 +469,7 @@ async fn spawn_acp(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     cwd: &Path,
-) -> Result<(ProcessTree, TreeStdio, RuntimeHandle), Refused> {
+) -> Result<(ProcessTree, TreeStdio, RuntimeHandle, Option<ClientInfo>), Refused> {
     registry.revalidate(runtime)?;
     let verified = registry.resolve(runtime)?;
     let Transport::Acp { args } = &verified.transport else {
@@ -478,24 +479,15 @@ async fn spawn_acp(
         ));
     };
     let program = verified.canonical.clone();
+    let client_info = verified.client_info.clone();
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    const ENV_ALLOWLIST: &[&str] = &[
-        "PATH",
-        "HOME",
-        "USER",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "TERM",
-        "TMPDIR",
-        "SHELL",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "FIXTURE_PLAN",
-        "FIXTURE_PID_FILE",
-    ];
     let env: Vec<(String, OsString)> = std::env::vars_os()
-        .filter(|(key, _)| key.to_str().is_some_and(|key| ENV_ALLOWLIST.contains(&key)))
+        .filter(|(key, _)| {
+            key.to_str().is_some_and(|key| {
+                BASE_ENV_ALLOWLIST.contains(&key)
+                    || verified.env_keys.iter().any(|name| name == key)
+            })
+        })
         .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
         .collect();
     let spec = SpawnSpec {
@@ -509,7 +501,17 @@ async fn spawn_acp(
     };
     let spawned = supervisor.spawn(spec).await?;
     let (tree, stdio) = spawned.into_parts();
-    Ok((tree, stdio, runtime.clone()))
+    Ok((tree, stdio, runtime.clone(), client_info))
+}
+
+fn initialize_request(client_info: Option<&ClientInfo>) -> InitializeRequest {
+    let request = InitializeRequest::new(ProtocolVersion::V1);
+    match client_info {
+        Some(info) => {
+            request.client_info(Implementation::new(info.name.clone(), info.version.clone()))
+        }
+        None => request,
+    }
 }
 
 /// The ACP driver implementing the foundation driver contract.
@@ -540,7 +542,7 @@ impl AcpDriver {
     ) -> Result<AcpSession, Refused> {
         let declared = declared_capabilities();
         let deadlines = Deadlines::new();
-        let (mut tree, stdio, runtime_handle) =
+        let (mut tree, stdio, runtime_handle, client_info) =
             spawn_acp(&self.supervisor, runtime, registry, &options.cwd).await?;
 
         let active = watch::channel(false).0;
@@ -595,7 +597,7 @@ impl AcpDriver {
                     let init = match tokio::time::timeout(
                         deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
                         connection
-                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .send_request(initialize_request(client_info.as_ref()))
                             .block_task(),
                     )
                     .await
@@ -704,7 +706,7 @@ impl Driver for AcpDriver {
         let declared = declared_capabilities();
         let mut deadlines = Deadlines::new();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-        let (mut tree, stdio, runtime_handle) =
+        let (mut tree, stdio, runtime_handle, client_info) =
             spawn_acp(&self.supervisor, runtime, registry, &cwd).await?;
 
         let mode = PermissionMode::DenyAll;
@@ -741,7 +743,7 @@ impl Driver for AcpDriver {
                     let outcome = match tokio::time::timeout(
                         deadlines.remaining(HandshakeStage::Initialize, INITIALIZE_BUDGET),
                         connection
-                            .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                            .send_request(initialize_request(client_info.as_ref()))
                             .block_task(),
                     )
                     .await
@@ -968,6 +970,21 @@ impl Session for AcpSession {
 mod tests {
     use super::*;
     use crate::supervise::{AbortObservation, Cleanup, LeaderExit, ReclaimReason, TreeExit};
+
+    #[test]
+    fn initialize_request_applies_optional_client_info() {
+        assert!(initialize_request(None).client_info.is_none());
+        let info = ClientInfo {
+            name: "custom-client".to_owned(),
+            version: "2.5.1".to_owned(),
+        };
+        let sent = initialize_request(Some(&info))
+            .client_info
+            .expect("client info is sent");
+        assert_eq!(sent.name, "custom-client");
+        assert_eq!(sent.version, "2.5.1");
+        assert!(sent.title.is_none());
+    }
 
     #[test]
     fn handshake_latency_excludes_pre_connect_spawn_window() {

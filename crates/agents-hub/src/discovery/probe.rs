@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use std::time::{Duration, Instant};
@@ -449,79 +448,12 @@ fn quote(value: &str) -> String {
 
 /// Applies the runtime-probe file rules and bounded shebang chain validation.
 pub(crate) fn trusted_file(path: &Path, uid: u32) -> Result<(PathBuf, FileId), String> {
-    let mut current = path.to_path_buf();
-    for depth in 0..4 {
-        let metadata = fs::metadata(&current).map_err(|error| error.to_string())?;
-        validate_mode(&metadata, uid)?;
-        let canonical = fs::canonicalize(&current).map_err(|error| error.to_string())?;
-        if !canonical.is_file() {
-            return Err("not a regular file".to_owned());
-        }
-        use std::os::unix::fs::MetadataExt;
-        let identity = FileId {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            size: metadata.size(),
-            mtime_secs: metadata.mtime(),
-            mtime_nanos: u32::try_from(metadata.mtime_nsec())
-                .map_err(|_| "invalid mtime".to_owned())?,
-        };
-        let interpreter = shebang_interpreter(&canonical)?;
-        let Some(interpreter) = interpreter else {
-            return Ok((canonical, identity));
-        };
-        if depth == 3 {
-            return Err("shebang interpreter chain exceeds four files".to_owned());
-        }
-        current = interpreter;
-    }
-    Err("shebang interpreter chain exceeds four files".to_owned())
-}
-
-fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    if !metadata.is_file() {
-        return Err("not a regular file".to_owned());
-    }
-    if metadata.mode() & 0o111 == 0 {
-        return Err("not executable".to_owned());
-    }
-    if metadata.mode() & 0o022 != 0 {
-        return Err("group or other writable".to_owned());
-    }
-    validate_owner(metadata.uid(), uid)
-}
-
-fn validate_owner(owner: u32, caller: u32) -> Result<(), String> {
-    if owner != 0 && owner != caller {
-        return Err("foreign owner".to_owned());
-    }
-    Ok(())
-}
-
-fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
-    use std::io::Read as _;
-    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
-    let mut prefix = [0_u8; 2];
-    if file.read_exact(&mut prefix).is_err() {
-        return Ok(None);
-    }
-    if prefix != *b"#!" {
-        return Ok(None);
-    }
-    let mut line = String::new();
-    file.take(4096)
-        .read_to_string(&mut line)
-        .map_err(|error| error.to_string())?;
-    let interpreter = line.split_whitespace().next().ok_or("empty shebang")?;
-    if !Path::new(interpreter).is_absolute() {
-        return Err("shebang interpreter is not absolute".to_owned());
-    }
-    Ok(Some(PathBuf::from(interpreter)))
+    crate::handles::trusted_file_chain(path, uid)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
 
@@ -580,6 +512,7 @@ mod tests {
 
     #[test]
     fn ownership_predicate_accepts_root_and_rejects_foreign_nonroot() {
+        use crate::handles::validate_owner;
         assert!(validate_owner(0, 1001).is_ok(), "root owner is trusted");
         assert!(
             validate_owner(1001, 1001).is_ok(),
