@@ -653,11 +653,13 @@ async fn invalidated_registration_is_reverified_before_succeeding() {
 }
 
 #[cfg(feature = "acp")]
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(feature = "acp")]
 #[tokio::test]
 async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
     use agents_hub::AcpDriver;
 
-    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = ENV_LOCK.lock().await;
     let fixture = Fixture::new();
     let capture = fixture.cwd.join("child-env.txt");
@@ -738,5 +740,50 @@ async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
     assert_eq!(
         verified.env_keys,
         vec!["AGENTS_HUB_TEST_FORWARD".to_owned()]
+    );
+}
+
+#[cfg(all(feature = "acp", not(feature = "fixture")))]
+#[tokio::test]
+async fn direct_launch_refuses_fixture_env_keys_without_fixture_feature() {
+    use agents_hub::{AcpDriver, VerifiedRuntime};
+
+    let _guard = ENV_LOCK.lock().await;
+    let fixture = Fixture::new();
+    let capture = fixture.cwd.join("child-env.txt");
+    let capture_path = capture.to_string_lossy().into_owned();
+    let program = fixture.write_program(
+        "capture-acp",
+        "#!/bin/sh\n/usr/bin/env > \"$1\" || exit 1\nexit 1\n",
+        0o755,
+    );
+    // SAFETY: the static lock serializes process-environment mutation in this test binary.
+    unsafe {
+        std::env::set_var("FIXTURE_PLAN", "echo 1 1");
+    }
+    let verified = VerifiedRuntime::verify(
+        "fixture-env-sentinel".to_owned(),
+        Transport::Acp {
+            args: vec![capture_path],
+        },
+        &program,
+        Vec::new(),
+    )
+    .expect("verify capture program")
+    .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(verified);
+    let refusal = AcpDriver::new()
+        .probe(&runtime, &registry)
+        .await
+        .expect_err("fixture env key must be refused without fixture feature");
+    // SAFETY: the static lock serializes process-environment mutation in this test binary.
+    unsafe {
+        std::env::remove_var("FIXTURE_PLAN");
+    }
+    assert_eq!(refusal.code, Refusal::InvalidInput, "{refusal}");
+    assert!(
+        !capture.exists(),
+        "refused direct launch must not execute the program"
     );
 }

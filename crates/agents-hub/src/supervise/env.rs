@@ -82,8 +82,11 @@ pub(crate) fn credential_shaped_env_key(name: &str) -> bool {
 }
 
 /// Explicitly approved non-secret extension names for custom ACP runtimes.
-pub(crate) const ACP_EXTENSION_ENV_ALLOWLIST: &[&str] = &[
-    "AGENTS_HUB_TEST_FORWARD",
+const ACP_EXTENSION_ENV_ALLOWLIST: &[&str] = &["AGENTS_HUB_TEST_FORWARD"];
+
+/// Fixture-only extension names, compiled out of production builds.
+#[cfg(any(test, feature = "fixture"))]
+const ACP_FIXTURE_EXTENSION_ENV_ALLOWLIST: &[&str] = &[
     "FIXTURE_PID_FILE",
     "FIXTURE_PLAN",
     "FIXTURE_PLAN_FILE",
@@ -100,7 +103,14 @@ pub(crate) fn reserved_env_key(name: &str) -> bool {
 }
 
 fn approved_acp_extension_env_key(name: &str) -> bool {
-    ACP_EXTENSION_ENV_ALLOWLIST.contains(&name) && !credential_shaped_env_key(name)
+    if credential_shaped_env_key(name) {
+        return false;
+    }
+    #[cfg(any(test, feature = "fixture"))]
+    if ACP_FIXTURE_EXTENSION_ENV_ALLOWLIST.contains(&name) {
+        return true;
+    }
+    ACP_EXTENSION_ENV_ALLOWLIST.contains(&name)
 }
 
 /// Registration accepts only explicitly approved non-secret extensions outside reserved namespaces.
@@ -108,7 +118,7 @@ pub(crate) fn acp_registration_env_key_allowed(name: &str) -> bool {
     !reserved_env_key(name) && approved_acp_extension_env_key(name)
 }
 
-/// Final spawn accepts explicitly approved extensions, including fixture names for preverified launches.
+/// Final spawn accepts explicitly approved extensions, including fixture names in test or fixture builds.
 pub(crate) fn acp_spawn_env_key_allowed(name: &str) -> bool {
     approved_acp_extension_env_key(name)
 }

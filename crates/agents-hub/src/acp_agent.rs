@@ -2,7 +2,9 @@
 
 use crate::manifest::Manifest;
 use crate::refusal::{Refusal, Refused};
-use crate::supervise::env::{acp_registration_env_key_allowed, credential_shaped_env_key};
+use crate::supervise::env::{
+    acp_registration_env_key_allowed, credential_shaped_env_key, reserved_env_key,
+};
 
 /// Optional ACP client identity sent in the `initialize` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +153,12 @@ pub(crate) fn validate_acp_agent_spec(
             return Err(invalid_input(
                 &spec.id,
                 "env_keys must not name credential-shaped variables",
+            ));
+        }
+        if reserved_env_key(key) {
+            return Err(invalid_input(
+                &spec.id,
+                "env_keys must not name loader, fixture, or base host variables",
             ));
         }
         if !acp_registration_env_key_allowed(key) {
