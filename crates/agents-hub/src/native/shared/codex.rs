@@ -195,9 +195,11 @@ pub struct Connected {
     mode: PermissionMode,
 }
 
-#[cfg(any(test, feature = "fixture"))]
+// Fixture hooks are limited to test/debug builds; release builds compile them out
+// so the published crate never exposes a fixture Cargo feature.
+#[cfg(any(test, debug_assertions))]
 type AppClient = TestClient;
-#[cfg(not(any(test, feature = "fixture")))]
+#[cfg(not(any(test, debug_assertions)))]
 type AppClient = AsyncClient;
 
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
@@ -229,7 +231,7 @@ async fn spawn_app_client(
         .extra_args(verified.args.iter().cloned());
     let mut command = builder.build_command().map_err(sdk_error)?;
     apply_non_secret_env(&mut command);
-    #[cfg(any(test, feature = "fixture"))]
+    #[cfg(any(test, debug_assertions))]
     if catalog_home.is_none() {
         apply_fixture_environment(&mut command);
     }
@@ -647,13 +649,15 @@ impl Driver for CodexCatalogDriver {
     }
 }
 
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(any(test, debug_assertions))]
 struct TestClient {
     inner: Option<AsyncClient>,
     reclaimed: Option<std::path::PathBuf>,
 }
 
-#[cfg(any(test, feature = "fixture"))]
+// TestClient mirrors AsyncClient's SDK error type.
+#[allow(clippy::result_large_err)]
+#[cfg(any(test, debug_assertions))]
 impl TestClient {
     async fn initialize(&mut self, params: &InitializeParams) -> Result<(), codex_codes::Error> {
         self.inner
@@ -688,7 +692,7 @@ impl TestClient {
     }
 }
 
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(any(test, debug_assertions))]
 impl Drop for TestClient {
     fn drop(&mut self) {
         use std::os::unix::fs::MetadataExt;
@@ -707,7 +711,7 @@ impl Drop for TestClient {
     }
 }
 
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(any(test, debug_assertions))]
 fn wrap_client(client: AsyncClient, reclaimed: Option<std::path::PathBuf>) -> AppClient {
     TestClient {
         inner: Some(client),
@@ -715,31 +719,31 @@ fn wrap_client(client: AsyncClient, reclaimed: Option<std::path::PathBuf>) -> Ap
     }
 }
 
-#[cfg(not(any(test, feature = "fixture")))]
+#[cfg(not(any(test, debug_assertions)))]
 fn wrap_client(client: AsyncClient, _reclaimed: Option<std::path::PathBuf>) -> AppClient {
     client
 }
 
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(any(test, debug_assertions))]
 fn fixture_reclaim_file(catalog_home: Option<&Path>) -> Option<std::path::PathBuf> {
     catalog_home
         .map(|home| home.join("fixture-reclaimed"))
         .or_else(|| std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from))
 }
 
-#[cfg(not(any(test, feature = "fixture")))]
+#[cfg(not(any(test, debug_assertions)))]
 fn fixture_reclaim_file(_catalog_home: Option<&Path>) -> Option<std::path::PathBuf> {
     None
 }
 
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(any(test, debug_assertions))]
 fn write_reclaim_witness(path: Option<&Path>, content: &[u8]) {
     if let Some(path) = path {
         let _ = std::fs::write(path, content);
     }
 }
 
-#[cfg(not(any(test, feature = "fixture")))]
+#[cfg(not(any(test, debug_assertions)))]
 fn write_reclaim_witness(_path: Option<&Path>, _content: &[u8]) {}
 
 async fn reclaim_handshake_failure(
@@ -780,14 +784,14 @@ impl IntoInner for AsyncClient {
     }
 }
 
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(any(test, debug_assertions))]
 impl IntoInner for TestClient {
     fn into_inner(mut self) -> AsyncClient {
         self.inner.take().expect("live client")
     }
 }
 
-#[cfg(any(test, feature = "fixture"))]
+#[cfg(any(test, debug_assertions))]
 fn apply_fixture_environment(command: &mut tokio::process::Command) {
     for name in [
         "FIXTURE_PLAN",
