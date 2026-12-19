@@ -428,6 +428,8 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
     assert_eq!(report.driver, DriverId::PiRpc);
     assert_eq!(report.runtime, runtime);
     assert_eq!(report.negotiated, driver.declared());
+    assert_eq!(report.support, driver.support());
+    assert_eq!(report.negotiated, report.support.to_capabilities());
     assert_eq!(
         temp_probe_dirs(),
         before,

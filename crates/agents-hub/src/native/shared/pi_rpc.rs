@@ -18,9 +18,10 @@ use crate::supervise::{
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use crate::{
-    Attestation, Capabilities, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
+    FrameSink, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -139,6 +140,18 @@ fn declared_capabilities() -> Capabilities {
     }
 }
 
+fn support_levels() -> CapabilitySupportSet {
+    CapabilitySupportSet {
+        streaming: CapabilitySupport::Supported,
+        cancel: CapabilitySupport::Supported,
+        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+        destination_attestation: CapabilitySupport::ProtocolUnsupported,
+        permission_policy: CapabilitySupport::ProtocolUnsupported,
+        mcp_injection: CapabilitySupport::ProtocolUnsupported,
+        resume: CapabilitySupport::ProtocolUnsupported,
+    }
+}
+
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     if matches!(transport, Transport::Rpc { protocol, .. } if protocol.as_str() == PROTOCOL) {
         Ok(())
@@ -165,6 +178,10 @@ impl Driver for PiRpcDriver {
 
     fn declared(&self) -> Capabilities {
         declared_capabilities()
+    }
+
+    fn support(&self) -> CapabilitySupportSet {
+        support_levels()
     }
 
     async fn probe(
@@ -210,10 +227,16 @@ impl Driver for PiRpcDriver {
         match handshake {
             Ok(()) => {
                 ensure_reclaimed(&proof)?;
+                let support = support_levels().narrowed(&Capabilities {
+                    streaming: true,
+                    cancel: true,
+                    ..Capabilities::default()
+                });
                 Ok(ProbeReport {
                     runtime: runtime.clone(),
                     driver: DriverId::PiRpc,
-                    negotiated: declared_capabilities(),
+                    negotiated: support.to_capabilities(),
+                    support,
                     handshake: elapsed,
                 })
             }

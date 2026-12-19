@@ -41,7 +41,7 @@ This flow matches `crates/agents-hub-nshm/src/{lib.rs,views.rs}` and
 
 ```ts
 import { AgentsHub } from "agents-hub";
-import type { FrameView, RuntimeView } from "agents-hub";
+import type { CapabilitySupportView, FrameView, RuntimeView } from "agents-hub";
 
 const hub = await AgentsHub.open({ cwd: "/path/to/working-dir" });
 try {
@@ -51,18 +51,22 @@ try {
   // discovery.untrusted: string[]
   // discovery.probeFailed: string[]
   // discovery.spellings: { spelling, entry }[]  (command/alias -> manifest entry)
-  // discovery.adaptations: { entry, status, reason }[]
+  // discovery.adaptations: { entry, status, reason, support }[]
   //   status: "ready" | "unadapted" | "probe_failed"
+  //   support: CapabilitySupportView (all "unobserved" when no driver is registered)
 
   const runtime: RuntimeView | undefined = discovery.runtimes[0];
   if (runtime) {
     const capabilities = hub.capabilities(runtime);
     // capabilities: streaming, cancel, zeroToolSeal, destinationAttestation,
-    //   permissionPolicy, mcpInjection, resume
+    //   permissionPolicy, mcpInjection, resume (booleans)
+    const support: CapabilitySupportView = hub.capabilitySupport(runtime);
+    // support: same seven fields, each
+    //   "supported" | "not_implemented" | "protocol_unsupported" | "unobserved"
 
     try {
       const probe = await hub.probe(runtime);
-      console.log(runtime.entry, probe.driver, probe.handshakeMs, probe.negotiated);
+      console.log(runtime.entry, probe.driver, probe.handshakeMs, probe.negotiated, probe.support);
     } catch (error) {
       const refusal = AgentsHub.parseRefusal(error);
       if (refusal) console.error(refusal.code, refusal.message);
@@ -113,9 +117,21 @@ Call shapes:
 - `hub.discover()` returns opaque runtime handles plus `notInstalled`, `untrusted`,
   `probeFailed`, `spellings` and `adaptations`; it never returns executables or paths.
 - `hub.capabilities(runtime)` is synchronous and returns the driver's declared
-  capabilities.
+  capability booleans, the conservative projection of the support levels (a bool
+  is `true` only when its level is `"supported"`).
+- `hub.capabilitySupport(runtime)` is synchronous and returns the driver's
+  `CapabilitySupportView` levels (`"supported"`, `"not_implemented"`,
+  `"protocol_unsupported"` or `"unobserved"` per capability). `unobserved` means
+  declared by the driver but not confirmed on this host; it is not a failure,
+  and hard probe failures or untrusted files remain `probe_failed` adaptations
+  or probe refusals. A `ready` adaptation means a trusted installed runtime plus
+  a registered driver for its transport, not that every capability is supported.
 - `hub.probe(runtime)` runs a handshake without a model prompt and may reject with a
-  structured refusal.
+  structured refusal. Its `ProbeView` returns `support` after narrowing with
+  handshake evidence (`unobserved` where a `supported` level was not confirmed)
+  and `negotiated` equal to the supported projection.
+- `discovery.adaptations` rows carry `support` from the registered driver, or
+  all `unobserved` when no driver is registered for the transport.
 - `hub.openSession(runtime, contract)` accepts `{ profile, permissionMode, cwd,
   timeoutMs, model }`. `permissionMode` (`"denyAll"` or `"allowAll"`) and `model`
   (`{ provider?, modelId }`) are agentic-only overrides: on non-agentic profiles

@@ -16,10 +16,10 @@ use crate::supervise::{
     StdioMode, Supervisor, TreeStdio,
 };
 use crate::{
-    Attestation, Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelCatalog,
-    PermissionMode, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    readonly_reason,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
+    DriverId, FrameSink, ModelCatalog, PermissionMode, ProbeReport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, readonly_reason,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -389,6 +389,18 @@ fn declared_capabilities() -> Capabilities {
         permission_policy: true,
         mcp_injection: false,
         resume: false,
+    }
+}
+
+fn support_levels() -> CapabilitySupportSet {
+    CapabilitySupportSet {
+        streaming: CapabilitySupport::Supported,
+        cancel: CapabilitySupport::Supported,
+        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+        destination_attestation: CapabilitySupport::ProtocolUnsupported,
+        permission_policy: CapabilitySupport::Supported,
+        mcp_injection: CapabilitySupport::NotImplemented,
+        resume: CapabilitySupport::NotImplemented,
     }
 }
 
@@ -769,12 +781,15 @@ impl Driver for AcpDriver {
         declared_capabilities()
     }
 
+    fn support(&self) -> CapabilitySupportSet {
+        support_levels()
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ProbeReport, Refused> {
-        let declared = declared_capabilities();
         let mut deadlines = Deadlines::new();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let (mut tree, stdio, runtime_handle, client_info) =
@@ -783,7 +798,7 @@ impl Driver for AcpDriver {
         let mode = PermissionMode::DenyAll;
         let trace = HandshakeTrace::new(deadlines.started);
         let (ready_tx, mut ready_rx) =
-            oneshot::channel::<Result<(Duration, Capabilities), Refused>>();
+            oneshot::channel::<Result<(Duration, CapabilitySupportSet), Refused>>();
         let builder = Client
             .v1()
             .name("agents-hub")
@@ -824,7 +839,8 @@ impl Driver for AcpDriver {
                             task_trace.mark_stage(HandshakeStage::Initialize);
                             Ok((
                                 deadlines.handshake_latency(),
-                                declared.narrow(observed_from_agent(&init.agent_capabilities)),
+                                support_levels()
+                                    .narrowed(&observed_from_agent(&init.agent_capabilities)),
                             ))
                         }
                         Some(Err(error)) => Err(task_trace.classify_error(error)),
@@ -872,11 +888,12 @@ impl Driver for AcpDriver {
             }
             Err(refusal) => Err(deadlines.cleanup_error(refusal, &proof)),
         };
-        let (handshake, negotiated) = handshake?;
+        let (handshake, support) = handshake?;
         Ok(ProbeReport {
             runtime: runtime_handle,
             driver: DriverId::Acp,
-            negotiated,
+            negotiated: support.to_capabilities(),
+            support,
             handshake,
         })
     }

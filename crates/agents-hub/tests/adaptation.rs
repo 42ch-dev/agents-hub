@@ -3,9 +3,9 @@ use std::sync::Arc;
 use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    Adaptation, AdaptationReason, AdaptationStatus, AgentsHub, Capabilities, Driver, DriverId,
-    ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
-    Transport, classify, collapse_verdicts,
+    Adaptation, AdaptationReason, AdaptationStatus, AgentsHub, Capabilities, CapabilitySupport,
+    CapabilitySupportSet, Driver, DriverId, ProbeReport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, Transport, classify, collapse_verdicts,
 };
 
 struct StubDriver {
@@ -66,9 +66,12 @@ fn classify_precedence_covers_five_rows() {
     let empty = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
     let verified = || Discovered::Verified(RuntimeHandle::mint());
     let leak = "/tmp/host-home --profile sdk --mode rpc";
+    let unobserved = CapabilitySupportSet::all(CapabilitySupport::Unobserved);
+    let stub_support = CapabilitySupportSet::all(CapabilitySupport::NotImplemented);
     let check = |hub: &AgentsHub,
                  discovered: &Discovered,
-                 expected: (AdaptationStatus, AdaptationReason)| {
+                 expected: (AdaptationStatus, AdaptationReason),
+                 support: CapabilitySupportSet| {
         let adaptation = classify("opencode", &transport, discovered, hub);
         assert_eq!(
             adaptation,
@@ -76,6 +79,7 @@ fn classify_precedence_covers_five_rows() {
                 entry: "opencode".to_owned(),
                 status: expected.0,
                 reason: expected.1,
+                support,
             },
             "verdict {discovered:?}"
         );
@@ -89,6 +93,7 @@ fn classify_precedence_covers_five_rows() {
             AdaptationStatus::ProbeFailed,
             AdaptationReason::DiscoveryProbeFailed,
         ),
+        unobserved,
     );
     // Row 2: untrusted file payload is never forwarded and outranks a missing driver.
     check(
@@ -98,6 +103,7 @@ fn classify_precedence_covers_five_rows() {
             AdaptationStatus::ProbeFailed,
             AdaptationReason::UntrustedFile,
         ),
+        unobserved,
     );
     // Row 3: missing driver outranks verified and not-installed verdicts.
     for discovered in [verified(), Discovered::NotInstalled] {
@@ -108,6 +114,7 @@ fn classify_precedence_covers_five_rows() {
                 AdaptationStatus::Unadapted,
                 AdaptationReason::DriverNotRegistered,
             ),
+            unobserved,
         );
     }
     // Row 4: registered driver without an installed runtime.
@@ -115,12 +122,14 @@ fn classify_precedence_covers_five_rows() {
         &registered,
         &Discovered::NotInstalled,
         (AdaptationStatus::Unadapted, AdaptationReason::NotInstalled),
+        stub_support,
     );
     // Row 5: a registered driver with an installed runtime is ready.
     check(
         &registered,
         &verified(),
         (AdaptationStatus::Ready, AdaptationReason::None),
+        stub_support,
     );
 }
 

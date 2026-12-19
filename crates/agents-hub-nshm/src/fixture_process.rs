@@ -59,6 +59,7 @@ impl Driver for LatencyDriver {
             runtime: runtime.clone(),
             driver: self.id(),
             negotiated: self.declared(),
+            support: self.support(),
             handshake: Duration::ZERO,
         })
     }

@@ -16,10 +16,10 @@ use crate::supervise::{
     ReclaimRequest, Supervisor, TreeExit, apply_non_secret_env,
 };
 use crate::{
-    Attestation, Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelCatalog, ModelInfo,
-    ProbeReport, ProviderInfo, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    VerifiedRuntime, readonly_reason,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
+    DriverId, FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, StopReason,
+    Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime, readonly_reason,
 };
 use async_trait::async_trait;
 use deepseek_harness_sdk::{
@@ -408,6 +408,18 @@ fn declared_capabilities() -> Capabilities {
         permission_policy: false,
         mcp_injection: false,
         resume: false,
+    }
+}
+
+fn support_levels() -> CapabilitySupportSet {
+    CapabilitySupportSet {
+        streaming: CapabilitySupport::Supported,
+        cancel: CapabilitySupport::Supported,
+        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+        destination_attestation: CapabilitySupport::ProtocolUnsupported,
+        permission_policy: CapabilitySupport::NotImplemented,
+        mcp_injection: CapabilitySupport::ProtocolUnsupported,
+        resume: CapabilitySupport::NotImplemented,
     }
 }
 
@@ -821,6 +833,10 @@ impl Driver for DshDriver {
         declared_capabilities()
     }
 
+    fn support(&self) -> CapabilitySupportSet {
+        support_levels()
+    }
+
     async fn list_models(
         &self,
         _runtime: &RuntimeHandle,
@@ -874,10 +890,16 @@ impl Driver for DshDriver {
         drop(attempt_dir);
         reclaim?;
         result?;
+        let support = support_levels().narrowed(&Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        });
         Ok(ProbeReport {
             runtime: runtime.clone(),
             driver: self.id(),
-            negotiated: self.declared(),
+            negotiated: support.to_capabilities(),
+            support,
             handshake: started.elapsed(),
         })
     }

@@ -12,10 +12,11 @@ use crate::supervise::{
 };
 #[cfg(feature = "codex")]
 use crate::{
-    Attestation, Capabilities, CatalogSource, Driver, DriverId, FrameSink, ModelCatalog, ModelInfo,
-    ModelSelection, OneShotTask, PermissionMode, ProbeReport, ProviderInfo, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
+    DriverId, FrameSink, ModelCatalog, ModelInfo, ModelSelection, OneShotTask, PermissionMode,
+    ProbeReport, ProviderInfo, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
@@ -48,6 +49,18 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CodexDriver;
 
+fn support_levels() -> CapabilitySupportSet {
+    CapabilitySupportSet {
+        streaming: CapabilitySupport::Supported,
+        cancel: CapabilitySupport::Supported,
+        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+        destination_attestation: CapabilitySupport::ProtocolUnsupported,
+        permission_policy: CapabilitySupport::Supported,
+        mcp_injection: CapabilitySupport::NotImplemented,
+        resume: CapabilitySupport::NotImplemented,
+    }
+}
+
 #[async_trait]
 impl Driver for CodexDriver {
     fn id(&self) -> DriverId {
@@ -71,6 +84,10 @@ impl Driver for CodexDriver {
             mcp_injection: false,
             resume: false,
         }
+    }
+
+    fn support(&self) -> CapabilitySupportSet {
+        support_levels()
     }
 
     fn supports_one_shot(&self) -> bool {
@@ -120,10 +137,17 @@ impl Driver for CodexDriver {
                 write_reclaim_witness(reclaim_file.as_deref(), b"reclaimed");
                 drop(client);
                 ensure_reclaimed(proof)?;
+                let support = support_levels().narrowed(&Capabilities {
+                    streaming: true,
+                    cancel: true,
+                    permission_policy: true,
+                    ..Capabilities::default()
+                });
                 Ok(ProbeReport {
                     runtime: runtime.clone(),
                     driver: self.id(),
-                    negotiated: self.declared(),
+                    negotiated: support.to_capabilities(),
+                    support,
                     handshake: started.elapsed(),
                 })
             }
@@ -504,6 +528,10 @@ impl Driver for CodexCatalogDriver {
 
     fn declared(&self) -> Capabilities {
         CodexDriver.declared()
+    }
+
+    fn support(&self) -> CapabilitySupportSet {
+        CodexDriver.support()
     }
 
     fn supports_one_shot(&self) -> bool {

@@ -324,6 +324,8 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
     assert_eq!(report.driver, DriverId::Acp);
     assert_eq!(report.runtime, harness.runtime);
     assert_eq!(report.negotiated, declared());
+    assert_eq!(report.support, harness.driver.support());
+    assert_eq!(report.negotiated, report.support.to_capabilities());
     assert!(report.handshake > Duration::ZERO);
     assert!(report.handshake < Duration::from_secs(5));
 }

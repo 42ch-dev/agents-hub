@@ -536,6 +536,8 @@ pub struct ProbeReport {
     pub driver: DriverId,
     /// Declared capabilities intersected with observations.
     pub negotiated: super::Capabilities,
+    /// Driver support levels after probe narrowing; `negotiated` is its projection.
+    pub support: super::CapabilitySupportSet,
     /// Time spent completing the handshake.
     pub handshake: Duration,
 }
@@ -682,6 +684,10 @@ pub trait Driver: Send + Sync {
     fn transport(&self) -> Transport;
     /// Returns capabilities proven before any session is opened.
     fn declared(&self) -> super::Capabilities;
+    /// Returns honest support levels for every capability.
+    fn support(&self) -> super::CapabilitySupportSet {
+        super::CapabilitySupportSet::from_capabilities(self.declared())
+    }
     /// Performs a handshake without sending a model prompt.
     ///
     /// # Errors

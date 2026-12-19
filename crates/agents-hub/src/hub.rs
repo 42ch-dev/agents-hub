@@ -12,8 +12,8 @@ use crate::manifest::{Entry, Manifest};
 use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{
-    AgenticSession, Attestation, Capabilities, Driver, DriverId, FrameSink, ModelCatalog,
-    OneShotTask, PermissionMode, ProbeReport, PureReasoning, Session, SessionHandle,
+    AgenticSession, Attestation, Capabilities, CapabilitySupportSet, Driver, DriverId, FrameSink,
+    ModelCatalog, OneShotTask, PermissionMode, ProbeReport, PureReasoning, Session, SessionHandle,
     SessionOptions, SessionProfile, Transport, TurnOutcome, TurnRequest,
 };
 
@@ -317,6 +317,18 @@ impl AgentsHub {
     pub fn capabilities(&self, runtime: &RuntimeHandle) -> Result<Capabilities, Refused> {
         let transport = self.runtime_transport(runtime.as_str())?;
         Ok(self.driver(&transport)?.declared())
+    }
+
+    /// Returns the honest support levels of the runtime's driver.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without a driver.
+    pub fn capability_support(
+        &self,
+        runtime: &RuntimeHandle,
+    ) -> Result<CapabilitySupportSet, Refused> {
+        let transport = self.runtime_transport(runtime.as_str())?;
+        Ok(self.driver(&transport)?.support())
     }
 
     /// Performs the driver handshake for a registered runtime.
