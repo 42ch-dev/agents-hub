@@ -107,6 +107,7 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
     for (const runtime of real) {
       let capabilities = null;
       let capabilityCode = null;
+      let supportedProfiles = null;
       try {
         capabilities = hub.capabilities(runtime);
       } catch (error) {
@@ -114,9 +115,21 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
       }
       if (capabilities) {
         expect(capabilities.mcpInjection).toBe(false);
-        if (runtime.entry !== "omp") {
-          expect(capabilities.zeroToolSeal).toBe(false);
-          expect(capabilities.destinationAttestation).toBe(false);
+        expect(hub.capabilitySupport(runtime).mcpInjection).not.toBe("supported");
+        const pureReasoningSupport = hub.pureReasoningSupport(runtime);
+        supportedProfiles = hub.supportedProfiles(runtime);
+        if (runtime.entry === "omp") {
+          expect(pureReasoningSupport).toEqual({
+            zeroToolSeal: "supported",
+            destinationAttestation: "supported",
+          });
+          expect(supportedProfiles).toContain("pure_reasoning");
+        } else {
+          expect(
+            pureReasoningSupport.zeroToolSeal === "supported" &&
+              pureReasoningSupport.destinationAttestation === "supported",
+          ).toBe(false);
+          expect(supportedProfiles).not.toContain("pure_reasoning");
         }
       } else {
         expect(capabilityCode).toBe("UNSUPPORTED");
@@ -146,7 +159,7 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
       } else {
         expect(pureCode).toBe("UNSUPPORTED");
       }
-      if (capabilities && !capabilities.permissionPolicy) {
+      if (capabilities && !capabilities.permissionPolicy && supportedProfiles?.includes("agentic")) {
         let policyCode = null;
         try {
           await hub.openSession(runtime, { profile: "agentic", permissionMode: allowAll });
