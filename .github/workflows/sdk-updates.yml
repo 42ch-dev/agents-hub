@@ -1,0 +1,441 @@
+name: SDK updates
+
+# Daily scanner for tracked Rust SDK dependencies (`claude-codes`,
+# `codex-codes`, `deepseek-harness-sdk`, `agent-client-protocol`). Opens one PR
+# per updated SDK after running its scoped `cargo check` / `cargo test` inside
+# this job.
+#
+# `claude-codes`, `deepseek-harness-sdk`, and `agent-client-protocol` keep exact
+# `=X.Y.Z` pins; `codex-codes` keeps its `X.Y` caret requirement for in-range
+# patch updates (`Cargo.lock` only) and bumps `X.Y` on minor/major releases.
+#
+# Optional secret: `SDK_UPDATE_TOKEN` (fine-grained PAT or GitHub App token
+# with `contents: write`, `pull-requests: write`, and `issues: write`). When configured, opened
+# PRs trigger the `CI` workflow automatically. Without it, the workflow falls
+# back to `github.token` — GitHub does not fire `pull_request` workflows for
+# PRs created with `github.token`, so the in-job verification report is copied
+# into the PR body and maintainers can close/reopen the PR to trigger full CI.
+on:
+  schedule:
+    - cron: '23 1 * * *'
+  workflow_dispatch:
+    inputs:
+      crate:
+        description: Optional single SDK crate to check (default "all" scans all tracked SDKs).
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - claude-codes
+          - codex-codes
+          - deepseek-harness-sdk
+          - agent-client-protocol
+      dry_run:
+        description: Scan, update, and verify locally without pushing or opening a PR.
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: sdk-updates
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      updates: ${{ steps.scan.outputs.updates }}
+      has-updates: ${{ steps.scan.outputs.has-updates }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+
+      - name: Check crates.io for newer SDK versions
+        id: scan
+        env:
+          INPUT_CRATE: ${{ inputs.crate }}
+        run: |
+          set -euo pipefail
+          ARGS=(check --json)
+          if [ -n "$INPUT_CRATE" ] && [ "$INPUT_CRATE" != "all" ]; then
+            ARGS+=(--crate "$INPUT_CRATE")
+          fi
+          ALL_JSON="$(node tooling/ci/sdk-updates.mjs "${ARGS[@]}")"
+          UPDATES_JSON="$(printf '%s' "$ALL_JSON" | jq -c '[.[] | select(.updateAvailable == true)]')"
+          COUNT="$(printf '%s' "$UPDATES_JSON" | jq 'length')"
+
+          {
+            echo "### Tracked Rust SDK scan"
+            echo ""
+            echo "| Crate | Label | Current | Latest | Update |"
+            echo "| --- | --- | --- | --- | --- |"
+            printf '%s' "$ALL_JSON" | jq -r '.[] | "| `\(.crate)` | \(.label) | `\(.current)` | `\(.latest)` | \(if .updateAvailable then "**yes**" else "no" end) |"'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "updates<<__SDK_UPDATES_EOF__"
+            printf '%s\n' "$UPDATES_JSON"
+            echo "__SDK_UPDATES_EOF__"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$COUNT" -gt 0 ]; then
+            echo "has-updates=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has-updates=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  update:
+    name: update (${{ matrix.sdk.crate }})
+    needs: [scan]
+    if: needs.scan.outputs.has-updates == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: ${{ fromJson(needs.scan.outputs.updates) }}
+    steps:
+      - name: Select PR token source
+        id: token-info
+        env:
+          HAS_CUSTOM_TOKEN: ${{ secrets.SDK_UPDATE_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          echo "custom=${HAS_CUSTOM_TOKEN}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Check for existing open PR
+        id: existing
+        env:
+          GH_TOKEN: ${{ secrets.SDK_UPDATE_TOKEN || github.token }}
+          CRATE: ${{ matrix.sdk.crate }}
+          LATEST: ${{ matrix.sdk.latest }}
+        run: |
+          set -euo pipefail
+          BRANCH="deps/sdk-${CRATE}-${LATEST}"
+          EXACT_LABEL="${GITHUB_REPOSITORY_OWNER}:${BRANCH}"
+
+          OPEN_PRS="$(gh api --paginate --method GET "/repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&per_page=100" | jq -s 'add // []')"
+          EXISTING_NUMBER="$(printf '%s' "$OPEN_PRS" | jq -r --arg exact "$EXACT_LABEL" '[.[] | select(.head.label == $exact)][0].number // empty')"
+          EXISTING_DRAFT="$(printf '%s' "$OPEN_PRS" | jq -r --arg exact "$EXACT_LABEL" '[.[] | select(.head.label == $exact)][0].draft // false')"
+          SUPERSEDED_RE="^${GITHUB_REPOSITORY_OWNER}:deps/sdk-${CRATE}-[0-9]+\\.[0-9]+\\.[0-9]+$"
+          SUPERSEDED="$(printf '%s' "$OPEN_PRS" | jq -r --arg re "$SUPERSEDED_RE" --arg exact "$EXACT_LABEL" '[.[] | select(.head.label != $exact and (.head.label | test($re)) and (([.labels[].name] | index("sdk-update")) != null)) | .number] | join(",")')"
+
+          {
+            echo "number=${EXISTING_NUMBER}"
+            echo "draft=${EXISTING_DRAFT}"
+            echo "superseded=${SUPERSEDED}"
+            if [ -n "$EXISTING_NUMBER" ] && [ "$EXISTING_DRAFT" != "true" ]; then
+              echo "PR #${EXISTING_NUMBER} already open and ready for ${BRANCH}; skipping." >&2
+              echo "skip=true"
+            else
+              if [ -n "$EXISTING_NUMBER" ]; then
+                echo "Draft PR #${EXISTING_NUMBER} already open for ${BRANCH}; re-verifying and refreshing." >&2
+              fi
+              echo "skip=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        if: steps.existing.outputs.skip != 'true'
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        if: steps.existing.outputs.skip != 'true'
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: steps.existing.outputs.skip != 'true'
+        with:
+          prefix-key: sdk-update-${{ matrix.sdk.crate }}
+
+      - name: Apply manifest bump and refresh Cargo.lock
+        id: apply
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          CRATE: ${{ matrix.sdk.crate }}
+          LATEST: ${{ matrix.sdk.latest }}
+          MANIFESTS_JSON: ${{ toJson(matrix.sdk.manifests) }}
+        run: |
+          set -euo pipefail
+          BRANCH="deps/sdk-${CRATE}-${LATEST}"
+          git checkout -B "$BRANCH" HEAD
+          node tooling/ci/sdk-updates.mjs apply --crate "$CRATE" --version "$LATEST"
+
+          set +e
+          cargo update --package "$CRATE" > "${RUNNER_TEMP}/cargo-update.log" 2>&1
+          STATUS=$?
+          set -e
+          cat "${RUNNER_TEMP}/cargo-update.log"
+          if [ "$STATUS" -ne 0 ]; then
+            echo "lock_ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "lock_ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify driver compilation and unit tests
+        id: verify
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          FEATURE: ${{ matrix.sdk.feature }}
+          LOCK_OK: ${{ steps.apply.outputs.lock_ok }}
+        run: |
+          set -euo pipefail
+          CHECK_OK=false
+          FIXTURES_OK=false
+          TEST_OK=false
+          if [ "$LOCK_OK" = "true" ]; then
+            if cargo check -p agents-hub --no-default-features --features "$FEATURE" --all-targets > "${RUNNER_TEMP}/check-driver.log" 2>&1; then
+              CHECK_OK=true
+            fi
+            cat "${RUNNER_TEMP}/check-driver.log"
+
+            if cargo check -p agents-hub-fixtures --all-targets > "${RUNNER_TEMP}/check-fixtures.log" 2>&1; then
+              FIXTURES_OK=true
+            fi
+            cat "${RUNNER_TEMP}/check-fixtures.log"
+
+            if [ "$CHECK_OK" = "true" ]; then
+              if cargo test -p agents-hub --no-default-features --features "$FEATURE" --lib > "${RUNNER_TEMP}/test-driver.log" 2>&1; then
+                TEST_OK=true
+              fi
+              cat "${RUNNER_TEMP}/test-driver.log"
+            fi
+          fi
+
+          {
+            echo "check_ok=${CHECK_OK}"
+            echo "fixtures_ok=${FIXTURES_OK}"
+            echo "test_ok=${TEST_OK}"
+            if [ "$LOCK_OK" = "true" ] && [ "$CHECK_OK" = "true" ] && [ "$FIXTURES_OK" = "true" ] && [ "$TEST_OK" = "true" ]; then
+              echo "all_ok=true"
+            else
+              echo "all_ok=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write dry-run summary
+        if: steps.existing.outputs.skip != 'true' && inputs.dry_run == true
+        env:
+          CRATE: ${{ matrix.sdk.crate }}
+          CURRENT: ${{ matrix.sdk.current }}
+          LATEST: ${{ matrix.sdk.latest }}
+          LOCK_OK: ${{ steps.apply.outputs.lock_ok }}
+          CHECK_OK: ${{ steps.verify.outputs.check_ok }}
+          FIXTURES_OK: ${{ steps.verify.outputs.fixtures_ok }}
+          TEST_OK: ${{ steps.verify.outputs.test_ok }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Dry-run: \`${CRATE}\` ${CURRENT} -> ${LATEST}"
+            echo ""
+            echo "- \`cargo update\`: ${LOCK_OK}"
+            echo "- \`cargo check -p agents-hub --features ...\`: ${CHECK_OK}"
+            echo "- \`cargo check -p agents-hub-fixtures\`: ${FIXTURES_OK}"
+            echo "- \`cargo test -p agents-hub --lib\`: ${TEST_OK}"
+            echo ""
+            echo '```diff'
+            git diff -- 'Cargo.toml' 'crates/*/Cargo.toml'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build PR body
+        if: steps.existing.outputs.skip != 'true' && inputs.dry_run != true
+        env:
+          CRATE: ${{ matrix.sdk.crate }}
+          LABEL: ${{ matrix.sdk.label }}
+          CURRENT: ${{ matrix.sdk.current }}
+          LATEST: ${{ matrix.sdk.latest }}
+          FEATURE: ${{ matrix.sdk.feature }}
+          REPOSITORY: ${{ matrix.sdk.repository }}
+          MANIFESTS_JSON: ${{ toJson(matrix.sdk.manifests) }}
+          NOTES_JSON: ${{ toJson(matrix.sdk.notes) }}
+          LOCK_OK: ${{ steps.apply.outputs.lock_ok }}
+          CHECK_OK: ${{ steps.verify.outputs.check_ok }}
+          FIXTURES_OK: ${{ steps.verify.outputs.fixtures_ok }}
+          TEST_OK: ${{ steps.verify.outputs.test_ok }}
+          ALL_OK: ${{ steps.verify.outputs.all_ok }}
+          CUSTOM_TOKEN: ${{ steps.token-info.outputs.custom }}
+        run: |
+          set -euo pipefail
+          BODY_FILE="${RUNNER_TEMP}/sdk-pr-body.md"
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          {
+            echo "## Upgrade ${LABEL} SDK (\`${CRATE}\`) \`${CURRENT}\` -> \`${LATEST}\`"
+            echo ""
+            echo "- Crate: https://crates.io/crates/${CRATE}/${LATEST}"
+            if [ -n "$REPOSITORY" ]; then
+              echo "- Upstream repository: ${REPOSITORY}"
+            fi
+            echo "- Workflow run: ${RUN_URL}"
+            echo ""
+            echo "### Updated files"
+            CHANGED_FILES="$(git diff --name-only)"
+            if [ -n "$CHANGED_FILES" ]; then
+              while IFS= read -r changed; do
+                echo "- \`${changed}\`"
+              done <<< "$CHANGED_FILES"
+            else
+              echo "- (no tracked file changes)"
+            fi
+            echo ""
+            echo "### Verification (in workflow)"
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| \`cargo update -p ${CRATE}\` | $([ "$LOCK_OK" = "true" ] && echo "pass" || echo "**fail**") |"
+            echo "| \`cargo check -p agents-hub --no-default-features --features ${FEATURE} --all-targets\` | $([ "$CHECK_OK" = "true" ] && echo "pass" || echo "**fail**") |"
+            echo "| \`cargo check -p agents-hub-fixtures --all-targets\` | $([ "$FIXTURES_OK" = "true" ] && echo "pass" || echo "**fail**") |"
+            echo "| \`cargo test -p agents-hub --no-default-features --features ${FEATURE} --lib\` | $([ "$TEST_OK" = "true" ] && echo "pass" || echo "**fail**") |"
+            echo ""
+            if [ "$ALL_OK" != "true" ]; then
+              echo "> **Draft PR**: One or more verification checks failed. See the workflow run logs above for full diagnostics."
+              echo ""
+              for log in cargo-update.log check-driver.log check-fixtures.log test-driver.log; do
+                if [ -f "${RUNNER_TEMP}/${log}" ]; then
+                  echo "<details><summary>${log} (last 40 lines)</summary>"
+                  echo ""
+                  echo '```text'
+                  tail -n 40 "${RUNNER_TEMP}/${log}"
+                  echo '```'
+                  echo "</details>"
+                  echo ""
+                fi
+              done
+            fi
+            echo "### Review checklist"
+            printf '%s' "$NOTES_JSON" | jq -r '.[] | "- \(.)"'
+            if [ "$CUSTOM_TOKEN" != "true" ]; then
+              echo "- This PR was opened with \`GITHUB_TOKEN\`, so GitHub Actions does not automatically trigger \`CI\`. Close and reopen the PR (or push an update) to trigger the full CI matrix, or configure the \`SDK_UPDATE_TOKEN\` repository secret."
+            fi
+          } > "$BODY_FILE"
+
+      - name: Commit, push, and open or refresh pull request
+        if: steps.existing.outputs.skip != 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.SDK_UPDATE_TOKEN || github.token }}
+          CRATE: ${{ matrix.sdk.crate }}
+          CURRENT: ${{ matrix.sdk.current }}
+          LATEST: ${{ matrix.sdk.latest }}
+          MANIFESTS_JSON: ${{ toJson(matrix.sdk.manifests) }}
+          LOCK_OK: ${{ steps.apply.outputs.lock_ok }}
+          ALL_OK: ${{ steps.verify.outputs.all_ok }}
+          EXISTING_NUMBER: ${{ steps.existing.outputs.number }}
+          SUPERSEDED: ${{ steps.existing.outputs.superseded }}
+        run: |
+          set -euo pipefail
+          BRANCH="deps/sdk-${CRATE}-${LATEST}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          while IFS= read -r manifest; do
+            git add "$manifest"
+          done < <(printf '%s' "$MANIFESTS_JSON" | jq -r '.[]')
+          if [ "$LOCK_OK" = "true" ]; then
+            git add Cargo.lock
+          fi
+
+          if git diff --cached --quiet; then
+            echo "No changes staged; skipping PR."
+            exit 0
+          fi
+
+          git commit -m "chore(deps): bump ${CRATE} from ${CURRENT} to ${LATEST}"
+
+          # Authenticate via git env config only for this step so Cargo build scripts never see GH_TOKEN.
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="$AUTH_HEADER"
+          git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
+
+          if git rev-parse -q --verify "refs/remotes/origin/${BRANCH}" >/dev/null && \
+             git diff --quiet "refs/remotes/origin/${BRANCH}^{tree}" "HEAD^{tree}"; then
+            echo "Remote branch ${BRANCH} already has identical tree; skipping push."
+          else
+            git push --force-with-lease origin "$BRANCH"
+          fi
+
+          ensure_label() {
+            local name="$1"
+            local description="$2"
+            local color="$3"
+            local err
+            if gh api --method GET "/repos/${GITHUB_REPOSITORY}/labels/${name}" >/dev/null 2>&1; then
+              return 0
+            fi
+            if err="$(gh label create "$name" --description "$description" --color "$color" 2>&1)"; then
+              return 0
+            fi
+            # Another parallel matrix job may have created the label between GET and POST (HTTP 422).
+            if gh api --method GET "/repos/${GITHUB_REPOSITORY}/labels/${name}" >/dev/null 2>&1; then
+              return 0
+            fi
+            echo "::error::Failed to ensure label '${name}': ${err}" >&2
+            return 1
+          }
+
+          ensure_label dependencies "Pull requests that update a dependency file" 0366D6
+          ensure_label sdk-update "Automated Rust SDK dependency update" 1D76DB
+          if [ "$ALL_OK" != "true" ]; then
+            ensure_label needs-fix "Automated update requires manual fixes" D93F0B
+          fi
+
+          if [ -n "$EXISTING_NUMBER" ]; then
+            gh pr edit "$EXISTING_NUMBER" \
+              --title "chore(deps): bump ${CRATE} from ${CURRENT} to ${LATEST}" \
+              --body-file "${RUNNER_TEMP}/sdk-pr-body.md"
+            if [ "$ALL_OK" = "true" ]; then
+              gh pr edit "$EXISTING_NUMBER" --remove-label needs-fix 2>/dev/null || true
+              gh pr ready "$EXISTING_NUMBER"
+            else
+              gh pr edit "$EXISTING_NUMBER" --add-label needs-fix
+            fi
+            TARGET_PR="$EXISTING_NUMBER"
+          else
+            LABELS=(dependencies sdk-update)
+            PR_ARGS=(
+              --base main
+              --head "$BRANCH"
+              --title "chore(deps): bump ${CRATE} from ${CURRENT} to ${LATEST}"
+              --body-file "${RUNNER_TEMP}/sdk-pr-body.md"
+            )
+            if [ "$ALL_OK" != "true" ]; then
+              LABELS+=(needs-fix)
+              PR_ARGS+=(--draft)
+            fi
+            for label in "${LABELS[@]}"; do
+              PR_ARGS+=(--label "$label")
+            done
+            PR_URL="$(gh pr create "${PR_ARGS[@]}")"
+            TARGET_PR="$(printf '%s' "$PR_URL" | sed -E 's#.*/([0-9]+)$#\1#')"
+          fi
+
+          if [ -n "$SUPERSEDED" ]; then
+            IFS=',' read -ra OLD_PRS <<< "$SUPERSEDED"
+            for old_pr in "${OLD_PRS[@]}"; do
+              if [ -n "$old_pr" ] && [ "$old_pr" != "$TARGET_PR" ]; then
+                gh pr close "$old_pr" --comment "Superseded by #${TARGET_PR}."
+              fi
+            done
+          fi

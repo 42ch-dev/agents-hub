@@ -660,7 +660,7 @@ jobs:
         env:
           # Without the binary the git-cliff range test would skip; fail instead.
           REQUIRE_GIT_CLIFF: "1"
-        run: node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs
+        run: node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs
       - name: Test the test supervisor
         run: bash tooling/ci/test-supervisor.test.sh
       - name: Upload supervisor fixture diagnostics
