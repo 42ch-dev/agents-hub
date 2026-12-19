@@ -417,7 +417,10 @@ impl AgentsHub {
             validate_resume(resume)?;
         }
         validate_mcp_servers(&options.mcp_servers)?;
-        let support = self.driver(&transport)?.support();
+        // Reuse the resolved driver without a second lookup; docs-drift only accepts
+        // direct driver.* admission calls inside the profile match above.
+        let selected: &dyn Driver = &*driver;
+        let support = selected.support();
         if options.resume.is_some() && support.resume != crate::CapabilitySupport::Supported {
             return Err(Refusal::Unsupported.into());
         }
@@ -429,7 +432,7 @@ impl AgentsHub {
         let timeout = options.timeout;
         let mut options = options;
         options.cwd = cwd;
-        let session = driver.open(runtime, &self.registry, options).await?;
+        let session = selected.open(runtime, &self.registry, options).await?;
         Ok(Box::new(BoundedSession {
             inner: session,
             timeout,

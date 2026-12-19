@@ -373,21 +373,51 @@ mod tests {
         let dsh = DshDriver::default();
         let omp = OmpRpcDriver::new();
         let pi = PiRpcDriver::default();
-        let cases: [(&str, CapabilitySupportSet, &dyn Driver); 6] = [
-            ("acp", row(s, s, p, p, s, n, n), &acp),
-            ("claude", row(s, s, p, p, n, n, n), &claude),
-            ("codex", row(s, s, p, p, s, n, n), &codex),
-            ("dsh", row(s, s, p, p, n, p, n), &dsh),
-            ("omp-rpc", row(s, s, s, s, n, n, n), &omp),
-            ("pi-rpc", row(s, s, p, p, p, p, p), &pi),
+        let acp_declared = Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: true,
+            mcp_injection: false,
+            resume: false,
+        };
+        let cases: [(&str, CapabilitySupportSet, Capabilities, &dyn Driver); 6] = [
+            ("acp", row(s, s, p, p, s, s, s), acp_declared, &acp),
+            (
+                "claude",
+                row(s, s, p, p, n, n, n),
+                row(s, s, p, p, n, n, n).to_capabilities(),
+                &claude,
+            ),
+            (
+                "codex",
+                row(s, s, p, p, s, n, n),
+                row(s, s, p, p, s, n, n).to_capabilities(),
+                &codex,
+            ),
+            (
+                "dsh",
+                row(s, s, p, p, n, p, n),
+                row(s, s, p, p, n, p, n).to_capabilities(),
+                &dsh,
+            ),
+            (
+                "omp-rpc",
+                row(s, s, s, s, n, n, n),
+                row(s, s, s, s, n, n, n).to_capabilities(),
+                &omp,
+            ),
+            (
+                "pi-rpc",
+                row(s, s, p, p, p, p, p),
+                row(s, s, p, p, p, p, p).to_capabilities(),
+                &pi,
+            ),
         ];
-        for (name, expected, driver) in cases {
+        for (name, expected, declared, driver) in cases {
             assert_eq!(driver.support(), expected, "{name} support()");
-            assert_eq!(
-                driver.declared(),
-                expected.to_capabilities(),
-                "{name} declared()"
-            );
+            assert_eq!(driver.declared(), declared, "{name} declared()");
             for capability in Capabilities::NAMES {
                 assert_eq!(
                     driver.support().support_for(capability),

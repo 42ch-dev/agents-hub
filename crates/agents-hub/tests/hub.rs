@@ -1322,10 +1322,19 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
             url: "ftp://fixture.invalid/mcp".to_owned(),
         },
     };
+    let bad_env_key = McpServer {
+        name: "bad-env-key".to_owned(),
+        transport: McpTransport::Stdio {
+            command: "fixture-mcp".to_owned(),
+            args: Vec::new(),
+            env_keys: vec!["AWS_ACCESS_KEY_ID".to_owned()],
+        },
+    };
     for (label, servers) in [
         ("too many", too_many),
         ("duplicate", duplicate),
         ("bad url", vec![bad_url]),
+        ("credential env key", vec![bad_env_key]),
     ] {
         let error = fixture
             .hub
@@ -1340,6 +1349,11 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
         assert!(
             !error.message.contains("ftp://"),
             "{label} leaked the url: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("AWS_ACCESS_KEY_ID"),
+            "{label} leaked the env key: {}",
             error.message
         );
         assert_eq!(fixture.opened.load(Ordering::SeqCst), 0, "{label}");

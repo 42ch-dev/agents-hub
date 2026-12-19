@@ -10,10 +10,11 @@ use std::time::Duration;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, InitializeRequest,
-    InitializeResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-    PermissionOptionKind, PromptRequest, PromptResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionId, SessionNotification, SessionUpdate, StopReason,
-    TextContent, ToolCallUpdate, ToolCallUpdateFields,
+    InitializeResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities,
+    NewSessionRequest, NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest, SessionId,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCallUpdate,
+    ToolCallUpdateFields,
 };
 use agent_client_protocol::{Agent, Client, Result, Stdio};
 
@@ -36,13 +37,22 @@ enum Plan {
     PaddedInit { bytes: usize },
 }
 
-fn parse_plan() -> std::result::Result<(Plan, bool), String> {
+#[derive(Clone, Copy, Default)]
+struct Advertised {
+    load_session: bool,
+    http: bool,
+    sse: bool,
+    reject_load: bool,
+}
+
+fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
     let raw = std::env::var("FIXTURE_PLAN").unwrap_or_else(|_| "echo 3 8".to_owned());
     let ignore_term = raw.split_whitespace().any(|token| token == "ignore-term");
     let tokens: Vec<&str> = raw
         .split_whitespace()
         .filter(|token| *token != "ignore-term")
         .collect();
+    let mut advertised = Advertised::default();
     let plan = if tokens.is_empty() {
         Plan::Echo {
             frames: 1,
@@ -50,6 +60,16 @@ fn parse_plan() -> std::result::Result<(Plan, bool), String> {
         }
     } else {
         match tokens[0] {
+            "caps" => {
+                advertised.load_session = tokens.contains(&"load-session");
+                advertised.http = tokens.contains(&"http");
+                advertised.sse = tokens.contains(&"sse");
+                advertised.reject_load = tokens.contains(&"reject-load");
+                Plan::Echo {
+                    frames: 1,
+                    bytes: 8,
+                }
+            }
             "echo" => Plan::Echo {
                 frames: tokens
                     .get(1)
@@ -84,7 +104,10 @@ fn parse_plan() -> std::result::Result<(Plan, bool), String> {
             },
             "malformed" => Plan::Malformed,
             "eof" => Plan::Eof,
-            "load-session" => Plan::LoadSession,
+            "load-session" => {
+                advertised.load_session = true;
+                Plan::LoadSession
+            }
             "oversized-line" => Plan::OversizedLine,
             "padded-init" => Plan::PaddedInit {
                 bytes: tokens
@@ -111,7 +134,7 @@ fn parse_plan() -> std::result::Result<(Plan, bool), String> {
             other => return Err(format!("unknown FIXTURE_PLAN `{other}`")),
         }
     };
-    Ok((plan, ignore_term))
+    Ok((plan, ignore_term, advertised))
 }
 
 #[cfg(unix)]
@@ -128,6 +151,17 @@ fn ignore_sigterm() {
 
 #[cfg(not(unix))]
 fn ignore_sigterm() {}
+
+fn record_request(path: &Option<PathBuf>, method: &str, params: &impl serde::Serialize) {
+    let Some(path) = path else {
+        return;
+    };
+    let Ok(params) = serde_json::to_value(params) else {
+        return;
+    };
+    let line = serde_json::json!({"method": method, "params": params});
+    record_line(path, &line.to_string());
+}
 
 fn record_line(path: &PathBuf, line: &str) {
     let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
@@ -295,7 +329,7 @@ fn handle_prompt(
 }
 
 async fn run() -> Result<()> {
-    let (plan, ignore_term) = match parse_plan() {
+    let (plan, ignore_term, advertised) = match parse_plan() {
         Ok(value) => value,
         Err(message) => {
             eprintln!("{message}");
@@ -392,6 +426,7 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     let pid_file = init_pid_file();
+    let requests_file = std::env::var_os("FIXTURE_REQUESTS_FILE").map(PathBuf::from);
     let state = Arc::new(State {
         plan,
         pending: Mutex::new(None),
@@ -401,6 +436,8 @@ async fn run() -> Result<()> {
     let cancel_state = state.clone();
     let init_plan = plan;
     let new_plan = plan;
+    let new_requests = requests_file.clone();
+    let load_requests = requests_file;
     Agent
         .v1()
         .name("agents-hub-acp-fixture")
@@ -422,10 +459,9 @@ async fn run() -> Result<()> {
                         );
                     }
                 }
-                let capabilities = match init_plan {
-                    Plan::LoadSession => AgentCapabilities::new().load_session(true),
-                    _ => AgentCapabilities::new(),
-                };
+                let capabilities = AgentCapabilities::new()
+                    .load_session(advertised.load_session)
+                    .mcp_capabilities(McpCapabilities::new().http(advertised.http).sse(advertised.sse));
                 responder.respond(
                     InitializeResponse::new(initialize.protocol_version)
                         .agent_capabilities(capabilities),
@@ -434,11 +470,23 @@ async fn run() -> Result<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |_new_session: NewSessionRequest, responder, _cx| {
+            async move |new_session: NewSessionRequest, responder, _cx| {
                 if let Plan::DelayNew { millis } = new_plan {
                     tokio::time::sleep(Duration::from_millis(millis)).await;
                 }
+                record_request(&new_requests, "session/new", &new_session);
                 responder.respond(NewSessionResponse::new(SessionId::new("fixture-session")))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |load_session: LoadSessionRequest, responder, _cx| {
+                record_request(&load_requests, "session/load", &load_session);
+                if advertised.reject_load {
+                    responder.respond_with_internal_error("fixture rejects session/load")
+                } else {
+                    responder.respond(LoadSessionResponse::new())
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )

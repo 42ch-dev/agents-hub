@@ -16,9 +16,10 @@ use agents_hub::supervise::{
     ReclaimRequest, Supervisor, TreeExit,
 };
 use agents_hub::{
-    AcpAgentSpec, AgentsHub, Capabilities, ClientInfo, Driver, DriverId, FrameSink, PermissionMode,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason,
-    Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
+    FrameSink, McpServer, McpTransport, PermissionMode, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame,
+    TurnRequest, VerifiedRuntime,
 };
 use tempfile::TempDir;
 
@@ -35,6 +36,17 @@ struct HostEnv {
 }
 
 impl HostEnv {
+    fn remove(vars: &[&'static str]) -> Self {
+        let mut saved = Vec::with_capacity(vars.len());
+        for &name in vars {
+            saved.push((name, std::env::var_os(name)));
+            unsafe {
+                std::env::remove_var(name);
+            }
+        }
+        Self { saved }
+    }
+
     fn set(vars: &[(&'static str, &str)]) -> Self {
         let mut saved = Vec::with_capacity(vars.len());
         for &(name, value) in vars {
@@ -70,7 +82,11 @@ const SECRET_ENV: [(&str, &str); 6] = [
 ];
 
 fn fixture_env_keys() -> Vec<String> {
-    vec!["FIXTURE_PLAN".to_owned(), "FIXTURE_PID_FILE".to_owned()]
+    vec![
+        "FIXTURE_PLAN".to_owned(),
+        "FIXTURE_PID_FILE".to_owned(),
+        "FIXTURE_REQUESTS_FILE".to_owned(),
+    ]
 }
 
 fn enable_fixture_env(registry: &RuntimeRegistry, handle: &RuntimeHandle) -> RuntimeHandle {
@@ -119,6 +135,7 @@ struct Harness {
     _guard: MutexGuard<'static, ()>,
     cwd: PathBuf,
     pid_file: PathBuf,
+    requests_file: PathBuf,
     registry: RuntimeRegistry,
     runtime: RuntimeHandle,
     driver: AcpDriver,
@@ -137,10 +154,12 @@ impl Harness {
         set_mode(&target, 0o755);
         write_rc(&home);
         let pid_file = root.path().join("fixture-pids.txt");
+        let requests_file = root.path().join("fixture-requests.jsonl");
         // SAFETY: every test holds FIXTURE_LOCK while the fixture variables are read.
         unsafe {
             std::env::set_var("FIXTURE_PLAN", plan);
             std::env::set_var("FIXTURE_PID_FILE", &pid_file);
+            std::env::set_var("FIXTURE_REQUESTS_FILE", &requests_file);
         }
         let manifest = Manifest::parse(
             r#"{"version":1,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","transport":{"acp":{"args":[]}}}]}"#,
@@ -169,10 +188,20 @@ impl Harness {
             _guard: guard,
             cwd,
             pid_file,
+            requests_file,
             registry,
             runtime,
             driver: AcpDriver::new(),
         }
+    }
+
+    fn read_requests(&self) -> Vec<serde_json::Value> {
+        fs::read_to_string(&self.requests_file)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_str(line).expect("fixture request JSON"))
+            .collect()
     }
 
     fn options(&self, mode: PermissionMode) -> SessionOptions {
@@ -323,8 +352,14 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
     );
     assert_eq!(report.driver, DriverId::Acp);
     assert_eq!(report.runtime, harness.runtime);
-    assert_eq!(report.negotiated, declared());
-    assert_eq!(report.support, harness.driver.support());
+    let expected_support = harness
+        .driver
+        .support()
+        .with("resume", CapabilitySupport::ProtocolUnsupported);
+    assert_eq!(report.support, expected_support);
+    assert_eq!(report.negotiated, expected_support.to_capabilities());
+    assert!(report.negotiated.mcp_injection);
+    assert!(!report.negotiated.resume);
     assert_eq!(report.negotiated, report.support.to_capabilities());
     assert!(report.handshake > Duration::ZERO);
     assert!(report.handshake < Duration::from_secs(5));
@@ -537,7 +572,13 @@ async fn attest_refuses_unsupported_and_unknown_runtime_is_deterministic() {
         )
         .await
         .expect("open session");
-    assert_eq!(session.capabilities(), declared());
+    assert_eq!(
+        session.capabilities(),
+        Capabilities {
+            mcp_injection: true,
+            ..declared()
+        }
+    );
     let refusal = session.attest().await.expect_err("attest must refuse");
     assert_eq!(refusal.code, Refusal::Unsupported);
     let unknown = harness
@@ -1070,7 +1111,47 @@ async fn one_shot_turn_is_unsupported() {
 }
 
 #[tokio::test]
-async fn advertised_load_session_does_not_grant_undeclared_resume() {
+async fn probe_advertisement_drives_support_levels() {
+    let harness = Harness::new("caps load-session http").await;
+    let report = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect("probe advertised peer");
+    assert_eq!(report.support.resume, CapabilitySupport::Supported);
+    assert_eq!(report.support.mcp_injection, CapabilitySupport::Supported);
+    assert_eq!(report.support, harness.driver.support());
+    assert!(report.negotiated.resume);
+    assert!(report.negotiated.mcp_injection);
+    assert_eq!(report.negotiated, report.support.to_capabilities());
+
+    harness.set_plan("caps");
+    let bare = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect("probe bare peer");
+    assert_eq!(
+        bare.support.resume,
+        CapabilitySupport::ProtocolUnsupported
+    );
+    assert_eq!(bare.support.mcp_injection, CapabilitySupport::Supported);
+    assert!(!bare.negotiated.resume);
+    assert!(bare.negotiated.mcp_injection);
+
+    harness.set_plan("caps load-session http sse");
+    let full = harness
+        .driver
+        .probe(&harness.runtime, &harness.registry)
+        .await
+        .expect("probe full peer");
+    assert_eq!(full.support, harness.driver.support());
+    assert!(full.negotiated.resume);
+    assert!(full.negotiated.mcp_injection);
+}
+
+#[tokio::test]
+async fn advertised_load_session_grants_resume_and_mcp_capabilities() {
     let harness = Harness::new("load-session").await;
     let session = harness
         .driver
@@ -1087,9 +1168,358 @@ async fn advertised_load_session_does_not_grant_undeclared_resume() {
     assert!(capabilities.permission_policy);
     assert!(!capabilities.zero_tool_seal);
     assert!(!capabilities.destination_attestation);
-    assert!(!capabilities.mcp_injection);
-    assert!(!capabilities.resume);
+    assert!(capabilities.mcp_injection);
+    assert!(capabilities.resume);
+    let requests = harness.read_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "session/new");
+    assert_eq!(requests[0]["params"]["mcpServers"], serde_json::json!([]));
     session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
+    let harness = Harness::new("caps load-session http sse").await;
+    let _env = HostEnv::set(&[("MCP_EXTRA_VALUE", "wire-value")]);
+    let _absent = HostEnv::remove(&["MCP_ABSENT_VALUE"]);
+    let options = harness
+        .options(PermissionMode::DenyAll)
+        .with_mcp_servers(vec![
+            McpServer {
+                name: "local-tools".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "fixture-mcp".to_owned(),
+                    args: vec!["--stdio".to_owned(), "serve".to_owned()],
+                    env_keys: vec![
+                        "MCP_EXTRA_VALUE".to_owned(),
+                        "MCP_ABSENT_VALUE".to_owned(),
+                    ],
+                },
+            },
+            McpServer {
+                name: "remote-http".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://fixture.invalid/mcp".to_owned(),
+                },
+            },
+            McpServer {
+                name: "remote-sse".to_owned(),
+                transport: McpTransport::Sse {
+                    url: "https://fixture.invalid/sse".to_owned(),
+                },
+            },
+        ]);
+    let session = harness
+        .driver
+        .open(&harness.runtime, &harness.registry, options)
+        .await
+        .expect("open session with MCP servers");
+    let capabilities = session.capabilities();
+    assert!(capabilities.mcp_injection);
+    assert!(capabilities.resume);
+    let requests = harness.read_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "session/new");
+    let params = &requests[0]["params"];
+    assert_eq!(
+        params["cwd"],
+        harness.cwd.to_str().expect("harness cwd UTF-8")
+    );
+    let servers = params["mcpServers"]
+        .as_array()
+        .expect("mcpServers must be an array");
+    assert_eq!(servers.len(), 3);
+    assert_eq!(servers[0]["name"], "local-tools");
+    assert!(servers[0].get("type").is_none());
+    assert_eq!(servers[0]["command"], "fixture-mcp");
+    assert_eq!(servers[0]["args"], serde_json::json!(["--stdio", "serve"]));
+    assert_eq!(
+        servers[0]["env"],
+        serde_json::json!([{"name": "MCP_EXTRA_VALUE", "value": "wire-value"}])
+    );
+    assert_eq!(servers[1]["name"], "remote-http");
+    assert_eq!(servers[1]["type"], "http");
+    assert_eq!(servers[1]["url"], "https://fixture.invalid/mcp");
+    assert_eq!(servers[2]["name"], "remote-sse");
+    assert_eq!(servers[2]["type"], "sse");
+    assert_eq!(servers[2]["url"], "https://fixture.invalid/sse");
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn resume_sends_session_load_with_token_cwd_and_mcp_servers() {
+    let harness = Harness::new("caps load-session http").await;
+    let options = harness
+        .options(PermissionMode::DenyAll)
+        .with_resume(Some("prior-session-token".to_owned()))
+        .with_mcp_servers(vec![
+            McpServer {
+                name: "local-tools".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "fixture-mcp".to_owned(),
+                    args: vec!["--stdio".to_owned()],
+                    env_keys: Vec::new(),
+                },
+            },
+            McpServer {
+                name: "remote-http".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://fixture.invalid/mcp".to_owned(),
+                },
+            },
+        ]);
+    let session = harness
+        .driver
+        .open(&harness.runtime, &harness.registry, options)
+        .await
+        .expect("resume session");
+    let capabilities = session.capabilities();
+    assert!(capabilities.resume);
+    assert!(capabilities.mcp_injection);
+    let requests = harness.read_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "session/load");
+    let params = &requests[0]["params"];
+    assert_eq!(params["sessionId"], "prior-session-token");
+    assert_eq!(
+        params["cwd"],
+        harness.cwd.to_str().expect("harness cwd UTF-8")
+    );
+    let servers = params["mcpServers"]
+        .as_array()
+        .expect("mcpServers must be an array");
+    assert_eq!(servers.len(), 2);
+    assert_eq!(servers[0]["name"], "local-tools");
+    assert_eq!(servers[0]["command"], "fixture-mcp");
+    assert_eq!(servers[1]["name"], "remote-http");
+    assert_eq!(servers[1]["type"], "http");
+
+    let sink = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "resume-turn".to_owned(),
+            },
+            &sink,
+        )
+        .await
+        .expect("resumed turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let frames = sink.take();
+    assert_eq!(frames.len(), 1);
+    assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "f0:xxxxx"));
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn resume_is_refused_before_session_request_without_load_session_advertisement() {
+    let harness = Harness::new("caps").await;
+    for plan in ["caps", "caps http sse"] {
+        harness.set_plan(plan);
+        let error = harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                harness
+                    .options(PermissionMode::DenyAll)
+                    .with_resume(Some("prior-session-token".to_owned())),
+            )
+            .await
+            .err()
+            .expect("resume requires the load_session advertisement");
+        assert_eq!(error.code, Refusal::Unsupported, "{plan}: {error}");
+        assert!(
+            !error.message.contains("prior-session-token"),
+            "{plan} leaked the token: {}",
+            error.message
+        );
+        assert!(harness.read_requests().is_empty(), "{plan}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
+    let harness = Harness::new("caps http load-session").await;
+    let sse = McpServer {
+        name: "remote-sse".to_owned(),
+        transport: McpTransport::Sse {
+            url: "https://fixture.invalid/sse".to_owned(),
+        },
+    };
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_mcp_servers(vec![sse.clone()]),
+        )
+        .await
+        .err()
+        .expect("SSE must be refused when unadvertised");
+    assert_eq!(error.code, Refusal::Unsupported, "{error}");
+    assert!(harness.read_requests().is_empty());
+
+    harness.set_plan("caps load-session");
+    for (label, transport) in [
+        (
+            "http",
+            McpTransport::Http {
+                url: "https://fixture.invalid/mcp".to_owned(),
+            },
+        ),
+        ("sse", sse.transport.clone()),
+    ] {
+        let error = harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                harness
+                    .options(PermissionMode::DenyAll)
+                    .with_mcp_servers(vec![McpServer {
+                        name: "remote".to_owned(),
+                        transport,
+                    }]),
+            )
+            .await
+            .err()
+            .expect("unadvertised remote transport must be refused");
+        assert_eq!(error.code, Refusal::Unsupported, "{label}: {error}");
+        assert!(harness.read_requests().is_empty(), "{label}");
+    }
+
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_mcp_servers(vec![McpServer {
+                    name: "local-tools".to_owned(),
+                    transport: McpTransport::Stdio {
+                        command: "fixture-mcp".to_owned(),
+                        args: Vec::new(),
+                        env_keys: Vec::new(),
+                    },
+                }]),
+        )
+        .await
+        .expect("stdio MCP transport is always supported");
+    assert!(session.capabilities().mcp_injection);
+    let requests = harness.read_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "session/new");
+    assert_eq!(requests[0]["params"]["mcpServers"][0]["name"], "local-tools");
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn rejected_session_load_maps_to_capability_unproven() {
+    let harness = Harness::new("caps load-session reject-load").await;
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_resume(Some("prior-session-token".to_owned())),
+        )
+        .await
+        .err()
+        .expect("peer rejection must refuse resume");
+    assert_eq!(error.code, Refusal::CapabilityUnproven, "{error}");
+    let requests = harness.read_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "session/load");
+    assert_eq!(requests[0]["params"]["sessionId"], "prior-session-token");
+}
+
+#[tokio::test]
+async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_request() {
+    let harness = Harness::new("caps").await;
+    let fixture = harness
+        ._root
+        .path()
+        .join("home")
+        .join("bin")
+        .join("acp-peer-fixture");
+    let transport = Transport::Acp { args: Vec::new() };
+    let verified = VerifiedRuntime::verify(
+        "acp-fixture".to_owned(),
+        transport.clone(),
+        &fixture,
+        Vec::new(),
+    )
+    .expect("verify fixture")
+    .with_launch(None, fixture_env_keys());
+    let hub = AgentsHub::new().with_cwd(&harness.cwd);
+    let handle = hub.registry().issue(verified);
+    hub.register_runtime(&handle, transport);
+
+    for (label, options) in [
+        (
+            "invalid resume",
+            SessionOptions::new(&harness.cwd).with_resume(Some("bad token".to_owned())),
+        ),
+        (
+            "invalid mcp name",
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
+                name: "Bad".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://fixture.invalid/mcp".to_owned(),
+                },
+            }]),
+        ),
+        (
+            "credential mcp env key",
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
+                name: "bad-env-key".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "fixture-mcp".to_owned(),
+                    args: Vec::new(),
+                    env_keys: vec!["AWS_ACCESS_KEY_ID".to_owned()],
+                },
+            }]),
+        ),
+    ] {
+        let error = hub
+            .open_session(&handle, options)
+            .await
+            .err()
+            .expect("invalid options must be refused");
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
+        assert!(harness.read_requests().is_empty(), "{label}");
+    }
+
+    let resume = hub
+        .open_session(
+            &handle,
+            SessionOptions::new(&harness.cwd).with_resume(Some("prior-session-token".to_owned())),
+        )
+        .await
+        .err()
+        .expect("unadvertised load_session must be refused");
+    assert_eq!(resume.code, Refusal::Unsupported, "{resume}");
+    let http = hub
+        .open_session(
+            &handle,
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
+                name: "remote-http".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://fixture.invalid/mcp".to_owned(),
+                },
+            }]),
+        )
+        .await
+        .err()
+        .expect("unadvertised HTTP transport must be refused");
+    assert_eq!(http.code, Refusal::Unsupported, "{http}");
+    assert!(harness.read_requests().is_empty());
 }
 
 #[tokio::test]

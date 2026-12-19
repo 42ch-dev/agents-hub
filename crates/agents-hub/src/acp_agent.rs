@@ -209,8 +209,8 @@ pub(crate) fn validate_mcp_servers(servers: &[McpServer]) -> Result<(), Refused>
     }
     for (index, server) in servers.iter().enumerate() {
         if !valid_id(&server.name) {
-            return Err(invalid_id(
-                "id must be non-empty, at most 64 bytes, and match [a-z0-9][a-z0-9-_]*",
+            return Err(invalid_value(
+                "names must be non-empty, at most 64 bytes, and match [a-z0-9][a-z0-9-_]*",
             ));
         }
         if servers[..index].iter().any(|prior| prior.name == server.name) {
@@ -234,8 +234,8 @@ pub(crate) fn validate_mcp_servers(servers: &[McpServer]) -> Result<(), Refused>
 /// or URL violate the MCP server limits; errors name the server, never a value.
 pub fn validate_mcp_server(server: &McpServer) -> Result<(), Refused> {
     if !valid_id(&server.name) {
-        return Err(invalid_id(
-            "id must be non-empty, at most 64 bytes, and match [a-z0-9][a-z0-9-_]*",
+        return Err(invalid_value(
+            "names must be non-empty, at most 64 bytes, and match [a-z0-9][a-z0-9-_]*",
         ));
     }
     validate_mcp_transport(server)

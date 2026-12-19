@@ -1003,6 +1003,17 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
             },
         };
         assert_invalid(&server, label, &[name]);
+        let error = validate_mcp_server(&server).expect_err(label);
+        assert!(
+            error.message.contains("mcp_servers:"),
+            "{label}: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("entry id"),
+            "{label}: {}",
+            error.message
+        );
     }
     for (label, program) in [
         ("empty program", String::new()),
@@ -1049,6 +1060,11 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         "SESSION_TOKEN",
         "CLIENT_SECRET",
         "AWS_CREDENTIAL",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_ACCESS_KEY",
+        "AZURE_KEY_ID",
+        "TLS_PRIVATE_KEY",
+        "SIGNING_KEY",
         "DB_PASSWORD",
         "DB_PASSWD",
         "AUTH_HEADER",
