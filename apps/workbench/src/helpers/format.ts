@@ -1,0 +1,295 @@
+import type {
+  DestinationView,
+  DiscoveryView,
+  FrameView,
+  ModelCatalogView,
+  ModelView,
+  PermissionMode,
+  ProviderView,
+  RefusalCode,
+  RuntimeView,
+} from "agents-hub";
+import { t } from "nsh/i18n";
+
+export type ExecutionMode = "real" | "loopback";
+export type Profile = "agentic" | "pure_reasoning" | "one_shot";
+export type PolicyChoice = "none" | "allowAll" | "denyAll";
+export type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed" | "attention";
+
+export const ONE_SHOT_DEADLINE_MS = 30_000;
+export const MAX_FRAMES = 500;
+
+export type SessionInfo = {
+  entry: string;
+  handle: string;
+  profile: Profile;
+  mode: PermissionMode | null;
+};
+
+export type Selection = {
+  entry: string;
+  spelling: string;
+  handle: string | null;
+};
+
+function envString(key: string): string {
+  const value = process.env[key];
+  return typeof value === "string" ? value : "";
+}
+
+export function loopbackDefaults(): DestinationView {
+  return {
+    provider: "loopback",
+    modelId: envString("AGENTS_HUB_LOOPBACK_MODEL") || "synthetic-model",
+    api: "openai-completions",
+    baseUrl: envString("AGENTS_HUB_LOOPBACK_BASE_URL") || "http://127.0.0.1:43117/v1",
+  };
+}
+
+export function fixtureConsent(): DestinationView {
+  return {
+    provider: "fixture",
+    modelId: "fixture-model",
+    api: "fixture",
+    baseUrl: "https://fixture.invalid",
+  };
+}
+
+export function realDefaults(): DestinationView {
+  return {
+    provider: "",
+    modelId: "",
+    api: "",
+    baseUrl: "",
+  };
+}
+
+export const CATALOG_UNSUPPORTED_COPY =
+  "Model catalog unavailable for this runtime (UNSUPPORTED). Provider & Model cannot be read; sessions may still be available.";
+
+export const NOT_PROVIDED_DESTINATION = "Not provided / runtime-managed";
+
+export const ZERO_COST_GUARD_COPY =
+  "Zero-cost mode only runs fixture-scripted agentic or pure_reasoning demos and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for one_shot or real agentic sessions.";
+
+export function destinationDisplay(value: string, editable: boolean): string {
+  if (!editable && value === "") return t("catalog.notProvided");
+  return value;
+}
+
+export function destinationInfoText(destination: DestinationView): string {
+  return t("catalog.destinationInfo", {
+    provider: destination.provider || t("catalog.notProvided"),
+    modelId: destination.modelId || t("catalog.notProvided"),
+    api: destinationDisplay(destination.api, false),
+    baseUrl: destinationDisplay(destination.baseUrl, false),
+  });
+}
+
+function parseHttpUrl(url: string): URL | null {
+  try {
+    const parsed = new URL(url.trim());
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function isLoopbackUrl(url: string): boolean {
+  const parsed = parseHttpUrl(url);
+  return parsed !== null && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
+}
+
+export function validateDestination(
+  destination: DestinationView,
+  mode: ExecutionMode,
+  entry: string | null,
+): string | null {
+  const baseUrl = destination.baseUrl.trim();
+  const loopbackOnly = mode === "loopback" && (entry === null || !isFixtureEntry(entry));
+  if (baseUrl === "") return loopbackOnly ? t("catalog.invalidLoopback") : null;
+  const parsed = parseHttpUrl(baseUrl);
+  if (parsed === null) return t("catalog.invalidUrl");
+  if (loopbackOnly && parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") {
+    return t("catalog.invalidLoopback");
+  }
+  return null;
+}
+
+export function zeroCostBlock(
+  mode: ExecutionMode,
+  entry: string | null,
+  profile: Profile,
+  consent: DestinationView,
+): string | null {
+  if (mode !== "loopback") return null;
+  const copy = t("policy.zeroCostGuard");
+  if (entry === null) return copy;
+  if (isFixtureEntry(entry)) return profile === "one_shot" ? copy : null;
+  if (entry === "omp" && profile === "pure_reasoning" && isLoopbackUrl(consent.baseUrl)) {
+    return null;
+  }
+  return copy;
+}
+
+export function catalogDestination(providerId: string, model: ModelView): DestinationView {
+  return {
+    provider: providerId,
+    modelId: model.modelId,
+    api: model.api ?? "",
+    baseUrl: model.baseUrl ?? "",
+  };
+}
+
+export function catalogDestinations(
+  catalog: ModelCatalogView,
+): { provider: string; model: ModelView; destination: DestinationView }[] {
+  return catalog.providers.flatMap((provider) =>
+    provider.models.map((model) => ({
+      provider: provider.id,
+      model,
+      destination: catalogDestination(provider.id, model),
+    })),
+  );
+}
+
+function readonlyReasonCopy(readonlyReason: string | null): string {
+  if (readonlyReason === null) return "";
+  switch (readonlyReason) {
+    case "fixture_managed_destination":
+      return t("readonly_reason.fixture_managed_destination");
+    case "runtime_managed_destination":
+      return t("readonly_reason.runtime_managed_destination");
+    case "driver_pinned_destination":
+      return t("readonly_reason.driver_pinned_destination");
+    default:
+      return readonlyReason;
+  }
+}
+
+export function catalogReadonlyCopy(readonlyReason: string | null): string {
+  return t("catalog.readonly", { reason: readonlyReasonCopy(readonlyReason) });
+}
+
+export function isFixtureEntry(entry: string): boolean {
+  return entry.startsWith("fixture-");
+}
+
+export function allowedRuntimes(mode: ExecutionMode, discovery: DiscoveryView | null): RuntimeView[] {
+  if (!discovery) return [];
+  if (mode === "real") return discovery.runtimes.filter((runtime) => !isFixtureEntry(runtime.entry));
+  const list = discovery.runtimes.filter(
+    (runtime) => runtime.entry === "fixture-scripted" || runtime.entry === "omp",
+  );
+  return [...list].sort((a, b) => {
+    if (a.entry === "fixture-scripted" && b.entry !== "fixture-scripted") return -1;
+    if (b.entry === "fixture-scripted" && a.entry !== "fixture-scripted") return 1;
+    return 0;
+  });
+}
+
+export function handlePrefix(handle: string): string {
+  return handle.length > 11 ? `${handle.slice(0, 11)}…` : handle;
+}
+
+export function frameDetail(frame: FrameView): string {
+  switch (frame.kind) {
+    case "text":
+    case "thought":
+      return frame.delta;
+    case "tool_call":
+      return `${frame.name} ${JSON.stringify(frame.input) ?? String(frame.input)}`;
+    case "tool_call_update":
+      return `${frame.id} ${frame.output}`;
+    case "status":
+      return frame.message;
+  }
+}
+
+export function refusalCopy(code: RefusalCode): string {
+  switch (code) {
+    case "NOT_INSTALLED":
+      return t("refusal.NOT_INSTALLED");
+    case "PROBE_FAILED":
+      return t("refusal.PROBE_FAILED");
+    case "UNTRUSTED_FILE":
+      return t("refusal.UNTRUSTED_FILE");
+    case "UNKNOWN_RUNTIME":
+      return t("refusal.UNKNOWN_RUNTIME");
+    case "UNSUPPORTED":
+      return t("refusal.UNSUPPORTED");
+    case "CAPABILITY_UNPROVEN":
+      return t("refusal.CAPABILITY_UNPROVEN");
+    case "CONSENT_MISSING":
+      return t("refusal.CONSENT_MISSING");
+    case "PRELUDE_STATE_MISSING":
+      return t("refusal.PRELUDE_STATE_MISSING");
+    case "SEAL_SYSTEM_PROMPT_NOT_EMPTY":
+      return t("refusal.SEAL_SYSTEM_PROMPT_NOT_EMPTY");
+    case "SEAL_TOOLS_NOT_EMPTY":
+      return t("refusal.SEAL_TOOLS_NOT_EMPTY");
+    case "SEAL_HISTORY_NOT_EMPTY":
+      return t("refusal.SEAL_HISTORY_NOT_EMPTY");
+    case "PRELUDE_MODEL_UNREADABLE":
+      return t("refusal.PRELUDE_MODEL_UNREADABLE");
+    case "PRELUDE_MODEL_LIST_NOT_PINNED":
+      return t("refusal.PRELUDE_MODEL_LIST_NOT_PINNED");
+    case "DESTINATION_CHANGED":
+      return t("refusal.DESTINATION_CHANGED");
+    case "UPSTREAM_CHANGED":
+      return t("refusal.UPSTREAM_CHANGED");
+    case "SPAWN_FAILED":
+      return t("refusal.SPAWN_FAILED");
+    case "PROTOCOL_ERROR":
+      return t("refusal.PROTOCOL_ERROR");
+    case "TIMEOUT":
+      return t("refusal.TIMEOUT");
+    case "CANCELLED":
+      return t("refusal.CANCELLED");
+    case "DESCENDANTS_ALIVE":
+      return t("refusal.DESCENDANTS_ALIVE");
+    case "RECLAIM_UNVERIFIED":
+      return t("refusal.RECLAIM_UNVERIFIED");
+    case "INVALID_INPUT":
+      return t("refusal.INVALID_INPUT");
+    case "HANDLE_CLOSED":
+      return t("refusal.HANDLE_CLOSED");
+    case "INTERNAL":
+      return t("refusal.INTERNAL");
+  }
+}
+
+export function executionModeCopy(mode: ExecutionMode): string {
+  return mode === "real" ? t("mode.realCopy") : t("mode.loopbackCopy");
+}
+
+export function loopbackHelperCopy(): string {
+  const baseUrl = envString("AGENTS_HUB_LOOPBACK_BASE_URL") || "http://127.0.0.1:43117/v1";
+  const model = envString("AGENTS_HUB_LOOPBACK_MODEL") || "synthetic-model";
+  return t("mode.loopbackHelper", { baseUrl, model });
+}
+
+export function filteredCatalogProviders(catalog: ModelCatalogView, query: string): ProviderView[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return catalog.providers;
+  const result: ProviderView[] = [];
+  for (const provider of catalog.providers) {
+    const providerMatch = provider.id.toLowerCase().includes(needle);
+    const models = providerMatch
+      ? provider.models
+      : provider.models.filter((model) => model.modelId.toLowerCase().includes(needle));
+    if (providerMatch || models.length > 0) {
+      result.push({ id: provider.id, models });
+    }
+  }
+  return result;
+}
+
+export function catalogProviderCount(provider: ProviderView, query: string): number {
+  const needle = query.trim().toLowerCase();
+  if (!needle || provider.id.toLowerCase().includes(needle)) return provider.models.length;
+  return provider.models.filter((model) => model.modelId.toLowerCase().includes(needle)).length;
+}
