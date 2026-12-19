@@ -1103,6 +1103,7 @@ fn pure_reasoning_fixture(id: DriverId, declared: Capabilities) -> MatrixFixture
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_matrix_fixture(
     id: DriverId,
     declared: Capabilities,
