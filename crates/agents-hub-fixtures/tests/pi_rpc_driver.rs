@@ -419,10 +419,7 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
             resume: false,
         }
     );
-    assert_eq!(
-        driver.supported_profiles(),
-        vec![SessionProfile::Agentic]
-    );
+    assert_eq!(driver.supported_profiles(), vec![SessionProfile::Agentic]);
     assert_eq!(
         driver.pure_reasoning_support(),
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)

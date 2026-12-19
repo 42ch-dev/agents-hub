@@ -12,9 +12,9 @@ use crate::manifest::{Entry, Manifest};
 use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{
-    Attestation, Capabilities, CapabilitySupportSet, Driver, FrameSink, ModelCatalog, PermissionMode,
-    ProbeReport, PureReasoningSupport, Session, SessionHandle, SessionOptions, SessionProfile,
-    Transport, TurnOutcome, TurnRequest,
+    Attestation, Capabilities, CapabilitySupportSet, Driver, FrameSink, ModelCatalog,
+    PermissionMode, ProbeReport, PureReasoningSupport, Session, SessionHandle, SessionOptions,
+    SessionProfile, Transport, TurnOutcome, TurnRequest,
 };
 
 pub(crate) const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);

@@ -1238,8 +1238,7 @@ async fn pure_reasoning_admission_uses_declared_profile_metadata() {
             .hub
             .open_session(
                 &refused.handle,
-                SessionOptions::new(refused.hub.cwd())
-                    .with_profile(SessionProfile::PureReasoning),
+                SessionOptions::new(refused.hub.cwd()).with_profile(SessionProfile::PureReasoning),
             )
             .await
             .err()

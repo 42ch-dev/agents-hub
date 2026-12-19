@@ -924,7 +924,11 @@ const PAIRS: &[Pair] = &[
         "CapabilitySupport",
         CAPABILITY_SUPPORT_MEMBERS,
     ),
-    Pair::string_union("SessionProfile", "SessionProfileView", SESSION_PROFILE_MEMBERS),
+    Pair::string_union(
+        "SessionProfile",
+        "SessionProfileView",
+        SESSION_PROFILE_MEMBERS,
+    ),
     Pair::method(
         "Refusal::ALL",
         "AgentsHub::refusalCodes",

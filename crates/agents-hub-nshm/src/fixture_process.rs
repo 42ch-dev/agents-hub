@@ -11,9 +11,10 @@ use agents_hub::supervise::{
     SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, CapabilitySupport, Driver, DriverId, FrameSink, ProbeReport, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    Capabilities, CapabilitySupport, Driver, DriverId, FrameSink, ProbeReport,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::Value;

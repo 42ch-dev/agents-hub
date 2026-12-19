@@ -294,12 +294,7 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
         protocol: "unregistered-nshm-boundary".to_owned(),
         args: Vec::new(),
     };
-    let adaptation = agents_hub::classify(
-        "no-driver",
-        &transport,
-        &Discovered::NotInstalled,
-        &hub,
-    );
+    let adaptation = agents_hub::classify("no-driver", &transport, &Discovered::NotInstalled, &hub);
     let json = to_json(&agents_hub_nshm::AdaptationView::from(adaptation));
     assert_eq!(
         json,

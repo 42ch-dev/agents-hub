@@ -86,9 +86,9 @@ impl ActiveDriver {
                 feature = "omp-rpc",
                 feature = "pi-rpc"
             )))]
-            Self::Unavailable => PureReasoningSupport::all(
-                agents_hub::CapabilitySupport::ProtocolUnsupported,
-            ),
+            Self::Unavailable => {
+                PureReasoningSupport::all(agents_hub::CapabilitySupport::ProtocolUnsupported)
+            }
         }
     }
 

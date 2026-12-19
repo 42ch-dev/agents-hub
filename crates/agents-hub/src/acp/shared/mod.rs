@@ -18,8 +18,8 @@ use crate::supervise::{
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
     DriverId, FrameSink, ModelCatalog, PermissionMode, ProbeReport, PureReasoningSupport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, readonly_reason,
+    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, readonly_reason,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;

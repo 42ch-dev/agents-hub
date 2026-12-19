@@ -364,15 +364,14 @@ mod tests {
         let s = CapabilitySupport::Supported;
         let n = CapabilitySupport::NotImplemented;
         let p = CapabilitySupport::ProtocolUnsupported;
-        let row = |streaming, cancel, permission_policy, mcp_injection, resume| {
-            CapabilitySupportSet {
+        let row =
+            |streaming, cancel, permission_policy, mcp_injection, resume| CapabilitySupportSet {
                 streaming,
                 cancel,
                 permission_policy,
                 mcp_injection,
                 resume,
-            }
-        };
+            };
         let none = PureReasoningSupport::all(p);
         let pure = PureReasoningSupport::all(s);
         let acp = AcpDriver::new();

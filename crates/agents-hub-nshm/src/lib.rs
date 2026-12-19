@@ -76,9 +76,9 @@ pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
     ClientInfoView, ContractView, DestinationView, DiscoveryView, McpServerView, McpTransportView,
     ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
-    ProviderView, PureReasoningSupportView, ReclaimProofView, RefusalCode, RefusalProbe, RefusalView,
-    RuntimeView, SessionProfileView, SpellingView, StopView, TurnOutcomeView, TurnRequestView,
-    parse_refusal, parse_runtime, refusal_to_js_error,
+    ProviderView, PureReasoningSupportView, ReclaimProofView, RefusalCode, RefusalProbe,
+    RefusalView, RuntimeView, SessionProfileView, SpellingView, StopView, TurnOutcomeView,
+    TurnRequestView, parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -1956,7 +1956,10 @@ mod tests {
                 "supportedProfiles",
                 "pureReasoningSupport",
             ] {
-                assert!(object.contains_key(field), "missing adaptation field {field}");
+                assert!(
+                    object.contains_key(field),
+                    "missing adaptation field {field}"
+                );
             }
         }
         for forbidden in ["/", "--mode", "profile", "--profile", &host_token] {

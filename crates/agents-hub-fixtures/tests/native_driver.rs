@@ -946,10 +946,7 @@ async fn probe_and_session_capabilities_are_honest() {
         CodexDriver.pure_reasoning_support(),
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
-    assert_eq!(
-        report.supported_profiles,
-        CodexDriver.supported_profiles()
-    );
+    assert_eq!(report.supported_profiles, CodexDriver.supported_profiles());
     assert_eq!(
         report.pure_reasoning_support,
         CodexDriver.pure_reasoning_support()
@@ -1719,7 +1716,9 @@ async fn one_shot_is_unsupported_on_non_codex_drivers() {
         assert!(!driver.supports_one_shot(), "{id:?}");
         assert!(!driver.supports_model_selection(), "{id:?}");
         assert!(
-            !driver.supported_profiles().contains(&SessionProfile::OneShot),
+            !driver
+                .supported_profiles()
+                .contains(&SessionProfile::OneShot),
             "{id:?}"
         );
         let hub = AgentsHub::with_drivers(vec![driver], cwd.path());

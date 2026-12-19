@@ -775,9 +775,7 @@ pub trait Driver: Send + Sync {
             .iter()
             .copied()
             .filter(|profile| match profile {
-                SessionProfile::Agentic => {
-                    declared.covers(AgenticSession::required_capabilities())
-                }
+                SessionProfile::Agentic => declared.covers(AgenticSession::required_capabilities()),
                 SessionProfile::PureReasoning => {
                     declared.covers(PureReasoning::required_capabilities())
                         && self.pure_reasoning_support().is_supported()

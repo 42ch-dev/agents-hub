@@ -104,7 +104,9 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "missing CapabilitySupport union declaration:\n{dts}"
     );
     assert!(
-        dts.contains("export type SessionProfileView = \"agentic\" | \"pure_reasoning\" | \"one_shot\";"),
+        dts.contains(
+            "export type SessionProfileView = \"agentic\" | \"pure_reasoning\" | \"one_shot\";"
+        ),
         "missing SessionProfileView union declaration:\n{dts}"
     );
     assert!(

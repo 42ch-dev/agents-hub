@@ -18,8 +18,8 @@ use agents_hub::supervise::{
 use agents_hub::{
     AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
     FrameSink, McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use tempfile::TempDir;
 
@@ -1157,10 +1157,7 @@ async fn probe_advertisement_drives_support_levels() {
     assert_eq!(report.support.resume, CapabilitySupport::Supported);
     assert_eq!(report.support.mcp_injection, CapabilitySupport::Supported);
     assert_eq!(report.support, harness.driver.support());
-    assert_eq!(
-        report.supported_profiles,
-        vec![SessionProfile::Agentic]
-    );
+    assert_eq!(report.supported_profiles, vec![SessionProfile::Agentic]);
     assert_eq!(
         report.pure_reasoning_support,
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
