@@ -66,27 +66,39 @@ The manifest file is `crates/agents-hub/harnesses.json`.
 
 | Feature | Transport | streaming | cancel | zero_tool_seal | destination_attestation | permission_policy | mcp_injection | resume | agentic | pure_reasoning | one_shot | listModels | model_selection |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `acp` | `acp` | yes (supported) | yes (supported) | no (protocol_unsupported) | no (protocol_unsupported) | yes (supported) | no (not_implemented) | no (not_implemented) | yes | no | no | yes | no |
-| `claude` | `native_sdk` | yes (supported) | yes (supported) | no (protocol_unsupported) | no (protocol_unsupported) | no (not_implemented) | no (not_implemented) | no (not_implemented) | yes | no | no | no | no |
-| `codex` | `native_sdk` | yes (supported) | yes (supported) | no (protocol_unsupported) | no (protocol_unsupported) | yes (supported) | no (not_implemented) | no (not_implemented) | yes | no | yes | yes | yes |
-| `dsh` | `native_sdk` | yes (supported) | yes (supported) | no (protocol_unsupported) | no (protocol_unsupported) | no (not_implemented) | no (protocol_unsupported) | no (not_implemented) | yes | no | no | yes (loopback profile only) | no |
-| `omp-rpc` | `rpc` | yes (supported) | yes (supported) | yes (supported) | yes (supported) | no (not_implemented) | no (not_implemented) | no (not_implemented) | no | yes | no | yes | no |
-| `pi-rpc` | `rpc` | yes (supported) | yes (supported) | no (protocol_unsupported) | no (protocol_unsupported) | no (protocol_unsupported) | no (protocol_unsupported) | no (protocol_unsupported) | yes | no | no | no | no |
+| `acp` | `acp` | yes | yes | no | no | yes | no | no | yes | no | no | yes | no |
+| `claude` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
+| `codex` | `native_sdk` | yes | yes | no | no | yes | no | no | yes | no | yes | yes | yes |
+| `dsh` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | yes (loopback profile only) | no |
+| `omp-rpc` | `rpc` | yes | yes | yes | yes | no | no | no | no | yes | no | yes | no |
+| `pi-rpc` | `rpc` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
+
+### Driver capability support levels
+
+These are the same seven capabilities expressed as `Driver::support()` levels
+(`CapabilitySupportSet`); the matrix above is their conservative `supported` projection.
+
+| Feature | streaming | cancel | zero_tool_seal | destination_attestation | permission_policy | mcp_injection | resume |
+|---|---|---|---|---|---|---|---|
+| `acp` | supported | supported | protocol_unsupported | protocol_unsupported | supported | not_implemented | not_implemented |
+| `claude` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | not_implemented | not_implemented |
+| `codex` | supported | supported | protocol_unsupported | protocol_unsupported | supported | not_implemented | not_implemented |
+| `dsh` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | protocol_unsupported | not_implemented |
+| `omp-rpc` | supported | supported | supported | supported | not_implemented | not_implemented | not_implemented |
+| `pi-rpc` | supported | supported | protocol_unsupported | protocol_unsupported | protocol_unsupported | protocol_unsupported | protocol_unsupported |
 
 Column meaning and derivation:
 
-- The seven capability columns (`streaming` through `resume`) show each
-  driver's capability support levels from `Driver::support()`: `yes (supported)`,
-  `no (not_implemented)` or `no (protocol_unsupported)`. The yes/no token is the
-  conservative projection to the driver's `Driver::declared()` bools: a
-  capability is `yes` only when its level is `supported`, and the declared
-  bools are unchanged.
+- The seven capability columns (`streaming` through `resume`) in the main matrix
+  are each driver's `Driver::declared()` boolean — the conservative projection of
+  `Driver::support()`: a bool is `yes` only when the level is `supported`, and the
+  declared bools are unchanged. The support-level table above carries the levels.
 - Level meanings: `supported` — the driver implements the behavior over its
   runtime protocol today. `not_implemented` — the runtime protocol offers a
   surface, but this driver does not implement it yet (planned).
   `protocol_unsupported` — the runtime protocol cannot prove or carry the
   capability (a hard limit, not a bug). `unobserved` (reported at runtime, not
-  used in these matrix cells) — declared by the driver but not confirmed on
+  used in these tables) — declared by the driver but not confirmed on
   this host (re-probe or version check); it is not a failure: hard probe
   failures and untrusted files stay `probe_failed` adaptation
   (`discovery_probe_failed` or `untrusted_file`) or a probe refusal.
