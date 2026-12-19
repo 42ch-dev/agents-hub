@@ -215,8 +215,11 @@ const session = await hub.openSession(runtime, {
   `unobserved`) and keeps `mcp_injection` `supported` from the ACP v1 mandatory
   stdio baseline; `mcpCapabilities` gates only HTTP/SSE transport at session
   mapping (stdio always allowed; an unadvertised `loadSession` or transport
-  throws `UNSUPPORTED` before any session request; a peer rejection maps to
-  `CAPABILITY_UNPROVEN`). Codex resume and stdio MCP config are `supported`.
+  throws `UNSUPPORTED` before any session request; a `session/load` (resume) peer
+  rejection maps to `CAPABILITY_UNPROVEN`, while a `session/new` rejection
+  (including when it carries MCP servers) maps to the classified protocol refusal
+  (`PROTOCOL_ERROR` or `CANCELLED`)). Codex resume and stdio MCP config are
+  `supported`.
   Claude resume/MCP is fixture-only here because the `claude` binary is absent on
   this host. DSH resume is `not_implemented` by the shipped driver
   (attempt-scoped storage cannot recall a prior session; throws `UNSUPPORTED`
