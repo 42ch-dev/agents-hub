@@ -16,9 +16,9 @@ use agents_hub::supervise::{
 };
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
-    DriverId, FrameSink, ModelInfo, PermissionMode, ProviderInfo, PureReasoning, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest,
+    DriverId, FrameSink, McpServer, McpTransport, ModelInfo, PermissionMode, ProviderInfo,
+    PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use serde_json::{Value, json};
@@ -501,6 +501,11 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         }
     );
     assert_eq!(driver.support().to_capabilities(), driver.declared());
+    assert_eq!(
+        driver.support().mcp_injection,
+        CapabilitySupport::NotImplemented
+    );
+    assert_eq!(driver.support().resume, CapabilitySupport::NotImplemented);
     let error = driver
         .probe(&runtime, &registry)
         .await
@@ -515,8 +520,87 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         .err()
         .expect("direct Agentic open must be refused");
     assert_eq!(error.code, Refusal::Unsupported);
+    assert!(error.message.contains("PureReasoning"));
     assert!(!caller.join("fixture-args.json").exists());
     assert!(!caller.join("fixture-pids").exists());
+    assert!(run_dirs(&caller).is_empty());
+
+    let stdio = McpServer {
+        name: "probe".to_owned(),
+        transport: McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: Vec::new(),
+            env_keys: Vec::new(),
+        },
+    };
+    let pure_caller = fixture.home.join("pure-reasoning-caller");
+    fs::create_dir_all(&pure_caller).expect("pure caller");
+    for (label, options) in [
+        (
+            "pure resume",
+            SessionOptions::new(pure_caller.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_resume(Some("resume-token".to_owned())),
+        ),
+        (
+            "pure mcp",
+            SessionOptions::new(pure_caller.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_mcp_servers(vec![stdio.clone()]),
+        ),
+    ] {
+        let error = driver
+            .open(&runtime, &registry, options)
+            .await
+            .map(|_| ())
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}");
+        assert!(error.message.contains("PureReasoning"), "{label}");
+        assert!(!pure_caller.join("fixture-args.json").exists(), "{label}");
+    }
+    let error = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(pure_caller.clone())
+                .with_profile(SessionProfile::OneShot)
+                .with_resume(Some("valid-resume-token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("one shot resume");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(error.message.contains("OneShot"));
+    assert!(!pure_caller.join("fixture-args.json").exists());
+    for (label, options) in [
+        (
+            "agentic resume",
+            SessionOptions::new(caller.clone()).with_resume(Some("resume-token".to_owned())),
+        ),
+        (
+            "agentic mcp",
+            SessionOptions::new(caller.clone()).with_mcp_servers(vec![stdio.clone()]),
+        ),
+    ] {
+        let error = driver
+            .open(&runtime, &registry, options)
+            .await
+            .map(|_| ())
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::Unsupported, "{label}");
+        assert!(error.message.contains("does not implement"), "{label}");
+        assert!(!caller.join("fixture-args.json").exists(), "{label}");
+    }
+    let error = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(caller.clone()).with_resume(Some("bad token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("invalid resume token");
+    assert_eq!(error.code, Refusal::InvalidInput);
     assert!(run_dirs(&caller).is_empty());
 }
 

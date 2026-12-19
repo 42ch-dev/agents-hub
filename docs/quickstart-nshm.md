@@ -81,6 +81,17 @@ try {
       cwd: "/path/to/working-dir",
       timeoutMs: 30_000,
       // model: { provider: "openai", modelId: "..." }, // agentic + model-selection drivers only
+      // resume: "runtime-session-or-thread-id", // agentic + resume-supported drivers only
+      // mcpServers: [
+      //   {
+      //     name: "files",
+      //     transport: "stdio",
+      //     program: "mcp-server-files",
+      //     args: ["--read-only"],
+      //     envKeys: ["MCP_WORKSPACE"], // variable names only; values stay in the kernel
+      //   },
+      //   { name: "docs", transport: "http", url: "http://127.0.0.1:8080/mcp" },
+      // ],
     });
 
     const frames: FrameView[] = [];
@@ -133,10 +144,11 @@ Call shapes:
 - `discovery.adaptations` rows carry `support` from the registered driver, or
   all `unobserved` when no driver is registered for the transport.
 - `hub.openSession(runtime, contract)` accepts `{ profile, permissionMode, cwd,
-  timeoutMs, model }`. `permissionMode` (`"denyAll"` or `"allowAll"`) and `model`
-  (`{ provider?, modelId }`) are agentic-only overrides: on non-agentic profiles
-  (`pure_reasoning`, `one_shot`) an omitted or explicit `denyAll` is accepted, while
-  `allowAll` and `model` return `INVALID_INPUT`. `timeoutMs` is `1` to `3_600_000`
+  timeoutMs, model, resume, mcpServers }`. `permissionMode` (`"denyAll"` or
+  `"allowAll"`), `model` (`{ provider?, modelId }`), `resume` and `mcpServers` are
+  agentic-only overrides: on non-agentic profiles (`pure_reasoning`, `one_shot`) an
+  omitted or explicit `denyAll` is accepted, while `allowAll`, `model`, `resume` and
+  `mcpServers` return `INVALID_INPUT`. `timeoutMs` is `1` to `3_600_000`
   milliseconds.
 - `session.turn(request, onFrame)` streams sanitized `FrameView` events
   (`text`, `thought`, `tool_call`, `tool_call_update`, `status`) with a per-turn `seq`.
@@ -149,6 +161,66 @@ Call shapes:
   `abort`, `cleanup`, `escalatedToKill` and `class`.
 - `AgentsHub.parseRefusal(error)` extracts `{ code, message }` from a thrown refusal,
   or `null` for non-refusal errors.
+
+## Resume and MCP servers
+
+`ContractView` has optional `resume` and `mcpServers` fields for an agentic session:
+
+```ts
+import type { McpServerView } from "agents-hub";
+
+const servers: McpServerView[] = [
+  {
+    name: "files",
+    transport: "stdio",
+    program: "mcp-server-files",
+    args: ["--read-only"],
+    envKeys: ["MCP_WORKSPACE"],
+  },
+  { name: "docs", transport: "http", url: "http://127.0.0.1:8080/mcp" },
+];
+
+const session = await hub.openSession(runtime, {
+  profile: "agentic",
+  resume: "runtime-session-or-thread-id",
+  mcpServers: servers,
+});
+```
+
+- `resume` is a runtime-native session or thread id supplied by the caller and
+  validated as 1 to 512 ASCII graphic bytes (`0x21..=0x7e`).
+- `McpServerView` is `{ name, transport, program?, args?, envKeys?, url? }`:
+  `transport` is `"stdio" | "http" | "sse"`; stdio uses `program` (a bare program
+  name), `args` and `envKeys`; http/sse use `url`. `envKeys` carries environment
+  variable names only; values are read inside the kernel from the hub process
+  environment at spawn, missing names are skipped, and no secret value or host path
+  crosses the NSHM boundary or appears in refusals or DTOs. The views follow the same
+  validation rules as the Rust `McpServer` spec (at most 16 servers, unique
+  `[a-z0-9][a-z0-9-_]*` names, bare program, bounded args, credential-shaped,
+  reserved or duplicate env keys rejected, http/https URL without userinfo,
+  fragment, whitespace or control characters).
+- The hub validates the views on `openSession` before any spawn: invalid input or a
+  misplaced resume/MCP field on a non-agentic profile throws `INVALID_INPUT`; a
+  driver whose support level for `resume` or `mcp_injection` is not `"supported"`
+  throws `UNSUPPORTED`.
+- Driver support is shown in
+  [supported harnesses](supported-harnesses.md#driver-capability-support-levels).
+  `capabilities` bools equal `support` as the conservative projection. ACP resume
+  and MCP are `supported` (gated by the peer's `loadSession` and `mcpCapabilities`
+  advertisement; unadvertised load-session or transport throws `UNSUPPORTED`
+  before any session request, and a peer rejection maps to `CAPABILITY_UNPROVEN`).
+  Codex resume and stdio MCP config are `supported`. Claude resume/MCP is
+  fixture-only here because the `claude` binary is absent on this host. DSH resume
+  is `not_implemented` by the shipped driver (attempt-scoped storage cannot recall
+  a prior session; throws `UNSUPPORTED` before spawn) and DSH MCP is
+  `protocol_unsupported`. `omp-rpc` resume/MCP are `not_implemented` by its sealed
+  PureReasoning driver profile, and `pi-rpc` is `protocol_unsupported` (the `pi`
+  binary is absent on this host); both refuse before spawning. Destination
+  attestation remains `protocol_unsupported` except for `omp-rpc`. Probes for
+  claude, codex and DSH confirm only the handshake stack: claude/codex report
+  resume/MCP as `unobserved` while `capabilitySupport` stays `supported`, and DSH
+  reports its honest `not_implemented`/`protocol_unsupported` levels; `unobserved`
+  means implemented/declared but not exercised by the handshake.
 
 ## Custom ACP agent
 

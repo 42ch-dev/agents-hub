@@ -163,9 +163,11 @@ Notes:
   `ToolCall`, `ToolCallUpdate`, `Status`). Keep delivery ordered and return a refusal if
   you can no longer accept frames.
 - `SessionOptions::new(cwd)` defaults to `SessionProfile::Agentic`,
-  `PermissionMode::DenyAll`, no timeout and no model. Builder methods:
-  `with_profile`, and the public struct fields `permission_mode`, `cwd`, `timeout`,
-  `model`. Non-agentic profiles reject a non-default permission mode or model.
+  `PermissionMode::DenyAll`, no timeout, model, resume token or MCP servers. Builder
+  methods are `with_profile`, `with_resume` and `with_mcp_servers`, and the public
+  struct fields are `permission_mode`, `cwd`, `timeout`, `model`, `resume` and
+  `mcp_servers`. Non-agentic profiles reject a non-default permission mode or model,
+  and reject a resume token or MCP servers, with `INVALID_INPUT`.
 - `session.cancel().await` requests cooperative cancellation while a turn is active.
   `session.close().await` returns a `ReclaimProof` for the supervised process tree;
   inspect it instead of assuming cleanup succeeded.
@@ -177,6 +179,84 @@ and a `TurnRequest::PureReasoning(PureReasoning::new(destination, prompt, schema
 For `one_shot`, use `SessionProfile::OneShot` with `codex` and `TurnRequest::OneShot`.
 See [concepts and security](concepts-and-security.md) for the admission rules and seal
 checks.
+
+## Resume and MCP servers
+
+An agentic session can ask its driver to resume a prior runtime-native session or
+thread and attach validated MCP tool servers:
+
+```rust
+use agents_hub::{McpServer, McpTransport, SessionOptions, SessionProfile, validate_mcp_server};
+
+let files = McpServer {
+    name: "files".to_owned(),
+    transport: McpTransport::Stdio {
+        command: "mcp-server-files".to_owned(),
+        args: vec!["--read-only".to_owned()],
+        env_keys: vec!["MCP_WORKSPACE".to_owned()],
+    },
+};
+validate_mcp_server(&files)?;
+
+let options = SessionOptions::new(cwd)
+    .with_profile(SessionProfile::Agentic)
+    .with_resume(Some("runtime-session-or-thread-id".to_owned()))
+    .with_mcp_servers(vec![
+        files,
+        McpServer {
+            name: "docs".to_owned(),
+            transport: McpTransport::Http {
+                url: "http://127.0.0.1:8080/mcp".to_owned(),
+            },
+        },
+    ]);
+```
+
+- `SessionOptions.resume` is a caller-supplied runtime-native session or thread id
+  (for example an ACP session id, a codex thread id or a DSH session id). It is
+  validated as 1 to 512 ASCII graphic bytes (`0x21..=0x7e`).
+- `McpTransport` has three shapes: `Stdio { command, args, env_keys }`,
+  `Http { url }` and `Sse { url }`. `env_keys` carries environment variable names
+  only; the kernel reads values for those names from the hub process environment at
+  spawn, skips missing names, and never puts values in specs, NSHM views, refusals,
+  logs or caller inputs. `Http` and `Sse` are refused with `UNSUPPORTED` by drivers
+  without that transport surface (codex supports stdio only; DSH supports no MCP).
+- `validate_mcp_server(&server)` enforces the per-server rules below with
+  `INVALID_INPUT`, and hub/driver admission validates the server list before any
+  spawn: at most 16 servers with unique names matching
+  `[a-z0-9][a-z0-9-_]*` up to 64 bytes; stdio `command` is a bare program name of at
+  most 256 bytes with no `/`, not `.` or `..`, `args` is at most 64 entries of at
+  most 4096 bytes without NUL bytes, and `env_keys` is at most 32
+  `[A-Z_][A-Z0-9_]*` names of at most 128 bytes with no duplicates, no
+  credential-shaped names and no reserved loader/host/fixture names; `http`/`sse`
+  URLs are 1 to 2048 bytes, `http` or `https`, have a host and contain no
+  whitespace, control characters, userinfo or fragment. Refusal messages name the
+  server and never echo a rejected token, program, argument, env key or URL.
+- Hub admission and direct driver opens run the same guard before any spawn:
+  resume or MCP servers on a non-agentic profile, an invalid token or an invalid
+  server list return `INVALID_INPUT`; a driver whose `support().resume` or
+  `support().mcp_injection` is not `Supported` returns `UNSUPPORTED`.
+  `AgenticSession::new` stores the requested servers and leaves refusal to hub
+  admission. Refusal chains never retain raw peer/SDK error values that could
+  echo tokens or MCP config.
+- Support levels and wire limits are listed in
+  [supported harnesses](supported-harnesses.md#driver-capability-support-levels).
+  `declared()` bools equal `support().to_capabilities()`. ACP resume and MCP are
+  `supported` and gated by the peer's `loadSession` and `mcpCapabilities`
+  advertisement (unadvertised load-session or transport returns `UNSUPPORTED`
+  before any session request; a peer rejection maps to `CAPABILITY_UNPROVEN`).
+  Codex resume and stdio MCP config are `supported`. Claude resume/MCP is
+  fixture-only here because the `claude` binary is absent on this host. DSH resume
+  is `not_implemented` by the shipped driver (attempt-scoped storage cannot recall
+  a prior session; refused `UNSUPPORTED` before spawn); DSH MCP is
+  `protocol_unsupported`. `omp-rpc` resume/MCP are `not_implemented` by its sealed
+  PureReasoning driver profile, and `pi-rpc` is `protocol_unsupported`; both refuse
+  before spawning (the `pi` binary is absent on this host). Destination attestation
+  remains `protocol_unsupported` except for `omp-rpc`. Probes for claude, codex and
+  DSH confirm only the handshake stack: claude/codex report resume/MCP as
+  `unobserved` while declared support stays `supported`, and DSH reports its
+  honest `not_implemented`/`protocol_unsupported` levels; `unobserved` means
+  implemented/declared but not exercised by the handshake.
 
 ## Custom ACP agent
 
@@ -218,4 +298,4 @@ cargo run -p agents-hub --example discover_and_run --features all-drivers
 
 When no supported harness is installed, the example prints the empty-install state
 cleanly. See [supported harnesses](supported-harnesses.md) for the 26 built-in entries,
-capabilities and verification tiers.
+capability support levels and verification tiers.

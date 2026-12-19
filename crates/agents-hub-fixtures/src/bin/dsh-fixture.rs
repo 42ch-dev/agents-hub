@@ -78,6 +78,9 @@ fn main() {
             continue;
         };
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        if !method.is_empty() {
+            append_line(&cwd.join("fixture-methods.log"), method);
+        }
         match method {
             "initialize" => {
                 if scenario == "sentinel-error" {
@@ -109,8 +112,30 @@ fn main() {
                     hang();
                 }
             }
+            "session/resume" => {
+                write_json(
+                    &cwd.join("fixture-resume.json"),
+                    request.get("params").unwrap_or(&Value::Null),
+                );
+                if scenario == "reject-resume" {
+                    send_line(
+                        &mut out,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": request.get("id"),
+                            "error": {"code": -32603, "message": "sentinel-secret-token /private/host"}
+                        }),
+                    );
+                    continue;
+                }
+                respond(&mut out, &request, json!({}));
+            }
             "session/prompt" => {
                 append_line(&cwd.join("fixture-prompts.log"), &line);
+                let session_id = request
+                    .pointer("/params/sessionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or(SESSION_ID);
                 if scenario == "cancel-waiting" || scenario == "cancel-stream" {
                     write_json(&cwd.join("prompt-received"), &json!({}));
                     wait_on_stdin();
@@ -126,12 +151,12 @@ fn main() {
                     notify(
                         &mut out,
                         "session.event",
-                        json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "early"}]}}})}),
+                        json!({"sessionId": session_id, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": "early"}]}}})}),
                     );
                     notify(
                         &mut out,
                         "session.status",
-                        json!({"sessionId": SESSION_ID, "status": "idle"}),
+                        json!({"sessionId": session_id, "status": "idle"}),
                     );
                 }
                 if scenario == "two-turns" {
@@ -141,7 +166,7 @@ fn main() {
                         notify(
                             &mut out,
                             "session.status",
-                            json!({"sessionId": SESSION_ID, "status": "idle"}),
+                            json!({"sessionId": session_id, "status": "idle"}),
                         );
                     }
                     let text = if two_turn_prompts == 1 {
@@ -152,12 +177,12 @@ fn main() {
                     notify(
                         &mut out,
                         "session.event",
-                        json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": text}]}}})}),
+                        json!({"sessionId": session_id, "event": json!({"type": "assistant/message", "data": {"message": {"content": [{"type": "text", "text": text}]}}})}),
                     );
                     notify(
                         &mut out,
                         "session.event",
-                        json!({"sessionId": SESSION_ID, "event": json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}})}),
+                        json!({"sessionId": session_id, "event": json!({"type": "turn/end", "data": {"reason": {"kind": "completed"}}})}),
                     );
                 }
                 respond(&mut out, &request, json!({"messageId": "msg-1"}));
@@ -187,7 +212,7 @@ fn main() {
                         notify(
                             &mut out,
                             "session.event",
-                            json!({"sessionId": SESSION_ID, "event": json!({"type": 7})}),
+                            json!({"sessionId": session_id, "event": json!({"type": 7})}),
                         );
                     }
                     "stalled-read" => {
@@ -213,7 +238,7 @@ fn main() {
                         );
                         hang();
                     }
-                    _ => positive_turn(&mut out),
+                    _ => positive_turn(&mut out, session_id),
                 }
             }
             _ => {}
@@ -235,11 +260,11 @@ fn notify(out: &mut impl Write, method: &str, params: Value) {
     );
 }
 
-fn positive_turn(out: &mut impl Write) {
+fn positive_turn(out: &mut impl Write, session_id: &str) {
     notify(
         out,
         "session.event",
-        json!({"sessionId": SESSION_ID, "event": json!({"type": "assistant/message", "data": {"message": {"content": [
+        json!({"sessionId": session_id, "event": json!({"type": "assistant/message", "data": {"message": {"content": [
             json!({"type": "text", "text": "hello "}),
             json!({"type": "text", "text": "world"}),
             json!({"type": "reasoning", "text": "because"}),
@@ -250,7 +275,7 @@ fn positive_turn(out: &mut impl Write) {
     notify(
         out,
         "session.status",
-        json!({"sessionId": SESSION_ID, "status": "idle"}),
+        json!({"sessionId": session_id, "status": "idle"}),
     );
 }
 

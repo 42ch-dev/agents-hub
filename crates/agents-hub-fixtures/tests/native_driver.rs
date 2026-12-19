@@ -11,10 +11,11 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::Supervisor;
 use agents_hub::{
-    AcpDriver, AgentsHub, Capabilities, CatalogSource, ClaudeDriver, CodexDriver, Driver, DriverId,
-    DshDriver, FrameSink, ModelInfo, ModelSelection, OmpRpcDriver, OneShotTask, PermissionMode,
-    PiRpcDriver, ProviderInfo, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, readonly_reason,
+    AcpDriver, AgentsHub, Capabilities, CapabilitySupport, CatalogSource, ClaudeDriver,
+    CodexDriver, Driver, DriverId, DshDriver, FrameSink, McpServer, McpTransport, ModelInfo,
+    ModelSelection, OmpRpcDriver, OneShotTask, PermissionMode, PiRpcDriver, ProviderInfo, Refusal,
+    Refused, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnRequest, readonly_reason,
 };
 use tempfile::TempDir;
 
@@ -24,6 +25,22 @@ fn lock_env() -> MutexGuard<'static, ()> {
     ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..16 {
+        let Some(error) = current else {
+            return;
+        };
+        for text in [format!("{error}"), format!("{error:?}")] {
+            for token in forbidden {
+                assert!(!text.contains(token), "error chain leaked {token:?}: {text}");
+            }
+        }
+        current = error.source();
+    }
+    panic!("error chain exceeded depth bound");
 }
 
 struct Fixture {
@@ -117,6 +134,32 @@ impl Fixture {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         CodexDriver.open(runtime, registry, options).await
+    }
+
+    fn verified_runtime(&self, registry: &RuntimeRegistry) -> agents_hub::RuntimeHandle {
+        let transport = Transport::NativeSdk {
+            sdk: agents_hub::Sdk::Codex,
+            args: Vec::new(),
+        };
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "codex".to_owned(),
+            transport,
+            &self.home.join("bin/codex"),
+            Vec::new(),
+        )
+        .expect("verified fixture runtime");
+        registry.issue(verified)
+    }
+}
+
+fn stdio_server(name: &str, command: &str, args: &[&str], env_keys: &[&str]) -> McpServer {
+    McpServer {
+        name: name.to_owned(),
+        transport: McpTransport::Stdio {
+            command: command.to_owned(),
+            args: args.iter().map(|value| (*value).to_owned()).collect(),
+            env_keys: env_keys.iter().map(|value| (*value).to_owned()).collect(),
+        },
     }
 }
 
@@ -884,9 +927,44 @@ async fn probe_and_session_capabilities_are_honest() {
             resume: false,
         }
     );
-    assert_eq!(report.negotiated, CodexDriver.declared());
-    assert_eq!(report.support, CodexDriver.support());
+    assert!(CodexDriver.declared().resume && CodexDriver.declared().mcp_injection);
+    let declared_support = CodexDriver.support();
+    assert_eq!(declared_support.streaming, CapabilitySupport::Supported);
+    assert_eq!(declared_support.cancel, CapabilitySupport::Supported);
+    assert_eq!(
+        declared_support.permission_policy,
+        CapabilitySupport::Supported
+    );
+    assert_eq!(
+        declared_support.zero_tool_seal,
+        CapabilitySupport::ProtocolUnsupported
+    );
+    assert_eq!(
+        declared_support.destination_attestation,
+        CapabilitySupport::ProtocolUnsupported
+    );
+    assert_eq!(declared_support.mcp_injection, CapabilitySupport::Supported);
+    assert_eq!(declared_support.resume, CapabilitySupport::Supported);
+    // Initialize proves the handshake only; resume and MCP are declared by the
+    // driver but unobserved until a session exercises them.
+    assert_eq!(report.support.streaming, CapabilitySupport::Supported);
+    assert_eq!(report.support.cancel, CapabilitySupport::Supported);
+    assert_eq!(
+        report.support.permission_policy,
+        CapabilitySupport::Supported
+    );
+    assert_eq!(
+        report.support.zero_tool_seal,
+        CapabilitySupport::ProtocolUnsupported
+    );
+    assert_eq!(
+        report.support.destination_attestation,
+        CapabilitySupport::ProtocolUnsupported
+    );
+    assert_eq!(report.support.mcp_injection, CapabilitySupport::Unobserved);
+    assert_eq!(report.support.resume, CapabilitySupport::Unobserved);
     assert_eq!(report.negotiated, report.support.to_capabilities());
+    assert!(!report.negotiated.resume && !report.negotiated.mcp_injection);
     assert!(matches!(
         CodexDriver.transport(),
         Transport::NativeSdk { .. }
@@ -1975,5 +2053,456 @@ async fn pure_reasoning_is_refused_before_prompt() {
         .expect_err("unsupported");
     assert_eq!(error.code, Refusal::Unsupported);
     assert!(recorder.0.lock().unwrap().is_empty());
+    session.close().await.expect("close");
+}
+
+fn params_witness(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(path).expect("params witness")).expect("params json")
+}
+
+#[tokio::test]
+async fn resume_uses_thread_resume_with_token_and_skips_thread_start() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let token = "thread-resume-token";
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions {
+                resume: Some(token.to_owned()),
+                model: Some(ModelSelection {
+                    provider: Some("requested-provider".to_owned()),
+                    model_id: "requested-model".to_owned(),
+                }),
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await
+        .expect("resumed session");
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
+    assert_eq!(requests.matches("thread/resume").count(), 1);
+    assert_eq!(requests.matches("thread/start").count(), 0);
+    assert_eq!(requests.matches("model/list").count(), 1);
+    let params = params_witness(&fixture.home.join("requests.thread-resume"));
+    assert_eq!(params["threadId"], token);
+    assert_eq!(params["cwd"], fixture.home.to_string_lossy().as_ref());
+    assert_eq!(params["approvalPolicy"], "on-request");
+    assert_eq!(params["model"], "requested-model");
+    assert_eq!(params["modelProvider"], "requested-provider");
+    assert!(params.get("config").is_none() || params["config"].is_null());
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "resumed".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("resumed turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn resume_rejection_maps_to_capability_unproven_and_reclaims() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "resume-unknown");
+    let _host_env = HostEnv::set(&[("MCP_EXTRA_VALUE", "config-sentinel-value")]);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let token = "missing-thread-token";
+    let error = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions {
+                resume: Some(token.to_owned()),
+                mcp_servers: vec![stdio_server(
+                    "probe",
+                    "python3",
+                    &["server.py"],
+                    &["MCP_EXTRA_VALUE"],
+                )],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await
+        .map(|_| ())
+        .expect_err("resume rejection");
+    assert_eq!(error.code, Refusal::CapabilityUnproven);
+    assert_error_chain_redacted(&error, &[token, "config-sentinel-value"]);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
+    assert_eq!(requests.matches("thread/resume").count(), 1);
+    assert_eq!(requests.matches("thread/start").count(), 0);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
+async fn thread_start_rejection_redacts_echoed_config_and_reclaims() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "start-echo-error");
+    let _host_env = HostEnv::set(&[("MCP_EXTRA_VALUE", "config-sentinel-value")]);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let error = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions {
+                mcp_servers: vec![stdio_server(
+                    "probe",
+                    "python3",
+                    &["mcp-arg-sentinel"],
+                    &["MCP_EXTRA_VALUE"],
+                )],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await
+        .map(|_| ())
+        .expect_err("thread/start rejection");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_error_chain_redacted(&error, &["mcp-arg-sentinel", "config-sentinel-value"]);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
+    assert_eq!(requests.matches("thread/start").count(), 1);
+    assert_eq!(requests.matches("thread/resume").count(), 0);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
+async fn resume_empty_thread_id_is_protocol_error_and_reclaims() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "empty-thread-id");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let error = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions {
+                resume: Some("thread-token".to_owned()),
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await
+        .map(|_| ())
+        .expect_err("empty resumed thread id");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
+async fn resume_model_mismatch_is_capability_unproven_and_reclaims() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "model-mismatch");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let error = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions {
+                resume: Some("thread-token".to_owned()),
+                model: Some(ModelSelection {
+                    provider: Some("requested-provider".to_owned()),
+                    model_id: "requested-model".to_owned(),
+                }),
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await
+        .map(|_| ())
+        .expect_err("resume model mismatch");
+    assert_eq!(error.code, Refusal::CapabilityUnproven);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
+async fn codex_open_sends_stdio_mcp_config_and_resolves_env_keys_only() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let _host_env = HostEnv::set(&[("MCP_EXTRA_VALUE", "resolved-wire-value")]);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions {
+                mcp_servers: vec![
+                    stdio_server(
+                        "probe",
+                        "python3",
+                        &["server.py"],
+                        &["MCP_EXTRA_VALUE", "MCP_MISSING_VALUE"],
+                    ),
+                    stdio_server("other", "node", &[], &[]),
+                ],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await
+        .expect("session with MCP config");
+    let params = params_witness(&fixture.home.join("requests.thread-start"));
+    let probe = &params["config"]["mcp_servers"]["probe"];
+    assert_eq!(probe["command"], "python3");
+    assert_eq!(probe["args"], serde_json::json!(["server.py"]));
+    assert_eq!(
+        probe["env"],
+        serde_json::json!({"MCP_EXTRA_VALUE": "resolved-wire-value"})
+    );
+    let other = &params["config"]["mcp_servers"]["other"];
+    assert_eq!(other["command"], "node");
+    assert_eq!(other["args"], serde_json::json!([]));
+    assert!(other.get("env").is_none());
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn codex_open_without_mcp_omits_config() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()),
+        )
+        .await
+        .expect("session without MCP");
+    let params = params_witness(&fixture.home.join("requests.thread-start"));
+    assert!(params.get("config").is_none() || params["config"].is_null());
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn codex_resume_with_mcp_sends_config_on_thread_resume() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions {
+                resume: Some("thread-resume-token".to_owned()),
+                mcp_servers: vec![stdio_server("probe", "python3", &["server.py"], &[])],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await
+        .expect("resumed session with MCP config");
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
+    assert_eq!(requests.matches("thread/resume").count(), 1);
+    assert_eq!(requests.matches("thread/start").count(), 0);
+    let params = params_witness(&fixture.home.join("requests.thread-resume"));
+    assert_eq!(
+        params["config"]["mcp_servers"]["probe"]["command"],
+        "python3"
+    );
+    assert_eq!(
+        params["config"]["mcp_servers"]["probe"]["args"],
+        serde_json::json!(["server.py"])
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn codex_http_and_sse_mcp_are_refused_before_spawn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    for (label, transport) in [
+        (
+            "http",
+            McpTransport::Http {
+                url: "http://127.0.0.1:9/mcp".to_owned(),
+            },
+        ),
+        (
+            "sse",
+            McpTransport::Sse {
+                url: "https://127.0.0.1:9/sse".to_owned(),
+            },
+        ),
+    ] {
+        let error = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions {
+                    mcp_servers: vec![McpServer {
+                        name: "remote".to_owned(),
+                        transport,
+                    }],
+                    ..SessionOptions::new(fixture.home.clone())
+                },
+            )
+            .await
+            .map(|_| ())
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::Unsupported, "{label}");
+        assert!(!error.message.contains("127.0.0.1"), "{label}");
+        assert!(
+            !fixture.home.join("pids").exists(),
+            "{label} spawned fixture"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_direct_open_validates_resume_and_mcp_before_spawn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let cases = [
+        (
+            "resume space",
+            SessionOptions {
+                resume: Some("bad token".to_owned()),
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        ),
+        (
+            "resume empty",
+            SessionOptions {
+                resume: Some(String::new()),
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        ),
+        (
+            "mcp name",
+            SessionOptions {
+                mcp_servers: vec![McpServer {
+                    name: "Bad".to_owned(),
+                    transport: McpTransport::Http {
+                        url: "https://example.test/mcp".to_owned(),
+                    },
+                }],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        ),
+        (
+            "mcp program",
+            SessionOptions {
+                mcp_servers: vec![stdio_server("probe", "dir/prog", &[], &[])],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        ),
+        (
+            "mcp env key",
+            SessionOptions {
+                mcp_servers: vec![stdio_server("probe", "python3", &[], &["OPENAI_API_KEY"])],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        ),
+        (
+            "pure reasoning mcp",
+            SessionOptions {
+                profile: SessionProfile::PureReasoning,
+                mcp_servers: vec![stdio_server("probe", "python3", &[], &[])],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        ),
+        (
+            "one shot resume",
+            SessionOptions {
+                profile: SessionProfile::OneShot,
+                resume: Some("valid-resume-token".to_owned()),
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        ),
+    ];
+    for (label, options) in cases {
+        let error = CodexDriver
+            .open(&runtime, &registry, options)
+            .await
+            .map(|_| ())
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}");
+        assert!(!error.message.contains("bad token"), "{label}");
+        assert!(!error.message.contains("OPENAI_API_KEY"), "{label}");
+        assert!(
+            !fixture.home.join("pids").exists(),
+            "{label} spawned fixture"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hub_admits_codex_resume_and_mcp() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let session = open_hub_session(
+        &fixture,
+        SessionOptions {
+            resume: Some("hub-thread-token".to_owned()),
+            mcp_servers: vec![stdio_server("probe", "python3", &["server.py"], &[])],
+            ..SessionOptions::new(fixture.home.clone())
+        },
+    )
+    .await;
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
+    assert_eq!(requests.matches("thread/resume").count(), 1);
+    assert_eq!(requests.matches("thread/start").count(), 0);
+    let params = params_witness(&fixture.home.join("requests.thread-resume"));
+    assert_eq!(
+        params["config"]["mcp_servers"]["probe"]["command"],
+        "python3"
+    );
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn codex_destination_attestation_remains_protocol_unsupported() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let report = CodexDriver.probe(&runtime, &registry).await.expect("probe");
+    // thread/start and thread/resume echo model/modelProvider labels only; no
+    // response attests provider wire API or base URL.
+    assert_eq!(
+        report.support.destination_attestation,
+        CapabilitySupport::ProtocolUnsupported
+    );
+    assert!(!report.negotiated.destination_attestation);
+    let session = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions::new(fixture.home.clone()),
+        )
+        .await
+        .expect("open session");
+    assert_eq!(
+        session
+            .attest()
+            .await
+            .expect_err("codex attestation unsupported")
+            .code,
+        Refusal::Unsupported
+    );
     session.close().await.expect("close");
 }

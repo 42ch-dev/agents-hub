@@ -1244,6 +1244,16 @@ const PAIRS: &[Pair] = &[
                 model,
                 "model?: ModelSelectionView | null"
             ),
+            field!(
+                agents_hub_nshm::ContractView,
+                resume,
+                "resume?: string | null"
+            ),
+            field!(
+                agents_hub_nshm::ContractView,
+                mcp_servers,
+                "mcpServers?: (McpServerView)[] | null"
+            ),
         ],
     ),
     Pair::dto(
@@ -1404,9 +1414,16 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("ReclaimReason", "Rust-only reclaim request reason"),
     (
         "McpServer",
-        "Rust-only MCP server descriptor; MCP injection is refused",
+        "Rust-only MCP server spec projected through McpServerView at NSHM admission",
     ),
-    ("McpTransport", "Rust-only MCP transport enum"),
+    (
+        "McpTransport",
+        "Rust-only MCP transport enum projected through McpServerView/McpTransportView",
+    ),
+    (
+        "validate_mcp_server",
+        "Rust-only MCP server validation helper; NSHM delegates to hub admission",
+    ),
     ("SessionBounds", "Rust-only session resource bounds"),
     ("Attestation", "Rust-only prelude attestation evidence"),
     ("SessionSeal", "Rust-only sealed session state"),
@@ -1560,6 +1577,14 @@ const NSHM_ONLY: &[(&str, &str)] = &[
         "NSHM thrown-error view for stable refusal codes",
     ),
     ("RefusalProbe", "NSHM thrown-error input probe"),
+    (
+        "McpServerView",
+        "NSHM MCP server DTO projected from Rust McpServer/McpTransport before hub admission",
+    ),
+    (
+        "McpTransportView",
+        "NSHM MCP transport union projected from the Rust McpTransport variants",
+    ),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2187,6 +2212,8 @@ fn rust_projection_sources_are_anchored() {
         let _: &std::path::PathBuf = &options.cwd;
         let _: &Option<std::time::Duration> = &options.timeout;
         let _: &Option<agents_hub::ModelSelection> = &options.model;
+        let _: &Option<String> = &options.resume;
+        let _: &Vec<agents_hub::McpServer> = &options.mcp_servers;
     };
     let _ = |task: &agents_hub::OneShotTask| {
         let _: &String = &task.prompt;
@@ -2242,7 +2269,41 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<String> = &view.cwd;
         let _: &Option<u64> = &view.timeout_ms;
         let _: &Option<agents_hub_nshm::ModelSelectionView> = &view.model;
+        let _: &Option<String> = &view.resume;
+        let _: &Option<Vec<agents_hub_nshm::McpServerView>> = &view.mcp_servers;
     };
+    // McpServer/McpTransport -> McpServerView/McpTransportView
+    let _ = |server: &agents_hub::McpServer| {
+        let _: &String = &server.name;
+        let _: &agents_hub::McpTransport = &server.transport;
+    };
+    let _ = |transport: &agents_hub::McpTransport| match transport {
+        agents_hub::McpTransport::Stdio {
+            command,
+            args,
+            env_keys,
+        } => {
+            let _: &String = command;
+            let _: &Vec<String> = args;
+            let _: &Vec<String> = env_keys;
+        }
+        agents_hub::McpTransport::Http { url } | agents_hub::McpTransport::Sse { url } => {
+            let _: &String = url;
+        }
+    };
+    let _ = |view: &agents_hub_nshm::McpServerView| {
+        let _: &String = &view.name;
+        let _: &agents_hub_nshm::McpTransportView = &view.transport;
+        let _: &Option<String> = &view.program;
+        let _: &Option<Vec<String>> = &view.args;
+        let _: &Option<Vec<String>> = &view.env_keys;
+        let _: &Option<String> = &view.url;
+    };
+    let _ = agents_hub_nshm::McpTransportView::Stdio;
+    let _ = agents_hub_nshm::McpTransportView::Http;
+    let _ = agents_hub_nshm::McpTransportView::Sse;
+    let _: fn(agents_hub_nshm::McpServerView) -> agents_hub::McpServer =
+        agents_hub::McpServer::from;
     let _ = |view: &agents_hub_nshm::TurnRequestView| {
         let _: &String = &view.profile;
         let _: &Option<agents_hub_nshm::DestinationView> = &view.consent;

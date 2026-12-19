@@ -120,7 +120,7 @@ fn sdk_error(error: DshError) -> Refused {
             Refusal::InvalidInput => "DSH runtime configuration is invalid".to_owned(),
             _ => "DSH protocol failed".to_owned(),
         },
-        source: Some(Box::new(error)),
+        source: None,
     }
 }
 
@@ -444,10 +444,16 @@ struct Client {
     timeouts: ClientTimeouts,
     next_id: u64,
     notifications: std::collections::VecDeque<deepseek_harness_sdk::Notification>,
+    session_id: String,
 }
 
 impl Client {
-    fn new(stdout: ChildStdout, stdin: ChildStdin, timeouts: ClientTimeouts) -> Self {
+    fn new(
+        stdout: ChildStdout,
+        stdin: ChildStdin,
+        timeouts: ClientTimeouts,
+        session_id: impl Into<String>,
+    ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let reader = tokio::spawn(async move {
             let mut transport = JsonRpcLineTransport::new(stdout, tokio::io::sink());
@@ -476,6 +482,7 @@ impl Client {
             timeouts,
             next_id: 0,
             notifications: std::collections::VecDeque::new(),
+            session_id: session_id.into(),
         }
     }
 
@@ -742,6 +749,7 @@ async fn spawn_connected(
     verified: &VerifiedRuntime,
     cwd: &Path,
     attempt_id: &str,
+    session_id: impl Into<String>,
     timeouts: ClientTimeouts,
     model_config: &ModelConfig,
 ) -> Result<Connected, Refused> {
@@ -777,7 +785,7 @@ async fn spawn_connected(
         })?;
     let (tree, pipes) = spawned.into_parts();
     Ok(Connected {
-        client: Client::new(pipes.stdout, pipes.stdin, timeouts),
+        client: Client::new(pipes.stdout, pipes.stdin, timeouts, session_id),
         tree,
         attempt_dir,
     })
@@ -874,6 +882,7 @@ impl Driver for DshDriver {
             &verified,
             &cwd,
             attempt_id.as_str(),
+            SESSION_ID,
             client_timeouts(self.timeouts),
             &self.model_config,
         )
@@ -910,6 +919,7 @@ impl Driver for DshDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
@@ -934,6 +944,7 @@ impl DshDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<DshSession, Refused> {
+        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
@@ -950,6 +961,7 @@ impl DshDriver {
             &verified,
             &cwd,
             handle.as_str(),
+            SESSION_ID,
             client_timeouts(self.timeouts),
             &self.model_config,
         )
@@ -1108,8 +1120,9 @@ async fn run_turn_events(
     prompt: &str,
     sink: &dyn FrameSink,
 ) -> Result<TurnOutcome, Refused> {
+    let session_id = client.session_id.clone();
     let params = SessionPromptParams {
-        session_id: SESSION_ID.to_owned(),
+        session_id: session_id.clone(),
         content_blocks: vec![ContentBlock::Text {
             text: prompt.to_owned(),
         }],
@@ -1141,7 +1154,7 @@ async fn run_turn_events(
                     .session_event()
                     .ok_or_else(|| protocol_error("invalid session event method"))?
                     .map_err(|_| protocol_error("session event shape is invalid"))?;
-                if event.session_id != SESSION_ID {
+                if event.session_id != session_id {
                     continue;
                 }
                 // Session-wide status carries no prompt ownership; only an event
@@ -1156,7 +1169,7 @@ async fn run_turn_events(
                     .session_status()
                     .ok_or_else(|| protocol_error("invalid session status method"))?
                     .map_err(|_| protocol_error("session status shape is invalid"))?;
-                if status.session_id == SESSION_ID
+                if status.session_id == session_id
                     && status.status == "idle"
                     && current_turn_evidence
                 {
@@ -1556,6 +1569,7 @@ mod tests {
             client_child.stdout.take().expect("client stdout"),
             client_child.stdin.take().expect("client stdin"),
             client_timeouts(Timeouts::default()),
+            SESSION_ID,
         );
         let failed = ReclaimProof {
             tree_exit: TreeExit::Unverified,

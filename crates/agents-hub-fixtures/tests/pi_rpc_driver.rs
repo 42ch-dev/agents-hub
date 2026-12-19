@@ -12,8 +12,9 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimClass, Supervisor, TreeExit};
 use agents_hub::{
-    Capabilities, Destination, Driver, DriverId, FrameSink, PermissionMode, PureReasoning, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason, Transport,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
+    FrameSink, McpServer, McpTransport, PermissionMode, PureReasoning, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
     TurnFrame, TurnRequest,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
@@ -425,6 +426,18 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
         .probe(&runtime, &registry)
         .await
         .expect("probe handshake");
+    assert_eq!(
+        driver.support(),
+        CapabilitySupportSet {
+            streaming: CapabilitySupport::Supported,
+            cancel: CapabilitySupport::Supported,
+            zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+            destination_attestation: CapabilitySupport::ProtocolUnsupported,
+            permission_policy: CapabilitySupport::ProtocolUnsupported,
+            mcp_injection: CapabilitySupport::ProtocolUnsupported,
+            resume: CapabilitySupport::ProtocolUnsupported,
+        }
+    );
     assert_eq!(report.driver, DriverId::PiRpc);
     assert_eq!(report.runtime, runtime);
     assert_eq!(report.negotiated, driver.declared());
@@ -449,6 +462,89 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
         .await
         .expect_err("wrong transport");
     assert_eq!(error.code, Refusal::Unsupported);
+
+    let stdio = McpServer {
+        name: "probe".to_owned(),
+        transport: McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: Vec::new(),
+            env_keys: Vec::new(),
+        },
+    };
+    let dir = fixture.run_dir("positive");
+    let error = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_resume(Some("resume-token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("resume");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(error.message.contains("resume"));
+    assert!(!dir.join("fixture-args.json").exists());
+    let error = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_mcp_servers(vec![stdio.clone()]),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("mcp");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert!(error.message.contains("MCP"));
+    assert!(!dir.join("fixture-args.json").exists());
+    let error = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_resume(Some("resume-token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("non-agentic resume");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    let error = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_mcp_servers(vec![stdio.clone()]),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("non-agentic mcp");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    let error = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::OneShot)
+                .with_resume(Some("valid-resume-token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("one shot resume");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    let error = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_resume(Some("bad token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("invalid resume");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!error.message.contains("bad token"));
+    assert!(!dir.join("fixture-args.json").exists());
+    assert!(!dir.join("fixture-pids").exists());
 }
 
 #[tokio::test]

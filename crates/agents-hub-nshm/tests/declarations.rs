@@ -103,6 +103,10 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("permissionMode?: PermissionMode | null;"),
         "missing ContractView permission mode field:\n{dts}"
     );
+    assert!(
+        dts.contains("export type McpTransportView = \"stdio\" | \"http\" | \"sse\";"),
+        "missing McpTransportView union declaration:\n{dts}"
+    );
     for removed in [
         "PolicyCallback",
         "PermissionRequestView",
@@ -121,7 +125,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 12] = [
+    let expectations: [(&str, &[&str]); 13] = [
         ("SpellingView", &["spelling: string;", "entry: string;"]),
         (
             "AdaptationView",
@@ -188,12 +192,25 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             ],
         ),
         (
+            "McpServerView",
+            &[
+                "name: string;",
+                "transport: McpTransportView;",
+                "program?: string | null;",
+                "args?: (string)[] | null;",
+                "envKeys?: (string)[] | null;",
+                "url?: string | null;",
+            ],
+        ),
+        (
             "ContractView",
             &[
                 "profile: string;",
                 "cwd?: string | null;",
                 "timeoutMs?: number | null;",
                 "model?: ModelSelectionView | null;",
+                "resume?: string | null;",
+                "mcpServers?: (McpServerView)[] | null;",
             ],
         ),
         (

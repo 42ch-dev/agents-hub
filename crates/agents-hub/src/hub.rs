@@ -406,6 +406,7 @@ impl AgentsHub {
         if options.model.is_some() && !driver.supports_model_selection() {
             return Err(Refusal::Unsupported.into());
         }
+        crate::contracts::validate_session_options(&*driver, &options)?;
         let timeout = options.timeout;
         let mut options = options;
         options.cwd = cwd;

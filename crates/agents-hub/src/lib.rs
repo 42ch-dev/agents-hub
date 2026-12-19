@@ -34,7 +34,7 @@ pub mod manifest;
 mod refusal;
 pub mod supervise;
 
-pub use acp_agent::{AcpAgentSpec, ClientInfo};
+pub use acp_agent::{AcpAgentSpec, ClientInfo, validate_mcp_server};
 pub use adaptation::{Adaptation, AdaptationReason, AdaptationStatus, classify, collapse_verdicts};
 pub use capability::{Capabilities, CapabilitySupport, CapabilitySupportSet};
 pub use contracts::{

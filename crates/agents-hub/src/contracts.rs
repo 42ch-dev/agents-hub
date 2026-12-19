@@ -6,6 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use super::acp_agent::{validate_mcp_servers, validate_resume};
+use super::capability::CapabilitySupport;
 use super::handles::{RuntimeHandle, RuntimeRegistry, SessionHandle};
 use super::refusal::{Refusal, Refused};
 
@@ -250,10 +252,16 @@ pub struct ModelSelection {
 /// Transport used to start an MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpTransport {
-    /// A local MCP command and its arguments.
-    Stdio { command: String, args: Vec<String> },
+    /// A local MCP program, its arguments and environment variable names read from the hub process.
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env_keys: Vec<String>,
+    },
     /// A remote MCP endpoint.
     Http { url: String },
+    /// A remote MCP endpoint over SSE.
+    Sse { url: String },
 }
 
 /// One MCP server requested for an agentic session.
@@ -288,22 +296,21 @@ impl Default for SessionBounds {
 
 /// A resident multi-turn session.
 pub struct AgenticSession {
-    /// MCP servers requested for the session; always empty while MCP is refused.
+    /// MCP servers requested for the session.
     mcp_servers: Vec<McpServer>,
     /// Bounds applied to the session.
     bounds: SessionBounds,
 }
 
 impl AgenticSession {
-    /// Creates an agentic session and refuses unproven MCP injection.
+    /// Creates an agentic session storing the requested MCP servers.
+    ///
+    /// Hub admission validates the servers and checks driver support before a session opens.
     ///
     /// # Errors
     ///
-    /// Returns `UNSUPPORTED` when any MCP server is requested.
+    /// Currently infallible; the result keeps the existing public contract.
     pub fn new(mcp_servers: Vec<McpServer>) -> Result<Self, Refused> {
-        if !mcp_servers.is_empty() {
-            return Err(Refused::from(Refusal::Unsupported));
-        }
         Ok(Self {
             mcp_servers,
             bounds: SessionBounds::default(),
@@ -554,10 +561,14 @@ pub struct SessionOptions {
     pub timeout: Option<Duration>,
     /// Optional model and provider override for an agentic session.
     pub model: Option<ModelSelection>,
+    /// Optional token identifying a prior session to resume.
+    pub resume: Option<String>,
+    /// MCP servers requested for an agentic session.
+    pub mcp_servers: Vec<McpServer>,
 }
 
 impl SessionOptions {
-    /// Creates default agentic options with `DenyAll`, no timeout and no model override.
+    /// Creates default agentic options with `DenyAll`, no timeout, model, resume or MCP servers.
     #[must_use]
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
         Self {
@@ -566,6 +577,8 @@ impl SessionOptions {
             cwd: cwd.into(),
             timeout: None,
             model: None,
+            resume: None,
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -573,6 +586,20 @@ impl SessionOptions {
     #[must_use]
     pub fn with_profile(mut self, profile: SessionProfile) -> Self {
         self.profile = profile;
+        self
+    }
+
+    /// Replaces the resume token requested for the session.
+    #[must_use]
+    pub fn with_resume(mut self, resume: Option<String>) -> Self {
+        self.resume = resume;
+        self
+    }
+
+    /// Replaces the MCP servers requested for the session.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, mcp_servers: Vec<McpServer>) -> Self {
+        self.mcp_servers = mcp_servers;
         self
     }
 }
@@ -588,6 +615,50 @@ impl std::fmt::Debug for SessionOptions {
             .field("model", &self.model)
             .finish()
     }
+}
+
+/// Validates resume and MCP fields against the profile and the driver's support levels.
+///
+/// # Errors
+///
+/// Returns `INVALID_INPUT` for misplaced or malformed resume/MCP fields and
+/// `UNSUPPORTED` when the driver does not implement the requested capability.
+pub(crate) fn validate_session_options(
+    driver: &dyn Driver,
+    options: &SessionOptions,
+) -> Result<(), Refused> {
+    if (options.resume.is_some() || !options.mcp_servers.is_empty())
+        && options.profile != SessionProfile::Agentic
+    {
+        return Err(Refused {
+            code: Refusal::InvalidInput,
+            message: format!(
+                "{:?} profile does not admit resume or MCP servers",
+                options.profile
+            ),
+            source: None,
+        });
+    }
+    if let Some(resume) = &options.resume {
+        validate_resume(resume)?;
+    }
+    validate_mcp_servers(&options.mcp_servers)?;
+    let support = driver.support();
+    if options.resume.is_some() && support.resume != CapabilitySupport::Supported {
+        return Err(Refused {
+            code: Refusal::Unsupported,
+            message: "driver does not implement resume".to_owned(),
+            source: None,
+        });
+    }
+    if !options.mcp_servers.is_empty() && support.mcp_injection != CapabilitySupport::Supported {
+        return Err(Refused {
+            code: Refusal::Unsupported,
+            message: "driver does not implement MCP injection".to_owned(),
+            source: None,
+        });
+    }
+    Ok(())
 }
 
 /// Where a runtime model catalog was read from.
