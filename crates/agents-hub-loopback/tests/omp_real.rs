@@ -309,6 +309,7 @@ fn invocations(log: &Path) -> Vec<Value> {
 }
 
 fn run_dirs() -> Vec<PathBuf> {
+    let prefix = format!("omp-run-{}-", std::process::id());
     let mut dirs: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
         .expect("private temp dir")
         .flatten()
@@ -317,7 +318,7 @@ fn run_dirs() -> Vec<PathBuf> {
             path.is_dir()
                 && path
                     .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("omp-run-"))
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
         })
         .collect();
     dirs.sort();
