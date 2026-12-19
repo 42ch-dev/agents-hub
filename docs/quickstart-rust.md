@@ -141,8 +141,17 @@ Notes:
   `CapabilitySupport::Supported`. `AgentsHub::capability_support(&handle)` returns
   the driver's `CapabilitySupportSet` levels (`Supported`, `NotImplemented`,
   `ProtocolUnsupported`, `Unobserved`) in `Capabilities::NAMES` order.
-  `Driver::support()` defaults to projecting `declared()`, so third-party drivers
-  keep compiling without overriding it.
+  `Driver::support()` defaults to projecting `declared()`, so a third-party
+  `Driver` implementation using the existing trait methods keeps compiling
+  without overriding it. This source compatibility covers the boolean API and
+  driver trait defaults only: `ProbeReport.support` and `Adaptation.support` are
+  additive required fields, so existing struct literals must add them and
+  exhaustive patterns must bind them. Migration: set a `ProbeReport` literal's
+  `support` from the driver's levels (narrowed with handshake evidence when
+  available) and derive `negotiated = support.to_capabilities()`; set an
+  `Adaptation` literal's `support` from the registered driver's levels, or
+  `CapabilitySupportSet::all(CapabilitySupport::Unobserved)` when no driver is
+  registered.
 - `ProbeReport.support` and `Adaptation.support` carry the same levels. A probe
   narrows them with handshake evidence: a `Supported` level not observed becomes
   `Unobserved` and its negotiated bool becomes `false`; non-`Supported` levels

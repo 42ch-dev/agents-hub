@@ -492,7 +492,7 @@ pub struct CapabilityView {
     pub zero_tool_seal: bool,
     /// The session attests its destination.
     pub destination_attestation: bool,
-    /// Permission callbacks can be routed; false for real-driver NSHM sessions.
+    /// The driver enforces the static permission mode; `AllowAll` requires it.
     pub permission_policy: bool,
     /// MCP servers can be injected.
     pub mcp_injection: bool,
@@ -543,7 +543,7 @@ pub struct CapabilitySupportView {
     pub zero_tool_seal: CapabilitySupport,
     /// The session attests its destination.
     pub destination_attestation: CapabilitySupport,
-    /// Permission callbacks can be routed; false for real-driver NSHM sessions.
+    /// The driver enforces the static permission mode; `AllowAll` requires `Supported`.
     pub permission_policy: CapabilitySupport,
     /// MCP servers can be injected.
     pub mcp_injection: CapabilitySupport,
