@@ -224,7 +224,7 @@ let options = SessionOptions::new(cwd)
   `Http { url }` and `Sse { url }`. `env_keys` carries environment variable names
   only; the kernel reads values for those names from the hub process environment at
   spawn, skips missing names, and never puts values in specs, NSHM views, refusals,
-  logs or caller inputs. `Http` and `Sse` are refused with `UNSUPPORTED` by drivers
+  logs, caller inputs or child argv. `Http` and `Sse` are refused with `UNSUPPORTED` by drivers
   without that transport surface (codex supports stdio only; DSH supports no MCP).
 - `validate_mcp_server(&server)` enforces the per-server rules below with
   `INVALID_INPUT`, and hub/driver admission validates the server list before any
@@ -254,7 +254,11 @@ let options = SessionOptions::new(cwd)
   allowed; an unadvertised `loadSession` or transport returns `UNSUPPORTED` before
   any session request; a peer rejection maps to `CAPABILITY_UNPROVEN`). Codex
   resume and stdio MCP config are `supported`. Claude resume/MCP is fixture-only
-  here because the `claude` binary is absent on this host. DSH resume is
+  here because the `claude` binary is absent on this host; Claude writes its MCP
+  config (including resolved `env_keys` values) to a 0600 private file in a 0700
+  directory and passes only the `--mcp-config` file path, removing the file and
+  directory on close, turn error or early/spawn failure, so values never appear in
+  argv, specs, views or errors. DSH resume is
   `not_implemented` by the shipped driver (attempt-scoped storage cannot recall a
   prior session; refused `UNSUPPORTED` before spawn); DSH MCP is
   `protocol_unsupported`. `omp-rpc` resume/MCP are `not_implemented` by its sealed
