@@ -45,13 +45,12 @@ function loadLiveVersions(root) {
     const firstManifest = join(root, target.manifests[0]);
     if (!existsSync(firstManifest)) continue;
     const manifestText = readFileSync(firstManifest, 'utf8');
+    for (const entry of readManifestVersions(manifestText, target.crate)) {
+      sdkVersions.set(entry.version, target.crate);
+    }
     if (target.pinStyle === 'caret-minor') {
       for (const ver of readLockfileVersions(lockText, target.crate)) {
         sdkVersions.set(ver, target.crate);
-      }
-    } else {
-      for (const entry of readManifestVersions(manifestText, target.crate)) {
-        sdkVersions.set(entry.version, target.crate);
       }
     }
   }
