@@ -155,7 +155,10 @@ Column meaning and derivation:
   only gates HTTP/SSE transport selection at session mapping (`mcpServers` in
   `session/new` and `session/load`; stdio always, http/sse only when advertised).
   An unadvertised `loadSession` or MCP transport returns `UNSUPPORTED` before any
-  session request; a peer rejection maps to `CAPABILITY_UNPROVEN`. Installed
+  session request. A peer rejection of `session/load` (resume) maps to
+  `CAPABILITY_UNPROVEN`; a rejection of `session/new` (including when it carries
+  MCP servers) maps to the classified protocol refusal (`PROTOCOL_ERROR`, or
+  `CANCELLED` when the peer reports cancellation). Installed
   opencode (http only) and kimi (http and sse) advertise `loadSession` and report
   `supported` in real loopback probe rows.
 - `claude` `resume`/`mcp_injection` are `supported` from fixture config-file

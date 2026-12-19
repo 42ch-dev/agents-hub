@@ -252,7 +252,10 @@ let options = SessionOptions::new(cwd)
   and keeps `mcp_injection` `supported` from the ACP v1 mandatory stdio baseline;
   `mcpCapabilities` gates only HTTP/SSE transport at session mapping (stdio always
   allowed; an unadvertised `loadSession` or transport returns `UNSUPPORTED` before
-  any session request; a peer rejection maps to `CAPABILITY_UNPROVEN`). Codex
+  any session request; a `session/load` (resume) peer rejection maps to
+  `CAPABILITY_UNPROVEN`, while a `session/new` rejection (including when it
+  carries MCP servers) maps to the classified protocol refusal (`PROTOCOL_ERROR`
+  or `CANCELLED`)). Codex
   resume and stdio MCP config are `supported`. Claude resume/MCP is fixture-only
   here because the `claude` binary is absent on this host; Claude writes its MCP
   config (including resolved `env_keys` values) to a 0600 private file in a 0700
