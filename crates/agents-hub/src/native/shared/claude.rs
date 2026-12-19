@@ -115,6 +115,7 @@ fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
 struct McpConfigGuard {
     dir: PathBuf,
     file: PathBuf,
+    cli_path: String,
 }
 
 impl Drop for McpConfigGuard {
@@ -124,9 +125,41 @@ impl Drop for McpConfigGuard {
     }
 }
 
-fn write_private_mcp_config(contents: &str) -> Result<McpConfigGuard, Refused> {
+fn invalid_config_path() -> Refused {
+    Refused {
+        code: Refusal::InvalidInput,
+        message: "claude MCP config path must be valid UTF-8".to_owned(),
+        source: None,
+    }
+}
+
+fn resolve_config_base(temp_dir: &Path, current_dir: Option<&Path>) -> Result<PathBuf, Refused> {
+    let base = if temp_dir.is_absolute() {
+        temp_dir.to_path_buf()
+    } else {
+        let current_dir = match current_dir {
+            Some(current_dir) => current_dir.to_path_buf(),
+            None => std::env::current_dir().map_err(|_| Refused {
+                code: Refusal::Internal,
+                message: "claude MCP config base cannot be resolved".to_owned(),
+                source: None,
+            })?,
+        };
+        current_dir.join(temp_dir)
+    };
+    if base.to_str().is_none() {
+        return Err(invalid_config_path());
+    }
+    Ok(base)
+}
+
+fn write_private_mcp_config_in(
+    temp_dir: &Path,
+    current_dir: Option<&Path>,
+    contents: &str,
+) -> Result<McpConfigGuard, Refused> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
+    let base = resolve_config_base(temp_dir, current_dir)?;
     let mut dir = None;
     for _ in 0..100 {
         let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -152,6 +185,13 @@ fn write_private_mcp_config(contents: &str) -> Result<McpConfigGuard, Refused> {
         source: None,
     })?;
     let file = dir.join("mcp.json");
+    let cli_path = match file.to_str() {
+        Some(path) => path.to_owned(),
+        None => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(invalid_config_path());
+        }
+    };
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -171,7 +211,15 @@ fn write_private_mcp_config(contents: &str) -> Result<McpConfigGuard, Refused> {
             source: None,
         });
     }
-    Ok(McpConfigGuard { dir, file })
+    Ok(McpConfigGuard {
+        dir,
+        file,
+        cli_path,
+    })
+}
+
+fn write_private_mcp_config(contents: &str) -> Result<McpConfigGuard, Refused> {
+    write_private_mcp_config_in(&std::env::temp_dir(), None, contents)
 }
 
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
@@ -329,7 +377,7 @@ impl Driver for ClaudeDriver {
         }
         let mcp_config_path = mcp_config_guard
             .as_ref()
-            .map(|guard| guard.file.to_string_lossy().into_owned());
+            .map(|guard| guard.cli_path.clone());
         let connected = spawn_connected(
             &verified,
             &cwd,
@@ -810,7 +858,7 @@ mod tests {
         fs::remove_file(&executable).expect("remove executable");
         let guard = write_private_mcp_config(r#"{"mcpServers":{}}"#).expect("private config");
         let config_dir = guard.dir.clone();
-        let config_path = guard.file.to_string_lossy().into_owned();
+        let config_path = guard.cli_path.clone();
         let error =
             match spawn_connected(&verified, root.path(), None, Some(config_path), Some(guard))
                 .await
@@ -823,6 +871,60 @@ mod tests {
             !config_dir.exists(),
             "private MCP config dir survived spawn failure"
         );
+    }
+
+    #[test]
+    fn relative_temp_base_yields_absolute_mcp_config_path() {
+        let root = tempfile::tempdir().expect("root");
+        let relative = Path::new("relative-tmp");
+        fs::create_dir(root.path().join(relative)).expect("relative temp base");
+        let guard = write_private_mcp_config_in(relative, Some(root.path()), "{}")
+            .expect("relative temp base");
+        assert!(
+            guard.file.is_absolute(),
+            "config file path must be absolute"
+        );
+        assert!(
+            Path::new(&guard.cli_path).is_absolute(),
+            "--mcp-config argument must be absolute"
+        );
+        assert_eq!(
+            guard.cli_path,
+            guard.file.to_str().expect("UTF-8 config path")
+        );
+        assert!(
+            guard.cli_path.starts_with(
+                root.path()
+                    .join("relative-tmp")
+                    .to_str()
+                    .expect("UTF-8 root")
+            ),
+            "unexpected config path: {}",
+            guard.cli_path
+        );
+        let dir = guard.dir.clone();
+        drop(guard);
+        assert!(
+            !dir.exists(),
+            "relative-base config dir survived guard drop"
+        );
+    }
+
+    #[test]
+    fn non_utf8_temp_base_is_rejected_without_lossy_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = tempfile::tempdir().expect("root");
+        let bad = root.path().join(OsStr::from_bytes(b"tmp-\xff"));
+        let error = match write_private_mcp_config_in(&bad, Some(root.path()), "{}") {
+            Ok(_) => panic!("non-UTF-8 temp base must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert_eq!(error.message, "claude MCP config path must be valid UTF-8");
+        assert!(!error.message.contains('\u{fffd}'));
+        assert_eq!(fs::read_dir(root.path()).expect("root readable").count(), 0);
     }
 
     #[tokio::test]
