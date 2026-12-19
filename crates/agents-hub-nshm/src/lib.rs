@@ -762,6 +762,7 @@ mod fixture {
                 runtime: runtime.clone(),
                 driver: DriverId::Acp,
                 negotiated: self.declared(),
+                support: self.support(),
                 handshake: Duration::ZERO,
             })
         }
@@ -2182,6 +2183,7 @@ mod tests {
                 runtime: runtime.clone(),
                 driver: DriverId::Acp,
                 negotiated: self.declared(),
+                support: self.support(),
                 handshake: Duration::ZERO,
             })
         }

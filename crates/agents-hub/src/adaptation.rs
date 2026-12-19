@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Transport;
 use crate::discovery::Discovered;
 use crate::hub::AgentsHub;
 use crate::manifest::Manifest;
+use crate::{CapabilitySupport, CapabilitySupportSet, Transport};
 
 /// How far a manifest entry can be adapted on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +84,8 @@ pub struct Adaptation {
     pub status: AdaptationStatus,
     /// Stable machine-readable reason.
     pub reason: AdaptationReason,
+    /// Driver support levels, or all `Unobserved` when no driver is registered.
+    pub support: CapabilitySupportSet,
 }
 
 fn verdict_rank(discovered: &Discovered) -> u8 {
@@ -128,10 +130,15 @@ pub fn classify(
     discovered: &Discovered,
     hub: &AgentsHub,
 ) -> Adaptation {
+    let support = hub.driver(transport).map_or_else(
+        |_| CapabilitySupportSet::all(CapabilitySupport::Unobserved),
+        |driver| driver.support(),
+    );
     let verdict = |status, reason| Adaptation {
         entry: entry_id.to_owned(),
         status,
         reason,
+        support,
     };
     if matches!(discovered, Discovered::ProbeFailed(_)) {
         return verdict(

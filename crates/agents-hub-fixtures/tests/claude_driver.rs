@@ -332,6 +332,8 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
     let report = driver.probe(&runtime, &registry).await.expect("probe");
     assert_eq!(report.driver, DriverId::Claude);
     assert_eq!(report.negotiated, expected);
+    assert_eq!(report.support, driver.support());
+    assert_eq!(report.negotiated, report.support.to_capabilities());
     assert_eq!(report.runtime, runtime);
 }
 

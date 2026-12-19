@@ -2216,6 +2216,9 @@ fn refusal_and_adaptation_literals_match_core() {
             entry: "fixture".to_owned(),
             status: *status,
             reason: agents_hub::AdaptationReason::None,
+            support: agents_hub::CapabilitySupportSet::all(
+                agents_hub::CapabilitySupport::Unobserved,
+            ),
         }
         .into();
         assert_eq!(view.status, status.as_str());
@@ -2225,6 +2228,9 @@ fn refusal_and_adaptation_literals_match_core() {
             entry: "fixture".to_owned(),
             status: agents_hub::AdaptationStatus::Ready,
             reason: *reason,
+            support: agents_hub::CapabilitySupportSet::all(
+                agents_hub::CapabilitySupport::Unobserved,
+            ),
         }
         .into();
         assert_eq!(view.reason, reason.as_str());

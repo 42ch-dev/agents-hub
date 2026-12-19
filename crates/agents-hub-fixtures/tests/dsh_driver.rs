@@ -519,6 +519,8 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
     let before = temp_attempt_dirs();
     let report = driver.probe(&runtime, &registry).await.expect("probe");
     assert_eq!(report.negotiated, expected);
+    assert_eq!(report.support, driver.support());
+    assert_eq!(report.negotiated, report.support.to_capabilities());
     assert_eq!(
         temp_attempt_dirs(),
         before,

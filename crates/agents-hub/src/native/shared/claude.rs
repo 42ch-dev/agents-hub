@@ -16,9 +16,10 @@ use crate::supervise::{
     ReclaimRequest, Supervisor, TreeExit, TreeGuard, apply_non_secret_env,
 };
 use crate::{
-    Attestation, Capabilities, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, StopReason,
-    Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
+    FrameSink, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Usage, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use claude_codes::client_async::ResponseStream;
@@ -51,6 +52,18 @@ fn declared_capabilities() -> Capabilities {
         permission_policy: false,
         mcp_injection: false,
         resume: false,
+    }
+}
+
+fn support_levels() -> CapabilitySupportSet {
+    CapabilitySupportSet {
+        streaming: CapabilitySupport::Supported,
+        cancel: CapabilitySupport::Supported,
+        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+        destination_attestation: CapabilitySupport::ProtocolUnsupported,
+        permission_policy: CapabilitySupport::NotImplemented,
+        mcp_injection: CapabilitySupport::NotImplemented,
+        resume: CapabilitySupport::NotImplemented,
     }
 }
 
@@ -127,6 +140,10 @@ impl Driver for ClaudeDriver {
         declared_capabilities()
     }
 
+    fn support(&self) -> CapabilitySupportSet {
+        support_levels()
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -145,15 +162,21 @@ impl Driver for ClaudeDriver {
         let proof = reclaim_tree(connected.tree, ReclaimReason::Shutdown).await;
         drop(connected.client);
         ensure_reclaimed(proof)?;
-        let negotiated = match evidence {
-            Ok(Ok(())) => self.declared(),
+        let support = match evidence {
+            Ok(Ok(())) => support_levels().narrowed(&Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }),
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(Refused::from(Refusal::CapabilityUnproven)),
         };
+        let negotiated = support.to_capabilities();
         Ok(ProbeReport {
             runtime: runtime.clone(),
             driver: self.id(),
             negotiated,
+            support,
             handshake: started.elapsed(),
         })
     }

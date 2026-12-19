@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
-    AcpAgentSpec, AgentsHub, Capabilities, ClientInfo, Driver, DriverId, ProbeReport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, Transport,
+    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
+    ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
+    Transport,
 };
 
 unsafe extern "C" {
@@ -109,10 +110,12 @@ impl Driver for RecordingDriver {
     ) -> Result<ProbeReport, Refused> {
         self.probe_calls.fetch_add(1, Ordering::SeqCst);
         registry.resolve(runtime)?;
+        let support = self.support();
         Ok(ProbeReport {
             runtime: runtime.clone(),
             driver: DriverId::Acp,
-            negotiated: self.declared,
+            negotiated: support.to_capabilities(),
+            support,
             handshake: Duration::ZERO,
         })
     }
@@ -515,6 +518,15 @@ async fn registered_runtime_is_usable_through_hub_probe_and_open() {
             .expect("capabilities resolve")
             .streaming
     );
+    let support = hub.capability_support(&handle).expect("support resolves");
+    assert_eq!(support.streaming, CapabilitySupport::Supported);
+    assert_eq!(support.cancel, CapabilitySupport::Supported);
+    assert_eq!(support.permission_policy, CapabilitySupport::Supported);
+    assert_eq!(support.resume, CapabilitySupport::NotImplemented);
+    assert_eq!(
+        support.to_capabilities(),
+        hub.capabilities(&handle).expect("capabilities")
+    );
     let report = hub.probe(&handle).await.expect("probe reaches driver");
     assert_eq!(report.runtime, handle);
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
@@ -534,6 +546,12 @@ async fn registered_runtime_is_usable_through_hub_probe_and_open() {
     let unknown = RuntimeHandle::mint();
     assert_eq!(
         hub.capabilities(&unknown)
+            .expect_err("unknown runtime")
+            .code,
+        Refusal::UnknownRuntime
+    );
+    assert_eq!(
+        hub.capability_support(&unknown)
             .expect_err("unknown runtime")
             .code,
         Refusal::UnknownRuntime
