@@ -25,9 +25,12 @@ import {
   capabilityPills,
   capabilityTableRows,
   catalogDestinations,
+  catalogProviderCount,
   catalogReadonlyCopy,
   createStore,
   destinationDisplay,
+  destinationInfoText,
+  filteredCatalogProviders,
   loopbackDefaults,
   probeMode,
   resolveSpelling,
@@ -355,10 +358,12 @@ test("streaming frames, pure_reasoning refusal cards and probe refusal render st
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.press("id:profile-pure_reasoning");
-  expect(app.value("id:consent-provider")).toBe("fixture");
-  expect(app.value("id:consent-modelId")).toBe("fixture-model");
-  expect(app.value("id:consent-api")).toBe("fixture");
-  expect(app.value("id:consent-baseUrl")).toBe("https://fixture.invalid");
+  expect(app.shows("id:consent-provider")).toBe(false);
+  const destinationInfo = app.accessibility("id:catalog-destination-info")?.name ?? "";
+  expect(destinationInfo).toContain("provider fixture");
+  expect(destinationInfo).toContain("model fixture-model");
+  expect(destinationInfo).toContain("API fixture");
+  expect(destinationInfo).toContain("Base URL https://fixture.invalid");
 
   await app.fake("agents-hub", "script", ["structured-events"]);
   await app.press("id:open-session");
@@ -451,28 +456,31 @@ test("model catalog populates from hub.listModels with Refresh and gated Customi
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
   expect(app.texts()).toContain("source: fixture");
-  expect(app.value("id:consent-provider")).toBe("fixture");
-  expect(app.value("id:consent-modelId")).toBe("fixture-model");
-  expect(app.value("id:consent-api")).toBe("fixture");
-  expect(app.value("id:consent-baseUrl")).toBe("https://fixture.invalid");
+  const destinationInfo = () => app.accessibility("id:catalog-destination-info")?.name ?? "";
+  expect(destinationInfo()).toContain("provider fixture");
+  expect(destinationInfo()).toContain("model fixture-model");
+  expect(destinationInfo()).toContain("API fixture");
+  expect(destinationInfo()).toContain("Base URL https://fixture.invalid");
   expect(app.texts()).toContain("Read-only: fixture_managed_destination");
   expect(app.enabled("id:catalog-customize")).toBe(false);
-  expect(app.enabled("id:consent-provider")).toBe(false);
-  expect(app.enabled("id:consent-modelId")).toBe(false);
-  expect(app.enabled("id:consent-api")).toBe(false);
-  expect(app.enabled("id:consent-baseUrl")).toBe(false);
+  expect(app.shows("id:consent-provider")).toBe(false);
+  expect(app.shows("id:consent-modelId")).toBe(false);
+  expect(app.shows("id:consent-api")).toBe(false);
+  expect(app.shows("id:consent-baseUrl")).toBe(false);
 
   await app.fake("agents-hub", "script", ["catalog customizable"]);
   await app.press("id:catalog-refresh");
   await app.waitUntil(() => app.enabled("id:catalog-customize"), { timeout: 15_000 });
   expect(app.texts()).not.toContain("Read-only: fixture_managed_destination");
-  expect(app.enabled("id:consent-provider")).toBe(false);
+  expect(app.shows("id:consent-provider")).toBe(false);
 
   await app.press("id:catalog-customize");
   expect(app.enabled("id:consent-provider")).toBe(true);
   expect(app.enabled("id:consent-modelId")).toBe(true);
   expect(app.enabled("id:consent-api")).toBe(true);
   expect(app.enabled("id:consent-baseUrl")).toBe(true);
+  expect(app.value("id:consent-provider")).toBe("fixture");
+  expect(app.value("id:consent-modelId")).toBe("fixture-model");
   await app.clear("id:consent-modelId");
   await app.type("id:consent-modelId", "override-model");
   await app.clear("id:consent-baseUrl");
@@ -484,11 +492,11 @@ test("model catalog populates from hub.listModels with Refresh and gated Customi
   await app.waitUntil(
     () =>
       app.enabled("id:catalog-customize") &&
-      !app.enabled("id:consent-modelId") &&
-      app.value("id:consent-modelId") === "fixture-model",
+      !app.shows("id:consent-modelId") &&
+      destinationInfo().includes("model fixture-model"),
     { timeout: 15_000 },
   );
-  expect(app.value("id:consent-baseUrl")).toBe("https://fixture.invalid");
+  expect(destinationInfo()).toContain("Base URL https://fixture.invalid");
 });
 
 test("unsupported model catalog shows explicit reason and disables Customize without changing pills", async () => {
@@ -507,7 +515,8 @@ test("unsupported model catalog shows explicit reason and disables Customize wit
   expect(texts).toContain("agentic ✓");
   expect(texts).toContain("permissionPolicy ✓");
   expect(app.enabled("id:catalog-customize")).toBe(false);
-  expect(app.enabled("id:consent-provider")).toBe(false);
+  expect(app.shows("id:consent-provider")).toBe(false);
+  expect(app.shows("id:catalog-destination-info")).toBe(true);
   expect(app.shows("id:catalog-source")).toBe(false);
 });
 
@@ -522,10 +531,11 @@ test("loopback defaults and fixture-scripted flow stay zero-cost with read-only 
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-model-fixture-fixture-model", { timeout: 15_000 });
-  expect(app.value("id:consent-provider")).toBe("fixture");
-  expect(app.value("id:consent-modelId")).toBe("fixture-model");
+  expect(app.shows("id:consent-provider")).toBe(false);
+  const destinationInfo = app.accessibility("id:catalog-destination-info")?.name ?? "";
+  expect(destinationInfo).toContain("provider fixture");
+  expect(destinationInfo).toContain("model fixture-model");
   expect(app.texts()).toContain("Read-only: fixture_managed_destination");
-  expect(app.enabled("id:consent-provider")).toBe(false);
   expect(app.enabled("id:catalog-customize")).toBe(false);
 
   await app.press("id:profile-pure_reasoning");
@@ -572,6 +582,58 @@ test("catalog destinations and readonly copy follow the pinned contract", () => 
   expect(destinationDisplay("", false)).toBe(NOT_PROVIDED_DESTINATION);
   expect(destinationDisplay("", true)).toBe("");
   expect(destinationDisplay("https://a.invalid/v1", false)).toBe("https://a.invalid/v1");
+  expect(
+    destinationInfoText({
+      provider: "alpha",
+      modelId: "org/model-a",
+      api: "openai-completions",
+      baseUrl: "https://a.invalid/v1",
+    }),
+  ).toBe(
+    "Destination: provider alpha · model org/model-a · API openai-completions · Base URL https://a.invalid/v1",
+  );
+  expect(
+    destinationInfoText({ provider: "", modelId: "", api: "", baseUrl: "" }),
+  ).toBe(
+    `Destination: provider ${NOT_PROVIDED_DESTINATION} · model ${NOT_PROVIDED_DESTINATION} · API ${NOT_PROVIDED_DESTINATION} · Base URL ${NOT_PROVIDED_DESTINATION}`,
+  );
+});
+
+test("catalog provider filtering and counts split by provider and query", () => {
+  const catalog: ModelCatalogView = {
+    providers: [
+      {
+        id: "alpha",
+        models: [
+          { modelId: "model-a", api: "openai-completions", baseUrl: "https://a.invalid/v1" },
+          { modelId: "model-b", api: null, baseUrl: null },
+        ],
+      },
+      {
+        id: "beta",
+        models: [{ modelId: "model-c", api: "openai-completions", baseUrl: "https://b.invalid/v1" }],
+      },
+    ],
+    source: "fixture",
+    customizable: true,
+    readonlyReason: null,
+  };
+  expect(filteredCatalogProviders(catalog, "").length).toBe(2);
+  expect(filteredCatalogProviders(catalog, "alpha").map((provider) => provider.id)).toEqual([
+    "alpha",
+  ]);
+  expect(filteredCatalogProviders(catalog, "alpha")[0].models.length).toBe(2);
+  expect(
+    filteredCatalogProviders(catalog, "model-c").map((provider) => ({
+      id: provider.id,
+      models: provider.models.map((model) => model.modelId),
+    })),
+  ).toEqual([{ id: "beta", models: ["model-c"] }]);
+  expect(filteredCatalogProviders(catalog, "no-match")).toEqual([]);
+  expect(catalogProviderCount(catalog.providers[0], "")).toBe(2);
+  expect(catalogProviderCount(catalog.providers[0], "alpha")).toBe(2);
+  expect(catalogProviderCount(catalog.providers[0], "model-b")).toBe(1);
+  expect(catalogProviderCount(catalog.providers[0], "model-c")).toBe(0);
 });
 
 test("bucket aliases resolve through spellings without reordering", () => {
@@ -731,10 +793,12 @@ test("customize drafts revert on toggle-off and rejected refresh", async () => {
   await app.type("id:consent-baseUrl", "http://127.0.0.1:49999/v1");
   expect(app.value("id:consent-modelId")).toBe("draft-model");
 
+  const destinationInfo = () => app.accessibility("id:catalog-destination-info")?.name ?? "";
   await app.press("id:catalog-customize");
-  expect(app.value("id:consent-modelId")).toBe("fixture-model");
-  expect(app.value("id:consent-baseUrl")).toBe("https://fixture.invalid");
-  expect(app.enabled("id:consent-modelId")).toBe(false);
+  expect(app.shows("id:consent-modelId")).toBe(false);
+  expect(app.shows("id:consent-baseUrl")).toBe(false);
+  expect(destinationInfo()).toContain("model fixture-model");
+  expect(destinationInfo()).toContain("Base URL https://fixture.invalid");
 
   await app.press("id:catalog-customize");
   await app.clear("id:consent-baseUrl");
@@ -743,10 +807,11 @@ test("customize drafts revert on toggle-off and rejected refresh", async () => {
   await app.fake("agents-hub", "script", ["catalog unsupported"]);
   await app.press("id:catalog-refresh");
   await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
-  expect(app.value("id:consent-modelId")).toBe("fixture-model");
-  expect(app.value("id:consent-baseUrl")).toBe("https://fixture.invalid");
+  expect(app.shows("id:consent-modelId")).toBe(false);
+  expect(app.shows("id:consent-baseUrl")).toBe(false);
+  expect(destinationInfo()).toContain("model fixture-model");
+  expect(destinationInfo()).toContain("Base URL https://fixture.invalid");
   expect(app.enabled("id:catalog-customize")).toBe(false);
-  expect(app.enabled("id:consent-baseUrl")).toBe(false);
 });
 
 test("null catalog fields display not provided and loopback preset stays concrete", async () => {
@@ -1316,13 +1381,11 @@ test("inspection selection disables console, permission and prompt for every buc
       "policy-denyAll",
       "catalog-customize",
       "catalog-refresh",
-      "consent-provider",
-      "consent-modelId",
-      "consent-api",
-      "consent-baseUrl",
     ]) {
       expect(app.enabled(`id:${id}`)).toBe(false);
     }
+    expect(app.shows("id:consent-provider")).toBe(false);
+    expect(app.shows("id:consent-modelId")).toBe(false);
     expect(app.accessibility("id:probe-button")?.name).toBe(item.probeLabel);
     expect(app.enabled("id:probe-button")).toBe(item.probeEnabled);
     if (!item.probeEnabled) expect(texts).not.toContain("Retry Probe");
@@ -1341,17 +1404,13 @@ test("UNSUPPORTED catalog disables the whole Provider & Model card with status t
   await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
   expect(app.accessibility("id:catalog-status")?.name).toBe("Unsupported");
   expect(app.texts()).toContain(CATALOG_UNSUPPORTED_COPY);
-  for (const id of [
-    "catalog-customize",
-    "catalog-refresh",
-    "consent-provider",
-    "consent-modelId",
-    "consent-api",
-    "consent-baseUrl",
-  ]) {
+  for (const id of ["catalog-customize", "catalog-refresh"]) {
     expect(app.enabled(`id:${id}`)).toBe(false);
   }
+  expect(app.shows("id:consent-provider")).toBe(false);
+  expect(app.shows("id:consent-modelId")).toBe(false);
   expect(app.shows("id:catalog-search")).toBe(false);
+  expect(app.shows("id:catalog-provider-scroll")).toBe(false);
   expect(app.shows("id:catalog-scroll")).toBe(false);
   expect(app.shows("id:catalog-source")).toBe(false);
   expect(app.enabled("id:open-session")).toBe(true);
@@ -1417,7 +1476,7 @@ test("model selection marker, selected style and target summary react to click a
   const selectedStyle = app.viewStyle("id:catalog-model-fixture-fixture-model");
   expect(selectedStyle?.backgroundColor).toBeDefined();
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
-    "Target: fixture / fixture-model · Loopback default",
+    "Selected: fixture / fixture-model · Loopback default",
   );
 
   await app.fake("agents-hub", "script", ["catalog customizable"]);
@@ -1431,39 +1490,37 @@ test("model selection marker, selected style and target summary react to click a
   const draftStyle = app.viewStyle("id:catalog-model-fixture-fixture-model");
   expect(draftStyle?.backgroundColor).not.toBe(selectedStyle?.backgroundColor);
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
-    "Target: fixture / alternate-model · Customize override",
+    "Selected: fixture / alternate-model · Customize override",
   );
 
   await app.press("id:catalog-model-fixture-fixture-model");
   await app.waitFor("id:catalog-model-selected-fixture-fixture-model", { timeout: 5_000 });
-  expect(app.value("id:consent-modelId")).toBe("fixture-model");
+  expect(app.shows("id:consent-modelId")).toBe(false);
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
-    "Target: fixture / fixture-model · Loopback default",
+    "Selected: fixture / fixture-model · Loopback default",
   );
   expect(app.viewStyle("id:catalog-model-fixture-fixture-model")?.backgroundColor).toBe(
     selectedStyle?.backgroundColor,
   );
 });
 
-test("catalog search, provider collapse and bounded scroll control the model list", async () => {
+test("catalog search and bounded scroll control the model list", async () => {
   const app = await launch();
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-model-fixture-fixture-model", { timeout: 15_000 });
   expect(app.shows("id:catalog-search")).toBe(true);
   expect(app.shows("id:catalog-scroll")).toBe(true);
+  expect(app.shows("id:catalog-provider-scroll")).toBe(true);
+  expect(app.shows("id:catalog-provider-fixture")).toBe(true);
   const scrollNode = findLayoutNode(app.layoutTree(), "catalog-scroll");
   expect(scrollNode?.type).toBe("scroll");
   expect(scrollNode!.frame.height).toBeLessThanOrEqual(320);
-  expect(app.accessibility("id:catalog-provider-toggle-fixture")?.expanded).toBe(true);
-  await app.press("id:catalog-provider-toggle-fixture");
-  await app.waitUntil(() => !app.shows("id:catalog-model-fixture-fixture-model"), { timeout: 5_000 });
-  expect(app.accessibility("id:catalog-provider-toggle-fixture")?.expanded).toBe(false);
-  await app.press("id:catalog-provider-toggle-fixture");
-  await app.waitFor("id:catalog-model-fixture-fixture-model");
   await app.type("id:catalog-search", "no-such-model");
+  await app.waitFor("id:catalog-no-matches", { timeout: 5_000 });
   await app.waitUntil(() => !app.shows("id:catalog-model-fixture-fixture-model"), { timeout: 5_000 });
   await app.clear("id:catalog-search");
+  await app.waitFor("id:catalog-model-fixture-fixture-model");
   await app.type("id:catalog-search", "fixture-model");
   await app.waitFor("id:catalog-model-fixture-fixture-model");
 });
@@ -1526,7 +1583,7 @@ test("event feed retains a bounded frame window in order and renders inside a Sc
   await app.waitFor("id:reclaim-proof", { timeout: 15_000 });
 });
 
-test("381-model catalog fixture keeps provider groups and unique destinations", async () => {
+test("381-model catalog fixture keeps provider counts and unique destinations", async () => {
   const counts = [128, 128, 125];
   const providers = counts.map((count, providerIndex) => ({
     id: `provider-${providerIndex}`,
@@ -1557,64 +1614,122 @@ test("381-model catalog fixture keeps provider groups and unique destinations", 
   expect(destinations.length).toBe(381);
   expect(new Set(destinations.map((row) => `${row.provider}/${row.model.modelId}`)).size).toBe(381);
   expect(store.effectiveConsent()).toEqual(destinations[0].destination);
+  expect(filteredCatalogProviders(store.catalog()!, "provider-2").map((provider) => provider.id)).toEqual([
+    "provider-2",
+  ]);
+  expect(filteredCatalogProviders(store.catalog()!, "provider-2")[0].models.length).toBe(125);
+  expect(
+    filteredCatalogProviders(store.catalog()!, "model-1-127").map((provider) => ({
+      id: provider.id,
+      count: provider.models.length,
+    })),
+  ).toEqual([{ id: "provider-1", count: 1 }]);
+  expect(catalogProviderCount(providers[1], "")).toBe(128);
+  expect(catalogProviderCount(providers[1], "provider-1")).toBe(128);
+  expect(catalogProviderCount(providers[1], "model-1-127")).toBe(1);
   store.dispose();
 });
 
-test("mounted 381-model catalog renders provider groups, collapse, search, bounded scroll and selection", async () => {
+test("mounted 381-model catalog renders two-level picker, search, bounded scroll and selection", async () => {
   const app = await launchHarness("catalog-381");
-  await app.waitFor("id:catalog-provider-toggle-provider-0", { timeout: 30_000 });
+  await app.waitFor("id:catalog-provider-provider-0", { timeout: 30_000 });
   const texts = app.texts();
-  for (const provider of ["provider-0", "provider-1", "provider-2"]) {
-    expect(app.count(`id:catalog-provider-toggle-${provider}`)).toBe(1);
-    expect(texts).toContain(`provider: ${provider}`);
-    expect(app.accessibility(`id:catalog-provider-toggle-${provider}`)?.expanded).toBe(true);
+  for (const [provider, count] of [
+    ["provider-0", 128],
+    ["provider-1", 128],
+    ["provider-2", 125],
+  ] as const) {
+    expect(app.count(`id:catalog-provider-${provider}`)).toBe(1);
+    expect(app.accessibility(`id:catalog-provider-${provider}`)?.name).toBe(
+      `${provider} · models: ${count}`,
+    );
   }
-  expect(countLayoutTestIDs(app.layoutTree(), "catalog-model-provider-")).toBe(381);
+  expect(app.count("id:catalog-provider-scroll")).toBe(1);
+  const providerScroll = findLayoutNode(app.layoutTree(), "catalog-provider-scroll");
+  expect(providerScroll?.type).toBe("scroll");
+  expect(providerScroll!.frame.height).toBeLessThanOrEqual(320);
+  expect(countLayoutTestIDs(app.layoutTree(), "catalog-model-provider-")).toBe(128);
+  expect(app.shows("id:catalog-model-provider-1-model-1-0")).toBe(false);
   const scroll = findLayoutNode(app.layoutTree(), "catalog-scroll");
   expect(scroll?.type).toBe("scroll");
   expect(scroll!.frame.height).toBeLessThanOrEqual(320);
-  expect(app.accessibility("id:catalog-target-summary")?.name).toBe("Target: provider-0 / model-0-0 · Catalog");
+  expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
+    "Selected: provider-0 / model-0-0 · Catalog",
+  );
   expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(true);
   const selectedStyle = app.viewStyle("id:catalog-model-provider-0-model-0-0");
   expect(selectedStyle?.backgroundColor).toBeDefined();
+  const selectedProviderStyle = app.viewStyle("id:catalog-provider-provider-0")?.backgroundColor;
+  expect(selectedProviderStyle).toBeDefined();
 
-  await app.press("id:catalog-provider-toggle-provider-0");
-  await app.waitUntil(() => !app.shows("id:catalog-model-provider-0-model-0-0"), { timeout: 5_000 });
-  expect(app.accessibility("id:catalog-provider-toggle-provider-0")?.expanded).toBe(false);
-  await app.press("id:catalog-provider-toggle-provider-0");
-  await app.waitFor("id:catalog-model-provider-0-model-0-0");
-  expect(app.accessibility("id:catalog-provider-toggle-provider-0")?.expanded).toBe(true);
+  await app.press("id:catalog-provider-provider-1");
+  await app.waitUntil(
+    () =>
+      app.shows("id:catalog-model-provider-1-model-1-0") &&
+      !app.shows("id:catalog-model-provider-0-model-0-0"),
+    { timeout: 5_000 },
+  );
+  expect(countLayoutTestIDs(app.layoutTree(), "catalog-model-provider-")).toBe(128);
+  expect(app.shows("id:catalog-model-provider-2-model-2-0")).toBe(false);
+  expect(app.viewStyle("id:catalog-provider-provider-0")?.backgroundColor).not.toBe(
+    selectedProviderStyle,
+  );
+  expect(app.viewStyle("id:catalog-provider-provider-1")?.backgroundColor).toBe(
+    selectedProviderStyle,
+  );
+  await app.press("id:catalog-model-provider-1-model-1-0");
+  await app.waitFor("id:catalog-model-selected-provider-1-model-1-0", { timeout: 5_000 });
+  await app.waitUntil(
+    () =>
+      app.accessibility("id:catalog-target-summary")?.name ===
+      "Selected: provider-1 / model-1-0 · Catalog",
+    { timeout: 5_000 },
+  );
+  expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(false);
+  expect(app.shows("id:consent-provider")).toBe(false);
 
   await app.type("id:catalog-search", "model-1-127");
   await app.waitUntil(
     () =>
       app.shows("id:catalog-model-provider-1-model-1-127") &&
-      !app.shows("id:catalog-provider-toggle-provider-0"),
+      app.texts().includes("provider: provider-1"),
     { timeout: 5_000 },
   );
-  expect(app.shows("id:catalog-provider-toggle-provider-2")).toBe(false);
+  expect(app.shows("id:catalog-provider-scroll")).toBe(false);
   expect(app.shows("id:catalog-model-provider-0-model-0-0")).toBe(false);
   await app.clear("id:catalog-search");
-  await app.waitFor("id:catalog-provider-toggle-provider-0");
+  await app.waitFor("id:catalog-provider-provider-0");
+  await app.waitUntil(() => app.shows("id:catalog-model-provider-1-model-1-0"), {
+    timeout: 5_000,
+  });
 
-  await app.press("id:catalog-model-provider-0-model-0-1");
-  await app.waitFor("id:catalog-model-selected-provider-0-model-0-1", { timeout: 5_000 });
-  expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(false);
-  expect(app.accessibility("id:catalog-target-summary")?.name).toBe("Target: provider-0 / model-0-1 · Catalog");
-  expect(app.viewStyle("id:catalog-model-provider-0-model-0-1")?.backgroundColor).toBe(
-    selectedStyle?.backgroundColor,
+  await app.type("id:catalog-search", "provider-2");
+  await app.waitUntil(
+    () =>
+      app.shows("id:catalog-model-provider-2-model-2-124") &&
+      app.texts().includes("provider: provider-2"),
+    { timeout: 5_000 },
   );
+  expect(app.shows("id:catalog-model-provider-0-model-0-0")).toBe(false);
+  await app.clear("id:catalog-search");
+  await app.waitFor("id:catalog-provider-provider-0");
 });
 
 test("mounted duplicate provider, model and frame rows are all rendered", async () => {
   const app = await launchHarness("duplicates");
-  await app.waitFor("id:catalog-provider-toggle-dup", { timeout: 30_000 });
-  expect(app.count("id:catalog-provider-toggle-dup")).toBe(2);
-  expect(app.count("id:catalog-provider-models-dup")).toBe(2);
-  expect(app.count("id:catalog-model-dup-same")).toBe(3);
+  await app.waitFor("id:catalog-provider-dup", { timeout: 30_000 });
+  expect(app.count("id:catalog-provider-dup")).toBe(2);
+  expect(app.count("id:catalog-model-dup-same")).toBe(2);
   const catalogTexts = app.texts();
-  expect(catalogTexts.filter((text) => text === "same · a · https://one.invalid/v1").length).toBe(2);
+  expect(catalogTexts.filter((text) => text === "same · a · https://one.invalid/v1").length).toBe(1);
   expect(catalogTexts.filter((text) => text === "same · b · https://two.invalid/v1").length).toBe(1);
+  await app.type("id:catalog-search", "same");
+  await app.waitUntil(() => app.count("id:catalog-model-dup-same") === 3, { timeout: 5_000 });
+  const searchTexts = app.texts();
+  expect(searchTexts.filter((text) => text === "same · a · https://one.invalid/v1").length).toBe(2);
+  expect(searchTexts.filter((text) => text === "same · b · https://two.invalid/v1").length).toBe(1);
+  await app.clear("id:catalog-search");
+  await app.waitFor("id:catalog-provider-dup");
 
   await app.press("id:open-session");
   await app.waitFor("id:session-open-badge", { timeout: 15_000 });
@@ -2262,7 +2377,12 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     expect(zhTexts).toContain("能力说明表");
     expect(zhTexts).toContain("只读：夹具管理目的地");
     expect(zhTexts).toContain("已完全适配：所有声明的能力均可用。");
+    expect(zhTexts).toContain("已选择：fixture / fixture-model · 回环默认值");
+    expect(zhTexts).toContain(
+      "目的地：提供方 fixture · 模型 fixture-model · API fixture · 基础 URL https://fixture.invalid",
+    );
     expect(zhTexts).not.toContain("Read-only: fixture_managed_destination");
+    expect(zhTexts).not.toContain("Selected: fixture / fixture-model");
     for (const id of [
       "discovery-panel",
       "runtime-fixture-scripted",
@@ -2305,6 +2425,10 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     const enTexts = app.texts();
     expect(enTexts).toContain("Runtime Inspector");
     expect(enTexts).toContain("Read-only: fixture_managed_destination");
+    expect(enTexts).toContain("Selected: fixture / fixture-model · Loopback default");
+    expect(enTexts).toContain(
+      "Destination: provider fixture · model fixture-model · API fixture · Base URL https://fixture.invalid",
+    );
     expect(enTexts).toContain("Fully adapted: every declared capability is available.");
     expect(enTexts).toContain("The runtime prelude state is missing.");
     expect(enTexts).toContain("PRELUDE_STATE_MISSING");
