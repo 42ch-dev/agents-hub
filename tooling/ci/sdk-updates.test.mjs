@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ROOT = join(HERE, '..', '..');
 
 import {
   applySdkUpdate,
@@ -245,11 +249,11 @@ test('checkSdkUpdates detects newer stable versions, skips equal/older, and catc
 });
 
 test('TARGET_SDKS match current repository manifests consistently', () => {
-  const lockText = readFileSync('Cargo.lock', 'utf8');
+  const lockText = readFileSync(join(ROOT, 'Cargo.lock'), 'utf8');
   for (const target of TARGET_SDKS) {
     const versions = [];
     for (const relPath of target.manifests) {
-      const content = readFileSync(relPath, 'utf8');
+      const content = readFileSync(join(ROOT, relPath), 'utf8');
       const found = readManifestVersions(content, target.crate);
       assert.ok(found.length > 0, `${target.crate} missing in ${relPath}`);
       versions.push(...found.map((f) => f.version));

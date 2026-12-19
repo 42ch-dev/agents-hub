@@ -10,7 +10,7 @@ name: SDK updates
 # patch updates (`Cargo.lock` only) and bumps `X.Y` on minor/major releases.
 #
 # Optional secret: `SDK_UPDATE_TOKEN` (fine-grained PAT or GitHub App token
-# with `contents: write` and `pull-requests: write`). When configured, opened
+# with `contents: write`, `pull-requests: write`, and `issues: write`). When configured, opened
 # PRs trigger the `CI` workflow automatically. Without it, the workflow falls
 # back to `github.token` — GitHub does not fire `pull_request` workflows for
 # PRs created with `github.token`, so the in-job verification report is copied
@@ -133,15 +133,28 @@ jobs:
         run: |
           set -euo pipefail
           BRANCH="deps/sdk-${CRATE}-${LATEST}"
-          EXISTING="$(gh api --method GET "/repos/${GITHUB_REPOSITORY}/pulls" \
-            -f state=open -f base=main -f head="${GITHUB_REPOSITORY_OWNER}:${BRANCH}" \
-            --jq '.[0].number // empty')"
-          if [ -n "$EXISTING" ]; then
-            echo "PR #${EXISTING} already open for ${BRANCH}; skipping."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
+          OWNER_PREFIX="${GITHUB_REPOSITORY_OWNER}:deps/sdk-${CRATE}-"
+          EXACT_LABEL="${GITHUB_REPOSITORY_OWNER}:${BRANCH}"
+
+          OPEN_PRS="$(gh api --paginate --method GET "/repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&per_page=100" | jq -s 'add // []')"
+          EXISTING_NUMBER="$(printf '%s' "$OPEN_PRS" | jq -r --arg exact "$EXACT_LABEL" '[.[] | select(.head.label == $exact)][0].number // empty')"
+          EXISTING_DRAFT="$(printf '%s' "$OPEN_PRS" | jq -r --arg exact "$EXACT_LABEL" '[.[] | select(.head.label == $exact)][0].draft // false')"
+          SUPERSEDED="$(printf '%s' "$OPEN_PRS" | jq -r --arg prefix "$OWNER_PREFIX" --arg exact "$EXACT_LABEL" '[.[] | select((.head.label | startswith($prefix)) and .head.label != $exact and (([.labels[].name] | index("sdk-update")) != null)) | .number] | join(",")')"
+
+          {
+            echo "number=${EXISTING_NUMBER}"
+            echo "draft=${EXISTING_DRAFT}"
+            echo "superseded=${SUPERSEDED}"
+            if [ -n "$EXISTING_NUMBER" ] && [ "$EXISTING_DRAFT" != "true" ]; then
+              echo "PR #${EXISTING_NUMBER} already open and ready for ${BRANCH}; skipping." >&2
+              echo "skip=true"
+            else
+              if [ -n "$EXISTING_NUMBER" ]; then
+                echo "Draft PR #${EXISTING_NUMBER} already open for ${BRANCH}; re-verifying and refreshing." >&2
+              fi
+              echo "skip=false"
+            fi
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         if: steps.existing.outputs.skip != 'true'
@@ -317,7 +330,7 @@ jobs:
             fi
           } > "$BODY_FILE"
 
-      - name: Commit, push, and open pull request
+      - name: Commit, push, and open or refresh pull request
         if: steps.existing.outputs.skip != 'true' && inputs.dry_run != true
         env:
           GH_TOKEN: ${{ secrets.SDK_UPDATE_TOKEN || github.token }}
@@ -327,6 +340,8 @@ jobs:
           MANIFESTS_JSON: ${{ toJson(matrix.sdk.manifests) }}
           LOCK_OK: ${{ steps.apply.outputs.lock_ok }}
           ALL_OK: ${{ steps.verify.outputs.all_ok }}
+          EXISTING_NUMBER: ${{ steps.existing.outputs.number }}
+          SUPERSEDED: ${{ steps.existing.outputs.superseded }}
         run: |
           set -euo pipefail
           BRANCH="deps/sdk-${CRATE}-${LATEST}"
@@ -353,25 +368,65 @@ jobs:
           export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="$AUTH_HEADER"
           git fetch origin "+refs/heads/${BRANCH}:refs/remotes/origin/${BRANCH}" 2>/dev/null || true
-          git push --force-with-lease origin "$BRANCH"
 
-          gh label create dependencies --description "Pull requests that update a dependency file" --color 0366D6 2>/dev/null || true
-          gh label create sdk-update --description "Automated Rust SDK dependency update" --color 1D76DB 2>/dev/null || true
-
-          LABELS=(dependencies sdk-update)
-          PR_ARGS=(
-            --base main
-            --head "$BRANCH"
-            --title "chore(deps): bump ${CRATE} from ${CURRENT} to ${LATEST}"
-            --body-file "${RUNNER_TEMP}/sdk-pr-body.md"
-          )
-          if [ "$ALL_OK" != "true" ]; then
-            gh label create needs-fix --description "Automated update requires manual fixes" --color D93F0B 2>/dev/null || true
-            LABELS+=(needs-fix)
-            PR_ARGS+=(--draft)
+          if git rev-parse -q --verify "refs/remotes/origin/${BRANCH}" >/dev/null && \
+             git diff --quiet "refs/remotes/origin/${BRANCH}^{tree}" "HEAD^{tree}"; then
+            echo "Remote branch ${BRANCH} already has identical tree; skipping push."
+          else
+            git push --force-with-lease origin "$BRANCH"
           fi
-          for label in "${LABELS[@]}"; do
-            PR_ARGS+=(--label "$label")
-          done
 
-          gh pr create "${PR_ARGS[@]}"
+          ensure_label() {
+            local name="$1"
+            local description="$2"
+            local color="$3"
+            if gh api --method GET "/repos/${GITHUB_REPOSITORY}/labels/${name}" >/dev/null 2>&1; then
+              return 0
+            fi
+            gh label create "$name" --description "$description" --color "$color"
+          }
+
+          ensure_label dependencies "Pull requests that update a dependency file" 0366D6
+          ensure_label sdk-update "Automated Rust SDK dependency update" 1D76DB
+          if [ "$ALL_OK" != "true" ]; then
+            ensure_label needs-fix "Automated update requires manual fixes" D93F0B
+          fi
+
+          if [ -n "$EXISTING_NUMBER" ]; then
+            gh pr edit "$EXISTING_NUMBER" \
+              --title "chore(deps): bump ${CRATE} from ${CURRENT} to ${LATEST}" \
+              --body-file "${RUNNER_TEMP}/sdk-pr-body.md"
+            if [ "$ALL_OK" = "true" ]; then
+              gh pr edit "$EXISTING_NUMBER" --remove-label needs-fix 2>/dev/null || true
+              gh pr ready "$EXISTING_NUMBER"
+            else
+              gh pr edit "$EXISTING_NUMBER" --add-label needs-fix
+            fi
+            TARGET_PR="$EXISTING_NUMBER"
+          else
+            LABELS=(dependencies sdk-update)
+            PR_ARGS=(
+              --base main
+              --head "$BRANCH"
+              --title "chore(deps): bump ${CRATE} from ${CURRENT} to ${LATEST}"
+              --body-file "${RUNNER_TEMP}/sdk-pr-body.md"
+            )
+            if [ "$ALL_OK" != "true" ]; then
+              LABELS+=(needs-fix)
+              PR_ARGS+=(--draft)
+            fi
+            for label in "${LABELS[@]}"; do
+              PR_ARGS+=(--label "$label")
+            done
+            PR_URL="$(gh pr create "${PR_ARGS[@]}")"
+            TARGET_PR="$(printf '%s' "$PR_URL" | sed -E 's#.*/([0-9]+)$#\1#')"
+          fi
+
+          if [ -n "$SUPERSEDED" ]; then
+            IFS=',' read -ra OLD_PRS <<< "$SUPERSEDED"
+            for old_pr in "${OLD_PRS[@]}"; do
+              if [ -n "$old_pr" ] && [ "$old_pr" != "$TARGET_PR" ]; then
+                gh pr close "$old_pr" --comment "Superseded by #${TARGET_PR}."
+              fi
+            done
+          fi
