@@ -1,6 +1,8 @@
 import { AgentsHub } from "agents-hub";
 import type {
   AdaptationView,
+  CapabilitySupport,
+  CapabilitySupportView,
   CapabilityView,
   ContractView,
   DestinationView,
@@ -151,12 +153,6 @@ const styles = {
     alignItems: "center",
     gap: 8,
   } satisfies ViewStyle,
-  wrapRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 6,
-  } satisfies ViewStyle,
   legendRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -270,30 +266,10 @@ const styles = {
     backgroundColor: COLORS.accentSoft,
     borderColor: COLORS.accent,
   } satisfies ViewStyle,
-  pill: {
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderWidth: 1,
+  tagNeutral: {
+    backgroundColor: COLORS.neutralSoft,
+    borderColor: COLORS.border,
   } satisfies ViewStyle,
-  pillOn: {
-    backgroundColor: COLORS.greenSoft,
-    borderColor: COLORS.green,
-  } satisfies ViewStyle,
-  pillOff: {
-    backgroundColor: COLORS.redSoft,
-    borderColor: COLORS.red,
-  } satisfies ViewStyle,
-  pillTextOn: {
-    fontSize: 11,
-    color: COLORS.green,
-    fontWeight: "bold",
-  } satisfies TextStyle,
-  pillTextOff: {
-    fontSize: 11,
-    color: COLORS.red,
-    fontWeight: "bold",
-  } satisfies TextStyle,
   badge: {
     borderRadius: 999,
     paddingHorizontal: 7,
@@ -336,6 +312,20 @@ const styles = {
     color: "#7a5300",
   } satisfies TextStyle,
   tagTextBad: {
+    color: COLORS.red,
+  } satisfies TextStyle,
+  tagTextNeutral: {
+    color: COLORS.muted,
+  } satisfies TextStyle,
+  taskRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingVertical: 3,
+  } satisfies ViewStyle,
+  taskCause: {
+    fontSize: 11,
     color: COLORS.red,
   } satisfies TextStyle,
   entryRow: {
@@ -525,16 +515,13 @@ const styles = {
     borderBottomColor: COLORS.hairline,
   } satisfies ViewStyle,
   tableCellCapability: {
-    width: 150,
+    width: 170,
   } satisfies ViewStyle,
   tableCellState: {
-    width: 76,
+    width: 180,
   } satisfies ViewStyle,
   tableCellFlex: {
     flex: 1,
-  } satisfies ViewStyle,
-  tableCellKind: {
-    width: 64,
   } satisfies ViewStyle,
 };
 
@@ -841,6 +828,18 @@ export function adaptationFor(discovery: DiscoveryView | null, spelling: string)
   return discovery?.adaptations.find((item) => item.entry === entry) ?? null;
 }
 
+function unobservedSupport(): CapabilitySupportView {
+  return {
+    streaming: "unobserved",
+    cancel: "unobserved",
+    zeroToolSeal: "unobserved",
+    destinationAttestation: "unobserved",
+    permissionPolicy: "unobserved",
+    mcpInjection: "unobserved",
+    resume: "unobserved",
+  };
+}
+
 export type CanonicalRuntimeRow = {
   entry: string;
   handle: string;
@@ -892,11 +891,12 @@ function bucketAdaptation(
       entry,
       status: "unadapted",
       reason: adaptation?.reason && adaptation.reason !== "none" ? adaptation.reason : "not_installed",
+      support: adaptation?.support ?? unobservedSupport(),
     };
   }
   const fallback = bucket === "untrusted" ? "untrusted_file" : "discovery_probe_failed";
   const reason = adaptation?.reason && adaptation.reason !== "none" ? adaptation.reason : fallback;
-  return { entry, status: "probe_failed", reason };
+  return { entry, status: "probe_failed", reason, support: adaptation?.support ?? unobservedSupport() };
 }
 
 export function canonicalBucketRows(
@@ -1004,129 +1004,299 @@ function frameDetail(frame: FrameView): string {
   }
 }
 
-type PillSpec = { key: string; label: string; on: boolean; derived?: boolean };
+export type ReasonCategory =
+  | "supported"
+  | "not-implemented"
+  | "protocol-unsupported"
+  | "unobserved"
+  | "failed"
+  | "not-installed";
 
-export function capabilityPills(capabilities: CapabilityView, entry?: string | null): PillSpec[] {
-  return [
-    {
-      key: "pureReasoning",
-      label: "pureReasoning",
-      on: capabilities.streaming && capabilities.zeroToolSeal && capabilities.destinationAttestation,
-      derived: true,
-    },
-    {
-      key: "agentic",
-      label: "agentic",
-      on: capabilities.streaming && capabilities.cancel && entry !== "omp",
-      derived: true,
-    },
-    { key: "streaming", label: "streaming", on: capabilities.streaming },
-    { key: "cancel", label: "cancel", on: capabilities.cancel },
-    { key: "zeroToolSeal", label: "zeroToolSeal", on: capabilities.zeroToolSeal },
-    { key: "destinationAttestation", label: "destinationAttestation", on: capabilities.destinationAttestation },
-    { key: "permissionPolicy", label: "permissionPolicy", on: capabilities.permissionPolicy },
-    { key: "mcpInjection", label: "mcpInjection", on: capabilities.mcpInjection },
-    { key: "resume", label: "resume", on: capabilities.resume },
-  ];
+export type UserTaskRow = {
+  key: string;
+  technicalId: string;
+  label: string;
+  status: "supported" | "blocked";
+  category: ReasonCategory;
+};
+
+type SupportCapability = keyof CapabilitySupportView;
+
+const CORE_SUPPORT_KEYS: SupportCapability[] = [
+  "streaming",
+  "cancel",
+  "zeroToolSeal",
+  "destinationAttestation",
+  "permissionPolicy",
+  "mcpInjection",
+  "resume",
+];
+
+const CATEGORY_STRENGTH: Record<ReasonCategory, number> = {
+  supported: 0,
+  "not-implemented": 1,
+  "protocol-unsupported": 1,
+  unobserved: 2,
+  failed: 3,
+  "not-installed": 3,
+};
+
+export function taskReasonCategory(support: CapabilitySupport | null | undefined): ReasonCategory {
+  switch (support) {
+    case "supported":
+      return "supported";
+    case "not_implemented":
+      return "not-implemented";
+    case "protocol_unsupported":
+      return "protocol-unsupported";
+    case "unobserved":
+      return "unobserved";
+    default:
+      return "unobserved";
+  }
+}
+
+function strongestCategory(categories: ReasonCategory[]): ReasonCategory {
+  let strongest: ReasonCategory = "supported";
+  for (const category of categories) {
+    if (CATEGORY_STRENGTH[category] > CATEGORY_STRENGTH[strongest]) strongest = category;
+  }
+  return strongest;
+}
+
+function taskLabel(key: string): string {
+  switch (key) {
+    case "pureReasoning":
+      return t("inspector.tasks.pureReasoning");
+    case "agentic":
+      return t("inspector.tasks.agentic");
+    case "streaming":
+      return t("inspector.tasks.streaming");
+    case "cancel":
+      return t("inspector.tasks.cancel");
+    case "zeroToolSeal":
+      return t("inspector.tasks.zeroToolSeal");
+    case "destinationAttestation":
+      return t("inspector.tasks.destinationAttestation");
+    case "permissionPolicy":
+      return t("inspector.tasks.permissionPolicy");
+    case "mcpInjection":
+      return t("inspector.tasks.mcpInjection");
+    default:
+      return t("inspector.tasks.resume");
+  }
+}
+
+export function categoryLabel(category: ReasonCategory): string {
+  switch (category) {
+    case "supported":
+      return "✓";
+    case "not-implemented":
+      return t("inspector.categories.notImplemented");
+    case "protocol-unsupported":
+      return t("inspector.categories.protocolUnsupported");
+    case "unobserved":
+      return t("inspector.categories.unobserved");
+    case "failed":
+      return t("inspector.categories.failed");
+    case "not-installed":
+      return t("inspector.categories.notInstalled");
+  }
+}
+
+function categoryToneStyle(category: ReasonCategory) {
+  if (category === "supported") return styles.tagGood;
+  if (category === "unobserved") return styles.tagWarn;
+  if (category === "failed") return styles.tagBad;
+  return styles.tagNeutral;
+}
+
+function categoryTextStyle(category: ReasonCategory) {
+  if (category === "supported") return styles.tagTextGood;
+  if (category === "unobserved") return styles.tagTextWarn;
+  if (category === "failed") return styles.tagTextBad;
+  return styles.tagTextNeutral;
+}
+
+const TASK_DEFINITIONS: {
+  key: string;
+  technicalId: string;
+  components: SupportCapability[];
+}[] = [
+  {
+    key: "pureReasoning",
+    technicalId: "pureReasoning",
+    components: ["streaming", "zeroToolSeal", "destinationAttestation"],
+  },
+  { key: "agentic", technicalId: "agentic", components: ["streaming", "cancel"] },
+  ...CORE_SUPPORT_KEYS.map((key) => ({ key, technicalId: key, components: [key] })),
+];
+
+export function capabilityTasks(
+  capabilities: CapabilityView | null,
+  support: CapabilitySupportView | null,
+  entry?: string | null,
+  overrideCategory: ReasonCategory | null = null,
+): UserTaskRow[] {
+  void capabilities;
+  void entry;
+  return TASK_DEFINITIONS.map((definition) => {
+    const category =
+      overrideCategory ??
+      strongestCategory(
+        definition.components.map((component) =>
+          taskReasonCategory(support ? support[component] : null),
+        ),
+      );
+    return {
+      key: definition.key,
+      technicalId: definition.technicalId,
+      label: taskLabel(definition.key),
+      status: category === "supported" ? "supported" : "blocked",
+      category,
+    };
+  });
+}
+
+export function capabilitySummary(
+  capabilities: CapabilityView | null,
+  support: CapabilitySupportView | null,
+  entry?: string | null,
+  overrideCategory: ReasonCategory | null = null,
+): { ready: boolean; supported: number; total: number } {
+  void capabilities;
+  void entry;
+  const total = CORE_SUPPORT_KEYS.length;
+  if (overrideCategory === "failed" || overrideCategory === "not-installed") {
+    return { ready: false, supported: 0, total };
+  }
+  if (!support) return { ready: false, supported: 0, total };
+  const supported = CORE_SUPPORT_KEYS.filter(
+    (key) => taskReasonCategory(support[key]) === "supported",
+  ).length;
+  return {
+    ready: taskReasonCategory(support.streaming) === "supported",
+    supported,
+    total,
+  };
 }
 
 export type CapabilityTableRow = {
   key: string;
+  technicalId: string;
   label: string;
   onText: string;
   offText: string;
-  kind: "core" | "derived";
 };
 
 export function capabilityTableRows(): CapabilityTableRow[] {
   return [
     {
       key: "pureReasoning",
+      technicalId: "pureReasoning",
       label: t("capabilities.pureReasoning.label"),
       onText: t("capabilities.pureReasoning.on"),
       offText: t("capabilities.pureReasoning.off"),
-      kind: "derived",
     },
     {
       key: "agentic",
+      technicalId: "agentic",
       label: t("capabilities.agentic.label"),
       onText: t("capabilities.agentic.on"),
       offText: t("capabilities.agentic.off"),
-      kind: "derived",
     },
     {
       key: "streaming",
+      technicalId: "streaming",
       label: t("capabilities.streaming.label"),
       onText: t("capabilities.streaming.on"),
       offText: t("capabilities.streaming.off"),
-      kind: "core",
     },
     {
       key: "cancel",
+      technicalId: "cancel",
       label: t("capabilities.cancel.label"),
       onText: t("capabilities.cancel.on"),
       offText: t("capabilities.cancel.off"),
-      kind: "core",
     },
     {
       key: "zeroToolSeal",
+      technicalId: "zeroToolSeal",
       label: t("capabilities.zeroToolSeal.label"),
       onText: t("capabilities.zeroToolSeal.on"),
       offText: t("capabilities.zeroToolSeal.off"),
-      kind: "core",
     },
     {
       key: "destinationAttestation",
+      technicalId: "destinationAttestation",
       label: t("capabilities.destinationAttestation.label"),
       onText: t("capabilities.destinationAttestation.on"),
       offText: t("capabilities.destinationAttestation.off"),
-      kind: "core",
     },
     {
       key: "permissionPolicy",
+      technicalId: "permissionPolicy",
       label: t("capabilities.permissionPolicy.label"),
       onText: t("capabilities.permissionPolicy.on"),
       offText: t("capabilities.permissionPolicy.off"),
-      kind: "core",
     },
     {
       key: "mcpInjection",
+      technicalId: "mcpInjection",
       label: t("capabilities.mcpInjection.label"),
       onText: t("capabilities.mcpInjection.on"),
       offText: t("capabilities.mcpInjection.off"),
-      kind: "core",
     },
     {
       key: "resume",
+      technicalId: "resume",
       label: t("capabilities.resume.label"),
       onText: t("capabilities.resume.on"),
       offText: t("capabilities.resume.off"),
-      kind: "core",
     },
   ];
 }
 
-function Pill(props: { spec: () => PillSpec }) {
+function UserTaskList(props: {
+  capabilities: () => CapabilityView | null;
+  support: () => CapabilitySupportView | null;
+  entry: () => string | null;
+  overrideCategory?: () => ReasonCategory | null;
+  testIDPrefix?: string;
+}) {
+  const prefix = () => props.testIDPrefix ?? "cap";
+  const tasks = () =>
+    capabilityTasks(
+      props.capabilities(),
+      props.support(),
+      props.entry(),
+      props.overrideCategory?.() ?? null,
+    );
   return (
-    <View
-      testID={`cap-${props.spec().key}`}
-      style={[styles.pill, props.spec().on ? styles.pillOn : styles.pillOff]}
-    >
-      <Text style={props.spec().on ? styles.pillTextOn : styles.pillTextOff}>
-        {`${props.spec().label} ${props.spec().on ? "✓" : "✗"}`}
-      </Text>
-    </View>
-  );
-}
-
-function Pills(props: { capabilities: () => CapabilityView; entry: () => string | null }) {
-  return (
-    <View style={styles.wrapRow}>
-      <Each
-        of={capabilityPills(props.capabilities(), props.entry())}
-        key={(spec, index) => `${spec.key}-${String(index)}`}
-      >
-        {(spec) => <Pill spec={spec} />}
+    <View style={styles.entryRow}>
+      <Each of={tasks()} key={(task) => task.key}>
+        {(task) => (
+          <View
+            testID={`${prefix()}-${task().key}`}
+            style={styles.taskRow}
+            tooltip={
+              <CopyTooltip
+                title={() => task().technicalId}
+                lines={() => [task().label]}
+              />
+            }
+          >
+            <Text style={styles.body}>{task().label}</Text>
+            <View
+              testID={`${prefix()}-reason-${task().key}`}
+              style={[styles.tag, categoryToneStyle(task().category)]}
+            >
+              <Text style={[styles.tagText, categoryTextStyle(task().category)]}>
+                {categoryLabel(task().category)}
+              </Text>
+            </View>
+          </View>
+        )}
       </Each>
     </View>
   );
@@ -1482,9 +1652,11 @@ function ProbeResult(props: { probe: ProbeView }) {
       <Text style={styles.body}>
         {t("inspector.probeHandshake", { ms: props.probe.handshakeMs.toFixed(1) })}
       </Text>
-      <Pills
+      <UserTaskList
         capabilities={() => props.probe.negotiated}
+        support={() => props.probe.support}
         entry={() => props.probe.runtime.entry}
+        testIDPrefix="probe-cap"
       />
     </View>
   );
@@ -1497,6 +1669,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
   const discoveryError = signal<RefusalView | null>(null);
   const selection = signal<Selection | null>(null);
   const capabilities = signal<CapabilityView | null>(null);
+  const capabilitySupport = signal<CapabilitySupportView | null>(null);
   const capabilityError = signal<RefusalView | null>(null);
   const probing = signal(false);
   const probe = signal<ProbeView | null>(null);
@@ -1525,6 +1698,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
 
   const setSelection = selection.set;
   const setCapabilities = capabilities.set;
+  const setCapabilitySupport = capabilitySupport.set;
   const setCapabilityError = capabilityError.set;
   const setProbe = probe.set;
   const setProbeRefusal = probeRefusal.set;
@@ -1598,6 +1772,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     setCustomize(false);
     setOverride(null);
     setCapabilities(null);
+    setCapabilitySupport(null);
     setCapabilityError(null);
     setConsent(nextMode === "loopback" ? loopbackDefaults() : realDefaults());
     setFrames([]);
@@ -1646,13 +1821,16 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     if (hub) {
       try {
         const nextCapabilities = hub.capabilities(runtime);
+        const nextSupport = hub.capabilitySupport(runtime);
         setCapabilities(nextCapabilities);
+        setCapabilitySupport(nextSupport);
         setCapabilityError(null);
         if (!nextCapabilities.permissionPolicy && policyChoice() === "allowAll") {
           policyChoice.set("none");
         }
       } catch (error) {
         setCapabilities(null);
+        setCapabilitySupport(null);
         setCapabilityError(toRefusal(error));
         if (policyChoice() === "allowAll") policyChoice.set("none");
       }
@@ -2049,6 +2227,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     discoveryError,
     selection,
     capabilities,
+    capabilitySupport,
     capabilityError,
     probing,
     probe,
@@ -2190,13 +2369,22 @@ function CatalogProviderRow(props: {
 
 function CapabilityTable(props: {
   capabilities: () => CapabilityView | null;
+  support: () => CapabilitySupportView | null;
   entry: () => string | null;
+  overrideCategory: () => ReasonCategory | null;
 }) {
+  const tasks = () =>
+    capabilityTasks(
+      props.capabilities(),
+      props.support(),
+      props.entry(),
+      props.overrideCategory(),
+    );
   return (
     <View testID="capability-table" style={styles.entryRow}>
       <View style={styles.tableRow}>
         <View style={styles.tableCellCapability}>
-          <Text style={styles.label}>{t("capabilities.columnCapability")}</Text>
+          <Text style={styles.label}>{t("capabilities.columnTask")}</Text>
         </View>
         <View style={styles.tableCellState}>
           <Text style={styles.label}>{t("capabilities.columnState")}</Text>
@@ -2207,41 +2395,54 @@ function CapabilityTable(props: {
         <View style={styles.tableCellFlex}>
           <Text style={styles.label}>{t("capabilities.columnOff")}</Text>
         </View>
-        <View style={styles.tableCellKind}>
-          <Text style={styles.label}>{t("capabilities.columnKind")}</Text>
-        </View>
       </View>
       <Each
         of={capabilityTableRows()}
         key={(row, index) => `${row.key}-${String(index)}`}
       >
         {(row) => {
-          const state = () => {
-            const caps = props.capabilities();
-            if (!caps) return "✗";
-            const pill = capabilityPills(caps, props.entry()).find((item) => item.key === row().key);
-            return pill?.on ? "✓" : "✗";
-          };
+          const item = row();
+          const category = () =>
+            tasks().find((task) => task.key === item.key)?.category ?? "unobserved";
           return (
-            <View testID={`capability-row-${row().key}`} style={styles.tableRow}>
-              <View style={styles.tableCellCapability}>
-                <Text style={styles.body}>{row().label}</Text>
+            <View testID={`capability-row-${item.key}`} style={styles.tableRow}>
+              <View style={[styles.tableCellCapability, styles.row]}>
+                <Text style={styles.body}>{item.label}</Text>
+                <HintBadge
+                  testID={`capability-tip-${item.key}`}
+                  title={item.technicalId}
+                  lines={[item.label]}
+                />
               </View>
               <View style={styles.tableCellState}>
-                <Text testID={`capability-state-${row().key}`} style={styles.body}>
-                  {state()}
-                </Text>
+                <If when={category() === "supported"}>
+                  {() => (
+                    <Text testID={`capability-state-${item.key}`} style={styles.selectedMark}>
+                      {categoryLabel("supported")}
+                    </Text>
+                  )}
+                </If>
+                <If when={category() !== "supported"}>
+                  {() => (
+                    <View
+                      testID={`capability-reason-${item.key}`}
+                      style={[styles.tag, categoryToneStyle(category())]}
+                    >
+                      <Text
+                        testID={`capability-state-${item.key}`}
+                        style={[styles.tagText, categoryTextStyle(category())]}
+                      >
+                        {categoryLabel(category())}
+                      </Text>
+                    </View>
+                  )}
+                </If>
               </View>
               <View style={styles.tableCellFlex}>
-                <Text style={styles.body}>{row().onText}</Text>
+                <Text style={styles.body}>{item.onText}</Text>
               </View>
               <View style={styles.tableCellFlex}>
-                <Text style={styles.body}>{row().offText}</Text>
-              </View>
-              <View style={styles.tableCellKind}>
-                <Text style={styles.muted}>
-                  {row().kind === "derived" ? t("capabilities.kindDerived") : t("capabilities.kindCore")}
-                </Text>
+                <Text style={styles.body}>{item.offText}</Text>
               </View>
             </View>
           );
@@ -2331,6 +2532,42 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
     const current = selected();
     if (!current) return null;
     return selectionAdaptation(store.discovery(), current.spelling);
+  }
+
+  function inspectorSupport(): CapabilitySupportView | null {
+    if (selectedRuntime()) return store.capabilitySupport();
+    const current = selected();
+    if (!current) return null;
+    return adaptationFor(store.discovery(), current.entry)?.support ?? selectedAdaptationRow()?.support ?? null;
+  }
+
+  function inspectorOverrideCategory(): ReasonCategory | null {
+    if (selectedRuntime()) return null;
+    const adaptation = selectedAdaptationRow();
+    if (!adaptation) return null;
+    if (adaptation.status === "probe_failed") return "failed";
+    if (adaptation.status === "unadapted") {
+      return adaptation.reason === "not_installed" ? "not-installed" : "failed";
+    }
+    return null;
+  }
+
+  function inspectorFailureCause(): string | null {
+    if (inspectorOverrideCategory() !== "failed") return null;
+    const adaptation = selectedAdaptationRow();
+    return adaptation ? adaptationCopy(adaptation.status, adaptation.reason) : null;
+  }
+
+  function inspectorStatusText(): string {
+    const summary = capabilitySummary(
+      store.capabilities(),
+      inspectorSupport(),
+      selected()?.entry ?? null,
+      inspectorOverrideCategory(),
+    );
+    return summary.ready
+      ? t("inspector.status.ready", { supported: summary.supported, total: summary.total })
+      : t("inspector.status.notReady", { supported: summary.supported, total: summary.total });
   }
 
   function selectedControls(): AdaptationControls {
@@ -3173,6 +3410,13 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
                 <If when={!selected()}>
                   {() => <Text style={styles.muted}>{t("inspector.noRuntime")}</Text>}
                 </If>
+                <If when={selected()}>
+                  {() => (
+                    <Text testID="inspector-status" style={styles.body}>
+                      {inspectorStatusText()}
+                    </Text>
+                  )}
+                </If>
               </View>
               <Button
                 testID="probe-button"
@@ -3209,12 +3453,21 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
                 </View>
               )}
             </If>
-            <If when={store.capabilities()}>
-              {(caps) => (
-                <Pills
-                  capabilities={caps}
-                  entry={() => selectedRuntime()?.entry ?? selected()?.entry ?? null}
+            <If when={selected()}>
+              {(current) => (
+                <UserTaskList
+                  capabilities={() => store.capabilities()}
+                  support={() => inspectorSupport()}
+                  entry={() => selectedRuntime()?.entry ?? current().entry}
+                  overrideCategory={() => inspectorOverrideCategory()}
                 />
+              )}
+            </If>
+            <If when={inspectorFailureCause()}>
+              {(cause) => (
+                <Text testID="inspector-task-cause" style={styles.taskCause}>
+                  {cause()}
+                </Text>
               )}
             </If>
             <If when={!store.capabilities()}>
@@ -3224,16 +3477,7 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
                 </Text>
               )}
             </If>
-            <Text style={styles.muted}>{t("inspector.formulaNote")}</Text>
-            <Collapsible
-              open={capabilitiesOpen()}
-              content={
-                <CapabilityTable
-                  capabilities={() => store.capabilities()}
-                  entry={() => selectedRuntime()?.entry ?? selected()?.entry ?? null}
-                />
-              }
-            >
+            <Collapsible open={capabilitiesOpen()}>
               <Button
                 testID="capability-table-toggle"
                 onPress={() => capabilitiesOpen.set(!capabilitiesOpen())}
@@ -3244,6 +3488,16 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
               >
                 <Text style={styles.buttonText}>{t("inspector.capabilityTable")}</Text>
               </Button>
+              <If when={capabilitiesOpen()}>
+                {() => (
+                  <CapabilityTable
+                    capabilities={() => store.capabilities()}
+                    support={() => inspectorSupport()}
+                    entry={() => selectedRuntime()?.entry ?? selected()?.entry ?? null}
+                    overrideCategory={() => inspectorOverrideCategory()}
+                  />
+                )}
+              </If>
             </Collapsible>
             <If when={store.capabilityError()}>
               {(error) => (

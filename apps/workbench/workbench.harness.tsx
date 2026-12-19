@@ -1,10 +1,12 @@
 import { host, mount } from "nsh";
 import type {
   AgentsHub,
+  CapabilitySupportView,
   CapabilityView,
   DiscoveryView,
   FrameView,
   ModelCatalogView,
+  ProbeView,
   ReclaimProofView,
   RuntimeView,
   TurnOutcomeView,
@@ -17,6 +19,36 @@ const READY_CAPABILITIES: CapabilityView = {
   zeroToolSeal: true,
   destinationAttestation: true,
   permissionPolicy: true,
+  mcpInjection: false,
+  resume: false,
+};
+
+const READY_SUPPORT: CapabilitySupportView = {
+  streaming: "supported",
+  cancel: "supported",
+  zeroToolSeal: "supported",
+  destinationAttestation: "supported",
+  permissionPolicy: "supported",
+  mcpInjection: "not_implemented",
+  resume: "not_implemented",
+};
+
+const MIXED_SUPPORT: CapabilitySupportView = {
+  streaming: "supported",
+  cancel: "unobserved",
+  zeroToolSeal: "protocol_unsupported",
+  destinationAttestation: "unobserved",
+  permissionPolicy: "not_implemented",
+  mcpInjection: "protocol_unsupported",
+  resume: "not_implemented",
+};
+
+const MIXED_CAPABILITIES: CapabilityView = {
+  streaming: true,
+  cancel: false,
+  zeroToolSeal: false,
+  destinationAttestation: false,
+  permissionPolicy: false,
   mcpInjection: false,
   resume: false,
 };
@@ -46,19 +78,25 @@ type FakeSession = {
 };
 
 type FakeHubOptions = {
+  capabilities?: CapabilityView;
+  support?: CapabilitySupportView;
   catalog?: ModelCatalogView;
   discover?: () => Promise<DiscoveryView>;
+  probe?: () => Promise<ProbeView>;
   openSession?: () => Promise<FakeSession>;
 };
 
 function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
   const hub = {
     discover: options.discover ?? (async () => discovery),
-    capabilities: () => READY_CAPABILITIES,
+    capabilities: () => options.capabilities ?? READY_CAPABILITIES,
+    capabilitySupport: () => options.support ?? READY_SUPPORT,
     listModels: async () => options.catalog ?? EMPTY_CATALOG,
-    probe: async () => {
-      throw new Error("probe not scripted");
-    },
+    probe:
+      options.probe ??
+      (async () => {
+        throw new Error("probe not scripted");
+      }),
     openSession:
       options.openSession ??
       (async () => {
@@ -81,7 +119,7 @@ function readyDiscovery(runtime: RuntimeView): DiscoveryView {
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: runtime.entry, status: "ready", reason: "none" }],
+    adaptations: [{ entry: runtime.entry, status: "ready", reason: "none", support: READY_SUPPORT }],
     spellings: [{ spelling: runtime.entry, entry: runtime.entry }],
   };
 }
@@ -150,13 +188,13 @@ const DISCOVERY_SPELLINGS = [
 ];
 
 const DISCOVERY_ADAPTATIONS = [
-  { entry: "omp", status: "ready", reason: "none" },
-  { entry: "kimi", status: "unadapted", reason: "not_installed" },
-  { entry: "claude", status: "unadapted", reason: "not_installed" },
-  { entry: "dsh", status: "unadapted", reason: "not_installed" },
-  { entry: "grok", status: "probe_failed", reason: "untrusted_file" },
-  { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed" },
-  { entry: "pi", status: "probe_failed", reason: "discovery_probe_failed" },
+  { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT },
+  { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+  { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+  { entry: "dsh", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+  { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
+  { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
+  { entry: "pi", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
 ];
 
 const DISCOVERY_TEMPLATE: DiscoveryView = {
@@ -192,9 +230,9 @@ const INSPECTION_DISCOVERY: DiscoveryView = {
   probeFailed: ["hermes"],
   untrusted: ["grok"],
   adaptations: [
-    { entry: "kimi", status: "unadapted", reason: "not_installed" },
-    { entry: "grok", status: "probe_failed", reason: "untrusted_file" },
-    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed" },
+    { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
+    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
   ],
   spellings: [
     { spelling: "kimi", entry: "kimi" },
@@ -209,8 +247,8 @@ const ATTENTION_RETRY_INITIAL: DiscoveryView = {
   probeFailed: ["hermes"],
   untrusted: ["grok"],
   adaptations: [
-    { entry: "grok", status: "probe_failed", reason: "untrusted_file" },
-    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed" },
+    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
+    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
   ],
   spellings: [
     { spelling: "grok", entry: "grok" },
@@ -223,8 +261,8 @@ const ATTENTION_RETRY_REFRESHED: DiscoveryView = {
   runtimes: [{ handle: "rt_00000000000000000000000000000301", entry: "hermes" }],
   probeFailed: [],
   adaptations: [
-    { entry: "grok", status: "probe_failed", reason: "untrusted_file" },
-    { entry: "hermes", status: "ready", reason: "none" },
+    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
+    { entry: "hermes", status: "ready", reason: "none", support: READY_SUPPORT },
   ],
 };
 
@@ -252,6 +290,26 @@ function createScenarioHub(): AgentsHub {
         },
       });
     }
+    case "support-mixed":
+      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
+        capabilities: MIXED_CAPABILITIES,
+        support: MIXED_SUPPORT,
+        probe: async () => ({
+          runtime: CODEX_RUNTIME,
+          driver: "acp",
+          negotiated: READY_CAPABILITIES,
+          support: {
+            streaming: "supported",
+            cancel: "supported",
+            zeroToolSeal: "protocol_unsupported",
+            destinationAttestation: "protocol_unsupported",
+            permissionPolicy: "supported",
+            mcpInjection: "supported",
+            resume: "not_implemented",
+          },
+          handshakeMs: 12.5,
+        }),
+      });
     default:
       return fakeHub(INSPECTION_DISCOVERY);
   }
