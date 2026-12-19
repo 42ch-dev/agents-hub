@@ -221,8 +221,9 @@ let options = SessionOptions::new(cwd)
   spawn, skips missing names, and never puts values in specs, NSHM views, refusals,
   logs or caller inputs. `Http` and `Sse` are refused with `UNSUPPORTED` by drivers
   without that transport surface (codex supports stdio only; DSH supports no MCP).
-- `validate_mcp_server(&server)` and `validate_mcp_servers` enforce the trust
-  boundary with `INVALID_INPUT`: at most 16 servers; unique names matching
+- `validate_mcp_server(&server)` enforces the per-server rules below with
+  `INVALID_INPUT`, and hub/driver admission validates the server list before any
+  spawn: at most 16 servers with unique names matching
   `[a-z0-9][a-z0-9-_]*` up to 64 bytes; stdio `command` is a bare program name of at
   most 256 bytes with no `/`, not `.` or `..`, `args` is at most 64 entries of at
   most 4096 bytes without NUL bytes, and `env_keys` is at most 32
