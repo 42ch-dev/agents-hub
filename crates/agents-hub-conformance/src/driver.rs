@@ -15,7 +15,8 @@ use agents_hub::Driver;
 )))]
 use agents_hub::Refusal;
 use agents_hub::{
-    Capabilities, ProbeReport, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
+    Capabilities, ProbeReport, PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionOptions,
 };
 
 /// Driver selected for a conformance run.
@@ -63,6 +64,31 @@ impl ActiveDriver {
                 feature = "pi-rpc"
             )))]
             Self::Unavailable => Capabilities::default(),
+        }
+    }
+
+    pub(crate) fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        match self {
+            #[cfg(feature = "acp")]
+            Self::Acp(driver) => driver.pure_reasoning_support(),
+            #[cfg(feature = "codex")]
+            Self::Codex(driver) => driver.pure_reasoning_support(),
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.pure_reasoning_support(),
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.pure_reasoning_support(),
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.pure_reasoning_support(),
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc",
+                feature = "pi-rpc"
+            )))]
+            Self::Unavailable => PureReasoningSupport::all(
+                agents_hub::CapabilitySupport::ProtocolUnsupported,
+            ),
         }
     }
 

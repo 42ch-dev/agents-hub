@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::discovery::Discovered;
 use crate::hub::AgentsHub;
 use crate::manifest::Manifest;
-use crate::{CapabilitySupport, CapabilitySupportSet, Transport};
+use crate::{
+    CapabilitySupport, CapabilitySupportSet, PureReasoningSupport, SessionProfile, Transport,
+};
 
 /// How far a manifest entry can be adapted on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +88,10 @@ pub struct Adaptation {
     pub reason: AdaptationReason,
     /// Driver support levels, or all `Unobserved` when no driver is registered.
     pub support: CapabilitySupportSet,
+    /// Declared session profiles, or empty when no driver is registered.
+    pub supported_profiles: Vec<SessionProfile>,
+    /// PureReasoning-scoped support, or all `Unobserved` when no driver is registered.
+    pub pure_reasoning_support: PureReasoningSupport,
 }
 
 fn verdict_rank(discovered: &Discovered) -> u8 {
@@ -130,15 +136,25 @@ pub fn classify(
     discovered: &Discovered,
     hub: &AgentsHub,
 ) -> Adaptation {
-    let support = hub.driver(transport).map_or_else(
-        |_| CapabilitySupportSet::all(CapabilitySupport::Unobserved),
+    let driver = hub.driver(transport).ok();
+    let support = driver.as_ref().map_or_else(
+        || CapabilitySupportSet::all(CapabilitySupport::Unobserved),
         |driver| driver.support(),
+    );
+    let supported_profiles = driver
+        .as_ref()
+        .map_or_else(Vec::new, |driver| driver.supported_profiles());
+    let pure_reasoning_support = driver.as_ref().map_or_else(
+        || PureReasoningSupport::all(CapabilitySupport::Unobserved),
+        |driver| driver.pure_reasoning_support(),
     );
     let verdict = |status, reason| Adaptation {
         entry: entry_id.to_owned(),
         status,
         reason,
         support,
+        supported_profiles: supported_profiles.clone(),
+        pure_reasoning_support,
     };
     if matches!(discovered, Discovered::ProbeFailed(_)) {
         return verdict(
@@ -152,7 +168,7 @@ pub fn classify(
             AdaptationReason::UntrustedFile,
         );
     }
-    if hub.driver(transport).is_err() {
+    if driver.is_none() {
         return verdict(
             AdaptationStatus::Unadapted,
             AdaptationReason::DriverNotRegistered,

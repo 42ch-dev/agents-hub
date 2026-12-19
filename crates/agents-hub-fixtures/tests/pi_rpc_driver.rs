@@ -13,9 +13,9 @@ use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimClass, Supervisor, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, PureReasoning, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest,
+    FrameSink, McpServer, McpTransport, PermissionMode, PureReasoning, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
 use serde_json::{Value, json};
@@ -414,12 +414,18 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
         Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: false,
-            destination_attestation: false,
             permission_policy: false,
             mcp_injection: false,
             resume: false,
         }
+    );
+    assert_eq!(
+        driver.supported_profiles(),
+        vec![SessionProfile::Agentic]
+    );
+    assert_eq!(
+        driver.pure_reasoning_support(),
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     let before = temp_probe_dirs();
     let report = driver
@@ -431,8 +437,6 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
         CapabilitySupportSet {
             streaming: CapabilitySupport::Supported,
             cancel: CapabilitySupport::Supported,
-            zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
-            destination_attestation: CapabilitySupport::ProtocolUnsupported,
             permission_policy: CapabilitySupport::ProtocolUnsupported,
             mcp_injection: CapabilitySupport::ProtocolUnsupported,
             resume: CapabilitySupport::ProtocolUnsupported,
@@ -442,6 +446,11 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
     assert_eq!(report.runtime, runtime);
     assert_eq!(report.negotiated, driver.declared());
     assert_eq!(report.support, driver.support());
+    assert_eq!(report.supported_profiles, driver.supported_profiles());
+    assert_eq!(
+        report.pure_reasoning_support,
+        driver.pure_reasoning_support()
+    );
     assert_eq!(report.negotiated, report.support.to_capabilities());
     assert_eq!(
         temp_probe_dirs(),

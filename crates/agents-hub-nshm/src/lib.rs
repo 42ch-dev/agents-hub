@@ -76,9 +76,9 @@ pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
     ClientInfoView, ContractView, DestinationView, DiscoveryView, McpServerView, McpTransportView,
     ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
-    ProviderView, ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView,
-    SpellingView, StopView, TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime,
-    refusal_to_js_error,
+    ProviderView, PureReasoningSupportView, ReclaimProofView, RefusalCode, RefusalProbe, RefusalView,
+    RuntimeView, SessionProfileView, SpellingView, StopView, TurnOutcomeView, TurnRequestView,
+    parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -343,6 +343,48 @@ impl AgentsHub {
         Ok(support.into())
     }
 
+    /// Returns the session profiles the runtime's driver declares.
+    ///
+    /// # Errors
+    /// Returns a refusal for an unknown runtime or unavailable driver.
+    pub fn supported_profiles(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+    ) -> Result<Vec<SessionProfileView>, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let hub = this.with(|value| value.hub.clone());
+        let handle = hub
+            .runtime_handle(&runtime.handle)
+            .map_err(refusal_to_js_error)?;
+        let profiles = hub
+            .supported_profiles(&handle)
+            .map_err(refusal_to_js_error)?;
+        Ok(profiles.into_iter().map(Into::into).collect())
+    }
+
+    /// Returns the runtime driver's PureReasoning-scoped support levels.
+    ///
+    /// # Errors
+    /// Returns a refusal for an unknown runtime or unavailable driver.
+    pub fn pure_reasoning_support(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+    ) -> Result<PureReasoningSupportView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let hub = this.with(|value| value.hub.clone());
+        let handle = hub
+            .runtime_handle(&runtime.handle)
+            .map_err(refusal_to_js_error)?;
+        let support = hub
+            .pure_reasoning_support(&handle)
+            .map_err(refusal_to_js_error)?;
+        Ok(support.into())
+    }
+
     /// Performs a handshake without sending a model prompt.
     ///
     /// # Errors
@@ -378,12 +420,20 @@ impl AgentsHub {
         let driver = driver_name(report.driver).to_owned();
         let negotiated = report.negotiated.into();
         let support = report.support.into();
+        let supported_profiles = report
+            .supported_profiles
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let pure_reasoning_support = report.pure_reasoning_support.into();
         let handshake_ms = report.handshake.as_secs_f64() * 1000.0;
         Ok(ProbeView {
             runtime,
             driver,
             negotiated,
             support,
+            supported_profiles,
+            pure_reasoning_support,
             handshake_ms,
         })
     }
@@ -444,6 +494,8 @@ impl AgentsHub {
         #[cfg(not(feature = "fixture"))]
         let is_latency = false;
         let profile = if is_latency {
+            // The fixture-only latency profile uses the scripted driver's
+            // Agentic admission.
             agents_hub::SessionProfile::Agentic
         } else {
             contract
@@ -569,7 +621,9 @@ fn current_uid() -> u32 {
 #[cfg(feature = "fixture")]
 mod fixture {
     use super::*;
-    use agents_hub::{Attestation, SessionSeal};
+    use agents_hub::{
+        Attestation, CapabilitySupport, PureReasoningSupport, SessionProfile, SessionSeal,
+    };
     use tokio::sync::Notify;
 
     #[derive(Debug, Clone)]
@@ -782,12 +836,19 @@ mod fixture {
             Capabilities {
                 streaming: true,
                 cancel: true,
-                zero_tool_seal: true,
-                destination_attestation: true,
                 permission_policy: true,
                 ..Capabilities::default()
             }
         }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic, SessionProfile::PureReasoning]
+        }
+
+        fn pure_reasoning_support(&self) -> PureReasoningSupport {
+            PureReasoningSupport::all(CapabilitySupport::Supported)
+        }
+
         async fn probe(
             &self,
             runtime: &agents_hub::RuntimeHandle,
@@ -798,6 +859,8 @@ mod fixture {
                 driver: DriverId::Acp,
                 negotiated: self.declared(),
                 support: self.support(),
+                supported_profiles: self.supported_profiles(),
+                pure_reasoning_support: self.pure_reasoning_support(),
                 handshake: Duration::ZERO,
             })
         }
@@ -862,6 +925,11 @@ mod fixture {
         fn capabilities(&self) -> Capabilities {
             ScriptedDriver.declared()
         }
+
+        fn pure_reasoning_support(&self) -> PureReasoningSupport {
+            ScriptedDriver.pure_reasoning_support()
+        }
+
         async fn attest(&self) -> Result<Attestation, Refused> {
             let field = match STATE.plan.lock().expect("fixture plan").clone() {
                 Some(Plan::Attest(field)) => field,
@@ -1879,11 +1947,17 @@ mod tests {
         );
         for item in items {
             let object = item.as_object().expect("adaptation object");
-            assert_eq!(object.len(), 4, "unexpected adaptation fields: {object:?}");
-            assert!(object.contains_key("entry"));
-            assert!(object.contains_key("status"));
-            assert!(object.contains_key("reason"));
-            assert!(object.contains_key("support"));
+            assert_eq!(object.len(), 6, "unexpected adaptation fields: {object:?}");
+            for field in [
+                "entry",
+                "status",
+                "reason",
+                "support",
+                "supportedProfiles",
+                "pureReasoningSupport",
+            ] {
+                assert!(object.contains_key(field), "missing adaptation field {field}");
+            }
         }
         for forbidden in ["/", "--mode", "profile", "--profile", &host_token] {
             assert!(
@@ -1903,11 +1977,14 @@ mod tests {
                 "support": {
                     "streaming": "supported",
                     "cancel": "supported",
-                    "zeroToolSeal": "not_implemented",
-                    "destinationAttestation": "not_implemented",
                     "permissionPolicy": "supported",
                     "mcpInjection": "not_implemented",
                     "resume": "not_implemented",
+                },
+                "supportedProfiles": ["agentic"],
+                "pureReasoningSupport": {
+                    "zeroToolSeal": "protocol_unsupported",
+                    "destinationAttestation": "protocol_unsupported",
                 },
             })
         );
@@ -1923,11 +2000,14 @@ mod tests {
                 "support": {
                     "streaming": "supported",
                     "cancel": "supported",
-                    "zeroToolSeal": "not_implemented",
-                    "destinationAttestation": "not_implemented",
                     "permissionPolicy": "supported",
                     "mcpInjection": "not_implemented",
                     "resume": "not_implemented",
+                },
+                "supportedProfiles": ["agentic"],
+                "pureReasoningSupport": {
+                    "zeroToolSeal": "protocol_unsupported",
+                    "destinationAttestation": "protocol_unsupported",
                 },
             })
         );
@@ -2238,6 +2318,8 @@ mod tests {
                 driver: DriverId::Acp,
                 negotiated: self.declared(),
                 support: self.support(),
+                supported_profiles: self.supported_profiles(),
+                pure_reasoning_support: self.pure_reasoning_support(),
                 handshake: Duration::ZERO,
             })
         }
@@ -2508,95 +2590,55 @@ mod tests {
         }
 
         let hub = AgentsHub::open(None).await.expect("hub");
-        let transport = Transport::Rpc {
-            protocol: "agents-hub-fixture".to_owned(),
-            args: Vec::new(),
-        };
-        let dir = tempfile::tempdir().expect("tempdir");
-        let script = dir.path().join("fixture-runtime");
-        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("script mode");
-        }
-        let verified = agents_hub::VerifiedRuntime::verify(
-            "fixture-scripted".to_owned(),
-            transport.clone(),
-            &script,
-            Vec::new(),
-        )
-        .expect("verified runtime");
-        let handle = hub.hub.registry().issue(verified);
-        hub.hub.register_runtime(&handle, transport);
-        let runtime = RuntimeView {
-            handle: handle.as_str().to_owned(),
-            entry: "fixture-scripted".to_owned(),
-        };
         let instance = Instance::new(hub);
+        let view = AgentsHub::discover(instance.clone())
+            .await
+            .expect("discover");
+        let runtime = view
+            .runtimes
+            .into_iter()
+            .find(|runtime| runtime.entry == "fixture-scripted")
+            .expect("scripted runtime");
         fixture::HubFake.install();
         fixture::HubFake
             .call("script", &[json!("permission")])
             .expect("permission plan");
 
-        let session = AgentsHub::open_session(
-            instance.clone(),
-            runtime.clone(),
-            ContractView {
-                profile: "agentic".to_owned(),
-                permission_mode: Some(PermissionMode::AllowAll),
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-            },
-        )
-        .await
-        .expect("allow-all session");
-        let session = Instance::new(session);
-        let driver_session = session.with(|value| value.session.clone());
-        let outcome = driver_session
-            .turn(
-                TurnRequest::Agentic {
-                    prompt: "needs permission".to_owned(),
+        for (mode, expected) in [
+            (Some(PermissionMode::AllowAll), StopReason::EndTurn),
+            (None, StopReason::Cancelled),
+        ] {
+            let session = AgentsHub::open_session(
+                instance.clone(),
+                runtime.clone(),
+                ContractView {
+                    profile: "agentic".to_owned(),
+                    permission_mode: mode,
+                    cwd: None,
+                    timeout_ms: None,
+                    model: None,
+                    resume: None,
+                    mcp_servers: None,
                 },
-                &NullSink,
             )
             .await
-            .expect("allow-all turn");
-        assert_eq!(outcome.stop, StopReason::EndTurn);
-        Session::close(session).await.expect("close");
-
-        let session = AgentsHub::open_session(
-            instance,
-            runtime,
-            ContractView {
-                profile: "agentic".to_owned(),
-                permission_mode: None,
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-            },
-        )
-        .await
-        .expect("deny-all session");
-        let session = Instance::new(session);
-        let driver_session = session.with(|value| value.session.clone());
-        let outcome = driver_session
-            .turn(
-                TurnRequest::Agentic {
-                    prompt: "needs permission".to_owned(),
-                },
-                &NullSink,
-            )
-            .await
-            .expect("deny-all turn");
-        assert_eq!(outcome.stop, StopReason::Cancelled);
-        Session::close(session).await.expect("close");
+            .expect("scripted agentic session");
+            let session = Instance::new(session);
+            let driver_session = session.with(|value| value.session.clone());
+            let outcome = driver_session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "needs permission".to_owned(),
+                    },
+                    &NullSink,
+                )
+                .await
+                .expect("scripted turn");
+            assert_eq!(outcome.stop, expected);
+            Session::close(session).await.expect("close");
+        }
+        fixture::HubFake.install();
+        AgentsHub::close(instance).await.expect("close hub");
     }
 
     #[cfg(feature = "fixture")]

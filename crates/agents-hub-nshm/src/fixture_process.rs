@@ -11,9 +11,9 @@ use agents_hub::supervise::{
     SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, Driver, DriverId, FrameSink, ProbeReport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, VerifiedRuntime,
+    Capabilities, CapabilitySupport, Driver, DriverId, FrameSink, ProbeReport, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -41,14 +41,18 @@ impl Driver for LatencyDriver {
         Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: true,
-            destination_attestation: true,
             permission_policy: false,
             mcp_injection: false,
             resume: false,
         }
     }
 
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::Agentic]
+    }
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    }
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -60,6 +64,8 @@ impl Driver for LatencyDriver {
             driver: self.id(),
             negotiated: self.declared(),
             support: self.support(),
+            supported_profiles: self.supported_profiles(),
+            pure_reasoning_support: self.pure_reasoning_support(),
             handshake: Duration::ZERO,
         })
     }
@@ -99,6 +105,10 @@ impl Session for LatencySession {
 
     fn capabilities(&self) -> Capabilities {
         LatencyDriver.declared()
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        LatencyDriver.pure_reasoning_support()
     }
 
     async fn attest(&self) -> Result<agents_hub::Attestation, Refused> {
@@ -357,6 +367,18 @@ mod tests {
             !error
                 .to_string()
                 .contains(directory.path().to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn driver_declares_agentic_only_without_pure_reasoning_support() {
+        assert_eq!(
+            LatencyDriver.supported_profiles(),
+            vec![SessionProfile::Agentic]
+        );
+        assert_eq!(
+            LatencyDriver.pure_reasoning_support(),
+            PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
         );
     }
 }

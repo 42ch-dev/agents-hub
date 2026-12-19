@@ -76,14 +76,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let capabilities = hub.capabilities(handle)?;
+    let profiles = hub.supported_profiles(handle)?;
+    let pure_reasoning = hub.pure_reasoning_support(handle)?;
     println!(
         "{name}: capabilities streaming={} cancel={} permission_policy={} \
-         zero_tool_seal={} destination_attestation={}",
+         mcp_injection={} resume={}",
         capabilities.streaming,
         capabilities.cancel,
         capabilities.permission_policy,
-        capabilities.zero_tool_seal,
-        capabilities.destination_attestation
+        capabilities.mcp_injection,
+        capabilities.resume
+    );
+    println!(
+        "{name}: profiles {:?} pure_reasoning zero_tool_seal={} destination_attestation={}",
+        profiles,
+        pure_reasoning.zero_tool_seal.as_str(),
+        pure_reasoning.destination_attestation.as_str()
     );
 
     match hub.probe(handle).await {

@@ -12,9 +12,9 @@ use crate::manifest::{Entry, Manifest};
 use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{
-    AgenticSession, Attestation, Capabilities, CapabilitySupportSet, Driver, DriverId, FrameSink,
-    ModelCatalog, OneShotTask, PermissionMode, ProbeReport, PureReasoning, Session, SessionHandle,
-    SessionOptions, SessionProfile, Transport, TurnOutcome, TurnRequest,
+    Attestation, Capabilities, CapabilitySupportSet, Driver, FrameSink, ModelCatalog, PermissionMode,
+    ProbeReport, PureReasoningSupport, Session, SessionHandle, SessionOptions, SessionProfile,
+    Transport, TurnOutcome, TurnRequest,
 };
 
 pub(crate) const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);
@@ -331,6 +331,30 @@ impl AgentsHub {
         Ok(self.driver(&transport)?.support())
     }
 
+    /// Returns the session profiles the runtime's driver declares.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without a driver.
+    pub fn supported_profiles(
+        &self,
+        runtime: &RuntimeHandle,
+    ) -> Result<Vec<SessionProfile>, Refused> {
+        let transport = self.runtime_transport(runtime.as_str())?;
+        Ok(self.driver(&transport)?.supported_profiles())
+    }
+
+    /// Returns the runtime driver's PureReasoning-scoped support levels.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without a driver.
+    pub fn pure_reasoning_support(
+        &self,
+        runtime: &RuntimeHandle,
+    ) -> Result<PureReasoningSupport, Refused> {
+        let transport = self.runtime_transport(runtime.as_str())?;
+        Ok(self.driver(&transport)?.pure_reasoning_support())
+    }
+
     /// Performs the driver handshake for a registered runtime.
     ///
     /// # Errors
@@ -380,31 +404,14 @@ impl AgentsHub {
             return Err(Refusal::InvalidInput.into());
         }
         let declared = driver.declared();
-        match options.profile {
-            SessionProfile::Agentic => {
-                if driver.id() == DriverId::OmpRpc
-                    || !declared.covers(AgenticSession::required_capabilities())
-                {
-                    return Err(Refusal::Unsupported.into());
-                }
-                if options.permission_mode == PermissionMode::AllowAll
-                    && !declared.permission_policy
-                {
-                    return Err(Refusal::Unsupported.into());
-                }
-            }
-            SessionProfile::PureReasoning => {
-                if !declared.covers(PureReasoning::required_capabilities()) {
-                    return Err(Refusal::Unsupported.into());
-                }
-            }
-            SessionProfile::OneShot => {
-                if !declared.covers(OneShotTask::required_capabilities())
-                    || !driver.supports_one_shot()
-                {
-                    return Err(Refusal::Unsupported.into());
-                }
-            }
+        if !driver.supported_profiles().contains(&options.profile) {
+            return Err(Refusal::Unsupported.into());
+        }
+        if options.profile == SessionProfile::Agentic
+            && options.permission_mode == PermissionMode::AllowAll
+            && !declared.permission_policy
+        {
+            return Err(Refusal::Unsupported.into());
         }
         if options.model.is_some() && !driver.supports_model_selection() {
             return Err(Refusal::Unsupported.into());
@@ -440,6 +447,10 @@ impl Session for BoundedSession {
 
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        self.inner.pure_reasoning_support()
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {

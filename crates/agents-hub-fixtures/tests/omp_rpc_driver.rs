@@ -17,8 +17,8 @@ use agents_hub::supervise::{
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
     DriverId, FrameSink, McpServer, McpTransport, ModelInfo, PermissionMode, ProviderInfo,
-    PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use serde_json::{Value, json};
@@ -481,8 +481,6 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: true,
-            destination_attestation: true,
             permission_policy: false,
             mcp_injection: false,
             resume: false,
@@ -493,12 +491,18 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         CapabilitySupportSet {
             streaming: CapabilitySupport::Supported,
             cancel: CapabilitySupport::Supported,
-            zero_tool_seal: CapabilitySupport::Supported,
-            destination_attestation: CapabilitySupport::Supported,
             permission_policy: CapabilitySupport::NotImplemented,
             mcp_injection: CapabilitySupport::NotImplemented,
             resume: CapabilitySupport::NotImplemented,
         }
+    );
+    assert_eq!(
+        driver.supported_profiles(),
+        vec![SessionProfile::PureReasoning]
+    );
+    assert_eq!(
+        driver.pure_reasoning_support(),
+        PureReasoningSupport::all(CapabilitySupport::Supported)
     );
     assert_eq!(driver.support().to_capabilities(), driver.declared());
     assert_eq!(

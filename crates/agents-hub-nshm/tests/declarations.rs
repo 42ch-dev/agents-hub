@@ -39,6 +39,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "status: string;",
         "reason: string;",
         "support: CapabilitySupportView;",
+        "supportedProfiles: (SessionProfileView)[];",
+        "pureReasoningSupport: PureReasoningSupportView;",
     ] {
         assert!(
             dts.contains(field),
@@ -65,6 +67,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "discover(): Promise<DiscoveryView>",
         "capabilities(runtime: RuntimeView): CapabilityView",
         "capabilitySupport(runtime: RuntimeView): CapabilitySupportView",
+        "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
+        "pureReasoningSupport(runtime: RuntimeView): PureReasoningSupportView",
         "probe(runtime: RuntimeView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
@@ -100,6 +104,10 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "missing CapabilitySupport union declaration:\n{dts}"
     );
     assert!(
+        dts.contains("export type SessionProfileView = \"agentic\" | \"pure_reasoning\" | \"one_shot\";"),
+        "missing SessionProfileView union declaration:\n{dts}"
+    );
+    assert!(
         dts.contains("permissionMode?: PermissionMode | null;"),
         "missing ContractView permission mode field:\n{dts}"
     );
@@ -125,8 +133,18 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 13] = [
+    let expectations: [(&str, &[&str]); 15] = [
         ("SpellingView", &["spelling: string;", "entry: string;"]),
+        (
+            "CapabilityView",
+            &[
+                "streaming: boolean;",
+                "cancel: boolean;",
+                "permissionPolicy: boolean;",
+                "mcpInjection: boolean;",
+                "resume: boolean;",
+            ],
+        ),
         (
             "AdaptationView",
             &[
@@ -134,6 +152,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "status: string;",
                 "reason: string;",
                 "support: CapabilitySupportView;",
+                "supportedProfiles: (SessionProfileView)[];",
+                "pureReasoningSupport: PureReasoningSupportView;",
             ],
         ),
         (
@@ -143,6 +163,8 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "driver: string;",
                 "negotiated: CapabilityView;",
                 "support: CapabilitySupportView;",
+                "supportedProfiles: (SessionProfileView)[];",
+                "pureReasoningSupport: PureReasoningSupportView;",
                 "handshakeMs: number;",
             ],
         ),
@@ -151,11 +173,16 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             &[
                 "streaming: CapabilitySupport;",
                 "cancel: CapabilitySupport;",
-                "zeroToolSeal: CapabilitySupport;",
-                "destinationAttestation: CapabilitySupport;",
                 "permissionPolicy: CapabilitySupport;",
                 "mcpInjection: CapabilitySupport;",
                 "resume: CapabilitySupport;",
+            ],
+        ),
+        (
+            "PureReasoningSupportView",
+            &[
+                "zeroToolSeal: CapabilitySupport;",
+                "destinationAttestation: CapabilitySupport;",
             ],
         ),
         (
@@ -206,6 +233,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             "ContractView",
             &[
                 "profile: string;",
+                "permissionMode?: PermissionMode | null;",
                 "cwd?: string | null;",
                 "timeoutMs?: number | null;",
                 "model?: ModelSelectionView | null;",
@@ -218,6 +246,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             &[
                 "profile: string;",
                 "consent?: DestinationView | null;",
+                "prompt: string;",
                 "outputSchema?: unknown | null;",
                 "deadlineMs?: number | null;",
             ],
@@ -225,12 +254,15 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
     ];
     for (interface, expected) in expectations {
         let block = interface_fields(&dts, interface);
-        for field in expected {
-            assert!(
-                block.contains(field),
-                "missing {interface} field {field}:\n{block}"
-            );
-        }
+        let mut fields: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|field| field.ends_with(';'))
+            .collect();
+        let mut expected = expected.to_vec();
+        fields.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(fields, expected, "unexpected {interface} fields:\n{block}");
     }
 }
 

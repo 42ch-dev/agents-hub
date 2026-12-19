@@ -14,9 +14,9 @@ use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, PureReasoning, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport, TurnFrame,
-    TurnRequest, Usage, VerifiedRuntime,
+    FrameSink, McpServer, McpTransport, PermissionMode, PureReasoning, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -359,8 +359,6 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
     let expected = Capabilities {
         streaming: true,
         cancel: true,
-        zero_tool_seal: false,
-        destination_attestation: false,
         permission_policy: false,
         mcp_injection: true,
         resume: true,
@@ -369,13 +367,16 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
     let support = CapabilitySupportSet {
         streaming: CapabilitySupport::Supported,
         cancel: CapabilitySupport::Supported,
-        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
-        destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::NotImplemented,
         mcp_injection: CapabilitySupport::Supported,
         resume: CapabilitySupport::Supported,
     };
     assert_eq!(driver.support(), support);
+    assert_eq!(driver.supported_profiles(), vec![SessionProfile::Agentic]);
+    assert_eq!(
+        driver.pure_reasoning_support(),
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
     let report = driver.probe(&runtime, &registry).await.expect("probe");
     assert_eq!(report.driver, DriverId::Claude);
     assert_eq!(
@@ -392,12 +393,15 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
         Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: false,
-            destination_attestation: false,
             permission_policy: false,
             mcp_injection: false,
             resume: false,
         }
+    );
+    assert_eq!(report.supported_profiles, driver.supported_profiles());
+    assert_eq!(
+        report.pure_reasoning_support,
+        driver.pure_reasoning_support()
     );
     assert_eq!(report.runtime, runtime);
 }

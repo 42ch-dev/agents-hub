@@ -18,9 +18,9 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, ProbeReport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
+    FrameSink, McpServer, McpTransport, ProbeReport, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use claude_codes::client_async::ResponseStream;
@@ -48,8 +48,6 @@ fn declared_capabilities() -> Capabilities {
     Capabilities {
         streaming: true,
         cancel: true,
-        zero_tool_seal: false,
-        destination_attestation: false,
         permission_policy: false,
         mcp_injection: true,
         resume: true,
@@ -60,8 +58,6 @@ fn support_levels() -> CapabilitySupportSet {
     CapabilitySupportSet {
         streaming: CapabilitySupport::Supported,
         cancel: CapabilitySupport::Supported,
-        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
-        destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::NotImplemented,
         mcp_injection: CapabilitySupport::Supported,
         resume: CapabilitySupport::Supported,
@@ -318,6 +314,14 @@ impl Driver for ClaudeDriver {
         support_levels()
     }
 
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::Agentic]
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -352,6 +356,8 @@ impl Driver for ClaudeDriver {
             driver: self.id(),
             negotiated,
             support,
+            supported_profiles: self.supported_profiles(),
+            pure_reasoning_support: self.pure_reasoning_support(),
             handshake: started.elapsed(),
         })
     }

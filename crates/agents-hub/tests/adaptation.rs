@@ -4,12 +4,15 @@ use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     Adaptation, AdaptationReason, AdaptationStatus, AgentsHub, Capabilities, CapabilitySupport,
-    CapabilitySupportSet, Driver, DriverId, ProbeReport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionOptions, Transport, classify, collapse_verdicts,
+    CapabilitySupportSet, Driver, DriverId, ProbeReport, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, Transport, classify,
+    collapse_verdicts,
 };
 
 struct StubDriver {
     transport: Transport,
+    supported_profiles: Vec<SessionProfile>,
+    pure_reasoning_support: PureReasoningSupport,
 }
 
 #[async_trait::async_trait]
@@ -24,6 +27,14 @@ impl Driver for StubDriver {
 
     fn declared(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        self.supported_profiles.clone()
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        self.pure_reasoning_support
     }
 
     async fn probe(
@@ -60,6 +71,8 @@ fn classify_precedence_covers_five_rows() {
             transport: Transport::Acp {
                 args: vec!["--stub".to_owned()],
             },
+            supported_profiles: vec![SessionProfile::PureReasoning],
+            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
         })],
         std::env::temp_dir(),
     );
@@ -68,10 +81,14 @@ fn classify_precedence_covers_five_rows() {
     let leak = "/tmp/host-home --profile sdk --mode rpc";
     let unobserved = CapabilitySupportSet::all(CapabilitySupport::Unobserved);
     let stub_support = CapabilitySupportSet::all(CapabilitySupport::NotImplemented);
+    let stub_profiles = vec![SessionProfile::PureReasoning];
+    let stub_pure_reasoning = PureReasoningSupport::all(CapabilitySupport::Supported);
     let check = |hub: &AgentsHub,
                  discovered: &Discovered,
                  expected: (AdaptationStatus, AdaptationReason),
-                 support: CapabilitySupportSet| {
+                 support: CapabilitySupportSet,
+                 supported_profiles: Vec<SessionProfile>,
+                 pure_reasoning_support: PureReasoningSupport| {
         let adaptation = classify("opencode", &transport, discovered, hub);
         assert_eq!(
             adaptation,
@@ -80,6 +97,8 @@ fn classify_precedence_covers_five_rows() {
                 status: expected.0,
                 reason: expected.1,
                 support,
+                supported_profiles,
+                pure_reasoning_support,
             },
             "verdict {discovered:?}"
         );
@@ -94,6 +113,8 @@ fn classify_precedence_covers_five_rows() {
             AdaptationReason::DiscoveryProbeFailed,
         ),
         unobserved,
+        Vec::new(),
+        PureReasoningSupport::all(CapabilitySupport::Unobserved),
     );
     // Row 2: untrusted file payload is never forwarded and outranks a missing driver.
     check(
@@ -104,6 +125,8 @@ fn classify_precedence_covers_five_rows() {
             AdaptationReason::UntrustedFile,
         ),
         unobserved,
+        Vec::new(),
+        PureReasoningSupport::all(CapabilitySupport::Unobserved),
     );
     // Row 3: missing driver outranks verified and not-installed verdicts.
     for discovered in [verified(), Discovered::NotInstalled] {
@@ -115,6 +138,8 @@ fn classify_precedence_covers_five_rows() {
                 AdaptationReason::DriverNotRegistered,
             ),
             unobserved,
+            Vec::new(),
+            PureReasoningSupport::all(CapabilitySupport::Unobserved),
         );
     }
     // Row 4: registered driver without an installed runtime.
@@ -123,6 +148,8 @@ fn classify_precedence_covers_five_rows() {
         &Discovered::NotInstalled,
         (AdaptationStatus::Unadapted, AdaptationReason::NotInstalled),
         stub_support,
+        stub_profiles.clone(),
+        stub_pure_reasoning,
     );
     // Row 5: a registered driver with an installed runtime is ready.
     check(
@@ -130,6 +157,8 @@ fn classify_precedence_covers_five_rows() {
         &verified(),
         (AdaptationStatus::Ready, AdaptationReason::None),
         stub_support,
+        stub_profiles,
+        stub_pure_reasoning,
     );
 }
 

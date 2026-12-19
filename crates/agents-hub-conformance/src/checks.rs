@@ -17,10 +17,11 @@ use agents_hub::supervise::{
     ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub::{
-    AgenticSession, Attestation, Capabilities, Destination, Driver, DriverId, FrameSink, McpServer,
-    McpTransport, PermissionMode, ProbeReport, PureReasoning, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    AgenticSession, Attestation, Capabilities, CapabilitySupport, Destination, Driver, DriverId,
+    FrameSink, McpServer, McpTransport, PermissionMode, ProbeReport, PureReasoning,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
+    TurnRequest, VerifiedRuntime,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -691,11 +692,6 @@ fn capabilities_summary(capabilities: &Capabilities) -> String {
     for (name, value) in [
         ("streaming", capabilities.streaming),
         ("cancel", capabilities.cancel),
-        ("zero_tool_seal", capabilities.zero_tool_seal),
-        (
-            "destination_attestation",
-            capabilities.destination_attestation,
-        ),
         ("permission_policy", capabilities.permission_policy),
         ("mcp_injection", capabilities.mcp_injection),
         ("resume", capabilities.resume),
@@ -1588,7 +1584,7 @@ async fn unsupported_zero_tool_seal_evidence(
     suite: &Suite,
     temp: &TempDir,
 ) -> Result<Vec<String>, Refusal> {
-    if suite.driver.declared().zero_tool_seal {
+    if suite.driver.pure_reasoning_support().is_supported() {
         return Ok(vec!["selected_zero_tool_seal=true".to_owned()]);
     }
     let session = open_fixture(suite, "basic", temp, &[]).await?;
@@ -1913,9 +1909,14 @@ impl Driver for AdmissionStub {
         Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: true,
-            destination_attestation: true,
             ..Capabilities::default()
+        }
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        PureReasoningSupport {
+            zero_tool_seal: CapabilitySupport::Supported,
+            destination_attestation: CapabilitySupport::Supported,
         }
     }
 

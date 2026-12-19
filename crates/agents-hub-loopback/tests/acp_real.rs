@@ -21,9 +21,9 @@ use agents_hub::supervise::{
     SpawnSpec, StdioMode, Supervisor, TreeExit, TreeStdio,
 };
 use agents_hub::{
-    CapabilitySupport, Driver, FrameSink, PermissionMode, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, VerifiedRuntime,
+    CapabilitySupport, Driver, FrameSink, PermissionMode, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -873,13 +873,8 @@ async fn run_advertise_child(peer: &str) {
         "{peer}"
     );
     assert_eq!(
-        report.support.zero_tool_seal,
-        CapabilitySupport::ProtocolUnsupported,
-        "{peer}"
-    );
-    assert_eq!(
-        report.support.destination_attestation,
-        CapabilitySupport::ProtocolUnsupported,
+        report.pure_reasoning_support,
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
         "{peer}"
     );
     assert_eq!(
