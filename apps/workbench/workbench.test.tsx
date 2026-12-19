@@ -19,6 +19,7 @@ import {
   adaptationControls,
   adaptationCopy,
   adaptationFor,
+  attentionRows,
   bucketRows,
   canonicalBucketRows,
   canonicalRuntimeRows,
@@ -187,9 +188,11 @@ function findLayoutNode(nodes: LayoutTreeNode[], testID: string): LayoutTreeNode
 test("auto-discovery renders compact single-row legend and tooltip copy", async () => {
   const app = await launch();
   const texts = app.texts();
-  for (const bucket of ["runtimes", "notInstalled", "untrusted", "probeFailed"]) {
-    expect(texts).toContain(bucket);
+  for (const label of ["Runtimes", "Not installed"]) {
+    expect(texts).toContain(label);
   }
+  expect(texts).not.toContain("untrusted");
+  expect(texts).not.toContain("probeFailed");
   expect(texts).toContain("fixture-scripted");
   expect(texts.some((text) => /^rt_[0-9a-f]{8}…$/.test(text))).toBe(true);
   expect(texts.some((text) => /^rt_[0-9a-f]{32}$/.test(text))).toBe(false);
@@ -250,7 +253,13 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(policyTip.some((text) => text.includes("No permission mode is sent; the kernel uses DenyAll."))).toBe(true);
   expect(policyTip.some((text) => text.includes("JS permission callbacks"))).toBe(false);
 
+  expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
   expect(app.shows("id:adaptation-fixture-scripted")).toBe(true);
+  await app.press("id:bucket-notInstalled-toggle");
+  await app.waitUntil(
+    () => app.accessibility("id:bucket-notInstalled-toggle")?.expanded === true,
+    { timeout: 5_000 },
+  );
   expect(app.shows("id:adaptation-hermes")).toBe(true);
   expect(app.shows("id:adaptation-devin")).toBe(true);
   expect(app.shows("id:adaptation-grok")).toBe(true);
@@ -1268,6 +1277,22 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
   expect(probeFailed[0].adaptation?.status).toBe("probe_failed");
   expect(probeFailed[0].adaptation?.reason).toBe("discovery_probe_failed");
 
+  const attention = attentionRows(raw);
+  expect(attention).toEqual(attentionRows(deduped));
+  expect(attention.map((row) => row.entry)).toEqual(["hermes", "probe-x"]);
+  expect(attention.map((row) => row.bucket)).toEqual(["untrusted", "untrusted"]);
+  expect(attention.every((row) => row.adaptation?.reason === "untrusted_file")).toBe(true);
+  const probeOnly = attentionRows({
+    runtimes: [],
+    notInstalled: [],
+    probeFailed: ["hermes"],
+    untrusted: [],
+    adaptations: [{ entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed" }],
+    spellings: [{ spelling: "hermes", entry: "hermes" }],
+  });
+  expect(probeOnly[0].bucket).toBe("probeFailed");
+  expect(probeOnly[0].adaptation?.reason).toBe("discovery_probe_failed");
+
   for (const bucket of ["notInstalled", "untrusted", "probeFailed"] as const) {
     const rawRows = canonicalBucketRows(raw, bucket);
     const dedupedRows = canonicalBucketRows(deduped, bucket);
@@ -1286,10 +1311,10 @@ test("canonical sidebar mounts identical raw and pre-deduplicated discovery rows
       { entry: "claude", aliases: ["claude-code"] },
       { entry: "dsh", aliases: [] as string[] },
     ],
-    untrusted: [{ entry: "grok", aliases: ["grok-cli"] }],
-    probeFailed: [
-      { entry: "hermes", aliases: ["hermes-cli"] },
-      { entry: "pi", aliases: [] as string[] },
+    attention: [
+      { entry: "grok", aliases: ["grok-cli"], retry: false, reason: "untrusted_file" },
+      { entry: "hermes", aliases: ["hermes-cli"], retry: true, reason: "discovery_probe_failed" },
+      { entry: "pi", aliases: [] as string[], retry: true, reason: "discovery_probe_failed" },
     ],
   };
   const suppressed = [
@@ -1298,46 +1323,81 @@ test("canonical sidebar mounts identical raw and pre-deduplicated discovery rows
     "bucket-row-notInstalled-kimi-code",
     "bucket-row-notInstalled-kimicodecli",
     "bucket-row-notInstalled-claude-code",
-    "bucket-row-untrusted-grok-cli",
-    "bucket-row-probeFailed-hermes-cli",
+    "bucket-row-attention-grok-cli",
+    "bucket-row-attention-hermes-cli",
   ];
   const raw = await launchHarness("discovery-raw");
-  await raw.waitFor("id:bucket-row-notInstalled-kimi", { timeout: 30_000 });
+  await raw.waitFor("id:bucket-runtimes", { timeout: 30_000 });
   const deduped = await launchHarness("discovery-deduped");
-  await deduped.waitFor("id:bucket-row-notInstalled-kimi", { timeout: 30_000 });
+  await deduped.waitFor("id:bucket-runtimes", { timeout: 30_000 });
   for (const app of [raw, deduped]) {
     const texts = app.texts();
-    expect(texts).toContain("Discovered 1 verified · 3 not installed · 1 untrusted · 2 probe failed");
-    for (const [bucket, count] of [
-      ["runtimes", 1],
-      ["notInstalled", 3],
-      ["untrusted", 1],
-      ["probeFailed", 2],
+    expect(texts).toContain("Discovered 1 verified · 3 not installed · 3 need attention");
+    expect(texts).not.toContain("untrusted");
+    expect(texts).not.toContain("probeFailed");
+    expect(app.shows("id:bucket-untrusted")).toBe(false);
+    expect(app.shows("id:bucket-probeFailed")).toBe(false);
+    for (const [label, count] of [
+      ["Runtimes", 1],
+      ["Not installed", 3],
+      ["Needs attention", 3],
     ] as const) {
-      const index = texts.indexOf(bucket);
+      const index = texts.indexOf(label);
       expect(index).toBeGreaterThanOrEqual(0);
       expect(texts[index + 1]).toBe(String(count));
     }
+    expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
+    expect(app.shows("id:bucket-notInstalled")).toBe(true);
+    expect(app.shows("id:bucket-row-notInstalled-kimi")).toBe(false);
     for (const row of expected.runtimes) {
       expect(app.count(`id:runtime-${row.entry}`)).toBe(1);
       expect(app.accessibility(`id:adaptation-${row.entry}`)?.name).toBe("Ready");
       expect(app.shows(`id:runtime-aliases-${row.entry}`)).toBe(true);
       expect(texts).toContain(`aliases: ${row.aliases.join(", ")}`);
     }
-    for (const bucket of ["notInstalled", "untrusted", "probeFailed"] as const) {
-      for (const row of expected[bucket]) {
-        expect(app.count(`id:bucket-row-${bucket}-${row.entry}`)).toBe(1);
-        expect(app.shows(`id:adaptation-${row.entry}`)).toBe(true);
-        expect(app.accessibility(`id:adaptation-${row.entry}`)?.name).not.toBe("Ready");
-        if (row.aliases.length > 0) {
-          expect(app.shows(`id:bucket-aliases-${bucket}-${row.entry}`)).toBe(true);
-          expect(texts).toContain(`aliases: ${row.aliases.join(", ")}`);
-        } else {
-          expect(app.shows(`id:bucket-aliases-${bucket}-${row.entry}`)).toBe(false);
-        }
-        for (const alias of row.aliases) {
-          expect(app.shows(`id:bucket-row-${bucket}-${alias}`)).toBe(false);
-        }
+    await app.press("id:bucket-notInstalled-toggle");
+    await app.waitFor("id:bucket-row-notInstalled-kimi");
+    expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(true);
+    const expandedTexts = app.texts();
+    for (const row of expected.notInstalled) {
+      expect(app.count(`id:bucket-row-notInstalled-${row.entry}`)).toBe(1);
+      expect(app.shows(`id:adaptation-${row.entry}`)).toBe(true);
+      expect(app.accessibility(`id:adaptation-${row.entry}`)?.name).not.toBe("Ready");
+      if (row.aliases.length > 0) {
+        expect(app.shows(`id:bucket-aliases-notInstalled-${row.entry}`)).toBe(true);
+        expect(expandedTexts).toContain(`aliases: ${row.aliases.join(", ")}`);
+      } else {
+        expect(app.shows(`id:bucket-aliases-notInstalled-${row.entry}`)).toBe(false);
+      }
+      for (const alias of row.aliases) {
+        expect(app.shows(`id:bucket-row-notInstalled-${alias}`)).toBe(false);
+      }
+    }
+    for (const row of expected.attention) {
+      expect(app.count(`id:bucket-row-attention-${row.entry}`)).toBe(1);
+      expect(app.shows(`id:adaptation-${row.entry}`)).toBe(true);
+      expect(app.accessibility(`id:adaptation-${row.entry}`)?.name).not.toBe("Ready");
+      if (row.aliases.length > 0) {
+        expect(app.shows(`id:bucket-aliases-attention-${row.entry}`)).toBe(true);
+        expect(expandedTexts).toContain(`aliases: ${row.aliases.join(", ")}`);
+      } else {
+        expect(app.shows(`id:bucket-aliases-attention-${row.entry}`)).toBe(false);
+      }
+      expect(app.shows(`id:attention-retry-${row.entry}`)).toBe(row.retry);
+      expect(app.shows(`id:attention-cause-${row.entry}`)).toBe(true);
+      expect(app.shows(`id:attention-remediation-${row.entry}`)).toBe(true);
+      expect(expandedTexts).toContain(
+        row.reason === "untrusted_file"
+          ? "Unsafe file permissions or an untrusted executable: the runtime file failed trust checks."
+          : "Startup handshake failed: the runtime did not answer, so its capabilities are unconfirmed.",
+      );
+      expect(expandedTexts).toContain(
+        row.reason === "untrusted_file"
+          ? "Fix this runtime's file permissions, then press Refresh."
+          : "Press Retry to run discovery again.",
+      );
+      for (const alias of row.aliases) {
+        expect(app.shows(`id:bucket-row-attention-${alias}`)).toBe(false);
       }
     }
     for (const selector of suppressed) {
@@ -1347,12 +1407,16 @@ test("canonical sidebar mounts identical raw and pre-deduplicated discovery rows
   expect(raw.texts()).toEqual(deduped.texts());
 });
 
-test("inspection selection disables console, permission and prompt for every bucket with bucket-specific probe state", async () => {
+test("inspection selection disables console, permission and prompt for not-installed and attention rows with bucket-specific probe state", async () => {
   const app = await launchHarness("inspection-matrix");
+  await app.waitFor("id:bucket-runtimes", { timeout: 30_000 });
+  expect(app.shows("id:bucket-row-notInstalled-kimi")).toBe(false);
+  await app.press("id:bucket-notInstalled-toggle");
+  await app.waitFor("id:bucket-row-notInstalled-kimi");
   const cases = [
     { bucket: "notInstalled", entry: "kimi", probeLabel: "Probe", probeEnabled: false },
-    { bucket: "untrusted", entry: "grok", probeLabel: "Probe", probeEnabled: false },
-    { bucket: "probeFailed", entry: "hermes", probeLabel: "Retry Probe", probeEnabled: true },
+    { bucket: "attention", entry: "grok", probeLabel: "Probe", probeEnabled: false },
+    { bucket: "attention", entry: "hermes", probeLabel: "Retry Probe", probeEnabled: true },
   ] as const;
   for (const item of cases) {
     await app.waitFor(`id:bucket-row-${item.bucket}-${item.entry}`, { timeout: 30_000 });
@@ -1391,6 +1455,59 @@ test("inspection selection disables console, permission and prompt for every buc
     if (!item.probeEnabled) expect(texts).not.toContain("Retry Probe");
     expect(app.accessibility("id:catalog-status")?.name).toBe("Unavailable");
   }
+});
+
+test("Needs attention group is hidden when no attention rows exist", async () => {
+  const app = await launchHarness("catalog-381");
+  await app.waitFor("id:runtime-codex", { timeout: 30_000 });
+  const texts = app.texts();
+  expect(texts).toContain("Runtimes");
+  expect(texts).toContain("Not installed");
+  expect(texts).toContain("Discovered 1 verified · 0 not installed · 0 need attention");
+  expect(texts).not.toContain("Needs attention");
+  expect(app.shows("id:bucket-attention")).toBe(false);
+  expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
+});
+
+test("Needs attention Retry re-runs discovery and untrusted rows have no Retry", async () => {
+  const app = await launchHarness("attention-retry");
+  await app.waitFor("id:bucket-row-attention-hermes", { timeout: 30_000 });
+  expect(app.texts()).toContain("Discovered 0 verified · 0 not installed · 2 need attention");
+  expect(app.shows("id:attention-retry-grok")).toBe(false);
+  expect(app.shows("id:attention-retry-hermes")).toBe(true);
+  await app.press("id:attention-retry-hermes");
+  await app.waitFor("id:runtime-hermes", { timeout: 5_000 });
+  expect(app.shows("id:bucket-row-attention-hermes")).toBe(false);
+  expect(app.shows("id:bucket-row-attention-grok")).toBe(true);
+  expect(app.texts()).toContain("Discovered 1 verified · 0 not installed · 1 need attention");
+});
+
+test("sidebar labels, cause and remediation localize with locale switches", async () => {
+  const app = await launchHarness("discovery-raw");
+  await app.waitFor("id:bucket-row-attention-grok", { timeout: 30_000 });
+  expect(app.texts()).toContain("Runtimes");
+  expect(app.texts()).toContain("Not installed");
+  expect(app.texts()).toContain("Needs attention");
+  await app.press("id:language-zh-CN");
+  await app.waitUntil(
+    () => app.texts().includes("运行时") && app.texts().includes("需要处理"),
+    { timeout: 5_000 },
+  );
+  const zh = app.texts();
+  expect(zh).toContain("未安装");
+  expect(zh).toContain("已发现 1 个已验证 · 3 个未安装 · 3 个需要处理");
+  expect(zh).toContain("文件权限不安全或可执行文件不受信任：运行时文件未通过信任检查。");
+  expect(zh).toContain("修复该运行时的文件权限，然后按“刷新”。");
+  expect(zh).toContain("启动握手失败：运行时没有响应，因此其能力尚未确认。");
+  expect(zh).toContain("按“重试”重新运行发现。");
+  await app.press("id:language-en");
+  await app.waitUntil(
+    () =>
+      app.texts().includes("Needs attention") &&
+      app.texts().includes("Discovered 1 verified · 3 not installed · 3 need attention"),
+    { timeout: 5_000 },
+  );
+  expect(app.texts()).toContain("Runtimes");
 });
 
 test("UNSUPPORTED catalog disables the whole Provider & Model card with status tag", async () => {

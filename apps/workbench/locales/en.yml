@@ -13,7 +13,19 @@ discovery:
   subtitle: "opaque runtime boundary · auto on launch"
   discovering: "Discovering runtimes…"
   waiting: "Waiting for discovery"
-  status: "Discovered %{verified} verified · %{notInstalled} not installed · %{untrusted} untrusted · %{probeFailed} probe failed"
+  status: "Discovered %{verified} verified · %{notInstalled} not installed · %{attention} need attention"
+  buckets:
+    runtimes: "Runtimes"
+    notInstalled: "Not installed"
+    needsAttention: "Needs attention"
+  needsAttention:
+    cause:
+      untrusted_file: "Unsafe file permissions or an untrusted executable: the runtime file failed trust checks."
+      discovery_probe_failed: "Startup handshake failed: the runtime did not answer, so its capabilities are unconfirmed."
+    remediation:
+      untrusted_file: "Fix this runtime's file permissions, then press Refresh."
+      discovery_probe_failed: "Press Retry to run discovery again."
+    retry: "Retry"
   errorTitle: "Discovery error"
   empty: "none"
   fixture: "fixture"

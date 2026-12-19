@@ -28,7 +28,7 @@ import type { JSX } from "nsh/jsx-runtime";
 type ExecutionMode = "real" | "loopback";
 type Profile = "agentic" | "pure_reasoning" | "one_shot";
 type PolicyChoice = "none" | "allowAll" | "denyAll";
-type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed";
+type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed" | "attention";
 
 const ONE_SHOT_DEADLINE_MS = 30_000;
 const MAX_FRAMES = 500;
@@ -137,6 +137,14 @@ const styles = {
     borderRadius: 8,
     padding: 10,
     gap: 6,
+  } satisfies ViewStyle,
+  bucketRows: {
+    marginTop: 6,
+    gap: 6,
+  } satisfies ViewStyle,
+  attentionRow: {
+    gap: 4,
+    paddingVertical: 4,
   } satisfies ViewStyle,
   row: {
     flexDirection: "row",
@@ -924,6 +932,30 @@ export function bucketRows(
   return canonicalBucketRows(discovery, bucket);
 }
 
+export type AttentionRow = BucketRow & {
+  bucket: "untrusted" | "probeFailed";
+};
+
+export function attentionRows(discovery: DiscoveryView | null): AttentionRow[] {
+  if (!discovery) return [];
+  const rows: AttentionRow[] = [];
+  const seen = new Set<string>();
+  for (const bucket of ["untrusted", "probeFailed"] as const) {
+    for (const row of canonicalBucketRows(discovery, bucket)) {
+      if (seen.has(row.entry)) continue;
+      seen.add(row.entry);
+      rows.push({ ...row, bucket });
+    }
+  }
+  return rows;
+}
+
+function attentionReason(row: AttentionRow): "untrusted_file" | "discovery_probe_failed" {
+  const reason = row.adaptation?.reason;
+  if (reason === "untrusted_file" || reason === "discovery_probe_failed") return reason;
+  return row.bucket === "untrusted" ? "untrusted_file" : "discovery_probe_failed";
+}
+
 function selectionAdaptation(discovery: DiscoveryView | null, spelling: string): AdaptationView | null {
   if (!discovery) return null;
   const entry = resolveSpelling(discovery, spelling);
@@ -1217,6 +1249,74 @@ function AdaptationEntryRow(props: {
   );
 }
 
+function AttentionEntryRow(props: {
+  row: () => AttentionRow;
+  selected: boolean | (() => boolean);
+  disabled: boolean | (() => boolean);
+  retryDisabled: boolean | (() => boolean);
+  onPress: () => void;
+  onRetry: () => void;
+}) {
+  const readSelected = () => (typeof props.selected === "function" ? props.selected() : props.selected);
+  const readDisabled = () => (typeof props.disabled === "function" ? props.disabled() : props.disabled);
+  const readRetryDisabled = () =>
+    typeof props.retryDisabled === "function" ? props.retryDisabled() : props.retryDisabled;
+  const reason = () => attentionReason(props.row());
+  return (
+    <View style={styles.attentionRow}>
+      <Button
+        testID={`bucket-row-attention-${props.row().entry}`}
+        onPress={props.onPress}
+        disabled={readDisabled()}
+        selected={readSelected()}
+        style={[styles.runtimeRow, readSelected() && styles.runtimeRowSelected]}
+        disabledStyle={styles.disabledStyle}
+      >
+        <View style={styles.field}>
+          <Text style={styles.body}>{props.row().entry}</Text>
+          <If when={props.row().aliases.length > 0 ? props.row().aliases : null}>
+            {(aliases) => (
+              <Text
+                testID={`bucket-aliases-attention-${props.row().entry}`}
+                style={styles.muted}
+              >
+                {t("discovery.aliases", { aliases: aliases().join(", ") })}
+              </Text>
+            )}
+          </If>
+        </View>
+        <AdaptationTag
+          status={() => props.row().adaptation?.status ?? ""}
+          testID={`adaptation-${props.row().spelling}`}
+        />
+      </Button>
+      <Text testID={`attention-cause-${props.row().entry}`} style={styles.body}>
+        {reason() === "untrusted_file"
+          ? t("discovery.needsAttention.cause.untrusted_file")
+          : t("discovery.needsAttention.cause.discovery_probe_failed")}
+      </Text>
+      <Text testID={`attention-remediation-${props.row().entry}`} style={styles.muted}>
+        {reason() === "untrusted_file"
+          ? t("discovery.needsAttention.remediation.untrusted_file")
+          : t("discovery.needsAttention.remediation.discovery_probe_failed")}
+      </Text>
+      <If when={reason() === "discovery_probe_failed"}>
+        {() => (
+          <Button
+            testID={`attention-retry-${props.row().entry}`}
+            onPress={props.onRetry}
+            disabled={readRetryDisabled()}
+            style={styles.button}
+            disabledStyle={styles.disabledStyle}
+          >
+            <Text style={styles.buttonText}>{t("discovery.needsAttention.retry")}</Text>
+          </Button>
+        )}
+      </If>
+    </View>
+  );
+}
+
 function refusalCopy(code: RefusalCode): string {
   switch (code) {
     case "NOT_INSTALLED":
@@ -1287,7 +1387,7 @@ function RefusalCard(props: { title: string | (() => string); refusal: RefusalVi
 }
 
 function Bucket(props: {
-  name: BucketName;
+  name: "runtimes" | "attention";
   count: number | (() => number);
   children?: JSX.Element;
 }) {
@@ -1295,7 +1395,11 @@ function Bucket(props: {
   return (
     <View testID={`bucket-${props.name}`} style={styles.sidebarCard}>
       <View style={styles.row}>
-        <Text style={styles.label}>{props.name}</Text>
+        <Text style={styles.label}>
+          {props.name === "runtimes"
+            ? t("discovery.buckets.runtimes")
+            : t("discovery.buckets.needsAttention")}
+        </Text>
         <View style={styles.spacer} />
         <Text style={styles.muted}>{String(readCount())}</Text>
       </View>
@@ -2160,6 +2264,7 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
     consentProvider: string;
   } | null>(null);
   const capabilitiesOpen = signal(false);
+  const notInstalledOpen = signal(false);
   setLocale(language());
 
   function selectLanguage(next: "en" | "zh-CN") {
@@ -2307,8 +2412,7 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
     return t("discovery.status", {
       verified: canonicalRuntimeRows(current).length,
       notInstalled: canonicalBucketRows(current, "notInstalled").length,
-      untrusted: canonicalBucketRows(current, "untrusted").length,
-      probeFailed: canonicalBucketRows(current, "probeFailed").length,
+      attention: attentionRows(current).length,
     });
   }
 
@@ -2533,65 +2637,75 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
             </If>
           </Bucket>
 
-          <Bucket name="notInstalled" count={() => canonicalBucketRows(store.discovery(), "notInstalled").length}>
-            <Each
-              of={canonicalBucketRows(store.discovery(), "notInstalled")}
-              key={(row, index) => `${row.entry}-${String(index)}`}
+          <View testID="bucket-notInstalled" style={styles.sidebarCard}>
+            <Collapsible
+              open={notInstalledOpen()}
+              content={
+                <View style={styles.bucketRows}>
+                  <Each
+                    of={canonicalBucketRows(store.discovery(), "notInstalled")}
+                    key={(row, index) => `${row.entry}-${String(index)}`}
+                  >
+                    {(row) => (
+                      <AdaptationEntryRow
+                        bucket="notInstalled"
+                        row={row}
+                        selected={() => bucketRowSelected(row().spelling)}
+                        disabled={() => store.sessionOpen() || store.opening() || store.closing()}
+                        onPress={() => store.selectInspection(row().spelling)}
+                      />
+                    )}
+                  </Each>
+                  <If when={canonicalBucketRows(store.discovery(), "notInstalled").length === 0}>
+                    {() => <EmptyBucket />}
+                  </If>
+                </View>
+              }
             >
-              {(row) => (
-                <AdaptationEntryRow
-                  bucket="notInstalled"
-                  row={row}
-                  selected={() => bucketRowSelected(row().spelling)}
-                  disabled={() => store.sessionOpen() || store.opening() || store.closing()}
-                  onPress={() => store.selectInspection(row().spelling)}
-                />
-              )}
-            </Each>
-            <If when={canonicalBucketRows(store.discovery(), "notInstalled").length === 0}>
-              {() => <EmptyBucket />}
-            </If>
-          </Bucket>
+              <Button
+                testID="bucket-notInstalled-toggle"
+                onPress={() => notInstalledOpen.set(!notInstalledOpen())}
+                accessibilityState={{ expanded: notInstalledOpen() }}
+                expanded={notInstalledOpen()}
+                style={styles.row}
+              >
+                <View style={[styles.row, styles.spacer]}>
+                  <Text style={styles.label}>{t("discovery.buckets.notInstalled")}</Text>
+                  <View style={styles.spacer} />
+                  <Text style={styles.muted}>
+                    {String(canonicalBucketRows(store.discovery(), "notInstalled").length)}
+                  </Text>
+                </View>
+              </Button>
+            </Collapsible>
+          </View>
 
-          <Bucket name="untrusted" count={() => canonicalBucketRows(store.discovery(), "untrusted").length}>
-            <Each
-              of={canonicalBucketRows(store.discovery(), "untrusted")}
-              key={(row, index) => `${row.entry}-${String(index)}`}
-            >
-              {(row) => (
-                <AdaptationEntryRow
-                  bucket="untrusted"
-                  row={row}
-                  selected={() => bucketRowSelected(row().spelling)}
-                  disabled={() => store.sessionOpen() || store.opening() || store.closing()}
-                  onPress={() => store.selectInspection(row().spelling)}
-                />
-              )}
-            </Each>
-            <If when={canonicalBucketRows(store.discovery(), "untrusted").length === 0}>
-              {() => <EmptyBucket />}
-            </If>
-          </Bucket>
-
-          <Bucket name="probeFailed" count={() => canonicalBucketRows(store.discovery(), "probeFailed").length}>
-            <Each
-              of={canonicalBucketRows(store.discovery(), "probeFailed")}
-              key={(row, index) => `${row.entry}-${String(index)}`}
-            >
-              {(row) => (
-                <AdaptationEntryRow
-                  bucket="probeFailed"
-                  row={row}
-                  selected={() => bucketRowSelected(row().spelling)}
-                  disabled={() => store.sessionOpen() || store.opening() || store.closing()}
-                  onPress={() => store.selectInspection(row().spelling)}
-                />
-              )}
-            </Each>
-            <If when={canonicalBucketRows(store.discovery(), "probeFailed").length === 0}>
-              {() => <EmptyBucket />}
-            </If>
-          </Bucket>
+          <If when={attentionRows(store.discovery()).length > 0}>
+            {() => (
+              <Bucket name="attention" count={() => attentionRows(store.discovery()).length}>
+                <Each
+                  of={attentionRows(store.discovery())}
+                  key={(row, index) => `${row.entry}-${String(index)}`}
+                >
+                  {(row) => (
+                    <AttentionEntryRow
+                      row={row}
+                      selected={() => bucketRowSelected(row().spelling)}
+                      disabled={() => store.sessionOpen() || store.opening() || store.closing()}
+                      retryDisabled={() =>
+                        store.discovering() ||
+                        store.sessionOpen() ||
+                        store.opening() ||
+                        store.closing()
+                      }
+                      onPress={() => store.selectInspection(row().spelling)}
+                      onRetry={() => void store.discover()}
+                    />
+                  )}
+                </Each>
+              </Bucket>
+            )}
+          </If>
         </Scroll>
       </View>
 

@@ -13,7 +13,19 @@ discovery:
   subtitle: "不透明运行时边界 · 启动时自动发现"
   discovering: "正在发现运行时…"
   waiting: "等待发现"
-  status: "已发现 %{verified} 个已验证 · %{notInstalled} 个未安装 · %{untrusted} 个不受信任 · %{probeFailed} 个探测失败"
+  status: "已发现 %{verified} 个已验证 · %{notInstalled} 个未安装 · %{attention} 个需要处理"
+  buckets:
+    runtimes: "运行时"
+    notInstalled: "未安装"
+    needsAttention: "需要处理"
+  needsAttention:
+    cause:
+      untrusted_file: "文件权限不安全或可执行文件不受信任：运行时文件未通过信任检查。"
+      discovery_probe_failed: "启动握手失败：运行时没有响应，因此其能力尚未确认。"
+    remediation:
+      untrusted_file: "修复该运行时的文件权限，然后按“刷新”。"
+      discovery_probe_failed: "按“重试”重新运行发现。"
+    retry: "重试"
   errorTitle: "发现错误"
   empty: "无"
   fixture: "夹具"

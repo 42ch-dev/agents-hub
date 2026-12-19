@@ -47,12 +47,13 @@ type FakeSession = {
 
 type FakeHubOptions = {
   catalog?: ModelCatalogView;
+  discover?: () => Promise<DiscoveryView>;
   openSession?: () => Promise<FakeSession>;
 };
 
 function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
   const hub = {
-    discover: async () => discovery,
+    discover: options.discover ?? (async () => discovery),
     capabilities: () => READY_CAPABILITIES,
     listModels: async () => options.catalog ?? EMPTY_CATALOG,
     probe: async () => {
@@ -202,6 +203,31 @@ const INSPECTION_DISCOVERY: DiscoveryView = {
   ],
 };
 
+const ATTENTION_RETRY_INITIAL: DiscoveryView = {
+  runtimes: [],
+  notInstalled: [],
+  probeFailed: ["hermes"],
+  untrusted: ["grok"],
+  adaptations: [
+    { entry: "grok", status: "probe_failed", reason: "untrusted_file" },
+    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed" },
+  ],
+  spellings: [
+    { spelling: "grok", entry: "grok" },
+    { spelling: "hermes", entry: "hermes" },
+  ],
+};
+
+const ATTENTION_RETRY_REFRESHED: DiscoveryView = {
+  ...ATTENTION_RETRY_INITIAL,
+  runtimes: [{ handle: "rt_00000000000000000000000000000301", entry: "hermes" }],
+  probeFailed: [],
+  adaptations: [
+    { entry: "grok", status: "probe_failed", reason: "untrusted_file" },
+    { entry: "hermes", status: "ready", reason: "none" },
+  ],
+};
+
 function createScenarioHub(): AgentsHub {
   switch (host.params.scenario) {
     case "catalog-381":
@@ -217,6 +243,15 @@ function createScenarioHub(): AgentsHub {
       return fakeHub(DISCOVERY_DEDUPED);
     case "inspection-matrix":
       return fakeHub(INSPECTION_DISCOVERY);
+    case "attention-retry": {
+      let calls = 0;
+      return fakeHub(ATTENTION_RETRY_INITIAL, {
+        discover: async () => {
+          calls += 1;
+          return calls === 1 ? ATTENTION_RETRY_INITIAL : ATTENTION_RETRY_REFRESHED;
+        },
+      });
+    }
     default:
       return fakeHub(INSPECTION_DISCOVERY);
   }
