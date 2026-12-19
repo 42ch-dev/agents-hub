@@ -366,7 +366,10 @@ impl AgentsHub {
         let transport = self.runtime_transport(runtime.as_str())?;
         let driver = self.driver(&transport)?;
         if options.profile != SessionProfile::Agentic
-            && (options.permission_mode != PermissionMode::DenyAll || options.model.is_some())
+            && (options.permission_mode != PermissionMode::DenyAll
+                || options.model.is_some()
+                || options.resume.is_some()
+                || !options.mcp_servers.is_empty())
         {
             return Err(Refusal::InvalidInput.into());
         }

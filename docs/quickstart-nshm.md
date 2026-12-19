@@ -138,9 +138,13 @@ Call shapes:
   or probe refusals. A `ready` adaptation means a trusted installed runtime plus
   a registered driver for its transport, not that every capability is supported.
 - `hub.probe(runtime)` runs a handshake without a model prompt and may reject with a
-  structured refusal. Its `ProbeView` returns `support` after narrowing with
-  handshake evidence (`unobserved` where a `supported` level was not confirmed)
-  and `negotiated` equal to the supported projection.
+  structured refusal. Its `ProbeView` returns `support` after probe narrowing:
+  handshake-derived drivers map a `supported` level not confirmed to `unobserved`
+  (negotiated false), while ACP narrows only `resume` from `loadSession` to
+  `supported`/`protocol_unsupported` (never `unobserved`) and keeps
+  `mcp_injection` `supported` from the ACP v1 mandatory stdio baseline;
+  `mcpCapabilities` gates only HTTP/SSE transport at session mapping. `negotiated`
+  equals the supported projection.
 - `discovery.adaptations` rows carry `support` from the registered driver, or
   all `unobserved` when no driver is registered for the transport.
 - `hub.openSession(runtime, contract)` accepts `{ profile, permissionMode, cwd,
@@ -206,21 +210,26 @@ const session = await hub.openSession(runtime, {
 - Driver support is shown in
   [supported harnesses](supported-harnesses.md#driver-capability-support-levels).
   `capabilities` bools equal `support` as the conservative projection. ACP resume
-  and MCP are `supported` (gated by the peer's `loadSession` and `mcpCapabilities`
-  advertisement; unadvertised load-session or transport throws `UNSUPPORTED`
-  before any session request, and a peer rejection maps to `CAPABILITY_UNPROVEN`).
-  Codex resume and stdio MCP config are `supported`. Claude resume/MCP is
-  fixture-only here because the `claude` binary is absent on this host. DSH resume
-  is `not_implemented` by the shipped driver (attempt-scoped storage cannot recall
-  a prior session; throws `UNSUPPORTED` before spawn) and DSH MCP is
-  `protocol_unsupported`. `omp-rpc` resume/MCP are `not_implemented` by its sealed
-  PureReasoning driver profile, and `pi-rpc` is `protocol_unsupported` (the `pi`
-  binary is absent on this host); both refuse before spawning. Destination
-  attestation remains `protocol_unsupported` except for `omp-rpc`. Probes for
-  claude, codex and DSH confirm only the handshake stack: claude/codex report
-  resume/MCP as `unobserved` while `capabilitySupport` stays `supported`, and DSH
-  reports its honest `not_implemented`/`protocol_unsupported` levels; `unobserved`
-  means implemented/declared but not exercised by the handshake.
+  and MCP are `supported`: the probe narrows only `resume` from the peer's
+  `loadSession` advertisement (unadvertised/false → `protocol_unsupported`, not
+  `unobserved`) and keeps `mcp_injection` `supported` from the ACP v1 mandatory
+  stdio baseline; `mcpCapabilities` gates only HTTP/SSE transport at session
+  mapping (stdio always allowed; an unadvertised `loadSession` or transport
+  throws `UNSUPPORTED` before any session request; a peer rejection maps to
+  `CAPABILITY_UNPROVEN`). Codex resume and stdio MCP config are `supported`.
+  Claude resume/MCP is fixture-only here because the `claude` binary is absent on
+  this host. DSH resume is `not_implemented` by the shipped driver
+  (attempt-scoped storage cannot recall a prior session; throws `UNSUPPORTED`
+  before spawn) and DSH MCP is `protocol_unsupported`. `omp-rpc` resume/MCP are
+  `not_implemented` by its sealed PureReasoning driver profile, and `pi-rpc` is
+  `protocol_unsupported` (the `pi` binary is absent on this host); both refuse
+  before spawning. Destination attestation remains `protocol_unsupported` except
+  for `omp-rpc`. Probes for claude, codex and DSH confirm only the handshake
+  stack: claude/codex report resume/MCP as `unobserved` while
+  `capabilitySupport` stays `supported`, and DSH reports its honest
+  `not_implemented`/`protocol_unsupported` levels; for those handshake-derived
+  probes `unobserved` means implemented/declared but not exercised by the
+  handshake.
 
 ## Custom ACP agent
 

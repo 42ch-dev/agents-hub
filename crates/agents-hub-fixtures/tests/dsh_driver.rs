@@ -69,7 +69,10 @@ fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
         };
         for text in [format!("{error}"), format!("{error:?}")] {
             for token in forbidden {
-                assert!(!text.contains(token), "error chain leaked {token:?}: {text}");
+                assert!(
+                    !text.contains(token),
+                    "error chain leaked {token:?}: {text}"
+                );
             }
         }
         current = error.source();

@@ -102,9 +102,15 @@ Column meaning and derivation:
   this host (re-probe or version check); it is not a failure: hard probe
   failures and untrusted files stay `probe_failed` adaptation
   (`discovery_probe_failed` or `untrusted_file`) or a probe refusal.
-- A probe narrows a driver's levels with handshake evidence: a `supported`
-  level not observed in the handshake becomes `unobserved` and its negotiated
-  bool becomes `false`; non-`supported` levels are unchanged.
+- Probe narrowing applies to handshake-derived observations: for drivers whose
+  probe observes handshake features (`claude`, `codex`, `dsh`), a `supported` level
+  not observed becomes `unobserved` and its negotiated bool becomes `false`;
+  non-`supported` levels are unchanged. ACP narrows only `resume` from
+  `loadSession` (advertised → `supported`; unadvertised/false →
+  `protocol_unsupported`, never `unobserved`) and keeps `mcp_injection` `supported`
+  from the ACP v1 mandatory stdio baseline; `mcpCapabilities` only gates HTTP/SSE
+  transport selection at session mapping (`session/new`/`session/load`), not probe
+  narrowing.
 - `adaptation` status `ready` means a trusted installed runtime plus a
   registered driver for its transport; it makes no claim about capability
   levels and never implies any capability is `supported`.
@@ -142,14 +148,16 @@ Column meaning and derivation:
   messages. A driver admits `resume` or MCP only when its level is `supported`;
   non-agentic profiles return `INVALID_INPUT`, unsupported drivers return
   `UNSUPPORTED` before any spawn.
-- `acp` `resume`/`mcp_injection` are `supported`: the probe and session gate on
-  the peer's `loadSession` and `mcpCapabilities` advertisement (`session/load` for
-  resume; `mcpServers` in `session/new` and `session/load`, stdio always and
-  http/sse only when advertised). An unadvertised load-session or transport
-  returns `UNSUPPORTED` before any session request; a peer rejection maps to
-  `CAPABILITY_UNPROVEN`. Installed opencode 2.3.2 (http only) and kimi 2.7.2
-  (http and sse) advertise `loadSession` and report `supported` in real loopback
-  probe rows.
+- `acp` `resume`/`mcp_injection` are `supported`. The probe narrows only `resume`
+  from the peer's `loadSession` advertisement: advertised → `supported`,
+  unadvertised/false → `protocol_unsupported` (not `unobserved`). `mcp_injection`
+  stays `supported` from the ACP v1 mandatory stdio baseline; `mcpCapabilities`
+  only gates HTTP/SSE transport selection at session mapping (`mcpServers` in
+  `session/new` and `session/load`; stdio always, http/sse only when advertised).
+  An unadvertised `loadSession` or MCP transport returns `UNSUPPORTED` before any
+  session request; a peer rejection maps to `CAPABILITY_UNPROVEN`. Installed
+  opencode (http only) and kimi (http and sse) advertise `loadSession` and report
+  `supported` in real loopback probe rows.
 - `claude` `resume`/`mcp_injection` are `supported` from fixture argv/JSON
   evidence (`--resume <token>`, `--mcp-config` with stdio/http/sse): the real
   `claude` binary is absent on this host, so claude has no real-binary row and
@@ -175,17 +183,21 @@ Column meaning and derivation:
   observes zero spawns. PiRPC is `protocol_unsupported` across the board
   (`get_state`/`prompt`/`abort` only, `--no-session` pinned); its binary is
   absent on this host.
-- Probe observation: an ACP probe narrows levels from the peer's advertisement
-  (`loadSession`, `mcpCapabilities`). `claude`, `codex` and `dsh` handshakes prove
-  only the streaming/cancel stack (plus codex `permission_policy`), so
-  `claude`/`codex` probe reports keep resume/MCP `unobserved` while
-  `Driver::support()` and `capabilitySupport` keep them `supported`; `dsh` probe
-  reports its honest `not_implemented` resume and `protocol_unsupported` MCP.
+- Probe observation: an ACP probe narrows only `resume` from the peer's
+  `loadSession` advertisement (advertised → `supported`; unadvertised/false →
+  `protocol_unsupported`, never `unobserved`) and keeps `mcp_injection` `supported`
+  from the ACP v1 mandatory stdio baseline; `mcpCapabilities` only gates HTTP/SSE
+  transport at session mapping, not probe narrowing. `claude`, `codex` and `dsh`
+  handshakes prove only the streaming/cancel stack (plus codex
+  `permission_policy`), so `claude`/`codex` probe reports keep resume/MCP
+  `unobserved` while `Driver::support()` and `capabilitySupport` keep them
+  `supported`; `dsh` probe reports its honest `not_implemented` resume and
+  `protocol_unsupported` MCP. For those handshake-derived probes, a `supported`
+  level not observed becomes `unobserved` and its negotiated bool becomes `false`;
   `unobserved` means implemented/declared but not exercised by the handshake, not
-  a failure; re-probe or session evidence confirms it. `omp-rpc` probe refuses
+  a failure, and re-probe or session evidence confirms it. `omp-rpc` probe refuses
   `CONSENT_MISSING` before any report, so its levels are read through `support()`
-  or `capabilitySupport`. A `supported` level not observed in the handshake
-  becomes `unobserved` and its negotiated bool becomes `false`.
+  or `capabilitySupport`.
 
 ## Verification tiers
 

@@ -213,7 +213,10 @@ pub(crate) fn validate_mcp_servers(servers: &[McpServer]) -> Result<(), Refused>
                 "names must be non-empty, at most 64 bytes, and match [a-z0-9][a-z0-9-_]*",
             ));
         }
-        if servers[..index].iter().any(|prior| prior.name == server.name) {
+        if servers[..index]
+            .iter()
+            .any(|prior| prior.name == server.name)
+        {
             return Err(invalid_input(
                 &server.name,
                 "mcp server names must be unique",
@@ -280,7 +283,10 @@ fn validate_mcp_stdio(
             ));
         }
         if arg.contains('\0') {
-            return Err(invalid_input(name, "args entries must not contain NUL bytes"));
+            return Err(invalid_input(
+                name,
+                "args entries must not contain NUL bytes",
+            ));
         }
     }
     if env_keys.len() > MAX_MCP_ENV_KEYS {
@@ -337,10 +343,7 @@ fn validate_mcp_url(name: &str, url: &str) -> Result<(), Refused> {
     if !matches!(scheme, "http" | "https") {
         return Err(invalid_input(name, "url must use http or https"));
     }
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.is_empty() || !authority_has_host(authority) {
         return Err(invalid_input(name, "url must contain a host"));
     }
@@ -360,9 +363,8 @@ fn authority_has_host(authority: &str) -> bool {
         };
         return !host.is_empty() && (suffix.is_empty() || suffix.starts_with(':'));
     }
-    authority
+    !authority
         .split_once(':')
         .map_or(authority, |(host, _)| host)
-        .len()
-        > 0
+        .is_empty()
 }

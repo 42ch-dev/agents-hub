@@ -152,10 +152,15 @@ Notes:
   `Adaptation` literal's `support` from the registered driver's levels, or
   `CapabilitySupportSet::all(CapabilitySupport::Unobserved)` when no driver is
   registered.
-- `ProbeReport.support` and `Adaptation.support` carry the same levels. A probe
-  narrows them with handshake evidence: a `Supported` level not observed becomes
-  `Unobserved` and its negotiated bool becomes `false`; non-`Supported` levels
-  are unchanged. `Unobserved` means declared by the driver but not confirmed on
+- `ProbeReport.support` and `Adaptation.support` carry the same levels. Probe
+  narrowing applies to handshake-derived observations: a driver whose probe
+  observes handshake features marks a `Supported` level not observed as
+  `Unobserved` and its negotiated bool `false`, leaving non-`Supported` levels
+  unchanged. ACP narrows only `resume` from `loadSession` to
+  `Supported`/`ProtocolUnsupported` (unadvertised/false is `ProtocolUnsupported`,
+  not `Unobserved`) and keeps `mcp_injection` `Supported` from the ACP v1
+  mandatory stdio baseline; `mcpCapabilities` only gates HTTP/SSE transport at
+  session mapping. `Unobserved` means declared by the driver but not confirmed on
   this host and is not a failure (hard probe failures stay `ProbeFailed`/refused);
   `AdaptationStatus::Ready` means a trusted installed runtime plus a registered
   driver for its transport, never that all capabilities are supported.
@@ -242,21 +247,25 @@ let options = SessionOptions::new(cwd)
 - Support levels and wire limits are listed in
   [supported harnesses](supported-harnesses.md#driver-capability-support-levels).
   `declared()` bools equal `support().to_capabilities()`. ACP resume and MCP are
-  `supported` and gated by the peer's `loadSession` and `mcpCapabilities`
-  advertisement (unadvertised load-session or transport returns `UNSUPPORTED`
-  before any session request; a peer rejection maps to `CAPABILITY_UNPROVEN`).
-  Codex resume and stdio MCP config are `supported`. Claude resume/MCP is
-  fixture-only here because the `claude` binary is absent on this host. DSH resume
-  is `not_implemented` by the shipped driver (attempt-scoped storage cannot recall
-  a prior session; refused `UNSUPPORTED` before spawn); DSH MCP is
+  `supported`: the probe narrows only `resume` from the peer's `loadSession`
+  advertisement (unadvertised/false → `protocol_unsupported`, not `unobserved`)
+  and keeps `mcp_injection` `supported` from the ACP v1 mandatory stdio baseline;
+  `mcpCapabilities` gates only HTTP/SSE transport at session mapping (stdio always
+  allowed; an unadvertised `loadSession` or transport returns `UNSUPPORTED` before
+  any session request; a peer rejection maps to `CAPABILITY_UNPROVEN`). Codex
+  resume and stdio MCP config are `supported`. Claude resume/MCP is fixture-only
+  here because the `claude` binary is absent on this host. DSH resume is
+  `not_implemented` by the shipped driver (attempt-scoped storage cannot recall a
+  prior session; refused `UNSUPPORTED` before spawn); DSH MCP is
   `protocol_unsupported`. `omp-rpc` resume/MCP are `not_implemented` by its sealed
   PureReasoning driver profile, and `pi-rpc` is `protocol_unsupported`; both refuse
   before spawning (the `pi` binary is absent on this host). Destination attestation
   remains `protocol_unsupported` except for `omp-rpc`. Probes for claude, codex and
   DSH confirm only the handshake stack: claude/codex report resume/MCP as
-  `unobserved` while declared support stays `supported`, and DSH reports its
-  honest `not_implemented`/`protocol_unsupported` levels; `unobserved` means
-  implemented/declared but not exercised by the handshake.
+  `unobserved` while declared support stays `supported`, and DSH reports its honest
+  `not_implemented`/`protocol_unsupported` levels; for those handshake-derived
+  probes `unobserved` means implemented/declared but not exercised by the
+  handshake.
 
 ## Custom ACP agent
 

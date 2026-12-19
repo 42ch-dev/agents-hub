@@ -1396,6 +1396,34 @@ async fn non_agentic_profile_refuses_resume_and_mcp_as_invalid_input() {
 }
 
 #[tokio::test]
+async fn pure_reasoning_resume_and_mcp_are_invalid_before_capability_gates() {
+    let unsealed = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
+    for (label, options) in [
+        (
+            "resume",
+            SessionOptions::new(unsealed.hub.cwd())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_resume(Some("resume-token".to_owned())),
+        ),
+        (
+            "mcp",
+            SessionOptions::new(unsealed.hub.cwd())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_mcp_servers(vec![mcp_stdio("fixture-mcp")]),
+        ),
+    ] {
+        let error = unsealed
+            .hub
+            .open_session(&unsealed.handle, options)
+            .await
+            .err()
+            .expect("non-agentic resume or MCP must be refused");
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
+    }
+    assert_eq!(unsealed.opened.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn unsupported_driver_refuses_resume_and_mcp_before_spawn() {
     let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
     for (label, options) in [
@@ -1437,11 +1465,7 @@ async fn supported_driver_accepts_resume_and_mcp_and_forwards_options() {
         ..Capabilities::default()
     };
     let fixture = matrix_fixture(DriverId::Codex, declared, false, false, false);
-    let servers = vec![
-        mcp_stdio("stdio"),
-        mcp_http("http"),
-        mcp_sse("sse"),
-    ];
+    let servers = vec![mcp_stdio("stdio"), mcp_http("http"), mcp_sse("sse")];
     let session = fixture
         .hub
         .open_session(
@@ -1453,11 +1477,13 @@ async fn supported_driver_accepts_resume_and_mcp_and_forwards_options() {
         .await
         .expect("supported resume and MCP open");
     assert_eq!(fixture.opened.load(Ordering::SeqCst), 1);
-    let last = fixture.last.lock().expect("options lock");
-    let opened = last.as_ref().expect("opened options");
-    assert_eq!(opened.resume.as_deref(), Some("resume-token"));
-    assert_eq!(opened.mcp_servers, servers);
-    drop(last);
+    let (resume, mcp_servers) = {
+        let last = fixture.last.lock().expect("options lock");
+        let opened = last.as_ref().expect("opened options");
+        (opened.resume.clone(), opened.mcp_servers.clone())
+    };
+    assert_eq!(resume.as_deref(), Some("resume-token"));
+    assert_eq!(mcp_servers, servers);
     session.close().await.expect("close");
 }
 

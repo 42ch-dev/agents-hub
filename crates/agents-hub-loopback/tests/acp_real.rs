@@ -755,10 +755,7 @@ async fn initialize_advertisement(
     let (tree, stdio) = spawned.into_parts();
     let initialize = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n";
     let response: Result<Value, String> = async {
-        let TreeStdio {
-            mut stdin,
-            stdout,
-        } = stdio;
+        let TreeStdio { mut stdin, stdout } = stdio;
         stdin
             .write_all(initialize.as_bytes())
             .await
@@ -838,21 +835,18 @@ async fn run_advertise_child(peer: &str) {
         "ACP peer {peer} mcpCapabilities.sse: {capabilities}"
     );
 
-    let wrapper = sandbox_wrapper(&home, &format!("{peer}-probe"), &program)
-        .expect("private probe wrapper");
+    let wrapper =
+        sandbox_wrapper(&home, &format!("{peer}-probe"), &program).expect("private probe wrapper");
     let (registry, handle) = runtime(&wrapper, &args).unwrap_or_else(|detail| panic!("{detail}"));
-    let report = timeout(
-        OPEN_BUDGET,
-        AcpDriver::new().probe(&handle, &registry),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("ACP advertise probe timed out for {peer}"))
-    .unwrap_or_else(|error| {
-        panic!(
-            "ACP advertise probe refused for {peer}: {:?} {}",
-            error.code, error.message
-        )
-    });
+    let report = timeout(OPEN_BUDGET, AcpDriver::new().probe(&handle, &registry))
+        .await
+        .unwrap_or_else(|_| panic!("ACP advertise probe timed out for {peer}"))
+        .unwrap_or_else(|error| {
+            panic!(
+                "ACP advertise probe refused for {peer}: {:?} {}",
+                error.code, error.message
+            )
+        });
     assert_eq!(
         report.support.resume,
         CapabilitySupport::Supported,
@@ -868,7 +862,11 @@ async fn run_advertise_child(peer: &str) {
         CapabilitySupport::Supported,
         "{peer}"
     );
-    assert_eq!(report.support.cancel, CapabilitySupport::Supported, "{peer}");
+    assert_eq!(
+        report.support.cancel,
+        CapabilitySupport::Supported,
+        "{peer}"
+    );
     assert_eq!(
         report.support.permission_policy,
         CapabilitySupport::Supported,
@@ -944,8 +942,7 @@ async fn run_advertise_parent(peer: &str) {
     assert_eq!(result["peer"], peer);
     assert_eq!(result["mode"], "advertise");
     assert_eq!(
-        result["status"],
-        "pass",
+        result["status"], "pass",
         "installed ACP peer {peer} advertisement check failed: {result}"
     );
     assert_eq!(result["loadSession"], true, "{result}");

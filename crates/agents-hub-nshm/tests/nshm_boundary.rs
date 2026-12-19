@@ -396,9 +396,11 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
             "missing MCP declaration {field}:\n{declarations}"
         );
     }
-    assert!(declarations.contains("export type McpTransportView = \"stdio\" | \"http\" | \"sse\";"));
-    let contract: agents_hub_nshm::ContractView = nsh_core::element::from_json(
-        &serde_json::json!({
+    assert!(
+        declarations.contains("export type McpTransportView = \"stdio\" | \"http\" | \"sse\";")
+    );
+    let contract: agents_hub_nshm::ContractView =
+        nsh_core::element::from_json(&serde_json::json!({
             "profile": "agentic",
             "resume": "resume-token",
             "mcpServers": [
@@ -412,26 +414,19 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
                 {"name": "http", "transport": "http", "url": "https://fixture.invalid/mcp"},
                 {"name": "sse", "transport": "sse", "url": "https://fixture.invalid/sse"}
             ]
-        }),
-    )
-    .expect("contract with resume and mcp servers");
+        }))
+        .expect("contract with resume and mcp servers");
     assert_eq!(contract.resume.as_deref(), Some("resume-token"));
     let views = contract.mcp_servers.expect("mcp servers");
     assert_eq!(views.len(), 3);
     assert_eq!(views[0].name, "stdio");
-    assert_eq!(
-        views[0].transport,
-        agents_hub_nshm::McpTransportView::Stdio
-    );
+    assert_eq!(views[0].transport, agents_hub_nshm::McpTransportView::Stdio);
     assert_eq!(views[0].program.as_deref(), Some("fixture-mcp"));
     assert_eq!(views[0].args, Some(vec!["--stdio".to_owned()]));
     assert_eq!(views[0].env_keys, Some(vec!["CUSTOM_MODE".to_owned()]));
     assert_eq!(views[0].url, None);
     assert_eq!(views[1].transport, agents_hub_nshm::McpTransportView::Http);
-    assert_eq!(
-        views[1].url.as_deref(),
-        Some("https://fixture.invalid/mcp")
-    );
+    assert_eq!(views[1].url.as_deref(), Some("https://fixture.invalid/mcp"));
     assert_eq!(views[2].transport, agents_hub_nshm::McpTransportView::Sse);
     let converted: Vec<agents_hub::McpServer> = views.into_iter().map(Into::into).collect();
     assert_eq!(
@@ -457,25 +452,21 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
             url: "https://fixture.invalid/sse".into(),
         }
     );
-    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
-        &serde_json::json!({
-            "profile": "agentic",
-            "mcpServers": [{"name": "bad", "transport": "websocket"}]
-        }),
-    )
+    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(&serde_json::json!({
+        "profile": "agentic",
+        "mcpServers": [{"name": "bad", "transport": "websocket"}]
+    }))
     .expect_err("unknown transport must fail");
     assert!(error.0.contains("transport"), "unexpected: {}", error.0);
-    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
-        &serde_json::json!({
-            "profile": "agentic",
-            "mcpServers": [{
-                "name": "bad",
-                "transport": "http",
-                "url": "https://fixture.invalid/mcp",
-                "envValues": ["x"]
-            }]
-        }),
-    )
+    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(&serde_json::json!({
+        "profile": "agentic",
+        "mcpServers": [{
+            "name": "bad",
+            "transport": "http",
+            "url": "https://fixture.invalid/mcp",
+            "envValues": ["x"]
+        }]
+    }))
     .expect_err("unknown field must fail");
     assert!(
         error.0.contains("envValues") || error.0.contains("unknown"),
@@ -487,9 +478,7 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
 #[cfg(feature = "fixture")]
 #[tokio::test]
 async fn open_session_rejects_invalid_and_unsupported_resume_and_mcp() {
-    use agents_hub_nshm::{
-        AgentsHub, ContractView, McpServerView, McpTransportView, OpenOptions,
-    };
+    use agents_hub_nshm::{AgentsHub, ContractView, McpServerView, McpTransportView, OpenOptions};
     use nsh_core::prelude::Instance;
 
     let root = tempfile::tempdir().expect("temporary directory");

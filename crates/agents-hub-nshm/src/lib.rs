@@ -74,9 +74,9 @@ pub use session::RpcWriteView;
 pub use session::Session;
 pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
-    ClientInfoView, ContractView, DestinationView, DiscoveryView, McpServerView,
-    McpTransportView, ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode,
-    ProbeView, ProviderView, ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView,
+    ClientInfoView, ContractView, DestinationView, DiscoveryView, McpServerView, McpTransportView,
+    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
+    ProviderView, ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView,
     SpellingView, StopView, TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime,
     refusal_to_js_error,
 };
