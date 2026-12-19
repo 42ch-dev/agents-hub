@@ -14,9 +14,9 @@ use crate::supervise::{
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
     DriverId, FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection,
-    OneShotTask, PermissionMode, ProbeReport, ProviderInfo, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, Usage, readonly_reason,
+    OneShotTask, PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
@@ -53,8 +53,6 @@ fn support_levels() -> CapabilitySupportSet {
     CapabilitySupportSet {
         streaming: CapabilitySupport::Supported,
         cancel: CapabilitySupport::Supported,
-        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
-        destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::Supported,
         // Proven on installed codex-cli 0.177.4 with the loopback falsifier.
         mcp_injection: CapabilitySupport::Supported,
@@ -179,8 +177,6 @@ impl Driver for CodexDriver {
         Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: false,
-            destination_attestation: false,
             permission_policy: true,
             mcp_injection: true,
             resume: true,
@@ -189,6 +185,14 @@ impl Driver for CodexDriver {
 
     fn support(&self) -> CapabilitySupportSet {
         support_levels()
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::Agentic, SessionProfile::OneShot]
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
 
     fn supports_one_shot(&self) -> bool {
@@ -249,6 +253,8 @@ impl Driver for CodexDriver {
                     driver: self.id(),
                     negotiated: support.to_capabilities(),
                     support,
+                    supported_profiles: self.supported_profiles(),
+                    pure_reasoning_support: self.pure_reasoning_support(),
                     handshake: started.elapsed(),
                 })
             }
@@ -659,6 +665,14 @@ impl Driver for CodexCatalogDriver {
 
     fn support(&self) -> CapabilitySupportSet {
         CodexDriver.support()
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        CodexDriver.supported_profiles()
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        CodexDriver.pure_reasoning_support()
     }
 
     fn supports_one_shot(&self) -> bool {

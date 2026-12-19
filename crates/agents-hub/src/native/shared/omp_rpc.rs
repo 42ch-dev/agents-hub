@@ -24,8 +24,9 @@ use crate::supervise::{
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
     Driver, DriverId, FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -542,8 +543,6 @@ fn declared_capabilities() -> Capabilities {
     Capabilities {
         streaming: true,
         cancel: true,
-        zero_tool_seal: true,
-        destination_attestation: true,
         permission_policy: false,
         mcp_injection: false,
         resume: false,
@@ -554,12 +553,14 @@ fn support_levels() -> CapabilitySupportSet {
     CapabilitySupportSet {
         streaming: CapabilitySupport::Supported,
         cancel: CapabilitySupport::Supported,
-        zero_tool_seal: CapabilitySupport::Supported,
-        destination_attestation: CapabilitySupport::Supported,
         permission_policy: CapabilitySupport::NotImplemented,
         mcp_injection: CapabilitySupport::NotImplemented,
         resume: CapabilitySupport::NotImplemented,
     }
+}
+
+fn pure_reasoning_support() -> PureReasoningSupport {
+    PureReasoningSupport::all(CapabilitySupport::Supported)
 }
 
 #[async_trait]
@@ -581,6 +582,14 @@ impl Driver for OmpRpcDriver {
 
     fn support(&self) -> CapabilitySupportSet {
         support_levels()
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::PureReasoning]
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        pure_reasoning_support()
     }
 
     async fn probe(
@@ -672,6 +681,14 @@ impl Driver for OmpRpcCatalogDriver {
 
     fn support(&self) -> CapabilitySupportSet {
         self.base().support()
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        self.base().supported_profiles()
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        self.base().pure_reasoning_support()
     }
 
     async fn probe(
@@ -1829,6 +1846,10 @@ impl Session for OmpRpcSession {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        pure_reasoning_support()
     }
 
     async fn attest(&self) -> Result<Attestation, Refused> {

@@ -66,8 +66,6 @@ fn narrow_never_raises_a_declared_capability() {
     let declared = Capabilities {
         streaming: true,
         cancel: false,
-        zero_tool_seal: true,
-        destination_attestation: false,
         permission_policy: true,
         mcp_injection: false,
         resume: true,
@@ -75,8 +73,6 @@ fn narrow_never_raises_a_declared_capability() {
     let observed = Capabilities {
         streaming: false,
         cancel: true,
-        zero_tool_seal: true,
-        destination_attestation: true,
         permission_policy: false,
         mcp_injection: true,
         resume: true,
@@ -87,8 +83,6 @@ fn narrow_never_raises_a_declared_capability() {
         Capabilities {
             streaming: false,
             cancel: false,
-            zero_tool_seal: true,
-            destination_attestation: false,
             permission_policy: false,
             mcp_injection: false,
             resume: true,
@@ -103,8 +97,6 @@ fn narrow_never_raises_a_declared_capability() {
         [
             value.streaming,
             value.cancel,
-            value.zero_tool_seal,
-            value.destination_attestation,
             value.permission_policy,
             value.mcp_injection,
             value.resume,
@@ -118,8 +110,6 @@ fn narrow_never_raises_a_declared_capability() {
         [
             "streaming",
             "cancel",
-            "zero_tool_seal",
-            "destination_attestation",
             "permission_policy",
             "mcp_injection",
             "resume",
@@ -132,8 +122,6 @@ fn capabilities_cover_every_required_field_independently() {
     let all = Capabilities {
         streaming: true,
         cancel: true,
-        zero_tool_seal: true,
-        destination_attestation: true,
         permission_policy: true,
         mcp_injection: true,
         resume: true,
@@ -145,14 +133,6 @@ fn capabilities_cover_every_required_field_independently() {
         },
         Capabilities {
             cancel: true,
-            ..Capabilities::default()
-        },
-        Capabilities {
-            zero_tool_seal: true,
-            ..Capabilities::default()
-        },
-        Capabilities {
-            destination_attestation: true,
             ..Capabilities::default()
         },
         Capabilities {
@@ -179,11 +159,9 @@ fn capabilities_cover_every_required_field_independently() {
             match index {
                 0 => available.streaming = false,
                 1 => available.cancel = false,
-                2 => available.zero_tool_seal = false,
-                3 => available.destination_attestation = false,
-                4 => available.permission_policy = false,
-                5 => available.mcp_injection = false,
-                6 => available.resume = false,
+                2 => available.permission_policy = false,
+                3 => available.mcp_injection = false,
+                4 => available.resume = false,
                 _ => unreachable!(),
             }
             assert_eq!(
@@ -515,8 +493,6 @@ fn pure_reasoning_validates_consent_and_single_object_prompt() {
         PureReasoning::required_capabilities(),
         Capabilities {
             streaming: true,
-            zero_tool_seal: true,
-            destination_attestation: true,
             ..Capabilities::default()
         }
     );
@@ -852,6 +828,14 @@ fn one_shot_and_wire_contracts_keep_their_shapes() {
 
 #[test]
 fn session_profile_parses_and_converts() {
+    assert_eq!(
+        SessionProfile::ALL,
+        [
+            SessionProfile::Agentic,
+            SessionProfile::PureReasoning,
+            SessionProfile::OneShot,
+        ]
+    );
     for (profile, literal) in [
         (SessionProfile::Agentic, "agentic"),
         (SessionProfile::PureReasoning, "pure_reasoning"),
