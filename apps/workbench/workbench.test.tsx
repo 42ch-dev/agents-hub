@@ -253,7 +253,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
     expect(app.shows(`id:legend-hint-${status}`)).toBe(true);
     expect(Math.abs(app.layout(`id:legend-tag-${status}`)!.y - legendTop) <= 1).toBe(true);
   }
-  expect(texts).toContain("Fully adapted: every declared capability is available.");
+  expect(texts).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
   expect(app.accessibility("id:selected-adaptation")?.name).toBe("Ready");
   for (const copy of [
     "Not installed on this host.",
@@ -265,7 +265,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   }
 
   const readyTip = await tooltipTexts(app, "id:legend-tooltip-ready");
-  expect(readyTip).toContain("Fully adapted: every declared capability is available.");
+  expect(readyTip).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
   const unadaptedTip = await tooltipTexts(app, "id:legend-tooltip-unadapted");
   expect(unadaptedTip).toContain("not_installed: Not installed on this host.");
   expect(unadaptedTip).toContain("driver_not_registered: No headless driver is registered for this runtime in this build.");
@@ -297,7 +297,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   await app.waitFor("id:cap-permissionPolicy");
   expect(app.shows("id:selected-adaptation")).toBe(true);
   expect(app.accessibility("id:selected-adaptation")?.name).toBe("Ready");
-  expect(app.texts()).toContain("Fully adapted: every declared capability is available.");
+  expect(app.texts()).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
   expect(app.shows("id:loopback-helper-defaults")).toBe(true);
   expect(app.texts().some((text) => text.includes("Loopback helper defaults: http://127.0.0.1:43117/v1 · model synthetic-model · start with: bun scripts/loopback-server.ts"))).toBe(true);
   expect(app.enabled("id:policy-allowAll")).toBe(true);
@@ -363,7 +363,31 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
     expect(app.accessibility("id:inspector-status")?.name).toBe(
       "Ready to chat · 4 of 7 capabilities",
     );
+    expect(app.accessibility("id:cap-reason-agentic")?.name).toBe(
+      "Not possible with this runtime's protocol",
+    );
   }
+});
+
+test("omp agentic is protocol-unsupported in Inspector and ProbeResult", async () => {
+  const app = await launchHarness("omp-probe");
+  await app.waitFor("id:cap-reason-agentic", { timeout: 30_000 });
+  expect(app.texts()).toContain("Ready to chat · 4 of 7 capabilities");
+  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
+  expect(app.accessibility("id:cap-reason-pureReasoning")?.name).toBe("✓");
+  expect(app.accessibility("id:cap-reason-agentic")?.name).toBe(
+    "Not possible with this runtime's protocol",
+  );
+  expect(app.viewStyle("id:cap-reason-agentic")?.backgroundColor).toBe("#f2f2f7ff");
+
+  await app.press("id:probe-button");
+  await app.waitFor("id:probe-result", { timeout: 15_000 });
+  expect(app.accessibility("id:probe-cap-reason-streaming")?.name).toBe("✓");
+  expect(app.accessibility("id:probe-cap-reason-pureReasoning")?.name).toBe("✓");
+  expect(app.accessibility("id:probe-cap-reason-agentic")?.name).toBe(
+    "Not possible with this runtime's protocol",
+  );
+  expect(app.viewStyle("id:probe-cap-reason-agentic")?.backgroundColor).toBe("#f2f2f7ff");
 });
 
 test("fixture-scripted permission modes decide allowAll and denyAll with full reclaim proof", async () => {
@@ -470,7 +494,7 @@ test("adaptation controls and agentic task stay separated from permissionPolicy"
   expect(adaptationControls("partial")).toEqual({ probe: false, session: false });
   expect(adaptationControls(null).session).toBe(false);
 
-  expect(adaptationCopy("ready", "none")).toBe("Fully adapted: every declared capability is available.");
+  expect(adaptationCopy("ready", "none")).toBe("Driver registered and runtime discovered; per-capability support is shown in the task list.");
   expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
   expect(adaptationCopy("unadapted", "driver_not_registered")).toBe(
     "No headless driver is registered for this runtime in this build.",
@@ -483,7 +507,7 @@ test("adaptation controls and agentic task stay separated from permissionPolicy"
 
 test("adaptation legend groups keep every reason copy intact", () => {
   const expected = [
-    { status: "ready", reason: "none", copy: "Fully adapted: every declared capability is available." },
+    { status: "ready", reason: "none", copy: "Driver registered and runtime discovered; per-capability support is shown in the task list." },
     { status: "unadapted", reason: "not_installed", copy: "Not installed on this host." },
     {
       status: "unadapted",
@@ -824,12 +848,16 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
   await settle();
   expect(store.selectedRuntime()?.entry).toBe("omp");
   expect(store.capabilitySupport()).toEqual(UNMANAGED_SUPPORT);
-  const tasks = capabilityTasks(store.capabilities()!, store.capabilitySupport());
-  expect(tasks.find((task) => task.key === "agentic")?.category).toBe("supported");
+  const tasks = capabilityTasks(
+    store.capabilities()!,
+    store.capabilitySupport(),
+    store.selected()?.entry ?? null,
+  );
+  expect(tasks.find((task) => task.key === "agentic")?.category).toBe("protocol-unsupported");
   expect(tasks.find((task) => task.key === "permissionPolicy")?.category).toBe("not-implemented");
   expect(adaptationFor(store.discovery(), "omp")?.status).toBe("ready");
   expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
-  expect(adaptationCopy("ready", "none")).toBe("Fully adapted: every declared capability is available.");
+  expect(adaptationCopy("ready", "none")).toBe("Driver registered and runtime discovered; per-capability support is shown in the task list.");
   expect(store.policyChoice()).toBe("none");
   store.policyChoice.set("allowAll");
   store.selectRuntime(OMP_RUNTIME, "real");
@@ -2020,7 +2048,7 @@ test("support DTO maps reason categories and derived tasks take the strongest bl
     mcpInjection: "protocol_unsupported",
     resume: "not_implemented",
   };
-  const tasks = capabilityTasks(READY_CAPABILITIES, mixedSupport, "omp");
+  const tasks = capabilityTasks(READY_CAPABILITIES, mixedSupport, "codex");
   const byKey = (rows: UserTaskRow[], key: string) => rows.find((row) => row.key === key);
   expect(byKey(tasks, "streaming")).toMatchObject({ status: "supported", category: "supported" });
   expect(byKey(tasks, "cancel")).toMatchObject({ status: "blocked", category: "unobserved" });
@@ -2050,8 +2078,13 @@ test("support DTO maps reason categories and derived tasks take the strongest bl
   const notInstalled = capabilityTasks(null, mixedSupport, "kimi", "not-installed");
   expect(notInstalled.every((row) => row.category === "not-installed")).toBe(true);
 
+  const codexSupported = capabilityTasks(READY_CAPABILITIES, OMP_SUPPORT, "codex");
+  expect(byKey(codexSupported, "agentic")?.category).toBe("supported");
   const ompSupported = capabilityTasks(READY_CAPABILITIES, OMP_SUPPORT, "omp");
-  expect(byKey(ompSupported, "agentic")?.category).toBe("supported");
+  expect(byKey(ompSupported, "agentic")).toMatchObject({
+    status: "blocked",
+    category: "protocol-unsupported",
+  });
   expect(byKey(ompSupported, "pureReasoning")?.category).toBe("supported");
   const ompProtocol = capabilityTasks(READY_CAPABILITIES, {
     ...OMP_SUPPORT,
@@ -2732,7 +2765,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     await app.waitFor("id:catalog-source", { timeout: 15_000 });
     expect(app.texts()).toContain("agents-hub workbench");
     expect(app.texts()).toContain("Read-only: fixture_managed_destination");
-    expect(app.texts()).toContain("Fully adapted: every declared capability is available.");
+    expect(app.texts()).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
     expect(app.texts()).toContain("Ready to chat · 5 of 7 capabilities");
     expect(app.texts()).toContain("Chat with streaming replies");
     expect(app.texts()).toContain("Not implemented yet (planned)");
@@ -2750,7 +2783,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     expect(zhTexts).toContain("运行时检查器");
     expect(zhTexts).toContain("能力说明表");
     expect(zhTexts).toContain("只读：夹具管理目的地");
-    expect(zhTexts).toContain("已完全适配：所有声明的能力均可用。");
+    expect(zhTexts).toContain("已注册驱动并发现运行时；各项能力支持情况见任务列表。");
     expect(zhTexts).toContain("可以开始聊天 · 7 项能力中 5 项可用");
     expect(zhTexts).toContain("流式回复聊天");
     expect(zhTexts).toContain("尚未实现（计划中）");
@@ -2819,7 +2852,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     expect(enTexts).toContain(
       "Destination: provider fixture · model fixture-model · API fixture · Base URL https://fixture.invalid",
     );
-    expect(enTexts).toContain("Fully adapted: every declared capability is available.");
+    expect(enTexts).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
     expect(enTexts).toContain("The runtime prelude state is missing.");
     expect(enTexts).toContain("PRELUDE_STATE_MISSING");
     expect(app.shows("id:discovery-panel")).toBe(true);

@@ -373,6 +373,18 @@ function createScenarioHub(): AgentsHub {
     }
     case "capture":
       return captureHub();
+    case "omp-probe":
+      return fakeHub(readyDiscovery(OMP_RUNTIME), {
+        capabilities: { ...READY_CAPABILITIES, permissionPolicy: false },
+        support: OMP_CAPTURE_SUPPORT,
+        probe: async () => ({
+          runtime: OMP_RUNTIME,
+          driver: "omp-rpc",
+          negotiated: { ...READY_CAPABILITIES, permissionPolicy: false },
+          support: OMP_CAPTURE_SUPPORT,
+          handshakeMs: 7.5,
+        }),
+      });
     case "support-mixed":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
         capabilities: MIXED_CAPABILITIES,

@@ -39,7 +39,7 @@ legend:
     probe_failed: "Probe failed"
 adaptation:
   reason:
-    none: "Fully adapted: every declared capability is available."
+    none: "Driver registered and runtime discovered; per-capability support is shown in the task list."
     not_installed: "Not installed on this host."
     driver_not_registered: "No headless driver is registered for this runtime in this build."
     untrusted_file: "The runtime file failed trust checks."

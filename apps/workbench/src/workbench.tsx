@@ -1139,10 +1139,13 @@ export function capabilityTasks(
   overrideCategory: ReasonCategory | null = null,
 ): UserTaskRow[] {
   void capabilities;
-  void entry;
   return TASK_DEFINITIONS.map((definition) => {
+    // omp-rpc admits PureReasoning sessions only; agentic is not eligible for omp.
+    const admissionBlocked =
+      definition.key === "agentic" && entry === "omp" ? "protocol-unsupported" : null;
     const category =
       overrideCategory ??
+      admissionBlocked ??
       strongestCategory(
         definition.components.map((component) =>
           taskReasonCategory(support ? support[component] : null),

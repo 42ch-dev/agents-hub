@@ -39,7 +39,7 @@ legend:
     probe_failed: "探测失败"
 adaptation:
   reason:
-    none: "已完全适配：所有声明的能力均可用。"
+    none: "已注册驱动并发现运行时；各项能力支持情况见任务列表。"
     not_installed: "此主机未安装该运行时。"
     driver_not_registered: "此构建未为该运行时注册无头驱动。"
     untrusted_file: "运行时文件未通过信任检查。"
