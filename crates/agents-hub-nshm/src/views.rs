@@ -6,11 +6,54 @@ use agents_hub::supervise::{
 };
 use agents_hub::{
     AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, CatalogSource, ClientInfo,
-    McpServer, McpTransport, ModelCatalog, ModelInfo, ProviderInfo, Refusal, StopReason,
-    TurnOutcome,
+    McpServer, McpTransport, ModelCatalog, ModelInfo, ProviderInfo, PureReasoningSupport, Refusal,
+    SessionProfile, StopReason, TurnOutcome,
 };
 use nsh_core::element::{JsError, JsObject, PropEnum};
 use serde_json::Value;
+
+/// Exact session profile selector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum SessionProfileView {
+    /// A resident multi-turn agent session.
+    #[prop(rename = "agentic")]
+    Agentic,
+    /// A sealed zero-tool, zero-context reasoning turn.
+    #[prop(rename = "pure_reasoning")]
+    PureReasoning,
+    /// A bounded stateless structured-execution task.
+    #[prop(rename = "one_shot")]
+    OneShot,
+}
+
+impl From<SessionProfile> for SessionProfileView {
+    fn from(profile: SessionProfile) -> Self {
+        match profile {
+            SessionProfile::Agentic => Self::Agentic,
+            SessionProfile::PureReasoning => Self::PureReasoning,
+            SessionProfile::OneShot => Self::OneShot,
+        }
+    }
+}
+
+/// PureReasoning-scoped support levels for seal and destination attestation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct PureReasoningSupportView {
+    /// The session reports an empty tool surface before the prompt.
+    pub zero_tool_seal: CapabilitySupport,
+    /// The session reports provider, model, API and base URL.
+    pub destination_attestation: CapabilitySupport,
+}
+
+impl From<PureReasoningSupport> for PureReasoningSupportView {
+    fn from(support: PureReasoningSupport) -> Self {
+        Self {
+            zero_tool_seal: capability_support(support.zero_tool_seal),
+            destination_attestation: capability_support(support.destination_attestation),
+        }
+    }
+}
 
 /// Adaptation facts for one manifest entry; no host details.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
@@ -24,6 +67,10 @@ pub struct AdaptationView {
     pub reason: String,
     /// Per-capability support levels for the transport driver.
     pub support: CapabilitySupportView,
+    /// Session profiles the transport driver declares.
+    pub supported_profiles: Vec<SessionProfileView>,
+    /// PureReasoning-scoped seal and attestation support levels.
+    pub pure_reasoning_support: PureReasoningSupportView,
 }
 
 impl From<Adaptation> for AdaptationView {
@@ -33,6 +80,12 @@ impl From<Adaptation> for AdaptationView {
             status: adaptation.status.as_str().to_owned(),
             reason: adaptation.reason.as_str().to_owned(),
             support: adaptation.support.into(),
+            supported_profiles: adaptation
+                .supported_profiles
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            pure_reasoning_support: adaptation.pure_reasoning_support.into(),
         }
     }
 }
@@ -132,6 +185,10 @@ pub struct ProbeView {
     pub negotiated: CapabilityView,
     /// Capability support levels after handshake narrowing.
     pub support: CapabilitySupportView,
+    /// Session profiles the driver declares.
+    pub supported_profiles: Vec<SessionProfileView>,
+    /// PureReasoning-scoped seal and attestation support levels.
+    pub pure_reasoning_support: PureReasoningSupportView,
     /// Handshake duration in milliseconds.
     pub handshake_ms: f64,
 }
@@ -547,10 +604,6 @@ pub struct CapabilityView {
     pub streaming: bool,
     /// Cancellation can be requested.
     pub cancel: bool,
-    /// The session reports an empty tool surface.
-    pub zero_tool_seal: bool,
-    /// The session attests its destination.
-    pub destination_attestation: bool,
     /// The driver enforces the static permission mode; `AllowAll` requires it.
     pub permission_policy: bool,
     /// MCP servers can be injected.
@@ -564,8 +617,6 @@ impl From<Capabilities> for CapabilityView {
         Self {
             streaming: capabilities.streaming,
             cancel: capabilities.cancel,
-            zero_tool_seal: capabilities.zero_tool_seal,
-            destination_attestation: capabilities.destination_attestation,
             permission_policy: capabilities.permission_policy,
             mcp_injection: capabilities.mcp_injection,
             resume: capabilities.resume,
@@ -598,10 +649,6 @@ pub struct CapabilitySupportView {
     pub streaming: CapabilitySupport,
     /// Cancellation can be requested.
     pub cancel: CapabilitySupport,
-    /// The session reports an empty tool surface.
-    pub zero_tool_seal: CapabilitySupport,
-    /// The session attests its destination.
-    pub destination_attestation: CapabilitySupport,
     /// The driver enforces the static permission mode; `AllowAll` requires `Supported`.
     pub permission_policy: CapabilitySupport,
     /// MCP servers can be injected.
@@ -626,8 +673,6 @@ impl From<CapabilitySupportSet> for CapabilitySupportView {
         Self {
             streaming: capability_support(support.streaming),
             cancel: capability_support(support.cancel),
-            zero_tool_seal: capability_support(support.zero_tool_seal),
-            destination_attestation: capability_support(support.destination_attestation),
             permission_policy: capability_support(support.permission_policy),
             mcp_injection: capability_support(support.mcp_injection),
             resume: capability_support(support.resume),

@@ -17,9 +17,9 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, ModelCatalog, PermissionMode, ProbeReport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, readonly_reason,
+    DriverId, FrameSink, ModelCatalog, PermissionMode, ProbeReport, PureReasoningSupport, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, readonly_reason,
 };
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
@@ -386,8 +386,6 @@ fn declared_capabilities() -> Capabilities {
     Capabilities {
         streaming: true,
         cancel: true,
-        zero_tool_seal: false,
-        destination_attestation: false,
         permission_policy: true,
         mcp_injection: true,
         resume: true,
@@ -398,8 +396,6 @@ fn support_levels() -> CapabilitySupportSet {
     CapabilitySupportSet {
         streaming: CapabilitySupport::Supported,
         cancel: CapabilitySupport::Supported,
-        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
-        destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::Supported,
         mcp_injection: CapabilitySupport::Supported,
         resume: CapabilitySupport::Supported,
@@ -439,8 +435,6 @@ fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
     Capabilities {
         streaming: true,
         cancel: true,
-        zero_tool_seal: false,
-        destination_attestation: false,
         permission_policy: true,
         mcp_injection: true,
         resume: capabilities.load_session,
@@ -886,6 +880,14 @@ impl Driver for AcpDriver {
         support_levels()
     }
 
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        vec![SessionProfile::Agentic]
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -994,6 +996,8 @@ impl Driver for AcpDriver {
             driver: DriverId::Acp,
             negotiated: support.to_capabilities(),
             support,
+            supported_profiles: self.supported_profiles(),
+            pure_reasoning_support: self.pure_reasoning_support(),
             handshake,
         })
     }
@@ -1231,10 +1235,8 @@ mod tests {
         let empty = observed_from_agent(&AgentCapabilities::new());
         assert!(empty.streaming && empty.cancel && empty.permission_policy);
         assert!(empty.mcp_injection && !empty.resume);
-        assert!(!empty.zero_tool_seal && !empty.destination_attestation);
         let narrowed = declared.narrow(empty);
         assert!(narrowed.mcp_injection && !narrowed.resume);
-        assert!(!narrowed.zero_tool_seal && !narrowed.destination_attestation);
         let advertised = AgentCapabilities::new()
             .load_session(true)
             .prompt_capabilities(
@@ -1254,14 +1256,6 @@ mod tests {
         assert_eq!(unsupported.permission_policy, CapabilitySupport::Supported);
         assert_eq!(unsupported.mcp_injection, CapabilitySupport::Supported);
         assert_eq!(unsupported.resume, CapabilitySupport::ProtocolUnsupported);
-        assert_eq!(
-            unsupported.zero_tool_seal,
-            CapabilitySupport::ProtocolUnsupported
-        );
-        assert_eq!(
-            unsupported.destination_attestation,
-            CapabilitySupport::ProtocolUnsupported
-        );
 
         let supported = support_from_agent(&advertised);
         assert_eq!(supported.resume, CapabilitySupport::Supported);

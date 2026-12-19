@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::acp_agent::{validate_mcp_servers, validate_resume};
-use super::capability::CapabilitySupport;
+use super::capability::{CapabilitySupport, PureReasoningSupport};
 use super::handles::{RuntimeHandle, RuntimeRegistry, SessionHandle};
 use super::refusal::{Refusal, Refused};
 
@@ -151,14 +151,16 @@ impl PureReasoning {
         })
     }
 
-    /// Returns the capabilities required to prove this contract.
+    /// Returns the core capabilities required to prove this contract.
+    ///
+    /// This is not a complete profile-admission check: PureReasoning session
+    /// selection queries `Driver::supported_profiles()`, whose default
+    /// derivation also requires `pure_reasoning_support().is_supported()`.
     #[must_use]
     pub const fn required_capabilities() -> super::Capabilities {
         super::Capabilities {
             streaming: true,
             cancel: false,
-            zero_tool_seal: true,
-            destination_attestation: true,
             permission_policy: false,
             mcp_injection: false,
             resume: false,
@@ -189,6 +191,9 @@ pub enum SessionProfile {
 }
 
 impl SessionProfile {
+    /// Every session profile in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Agentic, Self::PureReasoning, Self::OneShot];
+
     /// Returns the stable snake_case literal for this profile.
     #[must_use]
     pub const fn as_str(&self) -> &'static str {
@@ -342,8 +347,6 @@ impl AgenticSession {
         super::Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: false,
-            destination_attestation: false,
             permission_policy: false,
             mcp_injection: false,
             resume: false,
@@ -379,8 +382,6 @@ impl OneShotTask {
         super::Capabilities {
             streaming: true,
             cancel: false,
-            zero_tool_seal: false,
-            destination_attestation: false,
             permission_policy: false,
             mcp_injection: false,
             resume: false,
@@ -545,6 +546,10 @@ pub struct ProbeReport {
     pub negotiated: super::Capabilities,
     /// Driver support levels after probe narrowing; `negotiated` is its projection.
     pub support: super::CapabilitySupportSet,
+    /// Session profiles the driver declares.
+    pub supported_profiles: Vec<SessionProfile>,
+    /// PureReasoning-scoped seal and attestation support levels.
+    pub pure_reasoning_support: PureReasoningSupport,
     /// Time spent completing the handshake.
     pub handshake: Duration,
 }
@@ -759,6 +764,33 @@ pub trait Driver: Send + Sync {
     fn support(&self) -> super::CapabilitySupportSet {
         super::CapabilitySupportSet::from_capabilities(self.declared())
     }
+    /// Returns the session profiles this driver admits, in `SessionProfile::ALL` order.
+    ///
+    /// Profile selection and admission query this method rather than comparing
+    /// `required_capabilities()` alone; the default derivation also requires
+    /// `pure_reasoning_support().is_supported()` for `PureReasoning`.
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        let declared = self.declared();
+        SessionProfile::ALL
+            .iter()
+            .copied()
+            .filter(|profile| match profile {
+                SessionProfile::Agentic => declared.covers(AgenticSession::required_capabilities()),
+                SessionProfile::PureReasoning => {
+                    declared.covers(PureReasoning::required_capabilities())
+                        && self.pure_reasoning_support().is_supported()
+                }
+                SessionProfile::OneShot => {
+                    declared.covers(OneShotTask::required_capabilities())
+                        && self.supports_one_shot()
+                }
+            })
+            .collect()
+    }
+    /// Returns PureReasoning-scoped seal and attestation support levels.
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    }
     /// Performs a handshake without sending a model prompt.
     ///
     /// # Errors
@@ -815,6 +847,10 @@ pub trait Session: Send + Sync {
     fn id(&self) -> SessionHandle;
     /// Returns declared capabilities intersected with observed capabilities.
     fn capabilities(&self) -> super::Capabilities;
+    /// Returns PureReasoning-scoped seal and attestation support levels.
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    }
     /// Collects prelude evidence without sending a prompt.
     ///
     /// # Errors
@@ -893,5 +929,98 @@ mod tests {
             .await
             .expect_err("default list_models refuses");
         assert_eq!(refused.code, Refusal::Unsupported);
+    }
+
+    struct ProfileStub {
+        declared: super::super::Capabilities,
+        pure_reasoning: PureReasoningSupport,
+        one_shot: bool,
+    }
+
+    #[async_trait]
+    impl Driver for ProfileStub {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            Transport::Acp { args: Vec::new() }
+        }
+
+        fn declared(&self) -> super::super::Capabilities {
+            self.declared
+        }
+
+        fn pure_reasoning_support(&self) -> PureReasoningSupport {
+            self.pure_reasoning
+        }
+
+        fn supports_one_shot(&self) -> bool {
+            self.one_shot
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    #[test]
+    fn default_supported_profiles_follow_requirements_in_all_order() {
+        let none = PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported);
+        let pure = PureReasoningSupport::all(CapabilitySupport::Supported);
+        let agentic_only = super::super::Capabilities {
+            streaming: true,
+            cancel: true,
+            ..super::super::Capabilities::default()
+        };
+        let streaming_only = super::super::Capabilities {
+            streaming: true,
+            ..super::super::Capabilities::default()
+        };
+        let all = super::super::Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            mcp_injection: true,
+            resume: true,
+        };
+        let cases = [
+            (agentic_only, none, false, vec![SessionProfile::Agentic]),
+            (
+                streaming_only,
+                pure,
+                false,
+                vec![SessionProfile::PureReasoning],
+            ),
+            (streaming_only, none, true, vec![SessionProfile::OneShot]),
+            (all, pure, true, SessionProfile::ALL.to_vec()),
+            (
+                super::super::Capabilities::default(),
+                pure,
+                true,
+                Vec::new(),
+            ),
+        ];
+        for (declared, pure_reasoning, one_shot, expected) in cases {
+            let driver = ProfileStub {
+                declared,
+                pure_reasoning,
+                one_shot,
+            };
+            assert_eq!(driver.supported_profiles(), expected);
+        }
     }
 }

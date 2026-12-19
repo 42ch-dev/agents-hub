@@ -57,42 +57,64 @@ The manifest file is `crates/agents-hub/harnesses.json`.
   `display_name`, optional `command`, `aliases`, `transport` and optional `probe`.
 - Native Shell: `hub.discover()` returns `spellings` rows
   (`{ spelling, entry }`, mapping each command and alias spelling to a manifest
-  entry) and `adaptations` rows (`{ entry, status, reason, support }`, where
-  `status` is `ready`, `unadapted` or `probe_failed` and `support` carries the
-  registered driver's capability support levels, or all `unobserved` when no
-  driver is registered) for the manifest entries.
+  entry) and `adaptations` rows (`{ entry, status, reason, support,
+  supportedProfiles, pureReasoningSupport }`, where `status` is `ready`,
+  `unadapted` or `probe_failed`; `support` carries the registered driver's
+  five-capability support levels or all `unobserved` when no driver is
+  registered, `supportedProfiles` carries the driver's `supported_profiles()` or
+  `[]` without a driver, and `pureReasoningSupport` carries `zeroToolSeal` and
+  `destinationAttestation` levels or all `unobserved` without a driver) for the
+  manifest entries.
 
 ## Driver capability matrix
 
-| Feature | Transport | streaming | cancel | zero_tool_seal | destination_attestation | permission_policy | mcp_injection | resume | agentic | pure_reasoning | one_shot | listModels | model_selection |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `acp` | `acp` | yes | yes | no | no | yes | yes | yes | yes | no | no | yes | no |
-| `claude` | `native_sdk` | yes | yes | no | no | no | yes | yes | yes | no | no | no | no |
-| `codex` | `native_sdk` | yes | yes | no | no | yes | yes | yes | yes | no | yes | yes | yes |
-| `dsh` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | yes (loopback profile only) | no |
-| `omp-rpc` | `rpc` | yes | yes | yes | yes | no | no | no | no | yes | no | yes | no |
-| `pi-rpc` | `rpc` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
+| Feature | Transport | streaming | cancel | permission_policy | mcp_injection | resume | agentic | pure_reasoning | one_shot | listModels | model_selection |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| `acp` | `acp` | yes | yes | yes | yes | yes | yes | no | no | yes | no |
+| `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | no |
+| `codex` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
+| `dsh` | `native_sdk` | yes | yes | no | no | no | yes | no | no | yes (loopback profile only) | no |
+| `omp-rpc` | `rpc` | yes | yes | no | no | no | no | yes | no | yes | no |
+| `pi-rpc` | `rpc` | yes | yes | no | no | no | yes | no | no | no | no |
 
 ### Driver capability support levels
 
-These are the same seven capabilities expressed as `Driver::support()` levels
+These are the same five capabilities expressed as `Driver::support()` levels
 (`CapabilitySupportSet`); the matrix above is their conservative `supported` projection.
 
-| Feature | streaming | cancel | zero_tool_seal | destination_attestation | permission_policy | mcp_injection | resume |
-|---|---|---|---|---|---|---|---|
-| `acp` | supported | supported | protocol_unsupported | protocol_unsupported | supported | supported | supported |
-| `claude` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | supported | supported |
-| `codex` | supported | supported | protocol_unsupported | protocol_unsupported | supported | supported | supported |
-| `dsh` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | protocol_unsupported | not_implemented |
-| `omp-rpc` | supported | supported | supported | supported | not_implemented | not_implemented | not_implemented |
-| `pi-rpc` | supported | supported | protocol_unsupported | protocol_unsupported | protocol_unsupported | protocol_unsupported | protocol_unsupported |
+| Feature | streaming | cancel | permission_policy | mcp_injection | resume |
+|---|---|---|---|---|---|
+| `acp` | supported | supported | supported | supported | supported |
+| `claude` | supported | supported | not_implemented | supported | supported |
+| `codex` | supported | supported | supported | supported | supported |
+| `dsh` | supported | supported | not_implemented | protocol_unsupported | not_implemented |
+| `omp-rpc` | supported | supported | not_implemented | not_implemented | not_implemented |
+| `pi-rpc` | supported | supported | protocol_unsupported | protocol_unsupported | protocol_unsupported |
+
+### PureReasoning profile support
+
+These two PureReasoning-scoped support levels are reported by
+`Driver::pure_reasoning_support()` and are not part of `Capabilities` or
+`CapabilitySupportSet`. `PureReasoningSupport` is also exposed as
+`PureReasoningSupportView { zeroToolSeal, destinationAttestation }` over NSHM.
+
+| Feature | zero_tool_seal | destination_attestation |
+|---|---|---|
+| `acp` | protocol_unsupported | protocol_unsupported |
+| `claude` | protocol_unsupported | protocol_unsupported |
+| `codex` | protocol_unsupported | protocol_unsupported |
+| `dsh` | protocol_unsupported | protocol_unsupported |
+| `omp-rpc` | supported | supported |
+| `pi-rpc` | protocol_unsupported | protocol_unsupported |
 
 Column meaning and derivation:
 
-- The seven capability columns (`streaming` through `resume`) in the main matrix
+- The five capability columns (`streaming` through `resume`) in the main matrix
   are each driver's `Driver::declared()` boolean, equal to
   `Driver::support().to_capabilities()`: a bool is `yes` only when the level is
-  `supported`. The support-level table above carries the levels.
+  `supported`. The support-level table above carries the levels for the five
+  core capabilities, and the PureReasoning profile support table carries the
+  two profile-scoped levels reported by `Driver::pure_reasoning_support()`.
 - Level meanings: `supported` — the driver implements the behavior over its
   runtime protocol today. `not_implemented` — the runtime protocol offers a
   surface, but this driver does not implement it yet (planned).
@@ -110,16 +132,28 @@ Column meaning and derivation:
   `protocol_unsupported`, never `unobserved`) and keeps `mcp_injection` `supported`
   from the ACP v1 mandatory stdio baseline; `mcpCapabilities` only gates HTTP/SSE
   transport selection at session mapping (`session/new`/`session/load`), not probe
-  narrowing.
+  narrowing. `ProbeView` and `ProbeReport` carry the driver's
+  `supported_profiles` and `pure_reasoning_support` values copied from its
+  declaration without probe narrowing.
 - `adaptation` status `ready` means a trusted installed runtime plus a
   registered driver for its transport; it makes no claim about capability
-  levels and never implies any capability is `supported`.
-- `agentic` is admitted when the driver is not `omp-rpc` and declares `streaming` plus
-  `cancel`.
-- `pure_reasoning` requires `streaming`, `zero_tool_seal` and
-  `destination_attestation`; only `omp-rpc` declares all three.
-- `one_shot` and `model_selection` follow the driver's `supports_one_shot()` and
-  `supports_model_selection()` answers; only `codex` returns `true`.
+  levels and never implies any capability is `supported`. `Adaptation` carries
+  the driver's `support`, `supported_profiles` and `pure_reasoning_support`
+  values (or all-`unobserved` support, `[]`, and all-`unobserved` PureReasoning
+  levels when no driver is registered).
+- `agentic`, `pure_reasoning` and `one_shot` are admitted when the driver's
+  `Driver::supported_profiles()` contains the requested profile. Built-in
+  overrides: `acp`, `claude`, `dsh` and `pi-rpc` return `[agentic]`, `codex`
+  returns `[agentic, one_shot]`, and `omp-rpc` returns `[pure_reasoning]`. The
+  trait default derives `agentic` from `AgenticSession::required_capabilities()`,
+  `pure_reasoning` from `PureReasoning::required_capabilities()` together with
+  `pure_reasoning_support().is_supported()`, and `one_shot` from
+  `OneShotTask::required_capabilities()` together with `supports_one_shot()`.
+- `AllowAll` on an `agentic` session requires the driver's `declared()`
+  `permission_policy` bool to be `true` (`acp` and `codex`); `model` requires
+  `supports_model_selection()` (`codex` only). `one_shot` and `model_selection`
+  follow `Driver::supported_profiles()` and `supports_model_selection()`; only
+  `codex` returns `true` for `supports_model_selection()` and includes `one_shot`.
 - `listModels` is `yes` when the driver overrides `list_models`: `acp` supports
   read-only catalog adapters for `kimi` and `opencode` while other ACP entries return
   `UNSUPPORTED`; `codex` reads `model/list`, `omp-rpc` reads available models, and
@@ -130,10 +164,10 @@ Column meaning and derivation:
   Claude and DSH expose permission settings their drivers do not route
   (`not_implemented`); the observed PiRPC protocol is `get_state`/`prompt`/`abort`
   only (`protocol_unsupported`).
-- `zero_tool_seal` and `destination_attestation` are `protocol_unsupported` for
-  every driver except `omp-rpc`: none of those protocols can prove an empty tool
-  surface or attest provider, model, API or base URL. `omp-rpc` supports both
-  today (PureReasoning seal and attestation). The Codex and ACP destination
+- `zero_tool_seal` and `destination_attestation` are reported by
+  `Driver::pure_reasoning_support()` and are `protocol_unsupported` for every
+  built-in driver except `omp-rpc`, which reports `supported` for both
+  (PureReasoning seal and attestation). The Codex and ACP destination
   attestation audits kept `protocol_unsupported`: Codex thread responses echo
   `model`/`modelProvider` labels only (no provider wire API or base URL) and ACP
   initialize advertises no destination attestation.

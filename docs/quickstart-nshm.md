@@ -41,7 +41,13 @@ This flow matches `crates/agents-hub-nshm/src/{lib.rs,views.rs}` and
 
 ```ts
 import { AgentsHub } from "agents-hub";
-import type { CapabilitySupportView, FrameView, RuntimeView } from "agents-hub";
+import type {
+  CapabilitySupportView,
+  FrameView,
+  PureReasoningSupportView,
+  RuntimeView,
+  SessionProfileView,
+} from "agents-hub";
 
 const hub = await AgentsHub.open({ cwd: "/path/to/working-dir" });
 try {
@@ -51,22 +57,37 @@ try {
   // discovery.untrusted: string[]
   // discovery.probeFailed: string[]
   // discovery.spellings: { spelling, entry }[]  (command/alias -> manifest entry)
-  // discovery.adaptations: { entry, status, reason, support }[]
+  // discovery.adaptations: { entry, status, reason, support, supportedProfiles,
+  //   pureReasoningSupport }[]
   //   status: "ready" | "unadapted" | "probe_failed"
   //   support: CapabilitySupportView (all "unobserved" when no driver is registered)
+  //   supportedProfiles: SessionProfileView[] ([] when no driver is registered)
+  //   pureReasoningSupport: PureReasoningSupportView (all "unobserved" without a driver)
 
   const runtime: RuntimeView | undefined = discovery.runtimes[0];
   if (runtime) {
     const capabilities = hub.capabilities(runtime);
-    // capabilities: streaming, cancel, zeroToolSeal, destinationAttestation,
-    //   permissionPolicy, mcpInjection, resume (booleans)
+    // capabilities: streaming, cancel, permissionPolicy, mcpInjection, resume (booleans)
     const support: CapabilitySupportView = hub.capabilitySupport(runtime);
-    // support: same seven fields, each
+    // support: same five fields, each
     //   "supported" | "not_implemented" | "protocol_unsupported" | "unobserved"
+    const supportedProfiles: SessionProfileView[] = hub.supportedProfiles(runtime);
+    // supportedProfiles: "agentic" | "pure_reasoning" | "one_shot"
+    const pureReasoningSupport: PureReasoningSupportView = hub.pureReasoningSupport(runtime);
+    // pureReasoningSupport: { zeroToolSeal, destinationAttestation }, each a
+    //   CapabilitySupportView level
 
     try {
       const probe = await hub.probe(runtime);
-      console.log(runtime.entry, probe.driver, probe.handshakeMs, probe.negotiated, probe.support);
+      console.log(
+        runtime.entry,
+        probe.driver,
+        probe.handshakeMs,
+        probe.negotiated,
+        probe.support,
+        probe.supportedProfiles,
+        probe.pureReasoningSupport,
+      );
     } catch (error) {
       const refusal = AgentsHub.parseRefusal(error);
       if (refusal) console.error(refusal.code, refusal.message);
@@ -76,7 +97,7 @@ try {
     // const catalog = await hub.listModels(runtime);
 
     const session = await hub.openSession(runtime, {
-      profile: "agentic",
+      profile: "agentic", // must be in hub.supportedProfiles(runtime)
       permissionMode: "allowAll", // requires capabilities.permissionPolicy; default is "denyAll"
       cwd: "/path/to/working-dir",
       timeoutMs: 30_000,
@@ -127,39 +148,61 @@ Call shapes:
   may override `cwd`).
 - `hub.discover()` returns opaque runtime handles plus `notInstalled`, `untrusted`,
   `probeFailed`, `spellings` and `adaptations`; it never returns executables or paths.
-- `hub.capabilities(runtime)` is synchronous and returns the driver's declared
-  capability booleans, the conservative projection of the support levels (a bool
-  is `true` only when its level is `"supported"`).
+- `hub.capabilities(runtime)` is synchronous and returns the driver's five declared
+  core capability booleans (`streaming`, `cancel`, `permissionPolicy`,
+  `mcpInjection`, `resume`), the conservative projection of the support levels (a
+  bool is `true` only when its level is `"supported"`).
 - `hub.capabilitySupport(runtime)` is synchronous and returns the driver's
-  `CapabilitySupportView` levels (`"supported"`, `"not_implemented"`,
-  `"protocol_unsupported"` or `"unobserved"` per capability). `unobserved` means
-  declared by the driver but not confirmed on this host; it is not a failure,
-  and hard probe failures or untrusted files remain `probe_failed` adaptations
-  or probe refusals. A `ready` adaptation means a trusted installed runtime plus
-  a registered driver for its transport, not that every capability is supported.
+  `CapabilitySupportView` levels for the same five fields (`"supported"`,
+  `"not_implemented"`, `"protocol_unsupported"` or `"unobserved"` per capability).
+  `unobserved` means declared by the driver but not confirmed on this host; it is
+  not a failure, and hard probe failures or untrusted files remain `probe_failed`
+  adaptations or probe refusals. A `ready` adaptation means a trusted installed
+  runtime plus a registered driver for its transport, not that every capability
+  is supported.
+- `hub.supportedProfiles(runtime)` is synchronous and returns the driver's
+  `SessionProfileView[]` (`"agentic"`, `"pure_reasoning"`, `"one_shot"` in profile
+  declaration order), and `hub.pureReasoningSupport(runtime)` is synchronous and
+  returns `PureReasoningSupportView { zeroToolSeal, destinationAttestation }`.
+  Both mirror `capabilities` refusals (`UNKNOWN_RUNTIME`, `UNSUPPORTED`). Built-in
+  drivers report `[agentic]` for `acp`, `claude`, `dsh` and `pi-rpc`,
+  `[agentic, one_shot]` for `codex`, and `[pure_reasoning]` for `omp-rpc`;
+  `omp-rpc` reports both PureReasoning levels `"supported"` and every other
+  built-in driver reports `"protocol_unsupported"`.
 - `hub.probe(runtime)` runs a handshake without a model prompt and may reject with a
-  structured refusal. Its `ProbeView` returns `support` after probe narrowing:
-  handshake-derived drivers map a `supported` level not confirmed to `unobserved`
-  (negotiated false), while ACP narrows only `resume` from `loadSession` to
-  `supported`/`protocol_unsupported` (never `unobserved`) and keeps
-  `mcp_injection` `supported` from the ACP v1 mandatory stdio baseline;
+  structured refusal. Its `ProbeView` returns `support` after probe narrowing and
+  copies `supportedProfiles` and `pureReasoningSupport` from the driver
+  declaration: handshake-derived drivers map a `supported` level not confirmed to
+  `unobserved` (negotiated false), while ACP narrows only `resume` from
+  `loadSession` to `supported`/`protocol_unsupported` (never `unobserved`) and
+  keeps `mcp_injection` `supported` from the ACP v1 mandatory stdio baseline;
   `mcpCapabilities` gates only HTTP/SSE transport at session mapping. `negotiated`
   equals the supported projection.
-- `discovery.adaptations` rows carry `support` from the registered driver, or
-  all `unobserved` when no driver is registered for the transport.
+- `discovery.adaptations` rows carry `support`, `supportedProfiles` and
+  `pureReasoningSupport` from the registered driver, or all `unobserved`, `[]`
+  and all `unobserved` when no driver is registered for the transport.
 - `hub.openSession(runtime, contract)` accepts `{ profile, permissionMode, cwd,
-  timeoutMs, model, resume, mcpServers }`. `permissionMode` (`"denyAll"` or
-  `"allowAll"`), `model` (`{ provider?, modelId }`), `resume` and `mcpServers` are
-  agentic-only overrides: on non-agentic profiles (`pure_reasoning`, `one_shot`) an
-  omitted or explicit `denyAll` is accepted, while `allowAll`, `model`, `resume` and
-  `mcpServers` return `INVALID_INPUT`. `timeoutMs` is `1` to `3_600_000`
-  milliseconds.
+  timeoutMs, model, resume, mcpServers }`. `profile` must be present in
+  `hub.supportedProfiles(runtime)`, otherwise `UNSUPPORTED` is thrown before any
+  spawn; `PureReasoning::required_capabilities()` returns only the core
+  requirement and profile admission never compares that literal alone. On
+  `agentic`, `allowAll` requires the driver's `permissionPolicy` bool to be `true`
+  (`acp`, `codex`) and `model` requires `supports_model_selection()`
+  (`codex` only), otherwise `UNSUPPORTED` is thrown before spawn. `permissionMode`
+  (`"denyAll"` or `"allowAll"`), `model` (`{ provider?, modelId }`), `resume` and
+  `mcpServers` are agentic-only overrides: on non-agentic profiles
+  (`pure_reasoning`, `one_shot`) an omitted or explicit `denyAll` is accepted,
+  while `allowAll`, `model`, `resume` and `mcpServers` return `INVALID_INPUT`.
+  `timeoutMs` is `1` to `3_600_000` milliseconds.
 - `session.turn(request, onFrame)` streams sanitized `FrameView` events
   (`text`, `thought`, `tool_call`, `tool_call_update`, `status`) with a per-turn `seq`.
   Call `hub.ack(frame.seq)` for each frame. `TurnRequestView` accepts `{ profile,
   prompt, consent?, outputSchema?, deadlineMs? }`; `pure_reasoning` requires `consent`
   (`{ provider, modelId, api, baseUrl }`), and `one_shot` requires `outputSchema` and
-  `deadlineMs`.
+  `deadlineMs`. When `hub.pureReasoningSupport(runtime)` is not both `"supported"`
+  (every built-in driver except `omp-rpc`), `Session::prepare_turn` runs `attest()`
+  then `check_prelude()` and propagates the actual refusal instead of a fixed code;
+  the seal and prelude refusal semantics stay unchanged.
 - `session.cancel()` requests cancellation during an active turn; `session.close()`
   returns a `ReclaimProofView` with `reason`, `leaderExit`, `treeExit`, `survivors`,
   `abort`, `cleanup`, `escalatedToKill` and `class`.
@@ -226,8 +269,10 @@ const session = await hub.openSession(runtime, {
   before spawn) and DSH MCP is `protocol_unsupported`. `omp-rpc` resume/MCP are
   `not_implemented` by its sealed PureReasoning driver profile, and `pi-rpc` is
   `protocol_unsupported` (the `pi` binary is absent on this host); both refuse
-  before spawning. Destination attestation remains `protocol_unsupported` except
-  for `omp-rpc`. Probes for claude, codex and DSH confirm only the handshake
+  before spawning. `PureReasoningSupport` (`pureReasoningSupport`) reports
+  `zeroToolSeal` and `destinationAttestation` as `"supported"` for `omp-rpc` and
+  `"protocol_unsupported"` for every other built-in driver. Probes for claude,
+  codex and DSH confirm only the handshake
   stack: claude/codex report resume/MCP as `unobserved` while
   `capabilitySupport` stays `supported`, and DSH reports its honest
   `not_implemented`/`protocol_unsupported` levels; for those handshake-derived

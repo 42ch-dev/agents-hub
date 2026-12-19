@@ -116,6 +116,8 @@ impl Driver for RecordingDriver {
             driver: DriverId::Acp,
             negotiated: support.to_capabilities(),
             support,
+            supported_profiles: self.supported_profiles(),
+            pure_reasoning_support: self.pure_reasoning_support(),
             handshake: Duration::ZERO,
         })
     }

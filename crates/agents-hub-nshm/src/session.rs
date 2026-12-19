@@ -145,16 +145,15 @@ impl Session {
             }
             _ => return Err(invalid()),
         };
-        if let TurnRequest::PureReasoning(pure) = &request {
-            let capabilities = session.capabilities();
-            if !(capabilities.zero_tool_seal && capabilities.destination_attestation) {
-                session
-                    .attest()
-                    .await
-                    .map_err(refusal_to_js_error)?
-                    .check_prelude(&pure.destination)
-                    .map_err(refusal_to_js_error)?;
-            }
+        if let TurnRequest::PureReasoning(pure) = &request
+            && !session.pure_reasoning_support().is_supported()
+        {
+            session
+                .attest()
+                .await
+                .map_err(refusal_to_js_error)?
+                .check_prelude(&pure.destination)
+                .map_err(refusal_to_js_error)?;
         }
         Ok(request)
     }
@@ -449,7 +448,10 @@ mod tests {
     use agents_hub::supervise::{
         AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
     };
-    use agents_hub::{Attestation, Capabilities, SessionHandle, TurnOutcome};
+    use agents_hub::{
+        Attestation, Capabilities, CapabilitySupport, PureReasoningSupport, SessionHandle,
+        TurnOutcome,
+    };
     use async_trait::async_trait;
     use tokio::sync::Notify;
 
@@ -458,6 +460,7 @@ mod tests {
         close_entered: Arc<Notify>,
         release_cancel: Arc<Notify>,
         release_close: Arc<Notify>,
+        pure_reasoning_support: PureReasoningSupport,
     }
 
     #[async_trait]
@@ -468,6 +471,10 @@ mod tests {
 
         fn capabilities(&self) -> Capabilities {
             Capabilities::default()
+        }
+
+        fn pure_reasoning_support(&self) -> PureReasoningSupport {
+            self.pure_reasoning_support
         }
 
         async fn attest(&self) -> Result<Attestation, Refused> {
@@ -518,6 +525,9 @@ mod tests {
                         close_entered: close_entered.clone(),
                         release_cancel: release_cancel.clone(),
                         release_close: release_close.clone(),
+                        pure_reasoning_support: PureReasoningSupport::all(
+                            CapabilitySupport::ProtocolUnsupported,
+                        ),
                     }),
                     "agentic".to_owned(),
                 ));
@@ -539,5 +549,44 @@ mod tests {
                     .expect("cancel after dispose");
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn prepare_turn_uses_pure_reasoning_support_for_prelude_gate() {
+        let request = || TurnRequestView {
+            profile: "pure_reasoning".to_owned(),
+            consent: Some(crate::views::DestinationView {
+                provider: "fixture".to_owned(),
+                model_id: "fixture-model".to_owned(),
+                api: "fixture".to_owned(),
+                base_url: "https://fixture.invalid".to_owned(),
+            }),
+            prompt: "{}".to_owned(),
+            output_schema: None,
+            deadline_ms: None,
+        };
+        let driver = |support| {
+            Arc::new(GatedDriver {
+                cancel_entered: Arc::new(Notify::new()),
+                close_entered: Arc::new(Notify::new()),
+                release_cancel: Arc::new(Notify::new()),
+                release_close: Arc::new(Notify::new()),
+                pure_reasoning_support: support,
+            }) as Arc<dyn DriverSession>
+        };
+
+        let supported = driver(PureReasoningSupport::all(CapabilitySupport::Supported));
+        let prepared = Session::prepare_turn(&supported, "pure_reasoning", request())
+            .await
+            .expect("supported PureReasoning session skips prelude attestation");
+        assert!(matches!(prepared, TurnRequest::PureReasoning(_)));
+
+        let unsupported = driver(PureReasoningSupport::all(
+            CapabilitySupport::ProtocolUnsupported,
+        ));
+        let error = Session::prepare_turn(&unsupported, "pure_reasoning", request())
+            .await
+            .expect_err("unsupported PureReasoning session must attest");
+        assert_eq!(error.code(), Some("UNSUPPORTED"));
     }
 }

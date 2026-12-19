@@ -13,8 +13,9 @@ use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimProof, ReclaimReason, Supervisor, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink, McpServer,
-    McpTransport, PermissionMode, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    McpTransport, PermissionMode, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnRequest,
 };
 use agents_hub::{DshApi, DshDriver, DshModelConfig, DshTimeouts};
 use serde_json::{Value, json};
@@ -529,8 +530,6 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
     let expected = Capabilities {
         streaming: true,
         cancel: true,
-        zero_tool_seal: false,
-        destination_attestation: false,
         permission_policy: false,
         mcp_injection: false,
         resume: false,
@@ -539,13 +538,16 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
     let support = CapabilitySupportSet {
         streaming: CapabilitySupport::Supported,
         cancel: CapabilitySupport::Supported,
-        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
-        destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::NotImplemented,
         mcp_injection: CapabilitySupport::ProtocolUnsupported,
         resume: CapabilitySupport::NotImplemented,
     };
     assert_eq!(driver.support(), support);
+    assert_eq!(driver.supported_profiles(), vec![SessionProfile::Agentic]);
+    assert_eq!(
+        driver.pure_reasoning_support(),
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
     let before = temp_attempt_dirs();
     let report = driver.probe(&runtime, &registry).await.expect("probe");
     assert_eq!(
@@ -553,14 +555,17 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: false,
-            destination_attestation: false,
             permission_policy: false,
             mcp_injection: false,
             resume: false,
         }
     );
     assert_eq!(report.support, support);
+    assert_eq!(report.supported_profiles, driver.supported_profiles());
+    assert_eq!(
+        report.pure_reasoning_support,
+        driver.pure_reasoning_support()
+    );
     assert_eq!(report.negotiated, report.support.to_capabilities());
     assert_eq!(
         temp_attempt_dirs(),

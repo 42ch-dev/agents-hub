@@ -828,6 +828,12 @@ const CAPABILITY_SUPPORT_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::CapabilitySupport, Unobserved, "unobserved"),
 ];
 
+const SESSION_PROFILE_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::SessionProfile, Agentic, "agentic"),
+    string_member!(agents_hub::SessionProfile, PureReasoning, "pure_reasoning"),
+    string_member!(agents_hub::SessionProfile, OneShot, "one_shot"),
+];
+
 const PAIRS: &[Pair] = &[
     Pair::dto(
         "RuntimeHandle",
@@ -853,16 +859,6 @@ const PAIRS: &[Pair] = &[
         &[
             field!(agents_hub::Capabilities, streaming, "streaming: boolean"),
             field!(agents_hub::Capabilities, cancel, "cancel: boolean"),
-            field!(
-                agents_hub::Capabilities,
-                zero_tool_seal,
-                "zeroToolSeal: boolean"
-            ),
-            field!(
-                agents_hub::Capabilities,
-                destination_attestation,
-                "destinationAttestation: boolean"
-            ),
             field!(
                 agents_hub::Capabilities,
                 permission_policy,
@@ -892,16 +888,6 @@ const PAIRS: &[Pair] = &[
             ),
             field!(
                 agents_hub::CapabilitySupportSet,
-                zero_tool_seal,
-                "zeroToolSeal: CapabilitySupport"
-            ),
-            field!(
-                agents_hub::CapabilitySupportSet,
-                destination_attestation,
-                "destinationAttestation: CapabilitySupport"
-            ),
-            field!(
-                agents_hub::CapabilitySupportSet,
                 permission_policy,
                 "permissionPolicy: CapabilitySupport"
             ),
@@ -917,10 +903,31 @@ const PAIRS: &[Pair] = &[
             ),
         ],
     ),
+    Pair::dto(
+        "PureReasoningSupport",
+        "PureReasoningSupportView",
+        &[
+            field!(
+                agents_hub::PureReasoningSupport,
+                zero_tool_seal,
+                "zeroToolSeal: CapabilitySupport"
+            ),
+            field!(
+                agents_hub::PureReasoningSupport,
+                destination_attestation,
+                "destinationAttestation: CapabilitySupport"
+            ),
+        ],
+    ),
     Pair::string_union(
         "CapabilitySupport",
         "CapabilitySupport",
         CAPABILITY_SUPPORT_MEMBERS,
+    ),
+    Pair::string_union(
+        "SessionProfile",
+        "SessionProfileView",
+        SESSION_PROFILE_MEMBERS,
     ),
     Pair::method(
         "Refusal::ALL",
@@ -948,6 +955,16 @@ const PAIRS: &[Pair] = &[
                 agents_hub::ProbeReport,
                 support,
                 "support: CapabilitySupportView"
+            ),
+            field!(
+                agents_hub::ProbeReport,
+                supported_profiles,
+                "supportedProfiles: (SessionProfileView)[]"
+            ),
+            field!(
+                agents_hub::ProbeReport,
+                pure_reasoning_support,
+                "pureReasoningSupport: PureReasoningSupportView"
             ),
             field!(agents_hub::ProbeReport, handshake, "handshakeMs: number"),
         ],
@@ -1045,6 +1062,16 @@ const PAIRS: &[Pair] = &[
                 agents_hub::Adaptation,
                 support,
                 "support: CapabilitySupportView"
+            ),
+            field!(
+                agents_hub::Adaptation,
+                supported_profiles,
+                "supportedProfiles: (SessionProfileView)[]"
+            ),
+            field!(
+                agents_hub::Adaptation,
+                pure_reasoning_support,
+                "pureReasoningSupport: PureReasoningSupportView"
             ),
         ],
     ),
@@ -1318,6 +1345,16 @@ const PAIRS: &[Pair] = &[
         "capabilitySupport(runtime: RuntimeView): CapabilitySupportView",
     ),
     Pair::method(
+        "AgentsHub::supported_profiles",
+        "AgentsHub::supportedProfiles",
+        "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
+    ),
+    Pair::method(
+        "AgentsHub::pure_reasoning_support",
+        "AgentsHub::pureReasoningSupport",
+        "pureReasoningSupport(runtime: RuntimeView): PureReasoningSupportView",
+    ),
+    Pair::method(
         "AgentsHub::probe",
         "AgentsHub::probe",
         "probe(runtime: RuntimeView): Promise<ProbeView>",
@@ -1395,10 +1432,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
     (
         "Driver",
         "Rust driver trait; NSHM exposes no driver registration",
-    ),
-    (
-        "SessionProfile",
-        "Rust-only profile enum parsed from ContractView.profile literals",
     ),
     (
         "Session",
@@ -1523,6 +1556,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
     (
         "Session::capabilities",
         "Rust-only driver declared capability accessor",
+    ),
+    (
+        "Session::pure_reasoning_support",
+        "Rust-only driver PureReasoning support accessor",
     ),
     (
         "Session::attest",
@@ -1862,6 +1899,8 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::AdaptationStatus>();
     let _ = TypeId::of::<agents_hub::ClientInfo>();
     let _ = TypeId::of::<agents_hub::Capabilities>();
+    let _ = TypeId::of::<agents_hub::CapabilitySupportSet>();
+    let _ = TypeId::of::<agents_hub::PureReasoningSupport>();
     let _ = TypeId::of::<agents_hub::AgenticSession>();
     let _ = TypeId::of::<agents_hub::Attestation>();
     let _ = TypeId::of::<agents_hub::CatalogSource>();
@@ -1932,12 +1971,20 @@ fn rust_names_exist() {
     let _ = agents_hub::AgentsHub::manifest;
     let _ = agents_hub::AgentsHub::discover;
     let _ = agents_hub::AgentsHub::capabilities;
+    let _ = agents_hub::AgentsHub::supported_profiles;
+    let _ = agents_hub::AgentsHub::pure_reasoning_support;
     let _ = agents_hub::AgentsHub::probe;
     let _ = agents_hub::AgentsHub::list_models;
     let _ = agents_hub::AgentsHub::open_session;
     let _ = agents_hub::AgentsHub::register_acp_agent;
     let _ = std::any::type_name::<agents_hub_nshm::ContractView>();
     let _ = std::any::type_name::<agents_hub_nshm::TurnRequestView>();
+    let _ = std::any::type_name::<agents_hub_nshm::SessionProfileView>();
+    let _ = std::any::type_name::<agents_hub_nshm::PureReasoningSupportView>();
+    let _: fn(agents_hub::SessionProfile) -> agents_hub_nshm::SessionProfileView =
+        agents_hub_nshm::SessionProfileView::from;
+    let _: fn(agents_hub::PureReasoningSupport) -> agents_hub_nshm::PureReasoningSupportView =
+        agents_hub_nshm::PureReasoningSupportView::from;
     let _ = std::any::type_name::<agents_hub_nshm::ModelSelectionView>();
     let _: fn(agents_hub_nshm::ModelSelectionView) -> agents_hub::ModelSelection =
         agents_hub::ModelSelection::from;
@@ -1993,6 +2040,7 @@ fn rust_names_exist() {
     let _ = <dyn agents_hub::Session as agents_hub::Session>::as_any;
     let _ = <dyn agents_hub::Session as agents_hub::Session>::id;
     let _ = <dyn agents_hub::Session as agents_hub::Session>::capabilities;
+    let _ = <dyn agents_hub::Session as agents_hub::Session>::pure_reasoning_support;
     let _ = <dyn agents_hub::Session as agents_hub::Session>::attest;
     let _ = <dyn agents_hub::Session as agents_hub::Session>::turn;
     let _ = <dyn agents_hub::Session as agents_hub::Session>::cancel;
@@ -2019,8 +2067,6 @@ fn rust_projection_sources_are_anchored() {
     let _ = |capabilities: &agents_hub::Capabilities| {
         let _: bool = capabilities.streaming;
         let _: bool = capabilities.cancel;
-        let _: bool = capabilities.zero_tool_seal;
-        let _: bool = capabilities.destination_attestation;
         let _: bool = capabilities.permission_policy;
         let _: bool = capabilities.mcp_injection;
         let _: bool = capabilities.resume;
@@ -2032,11 +2078,13 @@ fn rust_projection_sources_are_anchored() {
     let _ = |support: &agents_hub::CapabilitySupportSet| {
         let _: agents_hub::CapabilitySupport = support.streaming;
         let _: agents_hub::CapabilitySupport = support.cancel;
-        let _: agents_hub::CapabilitySupport = support.zero_tool_seal;
-        let _: agents_hub::CapabilitySupport = support.destination_attestation;
         let _: agents_hub::CapabilitySupport = support.permission_policy;
         let _: agents_hub::CapabilitySupport = support.mcp_injection;
         let _: agents_hub::CapabilitySupport = support.resume;
+    };
+    let _ = |support: &agents_hub::PureReasoningSupport| {
+        let _: agents_hub::CapabilitySupport = support.zero_tool_seal;
+        let _: agents_hub::CapabilitySupport = support.destination_attestation;
     };
 
     // ProbeReport -> ProbeView
@@ -2045,6 +2093,8 @@ fn rust_projection_sources_are_anchored() {
         let _: agents_hub::DriverId = report.driver;
         let _: agents_hub::Capabilities = report.negotiated;
         let _: agents_hub::CapabilitySupportSet = report.support;
+        let _: &Vec<agents_hub::SessionProfile> = &report.supported_profiles;
+        let _: agents_hub::PureReasoningSupport = report.pure_reasoning_support;
         let _: std::time::Duration = report.handshake;
     };
 
@@ -2089,6 +2139,8 @@ fn rust_projection_sources_are_anchored() {
         let _: agents_hub::AdaptationStatus = adaptation.status;
         let _: agents_hub::AdaptationReason = adaptation.reason;
         let _: agents_hub::CapabilitySupportSet = adaptation.support;
+        let _: &Vec<agents_hub::SessionProfile> = &adaptation.supported_profiles;
+        let _: agents_hub::PureReasoningSupport = adaptation.pure_reasoning_support;
     };
     let _ = agents_hub::AdaptationStatus::ALL;
     let _ = agents_hub::AdaptationStatus::as_str;
@@ -2221,7 +2273,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &std::time::Duration = &task.deadline;
     };
 
-    // SessionProfile literals -> ContractView.profile and TurnRequestView.profile
+    // SessionProfile literals -> SessionProfileView and the string profile fields
     let _ = |profile: agents_hub::SessionProfile| match profile {
         agents_hub::SessionProfile::Agentic => "agentic",
         agents_hub::SessionProfile::PureReasoning => "pure_reasoning",
@@ -2371,6 +2423,10 @@ fn refusal_and_adaptation_literals_match_core() {
             support: agents_hub::CapabilitySupportSet::all(
                 agents_hub::CapabilitySupport::Unobserved,
             ),
+            supported_profiles: Vec::new(),
+            pure_reasoning_support: agents_hub::PureReasoningSupport::all(
+                agents_hub::CapabilitySupport::Unobserved,
+            ),
         }
         .into();
         assert_eq!(view.status, status.as_str());
@@ -2381,6 +2437,10 @@ fn refusal_and_adaptation_literals_match_core() {
             status: agents_hub::AdaptationStatus::Ready,
             reason: *reason,
             support: agents_hub::CapabilitySupportSet::all(
+                agents_hub::CapabilitySupport::Unobserved,
+            ),
+            supported_profiles: Vec::new(),
+            pure_reasoning_support: agents_hub::PureReasoningSupport::all(
                 agents_hub::CapabilitySupport::Unobserved,
             ),
         }
@@ -2466,19 +2526,14 @@ fn spelling_view_pairs_with_entry() {
 fn diff_rejects_an_unanchored_rust_field_label() {
     const BOGUS: &[FieldPair] = &[FieldPair {
         rust: "nonexistent",
-        nshm: "zeroToolSeal: boolean",
-        derived: field!(
-            agents_hub::Capabilities,
-            zero_tool_seal,
-            "zeroToolSeal: boolean"
-        )
-        .derived,
+        nshm: "resume?: boolean",
+        derived: field!(agents_hub::Capabilities, resume, "resume?: boolean").derived,
     }];
     let bogus = Pair::dto("Capabilities", "CapabilityView", BOGUS);
     let expected = Gap::UnanchoredRustLabel(
         "CapabilityView".to_owned(),
         "nonexistent".to_owned(),
-        "zero_tool_seal".to_owned(),
+        "resume".to_owned(),
     );
     assert_eq!(field_label_gaps(&bogus), vec![expected.clone()]);
     let gaps = diff(

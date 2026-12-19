@@ -37,18 +37,34 @@ Driver-specific behavior:
 
 ## Session profiles
 
-Profiles are admitted in `AgentsHub::open_session` before a driver opens a session:
+Profile admission is driven by each driver's declared profiles, not by driver identity:
+`AgentsHub::open_session` checks `driver.supported_profiles().contains(&options.profile)`
+before any spawn and returns `UNSUPPORTED` when the profile is absent. The five core
+capabilities are `streaming`, `cancel`, `permission_policy`, `mcp_injection` and
+`resume`; PureReasoning seal and attestation support is separate
+`PureReasoningSupport` metadata (`zero_tool_seal`, `destination_attestation`).
 
-| Profile | Admission rule | Drivers | Purpose |
-|---|---|---|---|
-| `agentic` | Driver is not `omp-rpc` and covers `streaming` + `cancel` | `acp`, `claude`, `codex`, `dsh`, `pi-rpc` | Resident multi-turn agent session with optional permission mode, timeout and model override (model requires `codex`). |
-| `pure_reasoning` | Covers `streaming` + `zero_tool_seal` + `destination_attestation` | `omp-rpc` only | Sealed zero-tool, zero-context reasoning turn bound to caller consent. |
-| `one_shot` | Covers `streaming` and driver `supports_one_shot()` is true | `codex` only | Bounded stateless structured-execution task with an output schema and deadline. |
+`Driver::supported_profiles()` defaults to deriving each profile from the driver's
+declaration in `SessionProfile::ALL` order: `agentic` when `declared()` covers
+`AgenticSession::required_capabilities()`, `pure_reasoning` when it covers
+`PureReasoning::required_capabilities()` and
+`pure_reasoning_support().is_supported()` (both levels `supported`), and `one_shot`
+when it covers `OneShotTask::required_capabilities()` and `supports_one_shot()` is
+true. Built-in drivers override it with their honest profile set:
 
-`omp-rpc` is explicitly rejected for `agentic` even though it declares streaming and
-cancel. `pure_reasoning` requires `omp-rpc`'s fail-closed seal capabilities; no other
-built-in driver declares them. `one_shot` and `model_selection` are supported only by
-`codex`.
+| Profile | Built-in drivers | Purpose |
+|---|---|---|
+| `agentic` | `acp`, `claude`, `codex`, `dsh`, `pi-rpc` | Resident multi-turn agent session with optional permission mode, timeout and model override (model requires `codex`). |
+| `pure_reasoning` | `omp-rpc` only | Sealed zero-tool, zero-context reasoning turn bound to caller consent. |
+| `one_shot` | `codex` only | Bounded stateless structured-execution task with an output schema and deadline. |
+
+`omp-rpc` declares `supported_profiles() == [pure_reasoning]`, so `agentic` is refused
+for it without any `DriverId` special case. `PureReasoningSupport` reports
+`zero_tool_seal` and `destination_attestation` as `supported` for `omp-rpc` and
+`protocol_unsupported` for every other built-in driver; only `omp-rpc` includes
+`pure_reasoning`. `one_shot` and `model_selection` are supported only by `codex`.
+`AgentsHub::supported_profiles` and `AgentsHub::pure_reasoning_support` expose the
+same synchronous metadata with the same refusals as `capabilities`.
 
 ### Fail-closed PureReasoning
 

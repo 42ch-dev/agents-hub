@@ -9,9 +9,9 @@ use agents_hub::supervise::{
 use agents_hub::{
     AgentsHub, Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver,
     DriverId, FrameSink, McpServer, McpTransport, ModelCatalog, ModelSelection, OneShotTask,
-    PermissionMode, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnOutcome, TurnRequest,
-    same_transport,
+    PermissionMode, ProbeReport, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnOutcome, TurnRequest, same_transport,
 };
 
 struct StubDriver {
@@ -441,6 +441,14 @@ async fn registered_runtime_delegates_to_its_driver() {
         CapabilitySupportSet::from_capabilities(declared)
     );
     assert_eq!(
+        hub.supported_profiles(&handle).expect("driver profiles"),
+        Vec::new()
+    );
+    assert_eq!(
+        hub.pure_reasoning_support(&handle).expect("pure support"),
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
+    assert_eq!(
         hub.probe(&handle)
             .await
             .expect_err("stub probe refuses")
@@ -476,6 +484,18 @@ async fn registered_runtime_delegates_to_its_driver() {
             .code,
         Refusal::UnknownRuntime
     );
+    assert_eq!(
+        hub.supported_profiles(&unregistered)
+            .expect_err("unregistered handle")
+            .code,
+        Refusal::UnknownRuntime
+    );
+    assert_eq!(
+        hub.pure_reasoning_support(&unregistered)
+            .expect_err("unregistered handle")
+            .code,
+        Refusal::UnknownRuntime
+    );
 }
 
 struct SupportProbeDriver {
@@ -505,8 +525,6 @@ impl Driver for SupportProbeDriver {
         CapabilitySupportSet {
             streaming: CapabilitySupport::Supported,
             cancel: CapabilitySupport::Supported,
-            zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
-            destination_attestation: CapabilitySupport::ProtocolUnsupported,
             permission_policy: CapabilitySupport::Supported,
             mcp_injection: CapabilitySupport::NotImplemented,
             resume: CapabilitySupport::NotImplemented,
@@ -530,6 +548,8 @@ impl Driver for SupportProbeDriver {
             driver: self.id(),
             negotiated: support.to_capabilities(),
             support,
+            supported_profiles: self.supported_profiles(),
+            pure_reasoning_support: self.pure_reasoning_support(),
             handshake: Duration::ZERO,
         })
     }
@@ -561,8 +581,6 @@ async fn probe_narrowing_marks_unobserved_and_protocol_unsupported_unavailable()
         CapabilitySupportSet {
             streaming: CapabilitySupport::Supported,
             cancel: CapabilitySupport::Supported,
-            zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
-            destination_attestation: CapabilitySupport::ProtocolUnsupported,
             permission_policy: CapabilitySupport::Supported,
             mcp_injection: CapabilitySupport::NotImplemented,
             resume: CapabilitySupport::NotImplemented,
@@ -579,12 +597,13 @@ async fn probe_narrowing_marks_unobserved_and_protocol_unsupported_unavailable()
         CapabilitySupport::Unobserved
     );
     assert_eq!(
-        report.support.zero_tool_seal,
-        CapabilitySupport::ProtocolUnsupported
-    );
-    assert_eq!(
         report.support.mcp_injection,
         CapabilitySupport::NotImplemented
+    );
+    assert_eq!(report.supported_profiles, vec![SessionProfile::Agentic]);
+    assert_eq!(
+        report.pure_reasoning_support,
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(report.negotiated, report.support.to_capabilities());
     assert!(report.negotiated.streaming);
@@ -860,7 +879,8 @@ struct MatrixDriver {
     id: DriverId,
     transport: Transport,
     declared: Capabilities,
-    one_shot: bool,
+    profiles: Vec<SessionProfile>,
+    pure_reasoning_support: PureReasoningSupport,
     model_selection: bool,
     hang: bool,
     gated: bool,
@@ -887,8 +907,12 @@ impl Driver for MatrixDriver {
         self.declared
     }
 
-    fn supports_one_shot(&self) -> bool {
-        self.one_shot
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        self.profiles.clone()
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        self.pure_reasoning_support
     }
 
     fn supports_model_selection(&self) -> bool {
@@ -1023,7 +1047,21 @@ fn matrix_fixture(
     model_selection: bool,
     hang: bool,
 ) -> MatrixFixture {
-    matrix_fixture_with_gate(id, declared, one_shot, model_selection, hang, false, false)
+    let profiles = if one_shot {
+        vec![SessionProfile::Agentic, SessionProfile::OneShot]
+    } else {
+        vec![SessionProfile::Agentic]
+    };
+    build_matrix_fixture(
+        id,
+        declared,
+        model_selection,
+        hang,
+        false,
+        false,
+        profiles,
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+    )
 }
 
 fn matrix_fixture_with_gate(
@@ -1034,6 +1072,47 @@ fn matrix_fixture_with_gate(
     hang: bool,
     gated: bool,
     cancel_hangs: bool,
+) -> MatrixFixture {
+    let profiles = if one_shot {
+        vec![SessionProfile::Agentic, SessionProfile::OneShot]
+    } else {
+        vec![SessionProfile::Agentic]
+    };
+    build_matrix_fixture(
+        id,
+        declared,
+        model_selection,
+        hang,
+        gated,
+        cancel_hangs,
+        profiles,
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+    )
+}
+
+fn pure_reasoning_fixture(id: DriverId, declared: Capabilities) -> MatrixFixture {
+    build_matrix_fixture(
+        id,
+        declared,
+        false,
+        false,
+        false,
+        false,
+        vec![SessionProfile::PureReasoning],
+        PureReasoningSupport::all(CapabilitySupport::Supported),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_matrix_fixture(
+    id: DriverId,
+    declared: Capabilities,
+    model_selection: bool,
+    hang: bool,
+    gated: bool,
+    cancel_hangs: bool,
+    profiles: Vec<SessionProfile>,
+    pure_reasoning_support: PureReasoningSupport,
 ) -> MatrixFixture {
     let transport = Transport::Rpc {
         protocol: "matrix".to_owned(),
@@ -1050,7 +1129,8 @@ fn matrix_fixture_with_gate(
             id,
             transport: transport.clone(),
             declared,
-            one_shot,
+            profiles,
+            pure_reasoning_support,
             model_selection,
             hang,
             gated,
@@ -1117,87 +1197,80 @@ async fn one_shot_refuses_before_spawn_without_support() {
 }
 
 #[tokio::test]
-async fn pure_reasoning_refuses_without_seal_and_attestation() {
-    let refused = matrix_fixture(
-        DriverId::OmpRpc,
-        streaming_and_cancel(),
-        false,
-        false,
-        false,
-    );
-    let error = refused
-        .hub
-        .open_session(
-            &refused.handle,
-            SessionOptions::new(refused.hub.cwd()).with_profile(SessionProfile::PureReasoning),
-        )
-        .await
-        .err()
-        .expect("pure reasoning needs seal and attestation");
-    assert_eq!(error.code, Refusal::Unsupported);
-    assert_eq!(refused.opened.load(Ordering::SeqCst), 0);
+async fn pure_reasoning_admission_uses_declared_profile_metadata() {
+    for id in [DriverId::OmpRpc, DriverId::Acp] {
+        let refused = pure_reasoning_fixture(id, streaming_and_cancel());
+        let error = refused
+            .hub
+            .open_session(&refused.handle, SessionOptions::new(refused.hub.cwd()))
+            .await
+            .err()
+            .expect("pure reasoning-only driver refuses agentic");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(refused.opened.load(Ordering::SeqCst), 0);
 
-    let sealed = Capabilities {
-        streaming: true,
-        cancel: true,
-        zero_tool_seal: true,
-        destination_attestation: true,
-        ..Capabilities::default()
-    };
-    let supported = matrix_fixture(DriverId::OmpRpc, sealed, false, false, false);
-    let session = supported
-        .hub
-        .open_session(
-            &supported.handle,
-            SessionOptions::new(supported.hub.cwd()).with_profile(SessionProfile::PureReasoning),
-        )
-        .await
-        .expect("sealed pure reasoning opens");
-    assert_eq!(supported.opened.load(Ordering::SeqCst), 1);
-    session.close().await.expect("close");
+        let supported = pure_reasoning_fixture(id, streaming_and_cancel());
+        let session = supported
+            .hub
+            .open_session(
+                &supported.handle,
+                SessionOptions::new(supported.hub.cwd())
+                    .with_profile(SessionProfile::PureReasoning),
+            )
+            .await
+            .expect("declared pure reasoning profile opens");
+        assert_eq!(supported.opened.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            supported
+                .last
+                .lock()
+                .expect("options lock")
+                .as_ref()
+                .expect("opened options")
+                .profile,
+            SessionProfile::PureReasoning
+        );
+        session.close().await.expect("close");
+    }
+
+    for id in [DriverId::OmpRpc, DriverId::Acp] {
+        let refused = matrix_fixture(id, streaming_and_cancel(), false, false, false);
+        let error = refused
+            .hub
+            .open_session(
+                &refused.handle,
+                SessionOptions::new(refused.hub.cwd()).with_profile(SessionProfile::PureReasoning),
+            )
+            .await
+            .err()
+            .expect("driver without pure reasoning profile refuses it");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_eq!(refused.opened.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]
-async fn agentic_refuses_without_streaming_or_cancel() {
-    for declared in [
-        Capabilities {
-            streaming: true,
-            cancel: false,
-            ..Capabilities::default()
-        },
-        Capabilities {
-            streaming: false,
-            cancel: true,
-            ..Capabilities::default()
-        },
-    ] {
-        let fixture = matrix_fixture(DriverId::Acp, declared, false, false, false);
+async fn agentic_admission_uses_declared_profile_metadata() {
+    for profiles in [Vec::new(), vec![SessionProfile::PureReasoning]] {
+        let fixture = build_matrix_fixture(
+            DriverId::Acp,
+            streaming_and_cancel(),
+            false,
+            false,
+            false,
+            false,
+            profiles,
+            PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+        );
         let error = fixture
             .hub
             .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
             .await
             .err()
-            .expect("agentic needs streaming and cancel");
+            .expect("agentic admission needs the agentic profile");
         assert_eq!(error.code, Refusal::Unsupported);
         assert_eq!(fixture.opened.load(Ordering::SeqCst), 0);
     }
-
-    let omp = Capabilities {
-        streaming: true,
-        cancel: true,
-        zero_tool_seal: true,
-        destination_attestation: true,
-        ..Capabilities::default()
-    };
-    let fixture = matrix_fixture(DriverId::OmpRpc, omp, false, false, false);
-    let error = fixture
-        .hub
-        .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
-        .await
-        .err()
-        .expect("omp has no agentic session");
-    assert_eq!(error.code, Refusal::Unsupported);
-    assert_eq!(fixture.opened.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1362,14 +1435,7 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
 
 #[tokio::test]
 async fn non_agentic_profile_refuses_resume_and_mcp_as_invalid_input() {
-    let pure_reasoning = Capabilities {
-        streaming: true,
-        cancel: true,
-        zero_tool_seal: true,
-        destination_attestation: true,
-        ..Capabilities::default()
-    };
-    let pure = matrix_fixture(DriverId::Acp, pure_reasoning, false, false, false);
+    let pure = pure_reasoning_fixture(DriverId::OmpRpc, streaming_and_cancel());
     let one_shot = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, false, false);
     for (label, fixture, profile) in [
         ("pure_reasoning", &pure, SessionProfile::PureReasoning),
@@ -1397,30 +1463,30 @@ async fn non_agentic_profile_refuses_resume_and_mcp_as_invalid_input() {
 
 #[tokio::test]
 async fn pure_reasoning_resume_and_mcp_are_invalid_before_capability_gates() {
-    let unsealed = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
+    let fixture = pure_reasoning_fixture(DriverId::OmpRpc, streaming_and_cancel());
     for (label, options) in [
         (
             "resume",
-            SessionOptions::new(unsealed.hub.cwd())
+            SessionOptions::new(fixture.hub.cwd())
                 .with_profile(SessionProfile::PureReasoning)
                 .with_resume(Some("resume-token".to_owned())),
         ),
         (
             "mcp",
-            SessionOptions::new(unsealed.hub.cwd())
+            SessionOptions::new(fixture.hub.cwd())
                 .with_profile(SessionProfile::PureReasoning)
                 .with_mcp_servers(vec![mcp_stdio("fixture-mcp")]),
         ),
     ] {
-        let error = unsealed
+        let error = fixture
             .hub
-            .open_session(&unsealed.handle, options)
+            .open_session(&fixture.handle, options)
             .await
             .err()
             .expect("non-agentic resume or MCP must be refused");
         assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
     }
-    assert_eq!(unsealed.opened.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.opened.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1880,8 +1946,6 @@ fn every_builtin_driver_declared_projects_support() {
         let all_true = Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: true,
-            destination_attestation: true,
             permission_policy: true,
             mcp_injection: true,
             resume: true,

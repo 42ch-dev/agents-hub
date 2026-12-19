@@ -142,8 +142,8 @@ test('A2 fails when a capability-matrix cell drifts', (t) => {
   const root = makeFixture(t);
   mutate(root, 'docs/supported-harnesses.md', (text) =>
     text.replace(
-      '| `claude` | `native_sdk` | yes | yes | no | no | no | yes | yes | yes | no | no | no | no |',
-      '| `claude` | `native_sdk` | no | yes | no | no | no | no | no | yes | no | no | no | no |',
+      '| `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | no |',
+      '| `claude` | `native_sdk` | no | yes | no | yes | yes | yes | no | no | no | no |',
     ),
   );
   assertFailsOn(runDrift(root), 'A2');
@@ -153,8 +153,8 @@ test('A2 fails when a driver declaration drifts from the matrix', (t) => {
   const root = makeFixture(t);
   mutate(root, 'crates/agents-hub/src/native/shared/claude.rs', (text) =>
     text.replace(
-      'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        zero_tool_seal: false,\n        destination_attestation: false,\n        permission_policy: false,',
-      'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        zero_tool_seal: false,\n        destination_attestation: false,\n        permission_policy: true,',
+      'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        permission_policy: false,',
+      'fn declared_capabilities() -> Capabilities {\n    Capabilities {\n        streaming: true,\n        cancel: true,\n        permission_policy: true,',
     ),
   );
   assertFailsOn(runDrift(root), 'A2');
@@ -167,8 +167,6 @@ test('A2 fails on overridden or malformed Driver::declared bodies', async (t) =>
       replacement: `Capabilities {
             streaming: false,
             cancel: true,
-            zero_tool_seal: false,
-            destination_attestation: false,
             permission_policy: false,
             mcp_injection: false,
             resume: false,
@@ -195,31 +193,35 @@ test('A2 fails on overridden or malformed Driver::declared bodies', async (t) =>
   );
 });
 
-test('A2 fails when contracts.rs profile admission blocks drift or cannot be parsed', async (t) => {
+test('A2 fails when contracts.rs required capabilities drift or cannot be parsed', async (t) => {
   const cases = [
     {
       name: 'AgenticSession required capability changes',
       transform: (text) =>
         text.replace(
-          'super::Capabilities {\n            streaming: true,\n            cancel: true,\n            zero_tool_seal: false,\n            destination_attestation: false,\n            permission_policy: false,',
-          'super::Capabilities {\n            streaming: true,\n            cancel: true,\n            zero_tool_seal: false,\n            destination_attestation: false,\n            permission_policy: true,',
+          'super::Capabilities {\n            streaming: true,\n            cancel: true,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: false,',
+          'super::Capabilities {\n            streaming: true,\n            cancel: true,\n            permission_policy: true,\n            mcp_injection: false,\n            resume: false,',
         ),
     },
     {
       name: 'PureReasoning required capability changes',
       transform: (text) =>
         text.replace(
-          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: true,\n            destination_attestation: true,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: false,',
-          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: true,\n            destination_attestation: true,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: true,',
+          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: false,',
+          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: true,',
         ),
     },
     {
-      name: 'OneShotTask required capability changes',
-      transform: (text) =>
-        text.replace(
-          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: false,\n            destination_attestation: false,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: false,',
-          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: false,\n            destination_attestation: true,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: false,',
-        ),
+      name: 'OneShotTask required capability is non-literal',
+      transform: (text) => {
+        const marker = 'impl OneShotTask {';
+        const index = text.indexOf(marker);
+        if (index === -1) throw new Error('missing OneShotTask impl');
+        return (
+          text.slice(0, index) +
+          text.slice(index).replace('streaming: true,', 'streaming: enabled(),')
+        );
+      },
     },
     {
       name: 'unrecognized contract block',
@@ -248,46 +250,36 @@ test('A2 fails when contracts.rs profile admission blocks drift or cannot be par
 test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t) => {
   const cases = [
     {
-      name: 'omp-rpc rejection changed',
+      name: 'supported_profiles admission changed',
       transform: (text) =>
-        text.replace('driver.id() == DriverId::OmpRpc', 'driver.id() == DriverId::Acp'),
+        text.replace(
+          '!driver.supported_profiles().contains(&options.profile)',
+          'driver.supported_profiles().is_empty()',
+        ),
+    },
+    {
+      name: 'supported_profiles admission gated to Agentic only',
+      transform: (text) =>
+        text.replace(
+          '        if !driver.supported_profiles().contains(&options.profile) {\n            return Err(Refusal::Unsupported.into());\n        }',
+          '        if options.profile == SessionProfile::Agentic {\n            if !driver.supported_profiles().contains(&options.profile) {\n                return Err(Refusal::Unsupported.into());\n            }\n        }',
+        ),
     },
     {
       name: 'AllowAll permission policy rule changed',
       transform: (text) =>
         text.replace(
-          'options.permission_mode == PermissionMode::AllowAll\n                    && !declared.permission_policy',
-          'options.permission_mode == PermissionMode::DenyAll\n                    && !declared.permission_policy',
+          'options.permission_mode == PermissionMode::AllowAll',
+          'options.permission_mode == PermissionMode::DenyAll',
         ),
     },
     {
-      name: 'Agentic covers contract changed',
+      name: 'Agentic AllowAll profile gate changed',
       transform: (text) =>
         text.replace(
-          '!declared.covers(AgenticSession::required_capabilities())',
-          '!declared.covers(OneShotTask::required_capabilities())',
+          'if options.profile == SessionProfile::Agentic\n            && options.permission_mode == PermissionMode::AllowAll',
+          'if options.profile == SessionProfile::OneShot\n            && options.permission_mode == PermissionMode::AllowAll',
         ),
-    },
-    {
-      name: 'PureReasoning covers contract changed',
-      transform: (text) =>
-        text.replace(
-          '!declared.covers(PureReasoning::required_capabilities())',
-          '!declared.covers(AgenticSession::required_capabilities())',
-        ),
-    },
-    {
-      name: 'OneShot covers contract changed',
-      transform: (text) =>
-        text.replace(
-          '!declared.covers(OneShotTask::required_capabilities())',
-          '!declared.covers(AgenticSession::required_capabilities())',
-        ),
-    },
-    {
-      name: 'OneShot supports_one_shot check removed',
-      transform: (text) =>
-        text.replace('\n                    || !driver.supports_one_shot()', ''),
     },
     {
       name: 'model/supports_model_selection rule changed',
@@ -298,8 +290,20 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
         ),
     },
     {
-      name: 'unrecognized profile match',
-      transform: (text) => text.replace('match options.profile {', 'match options.timeout {'),
+      name: 'DriverId hardcode rejected',
+      transform: (text) =>
+        text.replace(
+          'if !driver.supported_profiles().contains(&options.profile)',
+          'if driver.id() == DriverId::OmpRpc || !driver.supported_profiles().contains(&options.profile)',
+        ),
+    },
+    {
+      name: 'profile match reintroduced',
+      transform: (text) =>
+        text.replace(
+          'let declared = driver.declared();',
+          'match options.profile { _ => {} }\n        let declared = driver.declared();',
+        ),
     },
   ];
   await Promise.all(
@@ -351,6 +355,80 @@ test('A2 fails on present but unrecognized supports_* overrides', async (t) => {
         const result = runDrift(root);
         assertFailsOn(result, 'A2');
         assert.match(result.stdout, /unrecognized supports_/);
+      });
+    }),
+  );
+});
+
+test('A2 fails when profile metadata or the PureReasoning table drifts', async (t) => {
+  const cases = [
+    {
+      name: 'matrix profile column drift',
+      file: 'docs/supported-harnesses.md',
+      transform: (text) =>
+        text.replace(
+          '| `codex` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |',
+          '| `codex` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | no | yes | yes |',
+        ),
+    },
+    {
+      name: 'PureReasoning profile support table cell drift',
+      file: 'docs/supported-harnesses.md',
+      transform: (text) =>
+        text.replace(
+          '| `omp-rpc` | supported | supported |\n',
+          '| `omp-rpc` | supported | protocol_unsupported |\n',
+        ),
+    },
+    {
+      name: 'supported_profiles override changes matrix columns',
+      file: 'crates/agents-hub/src/native/shared/codex.rs',
+      transform: (text) =>
+        text.replace(
+          'vec![SessionProfile::Agentic, SessionProfile::OneShot]',
+          'vec![SessionProfile::Agentic]',
+        ),
+    },
+    {
+      name: 'supported_profiles includes unsupported PureReasoning',
+      file: 'crates/agents-hub/src/native/shared/claude.rs',
+      transform: (text) =>
+        text.replace(
+          'vec![SessionProfile::Agentic]',
+          'vec![SessionProfile::Agentic, SessionProfile::PureReasoning]',
+        ),
+    },
+    {
+      name: 'unrecognized supported_profiles override',
+      file: 'crates/agents-hub/src/native/shared/claude.rs',
+      transform: (text) =>
+        text.replace('vec![SessionProfile::Agentic]', 'self.profile_list()'),
+    },
+    {
+      name: 'pure_reasoning_support helper drift',
+      file: 'crates/agents-hub/src/native/shared/omp_rpc.rs',
+      transform: (text) =>
+        text.replace(
+          'fn pure_reasoning_support() -> PureReasoningSupport {\n    PureReasoningSupport::all(CapabilitySupport::Supported)\n}',
+          'fn pure_reasoning_support() -> PureReasoningSupport {\n    PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)\n}',
+        ),
+    },
+    {
+      name: 'unrecognized pure_reasoning_support override',
+      file: 'crates/agents-hub/src/native/shared/claude.rs',
+      transform: (text) =>
+        text.replace(
+          '    fn pure_reasoning_support(&self) -> PureReasoningSupport {\n        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)\n    }',
+          '    fn pure_reasoning_support(&self) -> PureReasoningSupport {\n        PureReasoningSupport::default()\n    }',
+        ),
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, file, transform }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, file, transform);
+        assertFailsOn(runDrift(root), 'A2');
       });
     }),
   );

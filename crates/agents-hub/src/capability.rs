@@ -10,10 +10,6 @@ pub struct Capabilities {
     pub streaming: bool,
     /// A protocol-level cancel can be requested.
     pub cancel: bool,
-    /// The session reports an empty tool surface before the prompt.
-    pub zero_tool_seal: bool,
-    /// The session reports provider, model, API and base URL.
-    pub destination_attestation: bool,
     /// The driver routes harness permission requests and enforces the permission mode.
     pub permission_policy: bool,
     /// MCP servers can be injected into the session.
@@ -27,8 +23,6 @@ impl Capabilities {
     pub const NAMES: &'static [&'static str] = &[
         "streaming",
         "cancel",
-        "zero_tool_seal",
-        "destination_attestation",
         "permission_policy",
         "mcp_injection",
         "resume",
@@ -39,8 +33,6 @@ impl Capabilities {
     pub const fn covers(self, required: Self) -> bool {
         (!required.streaming || self.streaming)
             && (!required.cancel || self.cancel)
-            && (!required.zero_tool_seal || self.zero_tool_seal)
-            && (!required.destination_attestation || self.destination_attestation)
             && (!required.permission_policy || self.permission_policy)
             && (!required.mcp_injection || self.mcp_injection)
             && (!required.resume || self.resume)
@@ -52,9 +44,6 @@ impl Capabilities {
         Self {
             streaming: self.streaming && observed.streaming,
             cancel: self.cancel && observed.cancel,
-            zero_tool_seal: self.zero_tool_seal && observed.zero_tool_seal,
-            destination_attestation: self.destination_attestation
-                && observed.destination_attestation,
             permission_policy: self.permission_policy && observed.permission_policy,
             mcp_injection: self.mcp_injection && observed.mcp_injection,
             resume: self.resume && observed.resume,
@@ -97,6 +86,33 @@ impl CapabilitySupport {
     }
 }
 
+/// PureReasoning-scoped support levels for the demoted seal and attestation capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PureReasoningSupport {
+    /// The session reports an empty tool surface before the prompt.
+    pub zero_tool_seal: CapabilitySupport,
+    /// The session reports provider, model, API and base URL.
+    pub destination_attestation: CapabilitySupport,
+}
+
+impl PureReasoningSupport {
+    /// Returns a set with both levels set to `level`.
+    #[must_use]
+    pub const fn all(level: CapabilitySupport) -> Self {
+        Self {
+            zero_tool_seal: level,
+            destination_attestation: level,
+        }
+    }
+
+    /// Returns true when both PureReasoning support levels are `Supported`.
+    #[must_use]
+    pub const fn is_supported(&self) -> bool {
+        matches!(self.zero_tool_seal, CapabilitySupport::Supported)
+            && matches!(self.destination_attestation, CapabilitySupport::Supported)
+    }
+}
+
 /// One support level per capability in `Capabilities::NAMES` order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySupportSet {
@@ -104,10 +120,6 @@ pub struct CapabilitySupportSet {
     pub streaming: CapabilitySupport,
     /// The driver implements protocol-level cancellation.
     pub cancel: CapabilitySupport,
-    /// The driver proves an empty tool surface.
-    pub zero_tool_seal: CapabilitySupport,
-    /// The driver proves provider, model, API and base URL.
-    pub destination_attestation: CapabilitySupport,
     /// The driver routes permission requests and enforces the mode.
     pub permission_policy: CapabilitySupport,
     /// The driver injects MCP servers into the session.
@@ -139,8 +151,6 @@ impl CapabilitySupportSet {
         Self {
             streaming: level,
             cancel: level,
-            zero_tool_seal: level,
-            destination_attestation: level,
             permission_policy: level,
             mcp_injection: level,
             resume: level,
@@ -153,8 +163,6 @@ impl CapabilitySupportSet {
         Self {
             streaming: level_from_bool(capabilities.streaming),
             cancel: level_from_bool(capabilities.cancel),
-            zero_tool_seal: level_from_bool(capabilities.zero_tool_seal),
-            destination_attestation: level_from_bool(capabilities.destination_attestation),
             permission_policy: level_from_bool(capabilities.permission_policy),
             mcp_injection: level_from_bool(capabilities.mcp_injection),
             resume: level_from_bool(capabilities.resume),
@@ -167,11 +175,6 @@ impl CapabilitySupportSet {
         Capabilities {
             streaming: matches!(self.streaming, CapabilitySupport::Supported),
             cancel: matches!(self.cancel, CapabilitySupport::Supported),
-            zero_tool_seal: matches!(self.zero_tool_seal, CapabilitySupport::Supported),
-            destination_attestation: matches!(
-                self.destination_attestation,
-                CapabilitySupport::Supported
-            ),
             permission_policy: matches!(self.permission_policy, CapabilitySupport::Supported),
             mcp_injection: matches!(self.mcp_injection, CapabilitySupport::Supported),
             resume: matches!(self.resume, CapabilitySupport::Supported),
@@ -184,8 +187,6 @@ impl CapabilitySupportSet {
         match name {
             "streaming" => Some(self.streaming),
             "cancel" => Some(self.cancel),
-            "zero_tool_seal" => Some(self.zero_tool_seal),
-            "destination_attestation" => Some(self.destination_attestation),
             "permission_policy" => Some(self.permission_policy),
             "mcp_injection" => Some(self.mcp_injection),
             "resume" => Some(self.resume),
@@ -199,11 +200,6 @@ impl CapabilitySupportSet {
         Self {
             streaming: narrowed_level(self.streaming, observed.streaming),
             cancel: narrowed_level(self.cancel, observed.cancel),
-            zero_tool_seal: narrowed_level(self.zero_tool_seal, observed.zero_tool_seal),
-            destination_attestation: narrowed_level(
-                self.destination_attestation,
-                observed.destination_attestation,
-            ),
             permission_policy: narrowed_level(self.permission_policy, observed.permission_policy),
             mcp_injection: narrowed_level(self.mcp_injection, observed.mcp_injection),
             resume: narrowed_level(self.resume, observed.resume),
@@ -217,8 +213,6 @@ impl CapabilitySupportSet {
         match name {
             "streaming" => next.streaming = level,
             "cancel" => next.cancel = level,
-            "zero_tool_seal" => next.zero_tool_seal = level,
-            "destination_attestation" => next.destination_attestation = level,
             "permission_policy" => next.permission_policy = level,
             "mcp_injection" => next.mcp_injection = level,
             "resume" => next.resume = level,
@@ -258,9 +252,36 @@ mod tests {
     }
 
     #[test]
+    fn pure_reasoning_support_checks_both_levels_and_serializes_snake_case() {
+        let supported = PureReasoningSupport::all(CapabilitySupport::Supported);
+        assert!(supported.is_supported());
+        assert!(!PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported).is_supported());
+        assert!(
+            !PureReasoningSupport {
+                zero_tool_seal: CapabilitySupport::Supported,
+                destination_attestation: CapabilitySupport::ProtocolUnsupported,
+            }
+            .is_supported()
+        );
+        let encoded = serde_json::to_value(supported).expect("serialize pure reasoning support");
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "zero_tool_seal": "supported",
+                "destination_attestation": "supported",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<PureReasoningSupport>(encoded)
+                .expect("deserialize pure reasoning support"),
+            supported
+        );
+    }
+
+    #[test]
     fn capability_support_set_names_align_with_capabilities() {
         let all = CapabilitySupportSet::all(CapabilitySupport::Supported);
-        assert_eq!(Capabilities::NAMES.len(), 7);
+        assert_eq!(Capabilities::NAMES.len(), 5);
         for name in Capabilities::NAMES {
             assert_eq!(
                 all.support_for(name),
@@ -272,8 +293,6 @@ mod tests {
         let every = Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: true,
-            destination_attestation: true,
             permission_policy: true,
             mcp_injection: true,
             resume: true,
@@ -283,8 +302,6 @@ mod tests {
         let mixed = CapabilitySupportSet {
             streaming: CapabilitySupport::Supported,
             cancel: CapabilitySupport::Supported,
-            zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
-            destination_attestation: CapabilitySupport::ProtocolUnsupported,
             permission_policy: CapabilitySupport::Supported,
             mcp_injection: CapabilitySupport::NotImplemented,
             resume: CapabilitySupport::Unobserved,
@@ -312,8 +329,6 @@ mod tests {
         let base = CapabilitySupportSet {
             streaming: CapabilitySupport::Supported,
             cancel: CapabilitySupport::Supported,
-            zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
-            destination_attestation: CapabilitySupport::ProtocolUnsupported,
             permission_policy: CapabilitySupport::Supported,
             mcp_injection: CapabilitySupport::NotImplemented,
             resume: CapabilitySupport::Unobserved,
@@ -327,10 +342,6 @@ mod tests {
         assert_eq!(narrowed.streaming, CapabilitySupport::Supported);
         assert_eq!(narrowed.cancel, CapabilitySupport::Supported);
         assert_eq!(narrowed.permission_policy, CapabilitySupport::Unobserved);
-        assert_eq!(
-            narrowed.zero_tool_seal,
-            CapabilitySupport::ProtocolUnsupported
-        );
         assert_eq!(narrowed.mcp_injection, CapabilitySupport::NotImplemented);
         assert_eq!(narrowed.resume, CapabilitySupport::Unobserved);
         let projected = narrowed.to_capabilities();
@@ -348,45 +359,94 @@ mod tests {
     fn capability_support_matrix_matches_builtin_drivers() {
         use crate::{
             AcpDriver, ClaudeDriver, CodexDriver, Driver, DshDriver, OmpRpcDriver, PiRpcDriver,
+            SessionProfile,
         };
         let s = CapabilitySupport::Supported;
         let n = CapabilitySupport::NotImplemented;
         let p = CapabilitySupport::ProtocolUnsupported;
-        let row = |streaming,
-                   cancel,
-                   zero_tool_seal,
-                   destination_attestation,
-                   permission_policy,
-                   mcp_injection,
-                   resume| CapabilitySupportSet {
-            streaming,
-            cancel,
-            zero_tool_seal,
-            destination_attestation,
-            permission_policy,
-            mcp_injection,
-            resume,
-        };
+        let row =
+            |streaming, cancel, permission_policy, mcp_injection, resume| CapabilitySupportSet {
+                streaming,
+                cancel,
+                permission_policy,
+                mcp_injection,
+                resume,
+            };
+        let none = PureReasoningSupport::all(p);
+        let pure = PureReasoningSupport::all(s);
         let acp = AcpDriver::new();
         let claude = ClaudeDriver;
         let codex = CodexDriver;
         let dsh = DshDriver::default();
         let omp = OmpRpcDriver::new();
         let pi = PiRpcDriver::default();
-        let cases: [(&str, CapabilitySupportSet, &dyn Driver); 6] = [
-            ("acp", row(s, s, p, p, s, s, s), &acp),
-            ("claude", row(s, s, p, p, n, s, s), &claude),
-            ("codex", row(s, s, p, p, s, s, s), &codex),
-            ("dsh", row(s, s, p, p, n, p, n), &dsh),
-            ("omp-rpc", row(s, s, s, s, n, n, n), &omp),
-            ("pi-rpc", row(s, s, p, p, p, p, p), &pi),
+        type Case<'a> = (
+            &'a str,
+            CapabilitySupportSet,
+            Vec<SessionProfile>,
+            PureReasoningSupport,
+            &'a dyn Driver,
+        );
+        let cases: [Case; 6] = [
+            (
+                "acp",
+                row(s, s, s, s, s),
+                vec![SessionProfile::Agentic],
+                none,
+                &acp,
+            ),
+            (
+                "claude",
+                row(s, s, n, s, s),
+                vec![SessionProfile::Agentic],
+                none,
+                &claude,
+            ),
+            (
+                "codex",
+                row(s, s, s, s, s),
+                vec![SessionProfile::Agentic, SessionProfile::OneShot],
+                none,
+                &codex,
+            ),
+            (
+                "dsh",
+                row(s, s, n, p, n),
+                vec![SessionProfile::Agentic],
+                none,
+                &dsh,
+            ),
+            (
+                "omp-rpc",
+                row(s, s, n, n, n),
+                vec![SessionProfile::PureReasoning],
+                pure,
+                &omp,
+            ),
+            (
+                "pi-rpc",
+                row(s, s, p, p, p),
+                vec![SessionProfile::Agentic],
+                none,
+                &pi,
+            ),
         ];
-        for (name, expected, driver) in cases {
+        for (name, expected, profiles, pure_reasoning, driver) in cases {
             assert_eq!(driver.support(), expected, "{name} support()");
             assert_eq!(
                 driver.declared(),
                 driver.support().to_capabilities(),
                 "{name} declared() projection"
+            );
+            assert_eq!(
+                driver.supported_profiles(),
+                profiles,
+                "{name} supported_profiles()"
+            );
+            assert_eq!(
+                driver.pure_reasoning_support(),
+                pure_reasoning,
+                "{name} pure_reasoning_support()"
             );
             for capability in Capabilities::NAMES {
                 assert_eq!(
