@@ -16,7 +16,7 @@ roles, platform support, the desktop workbench, and the workspace crate layout.
 | agents-hub default features | `none` |
 | agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `all-drivers` |
 | agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `fixture` |
-| nsh-core | `0.10` |
+| nsh-core | `0.10.1` |
 
 ## Rust and Native Shell hosts
 

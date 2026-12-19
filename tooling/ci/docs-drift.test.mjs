@@ -380,7 +380,7 @@ test('A3 fails when version, MSRV, features or nsh-core drift', async (t) => {
     {
       name: 'nsh-core version',
       file: 'crates/agents-hub-nshm/Cargo.toml',
-      transform: (text) => text.replace('nsh-core = "0.10"', 'nsh-core = "0.11"'),
+      transform: (text) => text.replace('nsh-core = "0.10.1"', 'nsh-core = "0.11"'),
     },
   ];
   await Promise.all(
