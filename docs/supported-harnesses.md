@@ -80,10 +80,10 @@ These are the same seven capabilities expressed as `Driver::support()` levels
 
 | Feature | streaming | cancel | zero_tool_seal | destination_attestation | permission_policy | mcp_injection | resume |
 |---|---|---|---|---|---|---|---|
-| `acp` | supported | supported | protocol_unsupported | protocol_unsupported | supported | not_implemented | not_implemented |
-| `claude` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | not_implemented | not_implemented |
-| `codex` | supported | supported | protocol_unsupported | protocol_unsupported | supported | not_implemented | not_implemented |
-| `dsh` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | protocol_unsupported | not_implemented |
+| `acp` | supported | supported | protocol_unsupported | protocol_unsupported | supported | supported | supported |
+| `claude` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | supported | supported |
+| `codex` | supported | supported | protocol_unsupported | protocol_unsupported | supported | supported | supported |
+| `dsh` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | protocol_unsupported | supported |
 | `omp-rpc` | supported | supported | supported | supported | not_implemented | not_implemented | not_implemented |
 | `pi-rpc` | supported | supported | protocol_unsupported | protocol_unsupported | protocol_unsupported | protocol_unsupported | protocol_unsupported |
 
@@ -127,15 +127,57 @@ Column meaning and derivation:
 - `zero_tool_seal` and `destination_attestation` are `protocol_unsupported` for
   every driver except `omp-rpc`: none of those protocols can prove an empty tool
   surface or attest provider, model, API or base URL. `omp-rpc` supports both
-  today (PureReasoning seal and attestation).
-- `resume` and `mcp_injection` are `not_implemented` where the runtime protocol
-  offers a surface the driver does not route yet (ACP `loadSession` and
-  `mcpCapabilities`, Claude `--resume`/`--mcp-config`, Codex `thread/resume` and
-  per-thread `config`, DSH `session/resume`). DSH `mcp_injection` is
-  `protocol_unsupported` (no MCP surface in the SDK). For `omp-rpc` both are
-  `not_implemented` by the sealed PureReasoning driver profile
-  (`--no-session --no-tools`), not an omp CLI limit; PiRPC is
-  `protocol_unsupported` across the board.
+  today (PureReasoning seal and attestation). The Codex and ACP destination
+  attestation audits kept `protocol_unsupported`: Codex thread responses echo
+  `model`/`modelProvider` labels only (no provider wire API or base URL) and ACP
+  initialize advertises no destination attestation.
+- `resume` means the driver accepts a caller-supplied runtime-native session or
+  thread id (`SessionOptions.resume` / `ContractView.resume`) and resumes it over
+  the runtime protocol after validating the token (1 to 512 ASCII graphic bytes,
+  agentic sessions only). `mcp_injection` means the driver accepts validated
+  `McpServer` / `McpServerView` entries for an agentic session: `stdio` with a
+  bare `program`, bounded `args` and `env_keys` names only, or `http`/`sse` URLs;
+  environment values are read inside the kernel from the hub process environment
+  at spawn for the listed keys only and never cross NSHM, caller input or error
+  messages. A driver admits `resume` or MCP only when its level is `supported`;
+  non-agentic profiles return `INVALID_INPUT`, unsupported drivers return
+  `UNSUPPORTED` before any spawn.
+- `acp` `resume`/`mcp_injection` are `supported`: the probe and session gate on
+  the peer's `loadSession` and `mcpCapabilities` advertisement (`session/load` for
+  resume; `mcpServers` in `session/new` and `session/load`, stdio always and
+  http/sse only when advertised). An unadvertised load-session or transport
+  returns `UNSUPPORTED` before any session request; a peer rejection maps to
+  `CAPABILITY_UNPROVEN`. Installed opencode 2.3.2 (http only) and kimi 2.7.2
+  (http and sse) advertise `loadSession` and report `supported` in real loopback
+  probe rows.
+- `claude` `resume`/`mcp_injection` are `supported` from fixture argv/JSON
+  evidence (`--resume <token>`, `--mcp-config` with stdio/http/sse): the real
+  `claude` binary is absent on this host, so claude has no real-binary row and
+  its real conformance stays `unsupported` (disclosed).
+- `codex` `resume`/`mcp_injection` are `supported` through `thread/resume` and
+  per-thread `config.mcp_servers` (stdio only; http/sse are refused with
+  `UNSUPPORTED`). Real loopback rows on installed codex-cli 0.177.4 prove
+  thread resume and MCP config injection in a private HOME with zero credentials.
+- `dsh` `resume` is `supported` through `session/resume` (real dsh 0.3.0-rc.3
+  persisted-private-HOME row). DSH `mcp_injection` is `protocol_unsupported`:
+  the SDK JSON-RPC protocol has no MCP injection field. The installed SDK profile
+  mounts an MCP manager configurable through a profile/home patch, but the driver
+  authors no profile patches and refuses non-empty MCP servers with `UNSUPPORTED`.
+- For `omp-rpc`, `mcp_injection` and `resume` are `not_implemented` by the sealed
+  PureReasoning driver profile (`--no-session --no-tools`, hub rejects agentic),
+  not an omp CLI limit; the omp CLI exposes resume/session flags for its own
+  profiles. Direct opens refuse PureReasoning resume/MCP as `INVALID_INPUT` and
+  agentic resume/MCP as `UNSUPPORTED` before spawn, and the real omp boundary row
+  observes zero spawns. PiRPC is `protocol_unsupported` across the board
+  (`get_state`/`prompt`/`abort` only, `--no-session` pinned); its binary is
+  absent on this host.
+- Probe observation: an ACP probe narrows levels from the peer's advertisement;
+  claude, codex and dsh probes record the implemented resume/MCP levels from
+  driver stack and handshake evidence without exercising a resume/MCP session
+  during the probe; `omp-rpc` probe refuses `CONSENT_MISSING` before any report,
+  so its levels are read through `support()` or `capabilitySupport`. A `supported`
+  level not observed in the handshake becomes `unobserved` and its negotiated bool
+  becomes `false`.
 
 ## Verification tiers
 
@@ -144,8 +186,10 @@ Column meaning and derivation:
 - **Fixture-verified:** deterministic fixture tests under
   `crates/agents-hub-fixtures/tests/` exercise wire behavior for ACP, Claude, Codex, DSH,
   `omp-rpc` and `pi-rpc`, including handshakes, streaming frames, cancellation,
-  refusals, reclaim proofs and PureReasoning prelude seals. Fixture tests use no real
-  harness binaries, credentials or network and never count as real-binary verification.
+  resume/MCP wire mapping and refusals, reclaim proofs and PureReasoning prelude seals.
+  Fixture tests use no real harness binaries, credentials or network and never count as
+  real-binary verification; claude resume/MCP is fixture-only because the real binary is
+  absent on this host.
 - **Real-binary-verified:** per-host runs use `scripts/real-binary-matrix.sh` in `host`,
   `container` (requires `nix develop`) or `dry-run` mode, driven by pinned rows in
   `scripts/real-binary-matrix.json` and the `agents-hub-conformance` runner with a
