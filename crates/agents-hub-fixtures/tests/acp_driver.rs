@@ -17,9 +17,9 @@ use agents_hub::supervise::{
 };
 use agents_hub::{
     AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame,
-    TurnRequest, VerifiedRuntime,
+    FrameSink, McpServer, McpTransport, PermissionMode, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
+    VerifiedRuntime,
 };
 use tempfile::TempDir;
 
@@ -39,7 +39,10 @@ fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
         };
         for text in [format!("{error}"), format!("{error:?}")] {
             for token in forbidden {
-                assert!(!text.contains(token), "error chain leaked {token:?}: {text}");
+                assert!(
+                    !text.contains(token),
+                    "error chain leaked {token:?}: {text}"
+                );
             }
         }
         current = error.source();
@@ -1150,10 +1153,7 @@ async fn probe_advertisement_drives_support_levels() {
         .probe(&harness.runtime, &harness.registry)
         .await
         .expect("probe bare peer");
-    assert_eq!(
-        bare.support.resume,
-        CapabilitySupport::ProtocolUnsupported
-    );
+    assert_eq!(bare.support.resume, CapabilitySupport::ProtocolUnsupported);
     assert_eq!(bare.support.mcp_injection, CapabilitySupport::Supported);
     assert!(!bare.negotiated.resume);
     assert!(bare.negotiated.mcp_injection);
@@ -1209,10 +1209,7 @@ async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
                 transport: McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: vec!["--stdio".to_owned(), "serve".to_owned()],
-                    env_keys: vec![
-                        "MCP_EXTRA_VALUE".to_owned(),
-                        "MCP_ABSENT_VALUE".to_owned(),
-                    ],
+                    env_keys: vec!["MCP_EXTRA_VALUE".to_owned(), "MCP_ABSENT_VALUE".to_owned()],
                 },
             },
             McpServer {
@@ -1432,7 +1429,10 @@ async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
     let requests = harness.read_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["method"], "session/new");
-    assert_eq!(requests[0]["params"]["mcpServers"][0]["name"], "local-tools");
+    assert_eq!(
+        requests[0]["params"]["mcpServers"][0]["name"],
+        "local-tools"
+    );
     session.close().await.expect("close");
 }
 

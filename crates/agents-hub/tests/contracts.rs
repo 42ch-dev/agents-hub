@@ -1080,13 +1080,7 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         let server = mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]);
         assert_invalid(&server, key, &[key]);
     }
-    for server in [
-        too_many,
-        long_arg,
-        nul_arg,
-        too_many_keys,
-        duplicate,
-    ] {
+    for server in [too_many, long_arg, nul_arg, too_many_keys, duplicate] {
         let error = validate_mcp_server(&server).expect_err("invalid stdio");
         assert!(
             error.message.contains("fixture"),
@@ -1102,7 +1096,10 @@ fn mcp_server_validation_rejects_bad_urls() {
     let invalid = [
         ("empty url", String::new()),
         ("long url", long_url),
-        ("newline url", "https://fixture.invalid/mcp\nmarker".to_owned()),
+        (
+            "newline url",
+            "https://fixture.invalid/mcp\nmarker".to_owned(),
+        ),
         ("space url", "https://fixture.invalid/a b".to_owned()),
         ("tab url", "https://fixture.invalid/\tmarker".to_owned()),
         ("ftp scheme", "ftp://fixture.invalid/mcp".to_owned()),
@@ -1112,8 +1109,14 @@ fn mcp_server_validation_rejects_bad_urls() {
         ("empty host", "https:///mcp".to_owned()),
         ("port only host", "http://:8080/mcp".to_owned()),
         ("user only", "http://user@fixture.invalid/mcp".to_owned()),
-        ("user info", "https://user:password@fixture.invalid/mcp".to_owned()),
-        ("fragment", "https://fixture.invalid/mcp#fragment-marker".to_owned()),
+        (
+            "user info",
+            "https://user:password@fixture.invalid/mcp".to_owned(),
+        ),
+        (
+            "fragment",
+            "https://fixture.invalid/mcp#fragment-marker".to_owned(),
+        ),
     ];
     for (label, url) in invalid {
         for transport in [

@@ -463,7 +463,11 @@ async fn run() -> Result<()> {
                 }
                 let capabilities = AgentCapabilities::new()
                     .load_session(advertised.load_session)
-                    .mcp_capabilities(McpCapabilities::new().http(advertised.http).sse(advertised.sse));
+                    .mcp_capabilities(
+                        McpCapabilities::new()
+                            .http(advertised.http)
+                            .sse(advertised.sse),
+                    );
                 responder.respond(
                     InitializeResponse::new(initialize.protocol_version)
                         .agent_capabilities(capabilities),

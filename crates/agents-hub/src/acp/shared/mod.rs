@@ -768,18 +768,18 @@ impl AcpDriver {
                         )));
                         return Ok(());
                     }
-                    let mcp_servers =
-                        match map_mcp_servers(requested_mcp, &init.agent_capabilities) {
-                            Ok(servers) => servers,
-                            Err(error) => {
-                                let _ = ready_tx.send(Err(error));
-                                return Ok(());
-                            }
-                        };
+                    let mcp_servers = match map_mcp_servers(requested_mcp, &init.agent_capabilities)
+                    {
+                        Ok(servers) => servers,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
+                            return Ok(());
+                        }
+                    };
                     task_trace.set_stage(HandshakeStage::SessionNew);
                     let session_id = if let Some(token) = resume {
-                        let request = LoadSessionRequest::new(token.clone(), cwd)
-                            .mcp_servers(mcp_servers);
+                        let request =
+                            LoadSessionRequest::new(token.clone(), cwd).mcp_servers(mcp_servers);
                         match tokio::time::timeout(
                             deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
                             connection.send_request(request).block_task(),
@@ -1251,15 +1251,9 @@ mod tests {
         let unsupported = support_from_agent(&AgentCapabilities::new());
         assert_eq!(unsupported.streaming, CapabilitySupport::Supported);
         assert_eq!(unsupported.cancel, CapabilitySupport::Supported);
-        assert_eq!(
-            unsupported.permission_policy,
-            CapabilitySupport::Supported
-        );
+        assert_eq!(unsupported.permission_policy, CapabilitySupport::Supported);
         assert_eq!(unsupported.mcp_injection, CapabilitySupport::Supported);
-        assert_eq!(
-            unsupported.resume,
-            CapabilitySupport::ProtocolUnsupported
-        );
+        assert_eq!(unsupported.resume, CapabilitySupport::ProtocolUnsupported);
         assert_eq!(
             unsupported.zero_tool_seal,
             CapabilitySupport::ProtocolUnsupported
