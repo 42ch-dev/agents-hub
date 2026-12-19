@@ -17,9 +17,9 @@ use agents_hub::supervise::{
 };
 use agents_hub::{
     AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
-    VerifiedRuntime,
+    FrameSink, McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use tempfile::TempDir;
 
@@ -276,8 +276,6 @@ fn declared() -> Capabilities {
     Capabilities {
         streaming: true,
         cancel: true,
-        zero_tool_seal: false,
-        destination_attestation: false,
         permission_policy: true,
         mcp_injection: true,
         resume: true,
@@ -382,6 +380,22 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
     assert_eq!(report.negotiated, report.support.to_capabilities());
     assert!(report.handshake > Duration::ZERO);
     assert!(report.handshake < Duration::from_secs(5));
+    assert_eq!(
+        harness.driver.supported_profiles(),
+        vec![SessionProfile::Agentic]
+    );
+    assert_eq!(
+        harness.driver.pure_reasoning_support(),
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
+    assert_eq!(
+        report.supported_profiles,
+        harness.driver.supported_profiles()
+    );
+    assert_eq!(
+        report.pure_reasoning_support,
+        harness.driver.pure_reasoning_support()
+    );
 }
 
 #[tokio::test]
@@ -1143,6 +1157,14 @@ async fn probe_advertisement_drives_support_levels() {
     assert_eq!(report.support.resume, CapabilitySupport::Supported);
     assert_eq!(report.support.mcp_injection, CapabilitySupport::Supported);
     assert_eq!(report.support, harness.driver.support());
+    assert_eq!(
+        report.supported_profiles,
+        vec![SessionProfile::Agentic]
+    );
+    assert_eq!(
+        report.pure_reasoning_support,
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
     assert!(report.negotiated.resume);
     assert!(report.negotiated.mcp_injection);
     assert_eq!(report.negotiated, report.support.to_capabilities());
@@ -1155,6 +1177,8 @@ async fn probe_advertisement_drives_support_levels() {
         .expect("probe bare peer");
     assert_eq!(bare.support.resume, CapabilitySupport::ProtocolUnsupported);
     assert_eq!(bare.support.mcp_injection, CapabilitySupport::Supported);
+    assert_eq!(bare.supported_profiles, report.supported_profiles);
+    assert_eq!(bare.pure_reasoning_support, report.pure_reasoning_support);
     assert!(!bare.negotiated.resume);
     assert!(bare.negotiated.mcp_injection);
 
@@ -1165,6 +1189,8 @@ async fn probe_advertisement_drives_support_levels() {
         .await
         .expect("probe full peer");
     assert_eq!(full.support, harness.driver.support());
+    assert_eq!(full.supported_profiles, report.supported_profiles);
+    assert_eq!(full.pure_reasoning_support, report.pure_reasoning_support);
     assert!(full.negotiated.resume);
     assert!(full.negotiated.mcp_injection);
 }
@@ -1185,8 +1211,6 @@ async fn advertised_load_session_grants_resume_and_mcp_capabilities() {
     assert!(capabilities.streaming);
     assert!(capabilities.cancel);
     assert!(capabilities.permission_policy);
-    assert!(!capabilities.zero_tool_seal);
-    assert!(!capabilities.destination_attestation);
     assert!(capabilities.mcp_injection);
     assert!(capabilities.resume);
     let requests = harness.read_requests();

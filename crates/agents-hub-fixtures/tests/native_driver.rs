@@ -13,9 +13,9 @@ use agents_hub::supervise::Supervisor;
 use agents_hub::{
     AcpDriver, AgentsHub, Capabilities, CapabilitySupport, CatalogSource, ClaudeDriver,
     CodexDriver, Driver, DriverId, DshDriver, FrameSink, McpServer, McpTransport, ModelInfo,
-    ModelSelection, OmpRpcDriver, OneShotTask, PermissionMode, PiRpcDriver, ProviderInfo, Refusal,
-    Refused, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest, readonly_reason,
+    ModelSelection, OmpRpcDriver, OneShotTask, PermissionMode, PiRpcDriver, ProviderInfo,
+    PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, readonly_reason,
 };
 use tempfile::TempDir;
 
@@ -923,8 +923,6 @@ async fn probe_and_session_capabilities_are_honest() {
         Capabilities {
             streaming: true,
             cancel: true,
-            zero_tool_seal: false,
-            destination_attestation: false,
             permission_policy: true,
             mcp_injection: false,
             resume: false,
@@ -938,16 +936,24 @@ async fn probe_and_session_capabilities_are_honest() {
         declared_support.permission_policy,
         CapabilitySupport::Supported
     );
-    assert_eq!(
-        declared_support.zero_tool_seal,
-        CapabilitySupport::ProtocolUnsupported
-    );
-    assert_eq!(
-        declared_support.destination_attestation,
-        CapabilitySupport::ProtocolUnsupported
-    );
     assert_eq!(declared_support.mcp_injection, CapabilitySupport::Supported);
     assert_eq!(declared_support.resume, CapabilitySupport::Supported);
+    assert_eq!(
+        CodexDriver.supported_profiles(),
+        vec![SessionProfile::Agentic, SessionProfile::OneShot]
+    );
+    assert_eq!(
+        CodexDriver.pure_reasoning_support(),
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
+    assert_eq!(
+        report.supported_profiles,
+        CodexDriver.supported_profiles()
+    );
+    assert_eq!(
+        report.pure_reasoning_support,
+        CodexDriver.pure_reasoning_support()
+    );
     // Initialize proves the handshake only; resume and MCP are declared by the
     // driver but unobserved until a session exercises them.
     assert_eq!(report.support.streaming, CapabilitySupport::Supported);
@@ -955,14 +961,6 @@ async fn probe_and_session_capabilities_are_honest() {
     assert_eq!(
         report.support.permission_policy,
         CapabilitySupport::Supported
-    );
-    assert_eq!(
-        report.support.zero_tool_seal,
-        CapabilitySupport::ProtocolUnsupported
-    );
-    assert_eq!(
-        report.support.destination_attestation,
-        CapabilitySupport::ProtocolUnsupported
     );
     assert_eq!(report.support.mcp_injection, CapabilitySupport::Unobserved);
     assert_eq!(report.support.resume, CapabilitySupport::Unobserved);
@@ -1720,6 +1718,10 @@ async fn one_shot_is_unsupported_on_non_codex_drivers() {
         assert_eq!(driver.id(), id);
         assert!(!driver.supports_one_shot(), "{id:?}");
         assert!(!driver.supports_model_selection(), "{id:?}");
+        assert!(
+            !driver.supported_profiles().contains(&SessionProfile::OneShot),
+            "{id:?}"
+        );
         let hub = AgentsHub::with_drivers(vec![driver], cwd.path());
         let verified = agents_hub::VerifiedRuntime::verify(
             "fixture".to_owned(),
@@ -2487,10 +2489,10 @@ async fn codex_destination_attestation_remains_protocol_unsupported() {
     // thread/start and thread/resume echo model/modelProvider labels only; no
     // response attests provider wire API or base URL.
     assert_eq!(
-        report.support.destination_attestation,
+        report.pure_reasoning_support.destination_attestation,
         CapabilitySupport::ProtocolUnsupported
     );
-    assert!(!report.negotiated.destination_attestation);
+    assert!(!report.pure_reasoning_support.is_supported());
     let session = fixture
         .open_with(
             &registry,
