@@ -80,7 +80,10 @@ type FakeSession = {
 type FakeHubOptions = {
   capabilities?: CapabilityView;
   support?: CapabilitySupportView;
+  capabilitiesFor?: (runtime: RuntimeView) => CapabilityView;
+  supportFor?: (runtime: RuntimeView) => CapabilitySupportView;
   catalog?: ModelCatalogView;
+  listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
   discover?: () => Promise<DiscoveryView>;
   probe?: () => Promise<ProbeView>;
   openSession?: () => Promise<FakeSession>;
@@ -89,9 +92,11 @@ type FakeHubOptions = {
 function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
   const hub = {
     discover: options.discover ?? (async () => discovery),
-    capabilities: () => options.capabilities ?? READY_CAPABILITIES,
-    capabilitySupport: () => options.support ?? READY_SUPPORT,
-    listModels: async () => options.catalog ?? EMPTY_CATALOG,
+    capabilities: (runtime: RuntimeView) =>
+      options.capabilitiesFor?.(runtime) ?? options.capabilities ?? READY_CAPABILITIES,
+    capabilitySupport: (runtime: RuntimeView) =>
+      options.supportFor?.(runtime) ?? options.support ?? READY_SUPPORT,
+    listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
     probe:
       options.probe ??
       (async () => {
@@ -266,6 +271,82 @@ const ATTENTION_RETRY_REFRESHED: DiscoveryView = {
   ],
 };
 
+// Capture fixture: omp/codex/opencode runtimes with distinct support categories,
+// a 381-model omp catalog, collapsed not-installed rows and Needs attention rows.
+const OMP_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000201",
+  entry: "omp",
+};
+const CAPTURE_CODEX_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000202",
+  entry: "codex",
+};
+const OPENCODE_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000203",
+  entry: "opencode",
+};
+
+const OMP_CAPTURE_SUPPORT: CapabilitySupportView = {
+  ...READY_SUPPORT,
+  permissionPolicy: "not_implemented",
+};
+
+const CODEX_CAPTURE_SUPPORT: CapabilitySupportView = {
+  streaming: "supported",
+  cancel: "unobserved",
+  zeroToolSeal: "protocol_unsupported",
+  destinationAttestation: "unobserved",
+  permissionPolicy: "supported",
+  mcpInjection: "protocol_unsupported",
+  resume: "not_implemented",
+};
+
+const OPENCODE_CAPTURE_SUPPORT: CapabilitySupportView = {
+  streaming: "supported",
+  cancel: "supported",
+  zeroToolSeal: "not_implemented",
+  destinationAttestation: "not_implemented",
+  permissionPolicy: "not_implemented",
+  mcpInjection: "not_implemented",
+  resume: "not_implemented",
+};
+
+const CAPTURE_SUPPORTS: Record<string, CapabilitySupportView> = {
+  omp: OMP_CAPTURE_SUPPORT,
+  codex: CODEX_CAPTURE_SUPPORT,
+  opencode: OPENCODE_CAPTURE_SUPPORT,
+};
+
+const CAPTURE_DISCOVERY: DiscoveryView = {
+  runtimes: [OMP_RUNTIME, CAPTURE_CODEX_RUNTIME, OPENCODE_RUNTIME],
+  notInstalled: ["kimi", "claude", "dsh"],
+  probeFailed: ["hermes", "pi"],
+  untrusted: ["grok"],
+  adaptations: [
+    { entry: "omp", status: "ready", reason: "none", support: OMP_CAPTURE_SUPPORT },
+    { entry: "codex", status: "ready", reason: "none", support: CODEX_CAPTURE_SUPPORT },
+    { entry: "opencode", status: "ready", reason: "none", support: OPENCODE_CAPTURE_SUPPORT },
+    { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+    { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+    { entry: "dsh", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
+    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
+    { entry: "pi", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
+  ],
+  spellings: [
+    ...DISCOVERY_SPELLINGS,
+    { spelling: "opencode", entry: "opencode" },
+  ],
+};
+
+function captureHub(): AgentsHub {
+  return fakeHub(CAPTURE_DISCOVERY, {
+    supportFor: (runtime) => CAPTURE_SUPPORTS[runtime.entry] ?? READY_SUPPORT,
+    listModels: async (runtime) =>
+      runtime.entry === "omp" ? catalog381() : EMPTY_CATALOG,
+  });
+}
+
 function createScenarioHub(): AgentsHub {
   switch (host.params.scenario) {
     case "catalog-381":
@@ -290,6 +371,8 @@ function createScenarioHub(): AgentsHub {
         },
       });
     }
+    case "capture":
+      return captureHub();
     case "support-mixed":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
         capabilities: MIXED_CAPABILITIES,
@@ -311,7 +394,7 @@ function createScenarioHub(): AgentsHub {
         }),
       });
     default:
-      return fakeHub(INSPECTION_DISCOVERY);
+      return captureHub();
   }
 }
 
