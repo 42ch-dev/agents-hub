@@ -380,13 +380,14 @@ mod tests {
         let dsh = DshDriver::default();
         let omp = OmpRpcDriver::new();
         let pi = PiRpcDriver::default();
-        let cases: [(
-            &str,
+        type Case<'a> = (
+            &'a str,
             CapabilitySupportSet,
             Vec<SessionProfile>,
             PureReasoningSupport,
-            &dyn Driver,
-        ); 6] = [
+            &'a dyn Driver,
+        );
+        let cases: [Case; 6] = [
             (
                 "acp",
                 row(s, s, s, s, s),

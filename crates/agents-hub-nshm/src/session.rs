@@ -145,15 +145,15 @@ impl Session {
             }
             _ => return Err(invalid()),
         };
-        if let TurnRequest::PureReasoning(pure) = &request {
-            if !session.pure_reasoning_support().is_supported() {
-                session
-                    .attest()
-                    .await
-                    .map_err(refusal_to_js_error)?
-                    .check_prelude(&pure.destination)
-                    .map_err(refusal_to_js_error)?;
-            }
+        if let TurnRequest::PureReasoning(pure) = &request
+            && !session.pure_reasoning_support().is_supported()
+        {
+            session
+                .attest()
+                .await
+                .map_err(refusal_to_js_error)?
+                .check_prelude(&pure.destination)
+                .map_err(refusal_to_js_error)?;
         }
         Ok(request)
     }
