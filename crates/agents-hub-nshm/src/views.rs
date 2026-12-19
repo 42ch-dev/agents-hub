@@ -6,7 +6,8 @@ use agents_hub::supervise::{
 };
 use agents_hub::{
     AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, CatalogSource, ClientInfo,
-    ModelCatalog, ModelInfo, ProviderInfo, Refusal, StopReason, TurnOutcome,
+    McpServer, McpTransport, ModelCatalog, ModelInfo, ProviderInfo, Refusal, StopReason,
+    TurnOutcome,
 };
 use nsh_core::element::{JsError, JsObject, PropEnum};
 use serde_json::Value;
@@ -177,6 +178,60 @@ impl From<agents_hub::ModelSelection> for ModelSelectionView {
     }
 }
 
+/// MCP transport kind requested for an agentic session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum McpTransportView {
+    /// Local stdio transport.
+    #[prop(rename = "stdio")]
+    Stdio,
+    /// Remote HTTP transport.
+    #[prop(rename = "http")]
+    Http,
+    /// Remote SSE transport.
+    #[prop(rename = "sse")]
+    Sse,
+}
+
+/// One MCP server requested for an agentic session; secret values stay out of the view.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct McpServerView {
+    /// Caller-visible server name.
+    pub name: String,
+    /// Transport used to reach the server.
+    pub transport: McpTransportView,
+    /// Bare stdio program name when the transport is stdio.
+    pub program: Option<String>,
+    /// Stdio program arguments when the transport is stdio.
+    pub args: Option<Vec<String>>,
+    /// Variable names read from the hub process at launch when the transport is stdio.
+    pub env_keys: Option<Vec<String>>,
+    /// Remote endpoint URL when the transport is HTTP or SSE.
+    pub url: Option<String>,
+}
+
+impl From<McpServerView> for McpServer {
+    fn from(server: McpServerView) -> Self {
+        let transport = match server.transport {
+            McpTransportView::Stdio => McpTransport::Stdio {
+                command: server.program.unwrap_or_default(),
+                args: server.args.unwrap_or_default(),
+                env_keys: server.env_keys.unwrap_or_default(),
+            },
+            McpTransportView::Http => McpTransport::Http {
+                url: server.url.unwrap_or_default(),
+            },
+            McpTransportView::Sse => McpTransport::Sse {
+                url: server.url.unwrap_or_default(),
+            },
+        };
+        Self {
+            name: server.name,
+            transport,
+        }
+    }
+}
+
 /// Closed permission mode for an agentic session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub enum PermissionMode {
@@ -218,6 +273,10 @@ pub struct ContractView {
     pub timeout_ms: Option<u64>,
     /// Optional model override for an agentic session.
     pub model: Option<ModelSelectionView>,
+    /// Optional token identifying a prior session to resume.
+    pub resume: Option<String>,
+    /// MCP servers requested for an agentic session.
+    pub mcp_servers: Option<Vec<McpServerView>>,
 }
 
 /// Exact turn request union.

@@ -322,6 +322,8 @@ fn session_options_and_one_shot_views_parse_strictly() {
         "timeoutMs?: number | null;",
         "model?: ModelSelectionView | null;",
         "deadlineMs?: number | null;",
+        "resume?: string | null;",
+        "mcpServers?: (McpServerView)[] | null;",
     ] {
         assert!(
             declarations.contains(field),
@@ -371,6 +373,201 @@ fn session_options_and_one_shot_views_parse_strictly() {
         }))
         .expect_err("negative deadline must fail");
     assert!(error.0.contains("deadlineMs"), "unexpected: {}", error.0);
+}
+
+#[test]
+fn contract_view_parses_resume_and_mcp_servers_strictly() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<agents_hub_nshm::McpServerView>();
+    assert_send_sync::<agents_hub_nshm::McpTransportView>();
+    let declarations = declarations().declarations;
+    for field in [
+        "export interface McpServerView {",
+        "transport: McpTransportView;",
+        "program?: string | null;",
+        "args?: (string)[] | null;",
+        "envKeys?: (string)[] | null;",
+        "url?: string | null;",
+        "resume?: string | null;",
+        "mcpServers?: (McpServerView)[] | null;",
+    ] {
+        assert!(
+            declarations.contains(field),
+            "missing MCP declaration {field}:\n{declarations}"
+        );
+    }
+    assert!(declarations.contains("export type McpTransportView = \"stdio\" | \"http\" | \"sse\";"));
+    let contract: agents_hub_nshm::ContractView = nsh_core::element::from_json(
+        &serde_json::json!({
+            "profile": "agentic",
+            "resume": "resume-token",
+            "mcpServers": [
+                {
+                    "name": "stdio",
+                    "transport": "stdio",
+                    "program": "fixture-mcp",
+                    "args": ["--stdio"],
+                    "envKeys": ["CUSTOM_MODE"]
+                },
+                {"name": "http", "transport": "http", "url": "https://fixture.invalid/mcp"},
+                {"name": "sse", "transport": "sse", "url": "https://fixture.invalid/sse"}
+            ]
+        }),
+    )
+    .expect("contract with resume and mcp servers");
+    assert_eq!(contract.resume.as_deref(), Some("resume-token"));
+    let views = contract.mcp_servers.expect("mcp servers");
+    assert_eq!(views.len(), 3);
+    assert_eq!(views[0].name, "stdio");
+    assert_eq!(
+        views[0].transport,
+        agents_hub_nshm::McpTransportView::Stdio
+    );
+    assert_eq!(views[0].program.as_deref(), Some("fixture-mcp"));
+    assert_eq!(views[0].args, Some(vec!["--stdio".to_owned()]));
+    assert_eq!(views[0].env_keys, Some(vec!["CUSTOM_MODE".to_owned()]));
+    assert_eq!(views[0].url, None);
+    assert_eq!(views[1].transport, agents_hub_nshm::McpTransportView::Http);
+    assert_eq!(
+        views[1].url.as_deref(),
+        Some("https://fixture.invalid/mcp")
+    );
+    assert_eq!(views[2].transport, agents_hub_nshm::McpTransportView::Sse);
+    let converted: Vec<agents_hub::McpServer> = views.into_iter().map(Into::into).collect();
+    assert_eq!(
+        converted[0],
+        agents_hub::McpServer {
+            name: "stdio".into(),
+            transport: agents_hub::McpTransport::Stdio {
+                command: "fixture-mcp".into(),
+                args: vec!["--stdio".into()],
+                env_keys: vec!["CUSTOM_MODE".into()],
+            },
+        }
+    );
+    assert_eq!(
+        converted[1].transport,
+        agents_hub::McpTransport::Http {
+            url: "https://fixture.invalid/mcp".into(),
+        }
+    );
+    assert_eq!(
+        converted[2].transport,
+        agents_hub::McpTransport::Sse {
+            url: "https://fixture.invalid/sse".into(),
+        }
+    );
+    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
+        &serde_json::json!({
+            "profile": "agentic",
+            "mcpServers": [{"name": "bad", "transport": "websocket"}]
+        }),
+    )
+    .expect_err("unknown transport must fail");
+    assert!(error.0.contains("transport"), "unexpected: {}", error.0);
+    let error = nsh_core::element::from_json::<agents_hub_nshm::ContractView>(
+        &serde_json::json!({
+            "profile": "agentic",
+            "mcpServers": [{
+                "name": "bad",
+                "transport": "http",
+                "url": "https://fixture.invalid/mcp",
+                "envValues": ["x"]
+            }]
+        }),
+    )
+    .expect_err("unknown field must fail");
+    assert!(
+        error.0.contains("envValues") || error.0.contains("unknown"),
+        "unexpected: {}",
+        error.0
+    );
+}
+
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn open_session_rejects_invalid_and_unsupported_resume_and_mcp() {
+    use agents_hub_nshm::{
+        AgentsHub, ContractView, McpServerView, McpTransportView, OpenOptions,
+    };
+    use nsh_core::prelude::Instance;
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let view = AgentsHub::discover(instance.clone())
+        .await
+        .expect("discover");
+    let runtime = view
+        .runtimes
+        .into_iter()
+        .find(|runtime| runtime.entry == "fixture-scripted")
+        .expect("scripted runtime");
+    let server = |name: &str| McpServerView {
+        name: name.to_owned(),
+        transport: McpTransportView::Http,
+        program: None,
+        args: None,
+        env_keys: None,
+        url: Some("https://fixture.invalid/mcp".to_owned()),
+    };
+    let contract = |profile: &str,
+                    resume: Option<String>,
+                    mcp_servers: Option<Vec<McpServerView>>| ContractView {
+        profile: profile.to_owned(),
+        permission_mode: None,
+        cwd: None,
+        timeout_ms: None,
+        model: None,
+        resume,
+        mcp_servers,
+    };
+    let cases = [
+        (
+            contract("agentic", Some("bad token".to_owned()), None),
+            "INVALID_INPUT",
+            vec!["bad token"],
+        ),
+        (
+            contract("agentic", Some("resume-token".to_owned()), None),
+            "UNSUPPORTED",
+            vec!["resume-token"],
+        ),
+        (
+            contract("agentic", None, Some(vec![server("Bad Name")])),
+            "INVALID_INPUT",
+            vec!["Bad Name"],
+        ),
+        (
+            contract("agentic", None, Some(vec![server("valid-mcp")])),
+            "UNSUPPORTED",
+            vec!["fixture.invalid"],
+        ),
+        (
+            contract("pure_reasoning", Some("resume-token".to_owned()), None),
+            "INVALID_INPUT",
+            vec!["resume-token"],
+        ),
+        (
+            contract("pure_reasoning", None, Some(vec![server("valid-mcp")])),
+            "INVALID_INPUT",
+            vec!["fixture.invalid"],
+        ),
+    ];
+    for (contract, expected, supplied) in cases {
+        let error = match AgentsHub::open_session(instance.clone(), runtime.clone(), contract).await
+        {
+            Ok(_) => panic!("invalid or unsupported resume/MCP must be refused"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), Some(expected));
+        assert_refusal_redacted(&error, &supplied, Some(root.path()));
+    }
+    AgentsHub::close(instance).await.expect("close hub");
 }
 
 #[cfg(feature = "fixture")]
@@ -829,6 +1026,8 @@ async fn register_acp_agent_fixture_round_trip() {
             cwd: None,
             timeout_ms: None,
             model: None,
+            resume: None,
+            mcp_servers: None,
         },
     )
     .await
@@ -914,6 +1113,8 @@ async fn permission_mode_on_pure_reasoning_is_invalid_input() {
             cwd: None,
             timeout_ms: None,
             model: None,
+            resume: None,
+            mcp_servers: None,
         },
     )
     .await
@@ -934,6 +1135,8 @@ async fn permission_mode_on_pure_reasoning_is_invalid_input() {
                 provider: Some("provider".to_owned()),
                 model_id: "model".to_owned(),
             }),
+            resume: None,
+            mcp_servers: None,
         },
     )
     .await
@@ -975,6 +1178,8 @@ async fn pure_reasoning_accepts_explicit_deny_all_and_close_disposes() {
             cwd: None,
             timeout_ms: None,
             model: None,
+            resume: None,
+            mcp_servers: None,
         },
     )
     .await
@@ -1035,6 +1240,8 @@ async fn close_disposes_while_turn_streams_without_panic() {
             cwd: None,
             timeout_ms: None,
             model: None,
+            resume: None,
+            mcp_servers: None,
         },
     )
     .await
@@ -1109,6 +1316,8 @@ async fn latency_profile_rejects_allow_all_and_model_but_accepts_explicit_deny_a
             cwd: None,
             timeout_ms: None,
             model: None,
+            resume: None,
+            mcp_servers: None,
         },
         ContractView {
             profile: "latency".to_owned(),
@@ -1119,6 +1328,8 @@ async fn latency_profile_rejects_allow_all_and_model_but_accepts_explicit_deny_a
                 provider: Some("provider".to_owned()),
                 model_id: "model".to_owned(),
             }),
+            resume: None,
+            mcp_servers: None,
         },
     ] {
         let error = match AgentsHub::open_session(instance.clone(), runtime.clone(), contract).await
@@ -1137,6 +1348,8 @@ async fn latency_profile_rejects_allow_all_and_model_but_accepts_explicit_deny_a
             cwd: None,
             timeout_ms: None,
             model: None,
+            resume: None,
+            mcp_servers: None,
         },
     )
     .await

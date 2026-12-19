@@ -1,10 +1,18 @@
 //! Custom ACP agent registration types and input validation.
 
+use crate::contracts::{McpServer, McpTransport};
 use crate::manifest::Manifest;
 use crate::refusal::{Refusal, Refused};
 use crate::supervise::env::{
     acp_registration_env_key_allowed, credential_shaped_env_key, reserved_env_key,
 };
+
+const MAX_RESUME_BYTES: usize = 512;
+const MAX_MCP_SERVERS: usize = 16;
+const MAX_MCP_ARGS: usize = 64;
+const MAX_MCP_ARG_BYTES: usize = 4096;
+const MAX_MCP_ENV_KEYS: usize = 32;
+const MAX_MCP_URL_BYTES: usize = 2048;
 
 /// Optional ACP client identity sent in the `initialize` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +62,7 @@ fn normalize_spelling(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 64
@@ -64,7 +72,7 @@ fn valid_id(id: &str) -> bool {
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
 }
 
-fn valid_program(program: &str) -> bool {
+pub(crate) fn valid_program(program: &str) -> bool {
     !program.is_empty()
         && program.len() <= 256
         && program != "."
@@ -76,7 +84,7 @@ fn valid_client_field(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
-fn valid_env_key(key: &str) -> bool {
+pub(crate) fn valid_env_key(key: &str) -> bool {
     let bytes = key.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 128
@@ -169,4 +177,192 @@ pub(crate) fn validate_acp_agent_spec(
         }
     }
     Ok(())
+}
+
+fn invalid_value(rule: &str) -> Refused {
+    Refused {
+        code: Refusal::InvalidInput,
+        message: format!("mcp_servers: {rule}"),
+        source: None,
+    }
+}
+
+/// Validates a resume token as 1..=512 ASCII graphic bytes.
+pub(crate) fn validate_resume(token: &str) -> Result<(), Refused> {
+    if token.is_empty()
+        || token.len() > MAX_RESUME_BYTES
+        || !token.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    {
+        return Err(Refused {
+            code: Refusal::InvalidInput,
+            message: "resume must be 1 to 512 ASCII graphic bytes".to_owned(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+/// Validates MCP server request limits, names and transport fields in pinned order.
+pub(crate) fn validate_mcp_servers(servers: &[McpServer]) -> Result<(), Refused> {
+    if servers.len() > MAX_MCP_SERVERS {
+        return Err(invalid_value("at most 16 servers are allowed"));
+    }
+    for (index, server) in servers.iter().enumerate() {
+        if !valid_id(&server.name) {
+            return Err(invalid_id(
+                "id must be non-empty, at most 64 bytes, and match [a-z0-9][a-z0-9-_]*",
+            ));
+        }
+        if servers[..index].iter().any(|prior| prior.name == server.name) {
+            return Err(invalid_input(
+                &server.name,
+                "mcp server names must be unique",
+            ));
+        }
+    }
+    for server in servers {
+        validate_mcp_transport(server)?;
+    }
+    Ok(())
+}
+
+/// Validates one MCP server name and transport.
+///
+/// # Errors
+///
+/// Returns `INVALID_INPUT` when the name, program, arguments, environment keys
+/// or URL violate the MCP server limits; errors name the server, never a value.
+pub fn validate_mcp_server(server: &McpServer) -> Result<(), Refused> {
+    if !valid_id(&server.name) {
+        return Err(invalid_id(
+            "id must be non-empty, at most 64 bytes, and match [a-z0-9][a-z0-9-_]*",
+        ));
+    }
+    validate_mcp_transport(server)
+}
+
+fn validate_mcp_transport(server: &McpServer) -> Result<(), Refused> {
+    match &server.transport {
+        McpTransport::Stdio {
+            command,
+            args,
+            env_keys,
+        } => validate_mcp_stdio(&server.name, command, args, env_keys),
+        McpTransport::Http { url } | McpTransport::Sse { url } => {
+            validate_mcp_url(&server.name, url)
+        }
+    }
+}
+
+fn validate_mcp_stdio(
+    name: &str,
+    program: &str,
+    args: &[String],
+    env_keys: &[String],
+) -> Result<(), Refused> {
+    if !valid_program(program) {
+        return Err(invalid_input(
+            name,
+            "program must be a bare name of at most 256 bytes",
+        ));
+    }
+    if program.contains('\0') {
+        return Err(invalid_input(name, "program must not contain NUL bytes"));
+    }
+    if args.len() > MAX_MCP_ARGS {
+        return Err(invalid_input(name, "args must contain at most 64 entries"));
+    }
+    for arg in args {
+        if arg.len() > MAX_MCP_ARG_BYTES {
+            return Err(invalid_input(
+                name,
+                "args entries must be at most 4096 bytes",
+            ));
+        }
+        if arg.contains('\0') {
+            return Err(invalid_input(name, "args entries must not contain NUL bytes"));
+        }
+    }
+    if env_keys.len() > MAX_MCP_ENV_KEYS {
+        return Err(invalid_input(
+            name,
+            "env_keys must contain at most 32 entries",
+        ));
+    }
+    for (index, key) in env_keys.iter().enumerate() {
+        if !valid_env_key(key) {
+            return Err(invalid_input(
+                name,
+                "env_keys entries must match [A-Z_][A-Z0-9_]* and be at most 128 bytes",
+            ));
+        }
+        if env_keys[..index].contains(key) {
+            return Err(invalid_input(
+                name,
+                "env_keys must not contain duplicate names",
+            ));
+        }
+        if credential_shaped_env_key(key) {
+            return Err(invalid_input(
+                name,
+                "secret-shaped env_keys are not permitted",
+            ));
+        }
+        if reserved_env_key(key) {
+            return Err(invalid_input(
+                name,
+                "env_keys must not name loader, fixture, or base host variables",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_mcp_url(name: &str, url: &str) -> Result<(), Refused> {
+    if url.is_empty() || url.len() > MAX_MCP_URL_BYTES {
+        return Err(invalid_input(name, "url must be 1 to 2048 bytes"));
+    }
+    if url
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return Err(invalid_input(
+            name,
+            "url must not contain control characters or whitespace",
+        ));
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(invalid_input(name, "url must use http or https"));
+    };
+    if !matches!(scheme, "http" | "https") {
+        return Err(invalid_input(name, "url must use http or https"));
+    }
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if authority.is_empty() || !authority_has_host(authority) {
+        return Err(invalid_input(name, "url must contain a host"));
+    }
+    if authority.contains('@') {
+        return Err(invalid_input(name, "url must not contain userinfo"));
+    }
+    if url.contains('#') {
+        return Err(invalid_input(name, "url must not contain a fragment"));
+    }
+    Ok(())
+}
+
+fn authority_has_host(authority: &str) -> bool {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = bracketed.split_once(']') else {
+            return false;
+        };
+        return !host.is_empty() && (suffix.is_empty() || suffix.starts_with(':'));
+    }
+    authority
+        .split_once(':')
+        .map_or(authority, |(host, _)| host)
+        .len()
+        > 0
 }

@@ -250,10 +250,16 @@ pub struct ModelSelection {
 /// Transport used to start an MCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum McpTransport {
-    /// A local MCP command and its arguments.
-    Stdio { command: String, args: Vec<String> },
+    /// A local MCP program, its arguments and environment variable names read from the hub process.
+    Stdio {
+        command: String,
+        args: Vec<String>,
+        env_keys: Vec<String>,
+    },
     /// A remote MCP endpoint.
     Http { url: String },
+    /// A remote MCP endpoint over SSE.
+    Sse { url: String },
 }
 
 /// One MCP server requested for an agentic session.
@@ -288,22 +294,21 @@ impl Default for SessionBounds {
 
 /// A resident multi-turn session.
 pub struct AgenticSession {
-    /// MCP servers requested for the session; always empty while MCP is refused.
+    /// MCP servers requested for the session.
     mcp_servers: Vec<McpServer>,
     /// Bounds applied to the session.
     bounds: SessionBounds,
 }
 
 impl AgenticSession {
-    /// Creates an agentic session and refuses unproven MCP injection.
+    /// Creates an agentic session storing the requested MCP servers.
+    ///
+    /// Hub admission validates the servers and checks driver support before a session opens.
     ///
     /// # Errors
     ///
-    /// Returns `UNSUPPORTED` when any MCP server is requested.
+    /// Currently infallible; the result keeps the existing public contract.
     pub fn new(mcp_servers: Vec<McpServer>) -> Result<Self, Refused> {
-        if !mcp_servers.is_empty() {
-            return Err(Refused::from(Refusal::Unsupported));
-        }
         Ok(Self {
             mcp_servers,
             bounds: SessionBounds::default(),
@@ -554,10 +559,14 @@ pub struct SessionOptions {
     pub timeout: Option<Duration>,
     /// Optional model and provider override for an agentic session.
     pub model: Option<ModelSelection>,
+    /// Optional token identifying a prior session to resume.
+    pub resume: Option<String>,
+    /// MCP servers requested for an agentic session.
+    pub mcp_servers: Vec<McpServer>,
 }
 
 impl SessionOptions {
-    /// Creates default agentic options with `DenyAll`, no timeout and no model override.
+    /// Creates default agentic options with `DenyAll`, no timeout, model, resume or MCP servers.
     #[must_use]
     pub fn new(cwd: impl Into<PathBuf>) -> Self {
         Self {
@@ -566,6 +575,8 @@ impl SessionOptions {
             cwd: cwd.into(),
             timeout: None,
             model: None,
+            resume: None,
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -573,6 +584,20 @@ impl SessionOptions {
     #[must_use]
     pub fn with_profile(mut self, profile: SessionProfile) -> Self {
         self.profile = profile;
+        self
+    }
+
+    /// Replaces the resume token requested for the session.
+    #[must_use]
+    pub fn with_resume(mut self, resume: Option<String>) -> Self {
+        self.resume = resume;
+        self
+    }
+
+    /// Replaces the MCP servers requested for the session.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, mcp_servers: Vec<McpServer>) -> Self {
+        self.mcp_servers = mcp_servers;
         self
     }
 }

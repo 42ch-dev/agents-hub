@@ -16,10 +16,10 @@ use agents_hub::supervise::{
     ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub::{
-    AgenticSession, Attestation, Capabilities, Destination, DriverId, FrameSink, McpServer,
-    McpTransport, PermissionMode, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Sdk, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, VerifiedRuntime,
+    AgenticSession, Attestation, Capabilities, Destination, Driver, DriverId, FrameSink, McpServer,
+    McpTransport, PermissionMode, ProbeReport, PureReasoning, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -1894,41 +1894,137 @@ fn fixture_destination() -> Destination {
     }
 }
 
-fn mcp_unsupported_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
-    let empty = AgenticSession::new(Vec::new()).map_err(|error| error.code)?;
-    if !empty.mcp_servers().is_empty() {
-        return Err(Refusal::ProtocolError);
+struct AdmissionStub;
+
+impl Driver for AdmissionStub {
+    fn id(&self) -> DriverId {
+        DriverId::Acp
     }
+
+    fn transport(&self) -> Transport {
+        Transport::Acp { args: Vec::new() }
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: true,
+            destination_attestation: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn probe<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _runtime: &'life1 RuntimeHandle,
+        _registry: &'life2 RuntimeRegistry,
+    ) -> Pin<Box<dyn Future<Output = Result<ProbeReport, Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(Refusal::Unsupported.into()) })
+    }
+
+    fn open<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _runtime: &'life1 RuntimeHandle,
+        _registry: &'life2 RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn Session>, Refused>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(Refusal::Unsupported.into()) })
+    }
+}
+
+async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
     let stdio = McpServer {
         name: "factory".to_owned(),
         transport: McpTransport::Stdio {
             command: "fixture-mcp".to_owned(),
             args: Vec::new(),
+            env_keys: Vec::new(),
         },
     };
-    match AgenticSession::new(vec![stdio]) {
-        Err(error) if error.code == Refusal::Unsupported => {}
-        _ => return Err(Refusal::ProtocolError),
-    }
     let http = McpServer {
         name: "factory-http".to_owned(),
         transport: McpTransport::Http {
             url: "https://fixture.invalid/mcp".to_owned(),
         },
     };
-    match AgenticSession::new(vec![http]) {
-        Err(error) if error.code == Refusal::Unsupported => {}
-        _ => return Err(Refusal::ProtocolError),
+    let servers = vec![stdio.clone(), http.clone()];
+    let session = AgenticSession::new(servers.clone()).map_err(|error| error.code)?;
+    if session.mcp_servers() != servers.as_slice() {
+        return Err(Refusal::ProtocolError);
     }
-    Ok(vec![
+
+    let temp = tempfile::tempdir().map_err(|_| Refusal::Internal)?;
+    let transport = Transport::Acp { args: Vec::new() };
+    let verified = VerifiedRuntime::verify(
+        "conformance-admission".to_owned(),
+        transport.clone(),
+        &suite.binary,
+        Vec::new(),
+    )
+    .map_err(|error| error.code)?;
+    let hub = agents_hub::AgentsHub::with_drivers(vec![Arc::new(AdmissionStub)], temp.path());
+    let handle = hub.registry().issue(verified);
+    hub.register_runtime(&handle, transport);
+
+    let mut evidence = vec![
         format!(
             "selected_driver_mcp_injection={}",
             suite.driver.declared().mcp_injection
         ),
-        "core_empty_session=pass".to_owned(),
-        "core_stdio=UNSUPPORTED".to_owned(),
-        "core_http=UNSUPPORTED".to_owned(),
-    ])
+        "agentic_session_mcp_servers=stored".to_owned(),
+    ];
+    for (label, server) in [("stdio", stdio.clone()), ("http", http.clone())] {
+        let options = SessionOptions::new(temp.path()).with_mcp_servers(vec![server]);
+        match hub.open_session(&handle, options).await {
+            Err(error) if error.code == Refusal::Unsupported => {
+                evidence.push(format!("admission_{label}=UNSUPPORTED"));
+            }
+            _ => return Err(Refusal::ProtocolError),
+        }
+    }
+    let options = SessionOptions::new(temp.path()).with_resume(Some("session-token".to_owned()));
+    match hub.open_session(&handle, options).await {
+        Err(error) if error.code == Refusal::Unsupported => {
+            evidence.push("admission_resume=UNSUPPORTED".to_owned());
+        }
+        _ => return Err(Refusal::ProtocolError),
+    }
+    let options = SessionOptions::new(temp.path())
+        .with_profile(SessionProfile::PureReasoning)
+        .with_mcp_servers(vec![stdio]);
+    match hub.open_session(&handle, options).await {
+        Err(error) if error.code == Refusal::InvalidInput => {
+            evidence.push("admission_non_agentic=INVALID_INPUT".to_owned());
+        }
+        _ => return Err(Refusal::ProtocolError),
+    }
+    let bad = McpServer {
+        name: "bad name".to_owned(),
+        transport: McpTransport::Sse {
+            url: "https://fixture.invalid/sse".to_owned(),
+        },
+    };
+    let options = SessionOptions::new(temp.path()).with_mcp_servers(vec![bad]);
+    match hub.open_session(&handle, options).await {
+        Err(error) if error.code == Refusal::InvalidInput => {
+            evidence.push("admission_invalid_input=INVALID_INPUT".to_owned());
+        }
+        _ => return Err(Refusal::ProtocolError),
+    }
+    Ok(evidence)
 }
 
 #[cfg(feature = "dsh")]
@@ -2093,7 +2189,7 @@ async fn dsh_mcp_injection(
         evidence.push(case_line);
     }
     evidence.push("matching_prompt_writes=1".to_owned());
-    match mcp_unsupported_evidence(suite) {
+    match mcp_admission_evidence(suite).await {
         Ok(lines) => evidence.extend(lines),
         Err(code) => {
             return Err((
