@@ -1037,27 +1037,39 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         .ok()
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .unwrap_or_default();
-    // The mind-viewer example's nsh-core pin requires nsh >= 0.10.1.
+    let nshm_manifest = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../agents-hub-nshm/Cargo.toml"),
+    )
+    .expect("read agents-hub-nshm manifest for nsh-core requirement");
+    let min_nsh_raw = nshm_manifest
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("nsh-core = \"")?.strip_suffix('"'))
+        .expect("nsh-core version string in agents-hub-nshm/Cargo.toml");
+    let parse_version = |raw: &str| -> Option<(u64, u64, u64)> {
+        let mut parts = raw.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next()?.parse::<u64>().ok()?;
+        let patch = parts
+            .next()
+            .and_then(|part| {
+                part.split(|character: char| !character.is_ascii_digit())
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap_or(0);
+        Some((major, minor, patch))
+    };
+    let min_nsh = parse_version(min_nsh_raw).expect("parse nsh-core version");
     let nsh_ok = nsh_version
         .split_whitespace()
         .nth(1)
-        .and_then(|version| {
-            let mut parts = version.split('.');
-            let major = parts.next()?.parse::<u64>().ok()?;
-            let minor = parts.next()?.parse::<u64>().ok()?;
-            let patch = parts
-                .next()?
-                .split(|character: char| !character.is_ascii_digit())
-                .next()?
-                .parse::<u64>()
-                .ok()?;
-            Some((major, minor, patch) >= (0, 10, 1))
-        })
-        .unwrap_or(false);
+        .and_then(parse_version)
+        .is_some_and(|installed| installed >= min_nsh);
     if !nsh_ok {
         eprintln!(
-            "SKIPPED_UNSUPPORTED_NSH: installed nsh '{}' does not satisfy the mind-viewer example's nsh-core requirement (>= 0.10.1); NSHM loopback matrix was not exercised",
-            nsh_version
+            "SKIPPED_UNSUPPORTED_NSH: installed nsh '{}' does not satisfy the mind-viewer example's nsh-core requirement (>= {}); NSHM loopback matrix was not exercised",
+            nsh_version, min_nsh_raw
         );
         return;
     }

@@ -104,7 +104,7 @@ fn main() {
                 let identity = if scenario == "wrong-identity" {
                     json!({"name": "other", "version": "1"})
                 } else {
-                    json!({"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"})
+                    json!({"name": "deepseek-harness-sdk-runtime", "version": "fixture"})
                 };
                 respond(&mut out, &request, json!({"serverInfo": identity}));
                 if scenario == "stalled-write" {
@@ -296,7 +296,7 @@ fn probe_loop() {
             respond(
                 &mut out,
                 &request,
-                json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}}),
+                json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "fixture"}}),
             );
         }
     }

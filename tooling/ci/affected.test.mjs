@@ -662,10 +662,11 @@ test('the corpus lane always runs the pinned CLI lints and tooling tests', () =>
   assert.ok(job.includes('mstar-harness lint .agents/adr --type adr'));
   assert.ok(
     job.includes(
-      'node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs',
+      'node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/ci/version-literals.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs',
     ),
   );
   assert.ok(job.includes('node tooling/ci/docs-drift.mjs'));
+  assert.ok(job.includes('node tooling/ci/version-literals.mjs'));
   assert.ok(job.includes('bash tooling/ci/test-supervisor.test.sh'));
   assert.doesNotMatch(job, /\bbun\b|viewer|sqlx/i);
 });

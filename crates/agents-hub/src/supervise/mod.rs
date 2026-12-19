@@ -335,7 +335,7 @@ impl TreeGuard {
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::time::Duration;
 
     use super::*;
@@ -384,13 +384,10 @@ mod tests {
         expected_survivor_comm: Option<&str>,
     ) -> ReclaimProof {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("leader.sh");
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let spawned = Supervisor::new()
             .spawn(SpawnSpec {
-                program: path.as_path(),
-                args: &[],
+                program: Path::new("/bin/sh"),
+                args: &["-c".into(), script.into()],
                 cwd: dir.path(),
                 env: &[],
                 stdin: StdioMode::Piped,
@@ -478,17 +475,13 @@ mod tests {
         use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("observer.sh");
-        fs::write(
-            &path,
-            "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 &\n: > ready\nexec /bin/sleep 30\n",
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let spawned = Supervisor::new()
             .spawn(SpawnSpec {
-                program: path.as_path(),
-                args: &[],
+                program: Path::new("/bin/sh"),
+                args: &[
+                    "-c".into(),
+                    "trap '' TERM\n/bin/sleep 30 &\n: > ready\nexec /bin/sleep 30\n".into(),
+                ],
                 cwd: dir.path(),
                 env: &[],
                 stdin: StdioMode::Piped,
