@@ -25,12 +25,12 @@ fixture = []
 [dependencies]
 agents-hub.workspace = true
 async-trait.workspace = true
-nsh-core = "0.10"
+nsh-core = "0.10.1"
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-nsh-core = { version = "0.10", features = ["declarations"] }
+nsh-core = { version = "0.10.1", features = ["declarations"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 
