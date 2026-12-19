@@ -34,7 +34,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         !dts.contains("detected:"),
         "discovery view must drop the detected bucket:\n{dts}"
     );
-    for field in ["entry: string;", "status: string;", "reason: string;"] {
+    for field in [
+        "entry: string;",
+        "status: string;",
+        "reason: string;",
+        "support: CapabilitySupportView;",
+    ] {
         assert!(
             dts.contains(field),
             "missing adaptation view field {field}:\n{dts}"
@@ -59,6 +64,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "static open(options?: OpenOptions | null): Promise<AgentsHub>",
         "discover(): Promise<DiscoveryView>",
         "capabilities(runtime: RuntimeView): CapabilityView",
+        "capabilitySupport(runtime: RuntimeView): CapabilitySupportView",
         "probe(runtime: RuntimeView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
@@ -88,6 +94,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "missing PermissionMode union declaration:\n{dts}"
     );
     assert!(
+        dts.contains(
+            "export type CapabilitySupport = \"supported\" | \"not_implemented\" | \"protocol_unsupported\" | \"unobserved\";"
+        ),
+        "missing CapabilitySupport union declaration:\n{dts}"
+    );
+    assert!(
         dts.contains("permissionMode?: PermissionMode | null;"),
         "missing ContractView permission mode field:\n{dts}"
     );
@@ -109,8 +121,39 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 9] = [
+    let expectations: [(&str, &[&str]); 12] = [
         ("SpellingView", &["spelling: string;", "entry: string;"]),
+        (
+            "AdaptationView",
+            &[
+                "entry: string;",
+                "status: string;",
+                "reason: string;",
+                "support: CapabilitySupportView;",
+            ],
+        ),
+        (
+            "ProbeView",
+            &[
+                "runtime: RuntimeView;",
+                "driver: string;",
+                "negotiated: CapabilityView;",
+                "support: CapabilitySupportView;",
+                "handshakeMs: number;",
+            ],
+        ),
+        (
+            "CapabilitySupportView",
+            &[
+                "streaming: CapabilitySupport;",
+                "cancel: CapabilitySupport;",
+                "zeroToolSeal: CapabilitySupport;",
+                "destinationAttestation: CapabilitySupport;",
+                "permissionPolicy: CapabilitySupport;",
+                "mcpInjection: CapabilitySupport;",
+                "resume: CapabilitySupport;",
+            ],
+        ),
         (
             "ModelCatalogView",
             &[
