@@ -30,6 +30,13 @@ fn main() {
     let scenario = scenario.trim().to_owned();
     let args: Vec<String> = std::env::args().collect();
     write_json(&cwd.join("fixture-args.json"), &json!(args));
+    if let Some(index) = args.iter().position(|arg| arg == "--mcp-config")
+        && let Some(path) = args.get(index + 1)
+    {
+        let contents = fs::read_to_string(path).expect("read mcp config file");
+        let config: Value = serde_json::from_str(&contents).expect("parse mcp config file");
+        write_json(&cwd.join("fixture-mcp-config.json"), &config);
+    }
     let mut env_map = Map::new();
     for (key, value) in std::env::vars_os() {
         env_map.insert(

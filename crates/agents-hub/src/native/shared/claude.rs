@@ -5,10 +5,11 @@
 //! Capabilities stay limited to what the fixture proves: streaming and
 //! interrupt cancellation.
 
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::supervise::{
@@ -111,6 +112,68 @@ fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
         .map_err(|_| Refused::from(Refusal::InvalidInput))
 }
 
+struct McpConfigGuard {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl Drop for McpConfigGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn write_private_mcp_config(contents: &str) -> Result<McpConfigGuard, Refused> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    let mut dir = None;
+    for _ in 0..100 {
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let candidate = base.join(format!("claude-mcp-{}-{nonce}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                dir = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
+    }
+    let dir = dir.ok_or_else(|| Refused {
+        code: Refusal::Internal,
+        message: "claude MCP config directory cannot be created".to_owned(),
+        source: None,
+    })?;
+    let file = dir.join("mcp.json");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&file).and_then(|mut handle| {
+        handle.write_all(contents.as_bytes())?;
+        handle.flush()
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(Refused {
+            code: Refusal::Internal,
+            message: "claude MCP config cannot be written".to_owned(),
+            source: None,
+        });
+    }
+    Ok(McpConfigGuard { dir, file })
+}
+
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     if matches!(
         transport,
@@ -128,13 +191,15 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
 struct Connected {
     client: AsyncClient,
     tree: TreeGuard,
+    mcp_config_guard: Option<McpConfigGuard>,
 }
 
 async fn spawn_connected(
     verified: &VerifiedRuntime,
     cwd: &Path,
     resume: Option<&str>,
-    mcp_config: Option<String>,
+    mcp_config_path: Option<String>,
+    mcp_config_guard: Option<McpConfigGuard>,
 ) -> Result<Connected, Refused> {
     let builder = ClaudeCliBuilder::new()
         .command(verified.canonical.clone())
@@ -143,8 +208,8 @@ async fn spawn_connected(
         Some(token) => builder.resume(Some(token)),
         None => builder,
     };
-    let builder = match mcp_config {
-        Some(config) => builder.mcp_config(vec![config]),
+    let builder = match mcp_config_path {
+        Some(path) => builder.mcp_config(vec![path]),
         None => builder,
     };
     let mut command = builder.build_command().map_err(sdk_error)?;
@@ -177,7 +242,11 @@ async fn spawn_connected(
             });
         }
     };
-    Ok(Connected { client, tree })
+    Ok(Connected {
+        client,
+        tree,
+        mcp_config_guard,
+    })
 }
 
 #[async_trait]
@@ -210,7 +279,8 @@ impl Driver for ClaudeDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
-        let mut connected = spawn_connected(&verified, &std::env::temp_dir(), None, None).await?;
+        let mut connected =
+            spawn_connected(&verified, &std::env::temp_dir(), None, None, None).await?;
         let evidence = tokio::time::timeout(
             Duration::from_secs(2),
             probe_protocol_evidence(&mut connected.client),
@@ -248,17 +318,30 @@ impl Driver for ClaudeDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
-        let mcp_config = claude_mcp_config(&options.mcp_servers)?;
+        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
+            Some(config) => Some(write_private_mcp_config(&config)?),
+            None => None,
+        };
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| Refused::from(Refusal::InvalidInput))?;
         if !cwd.is_dir() {
             return Err(Refusal::InvalidInput.into());
         }
-        let connected =
-            spawn_connected(&verified, &cwd, options.resume.as_deref(), mcp_config).await?;
+        let mcp_config_path = mcp_config_guard
+            .as_ref()
+            .map(|guard| guard.file.to_string_lossy().into_owned());
+        let connected = spawn_connected(
+            &verified,
+            &cwd,
+            options.resume.as_deref(),
+            mcp_config_path,
+            mcp_config_guard,
+        )
+        .await?;
         Ok(Box::new(ClaudeSession {
             client: AsyncMutex::new(connected.client),
             tree: AsyncMutex::new(Some(connected.tree)),
+            mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
             handle: SessionHandle::mint(),
             capabilities: self.declared(),
             closed: AtomicBool::new(false),
@@ -500,6 +583,7 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
 pub struct ClaudeSession {
     client: AsyncMutex<AsyncClient>,
     tree: AsyncMutex<Option<TreeGuard>>,
+    mcp_config_guard: AsyncMutex<Option<McpConfigGuard>>,
     handle: SessionHandle,
     capabilities: Capabilities,
     closed: AtomicBool,
@@ -617,10 +701,12 @@ impl Session for ClaudeSession {
                         *self.cancel_complete.lock().await = Some(Err(error.code));
                         self.active_turn.store(false, Ordering::Release);
                         self.cancel_requested.store(false, Ordering::Release);
+                        let _ = self.mcp_config_guard.lock().await.take();
                         return Err(error);
                     }
                 };
                 *self.close_proof.lock().await = Some(proof.clone());
+                let _ = self.mcp_config_guard.lock().await.take();
                 let result = ensure_reclaimed(proof);
                 let cancel_result = match &result {
                     Ok(()) => Err(error.code),
@@ -678,6 +764,7 @@ impl Session for ClaudeSession {
         }
         let tree = self.tree.lock().await.take();
         let Some(tree) = tree else {
+            let _ = self.mcp_config_guard.lock().await.take();
             return Ok(ReclaimProof {
                 pgid: None,
                 reason: ReclaimReason::Shutdown,
@@ -688,6 +775,7 @@ impl Session for ClaudeSession {
             });
         };
         let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+        let _ = self.mcp_config_guard.lock().await.take();
         *self.close_proof.lock().await = Some(proof.clone());
         ensure_reclaimed(proof.clone())?;
         Ok(proof)
@@ -696,7 +784,46 @@ impl Session for ClaudeSession {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+
+    #[tokio::test]
+    async fn spawn_failure_removes_private_mcp_config() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temp root");
+        let executable = root.path().join("claude-fixture");
+        fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("write executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("executable mode");
+        let verified = VerifiedRuntime::verify(
+            "claude".to_owned(),
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            &executable,
+            Vec::new(),
+        )
+        .expect("verified fixture");
+        fs::remove_file(&executable).expect("remove executable");
+        let guard = write_private_mcp_config(r#"{"mcpServers":{}}"#).expect("private config");
+        let config_dir = guard.dir.clone();
+        let config_path = guard.file.to_string_lossy().into_owned();
+        let error =
+            match spawn_connected(&verified, root.path(), None, Some(config_path), Some(guard))
+                .await
+            {
+                Ok(_) => panic!("missing executable must fail spawn"),
+                Err(error) => error,
+            };
+        assert_eq!(error.code, Refusal::SpawnFailed);
+        assert!(
+            !config_dir.exists(),
+            "private MCP config dir survived spawn failure"
+        );
+    }
 
     #[tokio::test]
     async fn list_models_defaults_to_unsupported_without_spawning() {

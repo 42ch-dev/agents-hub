@@ -158,10 +158,13 @@ Column meaning and derivation:
   session request; a peer rejection maps to `CAPABILITY_UNPROVEN`. Installed
   opencode (http only) and kimi (http and sse) advertise `loadSession` and report
   `supported` in real loopback probe rows.
-- `claude` `resume`/`mcp_injection` are `supported` from fixture argv/JSON
-  evidence (`--resume <token>`, `--mcp-config` with stdio/http/sse): the real
-  `claude` binary is absent on this host, so claude has no real-binary row and
-  its real conformance stays `unsupported` (disclosed).
+- `claude` `resume`/`mcp_injection` are `supported` from fixture config-file
+  evidence (`--resume <token>`, MCP config JSON with stdio/http/sse written to a
+  0600 private file in a 0700 directory and passed as the `--mcp-config` path,
+  removed on close, turn error and early/spawn failure; resolved `env_keys`
+  values never appear in argv, specs, views or errors). The real `claude` binary
+  is absent on this host, so claude has no real-binary row and its real
+  conformance stays `unsupported` (disclosed).
 - `codex` `resume`/`mcp_injection` are `supported` through `thread/resume` and
   per-thread `config.mcp_servers` (stdio only; http/sse are refused with
   `UNSUPPORTED`). Real loopback rows on installed codex-cli 0.177.4 prove

@@ -48,6 +48,23 @@ fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
     panic!("error chain exceeded depth bound");
 }
 
+fn private_mcp_config_dirs() -> Vec<PathBuf> {
+    let prefix = format!("claude-mcp-{}-", std::process::id());
+    let mut dirs: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
+        .expect("temp dir")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+        })
+        .collect();
+    dirs.sort();
+    dirs
+}
+
 struct HostEnv {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
@@ -467,6 +484,10 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
     ] {
         assert!(text_args.contains(&flag), "missing {flag}: {text_args:?}");
     }
+    assert!(
+        !text_args.contains(&"--mcp-config"),
+        "session without MCP must not pass --mcp-config: {text_args:?}"
+    );
     let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
     let env: Value = serde_json::from_str(&env_text).expect("env json");
     let env = env.as_object().expect("env object");
@@ -1014,10 +1035,8 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
         .await
         .expect("open resumed claude session with MCP config");
     wait_for_file(&dir.join("fixture-args.json")).await;
-    let args: Value = serde_json::from_str(
-        &fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args"),
-    )
-    .expect("args json");
+    let args_text = fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args");
+    let args: Value = serde_json::from_str(&args_text).expect("args json");
     let args = args.as_array().expect("args array");
     let text_args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
     let resume_at = text_args
@@ -1029,7 +1048,49 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
         .iter()
         .position(|arg| *arg == "--mcp-config")
         .expect("--mcp-config flag");
-    let config: Value = serde_json::from_str(text_args[config_at + 1]).expect("mcp config JSON");
+    assert!(
+        !args_text.contains("sentinel-mcp-value"),
+        "resolved MCP env value leaked into argv"
+    );
+    assert!(
+        !args_text.contains("MCP_FIXTURE_VALUE"),
+        "MCP env map leaked into argv"
+    );
+    assert!(!args_text.contains("\"env\""), "MCP env object in argv");
+    let config_path = PathBuf::from(text_args[config_at + 1]);
+    let config_dir = config_path
+        .parent()
+        .expect("mcp config parent")
+        .to_path_buf();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(config_path.is_file(), "MCP config file missing");
+        assert_eq!(
+            config_path.file_name().and_then(|name| name.to_str()),
+            Some("mcp.json")
+        );
+        assert_eq!(
+            fs::metadata(&config_path)
+                .expect("config metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&config_dir)
+                .expect("config dir metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    wait_for_file(&dir.join("fixture-mcp-config.json")).await;
+    let config: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-mcp-config.json")).expect("fixture mcp config"),
+    )
+    .expect("fixture mcp config JSON");
     assert_eq!(
         config,
         json!({
@@ -1062,6 +1123,90 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
     );
     let proof = session.close().await.expect("close resumed session");
     assert_clean_proof(&proof);
+    assert!(
+        !config_path.exists(),
+        "claude MCP config file survived close"
+    );
+    assert!(!config_dir.exists(), "claude MCP config dir survived close");
+}
+
+#[tokio::test]
+async fn mcp_config_is_removed_on_early_error_and_turn_error() {
+    let _lock = lock_env();
+    let _host_env = HostEnv::set(&[("MCP_FIXTURE_VALUE", "sentinel-mcp-value")]);
+    let mcp = McpServer {
+        name: "local-probe".to_owned(),
+        transport: McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: vec!["probe.py".to_owned()],
+            env_keys: vec!["MCP_FIXTURE_VALUE".to_owned()],
+        },
+    };
+
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let before = private_mcp_config_dirs();
+    let error = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(fixture.home.join("missing-cwd"))
+                .with_mcp_servers(vec![mcp.clone()]),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("missing cwd must refuse after preparing MCP config");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert_error_chain_redacted(&error, &["sentinel-mcp-value"]);
+    assert_eq!(
+        private_mcp_config_dirs(),
+        before,
+        "MCP config survived early open error"
+    );
+
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("malformed");
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_mcp_servers(vec![mcp]),
+        )
+        .await
+        .expect("open malformed claude session");
+    wait_for_file(&dir.join("fixture-args.json")).await;
+    let args: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args"),
+    )
+    .expect("args json");
+    let args = args.as_array().expect("args array");
+    let text_args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+    let config_at = text_args
+        .iter()
+        .position(|arg| *arg == "--mcp-config")
+        .expect("--mcp-config flag");
+    let config_path = PathBuf::from(text_args[config_at + 1]);
+    let config_dir = config_path
+        .parent()
+        .expect("mcp config parent")
+        .to_path_buf();
+    assert!(config_path.is_file(), "MCP config file missing before turn");
+    let recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "trigger".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect_err("malformed peer line");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(!config_path.exists(), "MCP config file survived turn error");
+    assert!(!config_dir.exists(), "MCP config dir survived turn error");
 }
 
 #[tokio::test]
@@ -1070,6 +1215,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
+    let before_config_dirs = private_mcp_config_dirs();
     let cases = [
         (
             "resume space",
@@ -1166,6 +1312,11 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
             "{label} spawned fixture"
         );
     }
+    assert_eq!(
+        private_mcp_config_dirs(),
+        before_config_dirs,
+        "refused open left an MCP config file or dir"
+    );
 }
 
 #[tokio::test]
