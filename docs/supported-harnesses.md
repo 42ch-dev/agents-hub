@@ -57,24 +57,45 @@ The manifest file is `crates/agents-hub/harnesses.json`.
   `display_name`, optional `command`, `aliases`, `transport` and optional `probe`.
 - Native Shell: `hub.discover()` returns `spellings` rows
   (`{ spelling, entry }`, mapping each command and alias spelling to a manifest
-  entry) and `adaptations` rows (`{ entry, status, reason }`, where `status` is
-  `ready`, `unadapted` or `probe_failed`) for the manifest entries.
+  entry) and `adaptations` rows (`{ entry, status, reason, support }`, where
+  `status` is `ready`, `unadapted` or `probe_failed` and `support` carries the
+  registered driver's capability support levels, or all `unobserved` when no
+  driver is registered) for the manifest entries.
 
 ## Driver capability matrix
 
 | Feature | Transport | streaming | cancel | zero_tool_seal | destination_attestation | permission_policy | mcp_injection | resume | agentic | pure_reasoning | one_shot | listModels | model_selection |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `acp` | `acp` | yes | yes | no | no | yes | no | no | yes | no | no | yes | no |
-| `claude` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
-| `codex` | `native_sdk` | yes | yes | no | no | yes | no | no | yes | no | yes | yes | yes |
-| `dsh` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | yes (loopback profile only) | no |
-| `omp-rpc` | `rpc` | yes | yes | yes | yes | no | no | no | no | yes | no | yes | no |
-| `pi-rpc` | `rpc` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
+| `acp` | `acp` | yes (supported) | yes (supported) | no (protocol_unsupported) | no (protocol_unsupported) | yes (supported) | no (not_implemented) | no (not_implemented) | yes | no | no | yes | no |
+| `claude` | `native_sdk` | yes (supported) | yes (supported) | no (protocol_unsupported) | no (protocol_unsupported) | no (not_implemented) | no (not_implemented) | no (not_implemented) | yes | no | no | no | no |
+| `codex` | `native_sdk` | yes (supported) | yes (supported) | no (protocol_unsupported) | no (protocol_unsupported) | yes (supported) | no (not_implemented) | no (not_implemented) | yes | no | yes | yes | yes |
+| `dsh` | `native_sdk` | yes (supported) | yes (supported) | no (protocol_unsupported) | no (protocol_unsupported) | no (not_implemented) | no (protocol_unsupported) | no (not_implemented) | yes | no | no | yes (loopback profile only) | no |
+| `omp-rpc` | `rpc` | yes (supported) | yes (supported) | yes (supported) | yes (supported) | no (not_implemented) | no (not_implemented) | no (not_implemented) | no | yes | no | yes | no |
+| `pi-rpc` | `rpc` | yes (supported) | yes (supported) | no (protocol_unsupported) | no (protocol_unsupported) | no (protocol_unsupported) | no (protocol_unsupported) | no (protocol_unsupported) | yes | no | no | no | no |
 
 Column meaning and derivation:
 
-- The seven capability columns (`streaming` through `resume`) are the driver's
-  `Driver::declared()` values; a probe narrows them with observed evidence.
+- The seven capability columns (`streaming` through `resume`) show each
+  driver's capability support levels from `Driver::support()`: `yes (supported)`,
+  `no (not_implemented)` or `no (protocol_unsupported)`. The yes/no token is the
+  conservative projection to the driver's `Driver::declared()` bools: a
+  capability is `yes` only when its level is `supported`, and the declared
+  bools are unchanged.
+- Level meanings: `supported` — the driver implements the behavior over its
+  runtime protocol today. `not_implemented` — the runtime protocol offers a
+  surface, but this driver does not implement it yet (planned).
+  `protocol_unsupported` — the runtime protocol cannot prove or carry the
+  capability (a hard limit, not a bug). `unobserved` (reported at runtime, not
+  used in these matrix cells) — declared by the driver but not confirmed on
+  this host (re-probe or version check); it is not a failure: hard probe
+  failures and untrusted files stay `probe_failed` adaptation
+  (`discovery_probe_failed` or `untrusted_file`) or a probe refusal.
+- A probe narrows a driver's levels with handshake evidence: a `supported`
+  level not observed in the handshake becomes `unobserved` and its negotiated
+  bool becomes `false`; non-`supported` levels are unchanged.
+- `adaptation` status `ready` means a trusted installed runtime plus a
+  registered driver for its transport; it makes no claim about capability
+  levels and never implies any capability is `supported`.
 - `agentic` is admitted when the driver is not `omp-rpc` and declares `streaming` plus
   `cancel`.
 - `pure_reasoning` requires `streaming`, `zero_tool_seal` and
@@ -87,8 +108,22 @@ Column meaning and derivation:
   `dsh` only serves its explicitly configured loopback profile
   (`DshDriver::with_model_config`); `dsh` otherwise refuses `UNSUPPORTED`.
 - `permission_policy` means the driver routes harness permission requests and enforces
-  `PermissionMode`; `AllowAll` is refused unless it is `true` (`acp`, `codex`).
-- `zero_tool_seal` and `destination_attestation` are declared only by `omp-rpc`.
+  `PermissionMode`; `AllowAll` is refused unless it is `supported` (`acp`, `codex`).
+  Claude and DSH expose permission settings their drivers do not route
+  (`not_implemented`); the observed PiRPC protocol is `get_state`/`prompt`/`abort`
+  only (`protocol_unsupported`).
+- `zero_tool_seal` and `destination_attestation` are `protocol_unsupported` for
+  every driver except `omp-rpc`: none of those protocols can prove an empty tool
+  surface or attest provider, model, API or base URL. `omp-rpc` supports both
+  today (PureReasoning seal and attestation).
+- `resume` and `mcp_injection` are `not_implemented` where the runtime protocol
+  offers a surface the driver does not route yet (ACP `loadSession` and
+  `mcpCapabilities`, Claude `--resume`/`--mcp-config`, Codex `thread/resume` and
+  per-thread `config`, DSH `session/resume`). DSH `mcp_injection` is
+  `protocol_unsupported` (no MCP surface in the SDK). For `omp-rpc` both are
+  `not_implemented` by the sealed PureReasoning driver profile
+  (`--no-session --no-tools`), not an omp CLI limit; PiRPC is
+  `protocol_unsupported` across the board.
 
 ## Verification tiers
 

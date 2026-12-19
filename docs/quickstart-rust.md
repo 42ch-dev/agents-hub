@@ -1,7 +1,7 @@
 # Quickstart: Rust (`agents-hub`)
 
 Add the `agents-hub` kernel crate, enable the driver features you need, then discover
-installed harnesses, inspect capabilities, probe, open a session and reclaim it.
+installed harnesses, inspect capability support levels, probe, open a session and reclaim it.
 
 ## Add the dependency
 
@@ -88,8 +88,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Discovered::Verified(handle) => {
                 let capabilities = hub.capabilities(handle)?;
                 println!("{name}: verified, streaming={}", capabilities.streaming);
+                let support = hub.capability_support(handle)?;
+                println!("{name}: streaming={:?}", support.streaming);
                 match hub.probe(handle).await {
-                    Ok(probe) => println!("{name}: probe ok, driver={:?}", probe.driver),
+                    Ok(probe) => println!(
+                        "{name}: probe ok, driver={:?}, support={:?}",
+                        probe.driver, probe.support
+                    ),
                     Err(error) => println!("{name}: probe refused: {}", error.code.as_str()),
                 }
                 let options =
@@ -131,6 +136,20 @@ Notes:
   variables (for example `VOLTA_HOME`, `NVM_DIR`).
 - `Discovered` has four buckets: `Verified(RuntimeHandle)`, `NotInstalled`,
   `ProbeFailed(String)` and `UntrustedFile(String)`.
+- `Capabilities` keeps its seven boolean fields as the conservative projection of
+  `CapabilitySupportSet`: a bool is `true` only when the level is
+  `CapabilitySupport::Supported`. `AgentsHub::capability_support(&handle)` returns
+  the driver's `CapabilitySupportSet` levels (`Supported`, `NotImplemented`,
+  `ProtocolUnsupported`, `Unobserved`) in `Capabilities::NAMES` order.
+  `Driver::support()` defaults to projecting `declared()`, so third-party drivers
+  keep compiling without overriding it.
+- `ProbeReport.support` and `Adaptation.support` carry the same levels. A probe
+  narrows them with handshake evidence: a `Supported` level not observed becomes
+  `Unobserved` and its negotiated bool becomes `false`; non-`Supported` levels
+  are unchanged. `Unobserved` means declared by the driver but not confirmed on
+  this host and is not a failure (hard probe failures stay `ProbeFailed`/refused);
+  `AdaptationStatus::Ready` means a trusted installed runtime plus a registered
+  driver for its transport, never that all capabilities are supported.
 - A `FrameSink::push` call receives each ordered `TurnFrame` (`Text`, `Thought`,
   `ToolCall`, `ToolCallUpdate`, `Status`). Keep delivery ordered and return a refusal if
   you can no longer accept frames.
