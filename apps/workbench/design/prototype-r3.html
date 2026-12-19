@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en" data-theme="light" data-revision="r3">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Agents Hub · Workbench r3</title>
+<style>
+:root {
+  --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, monospace;
+  --heading-20: 20px; --heading-15: 15px; --label-12: 12px; --copy-13: 13px; --button-13: 13px; --label-12-mono: 12px;
+  --space-base: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-6: 24px;
+  --radius-sm: 4px; --radius-md: 6px; --radius-lg: 8px; --picker-height: 300px; --row-height: 36px;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --background-100: #ffffff; --background-200: #f6f7f9; --background-300: #eef0f3;
+  --gray-100: #f1f3f5; --gray-200: #e8ebef; --gray-300: #dfe4eb; --gray-400: #dee2e8;
+  --gray-500: #ccd1d9; --gray-600: #aeb5c0; --gray-700: #7a838f; --gray-800: #656f7b;
+  --gray-900: #56616f; --gray-1000: #1e2632; --gray-alpha-400: #18213218;
+  --blue-100: #e6effe; --blue-400: #99bbf6; --blue-700: #205dbb; --blue-800: #174e9f; --blue-900: #174f9f; --blue-1000: #ffffff;
+  --green-100: #e4f5eb; --green-900: #176441; --amber-100: #fff1d9; --amber-900: #845300; --red-100: #fcebea; --red-900: #a83031;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --background-100: #1c1f24; --background-200: #181b20; --background-300: #23272e;
+  --gray-100: #292e36; --gray-200: #303640; --gray-300: #3b424d; --gray-400: #343a43;
+  --gray-500: #454e5b; --gray-600: #667282; --gray-700: #8995a4; --gray-800: #a6afbc;
+  --gray-900: #b1bbc9; --gray-1000: #eef1f5; --gray-alpha-400: #e5edff21;
+  --blue-100: #253b59; --blue-400: #5682bc; --blue-700: #98c3ff; --blue-800: #b9d6ff; --blue-900: #b5d4ff; --blue-1000: #102642;
+  --green-100: #19382d; --green-900: #8fdfb5; --amber-100: #43321c; --amber-900: #ffd185; --red-100: #452829; --red-900: #ffaaa8;
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--background-100); color:var(--gray-1000); font:var(--copy-13)/1.45 var(--font); font-variant-numeric:tabular-nums }
+h1,h2,h3,p,dl,dd { margin:0 }
+h1,h2,h3,strong,b { font-weight:600 }
+h1 { font-size:var(--heading-20); letter-spacing:-.025em }
+h2,.brand { font-size:var(--heading-15); letter-spacing:-.015em }
+h3 { font-size:var(--copy-13) }
+small,.muted,.note,dt { font-size:var(--label-12); color:var(--gray-900) }
+code { font:var(--label-12-mono)/1.5 var(--mono); overflow-wrap:anywhere }
+button,input,select,textarea { font:inherit; color:inherit; background:var(--background-100); border:1px solid var(--gray-500); border-radius:var(--radius-md); min-width:0 }
+button,select { display:inline-flex; justify-content:center; align-items:center; gap:6px; min-height:32px; padding:4px 12px; cursor:pointer; font-weight:500; font-size:var(--button-13) }
+button:hover:not(:disabled),select:hover:not(:disabled) { background:var(--gray-200) }
+button:active:not(:disabled) { background:var(--gray-300) }
+:disabled { cursor:default; color:var(--gray-900); background:var(--gray-100) }
+:focus-visible { outline:2px solid var(--blue-700); outline-offset:2px }
+input,textarea { padding:8px 12px; width:100% }
+input::placeholder,textarea::placeholder { color:var(--gray-900) }
+button.primary:not(:disabled) { background:var(--blue-700); border-color:transparent; color:var(--blue-1000) }
+button.primary:hover:not(:disabled) { background:var(--blue-800) }
+.flat { background:transparent; border:none; padding:4px 8px }
+.row,.between,.brand,header,.search,.section-title { display:flex; align-items:center; gap:8px }
+.between,.section-title { justify-content:space-between }
+.wrap { flex-wrap:wrap }
+svg { width:16px; height:16px; display:block; flex:none; fill:none; stroke:currentColor; stroke-linecap:round; stroke-linejoin:round; stroke-width:1.65 }
+header { min-height:60px; padding:12px 20px; gap:16px; background:var(--background-200); border-bottom:1px solid var(--gray-400); justify-content:space-between }
+.brand svg { width:24px; height:24px; color:var(--blue-900) }
+.brand span { color:var(--gray-900); font-weight:400 }
+.segment { display:inline-flex; background:var(--gray-200); padding:3px; border-radius:var(--radius-lg); gap:2px }
+.segment button { min-height:26px; border:1px solid transparent; background:transparent; padding:2px 12px; color:var(--gray-900); white-space:nowrap }
+.segment button:hover:not(:disabled) { color:var(--gray-1000); background:var(--gray-100) }
+.segment button[aria-pressed=true] { background:var(--background-100); border-color:var(--gray-alpha-400); color:var(--gray-1000); box-shadow:0 1px 2px var(--gray-alpha-400); font-weight:600 }
+#tools { gap:12px }
+#theme button { padding:2px 8px }
+#shell { display:grid; grid-template-columns:clamp(224px,19vw,288px) minmax(0,1fr) clamp(304px,25vw,388px); min-height:calc(100dvh - 60px) }
+header,#shell { max-width:1716px; margin:auto }
+aside { background:var(--background-200); padding:24px 16px; min-width:0 }
+#discovery { border-right:1px solid var(--gray-400); display:flex; flex-direction:column; gap:20px }
+#inspector { border-left:1px solid var(--gray-400); padding:24px 20px }
+main { min-width:0; padding:24px clamp(16px,2vw,32px) 32px; margin:0 auto; width:100%; max-width:1040px }
+#discovery h3,.column-label { font-size:var(--label-12); color:var(--gray-900) }
+#discovery h3 { margin:0 8px 4px }
+.host { width:100%; justify-content:flex-start; background:transparent; border:0; min-height:40px; gap:8px; padding:8px; font-weight:500 }
+.host svg { color:var(--gray-900) }
+.host .dot,.end { margin-left:auto }
+.host[aria-pressed=true],.host[aria-pressed=true]:hover:not(:disabled),button.list-row[aria-pressed=true],button.list-row[aria-pressed=true]:hover:not(:disabled) { color:var(--blue-900); background:var(--blue-100); font-weight:600 }
+.host[aria-pressed=true] svg { color:inherit }
+.dot { display:inline-block; flex:none; width:7px; height:7px; border-radius:50%; background:currentColor }
+.good { color:var(--green-900) }.warning { color:var(--amber-900) }.failure { color:var(--red-900) }.quiet { color:var(--gray-900) }
+.tag { display:inline-flex; align-items:center; gap:6px; white-space:nowrap; border-radius:var(--radius-sm); padding:2px 6px; font-size:var(--label-12); background:var(--gray-100); color:var(--gray-900); font-weight:500 }
+.tag.good { background:var(--green-100); color:var(--green-900) }.tag.failure { background:var(--red-100); color:var(--red-900) }.tag.warning { background:var(--amber-100); color:var(--amber-900) }
+.tag.profile { background:var(--background-100); box-shadow:inset 0 0 0 1px var(--gray-400) }
+#attention { border-top:1px solid var(--gray-400); padding-top:16px }
+#attention p { margin:4px 8px 8px }
+#attention .retry { margin-left:8px }
+summary { cursor:pointer; font-weight:500; padding:8px 0; color:var(--gray-900) }
+summary:hover { color:var(--gray-1000) }
+#missing summary { padding:4px 8px }
+#legend { margin-top:auto; border-top:1px solid var(--gray-400); padding:16px 8px 0 }
+#legend .row { margin-top:8px; font-size:var(--label-12); gap:8px }
+#settings { display:flex; align-items:center; flex-wrap:wrap; gap:12px 20px; padding-bottom:20px; border-bottom:1px solid var(--gray-400); margin-bottom:20px }
+#settings label { display:flex; align-items:center; gap:8px; font-size:var(--label-12); color:var(--gray-900) }
+#settings select { color:var(--gray-1000); padding:4px 8px }
+.search { margin:16px 0 12px; padding:0 12px; min-height:36px; border:1px solid var(--gray-500); border-radius:var(--radius-md); color:var(--gray-900) }
+.search:focus-within { outline:2px solid var(--blue-400); border-color:var(--blue-700) }
+.search input { padding:8px 0; border:none; outline:none; color:var(--gray-1000) }
+.search button { min-height:24px; padding:4px }
+[hidden] { display:none!important }
+kbd { font:var(--label-12-mono) var(--mono); white-space:nowrap; padding:0 4px; border:1px solid var(--gray-400); border-radius:var(--radius-sm) }
+#picker { display:grid; grid-template-columns:minmax(132px,30%) minmax(0,1fr); height:var(--picker-height); min-height:var(--picker-height); border:1px solid var(--gray-500); border-radius:var(--radius-lg); overflow:hidden }
+.column { min-width:0; display:flex; flex-direction:column; overflow:hidden }
+.column:first-child { border-right:1px solid var(--gray-400); background:var(--background-200) }
+.column-label { display:flex; align-items:center; gap:8px; justify-content:space-between; background:var(--background-200); border-bottom:1px solid var(--gray-400); height:32px; flex:none; font-weight:500; padding:0 12px }
+#providers,#models { overflow:auto; overscroll-behavior:contain; flex:1 }
+.list-row { display:flex; justify-content:space-between; width:100%; min-height:var(--row-height); padding:8px 12px; gap:8px; background:transparent; border:0; border-radius:0; text-align:left; overflow-wrap:anywhere }
+.list-row:focus-visible { outline-offset:-2px }
+.list-row small { font-weight:400; margin-left:auto; color:inherit }
+#models .list-row { border-bottom:1px solid var(--gray-alpha-400); justify-content:flex-start; font-weight:400 }
+#models .list-row[aria-pressed=true] { box-shadow:inset 3px 0 var(--blue-700); font-weight:600 }
+#models .list-row svg { margin-left:auto; stroke-width:2.25 }
+.empty { padding:24px 12px; color:var(--gray-900) }
+#destination { margin-top:12px; min-height:56px; overflow-wrap:anywhere }
+#destination .note { margin-top:4px }
+#summary { display:flex; gap:6px; flex-wrap:wrap; align-items:baseline; font-weight:600 }
+#custom-fields { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:12px }
+#custom-fields label { color:var(--gray-900); font-size:var(--label-12) }
+#custom-fields input { margin-top:4px; color:var(--gray-1000); font:var(--label-12-mono) var(--mono) }
+#inspector .identity { padding:20px 0 12px }
+.identity h1 { margin-bottom:2px }
+#badges { margin-bottom:20px }
+#badges button { min-height:28px; padding:4px 8px; font-size:var(--label-12) }
+#badges button[aria-pressed=true] { color:var(--blue-900); background:var(--blue-100); border-color:var(--blue-400) }
+#capabilities,.probe,#console { border-top:1px solid var(--gray-400); padding-top:20px }
+#tasks { margin-top:8px }
+.task { min-height:44px; padding:8px 0; border-bottom:1px solid var(--gray-alpha-400) }
+.task svg { stroke-width:2 }
+#explanations { margin-top:4px }
+table { border-collapse:collapse; width:100%; font-size:var(--label-12); text-align:left }
+th,td { vertical-align:top; padding:8px 4px; border-bottom:1px solid var(--gray-400); overflow-wrap:anywhere }
+td:first-child { width:38% }
+.probe { margin-top:24px }
+.probe dl { display:grid; grid-template-columns:auto 1fr; gap:8px; margin-top:12px }
+.probe dd { text-align:right }
+.probe p { margin-top:8px }
+#console { margin-top:20px }
+#console .note { margin:8px 0 12px }
+#prompt { resize:vertical; min-height:64px; display:block }
+#feed { max-height:132px; overflow:auto; overflow-wrap:anywhere; margin-bottom:12px }
+#feed p { padding:4px 0 }
+#compose .row { justify-content:flex-end; margin-top:8px }
+#disclaimer { padding:8px 12px; background:var(--background-300); color:var(--gray-900); font-size:var(--label-12); border-radius:var(--radius-md) }
+@media (min-width:1051px) { #shell { height:calc(100dvh - 60px) } main,aside { overflow-y:auto } }
+@media (max-width:1050px) {
+  #shell { grid-template-columns:220px minmax(0,1fr) } #discovery { grid-row:1/3 } #inspector { grid-column:2; border-left:none; border-top:1px solid var(--gray-400) }
+  header { flex-wrap:wrap; gap:8px } .brand span { display:none } #tools { gap:4px }
+}
+@media (max-width:840px) { header { gap:12px } #profiles { order:3; width:100% } .segment button { flex:1; padding:4px 8px } #disclaimer { display:none } }
+@media (max-width:700px) {
+  #shell { display:block } #discovery { border-right:0; border-bottom:1px solid var(--gray-400); gap:12px; padding:16px }
+  .hosts { display:flex; flex-wrap:wrap; gap:4px } .host { width:auto; min-height:32px } #legend { display:flex; flex-wrap:wrap; gap:12px; padding-top:8px } #legend h3 { display:none }
+  header { padding:12px } #profiles button { padding:4px; font-size:var(--label-12) } #theme button { padding:4px } #theme svg { display:none }
+  #picker { grid-template-columns:38% minmax(0,1fr) } .list-row,.column-label { padding:8px } #custom-fields { grid-template-columns:1fr }
+  .section-title { flex-wrap:wrap } #tools .flat { padding:4px } .brand { gap:4px }
+}
+@media (max-width:390px) { #profiles { display:grid; grid-template-columns:1fr 1fr } #tools { flex-wrap:wrap } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 9-5 9 5-9 5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>Agents Hub <span>Workbench</span></div>
+  <nav id="profiles" class="segment"></nav>
+  <div id="tools" class="row"></div>
+</header>
+<div id="shell">
+  <aside id="discovery"></aside>
+  <main>
+    <section id="settings"></section>
+    <section id="catalog"></section>
+    <section id="console"></section>
+  </main>
+  <aside id="inspector"></aside>
+</div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const html = value => String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[ch]);
+const paths = {
+  search:'M16 16l5 5M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0', close:'M6 6l12 12M18 6 6 18', check:'m4 12 5 5L20 6',
+  sun:'M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0',
+  moon:'M20 14A9 9 0 0 1 10 4a9 9 0 1 0 10 10Z', arrow:'M4 12h15m-6-6 6 6-6 6',
+  host:'M3 4h18v16H3zM7 9l3 3-3 3m6 0h4', reason:'M12 2 3 12l9 10 9-10zM8 12h8m-4-4v8',
+  probe:'M2 12h5l3-8 4 16 3-8h5', lock:'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3',
+  console:'M4 6l6 6-6 6m9-1h7', sliders:'M3 6h8m4 0h6M3 17h3m4 0h11M11 4h4v4h-4zM6 15h4v4H6z'
+};
+const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name]}"/></svg>`;
+let zh = false;
+const t = (en,cn) => zh ? cn : en;
+const profiles = ['all','agentic','one_shot','pure_reasoning'];
+const label = key => ({all:t('All','全部'),agentic:t('Agentic','智能体'),one_shot:t('One-Shot','单次任务'),pure_reasoning:t('Pure Reasoning','纯推理')})[key];
+const core = ['streaming','cancel','permissionPolicy','mcpInjection','resume'];
+const supported = 'supported';
+const base = Object.fromEntries(core.map(key => [key,supported]));
+const unconfirmed = Object.fromEntries(core.map(key => [key,'unobserved']));
+const sealed = {zeroToolSeal:supported,destinationAttestation:supported};
+const noSeal = {zeroToolSeal:'not_implemented',destinationAttestation:'not_implemented'};
+// These two scenario outcomes illustrate the One-Shot UI, not CapabilitySupportView fields.
+const oneShot = {outputSchema:supported,deadline:supported};
+// Local AdaptationView values. Driver/catalog are fixture metadata, not extra DTO fields.
+function host(entry,driver,supportedProfiles,catalog,support=base,status='ready',reason='none',pureReasoningSupport=noSeal) {
+  return {driver,catalog,adaptation:{entry,status,reason,support,supportedProfiles,pureReasoningSupport}};
+}
+function provider(id,names,count=names.length,api='openai-completions') {
+  const models = Array.from({length:count},(_,i) => ({modelId:names[i] ?? `${id}-fixture-${String(i+1).padStart(3,'0')}`,api,baseUrl:`https://${id}.invalid/v1`}));
+  return {id,models};
+}
+const readOnly = {customizable:false,source:'fixture',readonlyReason:'runtime_managed_destination',providers:[
+  provider('openai',['gpt-5.2-codex','gpt-5.2','gpt-5.1-codex-max','gpt-5.1-codex-mini','gpt-5.1','gpt-5-codex','gpt-5-mini'],7,'openai-responses')
+]};
+const large = {customizable:true,source:'fixture',readonlyReason:null,providers:[
+  provider('openai',['gpt-5.2','gpt-5.1','gpt-5-mini','gpt-5-nano','o4-mini','gpt-4.1','gpt-4.1-mini','gpt-4.1-nano'],64),
+  provider('anthropic',['claude-opus-4-5','claude-sonnet-4-5','claude-haiku-4-5'],3,'anthropic-messages'),
+  provider('google',['gemini-3-pro-preview','gemini-2.5-flash','gemini-2.5-pro'],36,'google-generative-ai'),
+  provider('mistral',['mistral-large','codestral'],28),provider('deepseek',['deepseek-reasoner','deepseek-chat'],2),
+  provider('groq',['llama-3.3-70b-versatile'],32),provider('openrouter',['qwen/qwen3-coder-480b-a35b-instruct','meta-llama/llama-3.3-70b-instruct'],128),
+  provider('together',['Qwen3-235B-A22B'],56),provider('local',['qwen3:8b','gemma3:4b'],32)
+]};
+const loopback = {customizable:true,source:'fixture',readonlyReason:null,providers:[{id:'loopback',models:[{modelId:'synthetic-model',api:'openai-completions',baseUrl:'http://127.0.0.1:43117/v1'}]}]};
+const localHost = host('omp','omp-rpc',['pure_reasoning'],large,{...unconfirmed,streaming:supported},'ready','none',sealed);
+const hosts = [
+  host('codex','codex',['agentic','one_shot'],readOnly),
+  host('opencode','acp',['agentic'],large),
+  host('claude','claude',['agentic'],null,{...base,mcpInjection:'not_implemented',resume:'unobserved'}),
+  host('pi','pi-rpc',['agentic'],null,{...base,permissionPolicy:'not_implemented'}),
+  localHost,
+  host('dsh','dsh',['agentic'],null,unconfirmed,'probe_failed','discovery_probe_failed'),
+  host('kimi','acp',['agentic'],null,unconfirmed,'unadapted','not_installed'),
+  host('gemini','acp',['agentic'],null,unconfirmed,'unadapted','not_installed')
+];
+let selected = hosts[0], filter = 'all', mode = 'real', policy = 'denyAll', probe = null;
+let browsing, choice, override, query, active = false, timer, events = [], draft = '';
+const profile = () => filter === 'all' ? selected.adaptation.supportedProfiles[0] : filter;
+const ready = () => selected.adaptation.status === 'ready';
+const catalog = () => mode === 'loopback' ? loopback : selected.catalog;
+const current = () => override ?? choice;
+const visible = () => hosts.filter(h => (filter === 'all' || h.adaptation.supportedProfiles.includes(filter)) && (mode === 'real' || h === localHost));
+const pressed = state => `aria-pressed="${state}"`;
+const disabled = state => state ? 'disabled' : '';
+function resetCatalog() {
+  query = ''; override = null; browsing = catalog()?.providers[0];
+  choice = browsing ? {provider:browsing.id,...browsing.models[0]} : null;
+}
+function selectHost(h) {
+  selected = h; policy = 'denyAll'; probe = null; events = []; draft = ''; resetCatalog();
+}
+function topbar() {
+  $('profiles').ariaLabel = t('Profile','任务类型');
+  $('profiles').innerHTML = profiles.map(p => `<button id="profile-${p}" data-filter="${p}" ${pressed(p === filter)} ${disabled(active || (mode === 'loopback' && p !== 'all' && !localHost.adaptation.supportedProfiles.includes(p)))}>${label(p)}</button>`).join('');
+  $('tools').innerHTML = `<span id="disclaimer">${t('Offline preview','离线预览')}</span><button id="language" class="flat" aria-label="${t('Switch to Chinese','切换到英文')}">${t('中文','EN')}</button>
+    <div id="theme" role="group" aria-label="${t('Appearance','外观')}" class="segment">${['light','dark'].map((theme,i) => `<button id="theme-${theme}" data-theme-choice="${theme}" ${pressed(document.documentElement.dataset.theme === theme)}>${icon(i?'moon':'sun')}${i?t('Dark','深色'):t('Light','浅色')}</button>`).join('')}</div>`;
+}
+function discovery() {
+  const all = visible();
+  const available = all.filter(h => h.adaptation.status === 'ready');
+  const missing = all.filter(h => h.adaptation.reason === 'not_installed');
+  const failed = all.filter(h => h.adaptation.status === 'probe_failed');
+  const opened = $('missing')?.open;
+  function item(h) {
+    const a = h.adaptation;
+    const badges = filter === 'all' ? a.supportedProfiles.slice(1).map(p => `<span class="tag profile">${label(p)}</span>`).join('') : '';
+    const state = a.status === 'ready' ? ['good',t('Ready','就绪')] : a.reason === 'not_installed' ? ['quiet',t('Not installed','未安装')] : ['failure',t('Probe failed','探测失败')];
+    return `<button class="host" id="runtime-${a.entry}" data-entry="${a.entry}" ${pressed(h === selected)} ${disabled(active)}>${icon(a.supportedProfiles[0] === 'pure_reasoning'?'reason':'host')}${a.entry}${badges}<span class="dot ${state[0]}" role="img" aria-label="${state[1]}" title="${state[1]}"></span></button>`;
+  }
+  $('discovery').innerHTML = `<div class="between"><h2>${t('Discovery','运行时发现')}</h2><small>${available.length} ${t('verified','个已验证')}</small></div>` + profiles.slice(1).map(p => {
+    const group = available.filter(h => (filter === 'all' ? h.adaptation.supportedProfiles[0] : filter) === p);
+    return group.length ? `<section data-group="${p}"><h3>${label(p)}</h3><div class="hosts">${group.map(item).join('')}</div></section>` : '';
+  }).join('') + (missing.length ? `<details id="missing" ${opened?'open':''}><summary>${t('Not installed','未安装')} (${missing.length})</summary>${missing.map(item).join('')}</details>`:'') +
+  (failed.length ? `<section id="attention"><h3>${t('Needs attention','需要处理')}</h3>${failed.map(h => `<div data-reason="${h.adaptation.reason}">${item(h)}<p class="note">${t('Startup handshake failed. Retry discovery to check support.','启动握手失败。请重试以确认支持的能力。')}</p><button class="retry" id="retry-${h.adaptation.entry}" data-retry="${h.adaptation.entry}" ${disabled(active)}>${t('Retry','重试')}</button></div>`).join('')}</section>`:'') +
+  `<section id="legend"><h3>${t('Adaptation status','适配状态')}</h3>${[['good',t('Ready','就绪')],['quiet',t('Unadapted','未适配')],['failure',t('Probe failed','探测失败')]].map(([c,s])=>`<div class="row"><span class="dot ${c}"></span>${s}</div>`).join('')}</section>`;
+}
+function settings() {
+  const permitted = ready() && profile() === 'agentic';
+  $('settings').innerHTML = `<label>${t('Execution mode','执行模式')}<select id="mode" ${disabled(active)}><option value="real">${t('Real','真实运行时')}</option><option value="loopback" ${mode==='loopback'?'selected':''}>${t('Loopback','本地回环')}</option></select></label>
+  <label>${t('Permission mode','权限模式')}<select id="policy" ${disabled(active || !permitted)}>${permitted ? ['denyAll','allowAll','none'].map(p => `<option ${policy===p?'selected':''} ${disabled(p==='allowAll' && selected.adaptation.support.permissionPolicy!==supported)}>${p}</option>`).join('') : `<option>${t('Not applicable','不适用')}</option>`}</select></label>`;
+}
+function renderCatalog() {
+  const c = catalog();
+  const count = c?.providers.reduce((n,p)=>n+p.models.length,0);
+  $('catalog').innerHTML = `<div class="section-title"><h1>${t('Provider & Models','提供方与模型')}</h1>${c ? `<small>${c.providers.length} ${t(c.providers.length===1?'provider':'providers','个提供方')} · ${count} ${t(count===1?'model':'models','个模型')}</small>`:''}</div>` + (!c ? `<p class="empty">${ready()?t('This runtime manages its own models.','此运行时自行管理模型。'):t('Choose a verified runtime to see its catalog.','请选择已验证的运行时查看模型目录。')}</p>` : `
+    <div class="search">${icon('search')}<input id="search" type="text" autocomplete="off" aria-label="${t('Search providers or models','搜索提供方或模型')}" placeholder="${t('Search providers or models','搜索提供方或模型')}" ${disabled(active)}><kbd id="shortcut">⌘ K</kbd><button class="flat" id="clear" aria-label="${t('Clear search','清空搜索')}">${icon('close')}</button></div>
+    <div id="picker"><div class="column"><div class="column-label">${t('Provider','提供方')}<span id="provider-count"></span></div><div id="providers"></div></div>
+    <div class="column"><div class="column-label">${t('Model ID','模型 ID')}<span id="model-count"></span></div><div id="models"></div></div></div>
+    <div id="destination"><div class="between wrap"><div id="summary" aria-live="polite"></div>${c.customizable === true ? `<button id="customize" ${pressed(!!override)} ${disabled(active)}>${icon('sliders')}${t('Customize','自定义')}</button>`:`<small class="row">${icon('lock')}${t('Read-only','只读')}</small>`}</div><p class="note" id="info"></p></div>
+    <div id="fields"></div><div id="error" class="failure" role="alert"></div>`);
+  if (!c) return;
+  $('search').value = query; lists(); destination(); fields();
+}
+function lists() {
+  const needle = query.trim().toLowerCase();
+  const groups = catalog().providers.map(provider => {
+    const all = provider.id.includes(needle);
+    const indices = [];
+    provider.models.forEach((m,i) => { if (all || m.modelId.toLowerCase().includes(needle)) indices.push(i); });
+    return {provider,indices};
+  }).filter(g => g.indices.length);
+  const group = groups.find(g=>g.provider===browsing) ?? groups[0];
+  const oldTop = $('providers').scrollTop;
+  $('clear').hidden = !query; $('shortcut').hidden = !!query;
+  $('provider-count').textContent = groups.length;
+  $('model-count').textContent = group?.indices.length ?? 0;
+  $('providers').innerHTML = groups.map(({provider,indices}) => `<button class="list-row" id="provider-${provider.id}" data-provider="${provider.id}" ${pressed(provider===group.provider)} ${disabled(active)}>${provider.id}<small>${indices.length}</small></button>`).join('');
+  $('providers').scrollTop = oldTop;
+  const target = current();
+  $('models').innerHTML = group ? group.indices.map(idx => {
+    const m = group.provider.models[idx];
+    const chosen = target.provider === group.provider.id && target.modelId === m.modelId && target.api === m.api && target.baseUrl === m.baseUrl;
+    return `<button class="list-row" id="model-${group.provider.id}-${idx}" data-model="${idx}" data-owner="${group.provider.id}" ${pressed(chosen)} ${disabled(active)}>${m.modelId}${chosen?icon('check'):''}</button>`;
+  }).join('') : `<p role="status" class="empty">${t('No matching providers or models.','没有匹配的提供方或模型。')}</p>`;
+}
+function validation() {
+  if (!override) return '';
+  if (Object.values(override).some(v=>!v.trim())) return t('Complete all four destination fields.','请填写全部四个目标字段。');
+  let url;
+  try { url = new URL(override.baseUrl); } catch {}
+  if (!url || !['http:','https:'].includes(url.protocol) || url.username || url.password) return t('Use an HTTP or HTTPS base URL without credentials.','请填写不含凭据的 HTTP 或 HTTPS 地址。');
+  if (mode==='loopback' && !['127.0.0.1','localhost'].includes(url.hostname)) return t('Use 127.0.0.1 or localhost for loopback.','回环地址只能使用 127.0.0.1 或 localhost。');
+  return '';
+}
+function destination() {
+  const d = current();
+  $('summary').innerHTML = `<span class="muted">${override?t('Override','自定义'):t('Selected','已选')}</span> ${html(d.provider)} <span class="muted">/</span> ${html(d.modelId)}`;
+  $('info').textContent = `${t('Destination','目标')} · ${d.api} · ${d.baseUrl}`;
+  $('error').textContent = validation();
+  if ($('session')) $('session').disabled = !ready() || !!validation();
+}
+function fields() {
+  $('fields').innerHTML = !override ? '' : `<div id="custom-fields">${Object.entries({provider:t('Provider','提供方'),modelId:t('Model ID','模型 ID'),api:'API',baseUrl:t('Base URL','基础地址')}).map(([key,name]) => `<label>${name}<input id="field-${key}" data-field="${key}" autocomplete="off" value="${html(override[key])}" ${disabled(active)}></label>`).join('')}</div>`;
+}
+function taskInfo() {
+  return {
+    streaming:[t('Streaming replies','流式回复'),t('Read replies as they arrive.','边生成边阅读回复。')],
+    cancel:[t('Stop a reply','停止回复'),t('Stop a turn before it finishes.','在本轮回复完成前停止生成。')],
+    permissionPolicy:[t('Permission policy','权限策略'),t('Choose which tool requests to approve.','选择如何处理工具权限请求。')],
+    mcpInjection:[t('MCP servers','MCP 服务'),t('Attach external tool servers to this session.','为本次会话接入外部工具服务。')],
+    resume:[t('Resume session','恢复会话'),t('Continue a previous conversation.','接着上次的对话继续。')],
+    zeroToolSeal:[t('No tools or history','隔离工具和历史记录'),t('Verify a clean turn without tools, history or a system prompt.','确认本轮不带工具、历史记录或系统提示。')],
+    destinationAttestation:[t('Verify destination','验证目标'),t('Block the prompt if the approved destination changes.','已确认的目标发生变化时，阻止发送。')],
+    outputSchema:[t('Output schema','输出结构'),t('Require a reply that matches the requested structure.','要求回复符合指定的数据结构。')],
+    deadline:[t('Deadline','时限'),t('Limit this task to 30 seconds.','将任务时限设为 30 秒。')]
+  };
+}
+function inspector() {
+  const a = selected.adaptation;
+  const view = probe ?? a;
+  const tasks = profile() === 'agentic' ? view.support : {streaming:view.support.streaming,...(profile()==='one_shot'?oneShot:view.pureReasoningSupport)};
+  const rows = Object.entries(tasks);
+  const info = taskInfo();
+  const count = rows.filter(([,s])=>s===supported).length;
+  const state = s => s===supported ? t('Supported','支持') : s==='unobserved' ? t('Unconfirmed','未确认') : t('Not implemented','尚未实现');
+  const status = ready() ? ['good',t('Ready','就绪')] : a.reason==='not_installed' ? ['quiet',t('Not installed','未安装')] : ['failure',t('Probe failed','探测失败')];
+  const retry = a.reason === 'discovery_probe_failed';
+  $('inspector').innerHTML = `<div class="section-title"><h2>${t('Runtime Inspector','运行时检查器')}</h2><span class="tag ${status[0]}"><span class="dot"></span>${status[1]}</span></div>
+  <div class="identity"><h1>${a.entry}</h1><small>${t('Driver','驱动')} <code>${selected.driver}</code></small></div>
+  <div class="row wrap" id="badges" role="group" aria-label="${t('Supported profiles','支持的任务类型')}">${a.supportedProfiles.map(p=>`<button id="badge-${p}" data-filter="${p}" ${pressed(p===profile())} ${disabled(active)}>${label(p)}</button>`).join('')}</div>
+  <section id="capabilities" data-profile="${profile()}">${!ready() ? `<p class="note">${retry?t('No handshake. Retry discovery before opening a session.','握手失败。请先重试发现，再打开会话。'):t('Install this runtime to inspect its capabilities.','请先安装此运行时再检查能力。')}</p>` : `
+  <div class="between"><h3>${t('Capabilities','能力')}</h3><strong class="${count===rows.length?'good':'quiet'}">${count}/${rows.length} ${t('supported','项支持')}</strong></div>
+  <div id="tasks">${rows.map(([k,s])=>`<div class="between task" data-key="${k}" title="${k}">${info[k][0]}${s===supported?`<span class="good" role="img" aria-label="${state(s)}">${icon('check')}</span>`:`<span class="tag ${s==='unobserved'?'warning':''}">${state(s)}</span>`}</div>`).join('')}</div>
+  <details id="explanations"><summary>${t('Capability explanations','能力说明')}</summary><table><thead><tr><th>${t('Task','任务')}</th><th>${t('What this means','使用说明')}</th></tr></thead><tbody>${rows.map(([k,s])=>`<tr><td>${info[k][0]}<br><small>${state(s)}</small></td><td>${s===supported ? info[k][1] : s==='unobserved'?t('Run a probe to confirm support.','运行探测以确认是否支持。'):t('This driver cannot do this yet.','此驱动暂不支持该操作。')}</td></tr>`).join('')}</tbody></table></details>`}</section>
+  <section class="probe"><div class="between"><h3>${t('Probe result','探测结果')}</h3><button id="probe" ${retry?`data-retry="${a.entry}"`:''} ${disabled(active || (!ready()&&!retry))}>${icon('probe')}${retry?t('Retry probe','重试探测'):t('Probe','探测')}</button></div><div id="probe-result" role="status">${probe ? `<dl><dt>${t('Runtime','运行时')}</dt><dd>${a.entry}</dd><dt>${t('Handshake','握手')}</dt><dd>${probe.handshakeMs} ms</dd><dt>${label(profile())}</dt><dd>${count}/${rows.length}</dd></dl>`:`<p class="note">${t('No probe run yet.','尚未运行探测。')}</p>`}</div></section>`;
+}
+function session() {
+  $('console').innerHTML = `<div class="section-title"><h2 class="row">${icon('console')}${t('Interactive Session Console','交互式会话控制台')}</h2><button id="session" class="${active?'':'primary'}" ${disabled(!ready() || !!validation())}>${active?t('Close session','关闭会话'):t('Open session','打开会话')}</button></div>
+    <p class="note">${selected.adaptation.entry} · ${label(profile())} · ${t('Simulation only. Nothing is sent.','仅作模拟，不会发送任何内容。')}</p>
+    <div id="feed" role="log">${events.map(e=>`<p>${html(e)}</p>`).join('')}</div>
+    <div id="compose"><textarea id="prompt" aria-label="${t('Prompt','提示词')}" placeholder="${active?t('Write a sample prompt','输入示例提示词'):t('Open a session to write a prompt','打开会话后即可输入提示词')}" ${disabled(!active || timer)}>${html(draft)}</textarea><div class="row"><button id="send" ${disabled(!active || (!timer && !draft.trim()))}>${timer?t('Cancel','取消'):t('Send','发送')}${icon(timer?'close':'arrow')}</button></div></div>`;
+  $('feed').scrollTop = $('feed').scrollHeight;
+}
+function render() { topbar(); discovery(); settings(); renderCatalog(); inspector(); session(); }
+function focus(id) { $(id)?.focus({preventScroll:true}); }
+function finishTurn(cancelled) {
+  clearTimeout(timer); timer = null;
+  events.push(cancelled?t('Turn cancelled.','本轮已取消。'):t('Sample reply: the local preview received your prompt.','示例回复：本地预览已收到提示词。'));
+  session(); focus('prompt');
+}
+document.addEventListener('input',e=>{
+  const el = e.target;
+  if (el.id==='search') { query=el.value; lists(); $('providers').scrollTop=0; $('models').scrollTop=0; }
+  if (el.dataset.field) { override[el.dataset.field]=el.value; destination(); lists(); }
+  if (el.id==='prompt') { draft=el.value; $('send').disabled=!draft.trim(); }
+});
+document.addEventListener('change',e=>{
+  if (e.target.id==='policy') policy=e.target.value;
+  if (e.target.id==='mode') {
+    mode=e.target.value; filter='all'; selectHost(mode==='real'?hosts[0]:localHost); render(); focus('mode');
+  }
+});
+document.addEventListener('keydown',e=>{
+  if ((e.metaKey||e.ctrlKey) && e.key.toLowerCase()==='k' && $('search') && !active) { e.preventDefault(); $('search').focus(); }
+  if (e.key==='Escape' && e.target.id==='search') $('clear').click();
+  if (e.key==='Enter' && (e.metaKey||e.ctrlKey) && e.target.id==='prompt') $('send').click();
+});
+document.addEventListener('click',e=>{
+  const btn = e.target.closest('button'); if (!btn || btn.disabled) return;
+  const {id,dataset:d} = btn;
+  if (d.themeChoice) { document.documentElement.dataset.theme=d.themeChoice; topbar(); focus(id); return; }
+  if (id==='language') { zh=!zh; document.documentElement.lang=zh?'zh-CN':'en'; render(); focus(id); return; }
+  if (d.filter) {
+    filter=d.filter;
+    if (!visible().includes(selected)) selectHost(visible().find(h=>h.adaptation.status==='ready'));
+    else if (profile()!=='agentic') policy='denyAll';
+  } else if (d.entry) {
+    const h=hosts.find(h=>h.adaptation.entry===d.entry);
+    if (h===selected) return;
+    selectHost(h);
+  } else if (d.retry) {
+    const h=hosts.find(h=>h.adaptation.entry===d.retry);
+    Object.assign(h.adaptation,{status:'ready',reason:'none',support:{...base,resume:'unobserved'}});
+    render(); focus(`runtime-${d.retry}`); return;
+  } else if (id==='clear') {
+    $('search').value=query=''; lists(); $('models').scrollTop=0;
+    $('providers').querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest'});
+    $('models').querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest'});
+    focus('search'); return;
+  } else if (d.provider) {
+    browsing=catalog().providers.find(p=>p.id===d.provider); lists(); $('models').scrollTop=0; focus(id); return;
+  } else if (d.model!==undefined) {
+    browsing=catalog().providers.find(p=>p.id===d.owner); choice={provider:browsing.id,...browsing.models[d.model]}; override=null;
+    lists(); destination(); fields(); $('customize')?.setAttribute('aria-pressed','false'); focus(id); return;
+  } else if (id==='customize' && catalog().customizable===true) {
+    override=override?null:{...choice}; btn.setAttribute('aria-pressed',String(!!override)); fields(); destination(); lists(); if (override) $('field-provider').focus(); return;
+  } else if (id==='probe') {
+    const {support,supportedProfiles,pureReasoningSupport}=selected.adaptation;
+    probe={driver:selected.driver,supportedProfiles,pureReasoningSupport,support:Object.fromEntries(Object.entries(support).map(([k,s])=>[k,s==='unobserved'?supported:s])),handshakeMs:24};
+    inspector(); focus(id); return;
+  } else if (id==='session') {
+    active=!active; clearTimeout(timer); timer=null; events=[]; draft=''; render(); focus(active?'prompt':'session'); return;
+  } else if (id==='send') {
+    if (timer) { finishTurn(true); return; }
+    events.push(draft); draft=''; timer=setTimeout(()=>finishTurn(false),1200); session(); focus('send'); return;
+  } else return;
+  render(); focus(id);
+});
+resetCatalog(); render();
+</script>
+</body>
+</html>
