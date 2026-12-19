@@ -1,6 +1,8 @@
 import { AgentsHub } from "agents-hub";
 import type {
   AdaptationView,
+  CapabilitySupport,
+  CapabilitySupportView,
   CapabilityView,
   ContractView,
   DestinationView,
@@ -28,7 +30,7 @@ import type { JSX } from "nsh/jsx-runtime";
 type ExecutionMode = "real" | "loopback";
 type Profile = "agentic" | "pure_reasoning" | "one_shot";
 type PolicyChoice = "none" | "allowAll" | "denyAll";
-type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed";
+type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed" | "attention";
 
 const ONE_SHOT_DEADLINE_MS = 30_000;
 const MAX_FRAMES = 500;
@@ -138,16 +140,18 @@ const styles = {
     padding: 10,
     gap: 6,
   } satisfies ViewStyle,
+  bucketRows: {
+    marginTop: 6,
+    gap: 6,
+  } satisfies ViewStyle,
+  attentionRow: {
+    gap: 4,
+    paddingVertical: 4,
+  } satisfies ViewStyle,
   row: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-  } satisfies ViewStyle,
-  wrapRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 6,
   } satisfies ViewStyle,
   legendRow: {
     flexDirection: "row",
@@ -262,30 +266,10 @@ const styles = {
     backgroundColor: COLORS.accentSoft,
     borderColor: COLORS.accent,
   } satisfies ViewStyle,
-  pill: {
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderWidth: 1,
+  tagNeutral: {
+    backgroundColor: COLORS.neutralSoft,
+    borderColor: COLORS.border,
   } satisfies ViewStyle,
-  pillOn: {
-    backgroundColor: COLORS.greenSoft,
-    borderColor: COLORS.green,
-  } satisfies ViewStyle,
-  pillOff: {
-    backgroundColor: COLORS.redSoft,
-    borderColor: COLORS.red,
-  } satisfies ViewStyle,
-  pillTextOn: {
-    fontSize: 11,
-    color: COLORS.green,
-    fontWeight: "bold",
-  } satisfies TextStyle,
-  pillTextOff: {
-    fontSize: 11,
-    color: COLORS.red,
-    fontWeight: "bold",
-  } satisfies TextStyle,
   badge: {
     borderRadius: 999,
     paddingHorizontal: 7,
@@ -328,6 +312,20 @@ const styles = {
     color: "#7a5300",
   } satisfies TextStyle,
   tagTextBad: {
+    color: COLORS.red,
+  } satisfies TextStyle,
+  tagTextNeutral: {
+    color: COLORS.muted,
+  } satisfies TextStyle,
+  taskRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingVertical: 3,
+  } satisfies ViewStyle,
+  taskCause: {
+    fontSize: 11,
     color: COLORS.red,
   } satisfies TextStyle,
   entryRow: {
@@ -500,6 +498,9 @@ const styles = {
   catalogScroll: {
     maxHeight: 320,
   } satisfies ViewStyle,
+  catalogProviderScroll: {
+    maxHeight: 180,
+  } satisfies ViewStyle,
   selectedMark: {
     fontSize: 12,
     fontWeight: "bold",
@@ -514,16 +515,13 @@ const styles = {
     borderBottomColor: COLORS.hairline,
   } satisfies ViewStyle,
   tableCellCapability: {
-    width: 150,
+    width: 170,
   } satisfies ViewStyle,
   tableCellState: {
-    width: 76,
+    width: 180,
   } satisfies ViewStyle,
   tableCellFlex: {
     flex: 1,
-  } satisfies ViewStyle,
-  tableCellKind: {
-    width: 64,
   } satisfies ViewStyle,
 };
 
@@ -570,6 +568,15 @@ export const ZERO_COST_GUARD_COPY =
 export function destinationDisplay(value: string, editable: boolean): string {
   if (!editable && value === "") return t("catalog.notProvided");
   return value;
+}
+
+export function destinationInfoText(destination: DestinationView): string {
+  return t("catalog.destinationInfo", {
+    provider: destination.provider || t("catalog.notProvided"),
+    modelId: destination.modelId || t("catalog.notProvided"),
+    api: destinationDisplay(destination.api, false),
+    baseUrl: destinationDisplay(destination.baseUrl, false),
+  });
 }
 
 function parseHttpUrl(url: string): URL | null {
@@ -821,6 +828,18 @@ export function adaptationFor(discovery: DiscoveryView | null, spelling: string)
   return discovery?.adaptations.find((item) => item.entry === entry) ?? null;
 }
 
+function unobservedSupport(): CapabilitySupportView {
+  return {
+    streaming: "unobserved",
+    cancel: "unobserved",
+    zeroToolSeal: "unobserved",
+    destinationAttestation: "unobserved",
+    permissionPolicy: "unobserved",
+    mcpInjection: "unobserved",
+    resume: "unobserved",
+  };
+}
+
 export type CanonicalRuntimeRow = {
   entry: string;
   handle: string;
@@ -872,11 +891,12 @@ function bucketAdaptation(
       entry,
       status: "unadapted",
       reason: adaptation?.reason && adaptation.reason !== "none" ? adaptation.reason : "not_installed",
+      support: adaptation?.support ?? unobservedSupport(),
     };
   }
   const fallback = bucket === "untrusted" ? "untrusted_file" : "discovery_probe_failed";
   const reason = adaptation?.reason && adaptation.reason !== "none" ? adaptation.reason : fallback;
-  return { entry, status: "probe_failed", reason };
+  return { entry, status: "probe_failed", reason, support: adaptation?.support ?? unobservedSupport() };
 }
 
 export function canonicalBucketRows(
@@ -910,6 +930,30 @@ export function bucketRows(
   bucket: "notInstalled" | "untrusted" | "probeFailed",
 ): BucketRow[] {
   return canonicalBucketRows(discovery, bucket);
+}
+
+export type AttentionRow = BucketRow & {
+  bucket: "untrusted" | "probeFailed";
+};
+
+export function attentionRows(discovery: DiscoveryView | null): AttentionRow[] {
+  if (!discovery) return [];
+  const rows: AttentionRow[] = [];
+  const seen = new Set<string>();
+  for (const bucket of ["untrusted", "probeFailed"] as const) {
+    for (const row of canonicalBucketRows(discovery, bucket)) {
+      if (seen.has(row.entry)) continue;
+      seen.add(row.entry);
+      rows.push({ ...row, bucket });
+    }
+  }
+  return rows;
+}
+
+function attentionReason(row: AttentionRow): "untrusted_file" | "discovery_probe_failed" {
+  const reason = row.adaptation?.reason;
+  if (reason === "untrusted_file" || reason === "discovery_probe_failed") return reason;
+  return row.bucket === "untrusted" ? "untrusted_file" : "discovery_probe_failed";
 }
 
 function selectionAdaptation(discovery: DiscoveryView | null, spelling: string): AdaptationView | null {
@@ -960,129 +1004,306 @@ function frameDetail(frame: FrameView): string {
   }
 }
 
-type PillSpec = { key: string; label: string; on: boolean; derived?: boolean };
+export type ReasonCategory =
+  | "supported"
+  | "not-implemented"
+  | "protocol-unsupported"
+  | "unobserved"
+  | "failed"
+  | "not-installed";
 
-export function capabilityPills(capabilities: CapabilityView, entry?: string | null): PillSpec[] {
-  return [
-    {
-      key: "pureReasoning",
-      label: "pureReasoning",
-      on: capabilities.streaming && capabilities.zeroToolSeal && capabilities.destinationAttestation,
-      derived: true,
-    },
-    {
-      key: "agentic",
-      label: "agentic",
-      on: capabilities.streaming && capabilities.cancel && entry !== "omp",
-      derived: true,
-    },
-    { key: "streaming", label: "streaming", on: capabilities.streaming },
-    { key: "cancel", label: "cancel", on: capabilities.cancel },
-    { key: "zeroToolSeal", label: "zeroToolSeal", on: capabilities.zeroToolSeal },
-    { key: "destinationAttestation", label: "destinationAttestation", on: capabilities.destinationAttestation },
-    { key: "permissionPolicy", label: "permissionPolicy", on: capabilities.permissionPolicy },
-    { key: "mcpInjection", label: "mcpInjection", on: capabilities.mcpInjection },
-    { key: "resume", label: "resume", on: capabilities.resume },
-  ];
+export type UserTaskRow = {
+  key: string;
+  technicalId: string;
+  label: string;
+  status: "supported" | "blocked";
+  category: ReasonCategory;
+};
+
+type SupportCapability = keyof CapabilitySupportView;
+
+const CORE_SUPPORT_KEYS: SupportCapability[] = [
+  "streaming",
+  "cancel",
+  "zeroToolSeal",
+  "destinationAttestation",
+  "permissionPolicy",
+  "mcpInjection",
+  "resume",
+];
+
+const CATEGORY_STRENGTH: Record<ReasonCategory, number> = {
+  supported: 0,
+  "not-implemented": 1,
+  "protocol-unsupported": 1,
+  unobserved: 2,
+  failed: 3,
+  "not-installed": 3,
+};
+
+export function taskReasonCategory(support: CapabilitySupport | null | undefined): ReasonCategory {
+  switch (support) {
+    case "supported":
+      return "supported";
+    case "not_implemented":
+      return "not-implemented";
+    case "protocol_unsupported":
+      return "protocol-unsupported";
+    case "unobserved":
+      return "unobserved";
+    default:
+      return "unobserved";
+  }
+}
+
+function strongestCategory(categories: ReasonCategory[]): ReasonCategory {
+  let strongest: ReasonCategory = "supported";
+  for (const category of categories) {
+    if (CATEGORY_STRENGTH[category] > CATEGORY_STRENGTH[strongest]) strongest = category;
+  }
+  return strongest;
+}
+
+function taskLabel(key: string): string {
+  switch (key) {
+    case "pureReasoning":
+      return t("inspector.tasks.pureReasoning");
+    case "agentic":
+      return t("inspector.tasks.agentic");
+    case "streaming":
+      return t("inspector.tasks.streaming");
+    case "cancel":
+      return t("inspector.tasks.cancel");
+    case "zeroToolSeal":
+      return t("inspector.tasks.zeroToolSeal");
+    case "destinationAttestation":
+      return t("inspector.tasks.destinationAttestation");
+    case "permissionPolicy":
+      return t("inspector.tasks.permissionPolicy");
+    case "mcpInjection":
+      return t("inspector.tasks.mcpInjection");
+    default:
+      return t("inspector.tasks.resume");
+  }
+}
+
+export function categoryLabel(category: ReasonCategory): string {
+  switch (category) {
+    case "supported":
+      return "✓";
+    case "not-implemented":
+      return t("inspector.categories.notImplemented");
+    case "protocol-unsupported":
+      return t("inspector.categories.protocolUnsupported");
+    case "unobserved":
+      return t("inspector.categories.unobserved");
+    case "failed":
+      return t("inspector.categories.failed");
+    case "not-installed":
+      return t("inspector.categories.notInstalled");
+  }
+}
+
+function categoryToneStyle(category: ReasonCategory) {
+  if (category === "supported") return styles.tagGood;
+  if (category === "unobserved") return styles.tagWarn;
+  if (category === "failed") return styles.tagBad;
+  return styles.tagNeutral;
+}
+
+function categoryTextStyle(category: ReasonCategory) {
+  if (category === "supported") return styles.tagTextGood;
+  if (category === "unobserved") return styles.tagTextWarn;
+  if (category === "failed") return styles.tagTextBad;
+  return styles.tagTextNeutral;
+}
+
+const TASK_DEFINITIONS: {
+  key: string;
+  technicalId: string;
+  components: SupportCapability[];
+}[] = [
+  {
+    key: "pureReasoning",
+    technicalId: "pureReasoning",
+    components: ["streaming", "zeroToolSeal", "destinationAttestation"],
+  },
+  { key: "agentic", technicalId: "agentic", components: ["streaming", "cancel"] },
+  ...CORE_SUPPORT_KEYS.map((key) => ({ key, technicalId: key, components: [key] })),
+];
+
+export function capabilityTasks(
+  capabilities: CapabilityView | null,
+  support: CapabilitySupportView | null,
+  entry?: string | null,
+  overrideCategory: ReasonCategory | null = null,
+): UserTaskRow[] {
+  void capabilities;
+  return TASK_DEFINITIONS.map((definition) => {
+    // omp-rpc admits PureReasoning sessions only; agentic is not eligible for omp.
+    const admissionBlocked =
+      definition.key === "agentic" && entry === "omp" ? "protocol-unsupported" : null;
+    const category =
+      overrideCategory ??
+      admissionBlocked ??
+      strongestCategory(
+        definition.components.map((component) =>
+          taskReasonCategory(support ? support[component] : null),
+        ),
+      );
+    return {
+      key: definition.key,
+      technicalId: definition.technicalId,
+      label: taskLabel(definition.key),
+      status: category === "supported" ? "supported" : "blocked",
+      category,
+    };
+  });
+}
+
+export function capabilitySummary(
+  capabilities: CapabilityView | null,
+  support: CapabilitySupportView | null,
+  entry?: string | null,
+  overrideCategory: ReasonCategory | null = null,
+): { ready: boolean; supported: number; total: number } {
+  void capabilities;
+  void entry;
+  const total = CORE_SUPPORT_KEYS.length;
+  if (
+    overrideCategory === "failed" ||
+    overrideCategory === "not-installed" ||
+    overrideCategory === "not-implemented"
+  ) {
+    return { ready: false, supported: 0, total };
+  }
+  if (!support) return { ready: false, supported: 0, total };
+  const supported = CORE_SUPPORT_KEYS.filter(
+    (key) => taskReasonCategory(support[key]) === "supported",
+  ).length;
+  return {
+    ready: taskReasonCategory(support.streaming) === "supported",
+    supported,
+    total,
+  };
 }
 
 export type CapabilityTableRow = {
   key: string;
+  technicalId: string;
   label: string;
   onText: string;
   offText: string;
-  kind: "core" | "derived";
 };
 
 export function capabilityTableRows(): CapabilityTableRow[] {
   return [
     {
       key: "pureReasoning",
+      technicalId: "pureReasoning",
       label: t("capabilities.pureReasoning.label"),
       onText: t("capabilities.pureReasoning.on"),
       offText: t("capabilities.pureReasoning.off"),
-      kind: "derived",
     },
     {
       key: "agentic",
+      technicalId: "agentic",
       label: t("capabilities.agentic.label"),
       onText: t("capabilities.agentic.on"),
       offText: t("capabilities.agentic.off"),
-      kind: "derived",
     },
     {
       key: "streaming",
+      technicalId: "streaming",
       label: t("capabilities.streaming.label"),
       onText: t("capabilities.streaming.on"),
       offText: t("capabilities.streaming.off"),
-      kind: "core",
     },
     {
       key: "cancel",
+      technicalId: "cancel",
       label: t("capabilities.cancel.label"),
       onText: t("capabilities.cancel.on"),
       offText: t("capabilities.cancel.off"),
-      kind: "core",
     },
     {
       key: "zeroToolSeal",
+      technicalId: "zeroToolSeal",
       label: t("capabilities.zeroToolSeal.label"),
       onText: t("capabilities.zeroToolSeal.on"),
       offText: t("capabilities.zeroToolSeal.off"),
-      kind: "core",
     },
     {
       key: "destinationAttestation",
+      technicalId: "destinationAttestation",
       label: t("capabilities.destinationAttestation.label"),
       onText: t("capabilities.destinationAttestation.on"),
       offText: t("capabilities.destinationAttestation.off"),
-      kind: "core",
     },
     {
       key: "permissionPolicy",
+      technicalId: "permissionPolicy",
       label: t("capabilities.permissionPolicy.label"),
       onText: t("capabilities.permissionPolicy.on"),
       offText: t("capabilities.permissionPolicy.off"),
-      kind: "core",
     },
     {
       key: "mcpInjection",
+      technicalId: "mcpInjection",
       label: t("capabilities.mcpInjection.label"),
       onText: t("capabilities.mcpInjection.on"),
       offText: t("capabilities.mcpInjection.off"),
-      kind: "core",
     },
     {
       key: "resume",
+      technicalId: "resume",
       label: t("capabilities.resume.label"),
       onText: t("capabilities.resume.on"),
       offText: t("capabilities.resume.off"),
-      kind: "core",
     },
   ];
 }
 
-function Pill(props: { spec: () => PillSpec }) {
+function UserTaskList(props: {
+  capabilities: () => CapabilityView | null;
+  support: () => CapabilitySupportView | null;
+  entry: () => string | null;
+  overrideCategory?: () => ReasonCategory | null;
+  testIDPrefix?: string;
+}) {
+  const prefix = () => props.testIDPrefix ?? "cap";
+  const tasks = () =>
+    capabilityTasks(
+      props.capabilities(),
+      props.support(),
+      props.entry(),
+      props.overrideCategory?.() ?? null,
+    );
   return (
-    <View
-      testID={`cap-${props.spec().key}`}
-      style={[styles.pill, props.spec().on ? styles.pillOn : styles.pillOff]}
-    >
-      <Text style={props.spec().on ? styles.pillTextOn : styles.pillTextOff}>
-        {`${props.spec().label} ${props.spec().on ? "✓" : "✗"}`}
-      </Text>
-    </View>
-  );
-}
-
-function Pills(props: { capabilities: () => CapabilityView; entry: () => string | null }) {
-  return (
-    <View style={styles.wrapRow}>
-      <Each
-        of={capabilityPills(props.capabilities(), props.entry())}
-        key={(spec, index) => `${spec.key}-${String(index)}`}
-      >
-        {(spec) => <Pill spec={spec} />}
+    <View style={styles.entryRow}>
+      <Each of={tasks()} key={(task) => task.key}>
+        {(task) => (
+          <View
+            testID={`${prefix()}-${task().key}`}
+            style={styles.taskRow}
+            tooltip={
+              <CopyTooltip
+                title={() => task().technicalId}
+                lines={() => [task().label]}
+              />
+            }
+          >
+            <Text style={styles.body}>{task().label}</Text>
+            <View
+              testID={`${prefix()}-reason-${task().key}`}
+              style={[styles.tag, categoryToneStyle(task().category)]}
+            >
+              <Text style={[styles.tagText, categoryTextStyle(task().category)]}>
+                {categoryLabel(task().category)}
+              </Text>
+            </View>
+          </View>
+        )}
       </Each>
     </View>
   );
@@ -1205,6 +1426,74 @@ function AdaptationEntryRow(props: {
   );
 }
 
+function AttentionEntryRow(props: {
+  row: () => AttentionRow;
+  selected: boolean | (() => boolean);
+  disabled: boolean | (() => boolean);
+  retryDisabled: boolean | (() => boolean);
+  onPress: () => void;
+  onRetry: () => void;
+}) {
+  const readSelected = () => (typeof props.selected === "function" ? props.selected() : props.selected);
+  const readDisabled = () => (typeof props.disabled === "function" ? props.disabled() : props.disabled);
+  const readRetryDisabled = () =>
+    typeof props.retryDisabled === "function" ? props.retryDisabled() : props.retryDisabled;
+  const reason = () => attentionReason(props.row());
+  return (
+    <View style={styles.attentionRow}>
+      <Button
+        testID={`bucket-row-attention-${props.row().entry}`}
+        onPress={props.onPress}
+        disabled={readDisabled()}
+        selected={readSelected()}
+        style={[styles.runtimeRow, readSelected() && styles.runtimeRowSelected]}
+        disabledStyle={styles.disabledStyle}
+      >
+        <View style={styles.field}>
+          <Text style={styles.body}>{props.row().entry}</Text>
+          <If when={props.row().aliases.length > 0 ? props.row().aliases : null}>
+            {(aliases) => (
+              <Text
+                testID={`bucket-aliases-attention-${props.row().entry}`}
+                style={styles.muted}
+              >
+                {t("discovery.aliases", { aliases: aliases().join(", ") })}
+              </Text>
+            )}
+          </If>
+        </View>
+        <AdaptationTag
+          status={() => props.row().adaptation?.status ?? ""}
+          testID={`adaptation-${props.row().spelling}`}
+        />
+      </Button>
+      <Text testID={`attention-cause-${props.row().entry}`} style={styles.body}>
+        {reason() === "untrusted_file"
+          ? t("discovery.needsAttention.cause.untrusted_file")
+          : t("discovery.needsAttention.cause.discovery_probe_failed")}
+      </Text>
+      <Text testID={`attention-remediation-${props.row().entry}`} style={styles.muted}>
+        {reason() === "untrusted_file"
+          ? t("discovery.needsAttention.remediation.untrusted_file")
+          : t("discovery.needsAttention.remediation.discovery_probe_failed")}
+      </Text>
+      <If when={reason() === "discovery_probe_failed"}>
+        {() => (
+          <Button
+            testID={`attention-retry-${props.row().entry}`}
+            onPress={props.onRetry}
+            disabled={readRetryDisabled()}
+            style={styles.button}
+            disabledStyle={styles.disabledStyle}
+          >
+            <Text style={styles.buttonText}>{t("discovery.needsAttention.retry")}</Text>
+          </Button>
+        )}
+      </If>
+    </View>
+  );
+}
+
 function refusalCopy(code: RefusalCode): string {
   switch (code) {
     case "NOT_INSTALLED":
@@ -1275,7 +1564,7 @@ function RefusalCard(props: { title: string | (() => string); refusal: RefusalVi
 }
 
 function Bucket(props: {
-  name: BucketName;
+  name: "runtimes" | "attention";
   count: number | (() => number);
   children?: JSX.Element;
 }) {
@@ -1283,7 +1572,11 @@ function Bucket(props: {
   return (
     <View testID={`bucket-${props.name}`} style={styles.sidebarCard}>
       <View style={styles.row}>
-        <Text style={styles.label}>{props.name}</Text>
+        <Text style={styles.label}>
+          {props.name === "runtimes"
+            ? t("discovery.buckets.runtimes")
+            : t("discovery.buckets.needsAttention")}
+        </Text>
         <View style={styles.spacer} />
         <Text style={styles.muted}>{String(readCount())}</Text>
       </View>
@@ -1366,9 +1659,11 @@ function ProbeResult(props: { probe: ProbeView }) {
       <Text style={styles.body}>
         {t("inspector.probeHandshake", { ms: props.probe.handshakeMs.toFixed(1) })}
       </Text>
-      <Pills
+      <UserTaskList
         capabilities={() => props.probe.negotiated}
+        support={() => props.probe.support}
         entry={() => props.probe.runtime.entry}
+        testIDPrefix="probe-cap"
       />
     </View>
   );
@@ -1381,6 +1676,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
   const discoveryError = signal<RefusalView | null>(null);
   const selection = signal<Selection | null>(null);
   const capabilities = signal<CapabilityView | null>(null);
+  const capabilitySupport = signal<CapabilitySupportView | null>(null);
   const capabilityError = signal<RefusalView | null>(null);
   const probing = signal(false);
   const probe = signal<ProbeView | null>(null);
@@ -1409,6 +1705,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
 
   const setSelection = selection.set;
   const setCapabilities = capabilities.set;
+  const setCapabilitySupport = capabilitySupport.set;
   const setCapabilityError = capabilityError.set;
   const setProbe = probe.set;
   const setProbeRefusal = probeRefusal.set;
@@ -1482,6 +1779,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     setCustomize(false);
     setOverride(null);
     setCapabilities(null);
+    setCapabilitySupport(null);
     setCapabilityError(null);
     setConsent(nextMode === "loopback" ? loopbackDefaults() : realDefaults());
     setFrames([]);
@@ -1530,13 +1828,16 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     if (hub) {
       try {
         const nextCapabilities = hub.capabilities(runtime);
+        const nextSupport = hub.capabilitySupport(runtime);
         setCapabilities(nextCapabilities);
+        setCapabilitySupport(nextSupport);
         setCapabilityError(null);
         if (!nextCapabilities.permissionPolicy && policyChoice() === "allowAll") {
           policyChoice.set("none");
         }
       } catch (error) {
         setCapabilities(null);
+        setCapabilitySupport(null);
         setCapabilityError(toRefusal(error));
         if (policyChoice() === "allowAll") policyChoice.set("none");
       }
@@ -1933,6 +2234,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
     discoveryError,
     selection,
     capabilities,
+    capabilitySupport,
     capabilityError,
     probing,
     probe,
@@ -1981,7 +2283,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>) {
   };
 }
 
-function filteredCatalogProviders(catalog: ModelCatalogView, query: string): ProviderView[] {
+export function filteredCatalogProviders(catalog: ModelCatalogView, query: string): ProviderView[] {
   const needle = query.trim().toLowerCase();
   if (!needle) return catalog.providers;
   const result: ProviderView[] = [];
@@ -1995,6 +2297,12 @@ function filteredCatalogProviders(catalog: ModelCatalogView, query: string): Pro
     }
   }
   return result;
+}
+
+export function catalogProviderCount(provider: ProviderView, query: string): number {
+  const needle = query.trim().toLowerCase();
+  if (!needle || provider.id.toLowerCase().includes(needle)) return provider.models.length;
+  return provider.models.filter((model) => model.modelId.toLowerCase().includes(needle)).length;
 }
 
 function CatalogModelRow(props: {
@@ -2046,68 +2354,44 @@ function CatalogModelRow(props: {
   );
 }
 
-function CatalogProviderGroup(props: {
+function CatalogProviderRow(props: {
   provider: () => ProviderView;
-  open: () => boolean;
-  onToggleOpen: () => void;
-  effectiveConsent: () => DestinationView;
-  selectDestination: (destination: DestinationView) => void;
-  loopbackLocalOnly: () => boolean;
+  count: () => number;
+  selected: () => boolean;
+  onSelect: () => void;
   disabled: () => boolean;
 }) {
   return (
-    <Collapsible
-      open={props.open()}
-      content={
-        <View
-          testID={`catalog-provider-models-${props.provider().id}`}
-          style={styles.entryRow}
-        >
-          <Each
-            of={props.provider().models}
-            key={(model, index) => `${model.modelId}-${String(index)}`}
-          >
-            {(model) => (
-              <CatalogModelRow
-                providerId={props.provider().id}
-                model={model}
-                effectiveConsent={props.effectiveConsent}
-                selectDestination={props.selectDestination}
-                loopbackLocalOnly={props.loopbackLocalOnly}
-                disabled={props.disabled}
-              />
-            )}
-          </Each>
-        </View>
+    <ToggleButton
+      testID={`catalog-provider-${props.provider().id}`}
+      label={() =>
+        `${props.provider().id} · ${t("catalog.modelCount", { count: props.count() })}`
       }
-    >
-      <Button
-        testID={`catalog-provider-toggle-${props.provider().id}`}
-        onPress={props.onToggleOpen}
-        accessibilityState={{ expanded: props.open() }}
-        style={styles.button}
-        disabledStyle={styles.disabledStyle}
-      >
-        <View style={styles.row}>
-          <Text style={styles.muted}>{props.open() ? "▾" : "▸"}</Text>
-          <Text style={styles.buttonText}>
-            {t("catalog.providerGroup", { provider: props.provider().id })}
-          </Text>
-        </View>
-      </Button>
-    </Collapsible>
+      selected={props.selected}
+      disabled={props.disabled}
+      onPress={props.onSelect}
+    />
   );
 }
 
 function CapabilityTable(props: {
   capabilities: () => CapabilityView | null;
+  support: () => CapabilitySupportView | null;
   entry: () => string | null;
+  overrideCategory: () => ReasonCategory | null;
 }) {
+  const tasks = () =>
+    capabilityTasks(
+      props.capabilities(),
+      props.support(),
+      props.entry(),
+      props.overrideCategory(),
+    );
   return (
     <View testID="capability-table" style={styles.entryRow}>
       <View style={styles.tableRow}>
         <View style={styles.tableCellCapability}>
-          <Text style={styles.label}>{t("capabilities.columnCapability")}</Text>
+          <Text style={styles.label}>{t("capabilities.columnTask")}</Text>
         </View>
         <View style={styles.tableCellState}>
           <Text style={styles.label}>{t("capabilities.columnState")}</Text>
@@ -2118,41 +2402,54 @@ function CapabilityTable(props: {
         <View style={styles.tableCellFlex}>
           <Text style={styles.label}>{t("capabilities.columnOff")}</Text>
         </View>
-        <View style={styles.tableCellKind}>
-          <Text style={styles.label}>{t("capabilities.columnKind")}</Text>
-        </View>
       </View>
       <Each
         of={capabilityTableRows()}
         key={(row, index) => `${row.key}-${String(index)}`}
       >
         {(row) => {
-          const state = () => {
-            const caps = props.capabilities();
-            if (!caps) return "✗";
-            const pill = capabilityPills(caps, props.entry()).find((item) => item.key === row().key);
-            return pill?.on ? "✓" : "✗";
-          };
+          const item = row();
+          const category = () =>
+            tasks().find((task) => task.key === item.key)?.category ?? "unobserved";
           return (
-            <View testID={`capability-row-${row().key}`} style={styles.tableRow}>
-              <View style={styles.tableCellCapability}>
-                <Text style={styles.body}>{row().label}</Text>
+            <View testID={`capability-row-${item.key}`} style={styles.tableRow}>
+              <View style={[styles.tableCellCapability, styles.row]}>
+                <Text style={styles.body}>{item.label}</Text>
+                <HintBadge
+                  testID={`capability-tip-${item.key}`}
+                  title={item.technicalId}
+                  lines={[item.label]}
+                />
               </View>
               <View style={styles.tableCellState}>
-                <Text testID={`capability-state-${row().key}`} style={styles.body}>
-                  {state()}
-                </Text>
+                <If when={category() === "supported"}>
+                  {() => (
+                    <Text testID={`capability-state-${item.key}`} style={styles.selectedMark}>
+                      {categoryLabel("supported")}
+                    </Text>
+                  )}
+                </If>
+                <If when={category() !== "supported"}>
+                  {() => (
+                    <View
+                      testID={`capability-reason-${item.key}`}
+                      style={[styles.tag, categoryToneStyle(category())]}
+                    >
+                      <Text
+                        testID={`capability-state-${item.key}`}
+                        style={[styles.tagText, categoryTextStyle(category())]}
+                      >
+                        {categoryLabel(category())}
+                      </Text>
+                    </View>
+                  )}
+                </If>
               </View>
               <View style={styles.tableCellFlex}>
-                <Text style={styles.body}>{row().onText}</Text>
+                <Text style={styles.body}>{item.onText}</Text>
               </View>
               <View style={styles.tableCellFlex}>
-                <Text style={styles.body}>{row().offText}</Text>
-              </View>
-              <View style={styles.tableCellKind}>
-                <Text style={styles.muted}>
-                  {row().kind === "derived" ? t("capabilities.kindDerived") : t("capabilities.kindCore")}
-                </Text>
+                <Text style={styles.body}>{item.offText}</Text>
               </View>
             </View>
           );
@@ -2169,8 +2466,13 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
   const currentMode = () => store.mode();
   const language = signal<"en" | "zh-CN">("en");
   const catalogQuery = signal("");
-  const providerOpen = signal<Record<string, boolean>>({});
+  const selectedProvider = signal<{
+    catalog: ModelCatalogView;
+    index: number;
+    consentProvider: string;
+  } | null>(null);
   const capabilitiesOpen = signal(false);
+  const notInstalledOpen = signal(false);
   setLocale(language());
 
   function selectLanguage(next: "en" | "zh-CN") {
@@ -2178,15 +2480,102 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
     setLocale(next);
   }
 
-  function toggleProvider(id: string, index: number) {
-    const key = `${id}-${String(index)}`;
-    providerOpen.update((previous) => ({ ...previous, [key]: !(previous[key] ?? true) }));
+  function filteredProviders(): ProviderView[] {
+    const current = store.catalog();
+    return current ? filteredCatalogProviders(current, catalogQuery()) : [];
+  }
+
+  function activeProviderIndex(): number | null {
+    const current = store.catalog();
+    if (!current || current.providers.length === 0) return null;
+    const wanted = store.effectiveConsent().provider;
+    const chosen = selectedProvider();
+    if (
+      chosen !== null &&
+      chosen.catalog === current &&
+      chosen.consentProvider === wanted &&
+      chosen.index >= 0 &&
+      chosen.index < current.providers.length
+    ) {
+      return chosen.index;
+    }
+    const match = current.providers.findIndex((provider) => provider.id === wanted);
+    return match >= 0 ? match : 0;
+  }
+
+  function chooseCatalogProvider(index: number) {
+    const current = store.catalog();
+    if (!current) return;
+    selectedProvider.set({
+      catalog: current,
+      index,
+      consentProvider: store.effectiveConsent().provider,
+    });
+  }
+
+  function activeProvider(): ProviderView | null {
+    const current = store.catalog();
+    const index = activeProviderIndex();
+    if (!current || index === null) return null;
+    return current.providers[index] ?? null;
+  }
+
+  function selectCatalogDestination(destination: DestinationView) {
+    const current = store.catalog();
+    const index = current
+      ? current.providers.findIndex((provider) => provider.id === destination.provider)
+      : -1;
+    store.selectCatalogDestination(destination);
+    if (current && index >= 0) {
+      selectedProvider.set({
+        catalog: current,
+        index,
+        consentProvider: destination.provider,
+      });
+    }
   }
 
   function selectedAdaptationRow(): AdaptationView | null {
     const current = selected();
     if (!current) return null;
     return selectionAdaptation(store.discovery(), current.spelling);
+  }
+
+  function inspectorSupport(): CapabilitySupportView | null {
+    if (selectedRuntime()) return store.capabilitySupport();
+    const current = selected();
+    if (!current) return null;
+    return adaptationFor(store.discovery(), current.entry)?.support ?? selectedAdaptationRow()?.support ?? null;
+  }
+
+  function inspectorOverrideCategory(): ReasonCategory | null {
+    if (selectedRuntime()) return null;
+    const adaptation = selectedAdaptationRow();
+    if (!adaptation) return null;
+    if (adaptation.status === "probe_failed") return "failed";
+    if (adaptation.status === "unadapted") {
+      if (adaptation.reason === "not_installed") return "not-installed";
+      if (adaptation.reason === "driver_not_registered") return "not-implemented";
+    }
+    return null;
+  }
+
+  function inspectorFailureCause(): string | null {
+    if (inspectorOverrideCategory() !== "failed") return null;
+    const adaptation = selectedAdaptationRow();
+    return adaptation ? adaptationCopy(adaptation.status, adaptation.reason) : null;
+  }
+
+  function inspectorStatusText(): string {
+    const summary = capabilitySummary(
+      store.capabilities(),
+      inspectorSupport(),
+      selected()?.entry ?? null,
+      inspectorOverrideCategory(),
+    );
+    return summary.ready
+      ? t("inspector.status.ready", { supported: summary.supported, total: summary.total })
+      : t("inspector.status.notReady", { supported: summary.supported, total: summary.total });
   }
 
   function selectedControls(): AdaptationControls {
@@ -2268,8 +2657,7 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
     return t("discovery.status", {
       verified: canonicalRuntimeRows(current).length,
       notInstalled: canonicalBucketRows(current, "notInstalled").length,
-      untrusted: canonicalBucketRows(current, "untrusted").length,
-      probeFailed: canonicalBucketRows(current, "probeFailed").length,
+      attention: attentionRows(current).length,
     });
   }
 
@@ -2494,65 +2882,75 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
             </If>
           </Bucket>
 
-          <Bucket name="notInstalled" count={() => canonicalBucketRows(store.discovery(), "notInstalled").length}>
-            <Each
-              of={canonicalBucketRows(store.discovery(), "notInstalled")}
-              key={(row, index) => `${row.entry}-${String(index)}`}
+          <View testID="bucket-notInstalled" style={styles.sidebarCard}>
+            <Collapsible
+              open={notInstalledOpen()}
+              content={
+                <View style={styles.bucketRows}>
+                  <Each
+                    of={canonicalBucketRows(store.discovery(), "notInstalled")}
+                    key={(row, index) => `${row.entry}-${String(index)}`}
+                  >
+                    {(row) => (
+                      <AdaptationEntryRow
+                        bucket="notInstalled"
+                        row={row}
+                        selected={() => bucketRowSelected(row().spelling)}
+                        disabled={() => store.sessionOpen() || store.opening() || store.closing()}
+                        onPress={() => store.selectInspection(row().spelling)}
+                      />
+                    )}
+                  </Each>
+                  <If when={canonicalBucketRows(store.discovery(), "notInstalled").length === 0}>
+                    {() => <EmptyBucket />}
+                  </If>
+                </View>
+              }
             >
-              {(row) => (
-                <AdaptationEntryRow
-                  bucket="notInstalled"
-                  row={row}
-                  selected={() => bucketRowSelected(row().spelling)}
-                  disabled={() => store.sessionOpen() || store.opening() || store.closing()}
-                  onPress={() => store.selectInspection(row().spelling)}
-                />
-              )}
-            </Each>
-            <If when={canonicalBucketRows(store.discovery(), "notInstalled").length === 0}>
-              {() => <EmptyBucket />}
-            </If>
-          </Bucket>
+              <Button
+                testID="bucket-notInstalled-toggle"
+                onPress={() => notInstalledOpen.set(!notInstalledOpen())}
+                accessibilityState={{ expanded: notInstalledOpen() }}
+                expanded={notInstalledOpen()}
+                style={styles.row}
+              >
+                <View style={[styles.row, styles.spacer]}>
+                  <Text style={styles.label}>{t("discovery.buckets.notInstalled")}</Text>
+                  <View style={styles.spacer} />
+                  <Text style={styles.muted}>
+                    {String(canonicalBucketRows(store.discovery(), "notInstalled").length)}
+                  </Text>
+                </View>
+              </Button>
+            </Collapsible>
+          </View>
 
-          <Bucket name="untrusted" count={() => canonicalBucketRows(store.discovery(), "untrusted").length}>
-            <Each
-              of={canonicalBucketRows(store.discovery(), "untrusted")}
-              key={(row, index) => `${row.entry}-${String(index)}`}
-            >
-              {(row) => (
-                <AdaptationEntryRow
-                  bucket="untrusted"
-                  row={row}
-                  selected={() => bucketRowSelected(row().spelling)}
-                  disabled={() => store.sessionOpen() || store.opening() || store.closing()}
-                  onPress={() => store.selectInspection(row().spelling)}
-                />
-              )}
-            </Each>
-            <If when={canonicalBucketRows(store.discovery(), "untrusted").length === 0}>
-              {() => <EmptyBucket />}
-            </If>
-          </Bucket>
-
-          <Bucket name="probeFailed" count={() => canonicalBucketRows(store.discovery(), "probeFailed").length}>
-            <Each
-              of={canonicalBucketRows(store.discovery(), "probeFailed")}
-              key={(row, index) => `${row.entry}-${String(index)}`}
-            >
-              {(row) => (
-                <AdaptationEntryRow
-                  bucket="probeFailed"
-                  row={row}
-                  selected={() => bucketRowSelected(row().spelling)}
-                  disabled={() => store.sessionOpen() || store.opening() || store.closing()}
-                  onPress={() => store.selectInspection(row().spelling)}
-                />
-              )}
-            </Each>
-            <If when={canonicalBucketRows(store.discovery(), "probeFailed").length === 0}>
-              {() => <EmptyBucket />}
-            </If>
-          </Bucket>
+          <If when={attentionRows(store.discovery()).length > 0}>
+            {() => (
+              <Bucket name="attention" count={() => attentionRows(store.discovery()).length}>
+                <Each
+                  of={attentionRows(store.discovery())}
+                  key={(row, index) => `${row.entry}-${String(index)}`}
+                >
+                  {(row) => (
+                    <AttentionEntryRow
+                      row={row}
+                      selected={() => bucketRowSelected(row().spelling)}
+                      disabled={() => store.sessionOpen() || store.opening() || store.closing()}
+                      retryDisabled={() =>
+                        store.discovering() ||
+                        store.sessionOpen() ||
+                        store.opening() ||
+                        store.closing()
+                      }
+                      onPress={() => store.selectInspection(row().spelling)}
+                      onRetry={() => void store.discover()}
+                    />
+                  )}
+                </Each>
+              </Bucket>
+            )}
+          </If>
         </Scroll>
       </View>
 
@@ -2743,62 +3141,67 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
             <Text testID="catalog-target-summary" style={styles.body}>
               {targetSummaryText()}
             </Text>
-            <View style={styles.fieldRow}>
-              <View style={styles.field}>
-                <Text style={styles.label}>{t("catalog.provider")}</Text>
-                <Input
-                  testID="consent-provider"
-                  value={store.effectiveConsent().provider}
-                  readonly={!inputsEditable()}
-                  disabled={destinationInputsDisabled()}
-                  onChange={(event) => store.editDestination("provider", event.value)}
-                  placeholder={t("catalog.providerPlaceholder")}
-                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
-                  disabledStyle={styles.disabledInput}
-                />
-              </View>
-              <View style={styles.field}>
-                <Text style={styles.label}>{t("catalog.modelId")}</Text>
-                <Input
-                  testID="consent-modelId"
-                  value={store.effectiveConsent().modelId}
-                  readonly={!inputsEditable()}
-                  disabled={destinationInputsDisabled()}
-                  onChange={(event) => store.editDestination("modelId", event.value)}
-                  placeholder={t("catalog.modelIdPlaceholder")}
-                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
-                  disabledStyle={styles.disabledInput}
-                />
-              </View>
-            </View>
-            <View style={styles.fieldRow}>
-              <View style={styles.field}>
-                <Text style={styles.label}>{t("catalog.api")}</Text>
-                <Input
-                  testID="consent-api"
-                  value={destinationDisplay(store.effectiveConsent().api, inputsEditable())}
-                  readonly={!inputsEditable()}
-                  disabled={destinationInputsDisabled()}
-                  onChange={(event) => store.editDestination("api", event.value)}
-                  placeholder={t("catalog.notProvided")}
-                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
-                  disabledStyle={styles.disabledInput}
-                />
-              </View>
-              <View style={styles.field}>
-                <Text style={styles.label}>{t("catalog.baseUrl")}</Text>
-                <Input
-                  testID="consent-baseUrl"
-                  value={destinationDisplay(store.effectiveConsent().baseUrl, inputsEditable())}
-                  readonly={!inputsEditable()}
-                  disabled={destinationInputsDisabled()}
-                  onChange={(event) => store.editDestination("baseUrl", event.value)}
-                  placeholder={t("catalog.notProvided")}
-                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
-                  disabledStyle={styles.disabledInput}
-                />
-              </View>
-            </View>
+            <Text testID="catalog-destination-info" style={styles.muted}>
+              {destinationInfoText(store.effectiveConsent())}
+            </Text>
+            <If when={inputsEditable()}>
+              {() => (
+                <View style={styles.entryRow}>
+                  <View style={styles.fieldRow}>
+                    <View style={styles.field}>
+                      <Text style={styles.label}>{t("catalog.provider")}</Text>
+                      <Input
+                        testID="consent-provider"
+                        value={store.effectiveConsent().provider}
+                        disabled={destinationInputsDisabled()}
+                        onChange={(event) => store.editDestination("provider", event.value)}
+                        placeholder={t("catalog.providerPlaceholder")}
+                        style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                        disabledStyle={styles.disabledInput}
+                      />
+                    </View>
+                    <View style={styles.field}>
+                      <Text style={styles.label}>{t("catalog.modelId")}</Text>
+                      <Input
+                        testID="consent-modelId"
+                        value={store.effectiveConsent().modelId}
+                        disabled={destinationInputsDisabled()}
+                        onChange={(event) => store.editDestination("modelId", event.value)}
+                        placeholder={t("catalog.modelIdPlaceholder")}
+                        style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                        disabledStyle={styles.disabledInput}
+                      />
+                    </View>
+                  </View>
+                  <View style={styles.fieldRow}>
+                    <View style={styles.field}>
+                      <Text style={styles.label}>{t("catalog.api")}</Text>
+                      <Input
+                        testID="consent-api"
+                        value={store.effectiveConsent().api}
+                        disabled={destinationInputsDisabled()}
+                        onChange={(event) => store.editDestination("api", event.value)}
+                        placeholder={t("catalog.notProvided")}
+                        style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                        disabledStyle={styles.disabledInput}
+                      />
+                    </View>
+                    <View style={styles.field}>
+                      <Text style={styles.label}>{t("catalog.baseUrl")}</Text>
+                      <Input
+                        testID="consent-baseUrl"
+                        value={store.effectiveConsent().baseUrl}
+                        disabled={destinationInputsDisabled()}
+                        onChange={(event) => store.editDestination("baseUrl", event.value)}
+                        placeholder={t("catalog.notProvided")}
+                        style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                        disabledStyle={styles.disabledInput}
+                      />
+                    </View>
+                  </View>
+                </View>
+              )}
+            </If>
             <If when={store.customizeError()}>
               {(error) => (
                 <View testID="customize-error" style={styles.warningBox}>
@@ -2819,37 +3222,130 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
                     style={[styles.input, catalogDisabled() && styles.readOnlyInput]}
                     disabledStyle={styles.disabledInput}
                   />
-                  <Scroll
-                    testID="catalog-scroll"
-                    style={styles.catalogScroll}
-                    contentStyle={{ gap: 6 }}
-                  >
-                    <Each
-                      of={filteredCatalogProviders(current(), catalogQuery())}
-                      key={(provider, index) => `${provider.id}-${String(index)}`}
-                    >
-                      {(provider, index) => (
-                        <CatalogProviderGroup
-                          provider={provider}
-                          effectiveConsent={() => store.effectiveConsent()}
-                          selectDestination={(destination) => store.selectCatalogDestination(destination)}
-                          open={() =>
-                            providerOpen()[`${provider().id}-${String(index())}`] ?? true
-                          }
-                          onToggleOpen={() => toggleProvider(provider().id, index())}
-                          loopbackLocalOnly={() =>
-                            currentMode() === "loopback" && selected()?.entry !== "fixture-scripted"
-                          }
-                          disabled={() =>
-                            catalogDisabled() ||
-                            store.sessionOpen() ||
-                            store.opening() ||
-                            store.closing()
-                          }
-                        />
-                      )}
-                    </Each>
-                  </Scroll>
+                  <If when={filteredCatalogProviders(current(), catalogQuery()).length === 0 && catalogQuery().trim().length > 0}>
+                    {() => (
+                      <Text testID="catalog-no-matches" style={styles.muted}>
+                        {t("catalog.noMatches")}
+                      </Text>
+                    )}
+                  </If>
+                  <If when={catalogQuery().trim().length > 0}>
+                    {() => (
+                      <Scroll
+                        testID="catalog-scroll"
+                        style={styles.catalogScroll}
+                        contentStyle={{ gap: 6 }}
+                      >
+                        <Each
+                          of={filteredProviders()}
+                          key={(provider, index) => `${provider.id}-${String(index)}`}
+                        >
+                          {(provider) => (
+                            <View style={styles.entryRow}>
+                              <Text style={styles.label}>
+                                {t("catalog.providerGroup", { provider: provider().id })}
+                              </Text>
+                              <Each
+                                of={provider().models}
+                                key={(model, modelIndex) =>
+                                  `${model.modelId}-${String(modelIndex)}`
+                                }
+                              >
+                                {(model) => (
+                                  <CatalogModelRow
+                                    providerId={provider().id}
+                                    model={model}
+                                    effectiveConsent={() => store.effectiveConsent()}
+                                    selectDestination={(destination) =>
+                                      selectCatalogDestination(destination)
+                                    }
+                                    loopbackLocalOnly={() =>
+                                      currentMode() === "loopback" &&
+                                      selected()?.entry !== "fixture-scripted"
+                                    }
+                                    disabled={() =>
+                                      catalogDisabled() ||
+                                      store.sessionOpen() ||
+                                      store.opening() ||
+                                      store.closing()
+                                    }
+                                  />
+                                )}
+                              </Each>
+                            </View>
+                          )}
+                        </Each>
+                      </Scroll>
+                    )}
+                  </If>
+                  <If when={catalogQuery().trim().length === 0}>
+                    {() => (
+                      <View style={styles.entryRow}>
+                        <Scroll
+                          testID="catalog-provider-scroll"
+                          style={styles.catalogProviderScroll}
+                          contentStyle={{ gap: 4 }}
+                        >
+                          <Each
+                            of={current().providers}
+                            key={(provider, index) => `${provider.id}-${String(index)}`}
+                          >
+                            {(provider, index) => (
+                              <CatalogProviderRow
+                                provider={provider}
+                                count={() => catalogProviderCount(provider(), "")}
+                                selected={() => activeProviderIndex() === index()}
+                                onSelect={() => chooseCatalogProvider(index())}
+                                disabled={() =>
+                                  catalogDisabled() ||
+                                  store.sessionOpen() ||
+                                  store.opening() ||
+                                  store.closing()
+                                }
+                              />
+                            )}
+                          </Each>
+                        </Scroll>
+                        <Scroll
+                          testID="catalog-scroll"
+                          style={styles.catalogScroll}
+                          contentStyle={{ gap: 6 }}
+                        >
+                          <If when={activeProvider()}>
+                            {(provider) => (
+                              <Each
+                                of={provider().models}
+                                key={(model, modelIndex) =>
+                                  `${model.modelId}-${String(modelIndex)}`
+                                }
+                              >
+                                {(model) => (
+                                  <CatalogModelRow
+                                    providerId={provider().id}
+                                    model={model}
+                                    effectiveConsent={() => store.effectiveConsent()}
+                                    selectDestination={(destination) =>
+                                      selectCatalogDestination(destination)
+                                    }
+                                    loopbackLocalOnly={() =>
+                                      currentMode() === "loopback" &&
+                                      selected()?.entry !== "fixture-scripted"
+                                    }
+                                    disabled={() =>
+                                      catalogDisabled() ||
+                                      store.sessionOpen() ||
+                                      store.opening() ||
+                                      store.closing()
+                                    }
+                                  />
+                                )}
+                              </Each>
+                            )}
+                          </If>
+                        </Scroll>
+                      </View>
+                    )}
+                  </If>
                   <If when={!current().customizable}>
                     {() => (
                       <Text testID="catalog-readonly" style={styles.muted}>
@@ -2922,6 +3418,13 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
                 <If when={!selected()}>
                   {() => <Text style={styles.muted}>{t("inspector.noRuntime")}</Text>}
                 </If>
+                <If when={selected()}>
+                  {() => (
+                    <Text testID="inspector-status" style={styles.body}>
+                      {inspectorStatusText()}
+                    </Text>
+                  )}
+                </If>
               </View>
               <Button
                 testID="probe-button"
@@ -2958,12 +3461,21 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
                 </View>
               )}
             </If>
-            <If when={store.capabilities()}>
-              {(caps) => (
-                <Pills
-                  capabilities={caps}
-                  entry={() => selectedRuntime()?.entry ?? selected()?.entry ?? null}
+            <If when={selected()}>
+              {(current) => (
+                <UserTaskList
+                  capabilities={() => store.capabilities()}
+                  support={() => inspectorSupport()}
+                  entry={() => selectedRuntime()?.entry ?? current().entry}
+                  overrideCategory={() => inspectorOverrideCategory()}
                 />
+              )}
+            </If>
+            <If when={inspectorFailureCause()}>
+              {(cause) => (
+                <Text testID="inspector-task-cause" style={styles.taskCause}>
+                  {cause()}
+                </Text>
               )}
             </If>
             <If when={!store.capabilities()}>
@@ -2973,16 +3485,7 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
                 </Text>
               )}
             </If>
-            <Text style={styles.muted}>{t("inspector.formulaNote")}</Text>
-            <Collapsible
-              open={capabilitiesOpen()}
-              content={
-                <CapabilityTable
-                  capabilities={() => store.capabilities()}
-                  entry={() => selectedRuntime()?.entry ?? selected()?.entry ?? null}
-                />
-              }
-            >
+            <Collapsible open={capabilitiesOpen()}>
               <Button
                 testID="capability-table-toggle"
                 onPress={() => capabilitiesOpen.set(!capabilitiesOpen())}
@@ -2993,6 +3496,16 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
               >
                 <Text style={styles.buttonText}>{t("inspector.capabilityTable")}</Text>
               </Button>
+              <If when={capabilitiesOpen()}>
+                {() => (
+                  <CapabilityTable
+                    capabilities={() => store.capabilities()}
+                    support={() => inspectorSupport()}
+                    entry={() => selectedRuntime()?.entry ?? selected()?.entry ?? null}
+                    overrideCategory={() => inspectorOverrideCategory()}
+                  />
+                )}
+              </If>
             </Collapsible>
             <If when={store.capabilityError()}>
               {(error) => (
