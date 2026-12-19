@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "codex")]
+use crate::acp_agent::{validate_mcp_servers, validate_resume};
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_model_id};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
@@ -13,18 +15,18 @@ use crate::supervise::{
 #[cfg(feature = "codex")]
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, ModelCatalog, ModelInfo, ModelSelection, OneShotTask, PermissionMode,
-    ProbeReport, ProviderInfo, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage, readonly_reason,
+    DriverId, FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection,
+    OneShotTask, PermissionMode, ProbeReport, ProviderInfo, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionHandle, SessionOptions, StopReason, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
 #[cfg(feature = "codex")]
 use codex_codes::{
     AppServerBuilder, AsyncClient, ClientInfo, InitializeParams, ModelListParams,
-    ModelListResponse, Notification, ServerMessage, ThreadStartParams, TurnInterruptParams,
-    TurnStartParams, TurnStatus, UserInput,
+    ModelListResponse, Notification, ServerMessage, ThreadResumeParams, ThreadStartParams,
+    TurnInterruptParams, TurnStartParams, TurnStatus, UserInput,
 };
 #[cfg(feature = "codex")]
 use serde_json::json;
@@ -56,9 +58,110 @@ fn support_levels() -> CapabilitySupportSet {
         zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
         destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::Supported,
-        mcp_injection: CapabilitySupport::NotImplemented,
-        resume: CapabilitySupport::NotImplemented,
+        // Proven on installed codex-cli 0.177.4 with the loopback falsifier.
+        mcp_injection: CapabilitySupport::Supported,
+        resume: CapabilitySupport::Supported,
     }
+}
+
+fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, Refused> {
+    if servers.is_empty() {
+        return Ok(None);
+    }
+    let mut configured = serde_json::Map::new();
+    for server in servers {
+        let entry = match &server.transport {
+            McpTransport::Stdio {
+                command,
+                args,
+                env_keys,
+            } => {
+                let mut entry = serde_json::Map::new();
+                entry.insert("command".to_owned(), json!(command));
+                entry.insert("args".to_owned(), json!(args));
+                let env: serde_json::Map<String, serde_json::Value> = env_keys
+                    .iter()
+                    .filter_map(|key| {
+                        std::env::var(key)
+                            .ok()
+                            .map(|value| (key.clone(), serde_json::Value::String(value)))
+                    })
+                    .collect();
+                if !env.is_empty() {
+                    entry.insert("env".to_owned(), serde_json::Value::Object(env));
+                }
+                serde_json::Value::Object(entry)
+            }
+            McpTransport::Http { .. } => {
+                return Err(Refused {
+                    code: Refusal::Unsupported,
+                    message: "Codex MCP config does not support HTTP transport".to_owned(),
+                    source: None,
+                });
+            }
+            McpTransport::Sse { .. } => {
+                return Err(Refused {
+                    code: Refusal::Unsupported,
+                    message: "Codex MCP config does not support SSE transport".to_owned(),
+                    source: None,
+                });
+            }
+        };
+        configured.insert(server.name.clone(), entry);
+    }
+    Ok(Some(json!({
+        "mcp_servers": serde_json::Value::Object(configured)
+    })))
+}
+
+fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
+    let code = match error {
+        codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
+        _ if stage == "thread/resume" => Refusal::CapabilityUnproven,
+        _ => Refusal::ProtocolError,
+    };
+    // Peer text may echo request config values; keep it in the source chain only.
+    Refused {
+        code,
+        message: format!("Codex {stage} failed"),
+        source: Some(Box::new(error)),
+    }
+}
+
+fn checked_thread(
+    stage: &str,
+    thread_id: String,
+    model: &str,
+    model_provider: &str,
+    requested_model: Option<&ModelSelection>,
+    expected_thread_id: Option<&str>,
+) -> Result<String, Refused> {
+    if thread_id.trim().is_empty() {
+        return Err(Refused {
+            code: Refusal::ProtocolError,
+            message: format!("Codex {stage} returned an empty thread id"),
+            source: None,
+        });
+    }
+    if let Some(expected) = expected_thread_id
+        && thread_id != expected
+    {
+        return Err(Refused {
+            code: Refusal::ProtocolError,
+            message: format!("Codex {stage} returned a different thread id"),
+            source: None,
+        });
+    }
+    if let Some(selection) = requested_model {
+        let provider_matches = selection
+            .provider
+            .as_deref()
+            .is_none_or(|provider| model_provider == provider);
+        if model != selection.model_id || !provider_matches {
+            return Err(Refusal::CapabilityUnproven.into());
+        }
+    }
+    Ok(thread_id)
 }
 
 #[async_trait]
@@ -183,12 +286,19 @@ impl Driver for CodexDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        if let Some(resume) = &options.resume {
+            validate_resume(resume)?;
+        }
+        validate_mcp_servers(&options.mcp_servers)?;
+        let mcp_config = codex_mcp_config(&options.mcp_servers)?;
         let connected = spawn_connected(
             runtime,
             registry,
             &options.cwd,
             options.permission_mode,
             options.model.as_ref(),
+            options.resume.as_deref(),
+            mcp_config,
         )
         .await?;
         Ok(Box::new(CodexSession {
@@ -294,6 +404,8 @@ pub(crate) async fn spawn_connected(
     cwd: &Path,
     mode: PermissionMode,
     model: Option<&ModelSelection>,
+    resume: Option<&str>,
+    mcp_config: Option<serde_json::Value>,
 ) -> Result<Connected, Refused> {
     let reclaim_file = fixture_reclaim_file(None);
     let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None).await?;
@@ -325,38 +437,58 @@ pub(crate) async fn spawn_connected(
         .map_err(|_| Refused::from(Refusal::Timeout))?
         .map_err(sdk_error)?;
 
-        // A timed-out start may already have created a thread, so never retry it.
-        let thread = tokio::time::timeout(
-            HANDSHAKE_REQUEST_BUDGET,
-            client.thread_start(&ThreadStartParams {
-                cwd: Some(cwd.to_string_lossy().into_owned()),
-                approval_policy: Some(codex_codes::AskForApproval::OnRequest),
-                model: model.map(|selection| selection.model_id.clone()),
-                model_provider: model.and_then(|selection| selection.provider.clone()),
-                ..Default::default()
-            }),
-        )
-        .await
-        .map_err(|_| Refused::from(Refusal::Timeout))?
-        .map_err(sdk_error)?;
-        if thread.thread.id.trim().is_empty() {
-            return Err(Refused {
-                code: Refusal::ProtocolError,
-                message: "Codex thread/start returned an empty thread id".to_owned(),
-                source: None,
-            });
-        }
-        if let Some(selection) = model {
-            let provider_matches = selection
-                .provider
-                .as_deref()
-                .is_none_or(|provider| thread.model_provider == provider);
-            if thread.model != selection.model_id || !provider_matches {
-                return Err(Refusal::CapabilityUnproven.into());
-            }
-        }
+        // A timed-out start or resume may already have created/loaded a thread, so
+        // never retry either call.
+        let thread_id = if let Some(token) = resume {
+            let resumed = tokio::time::timeout(
+                HANDSHAKE_REQUEST_BUDGET,
+                client.thread_resume(&ThreadResumeParams {
+                    thread_id: token.to_owned(),
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
+                    approval_policy: Some(codex_codes::AskForApproval::OnRequest),
+                    model: model.map(|selection| selection.model_id.clone()),
+                    model_provider: model.and_then(|selection| selection.provider.clone()),
+                    config: mcp_config,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|_| Refused::from(Refusal::Timeout))?
+            .map_err(|error| thread_error("thread/resume", error))?;
+            checked_thread(
+                "thread/resume",
+                resumed.thread.id,
+                &resumed.model,
+                &resumed.model_provider,
+                model,
+                Some(token),
+            )?
+        } else {
+            let started = tokio::time::timeout(
+                HANDSHAKE_REQUEST_BUDGET,
+                client.thread_start(&ThreadStartParams {
+                    cwd: Some(cwd.to_string_lossy().into_owned()),
+                    approval_policy: Some(codex_codes::AskForApproval::OnRequest),
+                    model: model.map(|selection| selection.model_id.clone()),
+                    model_provider: model.and_then(|selection| selection.provider.clone()),
+                    config: mcp_config,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|_| Refused::from(Refusal::Timeout))?
+            .map_err(|error| thread_error("thread/start", error))?;
+            checked_thread(
+                "thread/start",
+                started.thread.id,
+                &started.model,
+                &started.model_provider,
+                model,
+                None,
+            )?
+        };
 
-        Ok::<_, Refused>(thread.thread.id)
+        Ok::<_, Refused>(thread_id)
     })
     .await;
     match result {
@@ -595,6 +727,17 @@ impl TestClient {
             .as_mut()
             .expect("live client")
             .thread_start(params)
+            .await
+    }
+
+    async fn thread_resume(
+        &mut self,
+        params: &ThreadResumeParams,
+    ) -> Result<codex_codes::ThreadResumeResponse, codex_codes::Error> {
+        self.inner
+            .as_mut()
+            .expect("live client")
+            .thread_resume(params)
             .await
     }
 

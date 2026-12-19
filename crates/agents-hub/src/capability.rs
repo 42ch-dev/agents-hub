@@ -382,6 +382,15 @@ mod tests {
             mcp_injection: false,
             resume: false,
         };
+        let codex_declared = Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: true,
+            mcp_injection: false,
+            resume: false,
+        };
         let cases: [(&str, CapabilitySupportSet, Capabilities, &dyn Driver); 6] = [
             ("acp", row(s, s, p, p, s, s, s), acp_declared, &acp),
             (
@@ -390,12 +399,7 @@ mod tests {
                 row(s, s, p, p, n, n, n).to_capabilities(),
                 &claude,
             ),
-            (
-                "codex",
-                row(s, s, p, p, s, n, n),
-                row(s, s, p, p, s, n, n).to_capabilities(),
-                &codex,
-            ),
+            ("codex", row(s, s, p, p, s, s, s), codex_declared, &codex),
             (
                 "dsh",
                 row(s, s, p, p, n, p, n),

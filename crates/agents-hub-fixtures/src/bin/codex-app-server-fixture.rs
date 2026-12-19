@@ -15,10 +15,11 @@ use codex_codes::{
     AgentMessageDeltaNotification, AskForApproval, CommandExecutionRequestApprovalParams,
     CommandExecutionRequestApprovalResponse, CommandExecutionStatus, ItemCompletedNotification,
     ItemStartedNotification, JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    ReasoningSummaryTextDeltaNotification, RequestId, Thread, ThreadItemPayload, ThreadStartParams,
-    ThreadStartResponse, ThreadTokenUsage, ThreadTokenUsageUpdatedNotification,
-    TokenUsageBreakdown, Turn, TurnCompletedNotification, TurnInterruptParams,
-    TurnInterruptResponse, TurnStartParams, TurnStartResponse, TurnStartedNotification, TurnStatus,
+    ReasoningSummaryTextDeltaNotification, RequestId, Thread, ThreadItemPayload,
+    ThreadResumeParams, ThreadResumeResponse, ThreadStartParams, ThreadStartResponse,
+    ThreadTokenUsage, ThreadTokenUsageUpdatedNotification, TokenUsageBreakdown, Turn,
+    TurnCompletedNotification, TurnInterruptParams, TurnInterruptResponse, TurnStartParams,
+    TurnStartResponse, TurnStartedNotification, TurnStatus,
 };
 
 fn main() {
@@ -221,6 +222,13 @@ async fn run() {
             methods::THREAD_START => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);
                 tokio::time::sleep(handshake_delay(&plan, methods::THREAD_START)).await;
+                if let (Some(path), Some(params)) = (&requests_file, &request.params) {
+                    fs::write(
+                        format!("{path}.thread-start"),
+                        serde_json::to_vec(params).expect("thread/start params json"),
+                    )
+                    .expect("write thread/start witness");
+                }
                 let params: ThreadStartParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("thread/start params");
@@ -268,6 +276,73 @@ async fn run() {
                 } else {
                     respond(&writer, &request.id, &response).await;
                 }
+            }
+            methods::THREAD_RESUME => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                if let (Some(path), Some(params)) = (&requests_file, &request.params) {
+                    fs::write(
+                        format!("{path}.thread-resume"),
+                        serde_json::to_vec(params).expect("thread/resume params json"),
+                    )
+                    .expect("write thread/resume witness");
+                }
+                let params: ThreadResumeParams =
+                    serde_json::from_value(request.params.unwrap_or_default())
+                        .expect("thread/resume params");
+                if plan == "resume-unknown" {
+                    error_response(
+                        &writer,
+                        &request.id,
+                        -32600,
+                        "no rollout found for thread id",
+                    )
+                    .await;
+                    continue;
+                }
+                thread_id = params.thread_id.clone();
+                if plan == "empty-thread-id" {
+                    thread_id.clear();
+                }
+                let model = match plan.as_str() {
+                    "model-mismatch" => "fixture-model".to_owned(),
+                    _ => params
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| "fixture-model".to_owned()),
+                };
+                let model_provider = match plan.as_str() {
+                    "provider-mismatch" => "fixture".to_owned(),
+                    _ => params
+                        .model_provider
+                        .clone()
+                        .unwrap_or_else(|| "fixture".to_owned()),
+                };
+                let thread = Thread {
+                    id: thread_id.clone(),
+                    cli_version: "fixture".to_owned(),
+                    cwd: serde_json::json!(params.cwd.unwrap_or_default()),
+                    model_provider: model_provider.clone(),
+                    model: Some(model.clone()),
+                    ..Default::default()
+                };
+                let response = ThreadResumeResponse {
+                    approval_policy: AskForApproval::OnRequest,
+                    approvals_reviewer: serde_json::Value::Null,
+                    collaboration_mode: None,
+                    cwd: codex_codes::AbsolutePathBuf(thread.cwd.to_string()),
+                    disabled_plugin_ids: Vec::new(),
+                    instruction_sources: None,
+                    items_backwards_cursor: None,
+                    items_revision: None,
+                    model,
+                    model_provider,
+                    reasoning_effort: None,
+                    sandbox: serde_json::json!({"type": "read-only"}),
+                    service_tier: None,
+                    thread,
+                    turns_backwards_cursor: None,
+                };
+                respond(&writer, &request.id, &response).await;
             }
             methods::TURN_START => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);
