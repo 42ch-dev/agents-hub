@@ -18,6 +18,7 @@ import {
 } from "../../helpers/capabilities";
 import type { ReasonCategory, TaskSupport } from "../../helpers/capabilities";
 import { handlePrefix } from "../../helpers/format";
+import type { Profile } from "../../helpers/format";
 import type { WorkbenchStore } from "../../store/create-store";
 import { styles } from "../../theme/styles";
 import { AdaptationTag } from "../common/AdaptationTag";
@@ -29,14 +30,14 @@ import { UserTaskList } from "../common/UserTaskList";
 function CapabilityTable(props: {
   capabilities: () => CapabilityView | null;
   support: () => TaskSupport | null;
-  entry: () => string | null;
+  supportedProfiles: () => readonly Profile[] | null;
   overrideCategory: () => ReasonCategory | null;
 }) {
   const tasks = () =>
     capabilityTasks(
       props.capabilities(),
       props.support(),
-      props.entry(),
+      props.supportedProfiles(),
       props.overrideCategory(),
     );
   return (
@@ -125,7 +126,7 @@ function ProbeResult(props: { probe: ProbeView }) {
       <UserTaskList
         capabilities={() => props.probe.negotiated}
         support={() => combineSupport(props.probe.support, props.probe.pureReasoningSupport)}
-        entry={() => props.probe.runtime.entry}
+        supportedProfiles={() => props.probe.supportedProfiles}
         testIDPrefix="probe-cap"
       />
     </View>
@@ -138,6 +139,8 @@ export function Inspector(props: { store: WorkbenchStore }) {
   const selected = () => store.selected();
   const selectedRuntime = () => store.selectedRuntime();
   const selectedAdaptationRow = () => selectionAdaptationFor(store.discovery(), store.selected());
+  const selectedProfiles = (): readonly Profile[] | null =>
+    store.supportedProfiles() ?? selectedAdaptationRow()?.supportedProfiles ?? null;
 
   function inspectorSupport(): TaskSupport | null {
     if (selectedRuntime()) {
@@ -171,7 +174,7 @@ export function Inspector(props: { store: WorkbenchStore }) {
     const summary = capabilitySummary(
       store.capabilities(),
       inspectorSupport(),
-      selected()?.entry ?? null,
+      selectedProfiles(),
       inspectorOverrideCategory(),
     );
     return summary.ready
@@ -281,7 +284,7 @@ export function Inspector(props: { store: WorkbenchStore }) {
           <UserTaskList
             capabilities={() => store.capabilities()}
             support={() => inspectorSupport()}
-            entry={() => selectedRuntime()?.entry ?? current().entry}
+            supportedProfiles={selectedProfiles}
             overrideCategory={() => inspectorOverrideCategory()}
           />
         )}
@@ -316,7 +319,7 @@ export function Inspector(props: { store: WorkbenchStore }) {
             <CapabilityTable
               capabilities={() => store.capabilities()}
               support={() => inspectorSupport()}
-              entry={() => selectedRuntime()?.entry ?? selected()?.entry ?? null}
+              supportedProfiles={selectedProfiles}
               overrideCategory={() => inspectorOverrideCategory()}
             />
           )}

@@ -76,6 +76,9 @@ export const styles = {
   get bucketRows(): ViewStyle {
     return { marginTop: 6, gap: 6 };
   },
+  get profileGroup(): ViewStyle {
+    return { gap: 6 };
+  },
   get attentionRow(): ViewStyle {
     return { gap: 4, paddingVertical: 4 };
   },

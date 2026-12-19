@@ -7,13 +7,14 @@ import {
   categoryToneStyle,
 } from "../../helpers/capabilities";
 import type { ReasonCategory, TaskSupport } from "../../helpers/capabilities";
+import type { Profile } from "../../helpers/format";
 import { styles } from "../../theme/styles";
 import { CopyTooltip } from "./CopyTooltip";
 
 export function UserTaskList(props: {
   capabilities: () => CapabilityView | null;
   support: () => TaskSupport | null;
-  entry: () => string | null;
+  supportedProfiles: () => readonly Profile[] | null;
   overrideCategory?: () => ReasonCategory | null;
   testIDPrefix?: string;
 }) {
@@ -22,7 +23,7 @@ export function UserTaskList(props: {
     capabilityTasks(
       props.capabilities(),
       props.support(),
-      props.entry(),
+      props.supportedProfiles(),
       props.overrideCategory?.() ?? null,
     );
   return (

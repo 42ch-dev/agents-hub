@@ -7,7 +7,7 @@ import {
   adaptationCopy,
   selectionAdaptationFor,
 } from "../../helpers/capabilities";
-import { frameDetail, isFixtureEntry, zeroCostBlock } from "../../helpers/format";
+import { entryProfiles, frameDetail, zeroCostBlock } from "../../helpers/format";
 import type { Profile } from "../../helpers/format";
 import type { WorkbenchStore } from "../../store/create-store";
 import { styles } from "../../theme/styles";
@@ -26,6 +26,7 @@ export function Console(props: { store: WorkbenchStore }) {
   const sessionTargetAvailable = () =>
     selectedRuntime() !== null && selectedControls().session;
   const consoleDisabled = () => !sessionTargetAvailable();
+  const profilesForEntry = (entry: string | null) => entryProfiles(store.discovery(), entry);
 
   function selectedAdaptationText(): string {
     const adaptation = selectedAdaptationRow();
@@ -37,14 +38,20 @@ export function Console(props: { store: WorkbenchStore }) {
   function zeroCostProfileLocked(profile: Profile): boolean {
     if (currentMode() !== "loopback") return false;
     const entry = selected()?.entry ?? null;
-    if (entry === "omp") return profile !== "pure_reasoning";
-    return entry !== null && isFixtureEntry(entry) && profile === "one_shot";
+    if (entry === null) return false;
+    return !profilesForEntry(entry).includes(profile);
   }
 
   function openSessionTooltip(): JSX.Element | undefined {
     const zeroCost =
       selectedRuntime() !== null
-        ? zeroCostBlock(currentMode(), selected()?.entry ?? null, store.profile(), store.effectiveConsent())
+        ? zeroCostBlock(
+            currentMode(),
+            selected()?.entry ?? null,
+            store.profile(),
+            store.effectiveConsent(),
+            profilesForEntry(selected()?.entry ?? null),
+          )
         : null;
     if (selected() && zeroCost !== null) {
       return (
@@ -155,6 +162,7 @@ export function Console(props: { store: WorkbenchStore }) {
             selected()?.entry ?? null,
             store.profile(),
             store.effectiveConsent(),
+            profilesForEntry(selected()?.entry ?? null),
           ) !== null
         }
       >
@@ -166,6 +174,7 @@ export function Console(props: { store: WorkbenchStore }) {
                 selected()?.entry ?? null,
                 store.profile(),
                 store.effectiveConsent(),
+                profilesForEntry(selected()?.entry ?? null),
               )}
             </Text>
           </View>
@@ -187,6 +196,7 @@ export function Console(props: { store: WorkbenchStore }) {
               selected()?.entry ?? null,
               store.profile(),
               store.effectiveConsent(),
+              profilesForEntry(selected()?.entry ?? null),
             ) !== null
           }
           tooltip={openSessionTooltip()}
@@ -272,6 +282,7 @@ export function Console(props: { store: WorkbenchStore }) {
               store.sessionInfo()?.entry ?? selected()?.entry ?? null,
               store.sessionInfo()?.profile ?? store.profile(),
               store.effectiveConsent(),
+              profilesForEntry(store.sessionInfo()?.entry ?? selected()?.entry ?? null),
             ) !== null
           }
           style={styles.primaryButton}

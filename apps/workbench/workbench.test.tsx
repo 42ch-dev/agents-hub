@@ -12,6 +12,7 @@ import type {
   PureReasoningSupportView,
   ReclaimProofView,
   RuntimeView,
+  SessionProfileView,
 } from "agents-hub";
 import {
   ADAPTATION_LEGEND_GROUPS,
@@ -34,10 +35,15 @@ import {
   createStore,
   destinationDisplay,
   destinationInfoText,
+  entryProfiles,
   filteredCatalogProviders,
+  filterRowsByProfile,
   loopbackDefaults,
+  primaryProfile,
   probeMode,
+  PROFILE_ORDER,
   resolveSpelling,
+  runtimeProfileGroups,
   taskReasonCategory,
   validateDestination,
   zeroCostBlock,
@@ -110,8 +116,22 @@ const MIXED_PURE_SUPPORT: PureReasoningSupportView = {
   zeroToolSeal: "protocol_unsupported",
   destinationAttestation: "unobserved",
 };
+function profilesForEntry(entry: string): SessionProfileView[] {
+  if (entry === "codex") return ["agentic", "one_shot"];
+  if (entry === "omp") return ["pure_reasoning"];
+  if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning"];
+  return ["agentic"];
+}
+
+function adaptationExtra(entry: string) {
+  return {
+    supportedProfiles: profilesForEntry(entry),
+    pureReasoningSupport: READY_PURE_SUPPORT,
+  };
+}
+
 const ADAPTATION_EXTRA = {
-  supportedProfiles: [],
+  supportedProfiles: profilesForEntry("acp"),
   pureReasoningSupport: READY_PURE_SUPPORT,
 };
 const UNMANAGED_SUPPORT: CapabilitySupportView = {
@@ -164,7 +184,7 @@ function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): Agents
     discover: options.discover ?? (async () => discovery),
     capabilities: () => options.capabilities ?? READY_CAPABILITIES,
     capabilitySupport: () => options.support ?? READY_SUPPORT,
-    supportedProfiles: () => [],
+    supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
     pureReasoningSupport: () => options.pureSupport ?? READY_PURE_SUPPORT,
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
     probe:
@@ -210,7 +230,7 @@ function readyDiscovery(runtime: RuntimeView = FIXTURE_RUNTIME): DiscoveryView {
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: runtime.entry, status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: runtime.entry, status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra(runtime.entry) },
     ],
     spellings: [{ spelling: runtime.entry, entry: runtime.entry }],
   };
@@ -765,15 +785,27 @@ test("bucket aliases resolve through spellings without reordering", () => {
 test("zero-cost blocking matrix and probe retry mode", () => {
   const local = loopbackDefaults();
   const remote = { ...local, baseUrl: "https://api.example.com/v1" };
-  expect(zeroCostBlock("real", "codex", "agentic", remote)).toBeNull();
-  expect(zeroCostBlock("loopback", "fixture-scripted", "agentic", remote)).toBeNull();
-  expect(zeroCostBlock("loopback", "fixture-scripted", "pure_reasoning", remote)).toBeNull();
-  expect(zeroCostBlock("loopback", "fixture-scripted", "one_shot", remote)).toBe(ZERO_COST_GUARD_COPY);
-  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", local)).toBeNull();
-  expect(zeroCostBlock("loopback", "omp", "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
-  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", remote)).toBe(ZERO_COST_GUARD_COPY);
-  expect(zeroCostBlock("loopback", "codex", "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
-  expect(zeroCostBlock("loopback", null, "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
+  expect(zeroCostBlock("real", "codex", "agentic", remote, profilesForEntry("codex"))).toBeNull();
+  expect(
+    zeroCostBlock("loopback", "fixture-scripted", "agentic", remote, profilesForEntry("fixture-scripted")),
+  ).toBeNull();
+  expect(
+    zeroCostBlock("loopback", "fixture-scripted", "pure_reasoning", remote, profilesForEntry("fixture-scripted")),
+  ).toBeNull();
+  expect(
+    zeroCostBlock("loopback", "fixture-scripted", "one_shot", remote, profilesForEntry("fixture-scripted")),
+  ).toBe(ZERO_COST_GUARD_COPY);
+  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", local, profilesForEntry("omp"))).toBeNull();
+  expect(zeroCostBlock("loopback", "omp", "agentic", local, profilesForEntry("omp"))).toBe(
+    ZERO_COST_GUARD_COPY,
+  );
+  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", remote, profilesForEntry("omp"))).toBe(
+    ZERO_COST_GUARD_COPY,
+  );
+  expect(zeroCostBlock("loopback", "codex", "agentic", local, profilesForEntry("codex"))).toBe(
+    ZERO_COST_GUARD_COPY,
+  );
+  expect(zeroCostBlock("loopback", null, "agentic", local, [])).toBe(ZERO_COST_GUARD_COPY);
   expect(probeMode("probe_failed", false)).toBe("retry");
   expect(probeMode("probe_failed", true)).toBe("probe");
   expect(probeMode("ready", true)).toBe("probe");
@@ -788,9 +820,9 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
+      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -821,7 +853,15 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
     baseUrl: "https://fixture.invalid",
   });
   expect(adaptationControls("ready").session).toBe(true);
-  expect(zeroCostBlock("loopback", "fixture-scripted", "agentic", store.effectiveConsent())).toBe(null);
+  expect(
+    zeroCostBlock(
+      "loopback",
+      "fixture-scripted",
+      "agentic",
+      store.effectiveConsent(),
+      profilesForEntry("fixture-scripted"),
+    ),
+  ).toBe(null);
 
   store.selectRuntime(CODEX_RUNTIME, "loopback");
   await store.openSession();
@@ -833,7 +873,9 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
   expect(store.effectiveConsent().baseUrl).toBe("http://127.0.0.1:43117/v1");
   expect(store.profile()).toBe("pure_reasoning");
   expect(store.policyChoice()).toBe("none");
-  expect(zeroCostBlock("loopback", "omp", store.profile(), store.effectiveConsent())).toBe(null);
+  expect(
+    zeroCostBlock("loopback", "omp", store.profile(), store.effectiveConsent(), profilesForEntry("omp")),
+  ).toBe(null);
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
   store.dispose();
@@ -845,7 +887,7 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
+    adaptations: [{ entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") }],
     spellings: [{ spelling: "omp", entry: "omp" }],
   };
   const store = createStore(async () =>
@@ -864,7 +906,7 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
   const tasks = capabilityTasks(
     store.capabilities()!,
     store.capabilitySupport(),
-    store.selected()?.entry ?? null,
+    store.supportedProfiles(),
   );
   expect(tasks.find((task) => task.key === "agentic")?.category).toBe("protocol-unsupported");
   expect(tasks.find((task) => task.key === "permissionPolicy")?.category).toBe("not-implemented");
@@ -925,9 +967,9 @@ test("null catalog fields display not provided and loopback preset stays concret
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
+      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -1036,7 +1078,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     probeFailed: ["hermes"],
     untrusted: [],
     adaptations: [
-      { entry: "omp", status: "ready", reason: "", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "omp", status: "ready", reason: "", support: READY_SUPPORT, ...adaptationExtra("omp") },
       { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
       { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
@@ -1063,7 +1105,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     },
     capabilities: () => capabilities,
     capabilitySupport: () => READY_SUPPORT,
-    supportedProfiles: () => [],
+    supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
     pureReasoningSupport: () => READY_PURE_SUPPORT,
     listModels: async () => ({
       providers: [],
@@ -1241,8 +1283,8 @@ test("one_shot turns send outputSchema and deadlineMs and agentic sends permissi
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -1320,7 +1362,7 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
     { spelling: "probe-x", entry: "probe-x" },
   ];
   const adaptations = [
-    { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
     { entry: "kimi", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     { entry: "hermes", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
@@ -1559,6 +1601,117 @@ test("inspection selection disables console, permission and prompt for not-insta
     if (!item.probeEnabled) expect(texts).not.toContain("Retry Probe");
     expect(app.accessibility("id:catalog-status")?.name).toBe("Unavailable");
   }
+});
+
+test("profile selector groups hosts and filters strictly from DTO profiles", async () => {
+  const app = await launchHarness("capture");
+  await app.waitFor("id:runtime-codex", { timeout: 30_000 });
+  await app.waitFor("id:runtime-omp");
+  expect(app.shows("id:profile-selector")).toBe(true);
+  for (const filter of ["all", "agentic", "one_shot", "pure_reasoning"]) {
+    expect(app.shows(`id:profile-filter-${filter}`)).toBe(true);
+  }
+  expect(app.texts()).toContain("All");
+  expect(app.texts()).toContain("Agentic");
+  expect(app.texts()).toContain("One-Shot");
+  expect(app.texts()).toContain("Pure Reasoning");
+
+  // All: one row per host under its primary profile, secondary badge for codex.
+  expect(app.shows("id:profile-group-agentic")).toBe(true);
+  expect(app.shows("id:profile-group-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-group-one_shot")).toBe(false);
+  expect(app.count("id:runtime-codex")).toBe(1);
+  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-agentic")).toBe(false);
+  expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
+
+  // Pure Reasoning: strict filter, only omp remains; empty attention is hidden.
+  await app.press("id:profile-filter-pure_reasoning");
+  await app.waitUntil(() => !app.shows("id:runtime-codex"), { timeout: 5_000 });
+  expect(app.shows("id:profile-group-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-group-agentic")).toBe(false);
+  expect(app.shows("id:runtime-omp")).toBe(true);
+  expect(app.shows("id:runtime-opencode")).toBe(false);
+  expect(app.shows("id:bucket-attention")).toBe(false);
+  expect(app.texts()).toContain("Discovered 1 verified · 0 not installed · 0 need attention");
+
+  // One-Shot: codex only, no secondary badge inside a specific Profile tab.
+  await app.press("id:profile-filter-one_shot");
+  await app.waitUntil(
+    () => app.shows("id:runtime-codex") && !app.shows("id:runtime-omp"),
+    { timeout: 5_000 },
+  );
+  expect(app.shows("id:profile-group-one_shot")).toBe(true);
+  expect(app.shows("id:profile-group-agentic")).toBe(false);
+  expect(app.count("id:runtime-codex")).toBe(1);
+  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(false);
+  expect(app.shows("id:runtime-opencode")).toBe(false);
+
+  // Agentic: codex + opencode, not-installed stays collapsed, attention stays conditional.
+  await app.press("id:profile-filter-agentic");
+  await app.waitUntil(
+    () => app.shows("id:runtime-opencode") && !app.shows("id:runtime-omp"),
+    { timeout: 5_000 },
+  );
+  expect(app.shows("id:runtime-codex")).toBe(true);
+  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(false);
+  expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
+  expect(app.texts()).toContain("Discovered 2 verified · 3 not installed · 3 need attention");
+  await app.press("id:bucket-notInstalled-toggle");
+  await app.waitFor("id:bucket-row-notInstalled-kimi");
+
+  // All restores the single codex row with its secondary badge.
+  await app.press("id:profile-filter-all");
+  await app.waitUntil(
+    () => app.shows("id:runtime-omp") && app.shows("id:runtime-opencode"),
+    { timeout: 5_000 },
+  );
+  expect(app.count("id:runtime-codex")).toBe(1);
+  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(true);
+  expect(app.shows("id:profile-group-one_shot")).toBe(false);
+  expect(app.shows("id:bucket-attention")).toBe(true);
+});
+
+test("runtimeProfileGroups derives primary groups and strict filters from supportedProfiles", () => {
+  const discovery: DiscoveryView = {
+    runtimes: [CODEX_RUNTIME, OMP_RUNTIME, FIXTURE_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
+      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
+    ],
+    spellings: [
+      { spelling: "codex", entry: "codex" },
+      { spelling: "omp", entry: "omp" },
+      { spelling: "oh-my-pi", entry: "omp" },
+      { spelling: "fixture-scripted", entry: "fixture-scripted" },
+    ],
+  };
+  expect(PROFILE_ORDER).toEqual(["agentic", "one_shot", "pure_reasoning"]);
+  expect(primaryProfile([])).toBe("agentic");
+  expect(entryProfiles(discovery, "oh-my-pi")).toEqual(["pure_reasoning"]);
+  const entries = (filter: "all" | "agentic" | "one_shot" | "pure_reasoning") =>
+    runtimeProfileGroups(discovery, filter).map((group) => ({
+      profile: group.profile,
+      entries: group.rows.map((row) => row.entry),
+    }));
+  expect(entries("all")).toEqual([
+    { profile: "agentic", entries: ["codex", "fixture-scripted"] },
+    { profile: "pure_reasoning", entries: ["omp"] },
+  ]);
+  expect(entries("agentic")).toEqual([
+    { profile: "agentic", entries: ["codex", "fixture-scripted"] },
+  ]);
+  expect(entries("one_shot")).toEqual([{ profile: "one_shot", entries: ["codex"] }]);
+  expect(entries("pure_reasoning")).toEqual([
+    { profile: "pure_reasoning", entries: ["omp", "fixture-scripted"] },
+  ]);
+  expect(
+    filterRowsByProfile(canonicalRuntimeRows(discovery), "pure_reasoning").map((row) => row.entry),
+  ).toEqual(["omp", "fixture-scripted"]);
 });
 
 test("Needs attention group is hidden when no attention rows exist", async () => {
@@ -2075,7 +2228,13 @@ test("support DTO maps reason categories and derived tasks take the strongest bl
     mcpInjection: "protocol_unsupported",
     resume: "not_implemented",
   };
-  const tasks = capabilityTasks(READY_CAPABILITIES, mixedSupport, "codex", null, MIXED_PURE_SUPPORT);
+  const tasks = capabilityTasks(
+    READY_CAPABILITIES,
+    mixedSupport,
+    profilesForEntry("codex"),
+    null,
+    MIXED_PURE_SUPPORT,
+  );
   const byKey = (rows: UserTaskRow[], key: string) => rows.find((row) => row.key === key);
   expect(byKey(tasks, "streaming")).toMatchObject({ status: "supported", category: "supported" });
   expect(byKey(tasks, "cancel")).toMatchObject({ status: "blocked", category: "unobserved" });
@@ -2106,14 +2265,26 @@ test("support DTO maps reason categories and derived tasks take the strongest bl
   });
   expect(byKey(unconfirmedAgentic, "agentic")?.category).toBe("unobserved");
 
-  const failed = capabilityTasks(READY_CAPABILITIES, mixedSupport, "omp", "failed");
+  const failed = capabilityTasks(READY_CAPABILITIES, mixedSupport, profilesForEntry("omp"), "failed");
   expect(failed.every((row) => row.category === "failed" && row.status === "blocked")).toBe(true);
-  const notInstalled = capabilityTasks(null, mixedSupport, "kimi", "not-installed");
+  const notInstalled = capabilityTasks(null, mixedSupport, profilesForEntry("kimi"), "not-installed");
   expect(notInstalled.every((row) => row.category === "not-installed")).toBe(true);
 
-  const codexSupported = capabilityTasks(READY_CAPABILITIES, OMP_SUPPORT, "codex", null, READY_PURE_SUPPORT);
+  const codexSupported = capabilityTasks(
+    READY_CAPABILITIES,
+    OMP_SUPPORT,
+    profilesForEntry("codex"),
+    null,
+    READY_PURE_SUPPORT,
+  );
   expect(byKey(codexSupported, "agentic")?.category).toBe("supported");
-  const ompSupported = capabilityTasks(READY_CAPABILITIES, OMP_SUPPORT, "omp", null, READY_PURE_SUPPORT);
+  const ompSupported = capabilityTasks(
+    READY_CAPABILITIES,
+    OMP_SUPPORT,
+    profilesForEntry("omp"),
+    null,
+    READY_PURE_SUPPORT,
+  );
   expect(byKey(ompSupported, "agentic")).toMatchObject({
     status: "blocked",
     category: "protocol-unsupported",
@@ -2122,25 +2293,57 @@ test("support DTO maps reason categories and derived tasks take the strongest bl
   const ompProtocol = capabilityTasks(READY_CAPABILITIES, {
     ...OMP_SUPPORT,
     cancel: "protocol_unsupported",
-  }, "omp", null, READY_PURE_SUPPORT);
+  }, profilesForEntry("omp"), null, READY_PURE_SUPPORT);
   expect(byKey(ompProtocol, "agentic")?.category).toBe("protocol-unsupported");
 
-  expect(capabilitySummary(READY_CAPABILITIES, OMP_SUPPORT, "omp", null, READY_PURE_SUPPORT)).toEqual({
+  expect(
+    capabilitySummary(
+      READY_CAPABILITIES,
+      OMP_SUPPORT,
+      profilesForEntry("omp"),
+      null,
+      READY_PURE_SUPPORT,
+    ),
+  ).toEqual({
     ready: true,
     supported: 4,
     total: 7,
   });
-  expect(capabilitySummary(READY_CAPABILITIES, OMP_SUPPORT, "omp", "failed", READY_PURE_SUPPORT)).toEqual({
+  expect(
+    capabilitySummary(
+      READY_CAPABILITIES,
+      OMP_SUPPORT,
+      profilesForEntry("omp"),
+      "failed",
+      READY_PURE_SUPPORT,
+    ),
+  ).toEqual({
     ready: false,
     supported: 0,
     total: 7,
   });
-  expect(capabilitySummary(READY_CAPABILITIES, OMP_SUPPORT, "omp", "not-installed", READY_PURE_SUPPORT)).toEqual({
+  expect(
+    capabilitySummary(
+      READY_CAPABILITIES,
+      OMP_SUPPORT,
+      profilesForEntry("omp"),
+      "not-installed",
+      READY_PURE_SUPPORT,
+    ),
+  ).toEqual({
     ready: false,
     supported: 0,
     total: 7,
   });
-  expect(capabilitySummary(READY_CAPABILITIES, OMP_SUPPORT, "omp", "not-implemented", READY_PURE_SUPPORT)).toEqual({
+  expect(
+    capabilitySummary(
+      READY_CAPABILITIES,
+      OMP_SUPPORT,
+      profilesForEntry("omp"),
+      "not-implemented",
+      READY_PURE_SUPPORT,
+    ),
+  ).toEqual({
     ready: false,
     supported: 0,
     total: 7,
@@ -2732,7 +2935,7 @@ test("loopback mode resets one_shot profiles and never autofills destinations fo
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
       { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
     spellings: [
@@ -2775,7 +2978,7 @@ test("customize destination validation rejects invalid URLs before opening or se
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
+    adaptations: [{ entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") }],
     spellings: [{ spelling: "omp", entry: "omp" }],
   };
   const catalog: ModelCatalogView = {
@@ -2855,6 +3058,10 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     );
     const zhTexts = app.texts();
     expect(zhTexts).toContain("agents-hub 工作台");
+    expect(zhTexts).toContain("全部");
+    expect(zhTexts).toContain("智能体");
+    expect(zhTexts).toContain("单次任务");
+    expect(zhTexts).toContain("纯推理");
     expect(zhTexts).toContain("发现");
     expect(zhTexts).toContain("运行时检查器");
     expect(zhTexts).toContain("能力说明表");
@@ -2873,6 +3080,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
       "discovery-panel",
       "runtime-fixture-scripted",
       "mode-loopback",
+      "profile-filter-all",
       "profile-agentic",
       "profile-pure_reasoning",
       "profile-one_shot",
@@ -2918,6 +3126,9 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     );
     const enTexts = app.texts();
     expect(enTexts).toContain("Runtime Inspector");
+    expect(enTexts).toContain("All");
+    expect(enTexts).toContain("One-Shot");
+    expect(enTexts).toContain("Pure Reasoning");
     expect(enTexts).toContain("Read-only: fixture_managed_destination");
     expect(enTexts).toContain("Ready to chat · 5 of 7 capabilities");
     expect(enTexts).toContain("Chat with streaming replies");

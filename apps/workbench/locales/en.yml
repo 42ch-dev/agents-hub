@@ -11,6 +11,11 @@ language:
 theme:
   light: "Light"
   dark: "Dark"
+profile:
+  all: "All"
+  agentic: "Agentic"
+  one_shot: "One-Shot"
+  pure_reasoning: "Pure Reasoning"
 discovery:
   title: "Discovery"
   subtitle: "opaque runtime boundary · auto on launch"

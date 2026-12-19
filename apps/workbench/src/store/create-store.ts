@@ -32,13 +32,21 @@ import {
   ONE_SHOT_DEADLINE_MS,
   allowedRuntimes,
   catalogDestinations,
+  entryProfiles,
   fixtureConsent,
   loopbackDefaults,
   realDefaults,
   validateDestination,
   zeroCostBlock,
 } from "../helpers/format";
-import type { ExecutionMode, PolicyChoice, Profile, Selection, SessionInfo } from "../helpers/format";
+import type {
+  ExecutionMode,
+  PolicyChoice,
+  Profile,
+  ProfileFilter,
+  Selection,
+  SessionInfo,
+} from "../helpers/format";
 
 export interface WorkbenchStore {
   mode: Signal<ExecutionMode>;
@@ -49,11 +57,13 @@ export interface WorkbenchStore {
   capabilities: Signal<CapabilityView | null>;
   capabilitySupport: Signal<CapabilitySupportView | null>;
   pureReasoningSupport: Signal<PureReasoningSupportView | null>;
+  supportedProfiles: Signal<Profile[] | null>;
   capabilityError: Signal<RefusalView | null>;
   probing: Signal<boolean>;
   probe: Signal<ProbeView | null>;
   probeRefusal: Signal<RefusalView | null>;
   profile: Signal<Profile>;
+  profileFilter: Signal<ProfileFilter>;
   policyChoice: Signal<PolicyChoice>;
   consent: Signal<DestinationView>;
   override: Signal<DestinationView | null>;
@@ -96,6 +106,8 @@ export interface WorkbenchStore {
   dispose: () => void;
 }
 
+const PROFILE_PREFERENCE: Profile[] = ["agentic", "pure_reasoning", "one_shot"];
+
 function toRefusal(error: unknown): RefusalView {
   const refusal = AgentsHub.parseRefusal(error);
   if (refusal) return refusal;
@@ -112,11 +124,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const capabilities = signal<CapabilityView | null>(null);
   const capabilitySupport = signal<CapabilitySupportView | null>(null);
   const pureReasoningSupport = signal<PureReasoningSupportView | null>(null);
+  const supportedProfiles = signal<Profile[] | null>(null);
   const capabilityError = signal<RefusalView | null>(null);
   const probing = signal(false);
   const probe = signal<ProbeView | null>(null);
   const probeRefusal = signal<RefusalView | null>(null);
   const profile = signal<Profile>("agentic");
+  const profileFilter = signal<ProfileFilter>("all");
   const policyChoice = signal<PolicyChoice>("none");
   const consent = signal<DestinationView>(realDefaults());
   const override = signal<DestinationView | null>(null);
@@ -142,6 +156,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const setCapabilities = capabilities.set;
   const setCapabilitySupport = capabilitySupport.set;
   const setPureReasoningSupport = pureReasoningSupport.set;
+  const setSupportedProfiles = supportedProfiles.set;
   const setCapabilityError = capabilityError.set;
   const setProbe = probe.set;
   const setProbeRefusal = probeRefusal.set;
@@ -217,6 +232,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setCapabilities(null);
     setCapabilitySupport(null);
     setPureReasoningSupport(null);
+    setSupportedProfiles(null);
     setCapabilityError(null);
     setConsent(nextMode === "loopback" ? loopbackDefaults() : realDefaults());
     setFrames([]);
@@ -244,11 +260,11 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
     if (sessionOpen() || opening() || closing()) return;
     resetTarget(nextMode);
-    if (nextMode === "loopback") {
-      if (runtime?.entry === "omp") {
-        profile.set("pure_reasoning");
-      } else if (profile() === "one_shot") {
-        profile.set("agentic");
+    if (nextMode === "loopback" && runtime) {
+      const profiles = entryProfiles(discovery(), runtime.entry);
+      if (!profiles.includes(profile())) {
+        const nextProfile = PROFILE_PREFERENCE.find((candidate) => profiles.includes(candidate));
+        if (nextProfile) profile.set(nextProfile);
       }
     }
     if (!runtime) {
@@ -257,19 +273,23 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       return;
     }
     setSelection({ entry: runtime.entry, spelling: runtime.entry, handle: runtime.handle });
-    if (nextMode === "loopback" && runtime.entry === "omp") {
-      setConsent(loopbackDefaults());
-    } else if (nextMode === "loopback" && runtime.entry === "fixture-scripted") {
-      setConsent(fixtureConsent());
+    if (nextMode === "loopback") {
+      if (runtime.entry === "fixture-scripted") {
+        setConsent(fixtureConsent());
+      } else if (entryProfiles(discovery(), runtime.entry).includes("pure_reasoning")) {
+        setConsent(loopbackDefaults());
+      }
     }
     if (hub) {
       try {
         const nextCapabilities = hub.capabilities(runtime);
         const nextSupport = hub.capabilitySupport(runtime);
         const nextPureSupport = hub.pureReasoningSupport(runtime);
+        const nextProfiles = hub.supportedProfiles(runtime);
         setCapabilities(nextCapabilities);
         setCapabilitySupport(nextSupport);
         setPureReasoningSupport(nextPureSupport);
+        setSupportedProfiles(nextProfiles);
         setCapabilityError(null);
         if (!nextCapabilities.permissionPolicy && policyChoice() === "allowAll") {
           policyChoice.set("none");
@@ -278,6 +298,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         setCapabilities(null);
         setCapabilitySupport(null);
         setPureReasoningSupport(null);
+        setSupportedProfiles(null);
         setCapabilityError(toRefusal(error));
         if (policyChoice() === "allowAll") policyChoice.set("none");
       }
@@ -487,7 +508,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       setOpenRefusal({ code: "INVALID_INPUT", message: invalid });
       return;
     }
-    const blocked = zeroCostBlock(mode(), runtime.entry, profile(), effectiveConsent());
+    const blocked = zeroCostBlock(
+      mode(),
+      runtime.entry,
+      profile(),
+      effectiveConsent(),
+      entryProfiles(discovery(), runtime.entry),
+    );
     if (blocked) {
       setOpenRefusal({ code: "UNSUPPORTED", message: blocked });
       return;
@@ -547,11 +574,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     }
     const info = sessionInfo();
     const requestedProfile = info?.profile ?? profile();
+    const targetEntry = info?.entry ?? selected()?.entry ?? null;
     const blocked = zeroCostBlock(
       mode(),
-      info?.entry ?? selected()?.entry ?? null,
+      targetEntry,
       requestedProfile,
       effectiveConsent(),
+      entryProfiles(discovery(), targetEntry),
     );
     if (blocked) {
       setTurnRefusal({ code: "UNSUPPORTED", message: blocked });
@@ -676,11 +705,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     capabilities,
     capabilitySupport,
     pureReasoningSupport,
+    supportedProfiles,
     capabilityError,
     probing,
     probe,
     probeRefusal,
     profile,
+    profileFilter,
     policyChoice,
     consent,
     override,

@@ -10,6 +10,7 @@ import type {
   PureReasoningSupportView,
   ReclaimProofView,
   RuntimeView,
+  SessionProfileView,
   TurnOutcomeView,
 } from "agents-hub";
 import { App } from "./src/workbench";
@@ -40,8 +41,22 @@ const MIXED_PURE_SUPPORT: PureReasoningSupportView = {
   destinationAttestation: "unobserved",
 };
 
+function profilesForEntry(entry: string): SessionProfileView[] {
+  if (entry === "codex") return ["agentic", "one_shot"];
+  if (entry === "omp") return ["pure_reasoning"];
+  if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning"];
+  return ["agentic"];
+}
+
+function adaptationExtra(entry: string) {
+  return {
+    supportedProfiles: profilesForEntry(entry),
+    pureReasoningSupport: READY_PURE_SUPPORT,
+  };
+}
+
 const ADAPTATION_EXTRA = {
-  supportedProfiles: [],
+  supportedProfiles: profilesForEntry("acp"),
   pureReasoningSupport: READY_PURE_SUPPORT,
 };
 
@@ -106,7 +121,7 @@ function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): Agents
       options.capabilitiesFor?.(runtime) ?? options.capabilities ?? READY_CAPABILITIES,
     capabilitySupport: (runtime: RuntimeView) =>
       options.supportFor?.(runtime) ?? options.support ?? READY_SUPPORT,
-    supportedProfiles: () => [],
+    supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
     pureReasoningSupport: (runtime: RuntimeView) =>
       options.pureSupportFor?.(runtime) ?? options.pureSupport ?? READY_PURE_SUPPORT,
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
@@ -138,7 +153,7 @@ function readyDiscovery(runtime: RuntimeView): DiscoveryView {
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: runtime.entry, status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: runtime.entry, status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra(runtime.entry) },
     ],
     spellings: [{ spelling: runtime.entry, entry: runtime.entry }],
   };
@@ -208,7 +223,7 @@ const DISCOVERY_SPELLINGS = [
 ];
 
 const DISCOVERY_ADAPTATIONS = [
-  { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+  { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
   { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
   { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
   { entry: "dsh", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
@@ -340,9 +355,9 @@ const CAPTURE_DISCOVERY: DiscoveryView = {
   probeFailed: ["hermes", "pi"],
   untrusted: ["grok"],
   adaptations: [
-    { entry: "omp", status: "ready", reason: "none", support: OMP_CAPTURE_SUPPORT, ...ADAPTATION_EXTRA },
-    { entry: "codex", status: "ready", reason: "none", support: CODEX_CAPTURE_SUPPORT, ...ADAPTATION_EXTRA },
-    { entry: "opencode", status: "ready", reason: "none", support: OPENCODE_CAPTURE_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "omp", status: "ready", reason: "none", support: OMP_CAPTURE_SUPPORT, ...adaptationExtra("omp") },
+    { entry: "codex", status: "ready", reason: "none", support: CODEX_CAPTURE_SUPPORT, ...adaptationExtra("codex") },
+    { entry: "opencode", status: "ready", reason: "none", support: OPENCODE_CAPTURE_SUPPORT, ...adaptationExtra("opencode") },
     { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     { entry: "dsh", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
@@ -411,7 +426,7 @@ function createScenarioHub(): AgentsHub {
           driver: "omp-rpc",
           negotiated: { ...READY_CAPABILITIES, permissionPolicy: false },
           support: OMP_CAPTURE_SUPPORT,
-          supportedProfiles: [],
+          supportedProfiles: profilesForEntry(OMP_RUNTIME.entry),
           pureReasoningSupport: READY_PURE_SUPPORT,
           handshakeMs: 7.5,
         }),
@@ -432,7 +447,7 @@ function createScenarioHub(): AgentsHub {
             mcpInjection: "supported",
             resume: "not_implemented",
           },
-          supportedProfiles: [],
+          supportedProfiles: profilesForEntry(CODEX_RUNTIME.entry),
           pureReasoningSupport: {
             zeroToolSeal: "protocol_unsupported",
             destinationAttestation: "protocol_unsupported",

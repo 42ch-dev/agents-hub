@@ -11,14 +11,23 @@ import {
   attentionRows,
   canonicalBucketRows,
   canonicalRuntimeRows,
+  filterRowsByProfile,
+  runtimeProfileGroups,
 } from "../../helpers/capabilities";
-import type { AdaptationStatus, AttentionRow, BucketRow } from "../../helpers/capabilities";
-import { handlePrefix, isFixtureEntry } from "../../helpers/format";
-import type { BucketName } from "../../helpers/format";
+import type {
+  AdaptationStatus,
+  AttentionRow,
+  BucketRow,
+  CanonicalRuntimeRow,
+} from "../../helpers/capabilities";
+import { entryProfiles, handlePrefix, isFixtureEntry } from "../../helpers/format";
+import type { BucketName, Profile } from "../../helpers/format";
 import type { WorkbenchStore } from "../../store/create-store";
 import { styles } from "../../theme/styles";
 import { AdaptationTag } from "../common/AdaptationTag";
 import { RefusalCard } from "../common/RefusalCard";
+import { ProfileGroup, profileLabel } from "./ProfileGroup";
+import { ProfileSelector } from "./ProfileSelector";
 
 function AdaptationLegendTooltip(props: { status: AdaptationStatus }) {
   const reasons = ADAPTATION_REASONS[props.status];
@@ -223,6 +232,25 @@ export function Sidebar(props: { store: WorkbenchStore }) {
   const store = props.store;
   const notInstalledOpen = signal(false);
   const selected = () => store.selected();
+  const currentFilter = () => store.profileFilter();
+  const filteredRuntimes = () =>
+    filterRowsByProfile(canonicalRuntimeRows(store.discovery()), currentFilter());
+  const filteredNotInstalled = () =>
+    filterRowsByProfile(canonicalBucketRows(store.discovery(), "notInstalled"), currentFilter());
+  const filteredAttention = () =>
+    filterRowsByProfile(attentionRows(store.discovery()), currentFilter());
+
+  function loopbackEligible(entry: string): boolean {
+    return (
+      entry === "fixture-scripted" ||
+      entryProfiles(store.discovery(), entry).includes("pure_reasoning")
+    );
+  }
+
+  function secondaryProfiles(runtime: CanonicalRuntimeRow): Profile[] {
+    if (store.profileFilter() !== "all") return [];
+    return (runtime.adaptation?.supportedProfiles ?? []).slice(1);
+  }
 
   function bucketRowSelected(spelling: string): boolean {
     const current = selected();
@@ -238,14 +266,18 @@ export function Sidebar(props: { store: WorkbenchStore }) {
     const current = store.discovery();
     if (!current) return t("discovery.waiting");
     return t("discovery.status", {
-      verified: canonicalRuntimeRows(current).length,
-      notInstalled: canonicalBucketRows(current, "notInstalled").length,
-      attention: attentionRows(current).length,
+      verified: filteredRuntimes().length,
+      notInstalled: filteredNotInstalled().length,
+      attention: filteredAttention().length,
     });
   }
 
   return (
     <View testID="discovery-panel" style={styles.sidebar}>
+      <ProfileSelector
+        value={currentFilter}
+        onChange={(next) => store.profileFilter.set(next)}
+      />
       <View style={styles.headerRow}>
         <View>
           <Text style={styles.title}>{t("discovery.title")}</Text>
@@ -276,63 +308,96 @@ export function Sidebar(props: { store: WorkbenchStore }) {
         )}
       </If>
       <Scroll testID="discovery-scroll" style={styles.spacer} contentStyle={{ gap: 8 }}>
-        <Bucket name="runtimes" count={() => canonicalRuntimeRows(store.discovery()).length}>
+        <Bucket name="runtimes" count={() => filteredRuntimes().length}>
           <Each
-            of={canonicalRuntimeRows(store.discovery())}
-            key={(runtime, index) => `${runtime.entry}-${String(index)}`}
+            of={runtimeProfileGroups(store.discovery(), currentFilter())}
+            key={(group) => group.profile}
           >
-            {(runtime) => (
-              <Button
-                testID={`runtime-${runtime().entry}`}
-                onPress={() =>
-                  store.selectRuntime(
-                    { handle: runtime().handle, entry: runtime().entry },
-                    store.mode(),
-                  )
-                }
-                disabled={
-                  store.sessionOpen() ||
-                  store.opening() ||
-                  store.closing() ||
-                  (store.mode() === "real" && isFixtureEntry(runtime().entry)) ||
-                  (store.mode() === "loopback" &&
-                    runtime().entry !== "fixture-scripted" &&
-                    runtime().entry !== "omp") ||
-                  runtime().entry === "fixture-latency-process"
-                }
-                style={[
-                  styles.runtimeRow,
-                  selected()?.handle === runtime().handle && styles.runtimeRowSelected,
-                ]}
-                disabledStyle={styles.disabledStyle}
-              >
-                <View style={styles.field}>
-                  <Text style={styles.body}>{runtime().entry}</Text>
-                  <Text style={styles.mono}>{handlePrefix(runtime().handle)}</Text>
-                  <If when={runtime().aliases.length > 0 ? runtime().aliases : null}>
-                    {(aliases) => (
-                      <Text
-                        testID={`runtime-aliases-${runtime().entry}`}
-                        style={styles.muted}
-                      >
-                        {t("discovery.aliases", { aliases: aliases().join(", ") })}
-                      </Text>
-                    )}
-                  </If>
-                </View>
-                <AdaptationTag
-                  status={() => runtime().adaptation?.status ?? ""}
-                  testID={`adaptation-${runtime().entry}`}
-                />
-                <View style={styles.badge}>
-                  <Text style={styles.badgeText}>
-                    {isFixtureEntry(runtime().entry) ? t("discovery.fixture") : t("discovery.real")}
-                  </Text>
-                </View>
-              </Button>
+            {(group) => (
+              <ProfileGroup profile={group().profile}>
+                <Each
+                  of={group().rows}
+                  key={(runtime, index) => `${runtime.entry}-${String(index)}`}
+                >
+                  {(runtime) => (
+                    <Button
+                      testID={`runtime-${runtime().entry}`}
+                      onPress={() =>
+                        store.selectRuntime(
+                          { handle: runtime().handle, entry: runtime().entry },
+                          store.mode(),
+                        )
+                      }
+                      disabled={
+                        store.sessionOpen() ||
+                        store.opening() ||
+                        store.closing() ||
+                        (store.mode() === "real" && isFixtureEntry(runtime().entry)) ||
+                        (store.mode() === "loopback" && !loopbackEligible(runtime().entry)) ||
+                        runtime().entry === "fixture-latency-process"
+                      }
+                      style={[
+                        styles.runtimeRow,
+                        selected()?.handle === runtime().handle && styles.runtimeRowSelected,
+                      ]}
+                      disabledStyle={styles.disabledStyle}
+                    >
+                      <View style={styles.field}>
+                        <Text style={styles.body}>{runtime().entry}</Text>
+                        <If
+                          when={
+                            secondaryProfiles(runtime()).length > 0
+                              ? secondaryProfiles(runtime())
+                              : null
+                          }
+                        >
+                          {(profiles) => (
+                            <View style={styles.row}>
+                              <Each of={profiles()} key={(profile) => profile}>
+                                {(profile) => (
+                                  <View
+                                    testID={`profile-badge-${runtime().entry}-${profile()}`}
+                                    style={styles.badge}
+                                  >
+                                    <Text style={styles.badgeText}>
+                                      {profileLabel(profile())}
+                                    </Text>
+                                  </View>
+                                )}
+                              </Each>
+                            </View>
+                          )}
+                        </If>
+                        <Text style={styles.mono}>{handlePrefix(runtime().handle)}</Text>
+                        <If when={runtime().aliases.length > 0 ? runtime().aliases : null}>
+                          {(aliases) => (
+                            <Text
+                              testID={`runtime-aliases-${runtime().entry}`}
+                              style={styles.muted}
+                            >
+                              {t("discovery.aliases", { aliases: aliases().join(", ") })}
+                            </Text>
+                          )}
+                        </If>
+                      </View>
+                      <AdaptationTag
+                        status={() => runtime().adaptation?.status ?? ""}
+                        testID={`adaptation-${runtime().entry}`}
+                      />
+                      <View style={styles.badge}>
+                        <Text style={styles.badgeText}>
+                          {isFixtureEntry(runtime().entry)
+                            ? t("discovery.fixture")
+                            : t("discovery.real")}
+                        </Text>
+                      </View>
+                    </Button>
+                  )}
+                </Each>
+              </ProfileGroup>
             )}
           </Each>
-          <If when={canonicalRuntimeRows(store.discovery()).length === 0}>
+          <If when={filteredRuntimes().length === 0}>
             {() => <EmptyBucket />}
           </If>
         </Bucket>
@@ -343,7 +408,7 @@ export function Sidebar(props: { store: WorkbenchStore }) {
             content={
               <View style={styles.bucketRows}>
                 <Each
-                  of={canonicalBucketRows(store.discovery(), "notInstalled")}
+                  of={filteredNotInstalled()}
                   key={(row, index) => `${row.entry}-${String(index)}`}
                 >
                   {(row) => (
@@ -356,7 +421,7 @@ export function Sidebar(props: { store: WorkbenchStore }) {
                     />
                   )}
                 </Each>
-                <If when={canonicalBucketRows(store.discovery(), "notInstalled").length === 0}>
+                <If when={filteredNotInstalled().length === 0}>
                   {() => <EmptyBucket />}
                 </If>
               </View>
@@ -372,19 +437,17 @@ export function Sidebar(props: { store: WorkbenchStore }) {
               <View style={[styles.row, styles.spacer]}>
                 <Text style={styles.label}>{t("discovery.buckets.notInstalled")}</Text>
                 <View style={styles.spacer} />
-                <Text style={styles.muted}>
-                  {String(canonicalBucketRows(store.discovery(), "notInstalled").length)}
-                </Text>
+                <Text style={styles.muted}>{String(filteredNotInstalled().length)}</Text>
               </View>
             </Button>
           </Collapsible>
         </View>
 
-        <If when={attentionRows(store.discovery()).length > 0}>
+        <If when={filteredAttention().length > 0}>
           {() => (
-            <Bucket name="attention" count={() => attentionRows(store.discovery()).length}>
+            <Bucket name="attention" count={() => filteredAttention().length}>
               <Each
-                of={attentionRows(store.discovery())}
+                of={filteredAttention()}
                 key={(row, index) => `${row.entry}-${String(index)}`}
               >
                 {(row) => (

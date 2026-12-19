@@ -13,6 +13,7 @@ import { t } from "nsh/i18n";
 
 export type ExecutionMode = "real" | "loopback";
 export type Profile = "agentic" | "pure_reasoning" | "one_shot";
+export type ProfileFilter = "all" | Profile;
 export type PolicyChoice = "none" | "allowAll" | "denyAll";
 export type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed" | "attention";
 
@@ -119,17 +120,24 @@ export function validateDestination(
   return null;
 }
 
+export function entryProfiles(discovery: DiscoveryView | null, entry: string | null): Profile[] {
+  if (!discovery || entry === null) return [];
+  const resolved = discovery.spellings?.find((row) => row.spelling === entry)?.entry ?? entry;
+  return discovery.adaptations.find((item) => item.entry === resolved)?.supportedProfiles ?? [];
+}
+
 export function zeroCostBlock(
   mode: ExecutionMode,
   entry: string | null,
   profile: Profile,
   consent: DestinationView,
+  profiles: readonly Profile[],
 ): string | null {
   if (mode !== "loopback") return null;
   const copy = t("policy.zeroCostGuard");
   if (entry === null) return copy;
-  if (isFixtureEntry(entry)) return profile === "one_shot" ? copy : null;
-  if (entry === "omp" && profile === "pure_reasoning" && isLoopbackUrl(consent.baseUrl)) {
+  if (isFixtureEntry(entry)) return profiles.includes(profile) ? null : copy;
+  if (profile === "pure_reasoning" && profiles.includes("pure_reasoning") && isLoopbackUrl(consent.baseUrl)) {
     return null;
   }
   return copy;
@@ -182,7 +190,9 @@ export function allowedRuntimes(mode: ExecutionMode, discovery: DiscoveryView | 
   if (!discovery) return [];
   if (mode === "real") return discovery.runtimes.filter((runtime) => !isFixtureEntry(runtime.entry));
   const list = discovery.runtimes.filter(
-    (runtime) => runtime.entry === "fixture-scripted" || runtime.entry === "omp",
+    (runtime) =>
+      runtime.entry === "fixture-scripted" ||
+      entryProfiles(discovery, runtime.entry).includes("pure_reasoning"),
   );
   return [...list].sort((a, b) => {
     if (a.entry === "fixture-scripted" && b.entry !== "fixture-scripted") return -1;

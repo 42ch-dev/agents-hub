@@ -8,9 +8,10 @@ import type {
 } from "agents-hub";
 import { t } from "nsh/i18n";
 import { styles } from "../theme/styles";
-import type { Selection } from "./format";
+import type { Profile, ProfileFilter, Selection } from "./format";
 
 export const ADAPTATION_ORDER: AdaptationStatus[] = ["ready", "unadapted", "probe_failed"];
+export const PROFILE_ORDER: Profile[] = ["agentic", "one_shot", "pure_reasoning"];
 
 export type AdaptationStatus = "ready" | "unadapted" | "probe_failed";
 export type AdaptationTone = "good" | "bad";
@@ -137,6 +138,34 @@ function aliasesForEntry(discovery: DiscoveryView, entry: string): string[] {
     aliases.push(row.spelling);
   }
   return aliases;
+}
+
+export function primaryProfile(profiles: readonly Profile[]): Profile {
+  return profiles[0] ?? PROFILE_ORDER[0];
+}
+
+export function filterRowsByProfile<T extends { adaptation: AdaptationView | null }>(
+  rows: readonly T[],
+  filter: ProfileFilter,
+): T[] {
+  if (filter === "all") return [...rows];
+  return rows.filter((row) => (row.adaptation?.supportedProfiles ?? []).includes(filter));
+}
+
+export function runtimeProfileGroups(
+  discovery: DiscoveryView | null,
+  filter: ProfileFilter,
+): { profile: Profile; rows: CanonicalRuntimeRow[] }[] {
+  const rows = canonicalRuntimeRows(discovery);
+  return PROFILE_ORDER.map((profile) => ({
+    profile,
+    rows: rows.filter((row) => {
+      const supported = row.adaptation?.supportedProfiles ?? [];
+      return filter === "all"
+        ? primaryProfile(supported) === profile
+        : filter === profile && supported.includes(filter);
+    }),
+  })).filter((group) => group.rows.length > 0);
 }
 
 export function canonicalRuntimeRows(discovery: DiscoveryView | null): CanonicalRuntimeRow[] {
@@ -430,16 +459,20 @@ const TASK_DEFINITIONS: {
 export function capabilityTasks(
   capabilities: CapabilityView | null,
   support: CapabilitySupportView | TaskSupport | null,
-  entry?: string | null,
+  supportedProfiles: readonly Profile[] | null = null,
   overrideCategory: ReasonCategory | null = null,
   pureSupport?: PureReasoningSupportView | null,
 ): UserTaskRow[] {
   void capabilities;
   const combined = combineSupport(support, pureSupport);
   return TASK_DEFINITIONS.map((definition) => {
-    // omp-rpc admits PureReasoning sessions only; agentic is not eligible for omp.
-    const admissionBlocked =
-      definition.key === "agentic" && entry === "omp" ? "protocol-unsupported" : null;
+    // Agentic is only admitted when the DTO says the runtime supports it.
+    const admissionBlocked: ReasonCategory | null =
+      definition.key === "agentic" &&
+      supportedProfiles !== null &&
+      !supportedProfiles.includes("agentic")
+        ? "protocol-unsupported"
+        : null;
     const category =
       overrideCategory ??
       admissionBlocked ??
@@ -461,12 +494,12 @@ export function capabilityTasks(
 export function capabilitySummary(
   capabilities: CapabilityView | null,
   support: CapabilitySupportView | TaskSupport | null,
-  entry?: string | null,
+  supportedProfiles?: readonly Profile[] | null,
   overrideCategory: ReasonCategory | null = null,
   pureSupport?: PureReasoningSupportView | null,
 ): { ready: boolean; supported: number; total: number } {
   void capabilities;
-  void entry;
+  void supportedProfiles;
   const total = TASK_SUPPORT_KEYS.length;
   if (
     overrideCategory === "failed" ||

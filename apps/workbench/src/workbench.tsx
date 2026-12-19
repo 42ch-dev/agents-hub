@@ -54,8 +54,12 @@ export {
   capabilitySummary,
   capabilityTableRows,
   capabilityTasks,
+  filterRowsByProfile,
+  primaryProfile,
   probeMode,
+  PROFILE_ORDER,
   resolveSpelling,
+  runtimeProfileGroups,
   taskReasonCategory,
 } from "./helpers/capabilities";
 export type { UserTaskRow } from "./helpers/capabilities";
@@ -68,9 +72,11 @@ export {
   catalogReadonlyCopy,
   destinationDisplay,
   destinationInfoText,
+  entryProfiles,
   filteredCatalogProviders,
   loopbackDefaults,
   validateDestination,
   zeroCostBlock,
 } from "./helpers/format";
+export type { ProfileFilter } from "./helpers/format";
 export { createStore } from "./store/create-store";

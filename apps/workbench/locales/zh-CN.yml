@@ -11,6 +11,11 @@ language:
 theme:
   light: "浅色"
   dark: "深色"
+profile:
+  all: "全部"
+  agentic: "智能体"
+  one_shot: "单次任务"
+  pure_reasoning: "纯推理"
 discovery:
   title: "发现"
   subtitle: "不透明运行时边界 · 启动时自动发现"
