@@ -472,6 +472,24 @@ function createScenarioHub(): AgentsHub {
     }
     case "capture":
       return captureHub();
+    case "loopback-agentic":
+      return fakeHub({
+        runtimes: [{ handle: "rt_00000000000000000000000000000206", entry: "fixture-scripted" }],
+        notInstalled: [],
+        probeFailed: [],
+        untrusted: [],
+        adaptations: [
+          {
+            entry: "fixture-scripted",
+            status: "ready",
+            reason: "none",
+            support: READY_SUPPORT,
+            supportedProfiles: ["agentic"],
+            pureReasoningSupport: READY_PURE_SUPPORT,
+          },
+        ],
+        spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
+      });
     case "omp-probe":
       return fakeHub(readyDiscovery(OMP_RUNTIME), {
         capabilities: { ...READY_CAPABILITIES, permissionPolicy: false },

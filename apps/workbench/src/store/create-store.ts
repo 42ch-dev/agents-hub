@@ -260,9 +260,9 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   function selectRuntime(runtime: RuntimeView | null, nextMode: ExecutionMode) {
     if (sessionOpen() || opening() || closing()) return;
     resetTarget(nextMode);
-    if (nextMode === "loopback" && runtime) {
+    if (runtime) {
       const profiles = entryProfiles(discovery(), runtime.entry);
-      if (!profiles.includes(profile())) {
+      if (profiles.length > 0 && !profiles.includes(profile())) {
         const nextProfile = PROFILE_PREFERENCE.find((candidate) => profiles.includes(candidate));
         if (nextProfile) profile.set(nextProfile);
       }

@@ -225,7 +225,7 @@ Switch to dark by loading these values in place of the Light ones. Consumers ref
 
 Token values are defined in the frontmatter `colors:` map.
 
-- **Surfaces invert with a twist.** `background-200` (header and sidebars) is darker than `background-100` (page and inputs) in dark, where it was lighter in Light: the panes recede and the working surface comes forward. `background-300` stays the quiet notice strip.
+- **Surfaces.** `background-200` (header and sidebars) is darker than `background-100` (page and inputs) in both Light and Dark: the panes recede and the working surface comes forward. `background-300` stays the quiet notice strip.
 - **Gray scale is inverted.** `gray-1000` is primary text, `gray-900` labels and metadata, `gray-100` disabled fill. `gray-400` remains the structural divider and `gray-500` the control border; note that in dark `gray-400` is darker than `gray-300`, as the prototype declares.
 - **Alpha.** `gray-alpha-400` is a light-based translucent color in dark, where it was dark-based in Light.
 - **Accent flips roles.** `blue-700` becomes a light blue: it is still the focus outline and selection marker, but the primary button now reads as light blue fill (`blue-800` on hover) with a deep `blue-1000` label. `blue-100` / `blue-900` remain the selection tint and its text.
@@ -241,7 +241,7 @@ Same rules as DESIGN.md. The one declared shadow keeps its token reference and t
 
 ## Components
 
-Component tokens are defined in the frontmatter `components:` map with the same names and structure as DESIGN.md; every color reference resolves against the dark `colors` map above. States, sizes and focus follow DESIGN.md. One dark-specific reading: a pressed segment item lifts with a `background-100` fill that is lighter than its track, exactly as in Light.
+Component tokens are defined in the frontmatter `components:` map with the same names and structure as DESIGN.md; every color reference resolves against the dark `colors` map above. States, sizes and focus follow DESIGN.md. One dark-specific reading: a pressed segment item lifts with a `background-100` fill that is darker than its `gray-200` track; only in Light is it lighter.
 
 <!-- LEVEL3_PLACEHOLDER: Card, Modal, Tooltip and Menu/Dropdown component tokens — mirror DESIGN.md. -->
 

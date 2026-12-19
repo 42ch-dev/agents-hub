@@ -236,7 +236,7 @@ The prototype declares only the steps it uses; a missing step is a deliberate ab
 
 - **Surfaces.** `background-100` is the page, input and card surface; `background-200` is the header and both sidebars; `background-300` is the quiet notice strip. `background-100` is also the primary-button label color, so a primary button reads as blue fill with surface-colored text.
 - **Borders and dividers.** Structural dividers between regions use `gray-400`; control borders use `gray-500`. Inside a list of model rows the divider is the translucent `gray-alpha-400`, so rows stay clean over any scroll position.
-- **Text.** `gray-1000` for primary text and selected rows, `gray-900` for labels, metadata, placeholders and disabled text.
+- **Text.** `gray-1000` for primary text; `gray-900` for labels, metadata, placeholders and disabled text. Selected host, list and model rows use `blue-900` text.
 - **Accent.** `blue-700` is the single accent: primary button fill, focus outline, selected-model marker. `blue-800` is its hover. Selection tint is `blue-100` with `blue-900` text; `blue-400` is the search focus border. `blue-900` also colors the brand mark.
 - **Status.** Green means ready, amber means warning, red means failure; each is a `100` tint background with a `900` foreground, used for dots, tags and text. Status color is always paired with a text label or an accessible name — never color alone.
 
@@ -308,7 +308,7 @@ Component tokens are defined in the frontmatter `components:` map. They referenc
 
 **Primary.** Fill `blue-700`, hover `blue-800`, transparent border.
 
-**Selected (`aria-pressed`).** A selected segment item gets `background-100`, a `gray-alpha-400` inset border, weight 600 and the single elevation shadow. A selected host row or badge gets the `blue-100` / `blue-900` selection tint; a selected model row keeps a neutral surface and takes a 3px inset `blue-700` marker on its leading edge plus a check icon.
+**Selected (`aria-pressed`).** A selected segment item gets `background-100`, a `gray-alpha-400` inset border, weight 600 and the single elevation shadow. A selected host row or badge gets the `blue-100` / `blue-900` selection tint; a selected model row also carries that tint alongside a 3px inset `blue-700` marker on its leading edge and a check icon.
 
 ### Input
 

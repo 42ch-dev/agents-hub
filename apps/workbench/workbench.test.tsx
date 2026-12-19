@@ -898,6 +898,46 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
   store.dispose();
 });
 
+test("real mode selection resets an incompatible Console profile to a supported choice", async () => {
+  const discovery: DiscoveryView = {
+    runtimes: [CODEX_RUNTIME, OMP_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
+      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
+    ],
+    spellings: [
+      { spelling: "codex", entry: "codex" },
+      { spelling: "omp", entry: "omp" },
+    ],
+  };
+  const store = createStore(async () => fakeHub(discovery));
+  await store.discover();
+  await settle();
+  expect(store.mode()).toBe("real");
+  expect(store.selectedRuntime()?.entry).toBe("codex");
+  expect(store.profile()).toBe("agentic");
+  store.selectRuntime(OMP_RUNTIME, "real");
+  await settle();
+  expect(store.profile()).toBe("pure_reasoning");
+  store.selectRuntime(CODEX_RUNTIME, "real");
+  await settle();
+  expect(store.profile()).toBe("agentic");
+  store.dispose();
+});
+
+test("loopback disables Pure Reasoning when supportedProfiles excludes it", async () => {
+  const app = await launchHarness("loopback-agentic");
+  await app.waitFor("id:mode-loopback", { timeout: 30_000 });
+  await app.press("id:mode-loopback");
+  await app.waitFor("id:cap-permissionPolicy");
+  expect(app.enabled("id:profile-agentic")).toBe(true);
+  expect(app.enabled("id:profile-pure_reasoning")).toBe(false);
+  expect(app.enabled("id:profile-one_shot")).toBe(false);
+});
+
 test("unmanaged runtime keeps agentic controls and surfaces probe refusal", async () => {
   const discovery: DiscoveryView = {
     runtimes: [OMP_RUNTIME],

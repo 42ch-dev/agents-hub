@@ -134,7 +134,8 @@ export function Console(props: { store: WorkbenchStore }) {
               consoleDisabled() ||
               store.sessionOpen() ||
               store.opening() ||
-              store.closing()
+              store.closing() ||
+              zeroCostProfileLocked("pure_reasoning")
             }
             onPress={() => store.profile.set("pure_reasoning")}
           />
