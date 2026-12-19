@@ -90,6 +90,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{name}: verified, streaming={}", capabilities.streaming);
                 let support = hub.capability_support(handle)?;
                 println!("{name}: streaming={:?}", support.streaming);
+                let profiles = hub.supported_profiles(handle)?;
+                let pure_reasoning = hub.pure_reasoning_support(handle)?;
+                println!(
+                    "{name}: profiles {profiles:?}, pure_reasoning \
+                     zero_tool_seal={} destination_attestation={}",
+                    pure_reasoning.zero_tool_seal.as_str(),
+                    pure_reasoning.destination_attestation.as_str()
+                );
                 match hub.probe(handle).await {
                     Ok(probe) => println!(
                         "{name}: probe ok, driver={:?}, support={:?}",
@@ -136,24 +144,44 @@ Notes:
   variables (for example `VOLTA_HOME`, `NVM_DIR`).
 - `Discovered` has four buckets: `Verified(RuntimeHandle)`, `NotInstalled`,
   `ProbeFailed(String)` and `UntrustedFile(String)`.
-- `Capabilities` keeps its seven boolean fields as the conservative projection of
-  `CapabilitySupportSet`: a bool is `true` only when the level is
-  `CapabilitySupport::Supported`. `AgentsHub::capability_support(&handle)` returns
-  the driver's `CapabilitySupportSet` levels (`Supported`, `NotImplemented`,
-  `ProtocolUnsupported`, `Unobserved`) in `Capabilities::NAMES` order.
-  `Driver::support()` defaults to projecting `declared()`, so a third-party
+- `Capabilities` carries the five core boolean fields `streaming`, `cancel`,
+  `permission_policy`, `mcp_injection` and `resume` (`Capabilities::NAMES` order);
+  a bool is `true` only when its `CapabilitySupport` level is `Supported`, so the
+  bools are the conservative projection of `CapabilitySupportSet`.
+  `AgentsHub::capability_support(&handle)` returns the driver's five levels
+  (`Supported`, `NotImplemented`, `ProtocolUnsupported`, `Unobserved`) in
+  `Capabilities::NAMES` order.
+- `PureReasoningSupport { zero_tool_seal, destination_attestation }` holds the two
+  PureReasoning-scoped support levels (serde snake_case), with
+  `PureReasoningSupport::all(level)` and `is_supported()` (true only when both
+  levels are `Supported`). `Driver::pure_reasoning_support()` defaults to all
+  `ProtocolUnsupported`; `omp-rpc` overrides both levels to `Supported`. `Session`
+  also exposes `pure_reasoning_support()` for the prelude gate.
+- `Driver::supported_profiles() -> Vec<SessionProfile>` returns the admitted
+  profiles in `SessionProfile::ALL` order (`Agentic`, `PureReasoning`, `OneShot`)
+  and defaults to deriving them from `declared()`, `pure_reasoning_support()` and
+  `supports_one_shot()`. `AgentsHub::supported_profiles(&handle)` and
+  `AgentsHub::pure_reasoning_support(&handle)` are synchronous and return the same
+  refusals as `capabilities` (`UNKNOWN_RUNTIME`, `UNSUPPORTED`). Built-in
+  overrides: `acp`, `claude`, `dsh` and `pi-rpc` return `[Agentic]`, `codex`
+  returns `[Agentic, OneShot]`, and `omp-rpc` returns `[PureReasoning]`.
+- `Driver::support()` defaults to projecting `declared()`, so a third-party
   `Driver` implementation using the existing trait methods keeps compiling
   without overriding it. This source compatibility covers the boolean API and
-  driver trait defaults only: `ProbeReport.support` and `Adaptation.support` are
-  additive required fields, so existing struct literals must add them and
-  exhaustive patterns must bind them. Migration: set a `ProbeReport` literal's
-  `support` from the driver's levels (narrowed with handshake evidence when
-  available) and derive `negotiated = support.to_capabilities()`; set an
-  `Adaptation` literal's `support` from the registered driver's levels, or
-  `CapabilitySupportSet::all(CapabilitySupport::Unobserved)` when no driver is
+  driver trait defaults only: `ProbeReport.support`,
+  `ProbeReport.supported_profiles`, `ProbeReport.pure_reasoning_support`,
+  `Adaptation.support`, `Adaptation.supported_profiles` and
+  `Adaptation.pure_reasoning_support` are additive required fields, so existing
+  struct literals must add them and exhaustive patterns must bind them. Migration:
+  set a `ProbeReport` literal's `support` from the driver's levels (narrowed with
+  handshake evidence when available), copy `supported_profiles` and
+  `pure_reasoning_support` from the driver, and derive
+  `negotiated = support.to_capabilities()`; set an `Adaptation` literal from the
+  registered driver's values, or all-`Unobserved` support, `Vec::new()`
+  supported profiles and all-`Unobserved` PureReasoning levels when no driver is
   registered.
-- `ProbeReport.support` and `Adaptation.support` carry the same levels. Probe
-  narrowing applies to handshake-derived observations: a driver whose probe
+- `ProbeReport.support` and `Adaptation.support` carry the same five core levels.
+  Probe narrowing applies to handshake-derived observations: a driver whose probe
   observes handshake features marks a `Supported` level not observed as
   `Unobserved` and its negotiated bool `false`, leaving non-`Supported` levels
   unchanged. ACP narrows only `resume` from `loadSession` to
@@ -182,8 +210,9 @@ Notes:
 For `pure_reasoning`, use `SessionProfile::PureReasoning` with an `omp-rpc` runtime
 and a `TurnRequest::PureReasoning(PureReasoning::new(destination, prompt, schema)?)`.
 For `one_shot`, use `SessionProfile::OneShot` with `codex` and `TurnRequest::OneShot`.
-See [concepts and security](concepts-and-security.md) for the admission rules and seal
-checks.
+Admission checks that the driver's `supported_profiles()` contains the requested
+profile before any spawn. See [concepts and security](concepts-and-security.md) for
+the admission rules and seal checks.
 
 ## Resume and MCP servers
 
@@ -266,11 +295,13 @@ let options = SessionOptions::new(cwd)
   prior session; refused `UNSUPPORTED` before spawn); DSH MCP is
   `protocol_unsupported`. `omp-rpc` resume/MCP are `not_implemented` by its sealed
   PureReasoning driver profile, and `pi-rpc` is `protocol_unsupported`; both refuse
-  before spawning (the `pi` binary is absent on this host). Destination attestation
-  remains `protocol_unsupported` except for `omp-rpc`. Probes for claude, codex and
-  DSH confirm only the handshake stack: claude/codex report resume/MCP as
-  `unobserved` while declared support stays `supported`, and DSH reports its honest
-  `not_implemented`/`protocol_unsupported` levels; for those handshake-derived
+  before spawning (the `pi` binary is absent on this host). `PureReasoningSupport`
+  reports `zero_tool_seal` and `destination_attestation` as `supported` for
+  `omp-rpc` and `protocol_unsupported` for every other built-in driver. Probes for
+  claude, codex and DSH confirm only the handshake stack: claude/codex report
+  resume/MCP as `unobserved` while declared support stays `supported`, and DSH
+  reports its honest `not_implemented`/`protocol_unsupported` levels; for those
+  handshake-derived
   probes `unobserved` means implemented/declared but not exercised by the
   handshake.
 
