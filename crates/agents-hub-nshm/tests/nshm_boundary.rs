@@ -1,5 +1,5 @@
 use agents_hub::Refusal;
-use agents_hub_nshm::{AgentsHub, RefusalCode};
+use agents_hub_nshm::{AgentsHub, CapabilitySupport, RefusalCode, SessionProfileView};
 use nsh_core::element::description::{ExportKind, SetDescription};
 
 fn declarations() -> SetDescription {
@@ -74,6 +74,8 @@ fn declarations_are_opaque_and_forbid_host_control() {
         "static parseRefusal(error: unknown): RefusalView | null",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "capabilitySupport(runtime: RuntimeView): CapabilitySupportView",
+        "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
+        "pureReasoningSupport(runtime: RuntimeView): PureReasoningSupportView",
     ] {
         assert!(
             set.declarations.contains(signature),
@@ -98,7 +100,7 @@ fn declarations_are_opaque_and_forbid_host_control() {
         );
     }
     assert!(AgentsHub::refusal_codes().len() == Refusal::ALL.len());
-    assert!(AgentsHub::capability_names().len() == 7);
+    assert!(AgentsHub::capability_names().len() == 5);
 }
 
 #[cfg(feature = "fixture")]
@@ -128,14 +130,8 @@ async fn probe_reports_the_verified_registry_entry_id() {
     assert_eq!(probed.runtime.handle, fixture.handle);
     assert_eq!(probed.runtime.entry, "fixture-scripted");
     assert_eq!(probed.driver, "acp");
-    use agents_hub_nshm::CapabilitySupport;
     assert_eq!(probed.support.streaming, CapabilitySupport::Supported);
     assert_eq!(probed.support.cancel, CapabilitySupport::Supported);
-    assert_eq!(probed.support.zero_tool_seal, CapabilitySupport::Supported);
-    assert_eq!(
-        probed.support.destination_attestation,
-        CapabilitySupport::Supported
-    );
     assert_eq!(
         probed.support.permission_policy,
         CapabilitySupport::Supported
@@ -145,6 +141,22 @@ async fn probe_reports_the_verified_registry_entry_id() {
         CapabilitySupport::NotImplemented
     );
     assert_eq!(probed.support.resume, CapabilitySupport::NotImplemented);
+    assert_eq!(probed.supported_profiles, vec![SessionProfileView::PureReasoning]);
+    assert_eq!(
+        probed.pure_reasoning_support.zero_tool_seal,
+        CapabilitySupport::Supported
+    );
+    assert_eq!(
+        probed.pure_reasoning_support.destination_attestation,
+        CapabilitySupport::Supported
+    );
+    let profiles =
+        AgentsHub::supported_profiles(instance.clone(), fixture.clone()).expect("profiles");
+    assert_eq!(profiles, probed.supported_profiles);
+    let pure_reasoning_support =
+        AgentsHub::pure_reasoning_support(instance.clone(), fixture.clone())
+            .expect("pure reasoning support");
+    assert_eq!(pure_reasoning_support, probed.pure_reasoning_support);
     let support =
         AgentsHub::capability_support(instance.clone(), fixture).expect("capability support");
     assert_eq!(support, probed.support);
@@ -181,6 +193,15 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
     assert_eq!(
         (scripted.status.as_str(), scripted.reason.as_str()),
         ("ready", "none")
+    );
+    assert_eq!(scripted.supported_profiles, vec![SessionProfileView::PureReasoning]);
+    assert_eq!(
+        scripted.pure_reasoning_support.zero_tool_seal,
+        CapabilitySupport::Supported
+    );
+    assert_eq!(
+        scripted.pure_reasoning_support.destination_attestation,
+        CapabilitySupport::Supported
     );
     let expected: Vec<(String, String)> = manifest
         .probe_commands()
@@ -246,6 +267,45 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
         }
     }
     AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[test]
+fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
+    use agents_hub::discovery::Discovered;
+    use agents_hub::{AgentsHub as CoreAgentsHub, Transport};
+
+    let hub = CoreAgentsHub::new();
+    let transport = Transport::Rpc {
+        protocol: "unregistered-nshm-boundary".to_owned(),
+        args: Vec::new(),
+    };
+    let adaptation = agents_hub::classify(
+        "no-driver",
+        &transport,
+        &Discovered::NotInstalled,
+        &hub,
+    );
+    let json = to_json(&agents_hub_nshm::AdaptationView::from(adaptation));
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "entry": "no-driver",
+            "status": "unadapted",
+            "reason": "driver_not_registered",
+            "support": {
+                "streaming": "unobserved",
+                "cancel": "unobserved",
+                "permissionPolicy": "unobserved",
+                "mcpInjection": "unobserved",
+                "resume": "unobserved",
+            },
+            "supportedProfiles": [],
+            "pureReasoningSupport": {
+                "zeroToolSeal": "unobserved",
+                "destinationAttestation": "unobserved",
+            },
+        })
+    );
 }
 
 #[test]
@@ -518,7 +578,7 @@ async fn open_session_rejects_invalid_and_unsupported_resume_and_mcp() {
     let cases = [
         (
             contract("agentic", Some("bad token".to_owned()), None),
-            "INVALID_INPUT",
+            "UNSUPPORTED",
             vec!["bad token"],
         ),
         (
@@ -528,7 +588,7 @@ async fn open_session_rejects_invalid_and_unsupported_resume_and_mcp() {
         ),
         (
             contract("agentic", None, Some(vec![server("Bad Name")])),
-            "INVALID_INPUT",
+            "UNSUPPORTED",
             vec!["Bad Name"],
         ),
         (
@@ -1063,6 +1123,12 @@ async fn register_acp_agent_keeps_unknown_runtime_refusals_stable() {
     assert_eq!(error.message(), "unknown runtime handle");
     let error = AgentsHub::capabilities(instance.clone(), unknown.clone())
         .expect_err("unknown runtime capabilities");
+    assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
+    let error = AgentsHub::supported_profiles(instance.clone(), unknown.clone())
+        .expect_err("unknown runtime profiles");
+    assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
+    let error = AgentsHub::pure_reasoning_support(instance.clone(), unknown.clone())
+        .expect_err("unknown runtime pure reasoning support");
     assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
     let error = AgentsHub::list_models(instance.clone(), unknown)
         .await
@@ -1631,8 +1697,6 @@ fn probe_view_serializes_support_levels_without_host_details() {
     let support = agents_hub::CapabilitySupportSet {
         streaming: agents_hub::CapabilitySupport::Supported,
         cancel: agents_hub::CapabilitySupport::Supported,
-        zero_tool_seal: agents_hub::CapabilitySupport::ProtocolUnsupported,
-        destination_attestation: agents_hub::CapabilitySupport::ProtocolUnsupported,
         permission_policy: agents_hub::CapabilitySupport::Supported,
         mcp_injection: agents_hub::CapabilitySupport::NotImplemented,
         resume: agents_hub::CapabilitySupport::Unobserved,
@@ -1645,6 +1709,11 @@ fn probe_view_serializes_support_levels_without_host_details() {
         driver: "acp".to_owned(),
         negotiated: negotiated.into(),
         support: CapabilitySupportView::from(support),
+        supported_profiles: vec![SessionProfileView::PureReasoning],
+        pure_reasoning_support: agents_hub::PureReasoningSupport::all(
+            agents_hub::CapabilitySupport::Supported,
+        )
+        .into(),
         handshake_ms: 12.5,
     };
     let json = to_json(&view);
@@ -1652,15 +1721,31 @@ fn probe_view_serializes_support_levels_without_host_details() {
     assert_eq!(json["driver"], "acp");
     assert_eq!(json["negotiated"]["permissionPolicy"], true);
     assert_eq!(
+        json["negotiated"],
+        serde_json::json!({
+            "streaming": true,
+            "cancel": true,
+            "permissionPolicy": true,
+            "mcpInjection": false,
+            "resume": false,
+        })
+    );
+    assert_eq!(
         json["support"],
         serde_json::json!({
             "streaming": "supported",
             "cancel": "supported",
-            "zeroToolSeal": "protocol_unsupported",
-            "destinationAttestation": "protocol_unsupported",
             "permissionPolicy": "supported",
             "mcpInjection": "not_implemented",
             "resume": "unobserved",
+        })
+    );
+    assert_eq!(json["supportedProfiles"], serde_json::json!(["pure_reasoning"]));
+    assert_eq!(
+        json["pureReasoningSupport"],
+        serde_json::json!({
+            "zeroToolSeal": "supported",
+            "destinationAttestation": "supported",
         })
     );
     assert_eq!(json["handshakeMs"], 12.5);
