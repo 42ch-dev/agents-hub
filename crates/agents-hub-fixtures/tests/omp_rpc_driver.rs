@@ -15,9 +15,10 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, CatalogSource, Destination, Driver, DriverId, FrameSink, ModelInfo,
-    PermissionMode, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
+    DriverId, FrameSink, ModelInfo, PermissionMode, ProviderInfo, PureReasoning, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnRequest,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use serde_json::{Value, json};
@@ -487,6 +488,19 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
             resume: false,
         }
     );
+    assert_eq!(
+        driver.support(),
+        CapabilitySupportSet {
+            streaming: CapabilitySupport::Supported,
+            cancel: CapabilitySupport::Supported,
+            zero_tool_seal: CapabilitySupport::Supported,
+            destination_attestation: CapabilitySupport::Supported,
+            permission_policy: CapabilitySupport::NotImplemented,
+            mcp_injection: CapabilitySupport::NotImplemented,
+            resume: CapabilitySupport::NotImplemented,
+        }
+    );
+    assert_eq!(driver.support().to_capabilities(), driver.declared());
     let error = driver
         .probe(&runtime, &registry)
         .await

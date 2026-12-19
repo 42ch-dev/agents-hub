@@ -22,10 +22,10 @@ use crate::supervise::{
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use crate::{
-    Attestation, Capabilities, CatalogSource, Destination, Driver, DriverId, FrameSink,
-    ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
+    Driver, DriverId, FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -550,6 +550,18 @@ fn declared_capabilities() -> Capabilities {
     }
 }
 
+fn support_levels() -> CapabilitySupportSet {
+    CapabilitySupportSet {
+        streaming: CapabilitySupport::Supported,
+        cancel: CapabilitySupport::Supported,
+        zero_tool_seal: CapabilitySupport::Supported,
+        destination_attestation: CapabilitySupport::Supported,
+        permission_policy: CapabilitySupport::NotImplemented,
+        mcp_injection: CapabilitySupport::NotImplemented,
+        resume: CapabilitySupport::NotImplemented,
+    }
+}
+
 #[async_trait]
 impl Driver for OmpRpcDriver {
     fn id(&self) -> DriverId {
@@ -565,6 +577,10 @@ impl Driver for OmpRpcDriver {
 
     fn declared(&self) -> Capabilities {
         declared_capabilities()
+    }
+
+    fn support(&self) -> CapabilitySupportSet {
+        support_levels()
     }
 
     async fn probe(
@@ -651,6 +667,10 @@ impl Driver for OmpRpcCatalogDriver {
 
     fn declared(&self) -> Capabilities {
         self.base().declared()
+    }
+
+    fn support(&self) -> CapabilitySupportSet {
+        self.base().support()
     }
 
     async fn probe(

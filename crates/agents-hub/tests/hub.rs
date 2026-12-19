@@ -7,10 +7,10 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
 use agents_hub::{
-    AgentsHub, Attestation, Capabilities, Driver, DriverId, FrameSink, ModelCatalog,
-    ModelSelection, OneShotTask, PermissionMode, ProbeReport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnOutcome, TurnRequest, same_transport,
+    AgentsHub, Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver,
+    DriverId, FrameSink, ModelCatalog, ModelSelection, OneShotTask, PermissionMode, ProbeReport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnOutcome, TurnRequest, same_transport,
 };
 
 struct StubDriver {
@@ -436,6 +436,10 @@ async fn registered_runtime_delegates_to_its_driver() {
         declared
     );
     assert_eq!(
+        hub.capability_support(&handle).expect("driver support"),
+        CapabilitySupportSet::from_capabilities(declared)
+    );
+    assert_eq!(
         hub.probe(&handle)
             .await
             .expect_err("stub probe refuses")
@@ -465,6 +469,126 @@ async fn registered_runtime_delegates_to_its_driver() {
             .code,
         Refusal::UnknownRuntime
     );
+    assert_eq!(
+        hub.capability_support(&unregistered)
+            .expect_err("unregistered handle")
+            .code,
+        Refusal::UnknownRuntime
+    );
+}
+
+struct SupportProbeDriver {
+    transport: Transport,
+}
+
+#[async_trait::async_trait]
+impl Driver for SupportProbeDriver {
+    fn id(&self) -> DriverId {
+        DriverId::Acp
+    }
+
+    fn transport(&self) -> Transport {
+        self.transport.clone()
+    }
+
+    fn declared(&self) -> Capabilities {
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
+            ..Capabilities::default()
+        }
+    }
+
+    fn support(&self) -> CapabilitySupportSet {
+        CapabilitySupportSet {
+            streaming: CapabilitySupport::Supported,
+            cancel: CapabilitySupport::Supported,
+            zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+            destination_attestation: CapabilitySupport::ProtocolUnsupported,
+            permission_policy: CapabilitySupport::Supported,
+            mcp_injection: CapabilitySupport::NotImplemented,
+            resume: CapabilitySupport::NotImplemented,
+        }
+    }
+
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+    ) -> Result<ProbeReport, Refused> {
+        let support = self
+            .support()
+            .narrowed(&Capabilities {
+                streaming: true,
+                ..Capabilities::default()
+            })
+            .with("cancel", CapabilitySupport::ProtocolUnsupported);
+        Ok(ProbeReport {
+            runtime: runtime.clone(),
+            driver: self.id(),
+            negotiated: support.to_capabilities(),
+            support,
+            handshake: Duration::ZERO,
+        })
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        _options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        Err(Refusal::Unsupported.into())
+    }
+}
+
+#[tokio::test]
+async fn probe_narrowing_marks_unobserved_and_protocol_unsupported_unavailable() {
+    let transport = Transport::Acp { args: Vec::new() };
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(SupportProbeDriver {
+            transport: transport.clone(),
+        })],
+        std::env::temp_dir(),
+    );
+    let handle = issued_handle(&hub, transport.clone());
+    hub.register_runtime(&handle, transport);
+    assert_eq!(
+        hub.capability_support(&handle)
+            .expect("declared driver support"),
+        CapabilitySupportSet {
+            streaming: CapabilitySupport::Supported,
+            cancel: CapabilitySupport::Supported,
+            zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+            destination_attestation: CapabilitySupport::ProtocolUnsupported,
+            permission_policy: CapabilitySupport::Supported,
+            mcp_injection: CapabilitySupport::NotImplemented,
+            resume: CapabilitySupport::NotImplemented,
+        }
+    );
+    let report = hub.probe(&handle).await.expect("probe succeeds");
+    assert_eq!(report.support.streaming, CapabilitySupport::Supported);
+    assert_eq!(
+        report.support.cancel,
+        CapabilitySupport::ProtocolUnsupported
+    );
+    assert_eq!(
+        report.support.permission_policy,
+        CapabilitySupport::Unobserved
+    );
+    assert_eq!(
+        report.support.zero_tool_seal,
+        CapabilitySupport::ProtocolUnsupported
+    );
+    assert_eq!(
+        report.support.mcp_injection,
+        CapabilitySupport::NotImplemented
+    );
+    assert_eq!(report.negotiated, report.support.to_capabilities());
+    assert!(report.negotiated.streaming);
+    assert!(!report.negotiated.cancel);
+    assert!(!report.negotiated.permission_policy);
 }
 
 struct UnmanagedDriver {

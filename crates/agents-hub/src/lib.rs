@@ -36,7 +36,7 @@ pub mod supervise;
 
 pub use acp_agent::{AcpAgentSpec, ClientInfo};
 pub use adaptation::{Adaptation, AdaptationReason, AdaptationStatus, classify, collapse_verdicts};
-pub use capability::Capabilities;
+pub use capability::{Capabilities, CapabilitySupport, CapabilitySupportSet};
 pub use contracts::{
     AgenticSession, Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink,
     McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, OneShotTask, PermissionMode,

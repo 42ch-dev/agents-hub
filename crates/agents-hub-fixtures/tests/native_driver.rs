@@ -885,6 +885,8 @@ async fn probe_and_session_capabilities_are_honest() {
         }
     );
     assert_eq!(report.negotiated, CodexDriver.declared());
+    assert_eq!(report.support, CodexDriver.support());
+    assert_eq!(report.negotiated, report.support.to_capabilities());
     assert!(matches!(
         CodexDriver.transport(),
         Transport::NativeSdk { .. }
