@@ -754,4 +754,3 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     dispose,
   };
 }
-
