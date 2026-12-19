@@ -907,11 +907,11 @@ async fn probe_and_session_capabilities_are_honest() {
             zero_tool_seal: false,
             destination_attestation: false,
             permission_policy: true,
-            mcp_injection: false,
-            resume: false,
+            mcp_injection: true,
+            resume: true,
         }
     );
-    assert_eq!(report.negotiated, CodexDriver.declared());
+    assert!(!CodexDriver.declared().resume && !CodexDriver.declared().mcp_injection);
     let declared_support = CodexDriver.support();
     assert_eq!(declared_support.streaming, CapabilitySupport::Supported);
     assert_eq!(declared_support.cancel, CapabilitySupport::Supported);
@@ -929,7 +929,9 @@ async fn probe_and_session_capabilities_are_honest() {
     );
     assert_eq!(declared_support.mcp_injection, CapabilitySupport::Supported);
     assert_eq!(declared_support.resume, CapabilitySupport::Supported);
-    // The initialize handshake proves only streaming/cancel/permission_policy.
+    // The initialize handshake confirms the app-server stack, which defines
+    // thread/resume and per-thread MCP config.
+    assert_eq!(report.support, declared_support);
     assert_eq!(report.support.streaming, CapabilitySupport::Supported);
     assert_eq!(report.support.cancel, CapabilitySupport::Supported);
     assert_eq!(
@@ -944,10 +946,10 @@ async fn probe_and_session_capabilities_are_honest() {
         report.support.destination_attestation,
         CapabilitySupport::ProtocolUnsupported
     );
-    assert_eq!(report.support.mcp_injection, CapabilitySupport::Unobserved);
-    assert_eq!(report.support.resume, CapabilitySupport::Unobserved);
+    assert_eq!(report.support.mcp_injection, CapabilitySupport::Supported);
+    assert_eq!(report.support.resume, CapabilitySupport::Supported);
     assert_eq!(report.negotiated, report.support.to_capabilities());
-    assert!(!report.negotiated.resume && !report.negotiated.mcp_injection);
+    assert!(report.negotiated.resume && report.negotiated.mcp_injection);
     assert!(matches!(
         CodexDriver.transport(),
         Transport::NativeSdk { .. }

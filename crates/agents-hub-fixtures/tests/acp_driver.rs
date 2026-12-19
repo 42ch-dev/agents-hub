@@ -1523,6 +1523,60 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
 }
 
 #[tokio::test]
+async fn direct_open_validates_resume_and_mcp_before_spawn() {
+    let harness = Harness::new("caps").await;
+    let cases = [
+        (
+            "resume space",
+            SessionOptions::new(&harness.cwd).with_resume(Some("bad token".to_owned())),
+        ),
+        (
+            "mcp name",
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
+                name: "Bad".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://fixture.invalid/mcp".to_owned(),
+                },
+            }]),
+        ),
+        (
+            "credential env key",
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
+                name: "bad-env-key".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "fixture-mcp".to_owned(),
+                    args: Vec::new(),
+                    env_keys: vec!["AWS_ACCESS_KEY_ID".to_owned()],
+                },
+            }]),
+        ),
+        (
+            "mcp url userinfo",
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
+                name: "remote".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://user:secret@fixture.invalid/mcp".to_owned(),
+                },
+            }]),
+        ),
+    ];
+    for (label, options) in cases {
+        let error = harness
+            .driver
+            .open_session(&harness.runtime, &harness.registry, options)
+            .await
+            .map(|_| ())
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}");
+        assert!(!error.message.contains("bad token"), "{label}");
+        assert!(!error.message.contains("AWS_ACCESS_KEY_ID"), "{label}");
+        assert!(!error.message.contains("secret@"), "{label}");
+        assert!(harness.read_requests().is_empty(), "{label} spawned");
+        assert!(!harness.pid_file.exists(), "{label} spawned");
+    }
+}
+
+#[tokio::test]
 async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     let _guard = fixture_lock();
     let root = tempfile::tempdir().expect("temp root");

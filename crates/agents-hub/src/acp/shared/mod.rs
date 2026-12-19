@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::acp::agentic::permission_response;
-use crate::acp_agent::ClientInfo;
+use crate::acp_agent::{ClientInfo, validate_mcp_servers, validate_resume};
 use crate::supervise::env::{acp_spawn_env_key_allowed, credential_shaped_env_key, non_secret_env};
 
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
@@ -682,6 +682,10 @@ impl AcpDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
+        if let Some(token) = options.resume.as_deref() {
+            validate_resume(token)?;
+        }
+        validate_mcp_servers(&options.mcp_servers)?;
         let deadlines = Deadlines::new();
         let (mut tree, stdio, runtime_handle, client_info) =
             spawn_acp(&self.supervisor, runtime, registry, &options.cwd).await?;

@@ -12,8 +12,9 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimProof, ReclaimReason, Supervisor, TreeExit};
 use agents_hub::{
-    Capabilities, Driver, DriverId, FrameSink, PermissionMode, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink, McpServer,
+    McpTransport, PermissionMode, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{DshApi, DshDriver, DshModelConfig, DshTimeouts};
 use serde_json::{Value, json};
@@ -516,10 +517,31 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         resume: false,
     };
     assert_eq!(driver.declared(), expected);
+    let support = CapabilitySupportSet {
+        streaming: CapabilitySupport::Supported,
+        cancel: CapabilitySupport::Supported,
+        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+        destination_attestation: CapabilitySupport::ProtocolUnsupported,
+        permission_policy: CapabilitySupport::NotImplemented,
+        mcp_injection: CapabilitySupport::ProtocolUnsupported,
+        resume: CapabilitySupport::Supported,
+    };
+    assert_eq!(driver.support(), support);
     let before = temp_attempt_dirs();
     let report = driver.probe(&runtime, &registry).await.expect("probe");
-    assert_eq!(report.negotiated, expected);
-    assert_eq!(report.support, driver.support());
+    assert_eq!(
+        report.negotiated,
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: false,
+            mcp_injection: false,
+            resume: true,
+        }
+    );
+    assert_eq!(report.support, support);
     assert_eq!(report.negotiated, report.support.to_capabilities());
     assert_eq!(
         temp_attempt_dirs(),
@@ -1368,6 +1390,174 @@ async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
     assert!(!format!("{error}").contains("sentinel-secret-token"));
     assert!(prompt_lines(&dir).is_empty());
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn resume_sends_session_resume_and_uses_resumed_id() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    let session = DshDriver::default()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_resume(Some("prior-session-token".to_owned())),
+        )
+        .await
+        .expect("open resumed DSH session");
+    wait_for_file(&dir.join("fixture-resume.json")).await;
+    let params: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-resume.json")).expect("resume params"),
+    )
+    .expect("resume json");
+    assert_eq!(params, json!({"sessionId": "prior-session-token"}));
+    let methods = fs::read_to_string(dir.join("fixture-methods.log")).expect("methods");
+    let methods: Vec<&str> = methods.lines().collect();
+    assert_eq!(methods, vec!["initialize", "session/resume"]);
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello after resume".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("resumed turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert!(
+        recorder
+            .frames()
+            .iter()
+            .any(|frame| matches!(frame, TurnFrame::Text { delta } if delta.contains("hello "))),
+        "resumed turn frames: {:?}",
+        recorder.frames()
+    );
+    let prompts = fs::read_to_string(dir.join("fixture-prompts.log")).expect("prompts");
+    let prompt: Value =
+        serde_json::from_str(prompts.lines().next().expect("prompt line")).expect("prompt json");
+    assert_eq!(prompt["params"]["sessionId"], "prior-session-token");
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+}
+
+#[tokio::test]
+async fn resume_rejection_is_redacted_and_reclaimed() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("reject-resume");
+    let error = DshDriver::default()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_resume(Some("resume-secret-token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("rejected resume must refuse");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(!error.message.contains("sentinel-secret-token"));
+    assert!(!error.message.contains("resume-secret-token"));
+    let prompts = dir.join("fixture-prompts.log");
+    assert!(
+        !prompts.exists(),
+        "resumed prompt sent before resume success"
+    );
+}
+
+#[tokio::test]
+async fn direct_open_validates_and_refuses_mcp_before_spawn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let driver = DshDriver::default();
+    let invalid_cases = [
+        (
+            "resume space",
+            SessionOptions::new(PathBuf::new()).with_resume(Some("bad token".to_owned())),
+        ),
+        (
+            "mcp name",
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
+                name: "Bad".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://example.test/mcp".to_owned(),
+                },
+            }]),
+        ),
+        (
+            "mcp env key",
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
+                name: "probe".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "python3".to_owned(),
+                    args: Vec::new(),
+                    env_keys: vec!["OPENAI_API_KEY".to_owned()],
+                },
+            }]),
+        ),
+    ];
+    for (label, options) in invalid_cases {
+        let dir = fixture.run_dir("positive");
+        let error = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions {
+                    cwd: dir.clone(),
+                    ..options
+                },
+            )
+            .await
+            .map(|_| ())
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}");
+        assert!(!error.message.contains("bad token"), "{label}");
+        assert!(!error.message.contains("OPENAI_API_KEY"), "{label}");
+        assert!(!dir.join("fixture-args.json").exists(), "{label} spawned");
+    }
+    for (label, server) in [
+        (
+            "stdio",
+            McpServer {
+                name: "probe".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "python3".to_owned(),
+                    args: Vec::new(),
+                    env_keys: Vec::new(),
+                },
+            },
+        ),
+        (
+            "http",
+            McpServer {
+                name: "remote".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://example.test/mcp".to_owned(),
+                },
+            },
+        ),
+    ] {
+        let dir = fixture.run_dir("positive");
+        let error = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.clone()).with_mcp_servers(vec![server]),
+            )
+            .await
+            .map(|_| ())
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::Unsupported, "{label}: {error}");
+        assert!(!error.message.contains("example.test"), "{label}");
+        assert!(!dir.join("fixture-args.json").exists(), "{label} spawned");
+        assert!(!dir.join("fixture-pids").exists(), "{label} spawned");
+    }
 }
 
 #[tokio::test]

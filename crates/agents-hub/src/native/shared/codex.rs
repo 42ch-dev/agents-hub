@@ -244,6 +244,8 @@ impl Driver for CodexDriver {
                     streaming: true,
                     cancel: true,
                     permission_policy: true,
+                    mcp_injection: true,
+                    resume: true,
                     ..Capabilities::default()
                 });
                 Ok(ProbeReport {

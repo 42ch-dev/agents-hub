@@ -11,15 +11,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::acp_agent::{validate_mcp_servers, validate_resume};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, Supervisor, TreeExit, TreeGuard, apply_non_secret_env,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage, VerifiedRuntime,
+    FrameSink, McpServer, McpTransport, ProbeReport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, StopReason, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use claude_codes::client_async::ResponseStream;
@@ -62,9 +63,53 @@ fn support_levels() -> CapabilitySupportSet {
         zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
         destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::NotImplemented,
-        mcp_injection: CapabilitySupport::NotImplemented,
-        resume: CapabilitySupport::NotImplemented,
+        mcp_injection: CapabilitySupport::Supported,
+        resume: CapabilitySupport::Supported,
     }
+}
+
+fn claude_mcp_config(servers: &[McpServer]) -> Result<Option<String>, Refused> {
+    if servers.is_empty() {
+        return Ok(None);
+    }
+    let mut entries = serde_json::Map::new();
+    for server in servers {
+        let config = match &server.transport {
+            McpTransport::Stdio {
+                command,
+                args,
+                env_keys,
+            } => {
+                let env: std::collections::HashMap<String, String> = env_keys
+                    .iter()
+                    .filter_map(|key| std::env::var(key).ok().map(|value| (key.clone(), value)))
+                    .collect();
+                claude_codes::io::McpServerConfig::Stdio(claude_codes::io::McpStdioServerConfig {
+                    command: command.clone(),
+                    args: Some(args.clone()),
+                    env: (!env.is_empty()).then_some(env),
+                })
+            }
+            McpTransport::Http { url } => {
+                claude_codes::io::McpServerConfig::Http(claude_codes::io::McpHttpServerConfig {
+                    url: url.clone(),
+                    headers: None,
+                })
+            }
+            McpTransport::Sse { url } => {
+                claude_codes::io::McpServerConfig::Sse(claude_codes::io::McpSseServerConfig {
+                    url: url.clone(),
+                    headers: None,
+                })
+            }
+        };
+        let value =
+            serde_json::to_value(config).map_err(|_| Refused::from(Refusal::InvalidInput))?;
+        entries.insert(server.name.clone(), value);
+    }
+    serde_json::to_string(&serde_json::json!({ "mcpServers": entries }))
+        .map(Some)
+        .map_err(|_| Refused::from(Refusal::InvalidInput))
 }
 
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
@@ -86,10 +131,23 @@ struct Connected {
     tree: TreeGuard,
 }
 
-async fn spawn_connected(verified: &VerifiedRuntime, cwd: &Path) -> Result<Connected, Refused> {
+async fn spawn_connected(
+    verified: &VerifiedRuntime,
+    cwd: &Path,
+    resume: Option<&str>,
+    mcp_config: Option<String>,
+) -> Result<Connected, Refused> {
     let builder = ClaudeCliBuilder::new()
         .command(verified.canonical.clone())
         .working_directory(cwd);
+    let builder = match resume {
+        Some(token) => builder.resume(Some(token)),
+        None => builder,
+    };
+    let builder = match mcp_config {
+        Some(config) => builder.mcp_config(vec![config]),
+        None => builder,
+    };
     let mut command = builder.build_command().map_err(sdk_error)?;
     // Keep the child isolated from the caller's credentials while retaining
     // only the non-secret allowlist; stderr is discarded because the SDK
@@ -153,7 +211,7 @@ impl Driver for ClaudeDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
-        let mut connected = spawn_connected(&verified, &std::env::temp_dir()).await?;
+        let mut connected = spawn_connected(&verified, &std::env::temp_dir(), None, None).await?;
         let evidence = tokio::time::timeout(
             Duration::from_secs(2),
             probe_protocol_evidence(&mut connected.client),
@@ -166,6 +224,8 @@ impl Driver for ClaudeDriver {
             Ok(Ok(())) => support_levels().narrowed(&Capabilities {
                 streaming: true,
                 cancel: true,
+                mcp_injection: true,
+                resume: true,
                 ..Capabilities::default()
             }),
             Ok(Err(error)) => return Err(error),
@@ -190,12 +250,18 @@ impl Driver for ClaudeDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
+        if let Some(token) = options.resume.as_deref() {
+            validate_resume(token)?;
+        }
+        validate_mcp_servers(&options.mcp_servers)?;
+        let mcp_config = claude_mcp_config(&options.mcp_servers)?;
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| Refused::from(Refusal::InvalidInput))?;
         if !cwd.is_dir() {
             return Err(Refusal::InvalidInput.into());
         }
-        let connected = spawn_connected(&verified, &cwd).await?;
+        let connected =
+            spawn_connected(&verified, &cwd, options.resume.as_deref(), mcp_config).await?;
         Ok(Box::new(ClaudeSession {
             client: AsyncMutex::new(connected.client),
             tree: AsyncMutex::new(Some(connected.tree)),

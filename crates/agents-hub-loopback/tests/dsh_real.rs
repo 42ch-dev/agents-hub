@@ -19,10 +19,10 @@ use agents_hub::{
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::time::{Instant, timeout};
 
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
@@ -214,16 +214,93 @@ async fn confirms_missing_provider_adapter(runtime: &DshRuntime, attempt_dir: &P
         && response["error"]["message"] == "no adapter registered for provider \"loopback\""
 }
 
-fn attempt_directory(dir: &Path) -> PathBuf {
-    fs::read_dir(dir)
-        .expect("run directory")
+struct SdkProcess {
+    child: Child,
+    stdin: ChildStdin,
+    lines: tokio::io::Lines<BufReader<ChildStdout>>,
+}
+
+async fn spawn_sdk_profile(
+    program: &Path,
+    env: &[(String, OsString)],
+    cwd: &Path,
+) -> io::Result<SdkProcess> {
+    let mut child = Command::new(program)
+        .args(["--profile", "sdk"])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().map(|(key, value)| (key.as_str(), value)))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdin = child.stdin.take().expect("sdk stdin");
+    let stdout = child.stdout.take().expect("sdk stdout");
+    Ok(SdkProcess {
+        child,
+        stdin,
+        lines: BufReader::new(stdout).lines(),
+    })
+}
+
+async fn write_frame(stdin: &mut ChildStdin, value: &Value) {
+    stdin
+        .write_all(format!("{value}\n").as_bytes())
+        .await
+        .expect("write frame");
+    stdin.flush().await.expect("flush frame");
+}
+
+async fn read_frame(process: &mut SdkProcess) -> Value {
+    let line = timeout(Duration::from_secs(15), process.lines.next_line())
+        .await
+        .expect("DSH frame budget")
+        .expect("DSH stdout read")
+        .expect("DSH stdout closed");
+    serde_json::from_str(&line).expect("DSH JSON-RPC frame")
+}
+
+async fn await_response_id(process: &mut SdkProcess, id: u64) -> Value {
+    loop {
+        let frame = read_frame(process).await;
+        if frame.get("id").and_then(Value::as_u64) == Some(id) {
+            return frame;
+        }
+    }
+}
+
+async fn finish_sdk_process(process: SdkProcess) {
+    let SdkProcess {
+        mut child,
+        stdin,
+        lines: _,
+    } = process;
+    drop(stdin);
+    let status = timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("DSH exit budget")
+        .expect("DSH wait");
+    assert!(status.success(), "DSH exited unsuccessfully: {status}");
+}
+
+fn attempt_directory(_dir: &Path) -> PathBuf {
+    let prefix = format!("dsh-attempt-{}-", std::process::id());
+    let attempts: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
+        .expect("temp directory")
         .map(|entry| entry.expect("attempt entry").path())
-        .find(|path| {
+        .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".dsh-attempt-"))
+                .is_some_and(|name| name.starts_with(&prefix))
         })
-        .expect("private attempt directory")
+        .collect();
+    assert_eq!(
+        attempts.len(),
+        1,
+        "expected one private attempt directory, got {attempts:?}"
+    );
+    attempts.into_iter().next().expect("attempt directory")
 }
 
 fn assert_clean_proof(proof: &agents_hub::supervise::ReclaimProof) {
@@ -266,18 +343,8 @@ async fn runtime_open(
     Ok((session, dir, home))
 }
 
-async fn private_home_assertions(dir: &Path) {
-    let attempts: Vec<_> = fs::read_dir(dir)
-        .expect("run directory")
-        .map(|entry| entry.expect("attempt entry").path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".dsh-attempt-"))
-        })
-        .collect();
-    assert_eq!(attempts.len(), 1);
-    let profile = attempts[0].join("profiles/sdk/cordis.patch.yml");
+async fn private_home_assertions(attempt: &Path) {
+    let profile = attempt.join("profiles/sdk/cordis.patch.yml");
     let value: Value =
         serde_json::from_str(&fs::read_to_string(&profile).expect("profile")).expect("profile");
     assert_eq!(
@@ -296,6 +363,99 @@ async fn private_home_assertions(dir: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_dsh_session_resume_uses_persisted_home() {
+    const RESUME_SESSION_ID: &str = "11111111-2222-3333-4444-555555555555";
+    let Some(runtime) = DshRuntime::discover().await else {
+        eprintln!(
+            "SKIPPED_NO_RUNTIME: dsh is absent or its version could not be observed; DSH session/resume seam was not exercised"
+        );
+        return;
+    };
+    let home = PrivateHome::new("dsh-resume").expect("private resume home");
+    let shared = home.0.path().join("resume-shared");
+    let env = private_home_env(&home, "resume-shared");
+    let work = shared.join("work");
+    fs::create_dir_all(&work).expect("resume work dir");
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "cwd": work.to_string_lossy(),
+            "provider": "deepseek-official",
+            "model": "deepseek-v4-flash"
+        }
+    });
+
+    // Create a persisted session without any model call or credential:
+    // session/working-directory/set lazily creates the session and its log.
+    let mut first = spawn_sdk_profile(&runtime.program, &env, &work)
+        .await
+        .expect("spawn first DSH SDK process");
+    write_frame(&mut first.stdin, &initialize).await;
+    let init = await_response_id(&mut first, 1).await;
+    assert!(init.get("error").is_none(), "DSH initialize failed: {init}");
+    assert_eq!(
+        init["result"]["serverInfo"]["name"],
+        "deepseek-harness-sdk-runtime"
+    );
+    write_frame(
+        &mut first.stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/working-directory/set",
+            "params": {"sessionId": RESUME_SESSION_ID, "path": work.to_string_lossy()}
+        }),
+    )
+    .await;
+    let created = await_response_id(&mut first, 2).await;
+    assert!(
+        created.get("error").is_none(),
+        "DSH session creation failed: {created}"
+    );
+    assert!(
+        created["result"]["cwd"].is_string(),
+        "DSH working directory result missing: {created}"
+    );
+    finish_sdk_process(first).await;
+
+    let mut second = spawn_sdk_profile(&runtime.program, &env, &work)
+        .await
+        .expect("spawn second DSH SDK process");
+    write_frame(&mut second.stdin, &initialize).await;
+    let init = await_response_id(&mut second, 1).await;
+    assert!(
+        init.get("error").is_none(),
+        "second initialize failed: {init}"
+    );
+    write_frame(
+        &mut second.stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/resume",
+            "params": {"sessionId": RESUME_SESSION_ID}
+        }),
+    )
+    .await;
+    let resumed = await_response_id(&mut second, 2).await;
+    assert!(
+        resumed.get("error").is_none(),
+        "DSH session/resume rejected persisted session: {resumed}"
+    );
+    assert!(
+        resumed["result"].is_object(),
+        "DSH session/resume result is not an object: {resumed}"
+    );
+    finish_sdk_process(second).await;
+    println!(
+        "REAL_DSH_RESUME version={} resume=pass storage=private-home zero_credentials=yes model_call=none",
+        runtime.version
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_dsh_loopback_turn_cancel_and_reclaim() {
     let Some(runtime) = DshRuntime::discover().await else {
         eprintln!(
@@ -308,6 +468,8 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
     let (session, dir, home) = runtime_open(&runtime, &server, "turn")
         .await
         .expect("private turn home");
+    let attempt = attempt_directory(&dir);
+    private_home_assertions(&attempt).await;
     let recorder = Recorder::default();
     let outcome = match timeout(
         REQUEST_BUDGET,
@@ -322,10 +484,10 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
     {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => {
+            let probe = tempfile::tempdir().expect("private probe home");
             if server.requests().get().len() == before
-                && confirms_missing_provider_adapter(&runtime, &attempt_directory(&dir)).await
+                && confirms_missing_provider_adapter(&runtime, probe.path()).await
             {
-                private_home_assertions(&dir).await;
                 let proof = session
                     .close()
                     .await
@@ -360,7 +522,6 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
             .iter()
             .any(|request| request.path == "/v1/chat/completions")
     );
-    private_home_assertions(&dir).await;
     let proof = session.close().await.expect("clean close");
     assert_clean_proof(&proof);
     server.shutdown().await;

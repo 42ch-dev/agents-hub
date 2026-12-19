@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::acp_agent::{validate_mcp_servers, validate_resume};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, Supervisor, TreeExit, apply_non_secret_env,
@@ -25,7 +26,7 @@ use async_trait::async_trait;
 use deepseek_harness_sdk::{
     ClientTimeouts, ContentBlock, Error as DshError, IncomingFrame, InitializeParams,
     InitializeResult, JsonRpcId, JsonRpcLineTransport, JsonRpcResponse, SessionPromptParams,
-    SessionPromptResult,
+    SessionPromptResult, SessionResumeParams,
 };
 use serde_json::{Value, json};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -419,7 +420,7 @@ fn support_levels() -> CapabilitySupportSet {
         destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::NotImplemented,
         mcp_injection: CapabilitySupport::ProtocolUnsupported,
-        resume: CapabilitySupport::NotImplemented,
+        resume: CapabilitySupport::Supported,
     }
 }
 
@@ -444,10 +445,16 @@ struct Client {
     timeouts: ClientTimeouts,
     next_id: u64,
     notifications: std::collections::VecDeque<deepseek_harness_sdk::Notification>,
+    session_id: String,
 }
 
 impl Client {
-    fn new(stdout: ChildStdout, stdin: ChildStdin, timeouts: ClientTimeouts) -> Self {
+    fn new(
+        stdout: ChildStdout,
+        stdin: ChildStdin,
+        timeouts: ClientTimeouts,
+        session_id: impl Into<String>,
+    ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let reader = tokio::spawn(async move {
             let mut transport = JsonRpcLineTransport::new(stdout, tokio::io::sink());
@@ -476,6 +483,7 @@ impl Client {
             timeouts,
             next_id: 0,
             notifications: std::collections::VecDeque::new(),
+            session_id: session_id.into(),
         }
     }
 
@@ -614,6 +622,23 @@ impl Client {
         .await
     }
 
+    async fn resume_session(&mut self, session_id: &str) -> Result<(), Refused> {
+        let params = SessionResumeParams {
+            session_id: session_id.to_owned(),
+        };
+        let value = self
+            .request(
+                "session/resume",
+                serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?,
+                false,
+            )
+            .await?;
+        if !value.is_object() {
+            return Err(protocol_error("session resume result shape is invalid"));
+        }
+        Ok(())
+    }
+
     async fn initialize(
         &mut self,
         cwd: &Path,
@@ -742,6 +767,7 @@ async fn spawn_connected(
     verified: &VerifiedRuntime,
     cwd: &Path,
     attempt_id: &str,
+    session_id: impl Into<String>,
     timeouts: ClientTimeouts,
     model_config: &ModelConfig,
 ) -> Result<Connected, Refused> {
@@ -777,7 +803,7 @@ async fn spawn_connected(
         })?;
     let (tree, pipes) = spawned.into_parts();
     Ok(Connected {
-        client: Client::new(pipes.stdout, pipes.stdin, timeouts),
+        client: Client::new(pipes.stdout, pipes.stdin, timeouts, session_id),
         tree,
         attempt_dir,
     })
@@ -874,6 +900,7 @@ impl Driver for DshDriver {
             &verified,
             &cwd,
             attempt_id.as_str(),
+            SESSION_ID,
             client_timeouts(self.timeouts),
             &self.model_config,
         )
@@ -893,6 +920,7 @@ impl Driver for DshDriver {
         let support = support_levels().narrowed(&Capabilities {
             streaming: true,
             cancel: true,
+            resume: true,
             ..Capabilities::default()
         });
         Ok(ProbeReport {
@@ -937,6 +965,16 @@ impl DshDriver {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
+        if let Some(token) = options.resume.as_deref() {
+            validate_resume(token)?;
+        }
+        validate_mcp_servers(&options.mcp_servers)?;
+        if !options.mcp_servers.is_empty() {
+            return Err(refused(
+                Refusal::Unsupported,
+                "DSH protocol has no MCP injection surface",
+            ));
+        }
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
         if !cwd.is_dir() {
@@ -946,27 +984,49 @@ impl DshDriver {
             ));
         }
         let handle = SessionHandle::mint();
+        let session_id = options.resume.as_deref().unwrap_or(SESSION_ID);
         let connected = spawn_connected(
             &verified,
             &cwd,
             handle.as_str(),
+            session_id,
             client_timeouts(self.timeouts),
             &self.model_config,
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
         let Connected {
-            client,
+            mut client,
             tree,
             attempt_dir,
         } = connected;
+        let mut resumed = false;
+        if let Some(token) = options.resume.as_deref() {
+            let result = match client.initialize(&cwd, &self.model_config).await {
+                Ok(_) => client.resume_session(token).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                drop(client);
+                let proof = reclaim_tree(tree, reclaim_reason(&error)).await;
+                drop(attempt_dir);
+                return Err(match ensure_reclaimed(&proof) {
+                    Ok(()) => error,
+                    Err(reclaim) => Refused {
+                        source: Some(Box::new(error)),
+                        ..reclaim
+                    },
+                });
+            }
+            resumed = true;
+        }
         Ok(DshSession {
             client: AsyncMutex::new(client),
             model_config: self.model_config.clone(),
             tree: AsyncMutex::new(Some(tree)),
             attempt_dir: std::sync::Mutex::new(Some(attempt_dir)),
             cwd,
-            initialized: AtomicBool::new(false),
+            initialized: AtomicBool::new(resumed),
             handle,
             capabilities: declared_capabilities(),
             closed: AtomicBool::new(false),
@@ -1108,8 +1168,9 @@ async fn run_turn_events(
     prompt: &str,
     sink: &dyn FrameSink,
 ) -> Result<TurnOutcome, Refused> {
+    let session_id = client.session_id.clone();
     let params = SessionPromptParams {
-        session_id: SESSION_ID.to_owned(),
+        session_id: session_id.clone(),
         content_blocks: vec![ContentBlock::Text {
             text: prompt.to_owned(),
         }],
@@ -1141,7 +1202,7 @@ async fn run_turn_events(
                     .session_event()
                     .ok_or_else(|| protocol_error("invalid session event method"))?
                     .map_err(|_| protocol_error("session event shape is invalid"))?;
-                if event.session_id != SESSION_ID {
+                if event.session_id != session_id {
                     continue;
                 }
                 // Session-wide status carries no prompt ownership; only an event
@@ -1156,7 +1217,7 @@ async fn run_turn_events(
                     .session_status()
                     .ok_or_else(|| protocol_error("invalid session status method"))?
                     .map_err(|_| protocol_error("session status shape is invalid"))?;
-                if status.session_id == SESSION_ID
+                if status.session_id == session_id
                     && status.status == "idle"
                     && current_turn_evidence
                 {
@@ -1556,6 +1617,7 @@ mod tests {
             client_child.stdout.take().expect("client stdout"),
             client_child.stdin.take().expect("client stdin"),
             client_timeouts(Timeouts::default()),
+            SESSION_ID,
         );
         let failed = ReclaimProof {
             tree_exit: TreeExit::Unverified,

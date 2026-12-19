@@ -391,21 +391,21 @@ mod tests {
             mcp_injection: false,
             resume: false,
         };
+        let claude_declared = Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: false,
+            mcp_injection: false,
+            resume: false,
+        };
+        let dsh_declared = claude_declared;
         let cases: [(&str, CapabilitySupportSet, Capabilities, &dyn Driver); 6] = [
             ("acp", row(s, s, p, p, s, s, s), acp_declared, &acp),
-            (
-                "claude",
-                row(s, s, p, p, n, n, n),
-                row(s, s, p, p, n, n, n).to_capabilities(),
-                &claude,
-            ),
+            ("claude", row(s, s, p, p, n, s, s), claude_declared, &claude),
             ("codex", row(s, s, p, p, s, s, s), codex_declared, &codex),
-            (
-                "dsh",
-                row(s, s, p, p, n, p, n),
-                row(s, s, p, p, n, p, n).to_capabilities(),
-                &dsh,
-            ),
+            ("dsh", row(s, s, p, p, n, p, s), dsh_declared, &dsh),
             (
                 "omp-rpc",
                 row(s, s, s, s, n, n, n),
