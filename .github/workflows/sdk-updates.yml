@@ -133,13 +133,13 @@ jobs:
         run: |
           set -euo pipefail
           BRANCH="deps/sdk-${CRATE}-${LATEST}"
-          OWNER_PREFIX="${GITHUB_REPOSITORY_OWNER}:deps/sdk-${CRATE}-"
           EXACT_LABEL="${GITHUB_REPOSITORY_OWNER}:${BRANCH}"
 
           OPEN_PRS="$(gh api --paginate --method GET "/repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&per_page=100" | jq -s 'add // []')"
           EXISTING_NUMBER="$(printf '%s' "$OPEN_PRS" | jq -r --arg exact "$EXACT_LABEL" '[.[] | select(.head.label == $exact)][0].number // empty')"
           EXISTING_DRAFT="$(printf '%s' "$OPEN_PRS" | jq -r --arg exact "$EXACT_LABEL" '[.[] | select(.head.label == $exact)][0].draft // false')"
-          SUPERSEDED="$(printf '%s' "$OPEN_PRS" | jq -r --arg prefix "$OWNER_PREFIX" --arg exact "$EXACT_LABEL" '[.[] | select((.head.label | startswith($prefix)) and .head.label != $exact and (([.labels[].name] | index("sdk-update")) != null)) | .number] | join(",")')"
+          SUPERSEDED_RE="^${GITHUB_REPOSITORY_OWNER}:deps/sdk-${CRATE}-[0-9]+\\.[0-9]+\\.[0-9]+$"
+          SUPERSEDED="$(printf '%s' "$OPEN_PRS" | jq -r --arg re "$SUPERSEDED_RE" --arg exact "$EXACT_LABEL" '[.[] | select(.head.label != $exact and (.head.label | test($re)) and (([.labels[].name] | index("sdk-update")) != null)) | .number] | join(",")')"
 
           {
             echo "number=${EXISTING_NUMBER}"
@@ -380,10 +380,19 @@ jobs:
             local name="$1"
             local description="$2"
             local color="$3"
+            local err
             if gh api --method GET "/repos/${GITHUB_REPOSITORY}/labels/${name}" >/dev/null 2>&1; then
               return 0
             fi
-            gh label create "$name" --description "$description" --color "$color"
+            if err="$(gh label create "$name" --description "$description" --color "$color" 2>&1)"; then
+              return 0
+            fi
+            # Another parallel matrix job may have created the label between GET and POST (HTTP 422).
+            if gh api --method GET "/repos/${GITHUB_REPOSITORY}/labels/${name}" >/dev/null 2>&1; then
+              return 0
+            fi
+            echo "::error::Failed to ensure label '${name}': ${err}" >&2
+            return 1
           }
 
           ensure_label dependencies "Pull requests that update a dependency file" 0366D6
