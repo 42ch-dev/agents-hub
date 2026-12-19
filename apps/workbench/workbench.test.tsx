@@ -2107,6 +2107,11 @@ test("support DTO maps reason categories and derived tasks take the strongest bl
     supported: 0,
     total: 7,
   });
+  expect(capabilitySummary(READY_CAPABILITIES, OMP_SUPPORT, "omp", "not-implemented")).toEqual({
+    ready: false,
+    supported: 0,
+    total: 7,
+  });
   expect(
     capabilitySummary(READY_CAPABILITIES, { ...READY_SUPPORT, streaming: "unobserved" }),
   ).toEqual({ ready: false, supported: 4, total: 7 });
@@ -2240,6 +2245,37 @@ test("inspection selections render Not installed and failure categories with cau
   );
   expect(app.accessibility("id:cap-reason-pureReasoning")?.name).toBe("Failed on this machine");
   expect(app.viewStyle("id:cap-reason-pureReasoning")?.backgroundColor).toBe("#fdececff");
+});
+
+test("driver_not_registered inspection stays neutral, not-ready and without failure red", async () => {
+  const app = await launchHarness("driver-not-registered");
+  await app.waitFor("id:bucket-runtimes", { timeout: 30_000 });
+  await app.press("id:bucket-notInstalled-toggle");
+  await app.waitFor("id:bucket-row-notInstalled-devin");
+  await app.press("id:bucket-row-notInstalled-devin");
+  await app.waitFor("id:cap-reason-streaming");
+  const taskKeys = [
+    "pureReasoning",
+    "agentic",
+    "streaming",
+    "cancel",
+    "zeroToolSeal",
+    "destinationAttestation",
+    "permissionPolicy",
+    "mcpInjection",
+    "resume",
+  ];
+  const texts = app.texts();
+  expect(texts).not.toContain("Failed on this machine");
+  expect(app.shows("id:inspector-task-cause")).toBe(false);
+  for (const key of taskKeys) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Not implemented yet (planned)");
+    expect(app.viewStyle(`id:cap-reason-${key}`)?.backgroundColor).toBe("#f2f2f7ff");
+  }
+  expect(texts).toContain("No headless driver is registered for this runtime in this build.");
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Not ready to chat · 0 of 7 capabilities",
+  );
 });
 
 test("untrusted and probe_failed inspection states stay handle-less and disable session controls", async () => {

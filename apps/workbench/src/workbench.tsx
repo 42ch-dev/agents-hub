@@ -1170,7 +1170,11 @@ export function capabilitySummary(
   void capabilities;
   void entry;
   const total = CORE_SUPPORT_KEYS.length;
-  if (overrideCategory === "failed" || overrideCategory === "not-installed") {
+  if (
+    overrideCategory === "failed" ||
+    overrideCategory === "not-installed" ||
+    overrideCategory === "not-implemented"
+  ) {
     return { ready: false, supported: 0, total };
   }
   if (!support) return { ready: false, supported: 0, total };
@@ -2550,7 +2554,8 @@ export function App(props: { openHub?: () => Promise<AgentsHub> } = {}) {
     if (!adaptation) return null;
     if (adaptation.status === "probe_failed") return "failed";
     if (adaptation.status === "unadapted") {
-      return adaptation.reason === "not_installed" ? "not-installed" : "failed";
+      if (adaptation.reason === "not_installed") return "not-installed";
+      if (adaptation.reason === "driver_not_registered") return "not-implemented";
     }
     return null;
   }

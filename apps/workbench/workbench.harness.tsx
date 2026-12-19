@@ -362,6 +362,17 @@ function createScenarioHub(): AgentsHub {
       return fakeHub(DISCOVERY_DEDUPED);
     case "inspection-matrix":
       return fakeHub(INSPECTION_DISCOVERY);
+    case "driver-not-registered":
+      return fakeHub({
+        runtimes: [],
+        notInstalled: ["devin"],
+        probeFailed: [],
+        untrusted: [],
+        adaptations: [
+          { entry: "devin", status: "unadapted", reason: "driver_not_registered", support: READY_SUPPORT },
+        ],
+        spellings: [{ spelling: "devin", entry: "devin" }],
+      });
     case "attention-retry": {
       let calls = 0;
       return fakeHub(ATTENTION_RETRY_INITIAL, {
