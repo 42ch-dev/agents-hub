@@ -66,9 +66,9 @@ The manifest file is `crates/agents-hub/harnesses.json`.
 
 | Feature | Transport | streaming | cancel | zero_tool_seal | destination_attestation | permission_policy | mcp_injection | resume | agentic | pure_reasoning | one_shot | listModels | model_selection |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `acp` | `acp` | yes | yes | no | no | yes | no | no | yes | no | no | yes | no |
-| `claude` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
-| `codex` | `native_sdk` | yes | yes | no | no | yes | no | no | yes | no | yes | yes | yes |
+| `acp` | `acp` | yes | yes | no | no | yes | yes | yes | yes | no | no | yes | no |
+| `claude` | `native_sdk` | yes | yes | no | no | no | yes | yes | yes | no | no | no | no |
+| `codex` | `native_sdk` | yes | yes | no | no | yes | yes | yes | yes | no | yes | yes | yes |
 | `dsh` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | yes (loopback profile only) | no |
 | `omp-rpc` | `rpc` | yes | yes | yes | yes | no | no | no | no | yes | no | yes | no |
 | `pi-rpc` | `rpc` | yes | yes | no | no | no | no | no | yes | no | no | no | no |
@@ -83,16 +83,16 @@ These are the same seven capabilities expressed as `Driver::support()` levels
 | `acp` | supported | supported | protocol_unsupported | protocol_unsupported | supported | supported | supported |
 | `claude` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | supported | supported |
 | `codex` | supported | supported | protocol_unsupported | protocol_unsupported | supported | supported | supported |
-| `dsh` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | protocol_unsupported | supported |
+| `dsh` | supported | supported | protocol_unsupported | protocol_unsupported | not_implemented | protocol_unsupported | not_implemented |
 | `omp-rpc` | supported | supported | supported | supported | not_implemented | not_implemented | not_implemented |
 | `pi-rpc` | supported | supported | protocol_unsupported | protocol_unsupported | protocol_unsupported | protocol_unsupported | protocol_unsupported |
 
 Column meaning and derivation:
 
 - The seven capability columns (`streaming` through `resume`) in the main matrix
-  are each driver's `Driver::declared()` boolean — the conservative projection of
-  `Driver::support()`: a bool is `yes` only when the level is `supported`, and the
-  declared bools are unchanged. The support-level table above carries the levels.
+  are each driver's `Driver::declared()` boolean, equal to
+  `Driver::support().to_capabilities()`: a bool is `yes` only when the level is
+  `supported`. The support-level table above carries the levels.
 - Level meanings: `supported` — the driver implements the behavior over its
   runtime protocol today. `not_implemented` — the runtime protocol offers a
   surface, but this driver does not implement it yet (planned).
@@ -158,11 +158,15 @@ Column meaning and derivation:
   per-thread `config.mcp_servers` (stdio only; http/sse are refused with
   `UNSUPPORTED`). Real loopback rows on installed codex-cli 0.177.4 prove
   thread resume and MCP config injection in a private HOME with zero credentials.
-- `dsh` `resume` is `supported` through `session/resume` (real dsh 0.3.0-rc.3
-  persisted-private-HOME row). DSH `mcp_injection` is `protocol_unsupported`:
-  the SDK JSON-RPC protocol has no MCP injection field. The installed SDK profile
-  mounts an MCP manager configurable through a profile/home patch, but the driver
-  authors no profile patches and refuses non-empty MCP servers with `UNSUPPORTED`.
+- `dsh` `resume` is `not_implemented` by the shipped driver: `session/resume`
+  works over the raw SDK with a shared persisted store (runtime falsifier only),
+  but the driver allocates an attempt-scoped private HOME/DSH_HOME removed on
+  close, so it cannot recall a prior driver-created session. Direct open and hub
+  refuse resume with `UNSUPPORTED` before spawn. DSH `mcp_injection` is
+  `protocol_unsupported`: the SDK JSON-RPC protocol has no MCP injection field.
+  The installed SDK profile mounts an MCP manager configurable through a
+  profile/home patch, but the driver authors no profile patches and refuses
+  non-empty MCP servers with `UNSUPPORTED`.
 - For `omp-rpc`, `mcp_injection` and `resume` are `not_implemented` by the sealed
   PureReasoning driver profile (`--no-session --no-tools`, hub rejects agentic),
   not an omp CLI limit; the omp CLI exposes resume/session flags for its own
@@ -171,13 +175,17 @@ Column meaning and derivation:
   observes zero spawns. PiRPC is `protocol_unsupported` across the board
   (`get_state`/`prompt`/`abort` only, `--no-session` pinned); its binary is
   absent on this host.
-- Probe observation: an ACP probe narrows levels from the peer's advertisement;
-  claude, codex and dsh probes record the implemented resume/MCP levels from
-  driver stack and handshake evidence without exercising a resume/MCP session
-  during the probe; `omp-rpc` probe refuses `CONSENT_MISSING` before any report,
-  so its levels are read through `support()` or `capabilitySupport`. A `supported`
-  level not observed in the handshake becomes `unobserved` and its negotiated bool
-  becomes `false`.
+- Probe observation: an ACP probe narrows levels from the peer's advertisement
+  (`loadSession`, `mcpCapabilities`). `claude`, `codex` and `dsh` handshakes prove
+  only the streaming/cancel stack (plus codex `permission_policy`), so
+  `claude`/`codex` probe reports keep resume/MCP `unobserved` while
+  `Driver::support()` and `capabilitySupport` keep them `supported`; `dsh` probe
+  reports its honest `not_implemented` resume and `protocol_unsupported` MCP.
+  `unobserved` means implemented/declared but not exercised by the handshake, not
+  a failure; re-probe or session evidence confirms it. `omp-rpc` probe refuses
+  `CONSENT_MISSING` before any report, so its levels are read through `support()`
+  or `capabilitySupport`. A `supported` level not observed in the handshake
+  becomes `unobserved` and its negotiated bool becomes `false`.
 
 ## Verification tiers
 

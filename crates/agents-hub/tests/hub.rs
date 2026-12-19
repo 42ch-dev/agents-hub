@@ -1782,7 +1782,7 @@ async fn one_shot_deadline_bounds_turn_without_session_timeout() {
 }
 
 #[test]
-fn every_builtin_driver_declares_resume_false() {
+fn every_builtin_driver_declared_projects_support() {
     let hub = AgentsHub::new();
     let cases = [
         (
@@ -1836,9 +1836,10 @@ fn every_builtin_driver_declares_resume_false() {
             Ok(driver) => {
                 assert!(enabled, "unexpected driver for {transport:?}");
                 assert_eq!(driver.id(), expected);
-                assert!(
-                    !driver.declared().resume,
-                    "built-in driver {expected:?} must declare resume false"
+                assert_eq!(
+                    driver.declared(),
+                    driver.support().to_capabilities(),
+                    "built-in driver {expected:?} declared projection"
                 );
             }
             Err(error) => {
@@ -1859,7 +1860,7 @@ fn every_builtin_driver_declares_resume_false() {
             mcp_injection: true,
             resume: true,
         };
-        assert!(!driver.declared().resume);
-        assert!(!driver.declared().narrow(all_true).resume);
+        assert!(driver.declared().resume);
+        assert_eq!(driver.declared().narrow(all_true), driver.declared());
     }
 }

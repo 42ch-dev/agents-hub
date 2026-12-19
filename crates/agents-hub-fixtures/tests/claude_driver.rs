@@ -29,6 +29,22 @@ fn lock_env() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..16 {
+        let Some(error) = current else {
+            return;
+        };
+        for text in [format!("{error}"), format!("{error:?}")] {
+            for token in forbidden {
+                assert!(!text.contains(token), "error chain leaked {token:?}: {text}");
+            }
+        }
+        current = error.source();
+    }
+    panic!("error chain exceeded depth bound");
+}
+
 struct HostEnv {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
@@ -326,8 +342,8 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
         zero_tool_seal: false,
         destination_attestation: false,
         permission_policy: false,
-        mcp_injection: false,
-        resume: false,
+        mcp_injection: true,
+        resume: true,
     };
     assert_eq!(driver.declared(), expected);
     let support = CapabilitySupportSet {
@@ -342,8 +358,15 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
     assert_eq!(driver.support(), support);
     let report = driver.probe(&runtime, &registry).await.expect("probe");
     assert_eq!(report.driver, DriverId::Claude);
-    assert_eq!(report.support, support);
-    assert_eq!(report.negotiated, support.to_capabilities());
+    assert_eq!(
+        report.support,
+        CapabilitySupportSet {
+            mcp_injection: CapabilitySupport::Unobserved,
+            resume: CapabilitySupport::Unobserved,
+            ..support
+        }
+    );
+    assert_eq!(report.negotiated, report.support.to_capabilities());
     assert_eq!(
         report.negotiated,
         Capabilities {
@@ -352,8 +375,8 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
             zero_tool_seal: false,
             destination_attestation: false,
             permission_policy: false,
-            mcp_injection: true,
-            resume: true,
+            mcp_injection: false,
+            resume: false,
         }
     );
     assert_eq!(report.runtime, runtime);
@@ -1093,6 +1116,25 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                 },
             }]),
         ),
+        (
+            "pure reasoning mcp",
+            SessionOptions::new(PathBuf::new())
+                .with_profile(agents_hub::SessionProfile::PureReasoning)
+                .with_mcp_servers(vec![McpServer {
+                    name: "local".to_owned(),
+                    transport: McpTransport::Stdio {
+                        command: "fixture-mcp".to_owned(),
+                        args: Vec::new(),
+                        env_keys: Vec::new(),
+                    },
+                }]),
+        ),
+        (
+            "one shot resume",
+            SessionOptions::new(PathBuf::new())
+                .with_profile(agents_hub::SessionProfile::OneShot)
+                .with_resume(Some("valid-resume-token".to_owned())),
+        ),
     ];
     for (label, options) in cases {
         let dir = fixture.run_dir("positive");
@@ -1240,7 +1282,6 @@ async fn sentinel_malformed_peer_error_exposes_only_safe_message() {
         .expect_err("malformed peer line");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert_eq!(error.message, "claude protocol failed");
-    assert!(!error.message.contains("sentinel-secret-token"));
-    assert!(!format!("{error}").contains("sentinel-secret-token"));
+    assert_error_chain_redacted(&error, &["sentinel-secret-token", "/private/host"]);
     assert_clean_proof(&session.close().await.expect("close"));
 }

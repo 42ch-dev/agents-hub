@@ -558,6 +558,20 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         assert!(error.message.contains("PureReasoning"), "{label}");
         assert!(!pure_caller.join("fixture-args.json").exists(), "{label}");
     }
+    let error = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(pure_caller.clone())
+                .with_profile(SessionProfile::OneShot)
+                .with_resume(Some("valid-resume-token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("one shot resume");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(error.message.contains("OneShot"));
+    assert!(!pure_caller.join("fixture-args.json").exists());
     for (label, options) in [
         (
             "agentic resume",
@@ -574,7 +588,7 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
             .map(|_| ())
             .expect_err(label);
         assert_eq!(error.code, Refusal::Unsupported, "{label}");
-        assert!(error.message.contains("PureReasoning"), "{label}");
+        assert!(error.message.contains("does not implement"), "{label}");
         assert!(!caller.join("fixture-args.json").exists(), "{label}");
     }
     let error = driver

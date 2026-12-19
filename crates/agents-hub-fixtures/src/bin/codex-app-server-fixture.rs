@@ -232,6 +232,17 @@ async fn run() {
                 let params: ThreadStartParams =
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("thread/start params");
+                if plan == "start-echo-error" {
+                    let config = serde_json::to_string(&params.config).unwrap_or_default();
+                    error_response(
+                        &writer,
+                        &request.id,
+                        -32600,
+                        &format!("fixture rejects thread/start config={config}"),
+                    )
+                    .await;
+                    continue;
+                }
                 thread_id = format!("thread-{}", std::process::id());
                 if plan == "empty-thread-id" {
                     thread_id.clear();
@@ -290,11 +301,15 @@ async fn run() {
                     serde_json::from_value(request.params.unwrap_or_default())
                         .expect("thread/resume params");
                 if plan == "resume-unknown" {
+                    let config = serde_json::to_string(&params.config).unwrap_or_default();
                     error_response(
                         &writer,
                         &request.id,
                         -32600,
-                        "no rollout found for thread id",
+                        &format!(
+                            "no rollout found for thread id {} config {config}",
+                            params.thread_id
+                        ),
                     )
                     .await;
                     continue;

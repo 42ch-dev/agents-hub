@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::acp_agent::{validate_mcp_servers, validate_resume};
 use crate::catalog::{
     CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_base_url, safe_catalog_model_id,
     safe_catalog_name,
@@ -610,6 +609,7 @@ impl Driver for OmpRpcDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         if !matches!(&verified.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
@@ -617,23 +617,6 @@ impl Driver for OmpRpcDriver {
             return Err(refused(
                 Refusal::Unsupported,
                 "runtime transport is not omp RPC",
-            ));
-        }
-        let requests_agentic_surface = options.resume.is_some() || !options.mcp_servers.is_empty();
-        if requests_agentic_surface && options.profile != SessionProfile::Agentic {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "omp RPC PureReasoning driver profile does not admit resume or MCP servers",
-            ));
-        }
-        if let Some(token) = options.resume.as_deref() {
-            validate_resume(token)?;
-        }
-        validate_mcp_servers(&options.mcp_servers)?;
-        if requests_agentic_surface {
-            return Err(refused(
-                Refusal::Unsupported,
-                "omp RPC driver profile is sealed PureReasoning-only; resume and MCP injection are not implemented",
             ));
         }
         if options.profile != SessionProfile::PureReasoning {

@@ -373,55 +373,21 @@ mod tests {
         let dsh = DshDriver::default();
         let omp = OmpRpcDriver::new();
         let pi = PiRpcDriver::default();
-        let acp_declared = Capabilities {
-            streaming: true,
-            cancel: true,
-            zero_tool_seal: false,
-            destination_attestation: false,
-            permission_policy: true,
-            mcp_injection: false,
-            resume: false,
-        };
-        let codex_declared = Capabilities {
-            streaming: true,
-            cancel: true,
-            zero_tool_seal: false,
-            destination_attestation: false,
-            permission_policy: true,
-            mcp_injection: false,
-            resume: false,
-        };
-        let claude_declared = Capabilities {
-            streaming: true,
-            cancel: true,
-            zero_tool_seal: false,
-            destination_attestation: false,
-            permission_policy: false,
-            mcp_injection: false,
-            resume: false,
-        };
-        let dsh_declared = claude_declared;
-        let cases: [(&str, CapabilitySupportSet, Capabilities, &dyn Driver); 6] = [
-            ("acp", row(s, s, p, p, s, s, s), acp_declared, &acp),
-            ("claude", row(s, s, p, p, n, s, s), claude_declared, &claude),
-            ("codex", row(s, s, p, p, s, s, s), codex_declared, &codex),
-            ("dsh", row(s, s, p, p, n, p, s), dsh_declared, &dsh),
-            (
-                "omp-rpc",
-                row(s, s, s, s, n, n, n),
-                row(s, s, s, s, n, n, n).to_capabilities(),
-                &omp,
-            ),
-            (
-                "pi-rpc",
-                row(s, s, p, p, p, p, p),
-                row(s, s, p, p, p, p, p).to_capabilities(),
-                &pi,
-            ),
+        let cases: [(&str, CapabilitySupportSet, &dyn Driver); 6] = [
+            ("acp", row(s, s, p, p, s, s, s), &acp),
+            ("claude", row(s, s, p, p, n, s, s), &claude),
+            ("codex", row(s, s, p, p, s, s, s), &codex),
+            ("dsh", row(s, s, p, p, n, p, n), &dsh),
+            ("omp-rpc", row(s, s, s, s, n, n, n), &omp),
+            ("pi-rpc", row(s, s, p, p, p, p, p), &pi),
         ];
-        for (name, expected, declared, driver) in cases {
+        for (name, expected, driver) in cases {
             assert_eq!(driver.support(), expected, "{name} support()");
-            assert_eq!(driver.declared(), declared, "{name} declared()");
+            assert_eq!(
+                driver.declared(),
+                driver.support().to_capabilities(),
+                "{name} declared() projection"
+            );
             for capability in Capabilities::NAMES {
                 assert_eq!(
                     driver.support().support_for(capability),

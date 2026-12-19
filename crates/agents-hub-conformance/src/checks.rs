@@ -6,6 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1894,7 +1895,10 @@ fn fixture_destination() -> Destination {
     }
 }
 
-struct AdmissionStub;
+#[derive(Default)]
+struct AdmissionStub {
+    opens: AtomicUsize,
+}
 
 impl Driver for AdmissionStub {
     fn id(&self) -> DriverId {
@@ -1941,7 +1945,8 @@ impl Driver for AdmissionStub {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async { Err(Refusal::Unsupported.into()) })
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(Refusal::ProtocolError.into()) })
     }
 }
 
@@ -1975,7 +1980,8 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
         Vec::new(),
     )
     .map_err(|error| error.code)?;
-    let hub = agents_hub::AgentsHub::with_drivers(vec![Arc::new(AdmissionStub)], temp.path());
+    let stub = Arc::new(AdmissionStub::default());
+    let hub = agents_hub::AgentsHub::with_drivers(vec![stub.clone()], temp.path());
     let handle = hub.registry().issue(verified);
     hub.register_runtime(&handle, transport);
 
@@ -2024,6 +2030,10 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
         }
         _ => return Err(Refusal::ProtocolError),
     }
+    if stub.opens.load(Ordering::SeqCst) != 0 {
+        return Err(Refusal::ProtocolError);
+    }
+    evidence.push("admission_driver_opens=0".to_owned());
     Ok(evidence)
 }
 

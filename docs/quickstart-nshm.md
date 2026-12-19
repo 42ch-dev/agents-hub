@@ -205,18 +205,22 @@ const session = await hub.openSession(runtime, {
   throws `UNSUPPORTED`.
 - Driver support is shown in
   [supported harnesses](supported-harnesses.md#driver-capability-support-levels).
-  ACP resume and MCP are `supported` (gated by the peer's `loadSession` and
-  `mcpCapabilities` advertisement; unadvertised load-session or transport throws
-  `UNSUPPORTED` before any session request, and a peer rejection maps to
-  `CAPABILITY_UNPROVEN`). Codex resume and stdio MCP config are `supported`.
-  Claude resume/MCP is fixture-only here because the `claude` binary is absent on
-  this host. DSH resume is `supported` and DSH MCP is `protocol_unsupported`.
-  `omp-rpc` resume/MCP are `not_implemented` by its sealed PureReasoning driver
-  profile, and `pi-rpc` is `protocol_unsupported` (the `pi` binary is absent on this
-  host); both refuse before spawning. Destination attestation remains
-  `protocol_unsupported` except for `omp-rpc`. Probes for claude, codex and DSH
-  record implemented resume/MCP levels from driver stack and handshake evidence
-  without exercising a resume/MCP session during the probe.
+  `capabilities` bools equal `support` as the conservative projection. ACP resume
+  and MCP are `supported` (gated by the peer's `loadSession` and `mcpCapabilities`
+  advertisement; unadvertised load-session or transport throws `UNSUPPORTED`
+  before any session request, and a peer rejection maps to `CAPABILITY_UNPROVEN`).
+  Codex resume and stdio MCP config are `supported`. Claude resume/MCP is
+  fixture-only here because the `claude` binary is absent on this host. DSH resume
+  is `not_implemented` by the shipped driver (attempt-scoped storage cannot recall
+  a prior session; throws `UNSUPPORTED` before spawn) and DSH MCP is
+  `protocol_unsupported`. `omp-rpc` resume/MCP are `not_implemented` by its sealed
+  PureReasoning driver profile, and `pi-rpc` is `protocol_unsupported` (the `pi`
+  binary is absent on this host); both refuse before spawning. Destination
+  attestation remains `protocol_unsupported` except for `omp-rpc`. Probes for
+  claude, codex and DSH confirm only the handshake stack: claude/codex report
+  resume/MCP as `unobserved` while `capabilitySupport` stays `supported`, and DSH
+  reports its honest `not_implemented`/`protocol_unsupported` levels; `unobserved`
+  means implemented/declared but not exercised by the handshake.
 
 ## Custom ACP agent
 

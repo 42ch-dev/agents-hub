@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::acp_agent::{
-    AcpAgentSpec, refusal, validate_acp_agent_spec, validate_mcp_servers, validate_resume,
-};
+use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
 use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
 use crate::handles::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
 use crate::manifest::{Entry, Manifest};
@@ -408,31 +406,11 @@ impl AgentsHub {
         if options.model.is_some() && !driver.supports_model_selection() {
             return Err(Refusal::Unsupported.into());
         }
-        if (options.resume.is_some() || !options.mcp_servers.is_empty())
-            && options.profile != SessionProfile::Agentic
-        {
-            return Err(Refusal::InvalidInput.into());
-        }
-        if let Some(resume) = &options.resume {
-            validate_resume(resume)?;
-        }
-        validate_mcp_servers(&options.mcp_servers)?;
-        // Reuse the resolved driver without a second lookup; docs-drift only accepts
-        // direct driver.* admission calls inside the profile match above.
-        let selected: &dyn Driver = &*driver;
-        let support = selected.support();
-        if options.resume.is_some() && support.resume != crate::CapabilitySupport::Supported {
-            return Err(Refusal::Unsupported.into());
-        }
-        if !options.mcp_servers.is_empty()
-            && support.mcp_injection != crate::CapabilitySupport::Supported
-        {
-            return Err(Refusal::Unsupported.into());
-        }
+        crate::contracts::validate_session_options(&*driver, &options)?;
         let timeout = options.timeout;
         let mut options = options;
         options.cwd = cwd;
-        let session = selected.open(runtime, &self.registry, options).await?;
+        let session = driver.open(runtime, &self.registry, options).await?;
         Ok(Box::new(BoundedSession {
             inner: session,
             timeout,

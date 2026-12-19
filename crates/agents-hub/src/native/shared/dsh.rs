@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::acp_agent::{validate_mcp_servers, validate_resume};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, Supervisor, TreeExit, apply_non_secret_env,
@@ -26,7 +25,7 @@ use async_trait::async_trait;
 use deepseek_harness_sdk::{
     ClientTimeouts, ContentBlock, Error as DshError, IncomingFrame, InitializeParams,
     InitializeResult, JsonRpcId, JsonRpcLineTransport, JsonRpcResponse, SessionPromptParams,
-    SessionPromptResult, SessionResumeParams,
+    SessionPromptResult,
 };
 use serde_json::{Value, json};
 use tokio::process::{ChildStdin, ChildStdout, Command};
@@ -121,7 +120,7 @@ fn sdk_error(error: DshError) -> Refused {
             Refusal::InvalidInput => "DSH runtime configuration is invalid".to_owned(),
             _ => "DSH protocol failed".to_owned(),
         },
-        source: Some(Box::new(error)),
+        source: None,
     }
 }
 
@@ -420,7 +419,7 @@ fn support_levels() -> CapabilitySupportSet {
         destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::NotImplemented,
         mcp_injection: CapabilitySupport::ProtocolUnsupported,
-        resume: CapabilitySupport::Supported,
+        resume: CapabilitySupport::NotImplemented,
     }
 }
 
@@ -620,23 +619,6 @@ impl Client {
             }
         }
         .await
-    }
-
-    async fn resume_session(&mut self, session_id: &str) -> Result<(), Refused> {
-        let params = SessionResumeParams {
-            session_id: session_id.to_owned(),
-        };
-        let value = self
-            .request(
-                "session/resume",
-                serde_json::to_value(params).map_err(|error| sdk_error(DshError::Json(error)))?,
-                false,
-            )
-            .await?;
-        if !value.is_object() {
-            return Err(protocol_error("session resume result shape is invalid"));
-        }
-        Ok(())
     }
 
     async fn initialize(
@@ -920,7 +902,6 @@ impl Driver for DshDriver {
         let support = support_levels().narrowed(&Capabilities {
             streaming: true,
             cancel: true,
-            resume: true,
             ..Capabilities::default()
         });
         Ok(ProbeReport {
@@ -938,6 +919,7 @@ impl Driver for DshDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
@@ -962,19 +944,10 @@ impl DshDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<DshSession, Refused> {
+        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
-        if let Some(token) = options.resume.as_deref() {
-            validate_resume(token)?;
-        }
-        validate_mcp_servers(&options.mcp_servers)?;
-        if !options.mcp_servers.is_empty() {
-            return Err(refused(
-                Refusal::Unsupported,
-                "DSH protocol has no MCP injection surface",
-            ));
-        }
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
         if !cwd.is_dir() {
@@ -984,49 +957,28 @@ impl DshDriver {
             ));
         }
         let handle = SessionHandle::mint();
-        let session_id = options.resume.as_deref().unwrap_or(SESSION_ID);
         let connected = spawn_connected(
             &verified,
             &cwd,
             handle.as_str(),
-            session_id,
+            SESSION_ID,
             client_timeouts(self.timeouts),
             &self.model_config,
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
         let Connected {
-            mut client,
+            client,
             tree,
             attempt_dir,
         } = connected;
-        let mut resumed = false;
-        if let Some(token) = options.resume.as_deref() {
-            let result = match client.initialize(&cwd, &self.model_config).await {
-                Ok(_) => client.resume_session(token).await,
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                drop(client);
-                let proof = reclaim_tree(tree, reclaim_reason(&error)).await;
-                drop(attempt_dir);
-                return Err(match ensure_reclaimed(&proof) {
-                    Ok(()) => error,
-                    Err(reclaim) => Refused {
-                        source: Some(Box::new(error)),
-                        ..reclaim
-                    },
-                });
-            }
-            resumed = true;
-        }
         Ok(DshSession {
             client: AsyncMutex::new(client),
             model_config: self.model_config.clone(),
             tree: AsyncMutex::new(Some(tree)),
             attempt_dir: std::sync::Mutex::new(Some(attempt_dir)),
             cwd,
-            initialized: AtomicBool::new(resumed),
+            initialized: AtomicBool::new(false),
             handle,
             capabilities: declared_capabilities(),
             closed: AtomicBool::new(false),

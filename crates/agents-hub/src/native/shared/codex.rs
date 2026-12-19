@@ -5,8 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "codex")]
-use crate::acp_agent::{validate_mcp_servers, validate_resume};
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_model_id};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
@@ -120,11 +118,11 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
         _ if stage == "thread/resume" => Refusal::CapabilityUnproven,
         _ => Refusal::ProtocolError,
     };
-    // Peer text may echo request config values; keep it in the source chain only.
+    // Peer text may echo request config values; never retain it in the public chain.
     Refused {
         code,
         message: format!("Codex {stage} failed"),
-        source: Some(Box::new(error)),
+        source: None,
     }
 }
 
@@ -184,8 +182,8 @@ impl Driver for CodexDriver {
             zero_tool_seal: false,
             destination_attestation: false,
             permission_policy: true,
-            mcp_injection: false,
-            resume: false,
+            mcp_injection: true,
+            resume: true,
         }
     }
 
@@ -244,8 +242,6 @@ impl Driver for CodexDriver {
                     streaming: true,
                     cancel: true,
                     permission_policy: true,
-                    mcp_injection: true,
-                    resume: true,
                     ..Capabilities::default()
                 });
                 Ok(ProbeReport {
@@ -288,10 +284,7 @@ impl Driver for CodexDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        if let Some(resume) = &options.resume {
-            validate_resume(resume)?;
-        }
-        validate_mcp_servers(&options.mcp_servers)?;
+        crate::contracts::validate_session_options(self, &options)?;
         let mcp_config = codex_mcp_config(&options.mcp_servers)?;
         let connected = spawn_connected(
             runtime,
@@ -1287,8 +1280,11 @@ pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
     };
     Refused {
         code,
-        message: format!("Codex SDK error: {error}"),
-        source: Some(Box::new(error)),
+        message: match code {
+            Refusal::NotInstalled => "codex runtime is not installed".to_owned(),
+            _ => "codex SDK request failed".to_owned(),
+        },
+        source: None,
     }
 }
 

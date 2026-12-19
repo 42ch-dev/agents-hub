@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use crate::acp_agent::{validate_mcp_servers, validate_resume};
 use crate::supervise::env::non_secret_env;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
@@ -21,7 +20,7 @@ use crate::supervise::{
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
     FrameSink, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
+    SessionHandle, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome,
     TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
@@ -260,32 +259,10 @@ impl Driver for PiRpcDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
-        let requests_agentic_surface = options.resume.is_some() || !options.mcp_servers.is_empty();
-        if requests_agentic_surface && options.profile != SessionProfile::Agentic {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "pi RPC PureReasoning profile does not admit resume or MCP servers",
-            ));
-        }
-        if let Some(token) = options.resume.as_deref() {
-            validate_resume(token)?;
-        }
-        validate_mcp_servers(&options.mcp_servers)?;
-        if options.resume.is_some() {
-            return Err(refused(
-                Refusal::Unsupported,
-                "pi RPC protocol has no resume surface",
-            ));
-        }
-        if !options.mcp_servers.is_empty() {
-            return Err(refused(
-                Refusal::Unsupported,
-                "pi RPC protocol has no MCP injection surface",
-            ));
-        }
         let cwd = fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "pi RPC working directory is missing"))?;
         if !cwd.is_dir() {

@@ -14,7 +14,7 @@ use agents_hub::supervise::{Cleanup, ReclaimProof, ReclaimReason, Supervisor, Tr
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink, McpServer,
     McpTransport, PermissionMode, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{DshApi, DshDriver, DshModelConfig, DshTimeouts};
 use serde_json::{Value, json};
@@ -59,6 +59,22 @@ fn lock_env() -> MutexGuard<'static, ()> {
     ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..16 {
+        let Some(error) = current else {
+            return;
+        };
+        for text in [format!("{error}"), format!("{error:?}")] {
+            for token in forbidden {
+                assert!(!text.contains(token), "error chain leaked {token:?}: {text}");
+            }
+        }
+        current = error.source();
+    }
+    panic!("error chain exceeded depth bound");
 }
 
 struct HostEnv {
@@ -524,7 +540,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::NotImplemented,
         mcp_injection: CapabilitySupport::ProtocolUnsupported,
-        resume: CapabilitySupport::Supported,
+        resume: CapabilitySupport::NotImplemented,
     };
     assert_eq!(driver.support(), support);
     let before = temp_attempt_dirs();
@@ -538,7 +554,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
             destination_attestation: false,
             permission_policy: false,
             mcp_injection: false,
-            resume: true,
+            resume: false,
         }
     );
     assert_eq!(report.support, support);
@@ -1386,87 +1402,35 @@ async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
         .expect_err("peer error");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert_eq!(error.message, "DSH protocol request failed");
-    assert!(!error.message.contains("sentinel-secret-token"));
-    assert!(!format!("{error}").contains("sentinel-secret-token"));
+    assert_error_chain_redacted(&error, &["sentinel-secret-token", "/private/host"]);
     assert!(prompt_lines(&dir).is_empty());
     assert_clean_proof(&session.close().await.expect("close"));
 }
 
 #[tokio::test]
-async fn resume_sends_session_resume_and_uses_resumed_id() {
+async fn resume_is_refused_before_spawn_with_honest_not_implemented_level() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
+    let driver = DshDriver::default();
+    assert_eq!(driver.support().resume, CapabilitySupport::NotImplemented);
     let dir = fixture.run_dir("positive");
-    let session = DshDriver::default()
+    let error = driver
         .open(
             &runtime,
             &registry,
             SessionOptions::new(dir.clone()).with_resume(Some("prior-session-token".to_owned())),
         )
         .await
-        .expect("open resumed DSH session");
-    wait_for_file(&dir.join("fixture-resume.json")).await;
-    let params: Value = serde_json::from_str(
-        &fs::read_to_string(dir.join("fixture-resume.json")).expect("resume params"),
-    )
-    .expect("resume json");
-    assert_eq!(params, json!({"sessionId": "prior-session-token"}));
-    let methods = fs::read_to_string(dir.join("fixture-methods.log")).expect("methods");
-    let methods: Vec<&str> = methods.lines().collect();
-    assert_eq!(methods, vec!["initialize", "session/resume"]);
-    let recorder = Recorder::default();
-    let outcome = session
-        .turn(
-            TurnRequest::Agentic {
-                prompt: "hello after resume".to_owned(),
-            },
-            &recorder,
-        )
-        .await
-        .expect("resumed turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert!(
-        recorder
-            .frames()
-            .iter()
-            .any(|frame| matches!(frame, TurnFrame::Text { delta } if delta.contains("hello "))),
-        "resumed turn frames: {:?}",
-        recorder.frames()
-    );
-    let prompts = fs::read_to_string(dir.join("fixture-prompts.log")).expect("prompts");
-    let prompt: Value =
-        serde_json::from_str(prompts.lines().next().expect("prompt line")).expect("prompt json");
-    assert_eq!(prompt["params"]["sessionId"], "prior-session-token");
-    let proof = session.close().await.expect("close");
-    assert_clean_proof(&proof);
-}
-
-#[tokio::test]
-async fn resume_rejection_is_redacted_and_reclaimed() {
-    let _lock = lock_env();
-    let fixture = Fixture::new();
-    let registry = RuntimeRegistry::new();
-    let runtime = fixture.discover(&registry).await;
-    let dir = fixture.run_dir("reject-resume");
-    let error = DshDriver::default()
-        .open(
-            &runtime,
-            &registry,
-            SessionOptions::new(dir.clone()).with_resume(Some("resume-secret-token".to_owned())),
-        )
-        .await
         .map(|_| ())
-        .expect_err("rejected resume must refuse");
-    assert_eq!(error.code, Refusal::ProtocolError);
-    assert!(!error.message.contains("sentinel-secret-token"));
-    assert!(!error.message.contains("resume-secret-token"));
-    let prompts = dir.join("fixture-prompts.log");
-    assert!(
-        !prompts.exists(),
-        "resumed prompt sent before resume success"
-    );
+        .expect_err("DSH resume must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_error_chain_redacted(&error, &["prior-session-token"]);
+    assert!(!dir.join("fixture-args.json").exists());
+    assert!(!dir.join("fixture-pids").exists());
+    assert!(!dir.join("fixture-resume.json").exists());
+    assert!(!dir.join("fixture-methods.log").exists());
 }
 
 #[tokio::test]
@@ -1480,6 +1444,25 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
         (
             "resume space",
             SessionOptions::new(PathBuf::new()).with_resume(Some("bad token".to_owned())),
+        ),
+        (
+            "pure reasoning mcp",
+            SessionOptions::new(PathBuf::new())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_mcp_servers(vec![McpServer {
+                    name: "probe".to_owned(),
+                    transport: McpTransport::Stdio {
+                        command: "python3".to_owned(),
+                        args: Vec::new(),
+                        env_keys: Vec::new(),
+                    },
+                }]),
+        ),
+        (
+            "one shot resume",
+            SessionOptions::new(PathBuf::new())
+                .with_profile(SessionProfile::OneShot)
+                .with_resume(Some("valid-resume-token".to_owned())),
         ),
         (
             "mcp name",
@@ -1554,10 +1537,24 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
             .map(|_| ())
             .expect_err(label);
         assert_eq!(error.code, Refusal::Unsupported, "{label}: {error}");
-        assert!(!error.message.contains("example.test"), "{label}");
+        assert_error_chain_redacted(&error, &["example.test", "python3"]);
         assert!(!dir.join("fixture-args.json").exists(), "{label} spawned");
         assert!(!dir.join("fixture-pids").exists(), "{label} spawned");
     }
+    let dir = fixture.run_dir("positive");
+    let error = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_resume(Some("valid-resume-token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("resume unsupported");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_error_chain_redacted(&error, &["valid-resume-token"]);
+    assert!(!dir.join("fixture-args.json").exists());
+    assert!(!dir.join("fixture-pids").exists());
 }
 
 #[tokio::test]

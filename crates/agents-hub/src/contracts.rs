@@ -6,6 +6,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use super::acp_agent::{validate_mcp_servers, validate_resume};
+use super::capability::CapabilitySupport;
 use super::handles::{RuntimeHandle, RuntimeRegistry, SessionHandle};
 use super::refusal::{Refusal, Refused};
 
@@ -613,6 +615,50 @@ impl std::fmt::Debug for SessionOptions {
             .field("model", &self.model)
             .finish()
     }
+}
+
+/// Validates resume and MCP fields against the profile and the driver's support levels.
+///
+/// # Errors
+///
+/// Returns `INVALID_INPUT` for misplaced or malformed resume/MCP fields and
+/// `UNSUPPORTED` when the driver does not implement the requested capability.
+pub(crate) fn validate_session_options(
+    driver: &dyn Driver,
+    options: &SessionOptions,
+) -> Result<(), Refused> {
+    if (options.resume.is_some() || !options.mcp_servers.is_empty())
+        && options.profile != SessionProfile::Agentic
+    {
+        return Err(Refused {
+            code: Refusal::InvalidInput,
+            message: format!(
+                "{:?} profile does not admit resume or MCP servers",
+                options.profile
+            ),
+            source: None,
+        });
+    }
+    if let Some(resume) = &options.resume {
+        validate_resume(resume)?;
+    }
+    validate_mcp_servers(&options.mcp_servers)?;
+    let support = driver.support();
+    if options.resume.is_some() && support.resume != CapabilitySupport::Supported {
+        return Err(Refused {
+            code: Refusal::Unsupported,
+            message: "driver does not implement resume".to_owned(),
+            source: None,
+        });
+    }
+    if !options.mcp_servers.is_empty() && support.mcp_injection != CapabilitySupport::Supported {
+        return Err(Refused {
+            code: Refusal::Unsupported,
+            message: "driver does not implement MCP injection".to_owned(),
+            source: None,
+        });
+    }
+    Ok(())
 }
 
 /// Where a runtime model catalog was read from.

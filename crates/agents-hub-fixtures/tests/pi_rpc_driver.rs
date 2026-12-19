@@ -512,6 +512,30 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
         .open(
             &runtime,
             &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_mcp_servers(vec![stdio.clone()]),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("non-agentic mcp");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    let error = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_profile(SessionProfile::OneShot)
+                .with_resume(Some("valid-resume-token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("one shot resume");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    let error = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
             SessionOptions::new(dir.clone()).with_resume(Some("bad token".to_owned())),
         )
         .await

@@ -232,25 +232,31 @@ let options = SessionOptions::new(cwd)
   URLs are 1 to 2048 bytes, `http` or `https`, have a host and contain no
   whitespace, control characters, userinfo or fragment. Refusal messages name the
   server and never echo a rejected token, program, argument, env key or URL.
-- Hub admission runs before any spawn: resume or MCP servers on a non-agentic
-  profile, an invalid token or an invalid server list return `INVALID_INPUT`; a
-  driver whose `support().resume` or `support().mcp_injection` is not `Supported`
-  returns `UNSUPPORTED`. `AgenticSession::new` stores the requested servers and
-  leaves refusal to hub admission.
+- Hub admission and direct driver opens run the same guard before any spawn:
+  resume or MCP servers on a non-agentic profile, an invalid token or an invalid
+  server list return `INVALID_INPUT`; a driver whose `support().resume` or
+  `support().mcp_injection` is not `Supported` returns `UNSUPPORTED`.
+  `AgenticSession::new` stores the requested servers and leaves refusal to hub
+  admission. Refusal chains never retain raw peer/SDK error values that could
+  echo tokens or MCP config.
 - Support levels and wire limits are listed in
   [supported harnesses](supported-harnesses.md#driver-capability-support-levels).
-  ACP resume and MCP are `supported` and gated by the peer's `loadSession` and
-  `mcpCapabilities` advertisement (unadvertised load-session or transport returns
-  `UNSUPPORTED` before any session request; a peer rejection maps to
-  `CAPABILITY_UNPROVEN`). Codex resume and stdio MCP config are `supported`.
-  Claude resume/MCP is fixture-only here because the `claude` binary is absent on
-  this host. DSH resume is `supported`; DSH MCP is `protocol_unsupported`. `omp-rpc`
-  resume/MCP are `not_implemented` by its sealed PureReasoning driver profile, and
-  `pi-rpc` is `protocol_unsupported`; both refuse before spawning (the `pi` binary is
-  absent on this host). Destination attestation remains `protocol_unsupported`
-  except for `omp-rpc`. Probes for claude, codex and DSH record implemented
-  resume/MCP levels from driver stack and handshake evidence without exercising a
-  resume/MCP session during the probe.
+  `declared()` bools equal `support().to_capabilities()`. ACP resume and MCP are
+  `supported` and gated by the peer's `loadSession` and `mcpCapabilities`
+  advertisement (unadvertised load-session or transport returns `UNSUPPORTED`
+  before any session request; a peer rejection maps to `CAPABILITY_UNPROVEN`).
+  Codex resume and stdio MCP config are `supported`. Claude resume/MCP is
+  fixture-only here because the `claude` binary is absent on this host. DSH resume
+  is `not_implemented` by the shipped driver (attempt-scoped storage cannot recall
+  a prior session; refused `UNSUPPORTED` before spawn); DSH MCP is
+  `protocol_unsupported`. `omp-rpc` resume/MCP are `not_implemented` by its sealed
+  PureReasoning driver profile, and `pi-rpc` is `protocol_unsupported`; both refuse
+  before spawning (the `pi` binary is absent on this host). Destination attestation
+  remains `protocol_unsupported` except for `omp-rpc`. Probes for claude, codex and
+  DSH confirm only the handshake stack: claude/codex report resume/MCP as
+  `unobserved` while declared support stays `supported`, and DSH reports its
+  honest `not_implemented`/`protocol_unsupported` levels; `unobserved` means
+  implemented/declared but not exercised by the handshake.
 
 ## Custom ACP agent
 

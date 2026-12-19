@@ -11,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::acp_agent::{validate_mcp_servers, validate_resume};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, Supervisor, TreeExit, TreeGuard, apply_non_secret_env,
@@ -51,8 +50,8 @@ fn declared_capabilities() -> Capabilities {
         zero_tool_seal: false,
         destination_attestation: false,
         permission_policy: false,
-        mcp_injection: false,
-        resume: false,
+        mcp_injection: true,
+        resume: true,
     }
 }
 
@@ -224,8 +223,6 @@ impl Driver for ClaudeDriver {
             Ok(Ok(())) => support_levels().narrowed(&Capabilities {
                 streaming: true,
                 cancel: true,
-                mcp_injection: true,
-                resume: true,
                 ..Capabilities::default()
             }),
             Ok(Err(error)) => return Err(error),
@@ -247,13 +244,10 @@ impl Driver for ClaudeDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         validate_transport(&verified.transport)?;
-        if let Some(token) = options.resume.as_deref() {
-            validate_resume(token)?;
-        }
-        validate_mcp_servers(&options.mcp_servers)?;
         let mcp_config = claude_mcp_config(&options.mcp_servers)?;
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| Refused::from(Refusal::InvalidInput))?;
@@ -498,7 +492,7 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
             Refusal::Timeout => "claude protocol deadline elapsed".to_owned(),
             _ => "claude protocol failed".to_owned(),
         },
-        source: Some(Box::new(error)),
+        source: None,
     }
 }
 

@@ -31,6 +31,22 @@ fn fixture_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
+fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..16 {
+        let Some(error) = current else {
+            return;
+        };
+        for text in [format!("{error}"), format!("{error:?}")] {
+            for token in forbidden {
+                assert!(!text.contains(token), "error chain leaked {token:?}: {text}");
+            }
+        }
+        current = error.source();
+    }
+    panic!("error chain exceeded depth bound");
+}
+
 struct HostEnv {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
@@ -260,8 +276,8 @@ fn declared() -> Capabilities {
         zero_tool_seal: false,
         destination_attestation: false,
         permission_policy: true,
-        mcp_injection: false,
-        resume: false,
+        mcp_injection: true,
+        resume: true,
     }
 }
 
@@ -575,8 +591,11 @@ async fn attest_refuses_unsupported_and_unknown_runtime_is_deterministic() {
     assert_eq!(
         session.capabilities(),
         Capabilities {
+            streaming: true,
+            cancel: true,
+            permission_policy: true,
             mcp_injection: true,
-            ..declared()
+            ..Capabilities::default()
         }
     );
     let refusal = session.attest().await.expect_err("attest must refuse");
@@ -1433,10 +1452,38 @@ async fn rejected_session_load_maps_to_capability_unproven() {
         .err()
         .expect("peer rejection must refuse resume");
     assert_eq!(error.code, Refusal::CapabilityUnproven, "{error}");
+    assert_error_chain_redacted(&error, &["prior-session-token"]);
     let requests = harness.read_requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0]["method"], "session/load");
     assert_eq!(requests[0]["params"]["sessionId"], "prior-session-token");
+}
+
+#[tokio::test]
+async fn session_new_peer_error_chain_redacts_request_values() {
+    let harness = Harness::new("caps reject-new").await;
+    let error = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            harness
+                .options(PermissionMode::DenyAll)
+                .with_mcp_servers(vec![McpServer {
+                    name: "probe".to_owned(),
+                    transport: McpTransport::Stdio {
+                        command: "fixture-mcp".to_owned(),
+                        args: vec!["mcp-arg-sentinel".to_owned()],
+                        env_keys: Vec::new(),
+                    },
+                }]),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("peer session/new error must refuse");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_eq!(error.message, "ACP peer returned an error");
+    assert_error_chain_redacted(&error, &["mcp-arg-sentinel", "fixture rejects session/new"]);
 }
 
 #[tokio::test]
@@ -1558,6 +1605,25 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                     url: "https://user:secret@fixture.invalid/mcp".to_owned(),
                 },
             }]),
+        ),
+        (
+            "pure reasoning mcp",
+            SessionOptions::new(&harness.cwd)
+                .with_profile(agents_hub::SessionProfile::PureReasoning)
+                .with_mcp_servers(vec![McpServer {
+                    name: "local".to_owned(),
+                    transport: McpTransport::Stdio {
+                        command: "fixture-mcp".to_owned(),
+                        args: Vec::new(),
+                        env_keys: Vec::new(),
+                    },
+                }]),
+        ),
+        (
+            "one shot resume",
+            SessionOptions::new(&harness.cwd)
+                .with_profile(agents_hub::SessionProfile::OneShot)
+                .with_resume(Some("valid-resume-token".to_owned())),
         ),
     ];
     for (label, options) in cases {

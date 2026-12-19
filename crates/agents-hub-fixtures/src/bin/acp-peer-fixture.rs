@@ -43,6 +43,7 @@ struct Advertised {
     http: bool,
     sse: bool,
     reject_load: bool,
+    reject_new: bool,
 }
 
 fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
@@ -65,6 +66,7 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
                 advertised.http = tokens.contains(&"http");
                 advertised.sse = tokens.contains(&"sse");
                 advertised.reject_load = tokens.contains(&"reject-load");
+                advertised.reject_new = tokens.contains(&"reject-new");
                 Plan::Echo {
                     frames: 1,
                     bytes: 8,
@@ -475,7 +477,14 @@ async fn run() -> Result<()> {
                     tokio::time::sleep(Duration::from_millis(millis)).await;
                 }
                 record_request(&new_requests, "session/new", &new_session);
-                responder.respond(NewSessionResponse::new(SessionId::new("fixture-session")))
+                if advertised.reject_new {
+                    responder.respond_with_internal_error(format!(
+                        "fixture rejects session/new mcp={}",
+                        serde_json::to_string(&new_session.mcp_servers).unwrap_or_default()
+                    ))
+                } else {
+                    responder.respond(NewSessionResponse::new(SessionId::new("fixture-session")))
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -483,7 +492,10 @@ async fn run() -> Result<()> {
             async move |load_session: LoadSessionRequest, responder, _cx| {
                 record_request(&load_requests, "session/load", &load_session);
                 if advertised.reject_load {
-                    responder.respond_with_internal_error("fixture rejects session/load")
+                    responder.respond_with_internal_error(format!(
+                        "fixture rejects session/load session={}",
+                        load_session.session_id
+                    ))
                 } else {
                     responder.respond(LoadSessionResponse::new())
                 }

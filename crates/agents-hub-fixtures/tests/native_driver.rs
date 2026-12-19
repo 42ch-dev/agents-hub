@@ -27,6 +27,22 @@ fn lock_env() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..16 {
+        let Some(error) = current else {
+            return;
+        };
+        for text in [format!("{error}"), format!("{error:?}")] {
+            for token in forbidden {
+                assert!(!text.contains(token), "error chain leaked {token:?}: {text}");
+            }
+        }
+        current = error.source();
+    }
+    panic!("error chain exceeded depth bound");
+}
+
 struct Fixture {
     _root: TempDir,
     home: PathBuf,
@@ -907,11 +923,11 @@ async fn probe_and_session_capabilities_are_honest() {
             zero_tool_seal: false,
             destination_attestation: false,
             permission_policy: true,
-            mcp_injection: true,
-            resume: true,
+            mcp_injection: false,
+            resume: false,
         }
     );
-    assert!(!CodexDriver.declared().resume && !CodexDriver.declared().mcp_injection);
+    assert!(CodexDriver.declared().resume && CodexDriver.declared().mcp_injection);
     let declared_support = CodexDriver.support();
     assert_eq!(declared_support.streaming, CapabilitySupport::Supported);
     assert_eq!(declared_support.cancel, CapabilitySupport::Supported);
@@ -929,9 +945,8 @@ async fn probe_and_session_capabilities_are_honest() {
     );
     assert_eq!(declared_support.mcp_injection, CapabilitySupport::Supported);
     assert_eq!(declared_support.resume, CapabilitySupport::Supported);
-    // The initialize handshake confirms the app-server stack, which defines
-    // thread/resume and per-thread MCP config.
-    assert_eq!(report.support, declared_support);
+    // Initialize proves the handshake only; resume and MCP are declared by the
+    // driver but unobserved until a session exercises them.
     assert_eq!(report.support.streaming, CapabilitySupport::Supported);
     assert_eq!(report.support.cancel, CapabilitySupport::Supported);
     assert_eq!(
@@ -946,10 +961,10 @@ async fn probe_and_session_capabilities_are_honest() {
         report.support.destination_attestation,
         CapabilitySupport::ProtocolUnsupported
     );
-    assert_eq!(report.support.mcp_injection, CapabilitySupport::Supported);
-    assert_eq!(report.support.resume, CapabilitySupport::Supported);
+    assert_eq!(report.support.mcp_injection, CapabilitySupport::Unobserved);
+    assert_eq!(report.support.resume, CapabilitySupport::Unobserved);
     assert_eq!(report.negotiated, report.support.to_capabilities());
-    assert!(report.negotiated.resume && report.negotiated.mcp_injection);
+    assert!(!report.negotiated.resume && !report.negotiated.mcp_injection);
     assert!(matches!(
         CodexDriver.transport(),
         Transport::NativeSdk { .. }
@@ -2098,6 +2113,7 @@ async fn resume_rejection_maps_to_capability_unproven_and_reclaims() {
     let _lock = lock_env();
     let fixture = Fixture::new("echo 1 1");
     let _env = FixtureEnv::set(&fixture, "resume-unknown");
+    let _host_env = HostEnv::set(&[("MCP_EXTRA_VALUE", "config-sentinel-value")]);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.verified_runtime(&registry);
     let token = "missing-thread-token";
@@ -2107,6 +2123,12 @@ async fn resume_rejection_maps_to_capability_unproven_and_reclaims() {
             &runtime,
             SessionOptions {
                 resume: Some(token.to_owned()),
+                mcp_servers: vec![stdio_server(
+                    "probe",
+                    "python3",
+                    &["server.py"],
+                    &["MCP_EXTRA_VALUE"],
+                )],
                 ..SessionOptions::new(fixture.home.clone())
             },
         )
@@ -2114,10 +2136,43 @@ async fn resume_rejection_maps_to_capability_unproven_and_reclaims() {
         .map(|_| ())
         .expect_err("resume rejection");
     assert_eq!(error.code, Refusal::CapabilityUnproven);
-    assert!(!error.message.contains(token));
+    assert_error_chain_redacted(&error, &[token, "config-sentinel-value"]);
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
     assert_eq!(requests.matches("thread/resume").count(), 1);
     assert_eq!(requests.matches("thread/start").count(), 0);
+    assert_no_group_members(fixture_pid(&fixture)).await;
+}
+
+#[tokio::test]
+async fn thread_start_rejection_redacts_echoed_config_and_reclaims() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "start-echo-error");
+    let _host_env = HostEnv::set(&[("MCP_EXTRA_VALUE", "config-sentinel-value")]);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.verified_runtime(&registry);
+    let error = fixture
+        .open_with(
+            &registry,
+            &runtime,
+            SessionOptions {
+                mcp_servers: vec![stdio_server(
+                    "probe",
+                    "python3",
+                    &["mcp-arg-sentinel"],
+                    &["MCP_EXTRA_VALUE"],
+                )],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        )
+        .await
+        .map(|_| ())
+        .expect_err("thread/start rejection");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert_error_chain_redacted(&error, &["mcp-arg-sentinel", "config-sentinel-value"]);
+    let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
+    assert_eq!(requests.matches("thread/start").count(), 1);
+    assert_eq!(requests.matches("thread/resume").count(), 0);
     assert_no_group_members(fixture_pid(&fixture)).await;
 }
 
@@ -2357,6 +2412,22 @@ async fn codex_direct_open_validates_resume_and_mcp_before_spawn() {
             "mcp env key",
             SessionOptions {
                 mcp_servers: vec![stdio_server("probe", "python3", &[], &["OPENAI_API_KEY"])],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        ),
+        (
+            "pure reasoning mcp",
+            SessionOptions {
+                profile: SessionProfile::PureReasoning,
+                mcp_servers: vec![stdio_server("probe", "python3", &[], &[])],
+                ..SessionOptions::new(fixture.home.clone())
+            },
+        ),
+        (
+            "one shot resume",
+            SessionOptions {
+                profile: SessionProfile::OneShot,
+                resume: Some("valid-resume-token".to_owned()),
                 ..SessionOptions::new(fixture.home.clone())
             },
         ),

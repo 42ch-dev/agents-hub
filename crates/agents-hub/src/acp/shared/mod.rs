@@ -38,7 +38,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::acp::agentic::permission_response;
-use crate::acp_agent::{ClientInfo, validate_mcp_servers, validate_resume};
+use crate::acp_agent::ClientInfo;
 use crate::supervise::env::{acp_spawn_env_key_allowed, credential_shaped_env_key, non_secret_env};
 
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
@@ -389,8 +389,8 @@ fn declared_capabilities() -> Capabilities {
         zero_tool_seal: false,
         destination_attestation: false,
         permission_policy: true,
-        mcp_injection: false,
-        resume: false,
+        mcp_injection: true,
+        resume: true,
     }
 }
 
@@ -424,7 +424,7 @@ fn map_acp_error(error: AcpError) -> Refused {
         code,
         // Peer text may echo request or credential material.
         message: "ACP peer returned an error".to_owned(),
-        source: Some(Box::new(error)),
+        source: None,
     }
 }
 
@@ -682,10 +682,7 @@ impl AcpDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
-        if let Some(token) = options.resume.as_deref() {
-            validate_resume(token)?;
-        }
-        validate_mcp_servers(&options.mcp_servers)?;
+        crate::contracts::validate_session_options(self, &options)?;
         let deadlines = Deadlines::new();
         let (mut tree, stdio, runtime_handle, client_info) =
             spawn_acp(&self.supervisor, runtime, registry, &options.cwd).await?;
@@ -1235,7 +1232,9 @@ mod tests {
         assert!(empty.streaming && empty.cancel && empty.permission_policy);
         assert!(empty.mcp_injection && !empty.resume);
         assert!(!empty.zero_tool_seal && !empty.destination_attestation);
-        assert_eq!(declared.narrow(empty), declared);
+        let narrowed = declared.narrow(empty);
+        assert!(narrowed.mcp_injection && !narrowed.resume);
+        assert!(!narrowed.zero_tool_seal && !narrowed.destination_attestation);
         let advertised = AgentCapabilities::new()
             .load_session(true)
             .prompt_capabilities(
