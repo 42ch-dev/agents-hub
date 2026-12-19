@@ -1896,25 +1896,65 @@ test("model selection marker, selected style and target summary react to click a
   );
 });
 
-test("catalog search and bounded scroll control the model list", async () => {
+test("catalog Master-Detail picker keeps fixed height and bounded scroll on fixture catalog", async () => {
   const app = await launch();
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-model-fixture-fixture-model", { timeout: 15_000 });
   expect(app.shows("id:catalog-search")).toBe(true);
+  expect(app.shows("id:catalog-picker")).toBe(true);
+  expect(app.shows("id:catalog-provider-rail")).toBe(true);
   expect(app.shows("id:catalog-scroll")).toBe(true);
   expect(app.shows("id:catalog-provider-scroll")).toBe(true);
   expect(app.shows("id:catalog-provider-fixture")).toBe(true);
+  expect(app.layout("id:catalog-picker")?.height).toBe(300);
+  expect(app.layout("id:catalog-search")!.y).toBeLessThan(app.layout("id:catalog-picker")!.y);
+  const rail = app.layout("id:catalog-provider-rail");
+  const models = app.layout("id:catalog-models");
+  expect(rail).not.toBeNull();
+  expect(models).not.toBeNull();
+  expect(rail!.x).toBeLessThan(models!.x);
+  expect(rail!.width).toBeLessThan(models!.width);
+  expect(rail!.height).toBeGreaterThan(0);
+  expect(rail!.height).toBeLessThanOrEqual(300);
+  expect(models!.height).toBe(rail!.height);
+  const providerScroll = findLayoutNode(app.layoutTree(), "catalog-provider-scroll");
   const scrollNode = findLayoutNode(app.layoutTree(), "catalog-scroll");
+  expect(providerScroll?.type).toBe("scroll");
   expect(scrollNode?.type).toBe("scroll");
-  expect(scrollNode!.frame.height).toBeLessThanOrEqual(320);
+  expect(providerScroll!.frame.height).toBeGreaterThan(0);
+  expect(providerScroll!.frame.height).toBeLessThanOrEqual(300);
+  expect(scrollNode!.frame.height).toBeGreaterThan(0);
+  expect(scrollNode!.frame.height).toBeLessThanOrEqual(300);
+  const fullModelRow = app.layout("id:catalog-model-fixture-fixture-model");
+  expect(fullModelRow).not.toBeNull();
+  expect(fullModelRow!.x).toBe(models!.x);
+  expect(fullModelRow!.width).toBe(models!.width);
+  expect(fullModelRow!.width).toBe(scrollNode!.frame.width);
+  expect(app.accessibility("id:catalog-provider-fixture")?.name).toBe(
+    "fixture · models: 1",
+  );
+  expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
+    "Selected: fixture / fixture-model · Loopback default",
+  );
+  expect(app.shows("id:catalog-model-selected-fixture-fixture-model")).toBe(true);
+  expect(app.accessibility("id:catalog-destination-info")?.name).toContain(
+    "Destination: provider fixture · model fixture-model",
+  );
+  expect(app.shows("id:consent-provider")).toBe(false);
+  expect(app.shows("id:consent-modelId")).toBe(false);
+  expect(app.shows("id:consent-api")).toBe(false);
+  expect(app.shows("id:consent-baseUrl")).toBe(false);
   await app.type("id:catalog-search", "no-such-model");
   await app.waitFor("id:catalog-no-matches", { timeout: 5_000 });
+  expect(app.shows("id:catalog-provider-scroll")).toBe(true);
+  expect(app.shows("id:catalog-scroll")).toBe(true);
   await app.waitUntil(() => !app.shows("id:catalog-model-fixture-fixture-model"), { timeout: 5_000 });
   await app.clear("id:catalog-search");
   await app.waitFor("id:catalog-model-fixture-fixture-model");
   await app.type("id:catalog-search", "fixture-model");
   await app.waitFor("id:catalog-model-fixture-fixture-model");
+  expect(app.shows("id:catalog-provider-fixture")).toBe(true);
 });
 
 test("event feed retains a bounded frame window in order and renders inside a Scroll", async () => {
@@ -2022,10 +2062,20 @@ test("381-model catalog fixture keeps provider counts and unique destinations", 
   store.dispose();
 });
 
-test("mounted 381-model catalog renders two-level picker, search, bounded scroll and selection", async () => {
+test("mounted 381-model catalog renders Master-Detail picker, search, bounded scroll and selection", async () => {
   const app = await launchHarness("catalog-381");
   await app.waitFor("id:catalog-provider-provider-0", { timeout: 30_000 });
-  const texts = app.texts();
+  expect(app.layout("id:catalog-picker")?.height).toBe(300);
+  const cardHeight = app.layout("id:catalog-card")?.height;
+  const rail = app.layout("id:catalog-provider-rail");
+  const models = app.layout("id:catalog-models");
+  expect(rail).not.toBeNull();
+  expect(models).not.toBeNull();
+  expect(rail!.x).toBeLessThan(models!.x);
+  expect(rail!.width).toBeLessThan(models!.width);
+  expect(rail!.height).toBeGreaterThan(0);
+  expect(rail!.height).toBeLessThanOrEqual(300);
+  expect(models!.height).toBe(rail!.height);
   for (const [provider, count] of [
     ["provider-0", 128],
     ["provider-1", 128],
@@ -2039,20 +2089,32 @@ test("mounted 381-model catalog renders two-level picker, search, bounded scroll
   expect(app.count("id:catalog-provider-scroll")).toBe(1);
   const providerScroll = findLayoutNode(app.layoutTree(), "catalog-provider-scroll");
   expect(providerScroll?.type).toBe("scroll");
-  expect(providerScroll!.frame.height).toBeLessThanOrEqual(320);
+  expect(providerScroll!.frame.height).toBeGreaterThan(0);
+  expect(providerScroll!.frame.height).toBeLessThanOrEqual(300);
   expect(countLayoutTestIDs(app.layoutTree(), "catalog-model-provider-")).toBe(128);
+  expect(app.count("id:catalog-model-row")).toBe(128);
   expect(app.shows("id:catalog-model-provider-1-model-1-0")).toBe(false);
   const scroll = findLayoutNode(app.layoutTree(), "catalog-scroll");
   expect(scroll?.type).toBe("scroll");
-  expect(scroll!.frame.height).toBeLessThanOrEqual(320);
+  expect(scroll!.frame.height).toBeGreaterThan(0);
+  expect(scroll!.frame.height).toBeLessThanOrEqual(300);
+  const firstModel = app.layout("id:catalog-model-provider-0-model-0-0");
+  expect(firstModel).not.toBeNull();
+  expect(firstModel!.x).toBe(models!.x);
+  expect(firstModel!.width).toBe(models!.width);
+  expect(firstModel!.width).toBe(scroll!.frame.width);
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
     "Selected: provider-0 / model-0-0 · Catalog",
   );
   expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(true);
   const selectedStyle = app.viewStyle("id:catalog-model-provider-0-model-0-0");
   expect(selectedStyle?.backgroundColor).toBeDefined();
+  expect(selectedStyle?.boxShadow).toBeDefined();
   const selectedProviderStyle = app.viewStyle("id:catalog-provider-provider-0")?.backgroundColor;
   expect(selectedProviderStyle).toBeDefined();
+  expect(app.shows("id:catalog-destination-info")).toBe(true);
+  expect(app.shows("id:consent-provider")).toBe(false);
+  expect(app.shows("id:consent-modelId")).toBe(false);
 
   await app.press("id:catalog-provider-provider-1");
   await app.waitUntil(
@@ -2061,6 +2123,8 @@ test("mounted 381-model catalog renders two-level picker, search, bounded scroll
       !app.shows("id:catalog-model-provider-0-model-0-0"),
     { timeout: 5_000 },
   );
+  expect(app.layout("id:catalog-picker")?.height).toBe(300);
+  expect(app.layout("id:catalog-card")?.height).toBe(cardHeight);
   expect(countLayoutTestIDs(app.layoutTree(), "catalog-model-provider-")).toBe(128);
   expect(app.shows("id:catalog-model-provider-2-model-2-0")).toBe(false);
   expect(app.viewStyle("id:catalog-provider-provider-0")?.backgroundColor).not.toBe(
@@ -2069,6 +2133,10 @@ test("mounted 381-model catalog renders two-level picker, search, bounded scroll
   expect(app.viewStyle("id:catalog-provider-provider-1")?.backgroundColor).toBe(
     selectedProviderStyle,
   );
+  expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
+    "Selected: provider-0 / model-0-0 · Catalog",
+  );
+  expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(false);
   await app.press("id:catalog-model-provider-1-model-1-0");
   await app.waitFor("id:catalog-model-selected-provider-1-model-1-0", { timeout: 5_000 });
   await app.waitUntil(
@@ -2084,10 +2152,16 @@ test("mounted 381-model catalog renders two-level picker, search, bounded scroll
   await app.waitUntil(
     () =>
       app.shows("id:catalog-model-provider-1-model-1-127") &&
-      app.texts().includes("provider: provider-1"),
+      app.count("id:catalog-model-row") === 1,
     { timeout: 5_000 },
   );
-  expect(app.shows("id:catalog-provider-scroll")).toBe(false);
+  expect(app.shows("id:catalog-provider-provider-0")).toBe(false);
+  expect(app.shows("id:catalog-provider-provider-2")).toBe(false);
+  expect(app.accessibility("id:catalog-provider-provider-1")?.name).toBe(
+    "provider-1 · models: 1",
+  );
+  expect(app.shows("id:catalog-provider-scroll")).toBe(true);
+  expect(app.shows("id:catalog-scroll")).toBe(true);
   expect(app.shows("id:catalog-model-provider-0-model-0-0")).toBe(false);
   await app.clear("id:catalog-search");
   await app.waitFor("id:catalog-provider-provider-0");
@@ -2099,26 +2173,41 @@ test("mounted 381-model catalog renders two-level picker, search, bounded scroll
   await app.waitUntil(
     () =>
       app.shows("id:catalog-model-provider-2-model-2-124") &&
-      app.texts().includes("provider: provider-2"),
+      app.count("id:catalog-model-row") === 125,
     { timeout: 5_000 },
+  );
+  expect(app.shows("id:catalog-provider-provider-0")).toBe(false);
+  expect(app.shows("id:catalog-provider-provider-1")).toBe(false);
+  expect(app.accessibility("id:catalog-provider-provider-2")?.name).toBe(
+    "provider-2 · models: 125",
+  );
+  expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
+    "Selected: provider-1 / model-1-0 · Catalog",
   );
   expect(app.shows("id:catalog-model-provider-0-model-0-0")).toBe(false);
   await app.clear("id:catalog-search");
   await app.waitFor("id:catalog-provider-provider-0");
+  await app.waitUntil(() => app.shows("id:catalog-model-provider-1-model-1-0"), {
+    timeout: 5_000,
+  });
 });
 
-test("mounted duplicate provider, model and frame rows are all rendered", async () => {
+test("mounted duplicate provider, model and frame rows preserve duplicate ids", async () => {
   const app = await launchHarness("duplicates");
   await app.waitFor("id:catalog-provider-dup", { timeout: 30_000 });
   expect(app.count("id:catalog-provider-dup")).toBe(2);
+  expect(app.count("id:catalog-provider-rail")).toBe(1);
+  expect(app.count("id:catalog-model-row")).toBe(2);
   expect(app.count("id:catalog-model-dup-same")).toBe(2);
   const catalogTexts = app.texts();
   expect(catalogTexts.filter((text) => text === "same · a · https://one.invalid/v1").length).toBe(1);
   expect(catalogTexts.filter((text) => text === "same · b · https://two.invalid/v1").length).toBe(1);
   await app.type("id:catalog-search", "same");
-  await app.waitUntil(() => app.count("id:catalog-model-dup-same") === 3, { timeout: 5_000 });
+  await app.waitUntil(() => app.count("id:catalog-model-dup-same") === 2, { timeout: 5_000 });
+  expect(app.count("id:catalog-provider-dup")).toBe(2);
+  expect(app.count("id:catalog-model-row")).toBe(2);
   const searchTexts = app.texts();
-  expect(searchTexts.filter((text) => text === "same · a · https://one.invalid/v1").length).toBe(2);
+  expect(searchTexts.filter((text) => text === "same · a · https://one.invalid/v1").length).toBe(1);
   expect(searchTexts.filter((text) => text === "same · b · https://two.invalid/v1").length).toBe(1);
   await app.clear("id:catalog-search");
   await app.waitFor("id:catalog-provider-dup");

@@ -85,7 +85,6 @@ catalog:
   providerPlaceholder: "provider"
   modelIdPlaceholder: "model-id"
   notProvided: "未提供 / 由运行时管理"
-  providerGroup: "提供方：%{provider}"
   modelCount: "模型：%{count}"
   searchPlaceholder: "搜索提供方或模型"
   noMatches: "没有匹配的提供方或模型。"

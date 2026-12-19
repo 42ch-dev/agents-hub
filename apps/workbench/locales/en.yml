@@ -70,7 +70,7 @@ policy:
   selectRuntime: "Select a runtime to inspect adaptation status."
   zeroCostGuard: "Zero-cost mode only runs fixture-scripted agentic or pure_reasoning demos and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for one_shot or real agentic sessions."
 catalog:
-  title: "Provider & Model"
+  title: "Provider & Models"
   statusReady: "Ready"
   statusUnsupported: "Unsupported"
   statusUnavailable: "Unavailable"
@@ -85,7 +85,6 @@ catalog:
   providerPlaceholder: "provider"
   modelIdPlaceholder: "model-id"
   notProvided: "Not provided / runtime-managed"
-  providerGroup: "provider: %{provider}"
   modelCount: "models: %{count}"
   searchPlaceholder: "Search providers or models"
   noMatches: "No matching providers or models."

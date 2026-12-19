@@ -403,11 +403,112 @@ export const styles = {
       placeholderColor: color("gray-900"),
     };
   },
-  get catalogScroll(): ViewStyle {
-    return { maxHeight: 320 };
+  get catalogBody(): ViewStyle {
+    return { gap: 12 };
   },
-  get catalogProviderScroll(): ViewStyle {
-    return { maxHeight: 180 };
+  get catalogDestination(): ViewStyle {
+    return { gap: 4 };
+  },
+  get catalogPicker(): ViewStyle {
+    return {
+      flexDirection: "row",
+      height: 300,
+      minHeight: 300,
+      borderWidth: 1,
+      borderColor: color("gray-500"),
+      borderRadius: 8,
+      backgroundColor: color("background-100"),
+      overflow: "hidden",
+    };
+  },
+  get catalogRail(): ViewStyle {
+    return {
+      width: "30%",
+      minWidth: 132,
+      flexDirection: "column",
+      overflow: "hidden",
+      backgroundColor: color("background-200"),
+      borderRightWidth: 1,
+      borderColor: color("gray-400"),
+    };
+  },
+  get catalogModelsColumn(): ViewStyle {
+    return { flex: 1, minWidth: 0, flexDirection: "column", overflow: "hidden" };
+  },
+  get catalogColumnHeader(): ViewStyle {
+    return {
+      height: 32,
+      minHeight: 32,
+      flexShrink: 0,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+      paddingHorizontal: 12,
+      backgroundColor: color("background-200"),
+      borderBottomWidth: 1,
+      borderColor: color("gray-400"),
+    };
+  },
+  get catalogColumnLabel(): TextStyle {
+    return { fontSize: 12, fontWeight: 500, color: color("gray-900") };
+  },
+  get catalogColumnCount(): TextStyle {
+    return { fontSize: 12, color: color("gray-900") };
+  },
+  get catalogListScroll(): ViewStyle {
+    return { flex: 1, minHeight: 0 };
+  },
+  get catalogListRow(): ViewStyle {
+    return {
+      width: "100%",
+      minHeight: 36,
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      borderWidth: 0,
+      borderRadius: 0,
+      backgroundColor: "transparent",
+    };
+  },
+  get catalogRowSelected(): ViewStyle {
+    return { backgroundColor: color("blue-100") };
+  },
+  get catalogModelRowWrap(): ViewStyle {
+    return { width: "100%" };
+  },
+  get catalogModelRow(): ViewStyle {
+    return {
+      borderBottomWidth: 1,
+      borderBottomColor: color("gray-alpha-400"),
+    };
+  },
+  get catalogModelRowSelected(): ViewStyle {
+    return {
+      backgroundColor: color("blue-100"),
+      boxShadow: `inset 3px 0 0 ${color("blue-700")}`,
+    };
+  },
+  get catalogRowText(): TextStyle {
+    return { fontSize: 13, color: color("gray-1000") };
+  },
+  get catalogRowTextSelected(): TextStyle {
+    return { color: color("blue-900"), fontWeight: 600 };
+  },
+  get catalogProviderCount(): TextStyle {
+    return { fontSize: 12, color: color("gray-900") };
+  },
+  get catalogRowCountSelected(): TextStyle {
+    return { color: color("blue-900") };
+  },
+  get catalogSelectedCheck(): TextStyle {
+    return { fontSize: 12, fontWeight: "bold", color: color("blue-900") };
+  },
+  get catalogEmpty(): TextStyle {
+    return { paddingHorizontal: 12, paddingVertical: 24, fontSize: 12, color: color("gray-900") };
   },
   get selectedMark(): TextStyle {
     return { fontSize: 12, fontWeight: "bold", color: color("green-900") };

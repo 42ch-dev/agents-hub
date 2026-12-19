@@ -282,20 +282,29 @@ export function loopbackHelperCopy(): string {
   return t("mode.loopbackHelper", { baseUrl, model });
 }
 
-export function filteredCatalogProviders(catalog: ModelCatalogView, query: string): ProviderView[] {
+export type CatalogProviderEntry = { index: number; provider: ProviderView };
+
+export function filteredCatalogProviderEntries(
+  catalog: ModelCatalogView,
+  query: string,
+): CatalogProviderEntry[] {
   const needle = query.trim().toLowerCase();
-  if (!needle) return catalog.providers;
-  const result: ProviderView[] = [];
-  for (const provider of catalog.providers) {
+  if (!needle) return catalog.providers.map((provider, index) => ({ index, provider }));
+  const result: CatalogProviderEntry[] = [];
+  catalog.providers.forEach((provider, index) => {
     const providerMatch = provider.id.toLowerCase().includes(needle);
     const models = providerMatch
       ? provider.models
       : provider.models.filter((model) => model.modelId.toLowerCase().includes(needle));
     if (providerMatch || models.length > 0) {
-      result.push({ id: provider.id, models });
+      result.push({ index, provider: { id: provider.id, models } });
     }
-  }
+  });
   return result;
+}
+
+export function filteredCatalogProviders(catalog: ModelCatalogView, query: string): ProviderView[] {
+  return filteredCatalogProviderEntries(catalog, query).map((entry) => entry.provider);
 }
 
 export function catalogProviderCount(provider: ProviderView, query: string): number {

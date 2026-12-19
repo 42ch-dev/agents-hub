@@ -10,10 +10,9 @@ import {
 } from "../../helpers/capabilities";
 import {
   catalogDestination,
-  catalogProviderCount,
   catalogReadonlyCopy,
   destinationInfoText,
-  filteredCatalogProviders,
+  filteredCatalogProviderEntries,
   isLoopbackUrl,
 } from "../../helpers/format";
 import type { WorkbenchStore } from "../../store/create-store";
@@ -24,9 +23,10 @@ import { ToggleButton } from "../common/ToggleButton";
 
 function CatalogModelRow(props: {
   providerId: string;
+  providerIndex: number;
   model: () => ModelView;
   effectiveConsent: () => DestinationView;
-  selectDestination: (destination: DestinationView) => void;
+  selectDestination: (destination: DestinationView, providerIndex: number) => void;
   loopbackLocalOnly: () => boolean;
   disabled: () => boolean;
 }) {
@@ -46,27 +46,38 @@ function CatalogModelRow(props: {
     return `${entry.modelId}${entry.api ? ` · ${entry.api}` : ""}${entry.baseUrl ? ` · ${entry.baseUrl}` : ""}`;
   };
   return (
-    <View style={styles.row}>
-      <ToggleButton
+    <View testID="catalog-model-row" style={styles.catalogModelRowWrap}>
+      <Button
         testID={`catalog-model-${props.providerId}-${props.model().modelId}`}
-        label={detail}
-        selected={selectedModel}
-        disabled={() =>
+        accessibilityLabel={detail()}
+        disabled={
           props.disabled() ||
           (props.loopbackLocalOnly() && !isLoopbackUrl(props.model().baseUrl ?? ""))
         }
-        onPress={() => props.selectDestination(destination())}
-      />
-      <If when={selectedModel()}>
-        {() => (
-          <Text
-            testID={`catalog-model-selected-${props.providerId}-${props.model().modelId}`}
-            style={styles.selectedMark}
-          >
-            ✓
-          </Text>
-        )}
-      </If>
+        selected={selectedModel()}
+        style={[
+          styles.catalogListRow,
+          styles.catalogModelRow,
+          selectedModel() && styles.catalogModelRowSelected,
+        ]}
+        selectedStyle={styles.catalogModelRowSelected}
+        disabledStyle={styles.disabledStyle}
+        onPress={() => props.selectDestination(destination(), props.providerIndex)}
+      >
+        <Text style={[styles.catalogRowText, selectedModel() && styles.catalogRowTextSelected]}>
+          {detail()}
+        </Text>
+        <If when={selectedModel()}>
+          {() => (
+            <Text
+              testID={`catalog-model-selected-${props.providerId}-${props.model().modelId}`}
+              style={styles.catalogSelectedCheck}
+            >
+              ✓
+            </Text>
+          )}
+        </If>
+      </Button>
     </View>
   );
 }
@@ -78,14 +89,34 @@ function CatalogProviderRow(props: {
   onSelect: () => void;
   disabled: () => boolean;
 }) {
+  const selected = () => props.selected();
+  const label = () =>
+    `${props.provider().id} · ${t("catalog.modelCount", { count: props.count() })}`;
   return (
-    <ToggleButton
+    <Button
       testID={`catalog-provider-${props.provider().id}`}
-      label={() => `${props.provider().id} · ${t("catalog.modelCount", { count: props.count() })}`}
-      selected={props.selected}
-      disabled={props.disabled}
+      accessibilityLabel={label()}
+      selected={selected()}
+      disabled={props.disabled()}
+      style={[styles.catalogListRow, selected() && styles.catalogRowSelected]}
+      selectedStyle={styles.catalogRowSelected}
+      disabledStyle={styles.disabledStyle}
       onPress={props.onSelect}
-    />
+    >
+      <Text
+        style={[styles.catalogRowText, selected() && styles.catalogRowTextSelected]}
+      >
+        {props.provider().id}
+      </Text>
+      <Text
+        style={[
+          styles.catalogProviderCount,
+          selected() && styles.catalogRowCountSelected,
+        ]}
+      >
+        {String(props.count())}
+      </Text>
+    </Button>
   );
 }
 
@@ -114,27 +145,30 @@ export function Catalog(props: { store: WorkbenchStore }) {
     store.opening() ||
     store.closing();
 
-  function filteredProviders(): ProviderView[] {
+  function providerEntries() {
     const current = store.catalog();
-    return current ? filteredCatalogProviders(current, catalogQuery()) : [];
+    return current ? filteredCatalogProviderEntries(current, catalogQuery()) : [];
   }
 
-  function activeProviderIndex(): number | null {
+  function activeEntryIndex(): number | null {
     const current = store.catalog();
-    if (!current || current.providers.length === 0) return null;
+    const entries = providerEntries();
+    if (!current || entries.length === 0) return null;
     const wanted = store.effectiveConsent().provider;
     const chosen = selectedProvider();
     if (
       chosen !== null &&
       chosen.catalog === current &&
-      chosen.consentProvider === wanted &&
-      chosen.index >= 0 &&
-      chosen.index < current.providers.length
+      chosen.consentProvider === wanted
     ) {
-      return chosen.index;
+      const match = entries.findIndex((entry) => entry.index === chosen.index);
+      if (match >= 0) return match;
     }
-    const match = current.providers.findIndex((provider) => provider.id === wanted);
-    return match >= 0 ? match : 0;
+    if (catalogQuery().trim() === "") {
+      const match = entries.findIndex((entry) => entry.provider.id === wanted);
+      if (match >= 0) return match;
+    }
+    return 0;
   }
 
   function chooseCatalogProvider(index: number) {
@@ -147,23 +181,23 @@ export function Catalog(props: { store: WorkbenchStore }) {
     });
   }
 
-  function activeProvider(): ProviderView | null {
-    const current = store.catalog();
-    const index = activeProviderIndex();
-    if (!current || index === null) return null;
-    return current.providers[index] ?? null;
+  function activeEntry() {
+    const entries = providerEntries();
+    const index = activeEntryIndex();
+    return index === null ? null : entries[index] ?? null;
   }
 
-  function selectCatalogDestination(destination: DestinationView) {
-    const current = store.catalog();
-    const index = current
-      ? current.providers.findIndex((provider) => provider.id === destination.provider)
-      : -1;
+  function activeProvider(): ProviderView | null {
+    return activeEntry()?.provider ?? null;
+  }
+
+  function selectCatalogDestination(destination: DestinationView, providerIndex: number) {
     store.selectCatalogDestination(destination);
-    if (current && index >= 0) {
+    const current = store.catalog();
+    if (current && providerIndex >= 0 && providerIndex < current.providers.length) {
       selectedProvider.set({
         catalog: current,
-        index,
+        index: providerIndex,
         consentProvider: destination.provider,
       });
     }
@@ -293,12 +327,106 @@ export function Catalog(props: { store: WorkbenchStore }) {
           </Button>
         </View>
       </View>
-      <Text testID="catalog-target-summary" style={styles.body}>
-        {targetSummaryText()}
-      </Text>
-      <Text testID="catalog-destination-info" style={styles.muted}>
-        {destinationInfoText(store.effectiveConsent())}
-      </Text>
+      <If when={store.catalog()}>
+        {() => (
+          <View style={styles.catalogBody}>
+            <Input
+              testID="catalog-search"
+              value={catalogQuery()}
+              onChange={(event) => catalogQuery.set(event.value)}
+              placeholder={t("catalog.searchPlaceholder")}
+              readonly={catalogDisabled()}
+              disabled={catalogDisabled()}
+              style={[styles.input, catalogDisabled() && styles.readOnlyInput]}
+              disabledStyle={styles.disabledInput}
+            />
+            <View testID="catalog-picker" style={styles.catalogPicker}>
+              <View testID="catalog-provider-rail" style={styles.catalogRail}>
+                <View style={styles.catalogColumnHeader}>
+                  <Text style={styles.catalogColumnLabel}>{t("catalog.provider")}</Text>
+                  <Text testID="catalog-provider-count" style={styles.catalogColumnCount}>
+                    {String(providerEntries().length)}
+                  </Text>
+                </View>
+                <Scroll testID="catalog-provider-scroll" style={styles.catalogListScroll}>
+                  <Each
+                    of={providerEntries()}
+                    key={(entry) => `${entry.provider.id}-${String(entry.index)}`}
+                  >
+                    {(entry) => (
+                      <CatalogProviderRow
+                        provider={() => entry().provider}
+                        count={() => entry().provider.models.length}
+                        selected={() => activeEntry()?.index === entry().index}
+                        onSelect={() => chooseCatalogProvider(entry().index)}
+                        disabled={() =>
+                          catalogDisabled() ||
+                          store.sessionOpen() ||
+                          store.opening() ||
+                          store.closing()
+                        }
+                      />
+                    )}
+                  </Each>
+                </Scroll>
+              </View>
+              <View testID="catalog-models" style={styles.catalogModelsColumn}>
+                <View style={styles.catalogColumnHeader}>
+                  <Text style={styles.catalogColumnLabel}>{t("catalog.modelId")}</Text>
+                  <Text testID="catalog-model-count" style={styles.catalogColumnCount}>
+                    {String(activeProvider()?.models.length ?? 0)}
+                  </Text>
+                </View>
+                <Scroll testID="catalog-scroll" style={styles.catalogListScroll}>
+                  <If when={activeEntry()}>
+                    {(entry) => (
+                      <Each
+                        of={entry().provider.models}
+                        key={(model, modelIndex) => `${model.modelId}-${String(modelIndex)}`}
+                      >
+                        {(model) => (
+                          <CatalogModelRow
+                            providerId={entry().provider.id}
+                            providerIndex={entry().index}
+                            model={model}
+                            effectiveConsent={() => store.effectiveConsent()}
+                            selectDestination={selectCatalogDestination}
+                            loopbackLocalOnly={() =>
+                              currentMode() === "loopback" &&
+                              selected()?.entry !== "fixture-scripted"
+                            }
+                            disabled={() =>
+                              catalogDisabled() ||
+                              store.sessionOpen() ||
+                              store.opening() ||
+                              store.closing()
+                            }
+                          />
+                        )}
+                      </Each>
+                    )}
+                  </If>
+                  <If when={activeEntry() === null}>
+                    {() => (
+                      <Text testID="catalog-no-matches" style={styles.catalogEmpty}>
+                        {t("catalog.noMatches")}
+                      </Text>
+                    )}
+                  </If>
+                </Scroll>
+              </View>
+            </View>
+          </View>
+        )}
+      </If>
+      <View style={styles.catalogDestination}>
+        <Text testID="catalog-target-summary" style={styles.body}>
+          {targetSummaryText()}
+        </Text>
+        <Text testID="catalog-destination-info" style={styles.muted}>
+          {destinationInfoText(store.effectiveConsent())}
+        </Text>
+      </View>
       <If when={inputsEditable()}>
         {() => (
           <View style={styles.entryRow}>
@@ -366,142 +494,7 @@ export function Catalog(props: { store: WorkbenchStore }) {
       </If>
       <If when={store.catalog()}>
         {(current) => (
-          <View style={styles.entryRow}>
-            <Input
-              testID="catalog-search"
-              value={catalogQuery()}
-              onChange={(event) => catalogQuery.set(event.value)}
-              placeholder={t("catalog.searchPlaceholder")}
-              readonly={catalogDisabled()}
-              disabled={catalogDisabled()}
-              style={[styles.input, catalogDisabled() && styles.readOnlyInput]}
-              disabledStyle={styles.disabledInput}
-            />
-            <If
-              when={
-                filteredCatalogProviders(current(), catalogQuery()).length === 0 &&
-                catalogQuery().trim().length > 0
-              }
-            >
-              {() => (
-                <Text testID="catalog-no-matches" style={styles.muted}>
-                  {t("catalog.noMatches")}
-                </Text>
-              )}
-            </If>
-            <If when={catalogQuery().trim().length > 0}>
-              {() => (
-                <Scroll
-                  testID="catalog-scroll"
-                  style={styles.catalogScroll}
-                  contentStyle={{ gap: 6 }}
-                >
-                  <Each
-                    of={filteredProviders()}
-                    key={(provider, index) => `${provider.id}-${String(index)}`}
-                  >
-                    {(provider) => (
-                      <View style={styles.entryRow}>
-                        <Text style={styles.label}>
-                          {t("catalog.providerGroup", { provider: provider().id })}
-                        </Text>
-                        <Each
-                          of={provider().models}
-                          key={(model, modelIndex) => `${model.modelId}-${String(modelIndex)}`}
-                        >
-                          {(model) => (
-                            <CatalogModelRow
-                              providerId={provider().id}
-                              model={model}
-                              effectiveConsent={() => store.effectiveConsent()}
-                              selectDestination={(destination) =>
-                                selectCatalogDestination(destination)
-                              }
-                              loopbackLocalOnly={() =>
-                                currentMode() === "loopback" &&
-                                selected()?.entry !== "fixture-scripted"
-                              }
-                              disabled={() =>
-                                catalogDisabled() ||
-                                store.sessionOpen() ||
-                                store.opening() ||
-                                store.closing()
-                              }
-                            />
-                          )}
-                        </Each>
-                      </View>
-                    )}
-                  </Each>
-                </Scroll>
-              )}
-            </If>
-            <If when={catalogQuery().trim().length === 0}>
-              {() => (
-                <View style={styles.entryRow}>
-                  <Scroll
-                    testID="catalog-provider-scroll"
-                    style={styles.catalogProviderScroll}
-                    contentStyle={{ gap: 4 }}
-                  >
-                    <Each
-                      of={current().providers}
-                      key={(provider, index) => `${provider.id}-${String(index)}`}
-                    >
-                      {(provider, index) => (
-                        <CatalogProviderRow
-                          provider={provider}
-                          count={() => catalogProviderCount(provider(), "")}
-                          selected={() => activeProviderIndex() === index()}
-                          onSelect={() => chooseCatalogProvider(index())}
-                          disabled={() =>
-                            catalogDisabled() ||
-                            store.sessionOpen() ||
-                            store.opening() ||
-                            store.closing()
-                          }
-                        />
-                      )}
-                    </Each>
-                  </Scroll>
-                  <Scroll
-                    testID="catalog-scroll"
-                    style={styles.catalogScroll}
-                    contentStyle={{ gap: 6 }}
-                  >
-                    <If when={activeProvider()}>
-                      {(provider) => (
-                        <Each
-                          of={provider().models}
-                          key={(model, modelIndex) => `${model.modelId}-${String(modelIndex)}`}
-                        >
-                          {(model) => (
-                            <CatalogModelRow
-                              providerId={provider().id}
-                              model={model}
-                              effectiveConsent={() => store.effectiveConsent()}
-                              selectDestination={(destination) =>
-                                selectCatalogDestination(destination)
-                              }
-                              loopbackLocalOnly={() =>
-                                currentMode() === "loopback" &&
-                                selected()?.entry !== "fixture-scripted"
-                              }
-                              disabled={() =>
-                                catalogDisabled() ||
-                                store.sessionOpen() ||
-                                store.opening() ||
-                                store.closing()
-                              }
-                            />
-                          )}
-                        </Each>
-                      )}
-                    </If>
-                  </Scroll>
-                </View>
-              )}
-            </If>
+          <View style={styles.catalogDestination}>
             <If when={!current().customizable}>
               {() => (
                 <Text testID="catalog-readonly" style={styles.muted}>
