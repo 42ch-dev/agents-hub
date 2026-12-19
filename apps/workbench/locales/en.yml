@@ -107,6 +107,7 @@ catalog:
   invalidUrl: "Base URL must be an http:// or https:// URL."
 inspector:
   title: "Runtime Inspector"
+  supportedProfiles: "Supported profiles"
   noRuntime: "No runtime selected"
   selectedRuntimeHandle: "%{entry} · %{handle}"
   selectedRuntimeInspection: "%{spelling} · inspection only (no runtime handle)"
@@ -122,8 +123,6 @@ inspector:
     ready: "Ready to chat · %{supported} of %{total} capabilities"
     notReady: "Not ready to chat · %{supported} of %{total} capabilities"
   tasks:
-    pureReasoning: "Isolated no-tools reasoning"
-    agentic: "Use tools in an agent session"
     streaming: "Chat with streaming replies"
     cancel: "Stop a reply mid-way"
     zeroToolSeal: "Keep isolated turns free of tools and history"
@@ -131,6 +130,8 @@ inspector:
     permissionPolicy: "Permission mode: deny all / allow all"
     mcpInjection: "Attach MCP tool servers"
     resume: "Resume an earlier conversation"
+    outputSchema: "Get a structured reply"
+    deadline: "Finish within the time limit"
   categories:
     notImplemented: "Not implemented yet (planned)"
     protocolUnsupported: "Not possible with this runtime's protocol"
@@ -149,14 +150,6 @@ capabilities:
   columnState: "Current state"
   columnOn: "What you can do"
   columnOff: "What you cannot do"
-  pureReasoning:
-    label: "Isolated no-tools reasoning"
-    on: "Run a sealed reasoning turn with no tools, no history and only the destination you approved."
-    off: "You cannot run isolated no-tools reasoning with this runtime."
-  agentic:
-    label: "Use tools in an agent session"
-    on: "Open an agent session and use the runtime's tools under the selected permission mode."
-    off: "You cannot open an agent session with this runtime."
   streaming:
     label: "Chat with streaming replies"
     on: "See replies, thinking steps and tool calls arrive live as they happen."
@@ -185,6 +178,14 @@ capabilities:
     label: "Resume an earlier conversation"
     on: "Continue a previous session from another process."
     off: "Every session starts fresh; earlier conversations cannot be resumed yet."
+  outputSchema:
+    label: "Get a structured reply"
+    on: "Ask the one-shot task to answer in a JSON object that matches the requested structure."
+    off: "The task reply cannot be constrained to a requested structure."
+  deadline:
+    label: "Finish within the time limit"
+    on: "The one-shot task stops and refuses if it runs longer than its 30-second deadline."
+    off: "A one-shot task cannot be bounded by a deadline."
 console:
   title: "Interactive Session Console"
   sessionOpen: "Session open · %{entry} · %{profile} · mode %{mode}"

@@ -107,6 +107,7 @@ catalog:
   invalidUrl: "基础 URL 必须是 http:// 或 https:// URL。"
 inspector:
   title: "运行时检查器"
+  supportedProfiles: "支持的任务类型"
   noRuntime: "未选择运行时"
   selectedRuntimeHandle: "%{entry} · %{handle}"
   selectedRuntimeInspection: "%{spelling} · 仅检查（无运行时句柄）"
@@ -122,8 +123,6 @@ inspector:
     ready: "可以开始聊天 · %{total} 项能力中 %{supported} 项可用"
     notReady: "尚不能聊天 · %{total} 项能力中 %{supported} 项可用"
   tasks:
-    pureReasoning: "无工具的隔离推理"
-    agentic: "在代理会话中使用工具"
     streaming: "流式回复聊天"
     cancel: "中途停止回复"
     zeroToolSeal: "确保隔离轮次不含工具和历史"
@@ -131,6 +130,8 @@ inspector:
     permissionPolicy: "权限模式：全部拒绝 / 全部允许"
     mcpInjection: "挂载 MCP 工具服务器"
     resume: "恢复之前的会话"
+    outputSchema: "获取结构化回复"
+    deadline: "在时限内完成"
   categories:
     notImplemented: "尚未实现（计划中）"
     protocolUnsupported: "此运行时的协议无法支持"
@@ -149,14 +150,6 @@ capabilities:
   columnState: "当前状态"
   columnOn: "你可以做什么"
   columnOff: "你不能做什么"
-  pureReasoning:
-    label: "无工具的隔离推理"
-    on: "可运行封口的推理轮次：不使用工具、不保留历史，且仅发往你同意的目的地。"
-    off: "当前运行时无法运行无工具的隔离推理。"
-  agentic:
-    label: "在代理会话中使用工具"
-    on: "可打开代理会话，并按所选权限模式使用运行时的工具。"
-    off: "当前运行时无法打开代理会话。"
   streaming:
     label: "流式回复聊天"
     on: "回复、思考步骤和工具调用会实时到达。"
@@ -185,6 +178,14 @@ capabilities:
     label: "恢复之前的会话"
     on: "可从另一进程继续之前的会话。"
     off: "每次都会开启新会话；之前的会话还无法恢复。"
+  outputSchema:
+    label: "获取结构化回复"
+    on: "要求单次任务按指定结构返回 JSON 对象。"
+    off: "无法将单次任务回复限定为指定结构。"
+  deadline:
+    label: "在时限内完成"
+    on: "单次任务超过 30 秒时限时会停止并拒绝。"
+    off: "无法为单次任务设置完成时限。"
 console:
   title: "交互式会话控制台"
   sessionOpen: "会话已打开 · %{entry} · %{profile} · 模式 %{mode}"

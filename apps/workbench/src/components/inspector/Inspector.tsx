@@ -2,7 +2,11 @@ import { Text, View, signal } from "nsh";
 import { Button, Collapsible } from "nsh/base";
 import type { JSX } from "nsh/jsx-runtime";
 import { t } from "nsh/i18n";
-import type { CapabilityView, ProbeView } from "agents-hub";
+import type {
+  CapabilitySupportView,
+  ProbeView,
+  PureReasoningSupportView,
+} from "agents-hub";
 import {
   adaptationCopy,
   adaptationFor,
@@ -12,13 +16,13 @@ import {
   categoryLabel,
   categoryTextStyle,
   categoryToneStyle,
-  combineSupport,
+  inspectorProfile,
   probeMode,
   selectionAdaptationFor,
 } from "../../helpers/capabilities";
-import type { ReasonCategory, TaskSupport } from "../../helpers/capabilities";
+import type { ReasonCategory } from "../../helpers/capabilities";
 import { handlePrefix } from "../../helpers/format";
-import type { Profile } from "../../helpers/format";
+import type { Profile, ProfileFilter } from "../../helpers/format";
 import type { WorkbenchStore } from "../../store/create-store";
 import { styles } from "../../theme/styles";
 import { AdaptationTag } from "../common/AdaptationTag";
@@ -26,19 +30,22 @@ import { CopyTooltip } from "../common/CopyTooltip";
 import { HintBadge } from "../common/HintBadge";
 import { RefusalCard } from "../common/RefusalCard";
 import { UserTaskList } from "../common/UserTaskList";
+import { profileLabel } from "../sidebar/ProfileGroup";
 
 function CapabilityTable(props: {
-  capabilities: () => CapabilityView | null;
-  support: () => TaskSupport | null;
+  support: () => CapabilitySupportView | null;
+  pureSupport: () => PureReasoningSupportView | null;
+  profile: () => Profile;
   supportedProfiles: () => readonly Profile[] | null;
   overrideCategory: () => ReasonCategory | null;
 }) {
   const tasks = () =>
     capabilityTasks(
-      props.capabilities(),
       props.support(),
+      props.profile(),
       props.supportedProfiles(),
       props.overrideCategory(),
+      props.pureSupport(),
     );
   return (
     <View testID="capability-table" style={styles.entryRow}>
@@ -56,7 +63,10 @@ function CapabilityTable(props: {
           <Text style={styles.label}>{t("capabilities.columnOff")}</Text>
         </View>
       </View>
-      <Each of={capabilityTableRows()} key={(row, index) => `${row.key}-${String(index)}`}>
+      <Each
+        of={capabilityTableRows(props.profile())}
+        key={(row, index) => `${row.key}-${row.label}-${String(index)}`}
+      >
         {(row) => {
           const item = row();
           const category = () =>
@@ -109,7 +119,8 @@ function CapabilityTable(props: {
   );
 }
 
-function ProbeResult(props: { probe: ProbeView }) {
+function ProbeResult(props: { probe: ProbeView; filter: () => ProfileFilter }) {
+  const profile = () => inspectorProfile(props.filter(), props.probe.supportedProfiles);
   return (
     <View testID="probe-result" style={styles.infoBox}>
       <Text style={styles.sectionTitle}>ProbeView</Text>
@@ -124,8 +135,9 @@ function ProbeResult(props: { probe: ProbeView }) {
         {t("inspector.probeHandshake", { ms: props.probe.handshakeMs.toFixed(1) })}
       </Text>
       <UserTaskList
-        capabilities={() => props.probe.negotiated}
-        support={() => combineSupport(props.probe.support, props.probe.pureReasoningSupport)}
+        support={() => props.probe.support}
+        pureSupport={() => props.probe.pureReasoningSupport}
+        profile={profile}
         supportedProfiles={() => props.probe.supportedProfiles}
         testIDPrefix="probe-cap"
       />
@@ -141,15 +153,23 @@ export function Inspector(props: { store: WorkbenchStore }) {
   const selectedAdaptationRow = () => selectionAdaptationFor(store.discovery(), store.selected());
   const selectedProfiles = (): readonly Profile[] | null =>
     store.supportedProfiles() ?? selectedAdaptationRow()?.supportedProfiles ?? null;
+  const activeProfile = (): Profile =>
+    inspectorProfile(store.profileFilter(), selectedProfiles());
 
-  function inspectorSupport(): TaskSupport | null {
-    if (selectedRuntime()) {
-      return combineSupport(store.capabilitySupport(), store.pureReasoningSupport());
-    }
+  function inspectorCapabilitySupport(): CapabilitySupportView | null {
+    if (selectedRuntime()) return store.capabilitySupport();
     const current = selected();
     if (!current) return null;
     const adaptation = adaptationFor(store.discovery(), current.entry) ?? selectedAdaptationRow();
-    return adaptation ? combineSupport(adaptation.support, adaptation.pureReasoningSupport) : null;
+    return adaptation?.support ?? null;
+  }
+
+  function inspectorPureSupport(): PureReasoningSupportView | null {
+    if (selectedRuntime()) return store.pureReasoningSupport();
+    const current = selected();
+    if (!current) return null;
+    const adaptation = adaptationFor(store.discovery(), current.entry) ?? selectedAdaptationRow();
+    return adaptation?.pureReasoningSupport ?? null;
   }
 
   function inspectorOverrideCategory(): ReasonCategory | null {
@@ -172,10 +192,11 @@ export function Inspector(props: { store: WorkbenchStore }) {
 
   function inspectorStatusText(): string {
     const summary = capabilitySummary(
-      store.capabilities(),
-      inspectorSupport(),
+      inspectorCapabilitySupport(),
+      activeProfile(),
       selectedProfiles(),
       inspectorOverrideCategory(),
+      inspectorPureSupport(),
     );
     return summary.ready
       ? t("inspector.status.ready", { supported: summary.supported, total: summary.total })
@@ -243,6 +264,37 @@ export function Inspector(props: { store: WorkbenchStore }) {
               </Text>
             )}
           </If>
+          <If when={selectedProfiles() && selectedProfiles()!.length > 0 ? selectedProfiles() : null}>
+            {(profiles) => (
+              <View
+                testID="inspector-profile-badges"
+                accessibilityLabel={t("inspector.supportedProfiles")}
+                style={styles.row}
+              >
+                <Each of={profiles()} key={(profile) => profile}>
+                  {(profile) => (
+                    <View
+                      testID={`inspector-profile-badge-${profile()}`}
+                      style={[
+                        styles.badge,
+                        activeProfile() === profile() ? styles.badgeSelected : styles.badge,
+                      ]}
+                    >
+                      <Text
+                        style={
+                          activeProfile() === profile()
+                            ? styles.badgeTextSelected
+                            : styles.badgeText
+                        }
+                      >
+                        {profileLabel(profile())}
+                      </Text>
+                    </View>
+                  )}
+                </Each>
+              </View>
+            )}
+          </If>
         </View>
         <Button
           testID="probe-button"
@@ -280,10 +332,11 @@ export function Inspector(props: { store: WorkbenchStore }) {
         )}
       </If>
       <If when={selected()}>
-        {(current) => (
+        {() => (
           <UserTaskList
-            capabilities={() => store.capabilities()}
-            support={() => inspectorSupport()}
+            support={() => inspectorCapabilitySupport()}
+            pureSupport={() => inspectorPureSupport()}
+            profile={activeProfile}
             supportedProfiles={selectedProfiles}
             overrideCategory={() => inspectorOverrideCategory()}
           />
@@ -317,8 +370,9 @@ export function Inspector(props: { store: WorkbenchStore }) {
         <If when={capabilitiesOpen()}>
           {() => (
             <CapabilityTable
-              capabilities={() => store.capabilities()}
-              support={() => inspectorSupport()}
+              support={() => inspectorCapabilitySupport()}
+              pureSupport={() => inspectorPureSupport()}
+              profile={activeProfile}
               supportedProfiles={selectedProfiles}
               overrideCategory={() => inspectorOverrideCategory()}
             />
@@ -335,7 +389,7 @@ export function Inspector(props: { store: WorkbenchStore }) {
         )}
       </If>
       <If when={store.probe()}>
-        {(result) => <ProbeResult probe={result()} />}
+        {(result) => <ProbeResult probe={result()} filter={() => store.profileFilter()} />}
       </If>
       <If when={store.probeRefusal()}>
         {(error) => (

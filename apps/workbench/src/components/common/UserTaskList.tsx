@@ -1,19 +1,20 @@
 import { Text, View } from "nsh";
-import type { CapabilityView } from "agents-hub";
+import type { CapabilitySupportView, PureReasoningSupportView } from "agents-hub";
 import {
   capabilityTasks,
   categoryLabel,
   categoryTextStyle,
   categoryToneStyle,
 } from "../../helpers/capabilities";
-import type { ReasonCategory, TaskSupport } from "../../helpers/capabilities";
+import type { ReasonCategory } from "../../helpers/capabilities";
 import type { Profile } from "../../helpers/format";
 import { styles } from "../../theme/styles";
 import { CopyTooltip } from "./CopyTooltip";
 
 export function UserTaskList(props: {
-  capabilities: () => CapabilityView | null;
-  support: () => TaskSupport | null;
+  support: () => CapabilitySupportView | null;
+  pureSupport?: () => PureReasoningSupportView | null;
+  profile: () => Profile;
   supportedProfiles: () => readonly Profile[] | null;
   overrideCategory?: () => ReasonCategory | null;
   testIDPrefix?: string;
@@ -21,10 +22,11 @@ export function UserTaskList(props: {
   const prefix = () => props.testIDPrefix ?? "cap";
   const tasks = () =>
     capabilityTasks(
-      props.capabilities(),
       props.support(),
+      props.profile(),
       props.supportedProfiles(),
       props.overrideCategory?.() ?? null,
+      props.pureSupport?.() ?? null,
     );
   return (
     <View style={styles.entryRow}>

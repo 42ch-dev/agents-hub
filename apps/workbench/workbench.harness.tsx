@@ -371,6 +371,61 @@ const CAPTURE_DISCOVERY: DiscoveryView = {
   ],
 };
 
+const AC5_CODEX_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000204",
+  entry: "codex",
+};
+const AC5_OMP_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000205",
+  entry: "omp",
+};
+const AC5_AGENTIC_SUPPORT: CapabilitySupportView = {
+  streaming: "supported",
+  cancel: "supported",
+  permissionPolicy: "supported",
+  mcpInjection: "supported",
+  resume: "supported",
+};
+const AC5_OMP_SUPPORT: CapabilitySupportView = {
+  streaming: "supported",
+  cancel: "supported",
+  permissionPolicy: "not_implemented",
+  mcpInjection: "not_implemented",
+  resume: "not_implemented",
+};
+const AC5_CODEX_PURE_SUPPORT: PureReasoningSupportView = {
+  zeroToolSeal: "protocol_unsupported",
+  destinationAttestation: "protocol_unsupported",
+};
+const AC5_DISCOVERY: DiscoveryView = {
+  runtimes: [AC5_CODEX_RUNTIME, AC5_OMP_RUNTIME],
+  notInstalled: [],
+  probeFailed: [],
+  untrusted: [],
+  adaptations: [
+    {
+      entry: "codex",
+      status: "ready",
+      reason: "none",
+      support: AC5_AGENTIC_SUPPORT,
+      supportedProfiles: profilesForEntry("codex"),
+      pureReasoningSupport: AC5_CODEX_PURE_SUPPORT,
+    },
+    {
+      entry: "omp",
+      status: "ready",
+      reason: "none",
+      support: AC5_OMP_SUPPORT,
+      supportedProfiles: profilesForEntry("omp"),
+      pureReasoningSupport: READY_PURE_SUPPORT,
+    },
+  ],
+  spellings: [
+    { spelling: "codex", entry: "codex" },
+    { spelling: "omp", entry: "omp" },
+  ],
+};
+
 function captureHub(): AgentsHub {
   return fakeHub(CAPTURE_DISCOVERY, {
     supportFor: (runtime) => CAPTURE_SUPPORTS[runtime.entry] ?? READY_SUPPORT,
@@ -430,6 +485,13 @@ function createScenarioHub(): AgentsHub {
           pureReasoningSupport: READY_PURE_SUPPORT,
           handshakeMs: 7.5,
         }),
+      });
+    case "ac5":
+      return fakeHub(AC5_DISCOVERY, {
+        supportFor: (runtime) =>
+          runtime.entry === "omp" ? AC5_OMP_SUPPORT : AC5_AGENTIC_SUPPORT,
+        pureSupportFor: (runtime) =>
+          runtime.entry === "omp" ? READY_PURE_SUPPORT : AC5_CODEX_PURE_SUPPORT,
       });
     case "support-mixed":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {

@@ -2,7 +2,6 @@ import type {
   AdaptationView,
   CapabilitySupport,
   CapabilitySupportView,
-  CapabilityView,
   DiscoveryView,
   PureReasoningSupportView,
 } from "agents-hub";
@@ -12,6 +11,29 @@ import type { Profile, ProfileFilter, Selection } from "./format";
 
 export const ADAPTATION_ORDER: AdaptationStatus[] = ["ready", "unadapted", "probe_failed"];
 export const PROFILE_ORDER: Profile[] = ["agentic", "one_shot", "pure_reasoning"];
+export type TaskKey =
+  | keyof CapabilitySupportView
+  | keyof PureReasoningSupportView
+  | "outputSchema"
+  | "deadline";
+export const AGENTIC_CORE_KEYS: TaskKey[] = [
+  "streaming",
+  "cancel",
+  "permissionPolicy",
+  "mcpInjection",
+  "resume",
+];
+export const PURE_REASONING_TASK_KEYS: TaskKey[] = [
+  "streaming",
+  "zeroToolSeal",
+  "destinationAttestation",
+];
+export const ONE_SHOT_TASK_KEYS: TaskKey[] = ["streaming", "outputSchema", "deadline"];
+export const PROFILE_TASK_KEYS: Record<Profile, readonly TaskKey[]> = {
+  agentic: AGENTIC_CORE_KEYS,
+  pure_reasoning: PURE_REASONING_TASK_KEYS,
+  one_shot: ONE_SHOT_TASK_KEYS,
+};
 
 export type AdaptationStatus = "ready" | "unadapted" | "probe_failed";
 export type AdaptationTone = "good" | "bad";
@@ -142,6 +164,19 @@ function aliasesForEntry(discovery: DiscoveryView, entry: string): string[] {
 
 export function primaryProfile(profiles: readonly Profile[]): Profile {
   return profiles[0] ?? PROFILE_ORDER[0];
+}
+
+export function inspectorProfile(
+  filter: ProfileFilter,
+  supportedProfiles: readonly Profile[] | null | undefined,
+): Profile {
+  if (
+    filter !== "all" &&
+    (supportedProfiles === null || supportedProfiles === undefined || supportedProfiles.includes(filter))
+  ) {
+    return filter;
+  }
+  return primaryProfile(supportedProfiles ?? []);
 }
 
 export function filterRowsByProfile<T extends { adaptation: AdaptationView | null }>(
@@ -320,28 +355,7 @@ export type UserTaskRow = {
   category: ReasonCategory;
 };
 
-type SupportCapability = keyof CapabilitySupportView;
-type TaskSupportKey = SupportCapability | keyof PureReasoningSupportView;
 export type TaskSupport = CapabilitySupportView & PureReasoningSupportView;
-
-const TASK_SUPPORT_KEYS: TaskSupportKey[] = [
-  "streaming",
-  "cancel",
-  "zeroToolSeal",
-  "destinationAttestation",
-  "permissionPolicy",
-  "mcpInjection",
-  "resume",
-];
-
-const CATEGORY_STRENGTH: Record<ReasonCategory, number> = {
-  supported: 0,
-  "not-implemented": 1,
-  "protocol-unsupported": 1,
-  unobserved: 2,
-  failed: 3,
-  "not-installed": 3,
-};
 
 export function taskReasonCategory(support: CapabilitySupport | null | undefined): ReasonCategory {
   switch (support) {
@@ -358,20 +372,8 @@ export function taskReasonCategory(support: CapabilitySupport | null | undefined
   }
 }
 
-function strongestCategory(categories: ReasonCategory[]): ReasonCategory {
-  let strongest: ReasonCategory = "supported";
-  for (const category of categories) {
-    if (CATEGORY_STRENGTH[category] > CATEGORY_STRENGTH[strongest]) strongest = category;
-  }
-  return strongest;
-}
-
-function taskLabel(key: string): string {
+function taskLabel(key: TaskKey): string {
   switch (key) {
-    case "pureReasoning":
-      return t("inspector.tasks.pureReasoning");
-    case "agentic":
-      return t("inspector.tasks.agentic");
     case "streaming":
       return t("inspector.tasks.streaming");
     case "cancel":
@@ -384,8 +386,12 @@ function taskLabel(key: string): string {
       return t("inspector.tasks.permissionPolicy");
     case "mcpInjection":
       return t("inspector.tasks.mcpInjection");
-    default:
+    case "resume":
       return t("inspector.tasks.resume");
+    case "outputSchema":
+      return t("inspector.tasks.outputSchema");
+    case "deadline":
+      return t("inspector.tasks.deadline");
   }
 }
 
@@ -442,49 +448,31 @@ export function combineSupport(
   };
 }
 
-const TASK_DEFINITIONS: {
-  key: string;
-  technicalId: string;
-  components: TaskSupportKey[];
-}[] = [
-  {
-    key: "pureReasoning",
-    technicalId: "pureReasoning",
-    components: ["streaming", "zeroToolSeal", "destinationAttestation"],
-  },
-  { key: "agentic", technicalId: "agentic", components: ["streaming", "cancel"] },
-  ...TASK_SUPPORT_KEYS.map((key) => ({ key, technicalId: key, components: [key] })),
-];
+function oneShotFieldCategory(supportedProfiles: readonly Profile[] | null): ReasonCategory {
+  // OneShot requests always carry outputSchema and deadlineMs in the store; admission comes from DTO profiles.
+  return supportedProfiles === null || supportedProfiles.includes("one_shot")
+    ? "supported"
+    : "protocol-unsupported";
+}
 
 export function capabilityTasks(
-  capabilities: CapabilityView | null,
   support: CapabilitySupportView | TaskSupport | null,
+  profile: Profile = "agentic",
   supportedProfiles: readonly Profile[] | null = null,
   overrideCategory: ReasonCategory | null = null,
   pureSupport?: PureReasoningSupportView | null,
 ): UserTaskRow[] {
-  void capabilities;
   const combined = combineSupport(support, pureSupport);
-  return TASK_DEFINITIONS.map((definition) => {
-    // Agentic is only admitted when the DTO says the runtime supports it.
-    const admissionBlocked: ReasonCategory | null =
-      definition.key === "agentic" &&
-      supportedProfiles !== null &&
-      !supportedProfiles.includes("agentic")
-        ? "protocol-unsupported"
-        : null;
+  return PROFILE_TASK_KEYS[profile].map((key) => {
     const category =
       overrideCategory ??
-      admissionBlocked ??
-      strongestCategory(
-        definition.components.map((component) =>
-          taskReasonCategory(combined ? combined[component] : null),
-        ),
-      );
+      (key === "outputSchema" || key === "deadline"
+        ? oneShotFieldCategory(supportedProfiles)
+        : taskReasonCategory(combined ? combined[key] : null));
     return {
-      key: definition.key,
-      technicalId: definition.technicalId,
-      label: taskLabel(definition.key),
+      key,
+      technicalId: key,
+      label: taskLabel(key),
       status: category === "supported" ? "supported" : "blocked",
       category,
     };
@@ -492,27 +480,20 @@ export function capabilityTasks(
 }
 
 export function capabilitySummary(
-  capabilities: CapabilityView | null,
   support: CapabilitySupportView | TaskSupport | null,
-  supportedProfiles?: readonly Profile[] | null,
+  profile: Profile = "agentic",
+  supportedProfiles: readonly Profile[] | null = null,
   overrideCategory: ReasonCategory | null = null,
   pureSupport?: PureReasoningSupportView | null,
 ): { ready: boolean; supported: number; total: number } {
-  void capabilities;
-  void supportedProfiles;
-  const total = TASK_SUPPORT_KEYS.length;
-  if (
-    overrideCategory === "failed" ||
-    overrideCategory === "not-installed" ||
-    overrideCategory === "not-implemented"
-  ) {
+  const rows = capabilityTasks(support, profile, supportedProfiles, null, pureSupport);
+  const total = rows.length;
+  if (overrideCategory) {
     return { ready: false, supported: 0, total };
   }
   const combined = combineSupport(support, pureSupport);
   if (!combined) return { ready: false, supported: 0, total };
-  const supported = TASK_SUPPORT_KEYS.filter(
-    (key) => taskReasonCategory(combined[key]) === "supported",
-  ).length;
+  const supported = rows.filter((row) => row.category === "supported").length;
   return {
     ready: taskReasonCategory(combined.streaming) === "supported",
     supported,
@@ -528,70 +509,83 @@ export type CapabilityTableRow = {
   offText: string;
 };
 
-export function capabilityTableRows(): CapabilityTableRow[] {
-  return [
-    {
-      key: "pureReasoning",
-      technicalId: "pureReasoning",
-      label: t("capabilities.pureReasoning.label"),
-      onText: t("capabilities.pureReasoning.on"),
-      offText: t("capabilities.pureReasoning.off"),
-    },
-    {
-      key: "agentic",
-      technicalId: "agentic",
-      label: t("capabilities.agentic.label"),
-      onText: t("capabilities.agentic.on"),
-      offText: t("capabilities.agentic.off"),
-    },
-    {
-      key: "streaming",
-      technicalId: "streaming",
-      label: t("capabilities.streaming.label"),
-      onText: t("capabilities.streaming.on"),
-      offText: t("capabilities.streaming.off"),
-    },
-    {
-      key: "cancel",
-      technicalId: "cancel",
-      label: t("capabilities.cancel.label"),
-      onText: t("capabilities.cancel.on"),
-      offText: t("capabilities.cancel.off"),
-    },
-    {
-      key: "zeroToolSeal",
-      technicalId: "zeroToolSeal",
-      label: t("capabilities.zeroToolSeal.label"),
-      onText: t("capabilities.zeroToolSeal.on"),
-      offText: t("capabilities.zeroToolSeal.off"),
-    },
-    {
-      key: "destinationAttestation",
-      technicalId: "destinationAttestation",
-      label: t("capabilities.destinationAttestation.label"),
-      onText: t("capabilities.destinationAttestation.on"),
-      offText: t("capabilities.destinationAttestation.off"),
-    },
-    {
-      key: "permissionPolicy",
-      technicalId: "permissionPolicy",
-      label: t("capabilities.permissionPolicy.label"),
-      onText: t("capabilities.permissionPolicy.on"),
-      offText: t("capabilities.permissionPolicy.off"),
-    },
-    {
-      key: "mcpInjection",
-      technicalId: "mcpInjection",
-      label: t("capabilities.mcpInjection.label"),
-      onText: t("capabilities.mcpInjection.on"),
-      offText: t("capabilities.mcpInjection.off"),
-    },
-    {
-      key: "resume",
-      technicalId: "resume",
-      label: t("capabilities.resume.label"),
-      onText: t("capabilities.resume.on"),
-      offText: t("capabilities.resume.off"),
-    },
-  ];
+function capabilityTableRow(key: TaskKey): CapabilityTableRow {
+  switch (key) {
+    case "streaming":
+      return {
+        key,
+        technicalId: key,
+        label: t("capabilities.streaming.label"),
+        onText: t("capabilities.streaming.on"),
+        offText: t("capabilities.streaming.off"),
+      };
+    case "cancel":
+      return {
+        key,
+        technicalId: key,
+        label: t("capabilities.cancel.label"),
+        onText: t("capabilities.cancel.on"),
+        offText: t("capabilities.cancel.off"),
+      };
+    case "permissionPolicy":
+      return {
+        key,
+        technicalId: key,
+        label: t("capabilities.permissionPolicy.label"),
+        onText: t("capabilities.permissionPolicy.on"),
+        offText: t("capabilities.permissionPolicy.off"),
+      };
+    case "mcpInjection":
+      return {
+        key,
+        technicalId: key,
+        label: t("capabilities.mcpInjection.label"),
+        onText: t("capabilities.mcpInjection.on"),
+        offText: t("capabilities.mcpInjection.off"),
+      };
+    case "resume":
+      return {
+        key,
+        technicalId: key,
+        label: t("capabilities.resume.label"),
+        onText: t("capabilities.resume.on"),
+        offText: t("capabilities.resume.off"),
+      };
+    case "zeroToolSeal":
+      return {
+        key,
+        technicalId: key,
+        label: t("capabilities.zeroToolSeal.label"),
+        onText: t("capabilities.zeroToolSeal.on"),
+        offText: t("capabilities.zeroToolSeal.off"),
+      };
+    case "destinationAttestation":
+      return {
+        key,
+        technicalId: key,
+        label: t("capabilities.destinationAttestation.label"),
+        onText: t("capabilities.destinationAttestation.on"),
+        offText: t("capabilities.destinationAttestation.off"),
+      };
+    case "outputSchema":
+      return {
+        key,
+        technicalId: key,
+        label: t("capabilities.outputSchema.label"),
+        onText: t("capabilities.outputSchema.on"),
+        offText: t("capabilities.outputSchema.off"),
+      };
+    case "deadline":
+      return {
+        key,
+        technicalId: key,
+        label: t("capabilities.deadline.label"),
+        onText: t("capabilities.deadline.on"),
+        offText: t("capabilities.deadline.off"),
+      };
+  }
+}
+
+export function capabilityTableRows(profile: Profile = "agentic"): CapabilityTableRow[] {
+  return PROFILE_TASK_KEYS[profile].map(capabilityTableRow);
 }

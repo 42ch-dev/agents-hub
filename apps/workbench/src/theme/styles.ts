@@ -205,8 +205,14 @@ export const styles = {
       borderColor: color("gray-500"),
     };
   },
+  get badgeSelected(): ViewStyle {
+    return { backgroundColor: color("blue-100"), borderColor: color("blue-700") };
+  },
   get badgeText(): TextStyle {
     return { fontSize: 10, color: color("gray-900"), fontWeight: "bold" };
+  },
+  get badgeTextSelected(): TextStyle {
+    return { fontSize: 10, color: color("blue-700"), fontWeight: "bold" };
   },
   get tag(): ViewStyle {
     return { borderRadius: 999, paddingHorizontal: 7, paddingVertical: 2, borderWidth: 1 };

@@ -38,6 +38,7 @@ import {
   entryProfiles,
   filteredCatalogProviders,
   filterRowsByProfile,
+  inspectorProfile,
   loopbackDefaults,
   primaryProfile,
   probeMode,
@@ -340,24 +341,27 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(app.enabled("id:profile-one_shot")).toBe(false);
   const loopbackTexts = app.texts();
   for (const label of [
-    "Isolated no-tools reasoning",
-    "Use tools in an agent session",
     "Chat with streaming replies",
     "Stop a reply mid-way",
-    "Keep isolated turns free of tools and history",
-    "Verify the destination before each prompt",
     "Permission mode: deny all / allow all",
     "Attach MCP tool servers",
     "Resume an earlier conversation",
   ]) {
     expect(loopbackTexts).toContain(label);
   }
+  for (const hidden of [
+    "Isolated no-tools reasoning",
+    "Use tools in an agent session",
+    "Keep isolated turns free of tools and history",
+    "Verify the destination before each prompt",
+    "Get a structured reply",
+    "Finish within the time limit",
+  ]) {
+    expect(loopbackTexts).not.toContain(hidden);
+  }
   for (const technicalId of [
-    "pureReasoning",
     "streaming",
     "cancel",
-    "zeroToolSeal",
-    "destinationAttestation",
     "permissionPolicy",
     "mcpInjection",
     "resume",
@@ -368,7 +372,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(app.accessibility("id:cap-reason-mcpInjection")?.name).toBe("Not implemented yet (planned)");
   expect(app.accessibility("id:cap-reason-resume")?.name).toBe("Not implemented yet (planned)");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
-    "Ready to chat · 5 of 7 capabilities",
+    "Ready to chat · 3 of 5 capabilities",
   );
 
   await app.press("id:probe-button");
@@ -385,41 +389,47 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   if (app.shows("id:runtime-omp")) {
     await app.press("id:runtime-omp");
     await app.waitUntil(
-      () => app.shows("id:cap-permissionPolicy") && !app.enabled("id:policy-allowAll"),
+      () => app.shows("id:cap-reason-zeroToolSeal") && !app.enabled("id:policy-allowAll"),
       { timeout: 15_000 },
     );
     expect(app.enabled("id:policy-allowAll")).toBe(false);
-    expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe(
-      "Not implemented yet (planned)",
-    );
+    expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
+    expect(app.accessibility("id:cap-reason-zeroToolSeal")?.name).toBe("✓");
+    expect(app.accessibility("id:cap-reason-destinationAttestation")?.name).toBe("✓");
     expect(app.accessibility("id:inspector-status")?.name).toBe(
-      "Ready to chat · 4 of 7 capabilities",
+      "Ready to chat · 3 of 3 capabilities",
     );
-    expect(app.accessibility("id:cap-reason-agentic")?.name).toBe(
-      "Not possible with this runtime's protocol",
-    );
+    expect(app.shows("id:cap-reason-agentic")).toBe(false);
+    expect(app.shows("id:cap-reason-permissionPolicy")).toBe(false);
+    expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+    expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
   }
 });
 
-test("omp agentic is protocol-unsupported in Inspector and ProbeResult", async () => {
+test("omp Inspector and ProbeResult stay PureReasoning-scoped with no protocol-unsupported noise", async () => {
   const app = await launchHarness("omp-probe");
-  await app.waitFor("id:cap-reason-agentic", { timeout: 30_000 });
-  expect(app.texts()).toContain("Ready to chat · 4 of 7 capabilities");
-  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
-  expect(app.accessibility("id:cap-reason-pureReasoning")?.name).toBe("✓");
-  expect(app.accessibility("id:cap-reason-agentic")?.name).toBe(
-    "Not possible with this runtime's protocol",
-  );
-  expect(app.viewStyle("id:cap-reason-agentic")?.backgroundColor).toBe("#f1f3f5ff");
+  await app.waitFor("id:cap-reason-zeroToolSeal", { timeout: 30_000 });
+  expect(app.texts()).toContain("Ready to chat · 3 of 3 capabilities");
+  expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
+  expect(app.shows("id:inspector-profile-badge-one_shot")).toBe(false);
+  for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  for (const key of ["cancel", "permissionPolicy", "mcpInjection", "resume", "outputSchema", "deadline"]) {
+    expect(app.shows(`id:cap-reason-${key}`)).toBe(false);
+  }
+  expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 
   await app.press("id:probe-button");
   await app.waitFor("id:probe-result", { timeout: 15_000 });
-  expect(app.accessibility("id:probe-cap-reason-streaming")?.name).toBe("✓");
-  expect(app.accessibility("id:probe-cap-reason-pureReasoning")?.name).toBe("✓");
-  expect(app.accessibility("id:probe-cap-reason-agentic")?.name).toBe(
-    "Not possible with this runtime's protocol",
-  );
-  expect(app.viewStyle("id:probe-cap-reason-agentic")?.backgroundColor).toBe("#f1f3f5ff");
+  for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
+    expect(app.accessibility(`id:probe-cap-reason-${key}`)?.name).toBe("✓");
+  }
+  for (const key of ["agentic", "pureReasoning", "cancel", "outputSchema"]) {
+    expect(app.shows(`id:probe-cap-reason-${key}`)).toBe(false);
+  }
+  expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 });
 
 test("fixture-scripted permission modes decide allowAll and denyAll with full reclaim proof", async () => {
@@ -514,9 +524,16 @@ test("streaming frames, pure_reasoning refusal cards and probe refusal render st
 
 });
 
-test("adaptation controls and agentic task stay separated from permissionPolicy", () => {
-  const tasks = capabilityTasks(UNMANAGED_CAPABILITIES, UNMANAGED_SUPPORT);
-  expect(tasks.find((task) => task.key === "agentic")?.category).toBe("supported");
+test("adaptation controls stay separated from permissionPolicy in Agentic tasks", () => {
+  const tasks = capabilityTasks(UNMANAGED_SUPPORT, "agentic");
+  expect(tasks.map((task) => task.key)).toEqual([
+    "streaming",
+    "cancel",
+    "permissionPolicy",
+    "mcpInjection",
+    "resume",
+  ]);
+  expect(tasks.find((task) => task.key === "streaming")?.category).toBe("supported");
   expect(tasks.find((task) => task.key === "permissionPolicy")?.category).toBe("not-implemented");
 
   expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
@@ -616,7 +633,7 @@ test("unsupported model catalog shows explicit reason and disables Customize wit
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
-  expect(app.accessibility("id:cap-reason-agentic")?.name).toBe("✓");
+  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
   expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe("✓");
 
   await app.fake("agents-hub", "script", ["catalog unsupported"]);
@@ -624,7 +641,7 @@ test("unsupported model catalog shows explicit reason and disables Customize wit
   await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
   const texts = app.texts();
   expect(texts).toContain(CATALOG_UNSUPPORTED_COPY);
-  expect(app.accessibility("id:cap-reason-agentic")?.name).toBe("✓");
+  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
   expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe("✓");
   expect(app.enabled("id:catalog-customize")).toBe(false);
   expect(app.shows("id:consent-provider")).toBe(false);
@@ -903,13 +920,22 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
   await settle();
   expect(store.selectedRuntime()?.entry).toBe("omp");
   expect(store.capabilitySupport()).toEqual(UNMANAGED_SUPPORT);
+  expect(inspectorProfile("all", store.supportedProfiles())).toBe("pure_reasoning");
+  expect(inspectorProfile("one_shot", store.supportedProfiles())).toBe("pure_reasoning");
   const tasks = capabilityTasks(
-    store.capabilities()!,
     store.capabilitySupport(),
+    inspectorProfile("all", store.supportedProfiles()),
     store.supportedProfiles(),
+    null,
+    store.pureReasoningSupport(),
   );
-  expect(tasks.find((task) => task.key === "agentic")?.category).toBe("protocol-unsupported");
-  expect(tasks.find((task) => task.key === "permissionPolicy")?.category).toBe("not-implemented");
+  expect(tasks.map((task) => task.key)).toEqual([
+    "streaming",
+    "zeroToolSeal",
+    "destinationAttestation",
+  ]);
+  expect(tasks.every((task) => task.category === "supported")).toBe(true);
+  expect(tasks.find((task) => task.key === "permissionPolicy")).toBe(undefined);
   expect(adaptationFor(store.discovery(), "omp")?.status).toBe("ready");
   expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
   expect(adaptationCopy("ready", "none")).toBe("Driver registered and runtime discovered; per-capability support is shown in the task list.");
@@ -1672,6 +1698,73 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.shows("id:bucket-attention")).toBe(true);
 });
 
+test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 OneShot without noise", async () => {
+  const app = await launchHarness("ac5");
+  await app.waitFor("id:runtime-codex", { timeout: 30_000 });
+  await app.waitFor("id:cap-reason-streaming");
+
+  // Agentic: 5 core capabilities only; codex PureReasoning protocol_unsupported never leaks.
+  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-one_shot")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(false);
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 5 of 5 capabilities",
+  );
+  expect(countLayoutTestIDs(app.layoutTree(), "cap-reason-")).toBe(5);
+  for (const key of ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  for (const key of ["zeroToolSeal", "destinationAttestation", "outputSchema", "deadline"]) {
+    expect(app.shows(`id:cap-${key}`)).toBe(false);
+  }
+  expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
+
+  // One-Shot: streaming + existing OneShot outputSchema/deadline.
+  await app.press("id:profile-filter-one_shot");
+  await app.waitFor("id:cap-reason-outputSchema");
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 3 of 3 capabilities",
+  );
+  expect(countLayoutTestIDs(app.layoutTree(), "cap-reason-")).toBe(3);
+  for (const key of ["streaming", "outputSchema", "deadline"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  for (const key of ["cancel", "permissionPolicy", "resume", "zeroToolSeal", "destinationAttestation"]) {
+    expect(app.shows(`id:cap-reason-${key}`)).toBe(false);
+  }
+  expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
+
+  // PureReasoning: only for omp (DTO supportedProfiles).
+  await app.press("id:profile-filter-pure_reasoning");
+  await app.press("id:runtime-omp");
+  await app.waitFor("id:cap-reason-zeroToolSeal");
+  expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
+  expect(app.shows("id:inspector-profile-badge-one_shot")).toBe(false);
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 3 of 3 capabilities",
+  );
+  expect(countLayoutTestIDs(app.layoutTree(), "cap-reason-")).toBe(3);
+  for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  for (const key of ["cancel", "permissionPolicy", "mcpInjection", "resume", "outputSchema", "deadline"]) {
+    expect(app.shows(`id:cap-reason-${key}`)).toBe(false);
+  }
+  expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
+
+  expect(app.accessibility("id:capability-table-toggle")?.expanded).toBe(false);
+  await app.press("id:capability-table-toggle");
+  await app.waitFor("id:capability-table");
+  expect(app.accessibility("id:capability-table-toggle")?.expanded).toBe(true);
+  for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
+    expect(app.count(`id:capability-row-${key}`)).toBe(1);
+  }
+  for (const key of ["cancel", "permissionPolicy", "outputSchema", "deadline"]) {
+    expect(app.shows(`id:capability-row-${key}`)).toBe(false);
+  }
+});
+
 test("runtimeProfileGroups derives primary groups and strict filters from supportedProfiles", () => {
   const discovery: DiscoveryView = {
     runtimes: [CODEX_RUNTIME, OMP_RUNTIME, FIXTURE_RUNTIME],
@@ -1802,25 +1895,21 @@ test("theme toggle switches light and dark tokens", async () => {
   expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#e4f5ebff");
 });
 
-test("capability table is collapsed by default and expands to nine user-language rows", async () => {
+test("capability table is collapsed by default and expands to five Agentic user-language rows", async () => {
   const app = await launch();
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
   expect(app.shows("id:capability-table")).toBe(false);
-  expect(app.shows("id:capability-row-pureReasoning")).toBe(false);
+  expect(app.shows("id:capability-row-streaming")).toBe(false);
   expect(app.accessibility("id:capability-table-toggle")?.expanded).toBe(false);
   await app.press("id:capability-table-toggle");
   await app.waitFor("id:capability-table");
   expect(app.accessibility("id:capability-table-toggle")?.expanded).toBe(true);
   const rows = capabilityTableRows();
   expect(rows.map((row) => row.key)).toEqual([
-    "pureReasoning",
-    "agentic",
     "streaming",
     "cancel",
-    "zeroToolSeal",
-    "destinationAttestation",
     "permissionPolicy",
     "mcpInjection",
     "resume",
@@ -1844,19 +1933,18 @@ test("capability table is collapsed by default and expands to nine user-language
     expect(texts).toContain(row.onText);
     expect(texts).toContain(row.offText);
   }
-  expect(app.shows("id:capability-tip-pureReasoning")).toBe(true);
+  expect(app.shows("id:capability-tip-streaming")).toBe(true);
   for (const technicalId of [
-    "pureReasoning",
-    "zeroToolSeal",
-    "destinationAttestation",
+    "streaming",
     "permissionPolicy",
     "mcpInjection",
+    "resume",
   ]) {
     expect(texts).not.toContain(technicalId);
   }
   await app.scroll("id:main-scroll", 800);
-  const tableTip = await tooltipTexts(app, "id:capability-tip-pureReasoning");
-  expect(tableTip).toContain("pureReasoning");
+  const tableTip = await tooltipTexts(app, "id:capability-tip-streaming");
+  expect(tableTip).toContain("streaming");
 });
 
 test("model selection marker, selected style and target summary react to click and Customize drafts", async () => {
@@ -2303,7 +2391,7 @@ test("validateDestination and probeMode enforce loopback, URL and untrusted-prob
   expect(probeMode("probe_failed", false)).toBe("retry");
 });
 
-test("support DTO maps reason categories and derived tasks take the strongest blocking category", () => {
+test("support DTO maps reason categories and profile-scoped tasks stay exact", () => {
   expect(taskReasonCategory("supported")).toBe("supported");
   expect(taskReasonCategory("not_implemented")).toBe("not-implemented");
   expect(taskReasonCategory("protocol_unsupported")).toBe("protocol-unsupported");
@@ -2318,138 +2406,176 @@ test("support DTO maps reason categories and derived tasks take the strongest bl
     resume: "not_implemented",
   };
   const tasks = capabilityTasks(
-    READY_CAPABILITIES,
     mixedSupport,
+    "agentic",
     profilesForEntry("codex"),
     null,
     MIXED_PURE_SUPPORT,
   );
   const byKey = (rows: UserTaskRow[], key: string) => rows.find((row) => row.key === key);
+  expect(tasks.map((row) => row.key)).toEqual([
+    "streaming",
+    "cancel",
+    "permissionPolicy",
+    "mcpInjection",
+    "resume",
+  ]);
   expect(byKey(tasks, "streaming")).toMatchObject({ status: "supported", category: "supported" });
   expect(byKey(tasks, "cancel")).toMatchObject({ status: "blocked", category: "unobserved" });
-  expect(byKey(tasks, "agentic")?.category).toBe("unobserved");
-  expect(byKey(tasks, "pureReasoning")?.category).toBe("unobserved");
-  expect(byKey(tasks, "zeroToolSeal")?.category).toBe("protocol-unsupported");
-  expect(byKey(tasks, "destinationAttestation")?.category).toBe("unobserved");
   expect(byKey(tasks, "permissionPolicy")?.category).toBe("not-implemented");
   expect(byKey(tasks, "mcpInjection")?.category).toBe("protocol-unsupported");
   expect(byKey(tasks, "resume")?.category).toBe("not-implemented");
-  expect(byKey(tasks, "agentic")?.technicalId).toBe("agentic");
+  for (const absent of [
+    "agentic",
+    "pureReasoning",
+    "zeroToolSeal",
+    "destinationAttestation",
+    "outputSchema",
+    "deadline",
+  ]) {
+    expect(byKey(tasks, absent)).toBe(undefined);
+  }
+
+  const pureTasks = capabilityTasks(
+    OMP_SUPPORT,
+    "pure_reasoning",
+    profilesForEntry("omp"),
+    null,
+    READY_PURE_SUPPORT,
+  );
+  expect(pureTasks.map((row) => row.key)).toEqual([
+    "streaming",
+    "zeroToolSeal",
+    "destinationAttestation",
+  ]);
+  expect(pureTasks.every((row) => row.category === "supported")).toBe(true);
 
   const blockedPure = capabilityTasks(
-    READY_CAPABILITIES,
     READY_SUPPORT,
-    undefined,
+    "pure_reasoning",
+    profilesForEntry("omp"),
     null,
     {
       ...READY_PURE_SUPPORT,
       zeroToolSeal: "not_implemented",
     },
   );
-  expect(byKey(blockedPure, "pureReasoning")?.category).toBe("not-implemented");
-  const unconfirmedAgentic = capabilityTasks(READY_CAPABILITIES, {
-    ...READY_SUPPORT,
-    streaming: "unobserved",
-    cancel: "not_implemented",
-  });
-  expect(byKey(unconfirmedAgentic, "agentic")?.category).toBe("unobserved");
-
-  const failed = capabilityTasks(READY_CAPABILITIES, mixedSupport, profilesForEntry("omp"), "failed");
-  expect(failed.every((row) => row.category === "failed" && row.status === "blocked")).toBe(true);
-  const notInstalled = capabilityTasks(null, mixedSupport, profilesForEntry("kimi"), "not-installed");
-  expect(notInstalled.every((row) => row.category === "not-installed")).toBe(true);
-
-  const codexSupported = capabilityTasks(
-    READY_CAPABILITIES,
-    OMP_SUPPORT,
-    profilesForEntry("codex"),
-    null,
-    READY_PURE_SUPPORT,
-  );
-  expect(byKey(codexSupported, "agentic")?.category).toBe("supported");
-  const ompSupported = capabilityTasks(
-    READY_CAPABILITIES,
-    OMP_SUPPORT,
+  expect(byKey(blockedPure, "zeroToolSeal")?.category).toBe("not-implemented");
+  expect(byKey(blockedPure, "streaming")?.category).toBe("supported");
+  const mixedPure = capabilityTasks(
+    READY_SUPPORT,
+    "pure_reasoning",
     profilesForEntry("omp"),
     null,
-    READY_PURE_SUPPORT,
+    MIXED_PURE_SUPPORT,
   );
-  expect(byKey(ompSupported, "agentic")).toMatchObject({
-    status: "blocked",
-    category: "protocol-unsupported",
-  });
-  expect(byKey(ompSupported, "pureReasoning")?.category).toBe("supported");
-  const ompProtocol = capabilityTasks(READY_CAPABILITIES, {
-    ...OMP_SUPPORT,
-    cancel: "protocol_unsupported",
-  }, profilesForEntry("omp"), null, READY_PURE_SUPPORT);
-  expect(byKey(ompProtocol, "agentic")?.category).toBe("protocol-unsupported");
+  expect(byKey(mixedPure, "zeroToolSeal")?.category).toBe("protocol-unsupported");
+  expect(byKey(mixedPure, "destinationAttestation")?.category).toBe("unobserved");
+
+  const oneShotTasks = capabilityTasks(READY_SUPPORT, "one_shot", profilesForEntry("codex"));
+  expect(oneShotTasks.map((row) => row.key)).toEqual(["streaming", "outputSchema", "deadline"]);
+  expect(oneShotTasks.every((row) => row.category === "supported")).toBe(true);
+
+  const unconfirmedAgentic = capabilityTasks(
+    { ...READY_SUPPORT, streaming: "unobserved", cancel: "not_implemented" },
+    "agentic",
+    profilesForEntry("codex"),
+  );
+  expect(byKey(unconfirmedAgentic, "streaming")?.category).toBe("unobserved");
+  expect(byKey(unconfirmedAgentic, "cancel")?.category).toBe("not-implemented");
+
+  expect(inspectorProfile("all", profilesForEntry("codex"))).toBe("agentic");
+  expect(inspectorProfile("one_shot", profilesForEntry("codex"))).toBe("one_shot");
+  expect(inspectorProfile("pure_reasoning", profilesForEntry("codex"))).toBe("agentic");
+  expect(inspectorProfile("all", profilesForEntry("omp"))).toBe("pure_reasoning");
+  expect(inspectorProfile("one_shot", profilesForEntry("omp"))).toBe("pure_reasoning");
+  expect(inspectorProfile("pure_reasoning", profilesForEntry("omp"))).toBe("pure_reasoning");
+
+  const failed = capabilityTasks(mixedSupport, "agentic", profilesForEntry("omp"), "failed");
+  expect(failed.length).toBe(5);
+  expect(failed.every((row) => row.category === "failed" && row.status === "blocked")).toBe(true);
+  const notInstalled = capabilityTasks(mixedSupport, "agentic", profilesForEntry("kimi"), "not-installed");
+  expect(notInstalled.every((row) => row.category === "not-installed")).toBe(true);
 
   expect(
     capabilitySummary(
-      READY_CAPABILITIES,
       OMP_SUPPORT,
+      "pure_reasoning",
       profilesForEntry("omp"),
       null,
       READY_PURE_SUPPORT,
     ),
-  ).toEqual({
+  ).toEqual({ ready: true, supported: 3, total: 3 });
+  expect(capabilitySummary(READY_SUPPORT, "agentic", profilesForEntry("codex"))).toEqual({
     ready: true,
-    supported: 4,
-    total: 7,
+    supported: 3,
+    total: 5,
+  });
+  expect(capabilitySummary(READY_SUPPORT, "one_shot", profilesForEntry("codex"))).toEqual({
+    ready: true,
+    supported: 3,
+    total: 3,
   });
   expect(
     capabilitySummary(
-      READY_CAPABILITIES,
       OMP_SUPPORT,
+      "pure_reasoning",
       profilesForEntry("omp"),
       "failed",
       READY_PURE_SUPPORT,
     ),
-  ).toEqual({
-    ready: false,
-    supported: 0,
-    total: 7,
-  });
+  ).toEqual({ ready: false, supported: 0, total: 3 });
   expect(
     capabilitySummary(
-      READY_CAPABILITIES,
       OMP_SUPPORT,
+      "pure_reasoning",
       profilesForEntry("omp"),
       "not-installed",
       READY_PURE_SUPPORT,
     ),
-  ).toEqual({
-    ready: false,
-    supported: 0,
-    total: 7,
-  });
+  ).toEqual({ ready: false, supported: 0, total: 3 });
   expect(
     capabilitySummary(
-      READY_CAPABILITIES,
       OMP_SUPPORT,
+      "pure_reasoning",
       profilesForEntry("omp"),
       "not-implemented",
       READY_PURE_SUPPORT,
     ),
-  ).toEqual({
-    ready: false,
-    supported: 0,
-    total: 7,
-  });
+  ).toEqual({ ready: false, supported: 0, total: 3 });
   expect(
     capabilitySummary(
-      READY_CAPABILITIES,
       { ...READY_SUPPORT, streaming: "unobserved" },
-      undefined,
+      "agentic",
+      profilesForEntry("codex"),
       null,
       READY_PURE_SUPPORT,
     ),
-  ).toEqual({ ready: false, supported: 4, total: 7 });
+  ).toEqual({ ready: false, supported: 2, total: 5 });
 
   const rows = capabilityTableRows();
-  expect(rows.length).toBe(9);
-  for (const row of rows) {
+  expect(rows.map((row) => row.key)).toEqual([
+    "streaming",
+    "cancel",
+    "permissionPolicy",
+    "mcpInjection",
+    "resume",
+  ]);
+  expect(capabilityTableRows("pure_reasoning").map((row) => row.key)).toEqual([
+    "streaming",
+    "zeroToolSeal",
+    "destinationAttestation",
+  ]);
+  expect(capabilityTableRows("one_shot").map((row) => row.key)).toEqual([
+    "streaming",
+    "outputSchema",
+    "deadline",
+  ]);
+  for (const row of [
+    ...rows,
+    ...capabilityTableRows("pure_reasoning"),
+    ...capabilityTableRows("one_shot"),
+  ]) {
     expect(row.label.length).toBeGreaterThan(0);
     expect(row.onText.length).toBeGreaterThan(0);
     expect(row.offText.length).toBeGreaterThan(0);
@@ -2462,26 +2588,29 @@ test("Inspector renders support categories with reason styles, header status and
   const app = await launchHarness("support-mixed");
   await app.waitFor("id:cap-reason-streaming", { timeout: 30_000 });
   const texts = app.texts();
-  expect(texts).toContain("Ready to chat · 1 of 7 capabilities");
+  expect(texts).toContain("Ready to chat · 1 of 5 capabilities");
   for (const label of [
-    "Isolated no-tools reasoning",
-    "Use tools in an agent session",
     "Chat with streaming replies",
     "Stop a reply mid-way",
-    "Keep isolated turns free of tools and history",
-    "Verify the destination before each prompt",
     "Permission mode: deny all / allow all",
     "Attach MCP tool servers",
     "Resume an earlier conversation",
   ]) {
     expect(texts).toContain(label);
   }
+  for (const hidden of [
+    "Isolated no-tools reasoning",
+    "Use tools in an agent session",
+    "Keep isolated turns free of tools and history",
+    "Verify the destination before each prompt",
+    "Get a structured reply",
+    "Finish within the time limit",
+  ]) {
+    expect(texts).not.toContain(hidden);
+  }
   for (const technicalId of [
-    "pureReasoning",
     "streaming",
     "cancel",
-    "zeroToolSeal",
-    "destinationAttestation",
     "permissionPolicy",
     "mcpInjection",
     "resume",
@@ -2492,15 +2621,6 @@ test("Inspector renders support categories with reason styles, header status and
   expect(app.accessibility("id:cap-reason-cancel")?.name).toBe(
     "Not confirmed on this machine — click Probe",
   );
-  expect(app.accessibility("id:cap-reason-agentic")?.name).toBe(
-    "Not confirmed on this machine — click Probe",
-  );
-  expect(app.accessibility("id:cap-reason-pureReasoning")?.name).toBe(
-    "Not confirmed on this machine — click Probe",
-  );
-  expect(app.accessibility("id:cap-reason-zeroToolSeal")?.name).toBe(
-    "Not possible with this runtime's protocol",
-  );
   expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe(
     "Not implemented yet (planned)",
   );
@@ -2510,11 +2630,13 @@ test("Inspector renders support categories with reason styles, header status and
   expect(app.accessibility("id:cap-reason-resume")?.name).toBe(
     "Not implemented yet (planned)",
   );
+  expect(app.shows("id:cap-reason-zeroToolSeal")).toBe(false);
+  expect(app.shows("id:cap-reason-agentic")).toBe(false);
   expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#e4f5ebff");
   expect(app.viewStyle("id:cap-reason-permissionPolicy")?.backgroundColor).toBe("#f1f3f5ff");
-  expect(app.viewStyle("id:cap-reason-zeroToolSeal")?.backgroundColor).toBe("#f1f3f5ff");
+  expect(app.viewStyle("id:cap-reason-mcpInjection")?.backgroundColor).toBe("#f1f3f5ff");
   expect(app.viewStyle("id:cap-reason-cancel")?.backgroundColor).toBe("#fff1d9ff");
-  for (const key of ["streaming", "cancel", "agentic", "pureReasoning", "zeroToolSeal", "permissionPolicy", "mcpInjection", "resume"]) {
+  for (const key of ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]) {
     expect(app.viewStyle(`id:cap-reason-${key}`)?.backgroundColor).not.toBe("#fcebeaff");
   }
   const techTip = await tooltipTexts(app, "id:cap-streaming");
@@ -2524,10 +2646,13 @@ test("Inspector renders support categories with reason styles, header status and
   await app.waitFor("id:probe-result", { timeout: 15_000 });
   expect(app.accessibility("id:probe-cap-reason-streaming")?.name).toBe("✓");
   expect(app.accessibility("id:probe-cap-reason-cancel")?.name).toBe("✓");
+  expect(app.accessibility("id:probe-cap-reason-permissionPolicy")?.name).toBe("✓");
   expect(app.accessibility("id:probe-cap-reason-mcpInjection")?.name).toBe("✓");
   expect(app.accessibility("id:probe-cap-reason-resume")?.name).toBe(
     "Not implemented yet (planned)",
   );
+  expect(app.shows("id:probe-cap-reason-zeroToolSeal")).toBe(false);
+  expect(app.shows("id:probe-cap-reason-outputSchema")).toBe(false);
 });
 
 test("inspection selections render Not installed and failure categories with cause", async () => {
@@ -2537,23 +2662,14 @@ test("inspection selections render Not installed and failure categories with cau
   await app.waitFor("id:bucket-row-notInstalled-kimi");
   await app.press("id:bucket-row-notInstalled-kimi");
   await app.waitFor("id:cap-reason-streaming");
-  const taskKeys = [
-    "pureReasoning",
-    "agentic",
-    "streaming",
-    "cancel",
-    "zeroToolSeal",
-    "destinationAttestation",
-    "permissionPolicy",
-    "mcpInjection",
-    "resume",
-  ];
+  const taskKeys = ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"];
   for (const key of taskKeys) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Not installed");
   }
+  expect(app.shows("id:cap-reason-zeroToolSeal")).toBe(false);
   expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#f1f3f5ff");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
-    "Not ready to chat · 0 of 7 capabilities",
+    "Not ready to chat · 0 of 5 capabilities",
   );
   expect(app.shows("id:inspector-task-cause")).toBe(false);
 
@@ -2562,11 +2678,11 @@ test("inspection selections render Not installed and failure categories with cau
   for (const key of taskKeys) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Failed on this machine");
   }
-  expect(app.viewStyle("id:cap-reason-agentic")?.backgroundColor).toBe("#fcebeaff");
+  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#fcebeaff");
   expect(app.shows("id:inspector-task-cause")).toBe(true);
   expect(app.texts()).toContain("The runtime file failed trust checks.");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
-    "Not ready to chat · 0 of 7 capabilities",
+    "Not ready to chat · 0 of 5 capabilities",
   );
 
   await app.press("id:bucket-row-attention-hermes");
@@ -2574,8 +2690,8 @@ test("inspection selections render Not installed and failure categories with cau
     () => app.texts().includes("Probe failed: capabilities are unconfirmed. Probe again."),
     { timeout: 5_000 },
   );
-  expect(app.accessibility("id:cap-reason-pureReasoning")?.name).toBe("Failed on this machine");
-  expect(app.viewStyle("id:cap-reason-pureReasoning")?.backgroundColor).toBe("#fcebeaff");
+  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("Failed on this machine");
+  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#fcebeaff");
 });
 
 test("driver_not_registered inspection stays neutral, not-ready and without failure red", async () => {
@@ -2585,17 +2701,7 @@ test("driver_not_registered inspection stays neutral, not-ready and without fail
   await app.waitFor("id:bucket-row-notInstalled-devin");
   await app.press("id:bucket-row-notInstalled-devin");
   await app.waitFor("id:cap-reason-streaming");
-  const taskKeys = [
-    "pureReasoning",
-    "agentic",
-    "streaming",
-    "cancel",
-    "zeroToolSeal",
-    "destinationAttestation",
-    "permissionPolicy",
-    "mcpInjection",
-    "resume",
-  ];
+  const taskKeys = ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"];
   const texts = app.texts();
   expect(texts).not.toContain("Failed on this machine");
   expect(app.shows("id:inspector-task-cause")).toBe(false);
@@ -2605,7 +2711,7 @@ test("driver_not_registered inspection stays neutral, not-ready and without fail
   }
   expect(texts).toContain("No headless driver is registered for this runtime in this build.");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
-    "Not ready to chat · 0 of 7 capabilities",
+    "Not ready to chat · 0 of 5 capabilities",
   );
 });
 
@@ -3134,7 +3240,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     expect(app.texts()).toContain("agents-hub workbench");
     expect(app.texts()).toContain("Read-only: fixture_managed_destination");
     expect(app.texts()).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
-    expect(app.texts()).toContain("Ready to chat · 5 of 7 capabilities");
+    expect(app.texts()).toContain("Ready to chat · 3 of 5 capabilities");
     expect(app.texts()).toContain("Chat with streaming replies");
     expect(app.texts()).toContain("Not implemented yet (planned)");
 
@@ -3156,7 +3262,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     expect(zhTexts).toContain("能力说明表");
     expect(zhTexts).toContain("只读：夹具管理目的地");
     expect(zhTexts).toContain("已注册驱动并发现运行时；各项能力支持情况见任务列表。");
-    expect(zhTexts).toContain("可以开始聊天 · 7 项能力中 5 项可用");
+    expect(zhTexts).toContain("可以开始聊天 · 5 项能力中 3 项可用");
     expect(zhTexts).toContain("流式回复聊天");
     expect(zhTexts).toContain("尚未实现（计划中）");
     expect(zhTexts).toContain("已选择：fixture / fixture-model · 回环默认值");
@@ -3219,10 +3325,12 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     expect(enTexts).toContain("One-Shot");
     expect(enTexts).toContain("Pure Reasoning");
     expect(enTexts).toContain("Read-only: fixture_managed_destination");
-    expect(enTexts).toContain("Ready to chat · 5 of 7 capabilities");
+    expect(enTexts).toContain("Ready to chat · 3 of 5 capabilities");
     expect(enTexts).toContain("Chat with streaming replies");
     expect(enTexts).toContain("Not implemented yet (planned)");
     expect(enTexts).toContain("What you can do");
+    expect(enTexts).toContain("Attach MCP tool servers");
+    expect(enTexts).not.toContain("挂载 MCP 工具服务器");
     expect(enTexts).not.toContain("你可以做什么");
     expect(enTexts).toContain("Selected: fixture / fixture-model · Loopback default");
     expect(enTexts).toContain(

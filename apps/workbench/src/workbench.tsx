@@ -55,6 +55,7 @@ export {
   capabilityTableRows,
   capabilityTasks,
   filterRowsByProfile,
+  inspectorProfile,
   primaryProfile,
   probeMode,
   PROFILE_ORDER,
