@@ -634,7 +634,7 @@ fn run_dsh_probe_loop() {
             jsonrpc_respond(
                 &mut out,
                 &id,
-                json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}}),
+                json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "fixture"}}),
             );
         }
     }
@@ -703,7 +703,7 @@ fn run_dsh_runtime() {
             "initialize" => jsonrpc_respond(
                 &mut out,
                 &id,
-                json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "0.2.4"}}),
+                json!({"serverInfo": {"name": "deepseek-harness-sdk-runtime", "version": "fixture"}}),
             ),
             "session/prompt" => {
                 increment_prompt(Some(&cwd.join("prompt-count")));
