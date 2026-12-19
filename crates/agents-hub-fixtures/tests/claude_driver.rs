@@ -13,9 +13,10 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
 use agents_hub::{
-    Capabilities, Destination, Driver, DriverId, FrameSink, PermissionMode, PureReasoning, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport,
-    TurnFrame, TurnRequest, Usage, VerifiedRuntime,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
+    FrameSink, McpServer, McpTransport, PermissionMode, PureReasoning, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport, TurnFrame,
+    TurnRequest, Usage, VerifiedRuntime,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -26,6 +27,42 @@ fn lock_env() -> MutexGuard<'static, ()> {
     ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..16 {
+        let Some(error) = current else {
+            return;
+        };
+        for text in [format!("{error}"), format!("{error:?}")] {
+            for token in forbidden {
+                assert!(
+                    !text.contains(token),
+                    "error chain leaked {token:?}: {text}"
+                );
+            }
+        }
+        current = error.source();
+    }
+    panic!("error chain exceeded depth bound");
+}
+
+fn private_mcp_config_dirs() -> Vec<PathBuf> {
+    let prefix = format!("claude-mcp-{}-", std::process::id());
+    let mut dirs: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
+        .expect("temp dir")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+        })
+        .collect();
+    dirs.sort();
+    dirs
 }
 
 struct HostEnv {
@@ -325,15 +362,43 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
         zero_tool_seal: false,
         destination_attestation: false,
         permission_policy: false,
-        mcp_injection: false,
-        resume: false,
+        mcp_injection: true,
+        resume: true,
     };
     assert_eq!(driver.declared(), expected);
+    let support = CapabilitySupportSet {
+        streaming: CapabilitySupport::Supported,
+        cancel: CapabilitySupport::Supported,
+        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+        destination_attestation: CapabilitySupport::ProtocolUnsupported,
+        permission_policy: CapabilitySupport::NotImplemented,
+        mcp_injection: CapabilitySupport::Supported,
+        resume: CapabilitySupport::Supported,
+    };
+    assert_eq!(driver.support(), support);
     let report = driver.probe(&runtime, &registry).await.expect("probe");
     assert_eq!(report.driver, DriverId::Claude);
-    assert_eq!(report.negotiated, expected);
-    assert_eq!(report.support, driver.support());
+    assert_eq!(
+        report.support,
+        CapabilitySupportSet {
+            mcp_injection: CapabilitySupport::Unobserved,
+            resume: CapabilitySupport::Unobserved,
+            ..support
+        }
+    );
     assert_eq!(report.negotiated, report.support.to_capabilities());
+    assert_eq!(
+        report.negotiated,
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: false,
+            mcp_injection: false,
+            resume: false,
+        }
+    );
     assert_eq!(report.runtime, runtime);
 }
 
@@ -419,6 +484,10 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
     ] {
         assert!(text_args.contains(&flag), "missing {flag}: {text_args:?}");
     }
+    assert!(
+        !text_args.contains(&"--mcp-config"),
+        "session without MCP must not pass --mcp-config: {text_args:?}"
+    );
     let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
     let env: Value = serde_json::from_str(&env_text).expect("env json");
     let env = env.as_object().expect("env object");
@@ -924,6 +993,333 @@ async fn between_turns_cancel_is_invalid_input() {
 }
 
 #[tokio::test]
+async fn resume_and_mcp_config_map_to_cli_argv() {
+    let _lock = lock_env();
+    let _host_env = HostEnv::set(&[("MCP_FIXTURE_VALUE", "sentinel-mcp-value")]);
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("positive");
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone())
+                .with_resume(Some("resume-token-1".to_owned()))
+                .with_mcp_servers(vec![
+                    McpServer {
+                        name: "local-probe".to_owned(),
+                        transport: McpTransport::Stdio {
+                            command: "python3".to_owned(),
+                            args: vec!["probe.py".to_owned(), "--flag".to_owned()],
+                            env_keys: vec![
+                                "MCP_FIXTURE_VALUE".to_owned(),
+                                "MCP_ABSENT_FIXTURE_KEY".to_owned(),
+                            ],
+                        },
+                    },
+                    McpServer {
+                        name: "remote-http".to_owned(),
+                        transport: McpTransport::Http {
+                            url: "https://http.example.test/mcp".to_owned(),
+                        },
+                    },
+                    McpServer {
+                        name: "remote-sse".to_owned(),
+                        transport: McpTransport::Sse {
+                            url: "https://sse.example.test/mcp".to_owned(),
+                        },
+                    },
+                ]),
+        )
+        .await
+        .expect("open resumed claude session with MCP config");
+    wait_for_file(&dir.join("fixture-args.json")).await;
+    let args_text = fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args");
+    let args: Value = serde_json::from_str(&args_text).expect("args json");
+    let args = args.as_array().expect("args array");
+    let text_args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+    let resume_at = text_args
+        .iter()
+        .position(|arg| *arg == "--resume")
+        .expect("--resume flag");
+    assert_eq!(text_args[resume_at + 1], "resume-token-1");
+    let config_at = text_args
+        .iter()
+        .position(|arg| *arg == "--mcp-config")
+        .expect("--mcp-config flag");
+    assert!(
+        !args_text.contains("sentinel-mcp-value"),
+        "resolved MCP env value leaked into argv"
+    );
+    assert!(
+        !args_text.contains("MCP_FIXTURE_VALUE"),
+        "MCP env map leaked into argv"
+    );
+    assert!(!args_text.contains("\"env\""), "MCP env object in argv");
+    let config_path = PathBuf::from(text_args[config_at + 1]);
+    let config_dir = config_path
+        .parent()
+        .expect("mcp config parent")
+        .to_path_buf();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(config_path.is_file(), "MCP config file missing");
+        assert_eq!(
+            config_path.file_name().and_then(|name| name.to_str()),
+            Some("mcp.json")
+        );
+        assert_eq!(
+            fs::metadata(&config_path)
+                .expect("config metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&config_dir)
+                .expect("config dir metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    wait_for_file(&dir.join("fixture-mcp-config.json")).await;
+    let config: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-mcp-config.json")).expect("fixture mcp config"),
+    )
+    .expect("fixture mcp config JSON");
+    assert_eq!(
+        config,
+        json!({
+            "mcpServers": {
+                "local-probe": {
+                    "type": "stdio",
+                    "command": "python3",
+                    "args": ["probe.py", "--flag"],
+                    "env": {"MCP_FIXTURE_VALUE": "sentinel-mcp-value"}
+                },
+                "remote-http": {
+                    "type": "http",
+                    "url": "https://http.example.test/mcp"
+                },
+                "remote-sse": {
+                    "type": "sse",
+                    "url": "https://sse.example.test/mcp"
+                }
+            }
+        })
+    );
+    let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
+    assert!(
+        !env_text.contains("sentinel-mcp-value"),
+        "MCP env value leaked into child environment"
+    );
+    assert!(
+        !env_text.contains("MCP_FIXTURE_VALUE"),
+        "listed MCP env key was forwarded into the child environment"
+    );
+    let proof = session.close().await.expect("close resumed session");
+    assert_clean_proof(&proof);
+    assert!(
+        !config_path.exists(),
+        "claude MCP config file survived close"
+    );
+    assert!(!config_dir.exists(), "claude MCP config dir survived close");
+}
+
+#[tokio::test]
+async fn mcp_config_is_removed_on_early_error_and_turn_error() {
+    let _lock = lock_env();
+    let _host_env = HostEnv::set(&[("MCP_FIXTURE_VALUE", "sentinel-mcp-value")]);
+    let mcp = McpServer {
+        name: "local-probe".to_owned(),
+        transport: McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: vec!["probe.py".to_owned()],
+            env_keys: vec!["MCP_FIXTURE_VALUE".to_owned()],
+        },
+    };
+
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let before = private_mcp_config_dirs();
+    let error = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(fixture.home.join("missing-cwd"))
+                .with_mcp_servers(vec![mcp.clone()]),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("missing cwd must refuse after preparing MCP config");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert_error_chain_redacted(&error, &["sentinel-mcp-value"]);
+    assert_eq!(
+        private_mcp_config_dirs(),
+        before,
+        "MCP config survived early open error"
+    );
+
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("malformed");
+    let session = ClaudeDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_mcp_servers(vec![mcp]),
+        )
+        .await
+        .expect("open malformed claude session");
+    wait_for_file(&dir.join("fixture-args.json")).await;
+    let args: Value = serde_json::from_str(
+        &fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args"),
+    )
+    .expect("args json");
+    let args = args.as_array().expect("args array");
+    let text_args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+    let config_at = text_args
+        .iter()
+        .position(|arg| *arg == "--mcp-config")
+        .expect("--mcp-config flag");
+    let config_path = PathBuf::from(text_args[config_at + 1]);
+    let config_dir = config_path
+        .parent()
+        .expect("mcp config parent")
+        .to_path_buf();
+    assert!(config_path.is_file(), "MCP config file missing before turn");
+    let recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "trigger".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect_err("malformed peer line");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(!config_path.exists(), "MCP config file survived turn error");
+    assert!(!config_dir.exists(), "MCP config dir survived turn error");
+}
+
+#[tokio::test]
+async fn direct_open_validates_resume_and_mcp_before_spawn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let before_config_dirs = private_mcp_config_dirs();
+    let cases = [
+        (
+            "resume space",
+            SessionOptions::new(PathBuf::new()).with_resume(Some("bad token".to_owned())),
+        ),
+        (
+            "resume empty",
+            SessionOptions::new(PathBuf::new()).with_resume(Some(String::new())),
+        ),
+        (
+            "mcp name",
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
+                name: "Bad".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://example.test/mcp".to_owned(),
+                },
+            }]),
+        ),
+        (
+            "mcp program",
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
+                name: "probe".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "dir/prog".to_owned(),
+                    args: Vec::new(),
+                    env_keys: Vec::new(),
+                },
+            }]),
+        ),
+        (
+            "mcp env key",
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
+                name: "probe".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "python3".to_owned(),
+                    args: Vec::new(),
+                    env_keys: vec!["OPENAI_API_KEY".to_owned()],
+                },
+            }]),
+        ),
+        (
+            "mcp url userinfo",
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
+                name: "remote".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://user:secret@example.test/mcp".to_owned(),
+                },
+            }]),
+        ),
+        (
+            "pure reasoning mcp",
+            SessionOptions::new(PathBuf::new())
+                .with_profile(agents_hub::SessionProfile::PureReasoning)
+                .with_mcp_servers(vec![McpServer {
+                    name: "local".to_owned(),
+                    transport: McpTransport::Stdio {
+                        command: "fixture-mcp".to_owned(),
+                        args: Vec::new(),
+                        env_keys: Vec::new(),
+                    },
+                }]),
+        ),
+        (
+            "one shot resume",
+            SessionOptions::new(PathBuf::new())
+                .with_profile(agents_hub::SessionProfile::OneShot)
+                .with_resume(Some("valid-resume-token".to_owned())),
+        ),
+    ];
+    for (label, options) in cases {
+        let dir = fixture.run_dir("positive");
+        let error = ClaudeDriver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions {
+                    cwd: dir.clone(),
+                    ..options
+                },
+            )
+            .await
+            .map(|_| ())
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}");
+        assert!(!error.message.contains("bad token"), "{label}");
+        assert!(!error.message.contains("OPENAI_API_KEY"), "{label}");
+        assert!(!error.message.contains("secret@"), "{label}");
+        assert!(
+            !dir.join("fixture-args.json").exists(),
+            "{label} spawned fixture"
+        );
+        assert!(
+            !dir.join("fixture-pids").exists(),
+            "{label} spawned fixture"
+        );
+    }
+    assert_eq!(
+        private_mcp_config_dirs(),
+        before_config_dirs,
+        "refused open left an MCP config file or dir"
+    );
+}
+
+#[tokio::test]
 async fn probe_requires_protocol_evidence_for_silent_executable() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1040,7 +1436,6 @@ async fn sentinel_malformed_peer_error_exposes_only_safe_message() {
         .expect_err("malformed peer line");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert_eq!(error.message, "claude protocol failed");
-    assert!(!error.message.contains("sentinel-secret-token"));
-    assert!(!format!("{error}").contains("sentinel-secret-token"));
+    assert_error_chain_redacted(&error, &["sentinel-secret-token", "/private/host"]);
     assert_clean_proof(&session.close().await.expect("close"));
 }

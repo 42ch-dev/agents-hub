@@ -8,9 +8,10 @@ use agents_hub::supervise::{
 };
 use agents_hub::{
     AgentsHub, Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver,
-    DriverId, FrameSink, ModelCatalog, ModelSelection, OneShotTask, PermissionMode, ProbeReport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnOutcome, TurnRequest, same_transport,
+    DriverId, FrameSink, McpServer, McpTransport, ModelCatalog, ModelSelection, OneShotTask,
+    PermissionMode, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnOutcome, TurnRequest,
+    same_transport,
 };
 
 struct StubDriver {
@@ -851,6 +852,8 @@ struct OpenedOptions {
     cwd: PathBuf,
     timeout: Option<Duration>,
     model: Option<ModelSelection>,
+    resume: Option<String>,
+    mcp_servers: Vec<McpServer>,
 }
 
 struct MatrixDriver {
@@ -913,6 +916,8 @@ impl Driver for MatrixDriver {
             cwd: options.cwd,
             timeout: options.timeout,
             model: options.model,
+            resume: options.resume,
+            mcp_servers: options.mcp_servers,
         });
         Ok(Box::new(MatrixSession {
             declared: self.declared,
@@ -1248,6 +1253,240 @@ async fn model_refuses_before_spawn_without_support() {
     session.close().await.expect("close");
 }
 
+fn mcp_http(name: &str) -> McpServer {
+    McpServer {
+        name: name.to_owned(),
+        transport: McpTransport::Http {
+            url: "https://fixture.invalid/mcp".to_owned(),
+        },
+    }
+}
+
+fn mcp_stdio(name: &str) -> McpServer {
+    McpServer {
+        name: name.to_owned(),
+        transport: McpTransport::Stdio {
+            command: "fixture-mcp".to_owned(),
+            args: vec!["--stdio".to_owned()],
+            env_keys: vec!["CUSTOM_MODE".to_owned()],
+        },
+    }
+}
+
+fn mcp_sse(name: &str) -> McpServer {
+    McpServer {
+        name: name.to_owned(),
+        transport: McpTransport::Sse {
+            url: "https://fixture.invalid/sse".to_owned(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
+    let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
+    for (label, resume) in [
+        ("empty", String::new()),
+        ("long", "a".repeat(513)),
+        ("space", "bad token".to_owned()),
+        ("newline", "bad\ntoken".to_owned()),
+        ("delete", "bad\u{7f}token".to_owned()),
+        ("non-ascii", "résumé".to_owned()),
+    ] {
+        let error = fixture
+            .hub
+            .open_session(
+                &fixture.handle,
+                SessionOptions::new(fixture.hub.cwd()).with_resume(Some(resume.clone())),
+            )
+            .await
+            .err()
+            .expect("invalid resume token must be refused");
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
+        if !resume.is_empty() {
+            assert!(
+                !error.message.contains(&resume),
+                "{label} leaked the token: {}",
+                error.message
+            );
+        }
+        assert_eq!(fixture.opened.load(Ordering::SeqCst), 0, "{label}");
+    }
+    let too_many: Vec<McpServer> = (0..17)
+        .map(|index| mcp_http(&format!("server-{index}")))
+        .collect();
+    let duplicate = vec![mcp_http("dup"), mcp_http("dup")];
+    let bad_url = McpServer {
+        name: "bad-url".to_owned(),
+        transport: McpTransport::Http {
+            url: "ftp://fixture.invalid/mcp".to_owned(),
+        },
+    };
+    let bad_env_key = McpServer {
+        name: "bad-env-key".to_owned(),
+        transport: McpTransport::Stdio {
+            command: "fixture-mcp".to_owned(),
+            args: Vec::new(),
+            env_keys: vec!["AWS_ACCESS_KEY_ID".to_owned()],
+        },
+    };
+    for (label, servers) in [
+        ("too many", too_many),
+        ("duplicate", duplicate),
+        ("bad url", vec![bad_url]),
+        ("credential env key", vec![bad_env_key]),
+    ] {
+        let error = fixture
+            .hub
+            .open_session(
+                &fixture.handle,
+                SessionOptions::new(fixture.hub.cwd()).with_mcp_servers(servers),
+            )
+            .await
+            .err()
+            .expect("invalid MCP servers must be refused");
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
+        assert!(
+            !error.message.contains("ftp://"),
+            "{label} leaked the url: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("AWS_ACCESS_KEY_ID"),
+            "{label} leaked the env key: {}",
+            error.message
+        );
+        assert_eq!(fixture.opened.load(Ordering::SeqCst), 0, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn non_agentic_profile_refuses_resume_and_mcp_as_invalid_input() {
+    let pure_reasoning = Capabilities {
+        streaming: true,
+        cancel: true,
+        zero_tool_seal: true,
+        destination_attestation: true,
+        ..Capabilities::default()
+    };
+    let pure = matrix_fixture(DriverId::Acp, pure_reasoning, false, false, false);
+    let one_shot = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, false, false);
+    for (label, fixture, profile) in [
+        ("pure_reasoning", &pure, SessionProfile::PureReasoning),
+        ("one_shot", &one_shot, SessionProfile::OneShot),
+    ] {
+        for options in [
+            SessionOptions::new(fixture.hub.cwd())
+                .with_profile(profile)
+                .with_resume(Some("resume-token".to_owned())),
+            SessionOptions::new(fixture.hub.cwd())
+                .with_profile(profile)
+                .with_mcp_servers(vec![mcp_stdio("fixture-mcp")]),
+        ] {
+            let error = fixture
+                .hub
+                .open_session(&fixture.handle, options)
+                .await
+                .err()
+                .expect("non-agentic resume or MCP must be refused");
+            assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
+        }
+        assert_eq!(fixture.opened.load(Ordering::SeqCst), 0, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn pure_reasoning_resume_and_mcp_are_invalid_before_capability_gates() {
+    let unsealed = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
+    for (label, options) in [
+        (
+            "resume",
+            SessionOptions::new(unsealed.hub.cwd())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_resume(Some("resume-token".to_owned())),
+        ),
+        (
+            "mcp",
+            SessionOptions::new(unsealed.hub.cwd())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_mcp_servers(vec![mcp_stdio("fixture-mcp")]),
+        ),
+    ] {
+        let error = unsealed
+            .hub
+            .open_session(&unsealed.handle, options)
+            .await
+            .err()
+            .expect("non-agentic resume or MCP must be refused");
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
+    }
+    assert_eq!(unsealed.opened.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn unsupported_driver_refuses_resume_and_mcp_before_spawn() {
+    let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
+    for (label, options) in [
+        (
+            "resume",
+            SessionOptions::new(fixture.hub.cwd()).with_resume(Some("resume-token".to_owned())),
+        ),
+        (
+            "stdio",
+            SessionOptions::new(fixture.hub.cwd()).with_mcp_servers(vec![mcp_stdio("stdio")]),
+        ),
+        (
+            "http",
+            SessionOptions::new(fixture.hub.cwd()).with_mcp_servers(vec![mcp_http("http")]),
+        ),
+        (
+            "sse",
+            SessionOptions::new(fixture.hub.cwd()).with_mcp_servers(vec![mcp_sse("sse")]),
+        ),
+    ] {
+        let error = fixture
+            .hub
+            .open_session(&fixture.handle, options)
+            .await
+            .err()
+            .expect("unsupported driver must refuse");
+        assert_eq!(error.code, Refusal::Unsupported, "{label}: {error}");
+        assert_eq!(fixture.opened.load(Ordering::SeqCst), 0, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn supported_driver_accepts_resume_and_mcp_and_forwards_options() {
+    let declared = Capabilities {
+        streaming: true,
+        cancel: true,
+        mcp_injection: true,
+        resume: true,
+        ..Capabilities::default()
+    };
+    let fixture = matrix_fixture(DriverId::Codex, declared, false, false, false);
+    let servers = vec![mcp_stdio("stdio"), mcp_http("http"), mcp_sse("sse")];
+    let session = fixture
+        .hub
+        .open_session(
+            &fixture.handle,
+            SessionOptions::new(fixture.hub.cwd())
+                .with_resume(Some("resume-token".to_owned()))
+                .with_mcp_servers(servers.clone()),
+        )
+        .await
+        .expect("supported resume and MCP open");
+    assert_eq!(fixture.opened.load(Ordering::SeqCst), 1);
+    let (resume, mcp_servers) = {
+        let last = fixture.last.lock().expect("options lock");
+        let opened = last.as_ref().expect("opened options");
+        (opened.resume.clone(), opened.mcp_servers.clone())
+    };
+    assert_eq!(resume.as_deref(), Some("resume-token"));
+    assert_eq!(mcp_servers, servers);
+    session.close().await.expect("close");
+}
+
 #[tokio::test]
 async fn invalid_cwd_precedes_unknown_runtime_and_missing_driver() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -1569,7 +1808,7 @@ async fn one_shot_deadline_bounds_turn_without_session_timeout() {
 }
 
 #[test]
-fn every_builtin_driver_declares_resume_false() {
+fn every_builtin_driver_declared_projects_support() {
     let hub = AgentsHub::new();
     let cases = [
         (
@@ -1623,9 +1862,10 @@ fn every_builtin_driver_declares_resume_false() {
             Ok(driver) => {
                 assert!(enabled, "unexpected driver for {transport:?}");
                 assert_eq!(driver.id(), expected);
-                assert!(
-                    !driver.declared().resume,
-                    "built-in driver {expected:?} must declare resume false"
+                assert_eq!(
+                    driver.declared(),
+                    driver.support().to_capabilities(),
+                    "built-in driver {expected:?} declared projection"
                 );
             }
             Err(error) => {
@@ -1646,7 +1886,7 @@ fn every_builtin_driver_declares_resume_false() {
             mcp_injection: true,
             resume: true,
         };
-        assert!(!driver.declared().resume);
-        assert!(!driver.declared().narrow(all_true).resume);
+        assert!(driver.declared().resume);
+        assert_eq!(driver.declared().narrow(all_true), driver.declared());
     }
 }

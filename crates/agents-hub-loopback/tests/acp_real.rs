@@ -18,17 +18,19 @@ use std::time::Duration;
 use agents_hub::AcpDriver;
 use agents_hub::supervise::{
     AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
-    Supervisor, TreeExit,
+    SpawnSpec, StdioMode, Supervisor, TreeExit, TreeStdio,
 };
 use agents_hub::{
-    FrameSink, PermissionMode, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    CapabilitySupport, Driver, FrameSink, PermissionMode, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame, TurnOutcome,
+    TurnRequest, VerifiedRuntime,
 };
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{Instant, timeout};
 
@@ -40,6 +42,9 @@ const PEERS: &[(&str, &str)] = &[
     ("agy", "supported"),
     ("kimi", "supported"),
 ];
+const ADVERTISE_PEERS: [&str; 2] = ["opencode", "kimi"];
+const ADVERTISE_TEST: &str = "real_installed_acp_peers_advertise_resume_and_mcp";
+const LOOPBACK_TEST: &str = "real_installed_acp_peers_loopback_turns_cancels_and_reclaim";
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -613,14 +618,10 @@ async fn run_peer_child(peer: &str) {
     }
 }
 
-fn sanitized_launcher(home: &PrivateHome, peer: &str) -> Command {
+fn sanitized_launcher(home: &PrivateHome, peer: &str, test_name: &str) -> Command {
     let program = std::env::current_exe().expect("test executable");
     let mut command = Command::new(&program);
-    command.args([
-        "--exact",
-        "real_installed_acp_peers_loopback_turns_cancels_and_reclaim",
-        "--nocapture",
-    ]);
+    command.args(["--exact", test_name, "--nocapture"]);
     command.env_clear();
     for (key, value) in &home.vars {
         command.env(key, value);
@@ -639,7 +640,7 @@ async fn run_peer_parent(peer: &str, expectation: &str) {
     }
     let home = PrivateHome::new(&format!("acp-launch-{peer}")).expect("launcher private home");
     let spawned = Supervisor::new()
-        .spawn_command(sanitized_launcher(&home, peer))
+        .spawn_command(sanitized_launcher(&home, peer, LOOPBACK_TEST))
         .await
         .expect("spawn sanitized ACP child");
     let (child, tree) = spawned.hand_over();
@@ -705,6 +706,253 @@ async fn run_peer_parent(peer: &str, expectation: &str) {
         }
     }
     println!("ACP_LOOPBACK peer={peer} {result}");
+}
+
+fn expected_sse(peer: &str) -> bool {
+    match peer {
+        "opencode" => false,
+        "kimi" => true,
+        other => panic!("unexpected advertise peer {other}"),
+    }
+}
+
+fn sandbox_wrapper(home: &PrivateHome, label: &str, program: &Path) -> Result<PathBuf, String> {
+    let wrapper = home.root.join("bin").join(label);
+    write_private(
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nexec /usr/bin/sandbox-exec -p {} {} \"$@\"\n",
+            shell_quote(SANDBOX_PROFILE),
+            shell_quote(&program.to_string_lossy())
+        ),
+    )
+    .map_err(|_| "private ACP wrapper failed".to_owned())?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700))
+        .map_err(|_| "private ACP wrapper mode failed".to_owned())?;
+    Ok(wrapper)
+}
+
+async fn initialize_advertisement(
+    home: &PrivateHome,
+    peer: &str,
+    program: &Path,
+    args: &[String],
+) -> Result<Value, String> {
+    let wrapper = sandbox_wrapper(home, &format!("{peer}-initialize"), program)?;
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let spawned = Supervisor::new()
+        .spawn(SpawnSpec {
+            program: &wrapper,
+            args: &os_args,
+            cwd: &home.root,
+            env: &home.vars,
+            stdin: StdioMode::Piped,
+            stdout: StdioMode::Piped,
+            stderr: StdioMode::Null,
+        })
+        .await
+        .map_err(|error| format!("spawn failed: {:?}", error.code))?;
+    let (tree, stdio) = spawned.into_parts();
+    let initialize = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n";
+    let response: Result<Value, String> = async {
+        let TreeStdio { mut stdin, stdout } = stdio;
+        stdin
+            .write_all(initialize.as_bytes())
+            .await
+            .map_err(|_| "write initialize failed".to_owned())?;
+        stdin
+            .flush()
+            .await
+            .map_err(|_| "flush initialize failed".to_owned())?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let read = timeout(Duration::from_secs(20), reader.read_line(&mut line))
+            .await
+            .map_err(|_| "initialize response timed out".to_owned())?
+            .map_err(|_| "initialize read failed".to_owned())?;
+        drop(stdin);
+        if read == 0 {
+            return Err("initialize response closed stdout".to_owned());
+        }
+        serde_json::from_str(line.trim()).map_err(|_| {
+            format!(
+                "initialize response not JSON: {}",
+                line.trim().chars().take(160).collect::<String>()
+            )
+        })
+    }
+    .await;
+    let proof = tree
+        .reclaim(ReclaimRequest {
+            reason: ReclaimReason::Shutdown,
+            abort: AbortObservation::NotRequested,
+            budget: RECLAIM_BUDGET,
+        })
+        .await;
+    assert_clean(&proof);
+    let response = response?;
+    response
+        .get("result")
+        .and_then(|result| result.get("agentCapabilities"))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "initialize response lacks agentCapabilities: {}",
+                response.to_string().chars().take(240).collect::<String>()
+            )
+        })
+}
+
+async fn run_advertise_child(peer: &str) {
+    assert_child_environment();
+    let expected_sse = expected_sse(peer);
+    let Some(program) = find_program(peer) else {
+        emit(json!({"peer": peer, "mode": "advertise", "status": "SKIPPED_NO_RUNTIME"}));
+        return;
+    };
+    let args = manifest_args(peer).unwrap_or_else(|detail| panic!("{detail}"));
+    let home = PrivateHome::from_environment();
+    let capabilities = initialize_advertisement(&home, peer, &program, &args)
+        .await
+        .unwrap_or_else(|detail| panic!("ACP advertise initialize failed for {peer}: {detail}"));
+    let load_session = capabilities["loadSession"].as_bool().unwrap_or(false);
+    let http = capabilities["mcpCapabilities"]["http"]
+        .as_bool()
+        .unwrap_or(false);
+    let sse = capabilities["mcpCapabilities"]["sse"]
+        .as_bool()
+        .unwrap_or(false);
+    assert!(
+        load_session,
+        "ACP peer {peer} must advertise loadSession: {capabilities}"
+    );
+    assert!(
+        http,
+        "ACP peer {peer} must advertise mcpCapabilities.http: {capabilities}"
+    );
+    assert_eq!(
+        sse, expected_sse,
+        "ACP peer {peer} mcpCapabilities.sse: {capabilities}"
+    );
+
+    let wrapper =
+        sandbox_wrapper(&home, &format!("{peer}-probe"), &program).expect("private probe wrapper");
+    let (registry, handle) = runtime(&wrapper, &args).unwrap_or_else(|detail| panic!("{detail}"));
+    let report = timeout(OPEN_BUDGET, AcpDriver::new().probe(&handle, &registry))
+        .await
+        .unwrap_or_else(|_| panic!("ACP advertise probe timed out for {peer}"))
+        .unwrap_or_else(|error| {
+            panic!(
+                "ACP advertise probe refused for {peer}: {:?} {}",
+                error.code, error.message
+            )
+        });
+    assert_eq!(
+        report.support.resume,
+        CapabilitySupport::Supported,
+        "{peer}"
+    );
+    assert_eq!(
+        report.support.mcp_injection,
+        CapabilitySupport::Supported,
+        "{peer}"
+    );
+    assert_eq!(
+        report.support.streaming,
+        CapabilitySupport::Supported,
+        "{peer}"
+    );
+    assert_eq!(
+        report.support.cancel,
+        CapabilitySupport::Supported,
+        "{peer}"
+    );
+    assert_eq!(
+        report.support.permission_policy,
+        CapabilitySupport::Supported,
+        "{peer}"
+    );
+    assert_eq!(
+        report.support.zero_tool_seal,
+        CapabilitySupport::ProtocolUnsupported,
+        "{peer}"
+    );
+    assert_eq!(
+        report.support.destination_attestation,
+        CapabilitySupport::ProtocolUnsupported,
+        "{peer}"
+    );
+    assert_eq!(
+        report.negotiated,
+        report.support.to_capabilities(),
+        "{peer}"
+    );
+    emit(json!({
+        "peer": peer,
+        "mode": "advertise",
+        "status": "pass",
+        "loadSession": load_session,
+        "http": http,
+        "sse": sse,
+        "resume": report.support.resume.as_str(),
+        "mcp_injection": report.support.mcp_injection.as_str(),
+        "negotiated_resume": report.negotiated.resume,
+        "negotiated_mcp_injection": report.negotiated.mcp_injection,
+    }));
+}
+
+async fn run_advertise_parent(peer: &str) {
+    let expected_sse = expected_sse(peer);
+    if find_program(peer).is_none() {
+        eprintln!(
+            "ACP_LOOPBACK_ADVERTISE peer={peer} status=SKIPPED_NO_RUNTIME reason=binary-absent"
+        );
+        return;
+    }
+    let home = PrivateHome::new(&format!("acp-advertise-{peer}")).expect("advertise private home");
+    let spawned = Supervisor::new()
+        .spawn_command(sanitized_launcher(&home, peer, ADVERTISE_TEST))
+        .await
+        .expect("spawn sanitized ACP advertise child");
+    let (child, tree) = spawned.hand_over();
+    let (output, proof) = supervise_wait(child, tree, Duration::from_secs(120)).await;
+    assert_clean(&proof);
+    assert!(
+        !output.timed_out,
+        "ACP advertise child {peer} timed out after clean reclaim: {proof:?}"
+    );
+    assert!(
+        output.wait_error.is_none(),
+        "ACP advertise child {peer} wait error: {:?} {proof:?}",
+        output.wait_error
+    );
+    let status = output.status.expect("ACP advertise child exit status");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        status.success(),
+        "ACP advertise child {peer} failed: status={status:?} stderr={}",
+        stderr.chars().take(500).collect::<String>()
+    );
+    let marker = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("LOOPBACK_ACP_RESULT "))
+        .unwrap_or_else(|| panic!("missing ACP advertise result marker for {peer}: {stdout}"));
+    let result: Value = serde_json::from_str(marker).expect("ACP advertise result JSON");
+    assert_eq!(result["peer"], peer);
+    assert_eq!(result["mode"], "advertise");
+    assert_eq!(
+        result["status"], "pass",
+        "installed ACP peer {peer} advertisement check failed: {result}"
+    );
+    assert_eq!(result["loadSession"], true, "{result}");
+    assert_eq!(result["http"], true, "{result}");
+    assert_eq!(result["sse"], expected_sse, "{result}");
+    assert_eq!(result["resume"], "supported", "{result}");
+    assert_eq!(result["mcp_injection"], "supported", "{result}");
+    assert_eq!(result["negotiated_resume"], true, "{result}");
+    assert_eq!(result["negotiated_mcp_injection"], true, "{result}");
+    println!("ACP_LOOPBACK_ADVERTISE peer={peer} {result}");
 }
 
 struct SupervisedOutput {
@@ -806,5 +1054,22 @@ async fn real_installed_acp_peers_loopback_turns_cancels_and_reclaim() {
     }
     for (peer, expectation) in PEERS {
         run_peer_parent(peer, expectation).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_installed_acp_peers_advertise_resume_and_mcp() {
+    if let Some(peer) = std::env::var_os(PEER_MARKER) {
+        run_advertise_child(peer.to_str().expect("peer UTF-8")).await;
+        return;
+    }
+    if !cfg!(target_os = "macos") {
+        eprintln!(
+            "UNVERIFIED_ISOLATION: ACP initialize advertisement requires macOS sandbox-exec network confinement"
+        );
+        return;
+    }
+    for peer in ADVERTISE_PEERS {
+        run_advertise_parent(peer).await;
     }
 }

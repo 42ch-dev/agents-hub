@@ -374,9 +374,9 @@ mod tests {
         let omp = OmpRpcDriver::new();
         let pi = PiRpcDriver::default();
         let cases: [(&str, CapabilitySupportSet, &dyn Driver); 6] = [
-            ("acp", row(s, s, p, p, s, n, n), &acp),
-            ("claude", row(s, s, p, p, n, n, n), &claude),
-            ("codex", row(s, s, p, p, s, n, n), &codex),
+            ("acp", row(s, s, p, p, s, s, s), &acp),
+            ("claude", row(s, s, p, p, n, s, s), &claude),
+            ("codex", row(s, s, p, p, s, s, s), &codex),
             ("dsh", row(s, s, p, p, n, p, n), &dsh),
             ("omp-rpc", row(s, s, s, s, n, n, n), &omp),
             ("pi-rpc", row(s, s, p, p, p, p, p), &pi),
@@ -385,8 +385,8 @@ mod tests {
             assert_eq!(driver.support(), expected, "{name} support()");
             assert_eq!(
                 driver.declared(),
-                expected.to_capabilities(),
-                "{name} declared()"
+                driver.support().to_capabilities(),
+                "{name} declared() projection"
             );
             for capability in Capabilities::NAMES {
                 assert_eq!(

@@ -609,6 +609,7 @@ impl Driver for OmpRpcDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         if !matches!(&verified.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)

@@ -29,6 +29,30 @@ use tokio::time::{Instant, timeout};
 
 const TURN_BUDGET: Duration = Duration::from_secs(30);
 const CHILD_MARKER: &str = "AGENTS_HUB_LOOPBACK_CODEX_CHILD";
+const RESUME_CHILD_MARKER: &str = "AGENTS_HUB_LOOPBACK_CODEX_RESUME_CHILD";
+const PROBE_SCRIPT: &str = r#"import sys, json, os
+marker = sys.argv[1]
+with open(marker, "a") as handle:
+    handle.write(json.dumps({"pid": os.getpid()}) + "\n")
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    try: msg = json.loads(line)
+    except Exception: continue
+    method = msg.get("method"); mid = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"agents_hub_probe","version":"1.0.0"}}})
+    elif method == "tools/list":
+        send({"jsonrpc":"2.0","id":mid,"result":{"tools":[]}})
+    elif method == "prompts/list":
+        send({"jsonrpc":"2.0","id":mid,"result":{"prompts":[]}})
+    elif method == "resources/list":
+        send({"jsonrpc":"2.0","id":mid,"result":{"resources":[]}})
+    elif mid is not None:
+        send({"jsonrpc":"2.0","id":mid,"result":{}})
+"#;
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -282,6 +306,7 @@ fn allowed_environment_keys() -> &'static [&'static str] {
         "CODEX_HOME",
         "DSH_HOME",
         CHILD_MARKER,
+        RESUME_CHILD_MARKER,
     ]
 }
 
@@ -580,23 +605,227 @@ async fn run_codex_child() {
     );
 }
 
-fn sanitized_launcher(home: &PrivateHome) -> Command {
+fn sanitized_launcher(home: &PrivateHome, test_name: &str, marker_key: &str) -> Command {
     let program = std::env::current_exe().expect("test executable");
     let mut command = Command::new(&program);
-    command.args([
-        "--exact",
-        "real_codex_responses_turn_cancel_and_reclaim_use_private_home",
-        "--nocapture",
-    ]);
+    command.args(["--exact", test_name, "--nocapture"]);
     command.env_clear();
     for (key, value) in &home.vars {
         command.env(key, value);
     }
-    command.env(CHILD_MARKER, "1");
+    command.env(marker_key, "1");
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     command
+}
+
+async fn run_sanitized_child(test_name: &str, marker_key: &str) -> Option<(String, String)> {
+    if !cfg!(target_os = "macos") {
+        eprintln!(
+            "UNVERIFIED_ISOLATION: Codex loopback test requires macOS sandbox-exec network confinement"
+        );
+        return None;
+    }
+    let Some(home) = PrivateHome::discover().await else {
+        eprintln!("SKIPPED_NO_RUNTIME: codex is absent or its version could not be observed");
+        return None;
+    };
+    let launched_home =
+        PrivateHome::new("codex-launcher", home.program.clone()).expect("launcher home");
+    let spawned = Supervisor::new()
+        .spawn_command(sanitized_launcher(&launched_home, test_name, marker_key))
+        .await
+        .expect("spawn sanitized Codex child");
+    let (child, tree) = spawned.hand_over();
+    let (output, proof) = supervise_wait(child, tree, Duration::from_secs(120)).await;
+    assert_clean(&proof);
+    assert!(
+        !output.timed_out,
+        "Codex child timed out after clean reclaim: {proof:?}"
+    );
+    assert!(
+        output.wait_error.is_none(),
+        "Codex child wait error after clean reclaim: {:?} {proof:?}",
+        output.wait_error
+    );
+    let status = output.status.expect("Codex child exit status");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        status.success(),
+        "sanitized Codex child failed: status={status:?} stderr={}",
+        stderr.chars().take(500).collect::<String>()
+    );
+    assert!(
+        stdout.contains("test result: ok"),
+        "child test did not pass: {stdout}"
+    );
+    Some((home.version, stdout))
+}
+
+async fn ensure_probe_connected(process: &mut CodexProcess, thread_id: &str) -> Result<(), String> {
+    let mut last = serde_json::Value::Null;
+    for _ in 0..30 {
+        last = process
+            .request(
+                "mcpServerStatus/list",
+                json!({"threadId": thread_id, "limit": 50}),
+            )
+            .await?;
+        let connected = last["data"].as_array().is_some_and(|servers| {
+            servers
+                .iter()
+                .any(|server| server["name"] == "probe" && server["runtimeStatus"] == "connected")
+        });
+        if connected {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!("probe MCP server did not connect: {last}"))
+}
+
+fn marker_lines(path: &Path) -> usize {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+}
+
+async fn resume_and_mcp_exchange(
+    home: &PrivateHome,
+    probe: &Path,
+    marker: &Path,
+) -> Result<(), String> {
+    let config = json!({
+        "mcp_servers": {
+            "probe": {
+                "command": "python3",
+                "args": [probe.to_string_lossy(), marker.to_string_lossy()]
+            }
+        }
+    });
+    let mut first = initialize(home).await?;
+    let first_outcome: Result<String, String> = async {
+        let start = first
+            .request(
+                "thread/start",
+                json!({
+                    "cwd": home.root.path(),
+                    "approvalPolicy": "never",
+                    "config": config
+                }),
+            )
+            .await?;
+        let thread_id = start["thread"]["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or("Codex thread/start returned no thread id")?
+            .to_owned();
+        ensure_probe_connected(&mut first, &thread_id).await?;
+        let turn = first
+            .request(
+                "turn/start",
+                json!({
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": "persist loopback"}]
+                }),
+            )
+            .await?;
+        if turn["turn"]["id"].as_str().is_none() {
+            return Err(format!("Codex turn/start missing id: {turn}"));
+        }
+        first.wait_turn_completed("completed").await?;
+        Ok(thread_id)
+    }
+    .await;
+    let first_proof = first.finish(ReclaimReason::Shutdown).await;
+    assert_clean(&first_proof);
+    let thread_id = first_outcome.map_err(|error| format!("{error}; reclaim={first_proof:?}"))?;
+    let first_spawns = marker_lines(marker);
+    if first_spawns == 0 {
+        return Err("probe MCP server was not spawned by thread/start".to_owned());
+    }
+
+    let mut second = initialize(home).await?;
+    let second_outcome: Result<(), String> = async {
+        let resumed = second
+            .request(
+                "thread/resume",
+                json!({
+                    "threadId": thread_id,
+                    "cwd": home.root.path(),
+                    "approvalPolicy": "never",
+                    "config": config
+                }),
+            )
+            .await?;
+        if resumed["thread"]["id"].as_str() != Some(thread_id.as_str()) {
+            return Err(format!(
+                "Codex thread/resume returned another thread id: {resumed}"
+            ));
+        }
+        ensure_probe_connected(&mut second, &thread_id).await?;
+        let turn = second
+            .request(
+                "turn/start",
+                json!({
+                    "threadId": thread_id,
+                    "input": [{"type": "text", "text": "resume loopback"}]
+                }),
+            )
+            .await?;
+        if turn["turn"]["id"].as_str().is_none() {
+            return Err(format!("Codex resumed turn/start missing id: {turn}"));
+        }
+        second.wait_turn_completed("completed").await?;
+        Ok(())
+    }
+    .await;
+    let second_proof = second.finish(ReclaimReason::Shutdown).await;
+    assert_clean(&second_proof);
+    second_outcome.map_err(|error| format!("{error}; reclaim={second_proof:?}"))?;
+    let second_spawns = marker_lines(marker);
+    if second_spawns <= first_spawns {
+        return Err(format!(
+            "probe MCP server was not respawned on thread/resume ({first_spawns} -> {second_spawns})"
+        ));
+    }
+    Ok(())
+}
+
+async fn run_codex_resume_child() {
+    assert_child_environment();
+    let program = find_program("codex").expect("codex installed");
+    let home = PrivateHome::new("codex-resume-child", program).expect("private child home");
+    let version = home.version_output().await;
+    assert!(
+        version.contains("codex"),
+        "unexpected codex version: {version}"
+    );
+    let server = LoopbackServer::bind().await.expect("bind resume server");
+    home.configure(&server.base_url())
+        .expect("private Codex config");
+    assert_private(&home);
+    let probe = home.root.path().join("mcp_probe.py");
+    let marker = home.root.path().join("mcp-marker.log");
+    write_private(&probe, PROBE_SCRIPT).expect("write MCP probe");
+    if let Err(error) = resume_and_mcp_exchange(&home, &probe, &marker).await {
+        server.shutdown().await;
+        panic!("real Codex resume/MCP failed: {error}");
+    }
+    server.shutdown().await;
+    println!(
+        "LOOPBACK_CODEX_RESUME_CHILD_RESULT {}",
+        json!({
+            "version": version,
+            "resume": "pass",
+            "mcp_config": "pass",
+            "reclaim": "clean"
+        })
+    );
 }
 
 struct SupervisedOutput {
@@ -690,42 +919,14 @@ async fn real_codex_responses_turn_cancel_and_reclaim_use_private_home() {
         run_codex_child().await;
         return;
     }
-    if !cfg!(target_os = "macos") {
-        eprintln!(
-            "UNVERIFIED_ISOLATION: Codex loopback turn requires macOS sandbox-exec network confinement"
-        );
-        return;
-    }
-    let Some(home) = PrivateHome::discover().await else {
-        eprintln!("SKIPPED_NO_RUNTIME: codex is absent or its version could not be observed");
+    let Some((version, stdout)) = run_sanitized_child(
+        "real_codex_responses_turn_cancel_and_reclaim_use_private_home",
+        CHILD_MARKER,
+    )
+    .await
+    else {
         return;
     };
-    let launched_home =
-        PrivateHome::new("codex-launcher", home.program.clone()).expect("launcher home");
-    let spawned = Supervisor::new()
-        .spawn_command(sanitized_launcher(&launched_home))
-        .await
-        .expect("spawn sanitized Codex child");
-    let (child, tree) = spawned.hand_over();
-    let (output, proof) = supervise_wait(child, tree, Duration::from_secs(120)).await;
-    assert_clean(&proof);
-    assert!(
-        !output.timed_out,
-        "Codex child timed out after clean reclaim: {proof:?}"
-    );
-    assert!(
-        output.wait_error.is_none(),
-        "Codex child wait error after clean reclaim: {:?} {proof:?}",
-        output.wait_error
-    );
-    let status = output.status.expect("Codex child exit status");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        status.success(),
-        "sanitized Codex child failed: status={status:?} stderr={}",
-        stderr.chars().take(500).collect::<String>()
-    );
     assert!(
         stdout.contains("LOOPBACK_CODEX_CHILD_RESULT"),
         "missing child result: {stdout}"
@@ -736,12 +937,36 @@ async fn real_codex_responses_turn_cancel_and_reclaim_use_private_home() {
             && stdout.contains("\"reclaim\":\"clean\""),
         "incomplete Codex result: {stdout}"
     );
+    println!(
+        "REAL_CODEX_LOOPBACK version={version} turn=pass cancel=pass reclaim=clean sanitized-launcher=pass"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_codex_resume_and_mcp_config_use_private_home() {
+    if std::env::var_os(RESUME_CHILD_MARKER).is_some() {
+        run_codex_resume_child().await;
+        return;
+    }
+    let Some((version, stdout)) = run_sanitized_child(
+        "real_codex_resume_and_mcp_config_use_private_home",
+        RESUME_CHILD_MARKER,
+    )
+    .await
+    else {
+        return;
+    };
     assert!(
-        stdout.contains("test result: ok"),
-        "child test did not pass"
+        stdout.contains("LOOPBACK_CODEX_RESUME_CHILD_RESULT"),
+        "missing resume child result: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"resume\":\"pass\"")
+            && stdout.contains("\"mcp_config\":\"pass\"")
+            && stdout.contains("\"reclaim\":\"clean\""),
+        "incomplete resume/MCP result: {stdout}"
     );
     println!(
-        "REAL_CODEX_LOOPBACK version={} turn=pass cancel=pass reclaim=clean sanitized-launcher=pass",
-        home.version
+        "REAL_CODEX_RESUME_LOOPBACK version={version} resume=pass mcp_config=pass reclaim=clean sanitized-launcher=pass"
     );
 }

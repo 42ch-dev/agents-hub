@@ -74,10 +74,11 @@ pub use session::RpcWriteView;
 pub use session::Session;
 pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
-    ClientInfoView, ContractView, DestinationView, DiscoveryView, ModelCatalogView,
-    ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView, ProviderView,
-    ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView, SpellingView, StopView,
-    TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime, refusal_to_js_error,
+    ClientInfoView, ContractView, DestinationView, DiscoveryView, McpServerView, McpTransportView,
+    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
+    ProviderView, ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView,
+    SpellingView, StopView, TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime,
+    refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -458,8 +459,16 @@ impl AgentsHub {
         let permission_mode = contract
             .permission_mode
             .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
+        let resume = contract.resume;
+        let mcp_servers: Vec<agents_hub::McpServer> = contract
+            .mcp_servers
+            .map(|servers| servers.into_iter().map(Into::into).collect())
+            .unwrap_or_default();
         if (profile != agents_hub::SessionProfile::Agentic || is_latency)
-            && (permission_mode != agents_hub::PermissionMode::DenyAll || contract.model.is_some())
+            && (permission_mode != agents_hub::PermissionMode::DenyAll
+                || contract.model.is_some()
+                || resume.is_some()
+                || !mcp_servers.is_empty())
         {
             return Err(invalid());
         }
@@ -474,6 +483,8 @@ impl AgentsHub {
                     cwd,
                     timeout,
                     model,
+                    resume,
+                    mcp_servers,
                 },
             )
             .await
@@ -2362,6 +2373,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2383,6 +2396,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2412,6 +2427,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2431,6 +2448,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2466,6 +2485,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2528,6 +2549,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2555,6 +2578,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2692,6 +2717,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2785,6 +2812,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2805,6 +2834,8 @@ mod tests {
                     provider: Some("provider".to_owned()),
                     model_id: "model".to_owned(),
                 }),
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2822,6 +2853,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2856,6 +2889,8 @@ mod tests {
                 cwd: None,
                 timeout_ms: Some(20),
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await
@@ -2926,6 +2961,8 @@ mod tests {
             cwd: Some(cwd.display().to_string()),
             timeout_ms: None,
             model: None,
+            resume: None,
+            mcp_servers: None,
         };
         let error = match AgentsHub::open_session(
             instance.clone(),
@@ -3062,6 +3099,8 @@ done
                 cwd: None,
                 timeout_ms: None,
                 model: None,
+                resume: None,
+                mcp_servers: None,
             },
         )
         .await

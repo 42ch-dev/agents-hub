@@ -9,7 +9,7 @@ use agents_hub::{
     McpTransport, ModelCatalog, ModelInfo, ModelSelection, OneShotTask, PermissionMode,
     ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
     SessionBounds, SessionHandle, SessionOptions, SessionProfile, SessionSeal, Transport,
-    TurnFrame, TurnHandle, readonly_reason,
+    TurnFrame, TurnHandle, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -554,12 +554,11 @@ fn agentic_session_requires_streaming_and_cancel_only() {
         transport: McpTransport::Stdio {
             command: "fixture".into(),
             args: vec![],
+            env_keys: vec![],
         },
     };
-    assert_eq!(
-        AgenticSession::new(vec![server]).unwrap_err().code,
-        Refusal::Unsupported,
-    );
+    let session = AgenticSession::new(vec![server.clone()]).expect("stores MCP servers");
+    assert_eq!(session.mcp_servers(), std::slice::from_ref(&server));
 }
 
 #[test]
@@ -892,8 +891,18 @@ fn session_options_v2_defaults_and_builder() {
     assert_eq!(options.cwd, PathBuf::from("/tmp/fixture"));
     assert_eq!(options.timeout, None);
     assert_eq!(options.model, None);
-    let options = options.with_profile(SessionProfile::OneShot);
+    assert_eq!(options.resume, None);
+    assert!(options.mcp_servers.is_empty());
+    let server = mcp_stdio("fixture-mcp", Vec::new(), Vec::new());
+    let options = options
+        .with_profile(SessionProfile::OneShot)
+        .with_resume(Some("resume-token".into()))
+        .with_mcp_servers(vec![server.clone()]);
     assert_eq!(options.profile, SessionProfile::OneShot);
+    assert_eq!(options.resume.as_deref(), Some("resume-token"));
+    assert_eq!(options.mcp_servers, vec![server]);
+    let options = options.with_resume(None);
+    assert_eq!(options.resume, None);
     let debug = format!("{options:?}");
     assert!(debug.contains("profile: OneShot"));
     assert!(debug.contains("timeout: None"));
@@ -908,4 +917,223 @@ fn session_options_v2_defaults_and_builder() {
         ..SessionOptions::new("/tmp/other")
     };
     assert_eq!(options.model, Some(selection));
+}
+
+fn mcp_stdio(command: &str, args: Vec<String>, env_keys: Vec<String>) -> McpServer {
+    McpServer {
+        name: "fixture".into(),
+        transport: McpTransport::Stdio {
+            command: command.into(),
+            args,
+            env_keys,
+        },
+    }
+}
+
+fn assert_invalid(server: &McpServer, label: &str, forbidden: &[&str]) {
+    let error = validate_mcp_server(server).expect_err(label);
+    assert_eq!(error.code, Refusal::InvalidInput, "{label}: {error}");
+    for value in forbidden {
+        if value.is_empty() {
+            continue;
+        }
+        assert!(
+            !error.message.contains(value),
+            "{label} leaked a supplied value in: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn mcp_server_validation_accepts_valid_transports_and_limits() {
+    let max_name = "a".repeat(64);
+    let max_program = "p".repeat(256);
+    let args: Vec<String> = (0..64).map(|_| "arg".to_owned()).collect();
+    let env_keys: Vec<String> = (0..32).map(|index| format!("VAR_{index}")).collect();
+    let stdio = McpServer {
+        name: max_name,
+        transport: McpTransport::Stdio {
+            command: max_program,
+            args,
+            env_keys,
+        },
+    };
+    validate_mcp_server(&stdio).expect("stdio at limits");
+    for url in [
+        "http://127.0.0.1:8080/mcp",
+        "https://fixture.invalid/mcp",
+        "http://[::1]:9000/mcp",
+        "https://fixture.invalid/mcp?q=1",
+    ] {
+        validate_mcp_server(&McpServer {
+            name: "http-server".into(),
+            transport: McpTransport::Http { url: url.into() },
+        })
+        .expect("valid http url");
+        validate_mcp_server(&McpServer {
+            name: "sse-server".into(),
+            transport: McpTransport::Sse { url: url.into() },
+        })
+        .expect("valid sse url");
+    }
+    let max_arg = "a".repeat(4096);
+    validate_mcp_server(&mcp_stdio(
+        "fixture-mcp",
+        vec![max_arg],
+        vec!["CUSTOM_MODE".into()],
+    ))
+    .expect("custom env key not on the ACP extension allowlist is allowed");
+}
+
+#[test]
+fn mcp_server_validation_rejects_names_and_stdio_limits() {
+    for (label, name) in [
+        ("empty name", ""),
+        ("long name", &"a".repeat(65)),
+        ("uppercase name", "Fixture"),
+        ("dash name", "-fixture"),
+        ("space name", "bad name"),
+        ("slash name", "bad/name"),
+    ] {
+        let server = McpServer {
+            name: name.to_owned(),
+            transport: McpTransport::Http {
+                url: "https://fixture.invalid/mcp".into(),
+            },
+        };
+        assert_invalid(&server, label, &[name]);
+        let error = validate_mcp_server(&server).expect_err(label);
+        assert!(
+            error.message.contains("mcp_servers:"),
+            "{label}: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains("entry id"),
+            "{label}: {}",
+            error.message
+        );
+    }
+    for (label, program) in [
+        ("empty program", String::new()),
+        ("dot program", ".".to_owned()),
+        ("dotdot program", "..".to_owned()),
+        ("relative program", "bin/tool".to_owned()),
+        ("absolute program", "/usr/bin/env".to_owned()),
+        ("long program", "p".repeat(257)),
+        ("nul program", "bad\0program-marker".to_owned()),
+    ] {
+        let server = mcp_stdio(&program, Vec::new(), Vec::new());
+        assert_invalid(&server, label, &[program.as_str()]);
+    }
+    let too_many = mcp_stdio("fixture-mcp", vec!["secret-arg".into(); 65], Vec::new());
+    assert_invalid(&too_many, "too many args", &["secret-arg"]);
+    let long_arg = mcp_stdio("fixture-mcp", vec!["a".repeat(4097)], Vec::new());
+    assert_invalid(&long_arg, "long arg", &["aaaa"]);
+    let nul_arg = mcp_stdio("fixture-mcp", vec!["bad\0arg-marker".into()], Vec::new());
+    assert_invalid(&nul_arg, "nul arg", &["arg-marker"]);
+    let too_many_keys = mcp_stdio(
+        "fixture-mcp",
+        Vec::new(),
+        (0..33).map(|index| format!("VAR_{index}")).collect(),
+    );
+    assert_invalid(&too_many_keys, "too many env keys", &["VAR_32"]);
+    for key in [
+        "custom".to_owned(),
+        "1TOKEN".to_owned(),
+        "CUSTOM-KEY".to_owned(),
+        String::new(),
+        "A".repeat(129),
+    ] {
+        let server = mcp_stdio("fixture-mcp", Vec::new(), vec![key.clone()]);
+        assert_invalid(&server, "invalid env key", &[key.as_str()]);
+    }
+    let duplicate = mcp_stdio(
+        "fixture-mcp",
+        Vec::new(),
+        vec!["CUSTOM_MODE".into(), "CUSTOM_MODE".into()],
+    );
+    assert_invalid(&duplicate, "duplicate env key", &["CUSTOM_MODE"]);
+    for key in [
+        "OPENAI_API_KEY",
+        "SESSION_TOKEN",
+        "CLIENT_SECRET",
+        "AWS_CREDENTIAL",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_ACCESS_KEY",
+        "AZURE_KEY_ID",
+        "TLS_PRIVATE_KEY",
+        "SIGNING_KEY",
+        "DB_PASSWORD",
+        "DB_PASSWD",
+        "AUTH_HEADER",
+        "PATH",
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "HTTPS_PROXY",
+        "CODEX_HOME",
+        "FIXTURE_PLAN",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
+        let server = mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]);
+        assert_invalid(&server, key, &[key]);
+    }
+    for server in [too_many, long_arg, nul_arg, too_many_keys, duplicate] {
+        let error = validate_mcp_server(&server).expect_err("invalid stdio");
+        assert!(
+            error.message.contains("fixture"),
+            "error must name the server: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn mcp_server_validation_rejects_bad_urls() {
+    let long_url = format!("https://fixture.invalid/{}", "a".repeat(2048));
+    let invalid = [
+        ("empty url", String::new()),
+        ("long url", long_url),
+        (
+            "newline url",
+            "https://fixture.invalid/mcp\nmarker".to_owned(),
+        ),
+        ("space url", "https://fixture.invalid/a b".to_owned()),
+        ("tab url", "https://fixture.invalid/\tmarker".to_owned()),
+        ("ftp scheme", "ftp://fixture.invalid/mcp".to_owned()),
+        ("file scheme", "file:///tmp/mcp".to_owned()),
+        ("missing scheme", "fixture.invalid/mcp".to_owned()),
+        ("missing host", "http://".to_owned()),
+        ("empty host", "https:///mcp".to_owned()),
+        ("port only host", "http://:8080/mcp".to_owned()),
+        ("user only", "http://user@fixture.invalid/mcp".to_owned()),
+        (
+            "user info",
+            "https://user:password@fixture.invalid/mcp".to_owned(),
+        ),
+        (
+            "fragment",
+            "https://fixture.invalid/mcp#fragment-marker".to_owned(),
+        ),
+    ];
+    for (label, url) in invalid {
+        for transport in [
+            McpTransport::Http { url: url.clone() },
+            McpTransport::Sse { url: url.clone() },
+        ] {
+            let server = McpServer {
+                name: "fixture".into(),
+                transport,
+            };
+            assert_invalid(&server, label, &[url.as_str()]);
+            let error = validate_mcp_server(&server).expect_err(label);
+            assert!(
+                error.message.contains("fixture"),
+                "{label} must name the server: {}",
+                error.message
+            );
+        }
+    }
 }

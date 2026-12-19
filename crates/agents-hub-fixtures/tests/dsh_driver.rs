@@ -12,8 +12,9 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimProof, ReclaimReason, Supervisor, TreeExit};
 use agents_hub::{
-    Capabilities, Driver, DriverId, FrameSink, PermissionMode, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Sdk, Session, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink, McpServer,
+    McpTransport, PermissionMode, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{DshApi, DshDriver, DshModelConfig, DshTimeouts};
 use serde_json::{Value, json};
@@ -58,6 +59,25 @@ fn lock_env() -> MutexGuard<'static, ()> {
     ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn assert_error_chain_redacted(error: &Refused, forbidden: &[&str]) {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..16 {
+        let Some(error) = current else {
+            return;
+        };
+        for text in [format!("{error}"), format!("{error:?}")] {
+            for token in forbidden {
+                assert!(
+                    !text.contains(token),
+                    "error chain leaked {token:?}: {text}"
+                );
+            }
+        }
+        current = error.source();
+    }
+    panic!("error chain exceeded depth bound");
 }
 
 struct HostEnv {
@@ -516,10 +536,31 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         resume: false,
     };
     assert_eq!(driver.declared(), expected);
+    let support = CapabilitySupportSet {
+        streaming: CapabilitySupport::Supported,
+        cancel: CapabilitySupport::Supported,
+        zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
+        destination_attestation: CapabilitySupport::ProtocolUnsupported,
+        permission_policy: CapabilitySupport::NotImplemented,
+        mcp_injection: CapabilitySupport::ProtocolUnsupported,
+        resume: CapabilitySupport::NotImplemented,
+    };
+    assert_eq!(driver.support(), support);
     let before = temp_attempt_dirs();
     let report = driver.probe(&runtime, &registry).await.expect("probe");
-    assert_eq!(report.negotiated, expected);
-    assert_eq!(report.support, driver.support());
+    assert_eq!(
+        report.negotiated,
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            zero_tool_seal: false,
+            destination_attestation: false,
+            permission_policy: false,
+            mcp_injection: false,
+            resume: false,
+        }
+    );
+    assert_eq!(report.support, support);
     assert_eq!(report.negotiated, report.support.to_capabilities());
     assert_eq!(
         temp_attempt_dirs(),
@@ -1364,10 +1405,159 @@ async fn sentinel_error_exposes_stable_code_without_peer_diagnostics() {
         .expect_err("peer error");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert_eq!(error.message, "DSH protocol request failed");
-    assert!(!error.message.contains("sentinel-secret-token"));
-    assert!(!format!("{error}").contains("sentinel-secret-token"));
+    assert_error_chain_redacted(&error, &["sentinel-secret-token", "/private/host"]);
     assert!(prompt_lines(&dir).is_empty());
     assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn resume_is_refused_before_spawn_with_honest_not_implemented_level() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let driver = DshDriver::default();
+    assert_eq!(driver.support().resume, CapabilitySupport::NotImplemented);
+    let dir = fixture.run_dir("positive");
+    let error = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_resume(Some("prior-session-token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("DSH resume must refuse");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_error_chain_redacted(&error, &["prior-session-token"]);
+    assert!(!dir.join("fixture-args.json").exists());
+    assert!(!dir.join("fixture-pids").exists());
+    assert!(!dir.join("fixture-resume.json").exists());
+    assert!(!dir.join("fixture-methods.log").exists());
+}
+
+#[tokio::test]
+async fn direct_open_validates_and_refuses_mcp_before_spawn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let driver = DshDriver::default();
+    let invalid_cases = [
+        (
+            "resume space",
+            SessionOptions::new(PathBuf::new()).with_resume(Some("bad token".to_owned())),
+        ),
+        (
+            "pure reasoning mcp",
+            SessionOptions::new(PathBuf::new())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_mcp_servers(vec![McpServer {
+                    name: "probe".to_owned(),
+                    transport: McpTransport::Stdio {
+                        command: "python3".to_owned(),
+                        args: Vec::new(),
+                        env_keys: Vec::new(),
+                    },
+                }]),
+        ),
+        (
+            "one shot resume",
+            SessionOptions::new(PathBuf::new())
+                .with_profile(SessionProfile::OneShot)
+                .with_resume(Some("valid-resume-token".to_owned())),
+        ),
+        (
+            "mcp name",
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
+                name: "Bad".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://example.test/mcp".to_owned(),
+                },
+            }]),
+        ),
+        (
+            "mcp env key",
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
+                name: "probe".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "python3".to_owned(),
+                    args: Vec::new(),
+                    env_keys: vec!["OPENAI_API_KEY".to_owned()],
+                },
+            }]),
+        ),
+    ];
+    for (label, options) in invalid_cases {
+        let dir = fixture.run_dir("positive");
+        let error = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions {
+                    cwd: dir.clone(),
+                    ..options
+                },
+            )
+            .await
+            .map(|_| ())
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::InvalidInput, "{label}");
+        assert!(!error.message.contains("bad token"), "{label}");
+        assert!(!error.message.contains("OPENAI_API_KEY"), "{label}");
+        assert!(!dir.join("fixture-args.json").exists(), "{label} spawned");
+    }
+    for (label, server) in [
+        (
+            "stdio",
+            McpServer {
+                name: "probe".to_owned(),
+                transport: McpTransport::Stdio {
+                    command: "python3".to_owned(),
+                    args: Vec::new(),
+                    env_keys: Vec::new(),
+                },
+            },
+        ),
+        (
+            "http",
+            McpServer {
+                name: "remote".to_owned(),
+                transport: McpTransport::Http {
+                    url: "https://example.test/mcp".to_owned(),
+                },
+            },
+        ),
+    ] {
+        let dir = fixture.run_dir("positive");
+        let error = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.clone()).with_mcp_servers(vec![server]),
+            )
+            .await
+            .map(|_| ())
+            .expect_err(label);
+        assert_eq!(error.code, Refusal::Unsupported, "{label}: {error}");
+        assert_error_chain_redacted(&error, &["example.test", "python3"]);
+        assert!(!dir.join("fixture-args.json").exists(), "{label} spawned");
+        assert!(!dir.join("fixture-pids").exists(), "{label} spawned");
+    }
+    let dir = fixture.run_dir("positive");
+    let error = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_resume(Some("valid-resume-token".to_owned())),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("resume unsupported");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_error_chain_redacted(&error, &["valid-resume-token"]);
+    assert!(!dir.join("fixture-args.json").exists());
+    assert!(!dir.join("fixture-pids").exists());
 }
 
 #[tokio::test]

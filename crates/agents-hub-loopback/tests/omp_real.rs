@@ -23,9 +23,9 @@ use agents_hub::supervise::{
     Supervisor, TreeExit,
 };
 use agents_hub::{
-    Destination, Driver, FrameSink, PermissionMode, PureReasoning, Refusal, Refused,
-    RuntimeRegistry, SessionOptions, StopReason, Transport, TurnFrame, TurnRequest,
-    VerifiedRuntime,
+    CapabilitySupport, Destination, Driver, FrameSink, McpServer, McpTransport, PureReasoning,
+    Refusal, Refused, RuntimeRegistry, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession};
 use agents_hub_loopback::LoopbackServer;
@@ -308,16 +308,17 @@ fn invocations(log: &Path) -> Vec<Value> {
         .collect()
 }
 
-fn run_dirs(caller: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = fs::read_dir(caller)
-        .expect("caller run dir")
+fn run_dirs() -> Vec<PathBuf> {
+    let prefix = format!("omp-run-{}-", std::process::id());
+    let mut dirs: Vec<PathBuf> = fs::read_dir(std::env::temp_dir())
+        .expect("private temp dir")
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
             path.is_dir()
                 && path
                     .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(".omp-run-"))
+                    .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
         })
         .collect();
     dirs.sort();
@@ -400,10 +401,24 @@ fn assert_sealed_launch(log: &Path) {
         .map(String::as_str)
         .filter(|key| !platform.contains(key) && !key.starts_with("__CF_"))
         .collect();
-    let expected_env: std::collections::BTreeSet<&str> =
-        ["HOME", "PATH", "TMPDIR", "LANG", "LC_ALL"]
-            .into_iter()
-            .collect();
+    let expected_env: std::collections::BTreeSet<&str> = [
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "USER",
+        "SHELL",
+        "TERM",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "CODEX_HOME",
+        "DSH_HOME",
+    ]
+    .into_iter()
+    .collect();
     assert_eq!(actual, expected_env, "wrapper env allowlist drift");
     let logged_home = env
         .get("HOME")
@@ -446,10 +461,7 @@ async fn run_case(
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(cwd.clone())
-            },
+            SessionOptions::new(cwd.clone()).with_profile(SessionProfile::PureReasoning),
         )
         .await
         .expect("open omp session");
@@ -505,7 +517,7 @@ async fn run_case(
     assert_sealed_launch(&log);
     let proof = session.close().await.expect("close after refusal");
     assert_clean(&proof);
-    assert!(run_dirs(&cwd).is_empty(), "case {case} left run dir");
+    assert!(run_dirs().is_empty(), "case {case} left run dir");
     println!(
         "OMP_LOOPBACK_REFUSAL case={case} code={} promptWrites={} rpcWrites={} frames={} chatRequests={} loopbackProbes={} close={}/{}",
         error.code.as_str(),
@@ -548,10 +560,7 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(cwd.clone())
-            },
+            SessionOptions::new(cwd.clone()).with_profile(SessionProfile::PureReasoning),
         )
         .await
         .expect("open omp session");
@@ -590,7 +599,7 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
     assert_eq!(writes.prompts(), 1, "positive turn prompt writes");
     assert!(writes.writes() > 1, "prelude writes observed");
 
-    let dirs = run_dirs(&cwd);
+    let dirs = run_dirs();
     assert_eq!(dirs.len(), 1, "one private run directory");
     let run_dir = &dirs[0];
     assert_eq!(
@@ -653,10 +662,7 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
     let request_count = requests.len();
     let proof = session.close().await.expect("close after positive turn");
     assert_clean(&proof);
-    assert!(
-        run_dirs(&cwd).is_empty(),
-        "positive run dir was not removed"
-    );
+    assert!(run_dirs().is_empty(), "positive run dir was not removed");
     println!(
         "OMP_LOOPBACK_POSITIVE promptWrites={} rpcWrites={} frames={} requestCount={} close={}/{}",
         writes.prompts(),
@@ -675,6 +681,94 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
     );
 }
 
+async fn run_boundary_refusals(real_omp: &Path, scratch: &Path) {
+    let root = private_dir(&scratch.join("boundary")).expect("boundary root");
+    let (executable, log) = wrapper(&root, real_omp).expect("omp wrapper");
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(
+        VerifiedRuntime::verify(
+            "omp".to_owned(),
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            &executable,
+            Vec::new(),
+        )
+        .expect("verified omp wrapper"),
+    );
+    let driver = OmpRpcDriver::new();
+    let support = driver.support();
+    assert_eq!(support.resume, CapabilitySupport::NotImplemented);
+    assert_eq!(support.mcp_injection, CapabilitySupport::NotImplemented);
+    let cwd = private_dir(&root.join("work")).expect("boundary cwd");
+    let mcp = vec![McpServer {
+        name: "probe".to_owned(),
+        transport: McpTransport::Stdio {
+            command: "python3".to_owned(),
+            args: Vec::new(),
+            env_keys: Vec::new(),
+        },
+    }];
+    for (label, options, expected) in [
+        (
+            "agentic-resume",
+            SessionOptions::new(cwd.clone()).with_resume(Some("prior-token".to_owned())),
+            Refusal::Unsupported,
+        ),
+        (
+            "agentic-mcp",
+            SessionOptions::new(cwd.clone()).with_mcp_servers(mcp.clone()),
+            Refusal::Unsupported,
+        ),
+        (
+            "pure-reasoning-resume",
+            SessionOptions::new(cwd.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_resume(Some("prior-token".to_owned())),
+            Refusal::InvalidInput,
+        ),
+        (
+            "pure-reasoning-mcp",
+            SessionOptions::new(cwd.clone())
+                .with_profile(SessionProfile::PureReasoning)
+                .with_mcp_servers(mcp),
+            Refusal::InvalidInput,
+        ),
+        (
+            "invalid-token",
+            SessionOptions::new(cwd.clone()).with_resume(Some("bad token".to_owned())),
+            Refusal::InvalidInput,
+        ),
+    ] {
+        let error = driver
+            .open(&runtime, &registry, options)
+            .await
+            .err()
+            .expect(label);
+        assert_eq!(error.code, expected, "case {label}: {error:?}");
+        assert!(
+            !error.message.contains("prior-token") && !error.message.contains("bad token"),
+            "case {label} echoed the resume token: {}",
+            error.message
+        );
+    }
+    assert!(
+        invocations(&log).is_empty(),
+        "omp resume/MCP boundary refusal spawned the runtime: {:?}",
+        invocations(&log)
+    );
+    assert!(
+        run_dirs().is_empty(),
+        "omp resume/MCP boundary refusal left a run dir"
+    );
+    println!(
+        "OMP_LOOPBACK_BOUNDARY resume={} mcp={} spawns=0 refusals=5",
+        support.resume.as_str(),
+        support.mcp_injection.as_str()
+    );
+}
+
 async fn run_omp_child() {
     assert_child_environment();
     let real_omp = find_program("omp").expect("installed omp runtime");
@@ -685,12 +779,15 @@ async fn run_omp_child() {
     for (case, expected) in REFUSAL_CASES {
         run_case(&server, &real_omp, scratch.path(), "case", case, *expected).await;
     }
+    run_boundary_refusals(&real_omp, scratch.path()).await;
     server.shutdown().await;
     println!(
         "OMP_LOOPBACK_CHILD_RESULT {}",
         json!({
             "positive": "pass",
             "refusals": REFUSAL_CASES.len(),
+            "boundaryRefusals": 5,
+            "boundarySpawns": 0,
             "promptWrites": 1,
             "refusalPromptWrites": 0,
             "refusalFrames": 0,
@@ -823,7 +920,12 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
         );
     }
     assert!(
-        stdout.contains("\"refusals\":8") && stdout.contains("test result: ok"),
+        stdout.contains("\"refusals\":8")
+            && stdout.contains(
+                "OMP_LOOPBACK_BOUNDARY resume=not_implemented mcp=not_implemented spawns=0"
+            )
+            && stdout.contains("\"boundarySpawns\":0")
+            && stdout.contains("test result: ok"),
         "incomplete omp child result: {stdout}"
     );
     for line in stdout
@@ -833,7 +935,7 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
         println!("{line}");
     }
     println!(
-        "REAL_OMP_LOOPBACK version={version} positive=pass refusals=8 refusalPromptWrites=0 refusalFrames=0"
+        "REAL_OMP_LOOPBACK version={version} positive=pass refusals=8 refusalPromptWrites=0 refusalFrames=0 resume=not_implemented mcp=not_implemented boundarySpawns=0"
     );
 }
 
@@ -928,6 +1030,37 @@ async fn supervise_wait(
 async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     let real_omp = find_program("omp").expect("SKIPPED_NO_RUNTIME: omp is absent");
     let nsh = find_program("nsh").expect("SKIPPED_NO_RUNTIME: nsh is absent");
+    let nsh_version = Command::new(&nsh)
+        .arg("--version")
+        .output()
+        .await
+        .ok()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
+    // The mind-viewer example's nsh-core pin requires nsh >= 0.10.1.
+    let nsh_ok = nsh_version
+        .split_whitespace()
+        .nth(1)
+        .and_then(|version| {
+            let mut parts = version.split('.');
+            let major = parts.next()?.parse::<u64>().ok()?;
+            let minor = parts.next()?.parse::<u64>().ok()?;
+            let patch = parts
+                .next()?
+                .split(|character: char| !character.is_ascii_digit())
+                .next()?
+                .parse::<u64>()
+                .ok()?;
+            Some((major, minor, patch) >= (0, 10, 1))
+        })
+        .unwrap_or(false);
+    if !nsh_ok {
+        eprintln!(
+            "SKIPPED_UNSUPPORTED_NSH: installed nsh '{}' does not satisfy the mind-viewer example's nsh-core requirement (>= 0.10.1); NSHM loopback matrix was not exercised",
+            nsh_version
+        );
+        return;
+    }
     let host_home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .expect("host HOME for build toolchain hints");

@@ -24,9 +24,11 @@ use crate::{
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, Implementation, InitializeRequest,
-    NewSessionRequest, PromptRequest, RequestPermissionRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason as AcpStopReason, TextContent, ToolCallContent, ToolCallUpdate,
+    AgentCapabilities, CancelNotification, ContentBlock, EnvVariable, Implementation,
+    InitializeRequest, LoadSessionRequest, McpServer as AcpMcpServer, McpServerHttp, McpServerSse,
+    McpServerStdio, NewSessionRequest, PromptRequest, RequestPermissionRequest, SessionId,
+    SessionNotification, SessionUpdate, StopReason as AcpStopReason, TextContent, ToolCallContent,
+    ToolCallUpdate,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, Error as AcpError, ErrorCode, on_receive_notification,
@@ -387,8 +389,8 @@ fn declared_capabilities() -> Capabilities {
         zero_tool_seal: false,
         destination_attestation: false,
         permission_policy: true,
-        mcp_injection: false,
-        resume: false,
+        mcp_injection: true,
+        resume: true,
     }
 }
 
@@ -399,8 +401,8 @@ fn support_levels() -> CapabilitySupportSet {
         zero_tool_seal: CapabilitySupport::ProtocolUnsupported,
         destination_attestation: CapabilitySupport::ProtocolUnsupported,
         permission_policy: CapabilitySupport::Supported,
-        mcp_injection: CapabilitySupport::NotImplemented,
-        resume: CapabilitySupport::NotImplemented,
+        mcp_injection: CapabilitySupport::Supported,
+        resume: CapabilitySupport::Supported,
     }
 }
 
@@ -422,15 +424,14 @@ fn map_acp_error(error: AcpError) -> Refused {
         code,
         // Peer text may echo request or credential material.
         message: "ACP peer returned an error".to_owned(),
-        source: Some(Box::new(error)),
+        source: None,
     }
 }
 
 fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
-    // v1 advertises load_session, prompt, MCP and session capabilities; none can
-    // widen what this driver implements, and v1 has no session capability gate.
+    // v1 requires stdio MCP transport and carries load_session per agent; the
+    // remaining advertised fields do not widen what this driver implements.
     let _ = (
-        capabilities.load_session,
         &capabilities.prompt_capabilities,
         &capabilities.mcp_capabilities,
         &capabilities.session_capabilities,
@@ -441,9 +442,68 @@ fn observed_from_agent(capabilities: &AgentCapabilities) -> Capabilities {
         zero_tool_seal: false,
         destination_attestation: false,
         permission_policy: true,
-        mcp_injection: false,
-        resume: false,
+        mcp_injection: true,
+        resume: capabilities.load_session,
     }
+}
+
+fn support_from_agent(capabilities: &AgentCapabilities) -> CapabilitySupportSet {
+    let support = support_levels().narrowed(&observed_from_agent(capabilities));
+    if capabilities.load_session {
+        support
+    } else {
+        support.with("resume", CapabilitySupport::ProtocolUnsupported)
+    }
+}
+
+fn map_mcp_servers(
+    servers: Vec<crate::McpServer>,
+    capabilities: &AgentCapabilities,
+) -> Result<Vec<AcpMcpServer>, Refused> {
+    let mut mapped = Vec::with_capacity(servers.len());
+    for server in servers {
+        let transport = match server.transport {
+            crate::McpTransport::Stdio {
+                command,
+                args,
+                env_keys,
+            } => {
+                let env = env_keys
+                    .into_iter()
+                    .filter_map(|key| {
+                        std::env::var(&key)
+                            .ok()
+                            .map(|value| EnvVariable::new(key, value))
+                    })
+                    .collect();
+                AcpMcpServer::Stdio(
+                    McpServerStdio::new(server.name, command)
+                        .args(args)
+                        .env(env),
+                )
+            }
+            crate::McpTransport::Http { url } => {
+                if !capabilities.mcp_capabilities.http {
+                    return Err(refused(
+                        Refusal::Unsupported,
+                        "ACP peer does not advertise HTTP MCP transport",
+                    ));
+                }
+                AcpMcpServer::Http(McpServerHttp::new(server.name, url))
+            }
+            crate::McpTransport::Sse { url } => {
+                if !capabilities.mcp_capabilities.sse {
+                    return Err(refused(
+                        Refusal::Unsupported,
+                        "ACP peer does not advertise SSE MCP transport",
+                    ));
+                }
+                AcpMcpServer::Sse(McpServerSse::new(server.name, url))
+            }
+        };
+        mapped.push(transport);
+    }
+    Ok(mapped)
 }
 
 fn map_stop(reason: AcpStopReason) -> StopReason {
@@ -622,7 +682,7 @@ impl AcpDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
-        let declared = declared_capabilities();
+        crate::contracts::validate_session_options(self, &options)?;
         let deadlines = Deadlines::new();
         let (mut tree, stdio, runtime_handle, client_info) =
             spawn_acp(&self.supervisor, runtime, registry, &options.cwd).await?;
@@ -640,6 +700,8 @@ impl AcpDriver {
 
         let mode = options.permission_mode;
         let cwd = options.cwd.clone();
+        let resume = options.resume;
+        let requested_mcp = options.mcp_servers;
         let notify_shared = shared.clone();
         let init_shared = shared.clone();
         let task_trace = trace.clone();
@@ -697,32 +759,71 @@ impl AcpDriver {
                         }
                     };
                     task_trace.mark_stage(HandshakeStage::Initialize);
-                    let negotiated = declared.narrow(observed_from_agent(&init.agent_capabilities));
-                    task_trace.set_stage(HandshakeStage::SessionNew);
-                    let new_session = match tokio::time::timeout(
-                        deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
-                        connection
-                            .send_request(NewSessionRequest::new(cwd))
-                            .block_task(),
-                    )
-                    .await
+                    let support = support_from_agent(&init.agent_capabilities);
+                    let negotiated = support.to_capabilities();
+                    if resume.is_some() && !init.agent_capabilities.load_session {
+                        let _ = ready_tx.send(Err(refused(
+                            Refusal::Unsupported,
+                            "ACP peer does not advertise session/load resume",
+                        )));
+                        return Ok(());
+                    }
+                    let mcp_servers = match map_mcp_servers(requested_mcp, &init.agent_capabilities)
                     {
-                        Ok(Ok(response)) => response,
-                        Ok(Err(error)) => {
-                            let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                        Ok(servers) => servers,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
                             return Ok(());
                         }
-                        Err(_) => {
-                            let _ =
-                                ready_tx.send(Err(task_trace.timeout(HandshakeStage::SessionNew)));
-                            return Ok(());
+                    };
+                    task_trace.set_stage(HandshakeStage::SessionNew);
+                    let session_id = if let Some(token) = resume {
+                        let request =
+                            LoadSessionRequest::new(token.clone(), cwd).mcp_servers(mcp_servers);
+                        match tokio::time::timeout(
+                            deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                            connection.send_request(request).block_task(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => SessionId::new(token),
+                            Ok(Err(_)) => {
+                                let _ = ready_tx.send(Err(refused(
+                                    Refusal::CapabilityUnproven,
+                                    "ACP peer rejected session/load",
+                                )));
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                let _ = ready_tx
+                                    .send(Err(task_trace.timeout(HandshakeStage::SessionNew)));
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        let request = NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+                        match tokio::time::timeout(
+                            deadlines.remaining(HandshakeStage::SessionNew, SESSION_BUDGET),
+                            connection.send_request(request).block_task(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(response)) => response.session_id,
+                            Ok(Err(error)) => {
+                                let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                                return Ok(());
+                            }
+                            Err(_) => {
+                                let _ = ready_tx
+                                    .send(Err(task_trace.timeout(HandshakeStage::SessionNew)));
+                                return Ok(());
+                            }
                         }
                     };
                     task_trace.mark_stage(HandshakeStage::SessionNew);
                     *init_shared.session.lock().expect("session slot lock") =
-                        Some(new_session.session_id.clone());
-                    let _ =
-                        ready_tx.send(Ok((connection.clone(), new_session.session_id, negotiated)));
+                        Some(session_id.clone());
+                    let _ = ready_tx.send(Ok((connection.clone(), session_id, negotiated)));
 
                     connection.incoming_closed().await;
                     Ok(())
@@ -839,8 +940,7 @@ impl Driver for AcpDriver {
                             task_trace.mark_stage(HandshakeStage::Initialize);
                             Ok((
                                 deadlines.handshake_latency(),
-                                support_levels()
-                                    .narrowed(&observed_from_agent(&init.agent_capabilities)),
+                                support_from_agent(&init.agent_capabilities),
                             ))
                         }
                         Some(Err(error)) => Err(task_trace.classify_error(error)),
@@ -1129,10 +1229,12 @@ mod tests {
         use agent_client_protocol::v1::schema::{McpCapabilities, PromptCapabilities};
         let declared = declared_capabilities();
         let empty = observed_from_agent(&AgentCapabilities::new());
-        assert_eq!(empty, declared);
         assert!(empty.streaming && empty.cancel && empty.permission_policy);
+        assert!(empty.mcp_injection && !empty.resume);
         assert!(!empty.zero_tool_seal && !empty.destination_attestation);
-        assert!(!empty.mcp_injection && !empty.resume);
+        let narrowed = declared.narrow(empty);
+        assert!(narrowed.mcp_injection && !narrowed.resume);
+        assert!(!narrowed.zero_tool_seal && !narrowed.destination_attestation);
         let advertised = AgentCapabilities::new()
             .load_session(true)
             .prompt_capabilities(
@@ -1143,8 +1245,33 @@ mod tests {
             )
             .mcp_capabilities(McpCapabilities::new().http(true).sse(true));
         let observed = observed_from_agent(&advertised);
-        assert_eq!(observed, declared);
+        assert!(observed.mcp_injection && observed.resume);
         assert_eq!(declared.narrow(observed), declared);
+
+        let unsupported = support_from_agent(&AgentCapabilities::new());
+        assert_eq!(unsupported.streaming, CapabilitySupport::Supported);
+        assert_eq!(unsupported.cancel, CapabilitySupport::Supported);
+        assert_eq!(unsupported.permission_policy, CapabilitySupport::Supported);
+        assert_eq!(unsupported.mcp_injection, CapabilitySupport::Supported);
+        assert_eq!(unsupported.resume, CapabilitySupport::ProtocolUnsupported);
+        assert_eq!(
+            unsupported.zero_tool_seal,
+            CapabilitySupport::ProtocolUnsupported
+        );
+        assert_eq!(
+            unsupported.destination_attestation,
+            CapabilitySupport::ProtocolUnsupported
+        );
+
+        let supported = support_from_agent(&advertised);
+        assert_eq!(supported.resume, CapabilitySupport::Supported);
+        assert_eq!(supported.mcp_injection, CapabilitySupport::Supported);
+        assert!(supported.to_capabilities().resume);
+        assert!(supported.to_capabilities().mcp_injection);
+
+        let http_only = support_from_agent(&AgentCapabilities::new().load_session(true));
+        assert_eq!(http_only.resume, CapabilitySupport::Supported);
+        assert_eq!(http_only.mcp_injection, CapabilitySupport::Supported);
     }
 
     #[test]

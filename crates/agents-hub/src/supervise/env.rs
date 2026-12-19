@@ -60,6 +60,10 @@ pub(crate) fn credential_shaped_env_key(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     [
         "API_KEY",
+        "ACCESS_KEY",
+        "KEY_ID",
+        "PRIVATE_KEY",
+        "SIGNING",
         "TOKEN",
         "SECRET",
         "CREDENTIAL",
@@ -204,6 +208,28 @@ mod tests {
                 super::proxy_value_is_eligible(OsStr::new(value)),
                 "ordinary proxy value was rejected: {value}"
             );
+        }
+    }
+
+    #[test]
+    fn credential_shaped_env_key_rejects_cloud_access_and_signing_markers() {
+        for key in [
+            "AWS_ACCESS_KEY_ID",
+            "AWS_ACCESS_KEY",
+            "AZURE_KEY_ID",
+            "SERVICE_PRIVATE_KEY",
+            "AWS4_SIGNING_KEY",
+            "SIGNING",
+        ] {
+            assert!(super::credential_shaped_env_key(key), "{key}");
+        }
+        for key in [
+            "CUSTOM_MODE",
+            "FIXTURE_PLAN",
+            "FIXTURE_REQUESTS_FILE",
+            "MY_KEY_VALUE",
+        ] {
+            assert!(!super::credential_shaped_env_key(key), "{key}");
         }
     }
 

@@ -142,7 +142,7 @@ test('A2 fails when a capability-matrix cell drifts', (t) => {
   const root = makeFixture(t);
   mutate(root, 'docs/supported-harnesses.md', (text) =>
     text.replace(
-      '| `claude` | `native_sdk` | yes | yes | no | no | no | no | no | yes | no | no | no | no |',
+      '| `claude` | `native_sdk` | yes | yes | no | no | no | yes | yes | yes | no | no | no | no |',
       '| `claude` | `native_sdk` | no | yes | no | no | no | no | no | yes | no | no | no | no |',
     ),
   );
@@ -218,7 +218,7 @@ test('A2 fails when contracts.rs profile admission blocks drift or cannot be par
       transform: (text) =>
         text.replace(
           'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: false,\n            destination_attestation: false,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: false,',
-          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: false,\n            destination_attestation: false,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: true,',
+          'super::Capabilities {\n            streaming: true,\n            cancel: false,\n            zero_tool_seal: false,\n            destination_attestation: true,\n            permission_policy: false,\n            mcp_injection: false,\n            resume: false,',
         ),
     },
     {

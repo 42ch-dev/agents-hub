@@ -366,7 +366,10 @@ impl AgentsHub {
         let transport = self.runtime_transport(runtime.as_str())?;
         let driver = self.driver(&transport)?;
         if options.profile != SessionProfile::Agentic
-            && (options.permission_mode != PermissionMode::DenyAll || options.model.is_some())
+            && (options.permission_mode != PermissionMode::DenyAll
+                || options.model.is_some()
+                || options.resume.is_some()
+                || !options.mcp_servers.is_empty())
         {
             return Err(Refusal::InvalidInput.into());
         }
@@ -406,6 +409,7 @@ impl AgentsHub {
         if options.model.is_some() && !driver.supports_model_selection() {
             return Err(Refusal::Unsupported.into());
         }
+        crate::contracts::validate_session_options(&*driver, &options)?;
         let timeout = options.timeout;
         let mut options = options;
         options.cwd = cwd;
