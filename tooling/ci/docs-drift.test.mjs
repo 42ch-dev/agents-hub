@@ -258,6 +258,14 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
         ),
     },
     {
+      name: 'supported_profiles admission gated to Agentic only',
+      transform: (text) =>
+        text.replace(
+          '        if !driver.supported_profiles().contains(&options.profile) {\n            return Err(Refusal::Unsupported.into());\n        }',
+          '        if options.profile == SessionProfile::Agentic {\n            if !driver.supported_profiles().contains(&options.profile) {\n                return Err(Refusal::Unsupported.into());\n            }\n        }',
+        ),
+    },
+    {
       name: 'AllowAll permission policy rule changed',
       transform: (text) =>
         text.replace(

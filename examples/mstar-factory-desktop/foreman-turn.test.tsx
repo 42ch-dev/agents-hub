@@ -2,7 +2,7 @@ import { expect, open, test } from "nsh/test";
 import type { App } from "nsh/test";
 import { AgentsHub } from "agents-hub";
 import type { RuntimeView } from "agents-hub";
-import { allowAll, denyAll, injectMcp, openForemanHub, runForemanTurn } from "./src/foreman-turn";
+import { allowAll, denyAll, openForemanHub, runForemanTurn } from "./src/foreman-turn";
 
 async function scripted(app: App) {
   const flow = await openForemanHub();
@@ -98,7 +98,7 @@ test("rejected turn keeps close failure observable on the turn error", async () 
   expect((caught as Error & { closeError?: unknown }).closeError).toBe(closeError);
 });
 
-test("discovered real drivers keep MCP false and refuse unsupported contracts", async () => {
+test("discovered real drivers report honest MCP and PureReasoning support and refuse unadmitted profiles", async () => {
   const app = await open("./App.tsx");
   const { hub, discovery } = await scripted(app);
   try {
@@ -114,8 +114,9 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
         capabilityCode = AgentsHub.parseRefusal(error)?.code;
       }
       if (capabilities) {
-        expect(capabilities.mcpInjection).toBe(false);
-        expect(hub.capabilitySupport(runtime).mcpInjection).not.toBe("supported");
+        expect(capabilities.mcpInjection).toBe(
+          hub.capabilitySupport(runtime).mcpInjection === "supported",
+        );
         const pureReasoningSupport = hub.pureReasoningSupport(runtime);
         supportedProfiles = hub.supportedProfiles(runtime);
         if (runtime.entry === "omp") {
@@ -135,16 +136,6 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
         expect(capabilityCode).toBe("UNSUPPORTED");
       }
       console.log(`REAL_CAPABILITIES ${runtime.entry} ${JSON.stringify({ capabilities, capabilityCode })}`);
-      let mcpCode = null;
-      try {
-        injectMcp(hub, runtime);
-      } catch (error) {
-        if (error !== null && typeof error === "object" && "code" in error) {
-          const code = error.code;
-          if (typeof code === "string") mcpCode = code;
-        }
-      }
-      expect(mcpCode).toBe("UNSUPPORTED");
       let pureCode = null;
       let opened = null;
       try {
@@ -178,7 +169,7 @@ test("discovered real drivers keep MCP false and refuse unsupported contracts", 
       }
     }
     console.log(`REAL_FOREMAN_PROBES ${JSON.stringify(probes)}`);
-    console.log(`REAL_FOREMAN_REFUSALS ${JSON.stringify({ pureReasoning: real.length, mcp: real.length })}`);
+    console.log(`REAL_FOREMAN_REFUSALS ${JSON.stringify({ pureReasoning: real.length })}`);
   } finally {
     await hub.close();
   }

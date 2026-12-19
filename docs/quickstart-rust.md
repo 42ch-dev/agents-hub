@@ -211,8 +211,12 @@ For `pure_reasoning`, use `SessionProfile::PureReasoning` with an `omp-rpc` runt
 and a `TurnRequest::PureReasoning(PureReasoning::new(destination, prompt, schema)?)`.
 For `one_shot`, use `SessionProfile::OneShot` with `codex` and `TurnRequest::OneShot`.
 Admission checks that the driver's `supported_profiles()` contains the requested
-profile before any spawn. See [concepts and security](concepts-and-security.md) for
-the admission rules and seal checks.
+profile before any spawn. `PureReasoning::required_capabilities()` returns only the
+core `streaming` requirement; profile selection queries `supported_profiles()`
+(whose PureReasoning derivation also requires `pure_reasoning_support().is_supported()`).
+The seal steps and refusal semantics of `Attestation::check_prelude` stay intact.
+See [concepts and security](concepts-and-security.md) for the admission rules and
+seal checks.
 
 ## Resume and MCP servers
 

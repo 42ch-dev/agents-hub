@@ -151,7 +151,11 @@ impl PureReasoning {
         })
     }
 
-    /// Returns the capabilities required to prove this contract.
+    /// Returns the core capabilities required to prove this contract.
+    ///
+    /// This is not a complete profile-admission check: PureReasoning session
+    /// selection queries `Driver::supported_profiles()`, whose default
+    /// derivation also requires `pure_reasoning_support().is_supported()`.
     #[must_use]
     pub const fn required_capabilities() -> super::Capabilities {
         super::Capabilities {
@@ -761,6 +765,10 @@ pub trait Driver: Send + Sync {
         super::CapabilitySupportSet::from_capabilities(self.declared())
     }
     /// Returns the session profiles this driver admits, in `SessionProfile::ALL` order.
+    ///
+    /// Profile selection and admission query this method rather than comparing
+    /// `required_capabilities()` alone; the default derivation also requires
+    /// `pure_reasoning_support().is_supported()` for `PureReasoning`.
     fn supported_profiles(&self) -> Vec<SessionProfile> {
         let declared = self.declared();
         SessionProfile::ALL

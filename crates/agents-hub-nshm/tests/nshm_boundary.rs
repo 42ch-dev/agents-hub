@@ -10,6 +10,9 @@ fn declarations() -> SetDescription {
 static HOME_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(feature = "fixture")]
+static FIXTURE_PLAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(feature = "fixture")]
 const FORBIDDEN_HOST_WORDS: &[&str] = &[
     "command",
     "shell",
@@ -141,7 +144,13 @@ async fn probe_reports_the_verified_registry_entry_id() {
         CapabilitySupport::NotImplemented
     );
     assert_eq!(probed.support.resume, CapabilitySupport::NotImplemented);
-    assert_eq!(probed.supported_profiles, vec![SessionProfileView::PureReasoning]);
+    assert_eq!(
+        probed.supported_profiles,
+        vec![
+            SessionProfileView::Agentic,
+            SessionProfileView::PureReasoning
+        ]
+    );
     assert_eq!(
         probed.pure_reasoning_support.zero_tool_seal,
         CapabilitySupport::Supported
@@ -194,7 +203,13 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
         (scripted.status.as_str(), scripted.reason.as_str()),
         ("ready", "none")
     );
-    assert_eq!(scripted.supported_profiles, vec![SessionProfileView::PureReasoning]);
+    assert_eq!(
+        scripted.supported_profiles,
+        vec![
+            SessionProfileView::Agentic,
+            SessionProfileView::PureReasoning
+        ]
+    );
     assert_eq!(
         scripted.pure_reasoning_support.zero_tool_seal,
         CapabilitySupport::Supported
@@ -578,7 +593,7 @@ async fn open_session_rejects_invalid_and_unsupported_resume_and_mcp() {
     let cases = [
         (
             contract("agentic", Some("bad token".to_owned()), None),
-            "UNSUPPORTED",
+            "INVALID_INPUT",
             vec!["bad token"],
         ),
         (
@@ -588,7 +603,7 @@ async fn open_session_rejects_invalid_and_unsupported_resume_and_mcp() {
         ),
         (
             contract("agentic", None, Some(vec![server("Bad Name")])),
-            "UNSUPPORTED",
+            "INVALID_INPUT",
             vec!["Bad Name"],
         ),
         (
@@ -1260,6 +1275,7 @@ async fn close_disposes_while_turn_streams_without_panic() {
     };
     use nsh_core::element::{Arg, Callback, Instance, JsIn, JsRaw};
 
+    let _fixture_guard = FIXTURE_PLAN_LOCK.lock().await;
     let registry = agents_hub_nshm::registry();
     let fake = registry
         .fakes()
@@ -1412,6 +1428,84 @@ async fn latency_profile_rejects_allow_all_and_model_but_accepts_explicit_deny_a
     Session::close(Instance::new(session))
         .await
         .expect("close latency session");
+    AgentsHub::close(instance).await.expect("close hub");
+}
+
+#[cfg(feature = "fixture")]
+#[tokio::test]
+async fn scripted_agentic_permission_modes_open_and_run_through_the_nshm_hub() {
+    use agents_hub_nshm::{
+        AgentsHub, ContractView, FrameView, OpenOptions, PermissionMode, Session, TurnRequestView,
+    };
+    use nsh_core::element::{Arg, Callback, Instance, JsIn, JsRaw};
+
+    let _fixture_guard = FIXTURE_PLAN_LOCK.lock().await;
+    let registry = agents_hub_nshm::registry();
+    let fake = registry
+        .fakes()
+        .into_iter()
+        .find(|(name, _)| *name == "agents-hub")
+        .expect("agents-hub fake")
+        .1;
+    fake.install();
+    fake.call("script", &[serde_json::json!("permission")])
+        .expect("permission plan");
+
+    let root = tempfile::tempdir().expect("temporary directory");
+    let hub = AgentsHub::open(Some(OpenOptions {
+        cwd: Some(root.path().display().to_string()),
+    }))
+    .await
+    .expect("open hub");
+    let instance = Instance::new(hub);
+    let view = AgentsHub::discover(instance.clone())
+        .await
+        .expect("discover");
+    let runtime = view
+        .runtimes
+        .into_iter()
+        .find(|runtime| runtime.entry == "fixture-scripted")
+        .expect("scripted runtime");
+    let host = JsonTestHost::new();
+    for (mode, expected) in [
+        (Some(PermissionMode::AllowAll), "end_turn"),
+        (None, "cancelled"),
+    ] {
+        let session = AgentsHub::open_session(
+            instance.clone(),
+            runtime.clone(),
+            ContractView {
+                profile: "agentic".to_owned(),
+                permission_mode: mode,
+                cwd: None,
+                timeout_ms: None,
+                model: None,
+                resume: None,
+                mcp_servers: None,
+            },
+        )
+        .await
+        .expect("agentic session");
+        let session = Instance::new(session);
+        let input = JsIn::new(&host, JsRaw([0, 0]));
+        let on_frame = <Callback<FrameView, ()> as Arg>::from_js(input).expect("frame callback");
+        let outcome = Session::turn(
+            session.clone(),
+            TurnRequestView {
+                profile: "agentic".to_owned(),
+                consent: None,
+                prompt: "needs permission".to_owned(),
+                output_schema: None,
+                deadline_ms: None,
+            },
+            on_frame,
+        )
+        .await
+        .expect("scripted turn");
+        assert_eq!(outcome.stop.reason, expected);
+        Session::close(session).await.expect("close session");
+    }
+    fake.install();
     AgentsHub::close(instance).await.expect("close hub");
 }
 
@@ -1709,7 +1803,10 @@ fn probe_view_serializes_support_levels_without_host_details() {
         driver: "acp".to_owned(),
         negotiated: negotiated.into(),
         support: CapabilitySupportView::from(support),
-        supported_profiles: vec![SessionProfileView::PureReasoning],
+        supported_profiles: vec![
+            SessionProfileView::Agentic,
+            SessionProfileView::PureReasoning,
+        ],
         pure_reasoning_support: agents_hub::PureReasoningSupport::all(
             agents_hub::CapabilitySupport::Supported,
         )
@@ -1740,7 +1837,10 @@ fn probe_view_serializes_support_levels_without_host_details() {
             "resume": "unobserved",
         })
     );
-    assert_eq!(json["supportedProfiles"], serde_json::json!(["pure_reasoning"]));
+    assert_eq!(
+        json["supportedProfiles"],
+        serde_json::json!(["agentic", "pure_reasoning"])
+    );
     assert_eq!(
         json["pureReasoningSupport"],
         serde_json::json!({

@@ -48,10 +48,10 @@ impl Driver for LatencyDriver {
     }
 
     fn supported_profiles(&self) -> Vec<SessionProfile> {
-        vec![SessionProfile::PureReasoning]
+        vec![SessionProfile::Agentic]
     }
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
-        PureReasoningSupport::all(CapabilitySupport::Supported)
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
     async fn probe(
         &self,
@@ -367,6 +367,18 @@ mod tests {
             !error
                 .to_string()
                 .contains(directory.path().to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn driver_declares_agentic_only_without_pure_reasoning_support() {
+        assert_eq!(
+            LatencyDriver.supported_profiles(),
+            vec![SessionProfile::Agentic]
+        );
+        assert_eq!(
+            LatencyDriver.pure_reasoning_support(),
+            PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
         );
     }
 }

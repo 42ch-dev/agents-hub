@@ -531,6 +531,23 @@ function parseContractRequiredCapabilities(source, contract) {
   return parseCapabilities(block.block, `${contract}::required_capabilities`);
 }
 
+function admissionRuleDepth(code, index) {
+  let depth = 0;
+  let inString = false;
+  for (let cursor = 0; cursor < index; cursor += 1) {
+    const char = code[cursor];
+    if (inString) {
+      if (char === '\\') cursor += 1;
+      else if (char === '"') inString = false;
+      continue;
+    }
+    if (char === '"') inString = true;
+    else if (char === '{') depth += 1;
+    else if (char === '}') depth -= 1;
+  }
+  return depth;
+}
+
 function parseAdmissionRules(source) {
   const code = stripRustComments(source);
   const open = extractBlock(
@@ -562,9 +579,28 @@ function parseAdmissionRules(source) {
   let remainder = fnCode;
   for (const [name, pattern] of rules) {
     const global = new RegExp(pattern.source, 'g');
-    const matches = remainder.match(global) || [];
+    const matches = [...remainder.matchAll(global)];
     if (matches.length !== 1) {
       return { error: `open_session: expected one ${name}, found ${matches.length}` };
+    }
+    const [match] = matches;
+    if (admissionRuleDepth(remainder, match.index) !== 1) {
+      return {
+        error: `open_session: ${name} must run unconditionally at function top level`,
+      };
+    }
+    const prefix = remainder.slice(0, match.index).trimEnd();
+    if (!['{', ';', '}'].includes(prefix[prefix.length - 1] ?? '')) {
+      return {
+        error: `open_session: ${name} must be an unconditional top-level statement`,
+      };
+    }
+    const openMatches = [...remainder.matchAll(/\bdriver\.open\s*\(/g)];
+    if (openMatches.length !== 1) {
+      return { error: 'open_session: expected one driver.open call' };
+    }
+    if (match.index > openMatches[0].index) {
+      return { error: `open_session: ${name} must run before driver.open` };
     }
     remainder = remainder.replace(global, ' ');
   }

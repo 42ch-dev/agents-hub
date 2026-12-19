@@ -184,8 +184,10 @@ Call shapes:
 - `hub.openSession(runtime, contract)` accepts `{ profile, permissionMode, cwd,
   timeoutMs, model, resume, mcpServers }`. `profile` must be present in
   `hub.supportedProfiles(runtime)`, otherwise `UNSUPPORTED` is thrown before any
-  spawn. On `agentic`, `allowAll` requires the driver's `permissionPolicy` bool to
-  be `true` (`acp`, `codex`) and `model` requires `supports_model_selection()`
+  spawn; `PureReasoning::required_capabilities()` returns only the core
+  requirement and profile admission never compares that literal alone. On
+  `agentic`, `allowAll` requires the driver's `permissionPolicy` bool to be `true`
+  (`acp`, `codex`) and `model` requires `supports_model_selection()`
   (`codex` only), otherwise `UNSUPPORTED` is thrown before spawn. `permissionMode`
   (`"denyAll"` or `"allowAll"`), `model` (`{ provider?, modelId }`), `resume` and
   `mcpServers` are agentic-only overrides: on non-agentic profiles
@@ -197,7 +199,10 @@ Call shapes:
   Call `hub.ack(frame.seq)` for each frame. `TurnRequestView` accepts `{ profile,
   prompt, consent?, outputSchema?, deadlineMs? }`; `pure_reasoning` requires `consent`
   (`{ provider, modelId, api, baseUrl }`), and `one_shot` requires `outputSchema` and
-  `deadlineMs`.
+  `deadlineMs`. When `hub.pureReasoningSupport(runtime)` is not both `"supported"`
+  (every built-in driver except `omp-rpc`), `Session::prepare_turn` runs `attest()`
+  then `check_prelude()` and propagates the actual refusal instead of a fixed code;
+  the seal and prelude refusal semantics stay unchanged.
 - `session.cancel()` requests cancellation during an active turn; `session.close()`
   returns a `ReclaimProofView` with `reason`, `leaderExit`, `treeExit`, `survivors`,
   `abort`, `cleanup`, `escalatedToKill` and `class`.

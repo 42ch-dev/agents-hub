@@ -495,8 +495,8 @@ impl AgentsHub {
         let is_latency = false;
         let profile = if is_latency {
             // The fixture-only latency profile uses the scripted driver's
-            // PureReasoning admission.
-            agents_hub::SessionProfile::PureReasoning
+            // Agentic admission.
+            agents_hub::SessionProfile::Agentic
         } else {
             contract
                 .profile
@@ -842,7 +842,7 @@ mod fixture {
         }
 
         fn supported_profiles(&self) -> Vec<SessionProfile> {
-            vec![SessionProfile::PureReasoning]
+            vec![SessionProfile::Agentic, SessionProfile::PureReasoning]
         }
 
         fn pure_reasoning_support(&self) -> PureReasoningSupport {
@@ -2590,35 +2590,39 @@ mod tests {
         }
 
         let hub = AgentsHub::open(None).await.expect("hub");
-        let transport = Transport::Rpc {
-            protocol: "agents-hub-fixture".to_owned(),
-            args: Vec::new(),
-        };
-        let driver = hub.hub.driver(&transport).expect("scripted driver");
-        let registry = hub.hub.registry().clone();
+        let instance = Instance::new(hub);
+        let view = AgentsHub::discover(instance.clone())
+            .await
+            .expect("discover");
+        let runtime = view
+            .runtimes
+            .into_iter()
+            .find(|runtime| runtime.entry == "fixture-scripted")
+            .expect("scripted runtime");
         fixture::HubFake.install();
         fixture::HubFake
             .call("script", &[json!("permission")])
             .expect("permission plan");
 
         for (mode, expected) in [
-            (PermissionMode::AllowAll, StopReason::EndTurn),
-            (PermissionMode::DenyAll, StopReason::Cancelled),
+            (Some(PermissionMode::AllowAll), StopReason::EndTurn),
+            (None, StopReason::Cancelled),
         ] {
-            let session = Session::new(
-                driver
-                    .open(
-                        &agents_hub::RuntimeHandle::mint(),
-                        &registry,
-                        SessionOptions {
-                            permission_mode: mode.into(),
-                            ..SessionOptions::new(std::env::temp_dir())
-                        },
-                    )
-                    .await
-                    .expect("scripted session"),
-                "agentic".to_owned(),
-            );
+            let session = AgentsHub::open_session(
+                instance.clone(),
+                runtime.clone(),
+                ContractView {
+                    profile: "agentic".to_owned(),
+                    permission_mode: mode,
+                    cwd: None,
+                    timeout_ms: None,
+                    model: None,
+                    resume: None,
+                    mcp_servers: None,
+                },
+            )
+            .await
+            .expect("scripted agentic session");
             let session = Instance::new(session);
             let driver_session = session.with(|value| value.session.clone());
             let outcome = driver_session
@@ -2634,6 +2638,7 @@ mod tests {
             Session::close(session).await.expect("close");
         }
         fixture::HubFake.install();
+        AgentsHub::close(instance).await.expect("close hub");
     }
 
     #[cfg(feature = "fixture")]
