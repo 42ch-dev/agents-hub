@@ -813,6 +813,21 @@ const PERMISSION_MODE_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::PermissionMode, AllowAll, "allowAll"),
 ];
 
+const CAPABILITY_SUPPORT_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::CapabilitySupport, Supported, "supported"),
+    string_member!(
+        agents_hub::CapabilitySupport,
+        NotImplemented,
+        "not_implemented"
+    ),
+    string_member!(
+        agents_hub::CapabilitySupport,
+        ProtocolUnsupported,
+        "protocol_unsupported"
+    ),
+    string_member!(agents_hub::CapabilitySupport, Unobserved, "unobserved"),
+];
+
 const PAIRS: &[Pair] = &[
     Pair::dto(
         "RuntimeHandle",
@@ -861,6 +876,52 @@ const PAIRS: &[Pair] = &[
             field!(agents_hub::Capabilities, resume, "resume: boolean"),
         ],
     ),
+    Pair::dto(
+        "CapabilitySupportSet",
+        "CapabilitySupportView",
+        &[
+            field!(
+                agents_hub::CapabilitySupportSet,
+                streaming,
+                "streaming: CapabilitySupport"
+            ),
+            field!(
+                agents_hub::CapabilitySupportSet,
+                cancel,
+                "cancel: CapabilitySupport"
+            ),
+            field!(
+                agents_hub::CapabilitySupportSet,
+                zero_tool_seal,
+                "zeroToolSeal: CapabilitySupport"
+            ),
+            field!(
+                agents_hub::CapabilitySupportSet,
+                destination_attestation,
+                "destinationAttestation: CapabilitySupport"
+            ),
+            field!(
+                agents_hub::CapabilitySupportSet,
+                permission_policy,
+                "permissionPolicy: CapabilitySupport"
+            ),
+            field!(
+                agents_hub::CapabilitySupportSet,
+                mcp_injection,
+                "mcpInjection: CapabilitySupport"
+            ),
+            field!(
+                agents_hub::CapabilitySupportSet,
+                resume,
+                "resume: CapabilitySupport"
+            ),
+        ],
+    ),
+    Pair::string_union(
+        "CapabilitySupport",
+        "CapabilitySupport",
+        CAPABILITY_SUPPORT_MEMBERS,
+    ),
     Pair::method(
         "Refusal::ALL",
         "AgentsHub::refusalCodes",
@@ -882,6 +943,11 @@ const PAIRS: &[Pair] = &[
                 agents_hub::ProbeReport,
                 negotiated,
                 "negotiated: CapabilityView"
+            ),
+            field!(
+                agents_hub::ProbeReport,
+                support,
+                "support: CapabilitySupportView"
             ),
             field!(agents_hub::ProbeReport, handshake, "handshakeMs: number"),
         ],
@@ -975,6 +1041,11 @@ const PAIRS: &[Pair] = &[
             field!(agents_hub::Adaptation, entry, "entry: string"),
             field!(agents_hub::Adaptation, status, "status: string"),
             field!(agents_hub::Adaptation, reason, "reason: string"),
+            field!(
+                agents_hub::Adaptation,
+                support,
+                "support: CapabilitySupportView"
+            ),
         ],
     ),
     Pair::dto(
@@ -1230,6 +1301,11 @@ const PAIRS: &[Pair] = &[
         "AgentsHub::capabilities",
         "AgentsHub::capabilities",
         "capabilities(runtime: RuntimeView): CapabilityView",
+    ),
+    Pair::method(
+        "AgentsHub::capability_support",
+        "AgentsHub::capabilitySupport",
+        "capabilitySupport(runtime: RuntimeView): CapabilitySupportView",
     ),
     Pair::method(
         "AgentsHub::probe",
@@ -1925,11 +2001,25 @@ fn rust_projection_sources_are_anchored() {
         let _: bool = capabilities.resume;
     };
 
+    // CapabilitySupport/CapabilitySupportSet -> CapabilitySupport union/CapabilitySupportView
+    let _ = agents_hub::CapabilitySupport::ALL;
+    let _ = agents_hub::CapabilitySupport::as_str;
+    let _ = |support: &agents_hub::CapabilitySupportSet| {
+        let _: agents_hub::CapabilitySupport = support.streaming;
+        let _: agents_hub::CapabilitySupport = support.cancel;
+        let _: agents_hub::CapabilitySupport = support.zero_tool_seal;
+        let _: agents_hub::CapabilitySupport = support.destination_attestation;
+        let _: agents_hub::CapabilitySupport = support.permission_policy;
+        let _: agents_hub::CapabilitySupport = support.mcp_injection;
+        let _: agents_hub::CapabilitySupport = support.resume;
+    };
+
     // ProbeReport -> ProbeView
     let _ = |report: &agents_hub::ProbeReport| {
         let _: &agents_hub::RuntimeHandle = &report.runtime;
         let _: agents_hub::DriverId = report.driver;
         let _: agents_hub::Capabilities = report.negotiated;
+        let _: agents_hub::CapabilitySupportSet = report.support;
         let _: std::time::Duration = report.handshake;
     };
 
@@ -1973,6 +2063,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &String = &adaptation.entry;
         let _: agents_hub::AdaptationStatus = adaptation.status;
         let _: agents_hub::AdaptationReason = adaptation.reason;
+        let _: agents_hub::CapabilitySupportSet = adaptation.support;
     };
     let _ = agents_hub::AdaptationStatus::ALL;
     let _ = agents_hub::AdaptationStatus::as_str;
@@ -2235,6 +2326,19 @@ fn refusal_and_adaptation_literals_match_core() {
         .into();
         assert_eq!(view.reason, reason.as_str());
     }
+}
+
+#[test]
+fn capability_support_literals_match_core() {
+    let rust_literals: Vec<&str> = agents_hub::CapabilitySupport::ALL
+        .iter()
+        .map(|level| level.as_str())
+        .collect();
+    let table_literals: Vec<&str> = CAPABILITY_SUPPORT_MEMBERS
+        .iter()
+        .map(|member| member.nshm)
+        .collect();
+    assert_eq!(table_literals, rust_literals);
 }
 
 const NSHM_ONLY_PROFILES: &[&str] = &["latency"];

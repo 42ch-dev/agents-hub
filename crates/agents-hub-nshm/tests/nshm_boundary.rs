@@ -73,6 +73,7 @@ fn declarations_are_opaque_and_forbid_host_control() {
         "static parseRuntime(token: string): RuntimeView | null",
         "static parseRefusal(error: unknown): RefusalView | null",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
+        "capabilitySupport(runtime: RuntimeView): CapabilitySupportView",
     ] {
         assert!(
             set.declarations.contains(signature),
@@ -127,6 +128,26 @@ async fn probe_reports_the_verified_registry_entry_id() {
     assert_eq!(probed.runtime.handle, fixture.handle);
     assert_eq!(probed.runtime.entry, "fixture-scripted");
     assert_eq!(probed.driver, "acp");
+    use agents_hub_nshm::CapabilitySupport;
+    assert_eq!(probed.support.streaming, CapabilitySupport::Supported);
+    assert_eq!(probed.support.cancel, CapabilitySupport::Supported);
+    assert_eq!(probed.support.zero_tool_seal, CapabilitySupport::Supported);
+    assert_eq!(
+        probed.support.destination_attestation,
+        CapabilitySupport::Supported
+    );
+    assert_eq!(
+        probed.support.permission_policy,
+        CapabilitySupport::Supported
+    );
+    assert_eq!(
+        probed.support.mcp_injection,
+        CapabilitySupport::NotImplemented
+    );
+    assert_eq!(probed.support.resume, CapabilitySupport::NotImplemented);
+    let support =
+        AgentsHub::capability_support(instance.clone(), fixture).expect("capability support");
+    assert_eq!(support, probed.support);
     AgentsHub::close(instance).await.expect("close hub");
 }
 
@@ -1392,6 +1413,73 @@ fn to_json<T: nsh_core::element::JsValue>(value: &T) -> serde_json::Value {
         .expect("encode JS value")
         .into_raw();
     host.get(raw)
+}
+
+#[test]
+fn probe_view_serializes_support_levels_without_host_details() {
+    use agents_hub::Capabilities;
+    use agents_hub_nshm::{CapabilitySupportView, ProbeView, RuntimeView};
+
+    let negotiated = Capabilities {
+        streaming: true,
+        cancel: true,
+        permission_policy: true,
+        ..Capabilities::default()
+    };
+    let support = agents_hub::CapabilitySupportSet {
+        streaming: agents_hub::CapabilitySupport::Supported,
+        cancel: agents_hub::CapabilitySupport::Supported,
+        zero_tool_seal: agents_hub::CapabilitySupport::ProtocolUnsupported,
+        destination_attestation: agents_hub::CapabilitySupport::ProtocolUnsupported,
+        permission_policy: agents_hub::CapabilitySupport::Supported,
+        mcp_injection: agents_hub::CapabilitySupport::NotImplemented,
+        resume: agents_hub::CapabilitySupport::Unobserved,
+    };
+    let view = ProbeView {
+        runtime: RuntimeView {
+            handle: "rt_0123456789abcdef0123456789abcdef".to_owned(),
+            entry: "fixture-scripted".to_owned(),
+        },
+        driver: "acp".to_owned(),
+        negotiated: negotiated.into(),
+        support: CapabilitySupportView::from(support),
+        handshake_ms: 12.5,
+    };
+    let json = to_json(&view);
+    assert_eq!(json["runtime"]["entry"], "fixture-scripted");
+    assert_eq!(json["driver"], "acp");
+    assert_eq!(json["negotiated"]["permissionPolicy"], true);
+    assert_eq!(
+        json["support"],
+        serde_json::json!({
+            "streaming": "supported",
+            "cancel": "supported",
+            "zeroToolSeal": "protocol_unsupported",
+            "destinationAttestation": "protocol_unsupported",
+            "permissionPolicy": "supported",
+            "mcpInjection": "not_implemented",
+            "resume": "unobserved",
+        })
+    );
+    assert_eq!(json["handshakeMs"], 12.5);
+    let text = json.to_string();
+    for forbidden in [
+        "/",
+        "--",
+        "command",
+        "shell",
+        "path",
+        "exec",
+        "spawn",
+        "environ",
+        "credential",
+        "pid",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "probe view leaks {forbidden:?}: {text}"
+        );
+    }
 }
 
 #[test]

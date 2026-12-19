@@ -5,8 +5,8 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
 use agents_hub::{
-    AcpAgentSpec, Adaptation, Capabilities, CatalogSource, ClientInfo, ModelCatalog, ModelInfo,
-    ProviderInfo, Refusal, StopReason, TurnOutcome,
+    AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, CatalogSource, ClientInfo,
+    ModelCatalog, ModelInfo, ProviderInfo, Refusal, StopReason, TurnOutcome,
 };
 use nsh_core::element::{JsError, JsObject, PropEnum};
 use serde_json::Value;
@@ -21,6 +21,8 @@ pub struct AdaptationView {
     pub status: String,
     /// Stable machine-readable reason key.
     pub reason: String,
+    /// Per-capability support levels for the transport driver.
+    pub support: CapabilitySupportView,
 }
 
 impl From<Adaptation> for AdaptationView {
@@ -29,6 +31,7 @@ impl From<Adaptation> for AdaptationView {
             entry: adaptation.entry,
             status: adaptation.status.as_str().to_owned(),
             reason: adaptation.reason.as_str().to_owned(),
+            support: adaptation.support.into(),
         }
     }
 }
@@ -126,6 +129,8 @@ pub struct ProbeView {
     pub driver: String,
     /// Declared capabilities intersected with observations.
     pub negotiated: CapabilityView,
+    /// Capability support levels after handshake narrowing.
+    pub support: CapabilitySupportView,
     /// Handshake duration in milliseconds.
     pub handshake_ms: f64,
 }
@@ -505,6 +510,68 @@ impl From<Capabilities> for CapabilityView {
             permission_policy: capabilities.permission_policy,
             mcp_injection: capabilities.mcp_injection,
             resume: capabilities.resume,
+        }
+    }
+}
+
+/// What a driver can prove about one capability on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum CapabilitySupport {
+    /// The driver implements the behavior over its runtime protocol today.
+    #[prop(rename = "supported")]
+    Supported,
+    /// The runtime protocol offers a surface this driver does not implement yet.
+    #[prop(rename = "not_implemented")]
+    NotImplemented,
+    /// The runtime protocol cannot prove or carry the capability.
+    #[prop(rename = "protocol_unsupported")]
+    ProtocolUnsupported,
+    /// Declared by the driver but not confirmed on this host.
+    #[prop(rename = "unobserved")]
+    Unobserved,
+}
+
+/// Per-capability support levels for one driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct CapabilitySupportView {
+    /// Text deltas can be streamed.
+    pub streaming: CapabilitySupport,
+    /// Cancellation can be requested.
+    pub cancel: CapabilitySupport,
+    /// The session reports an empty tool surface.
+    pub zero_tool_seal: CapabilitySupport,
+    /// The session attests its destination.
+    pub destination_attestation: CapabilitySupport,
+    /// Permission callbacks can be routed; false for real-driver NSHM sessions.
+    pub permission_policy: CapabilitySupport,
+    /// MCP servers can be injected.
+    pub mcp_injection: CapabilitySupport,
+    /// A prior session can be resumed.
+    pub resume: CapabilitySupport,
+}
+
+fn capability_support(level: agents_hub::CapabilitySupport) -> CapabilitySupport {
+    match level {
+        agents_hub::CapabilitySupport::Supported => CapabilitySupport::Supported,
+        agents_hub::CapabilitySupport::NotImplemented => CapabilitySupport::NotImplemented,
+        agents_hub::CapabilitySupport::ProtocolUnsupported => {
+            CapabilitySupport::ProtocolUnsupported
+        }
+        agents_hub::CapabilitySupport::Unobserved => CapabilitySupport::Unobserved,
+    }
+}
+
+impl From<CapabilitySupportSet> for CapabilitySupportView {
+    fn from(support: CapabilitySupportSet) -> Self {
+        Self {
+            streaming: capability_support(support.streaming),
+            cancel: capability_support(support.cancel),
+            zero_tool_seal: capability_support(support.zero_tool_seal),
+            destination_attestation: capability_support(support.destination_attestation),
+            permission_policy: capability_support(support.permission_policy),
+            mcp_injection: capability_support(support.mcp_injection),
+            resume: capability_support(support.resume),
         }
     }
 }

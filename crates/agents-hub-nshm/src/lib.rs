@@ -73,11 +73,11 @@ use session::JsFrameSink;
 pub use session::RpcWriteView;
 pub use session::Session;
 pub use views::{
-    AcpAgentSpecView, AdaptationView, CapabilityView, ClientInfoView, ContractView,
-    DestinationView, DiscoveryView, ModelCatalogView, ModelSelectionView, ModelView, OpenOptions,
-    PermissionMode, ProbeView, ProviderView, ReclaimProofView, RefusalCode, RefusalProbe,
-    RefusalView, RuntimeView, SpellingView, StopView, TurnOutcomeView, TurnRequestView,
-    parse_refusal, parse_runtime, refusal_to_js_error,
+    AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
+    ClientInfoView, ContractView, DestinationView, DiscoveryView, ModelCatalogView,
+    ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView, ProviderView,
+    ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView, SpellingView, StopView,
+    TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -320,6 +320,28 @@ impl AgentsHub {
         Ok(declared.into())
     }
 
+    /// Returns a runtime driver's per-capability support levels.
+    ///
+    /// # Errors
+    /// Returns a refusal for an unknown runtime or unavailable driver.
+    pub fn capability_support(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+    ) -> Result<CapabilitySupportView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let hub = this.with(|value| value.hub.clone());
+        let transport = hub
+            .runtime_transport(&runtime.handle)
+            .map_err(refusal_to_js_error)?;
+        let support = hub
+            .driver(&transport)
+            .map_err(refusal_to_js_error)?
+            .support();
+        Ok(support.into())
+    }
+
     /// Performs a handshake without sending a model prompt.
     ///
     /// # Errors
@@ -354,11 +376,13 @@ impl AgentsHub {
         };
         let driver = driver_name(report.driver).to_owned();
         let negotiated = report.negotiated.into();
+        let support = report.support.into();
         let handshake_ms = report.handshake.as_secs_f64() * 1000.0;
         Ok(ProbeView {
             runtime,
             driver,
             negotiated,
+            support,
             handshake_ms,
         })
     }
@@ -1844,10 +1868,11 @@ mod tests {
         );
         for item in items {
             let object = item.as_object().expect("adaptation object");
-            assert_eq!(object.len(), 3, "unexpected adaptation fields: {object:?}");
+            assert_eq!(object.len(), 4, "unexpected adaptation fields: {object:?}");
             assert!(object.contains_key("entry"));
             assert!(object.contains_key("status"));
             assert!(object.contains_key("reason"));
+            assert!(object.contains_key("support"));
         }
         for forbidden in ["/", "--mode", "profile", "--profile", &host_token] {
             assert!(
@@ -1864,6 +1889,15 @@ mod tests {
                 "entry": "opencode",
                 "status": "probe_failed",
                 "reason": "discovery_probe_failed",
+                "support": {
+                    "streaming": "supported",
+                    "cancel": "supported",
+                    "zeroToolSeal": "not_implemented",
+                    "destinationAttestation": "not_implemented",
+                    "permissionPolicy": "supported",
+                    "mcpInjection": "not_implemented",
+                    "resume": "not_implemented",
+                },
             })
         );
         assert_eq!(
@@ -1875,6 +1909,15 @@ mod tests {
                 "entry": "kimi",
                 "status": "probe_failed",
                 "reason": "untrusted_file",
+                "support": {
+                    "streaming": "supported",
+                    "cancel": "supported",
+                    "zeroToolSeal": "not_implemented",
+                    "destinationAttestation": "not_implemented",
+                    "permissionPolicy": "supported",
+                    "mcpInjection": "not_implemented",
+                    "resume": "not_implemented",
+                },
             })
         );
     }
