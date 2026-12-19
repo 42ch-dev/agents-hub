@@ -13,6 +13,10 @@ nsh dev
 
 `nsh dev` launches the native macOS host with hot reload.
 
+## Design baseline and theme
+
+`DESIGN.md` (Light) and `DESIGN.dark.md` (Dark) at the repository root define the shared token contract; `apps/workbench/nsh.json` mirrors both palettes under `"theme"."cssVars"`. Components read token names through `token()` in `src/theme/tokens.ts` (no raw hex literals in `src/components/**` or `src/theme/**`), and the localized header toggles `id:theme-light` and `id:theme-dark` call `setColorScheme()` so every panel repaints. The tracked `design/prototype-r3.html` and its derived `design/design-fixture.json` are the design source; `node apps/workbench/scripts/derive-design-fixture.mjs --check` verifies the fixture has not drifted.
+
 ## Zero-cost loopback helper
 
 `scripts/loopback-server.ts` is a standalone `127.0.0.1`-only SSE helper that speaks the deterministic OpenAI/Anthropic frames used by `crates/agents-hub-loopback`. It is not linked into any crate.
@@ -30,6 +34,10 @@ The app grants only `${dataDir}` filesystem writes and the optional `AGENTS_HUB_
 ## Manifest
 
 `nsh.json` enables `agents-hub-nshm` features `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc` and `fixture`, with the minimal capabilities above, and declares `locales: ["en", "zh-CN"]`.
+
+## Source layout
+
+`App.tsx` mounts `src/workbench.tsx`, which composes `src/store/create-store.ts`, `src/helpers/{capabilities,format}.ts`, `src/theme/{tokens,styles}.ts`, and `src/components/{sidebar,catalog,inspector,console,common}/`.
 
 ## Localization
 
@@ -60,6 +68,7 @@ await app.fake("agents-hub", "script", ["permission"]);
 
 `workbench.test.tsx` runs under `nsh test --release` and covers:
 
+- Light/Dark theme toggle reactivity (`theme-light` / `theme-dark`) and token-driven panel colors;
 - profile selector/grouping driven by `supportedProfiles` (All | Agentic | One-Shot | Pure Reasoning, single `codex` row in All with secondary badge, strict filtering in specific Profile tabs, `omp` under Pure Reasoning, filtered counts, collapsed Not installed and conditional Needs attention);
 - all discovery sidebar states (Runtimes, collapsed Not installed, conditional Needs attention), opaque handle prefixes, compact single-row three-tag legend with grouped tooltip copy, selected-panel copy, disabled-action/hint tooltips, loopback helper inline-only behavior, three Console profile selectors, fixture `ProbeView`, and the support-driven Inspector task list with reason category tags/styles, header status and technical-id tooltips;
 - canonical sidebar helpers and UI for raw and deduplicated `DiscoveryView` payloads (attention merging and untrusted priority, alias aggregation, verified-entry suppression, no `Ready` in non-verified groups, localized labels/cause/remediation, conditional attention group, Retry re-running discovery, canonical counts, alias sub-lines);
