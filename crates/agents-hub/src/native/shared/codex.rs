@@ -429,6 +429,7 @@ async fn spawn_app_client(
 ///
 /// The SDK owns the child and the supervisor retains its process-group identity.
 /// Reclaim the tree before dropping the client so SDK cleanup cannot race the ladder.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_connected(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,

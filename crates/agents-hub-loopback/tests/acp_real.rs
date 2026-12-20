@@ -854,14 +854,14 @@ async fn run_advertise_child(peer: &str) {
         OPEN_BUDGET,
         AcpDriver::new().probe(&handle, &registry, SessionProfile::Agentic),
     )
-        .await
-        .unwrap_or_else(|_| panic!("ACP advertise probe timed out for {peer}"))
-        .unwrap_or_else(|error| {
-            panic!(
-                "ACP advertise probe refused for {peer}: {:?} {}",
-                error.code, error.message
-            )
-        });
+    .await
+    .unwrap_or_else(|_| panic!("ACP advertise probe timed out for {peer}"))
+    .unwrap_or_else(|error| {
+        panic!(
+            "ACP advertise probe refused for {peer}: {:?} {}",
+            error.code, error.message
+        )
+    });
     assert_eq!(
         report.support.resume,
         CapabilitySupport::Supported,
