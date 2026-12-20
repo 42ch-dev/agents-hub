@@ -278,6 +278,7 @@ fn builtin_manifest_has_26_transport_bearing_entries() {
     let mut acp = 0usize;
     let mut native_sdk = 0usize;
     let mut rpc = 0usize;
+    let mut headless = 0usize;
     let mut binding_count = 0usize;
     for entry in &manifest.entries {
         assert!(!entry.bindings.is_empty(), "{}", entry.id);
@@ -299,11 +300,12 @@ fn builtin_manifest_has_26_transport_bearing_entries() {
                 Transport::Acp { .. } => acp += 1,
                 Transport::NativeSdk { .. } => native_sdk += 1,
                 Transport::Rpc { .. } => rpc += 1,
+                Transport::Headless { .. } => headless += 1,
             }
         }
     }
-    assert_eq!((acp, native_sdk, rpc), (22, 3, 2));
-    assert_eq!(binding_count, 27);
+    assert_eq!((acp, native_sdk, rpc, headless), (22, 3, 2, 1));
+    assert_eq!(binding_count, 28);
     for removed in [
         "vela",
         "opencode-cli",
@@ -410,6 +412,10 @@ fn expected_transport(kind: &str, recipe: &str, args: &[&str]) -> Transport {
             args,
         },
         ("rpc", "pi-rpc") => Transport::Rpc {
+            protocol: recipe.to_owned(),
+            args,
+        },
+        ("headless", "omp-headless") => Transport::Headless {
             protocol: recipe.to_owned(),
             args,
         },
@@ -539,6 +545,29 @@ fn builtin_executable_anchors_match_pinned_recipes() {
                     profiles: vec![SessionProfile::PureReasoning],
                     transport: expected_transport("rpc", "omp-rpc", &[]),
                 },
+                ProfileBinding {
+                    id: "structured_shot".to_owned(),
+                    profiles: vec![SessionProfile::StructuredShot],
+                    transport: expected_transport(
+                        "headless",
+                        "omp-headless",
+                        &[
+                            "-p",
+                            "--mode",
+                            "json",
+                            "--output-schema-mode",
+                            "strict",
+                            "--no-session",
+                            "--no-tools",
+                            "--no-extensions",
+                            "--no-skills",
+                            "--no-rules",
+                            "--no-context-files",
+                            "--no-lsp",
+                            "--no-title",
+                        ],
+                    ),
+                },
             ]
         } else {
             let profiles = if id == "codex" {
@@ -614,6 +643,31 @@ fn builtin_manifest_v2_pins_catalogs_and_omp_routes() {
                 transport: Transport::Rpc {
                     protocol: "omp-rpc".to_owned(),
                     args: Vec::new(),
+                },
+            },
+            ProfileBinding {
+                id: "structured_shot".to_owned(),
+                profiles: vec![SessionProfile::StructuredShot],
+                transport: Transport::Headless {
+                    protocol: "omp-headless".to_owned(),
+                    args: [
+                        "-p",
+                        "--mode",
+                        "json",
+                        "--output-schema-mode",
+                        "strict",
+                        "--no-session",
+                        "--no-tools",
+                        "--no-extensions",
+                        "--no-skills",
+                        "--no-rules",
+                        "--no-context-files",
+                        "--no-lsp",
+                        "--no-title",
+                    ]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
                 },
             },
         ]

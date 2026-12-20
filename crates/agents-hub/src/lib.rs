@@ -65,6 +65,7 @@ mod acp;
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc"
 ))]
 mod native;
@@ -84,5 +85,7 @@ pub use native::{CodexCatalogDriver, CodexDriver, CodexSession};
 pub use native::{DshApi, DshDriver, DshModelConfig, DshSession, DshTimeouts};
 #[cfg(feature = "omp-rpc")]
 pub use native::{OmpRpcCatalogDriver, OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
+#[cfg(feature = "omp-structured-shot")]
+pub use native::{OmpStructuredShotDriver, OmpStructuredShotSession};
 #[cfg(feature = "pi-rpc")]
 pub use native::{PiRpcDriver, PiRpcSession, PiRpcTimeouts};

@@ -263,7 +263,9 @@ async fn run_tier1_with_env(
         Transport::Rpc { protocol, .. } if protocol == "pi-rpc" => {
             active_pi().ok_or(Refusal::Unsupported)?
         }
-        Transport::Rpc { .. } => return Err(Refusal::Unsupported),
+        Transport::Rpc { .. } | Transport::Headless { .. } => {
+            return Err(Refusal::Unsupported);
+        }
     };
 
     let registry = agents_hub::RuntimeRegistry::new();

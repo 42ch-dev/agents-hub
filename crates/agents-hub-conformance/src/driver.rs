@@ -3,6 +3,7 @@
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc"
 ))]
 use agents_hub::Driver;
@@ -11,6 +12,7 @@ use agents_hub::Driver;
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc"
 )))]
 use agents_hub::Refusal;
@@ -30,6 +32,9 @@ pub(crate) enum ActiveDriver {
     Dsh(agents_hub::DshDriver),
     #[cfg(feature = "omp-rpc")]
     OmpRpc(agents_hub::OmpRpcDriver),
+    #[cfg(feature = "omp-structured-shot")]
+    #[allow(dead_code)]
+    OmpStructuredShot(agents_hub::OmpStructuredShotDriver),
     #[cfg(feature = "pi-rpc")]
     #[allow(dead_code)]
     PiRpc(agents_hub::PiRpcDriver),
@@ -54,6 +59,8 @@ impl ActiveDriver {
             Self::Dsh(driver) => driver.declared(),
             #[cfg(feature = "omp-rpc")]
             Self::OmpRpc(driver) => driver.declared(),
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.declared(),
             #[cfg(feature = "pi-rpc")]
             Self::PiRpc(driver) => driver.declared(),
             #[cfg(not(any(
@@ -61,6 +68,7 @@ impl ActiveDriver {
                 feature = "codex",
                 feature = "dsh",
                 feature = "omp-rpc",
+                feature = "omp-structured-shot",
                 feature = "pi-rpc"
             )))]
             Self::Unavailable => Capabilities::default(),
@@ -77,6 +85,8 @@ impl ActiveDriver {
             Self::Dsh(driver) => driver.pure_reasoning_support(),
             #[cfg(feature = "omp-rpc")]
             Self::OmpRpc(driver) => driver.pure_reasoning_support(),
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.pure_reasoning_support(),
             #[cfg(feature = "pi-rpc")]
             Self::PiRpc(driver) => driver.pure_reasoning_support(),
             #[cfg(not(any(
@@ -84,6 +94,7 @@ impl ActiveDriver {
                 feature = "codex",
                 feature = "dsh",
                 feature = "omp-rpc",
+                feature = "omp-structured-shot",
                 feature = "pi-rpc"
             )))]
             Self::Unavailable => {
@@ -102,6 +113,8 @@ impl ActiveDriver {
             Self::Dsh(driver) => driver.structured_shot_support(),
             #[cfg(feature = "omp-rpc")]
             Self::OmpRpc(driver) => driver.structured_shot_support(),
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.structured_shot_support(),
             #[cfg(feature = "pi-rpc")]
             Self::PiRpc(driver) => driver.structured_shot_support(),
             #[cfg(not(any(
@@ -109,6 +122,7 @@ impl ActiveDriver {
                 feature = "codex",
                 feature = "dsh",
                 feature = "omp-rpc",
+                feature = "omp-structured-shot",
                 feature = "pi-rpc"
             )))]
             Self::Unavailable => {
@@ -132,6 +146,8 @@ impl ActiveDriver {
             Self::Dsh(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(feature = "omp-rpc")]
             Self::OmpRpc(driver) => driver.probe(_runtime, _registry, _profile).await,
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(feature = "pi-rpc")]
             Self::PiRpc(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(not(any(
@@ -139,6 +155,7 @@ impl ActiveDriver {
                 feature = "codex",
                 feature = "dsh",
                 feature = "omp-rpc",
+                feature = "omp-structured-shot",
                 feature = "pi-rpc"
             )))]
             Self::Unavailable => Err(Refusal::Unsupported.into()),
@@ -160,6 +177,8 @@ impl ActiveDriver {
             Self::Dsh(driver) => driver.open(_runtime, _registry, _options).await,
             #[cfg(feature = "omp-rpc")]
             Self::OmpRpc(driver) => driver.open(_runtime, _registry, _options).await,
+            #[cfg(feature = "omp-structured-shot")]
+            Self::OmpStructuredShot(driver) => driver.open(_runtime, _registry, _options).await,
             #[cfg(feature = "pi-rpc")]
             Self::PiRpc(driver) => driver.open(_runtime, _registry, _options).await,
             #[cfg(not(any(
@@ -167,6 +186,7 @@ impl ActiveDriver {
                 feature = "codex",
                 feature = "dsh",
                 feature = "omp-rpc",
+                feature = "omp-structured-shot",
                 feature = "pi-rpc"
             )))]
             Self::Unavailable => Err(Refusal::Unsupported.into()),

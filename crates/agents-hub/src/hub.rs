@@ -52,6 +52,8 @@ impl AgentsHub {
         hub.register_driver(Arc::new(crate::DshDriver::default()));
         #[cfg(feature = "omp-rpc")]
         hub.register_driver(Arc::new(crate::OmpRpcDriver::new()));
+        #[cfg(feature = "omp-structured-shot")]
+        hub.register_driver(Arc::new(crate::OmpStructuredShotDriver::new()));
         #[cfg(feature = "pi-rpc")]
         hub.register_driver(Arc::new(crate::PiRpcDriver::default()));
         hub
@@ -576,6 +578,9 @@ pub fn same_transport(a: &Transport, b: &Transport) -> bool {
         (Transport::Acp { .. }, Transport::Acp { .. }) => true,
         (Transport::NativeSdk { sdk: x, .. }, Transport::NativeSdk { sdk: y, .. }) => x == y,
         (Transport::Rpc { protocol: x, .. }, Transport::Rpc { protocol: y, .. }) => x == y,
+        (Transport::Headless { protocol: x, .. }, Transport::Headless { protocol: y, .. }) => {
+            x == y
+        }
         _ => false,
     }
 }
@@ -645,6 +650,7 @@ mod tests {
             match self.transport {
                 Transport::Acp { .. } => DriverId::Acp,
                 Transport::Rpc { .. } => DriverId::OmpRpc,
+                Transport::Headless { .. } => DriverId::OmpStructuredShot,
                 Transport::NativeSdk { .. } => DriverId::Codex,
             }
         }

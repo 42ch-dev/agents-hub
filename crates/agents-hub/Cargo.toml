@@ -35,8 +35,9 @@ claude = ["dep:claude-codes"]
 codex = ["dep:codex-codes"]
 dsh = ["dep:deepseek-harness-sdk"]
 omp-rpc = []
+omp-structured-shot = []
 pi-rpc = []
-all-drivers = ["acp", "claude", "codex", "dsh", "omp-rpc", "pi-rpc"]
+all-drivers = ["acp", "claude", "codex", "dsh", "omp-rpc", "omp-structured-shot", "pi-rpc"]
 
 [dev-dependencies]
 tempfile.workspace = true

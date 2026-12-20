@@ -430,7 +430,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing host {id}"))
         };
         let omp = entry("omp");
-        assert_eq!(omp.bindings.len(), 2);
+        assert_eq!(omp.bindings.len(), 3);
         assert_eq!(omp.bindings[0].id, "acp");
         assert_eq!(omp.bindings[0].profiles, vec![SessionProfile::Agentic]);
         assert_eq!(
@@ -449,6 +449,35 @@ mod tests {
             Transport::Rpc {
                 protocol: "omp-rpc".to_owned(),
                 args: Vec::new(),
+            }
+        );
+        assert_eq!(omp.bindings[2].id, "structured_shot");
+        assert_eq!(
+            omp.bindings[2].profiles,
+            vec![SessionProfile::StructuredShot]
+        );
+        assert_eq!(
+            omp.bindings[2].transport,
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: [
+                    "-p",
+                    "--mode",
+                    "json",
+                    "--output-schema-mode",
+                    "strict",
+                    "--no-session",
+                    "--no-tools",
+                    "--no-extensions",
+                    "--no-skills",
+                    "--no-rules",
+                    "--no-context-files",
+                    "--no-lsp",
+                    "--no-title",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             }
         );
         assert_eq!(

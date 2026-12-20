@@ -1586,6 +1586,14 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("OmpRpcSession", "feature-gated omp RPC session"),
     ("OmpRpcTimeouts", "feature-gated omp RPC timeouts"),
     (
+        "OmpStructuredShotDriver",
+        "feature-gated omp headless StructuredShot driver",
+    ),
+    (
+        "OmpStructuredShotSession",
+        "feature-gated omp headless StructuredShot session",
+    ),
+    (
         "RpcWriteObservation",
         "feature-gated omp RPC write observation counters",
     ),
@@ -2813,6 +2821,10 @@ fn driver_id_spellings_are_snake_case() {
         (agents_hub::DriverId::Codex, "codex"),
         (agents_hub::DriverId::Dsh, "dsh"),
         (agents_hub::DriverId::OmpRpc, "omp_rpc"),
+        (
+            agents_hub::DriverId::OmpStructuredShot,
+            "omp_structured_shot",
+        ),
         (agents_hub::DriverId::PiRpc, "pi_rpc"),
     ] {
         let value = serde_json::to_value(driver).expect("driver id json");

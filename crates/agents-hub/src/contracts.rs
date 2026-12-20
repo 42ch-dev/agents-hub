@@ -490,6 +490,8 @@ pub enum DriverId {
     Dsh,
     /// oh-my-pi RPC PureReasoning driver.
     OmpRpc,
+    /// Isolated oh-my-pi headless StructuredShot driver.
+    OmpStructuredShot,
     /// Pi-compatible JSONL RPC driver.
     PiRpc,
 }
@@ -534,6 +536,14 @@ pub enum Transport {
         #[serde(default)]
         args: Vec<String>,
     },
+    /// A one-shot headless JSON-lines protocol.
+    Headless {
+        /// Headless protocol identifier.
+        protocol: String,
+        /// Additional runtime arguments.
+        #[serde(default)]
+        args: Vec<String>,
+    },
 }
 
 impl Transport {
@@ -541,7 +551,10 @@ impl Transport {
     #[must_use]
     pub fn args(&self) -> &[String] {
         match self {
-            Self::Acp { args } | Self::NativeSdk { args, .. } | Self::Rpc { args, .. } => args,
+            Self::Acp { args }
+            | Self::NativeSdk { args, .. }
+            | Self::Rpc { args, .. }
+            | Self::Headless { args, .. } => args,
         }
     }
 }
@@ -961,6 +974,14 @@ mod tests {
         assert_eq!(
             Transport::Rpc {
                 protocol: "omp-rpc".to_owned(),
+                args: args.clone()
+            }
+            .args(),
+            args.as_slice()
+        );
+        assert_eq!(
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
                 args: args.clone()
             }
             .args(),

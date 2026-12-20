@@ -19,6 +19,7 @@ claude = ["agents-hub/claude"]
 codex = ["agents-hub/codex"]
 dsh = ["agents-hub/dsh"]
 omp-rpc = ["agents-hub/omp-rpc"]
+omp-structured-shot = ["agents-hub/omp-structured-shot"]
 pi-rpc = ["agents-hub/pi-rpc"]
 fixture = []
 

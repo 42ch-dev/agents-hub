@@ -647,6 +647,7 @@ fn driver_name(driver: DriverId) -> &'static str {
         DriverId::Codex => "codex",
         DriverId::Dsh => "dsh",
         DriverId::OmpRpc => "omp_rpc",
+        DriverId::OmpStructuredShot => "omp_structured_shot",
         DriverId::PiRpc => "pi_rpc",
     }
 }
@@ -2464,6 +2465,7 @@ mod tests {
             (DriverId::Codex, "codex"),
             (DriverId::Dsh, "dsh"),
             (DriverId::OmpRpc, "omp_rpc"),
+            (DriverId::OmpStructuredShot, "omp_structured_shot"),
             (DriverId::PiRpc, "pi_rpc"),
         ] {
             assert_eq!(driver_name(driver), expected);
