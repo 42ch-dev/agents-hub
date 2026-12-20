@@ -1557,7 +1557,10 @@ fn live_processes(pids: &[u32]) -> usize {
         let Ok(pid) = pid.parse::<u32>() else {
             continue;
         };
-        if pids.contains(&pid) && !stat.starts_with('Z') {
+        // macOS ps reports a process in kernel exit teardown as `?E`
+        // ("trying to exit"); like a zombie it can no longer run user code.
+        let exiting = stat.starts_with('Z') || stat.contains('E');
+        if pids.contains(&pid) && !exiting {
             live += 1;
         }
     }
