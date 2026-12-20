@@ -48,7 +48,17 @@ test("rejected turn closes the opened session before rethrowing", async () => {
   let closes = 0;
   const runtime = { handle: "rt_0000000000000000000000", entry: "fixture-scripted" } as unknown as RuntimeView;
   const hub = {
-    probe: async () => ({ runtime, driver: "acp", negotiated: {}, handshakeMs: 0 }),
+    probeFor: async () => ({
+      runtime,
+      driver: "acp",
+      profile: "agentic",
+      negotiated: {},
+      oneShotSupport: {
+        outputSchema: "protocol_unsupported",
+        deadline: "protocol_unsupported",
+      },
+      handshakeMs: 0,
+    }),
     openSession: async () => ({
       turn: async () => {
         throw new Error("turn refused");
@@ -75,7 +85,17 @@ test("rejected turn keeps close failure observable on the turn error", async () 
   const closeError = new Error("reclaim failed");
   const runtime = { handle: "rt_0000000000000000000000", entry: "fixture-scripted" } as unknown as RuntimeView;
   const hub = {
-    probe: async () => ({ runtime, driver: "acp", negotiated: {}, handshakeMs: 0 }),
+    probeFor: async () => ({
+      runtime,
+      driver: "acp",
+      profile: "agentic",
+      negotiated: {},
+      oneShotSupport: {
+        outputSchema: "protocol_unsupported",
+        deadline: "protocol_unsupported",
+      },
+      handshakeMs: 0,
+    }),
     openSession: async () => ({
       turn: async () => {
         throw turnError;
@@ -109,27 +129,33 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
       let capabilityCode = null;
       let supportedProfiles = null;
       try {
-        capabilities = hub.capabilities(runtime);
+        capabilities = hub.capabilitiesFor(runtime, "agentic");
       } catch (error) {
         capabilityCode = AgentsHub.parseRefusal(error)?.code;
       }
       if (capabilities) {
         expect(capabilities.mcpInjection).toBe(
-          hub.capabilitySupport(runtime).mcpInjection === "supported",
+          hub.capabilitySupportFor(runtime, "agentic").mcpInjection === "supported",
         );
-        const pureReasoningSupport = hub.pureReasoningSupport(runtime);
+        let pureReasoningSupport = null;
+        let pureSupportCode = null;
+        try {
+          pureReasoningSupport = hub.pureReasoningSupportFor(runtime, "pure_reasoning");
+        } catch (error) {
+          pureSupportCode = AgentsHub.parseRefusal(error)?.code;
+        }
         supportedProfiles = hub.supportedProfiles(runtime);
         if (runtime.entry === "omp") {
+          expect(pureSupportCode).toBeNull();
           expect(pureReasoningSupport).toEqual({
             zeroToolSeal: "supported",
             destinationAttestation: "supported",
           });
+          expect(supportedProfiles).toContain("agentic");
           expect(supportedProfiles).toContain("pure_reasoning");
         } else {
-          expect(
-            pureReasoningSupport.zeroToolSeal === "supported" &&
-              pureReasoningSupport.destinationAttestation === "supported",
-          ).toBe(false);
+          expect(pureReasoningSupport).toBeNull();
+          expect(pureSupportCode).toBe("UNSUPPORTED");
           expect(supportedProfiles).not.toContain("pure_reasoning");
         }
       } else {
@@ -162,8 +188,8 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
     }
     for (const runtime of real.slice(0, 2)) {
       try {
-        const probe = await hub.probe(runtime);
-        probes.push({ entry: runtime.entry, driver: probe.driver, handshakeMs: probe.handshakeMs });
+        const probe = await hub.probeFor(runtime, "agentic");
+        probes.push({ entry: runtime.entry, driver: probe.driver, profile: probe.profile, handshakeMs: probe.handshakeMs });
       } catch (error) {
         probes.push({ entry: runtime.entry, refusal: AgentsHub.parseRefusal(error)?.code });
       }
@@ -185,11 +211,12 @@ test("installed codex SDK completes real probe AgenticSession and close without 
     return;
   }
   try {
-    expect(hub.capabilities(runtime).permissionPolicy).toBe(true);
-    const probe = await hub.probe(runtime);
+    expect(hub.capabilitiesFor(runtime, "agentic").permissionPolicy).toBe(true);
+    const probe = await hub.probeFor(runtime, "agentic");
     const session = await hub.openSession(runtime, { profile: "agentic", permissionMode: allowAll });
     const proof = await session.close();
     expect(probe.driver).toBe("codex");
+    expect(probe.profile).toBe("agentic");
     expect(proof.reason).toBe("shutdown");
     expect(["gone", "zombies_only"]).toContain(proof.treeExit);
     expect(proof.survivors).toBe(0);

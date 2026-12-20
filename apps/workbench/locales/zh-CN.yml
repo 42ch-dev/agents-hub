@@ -74,7 +74,7 @@ catalog:
   statusReady: "就绪"
   statusUnsupported: "不支持"
   statusUnavailable: "不可用"
-  source: "来源：%{source}"
+  source: "主机只读目录 · 来源：%{source}"
   customize: "自定义"
   refresh: "刷新"
   refreshing: "正在刷新…"
@@ -117,6 +117,8 @@ inspector:
   probeUnavailable: "探测不可用"
   probeSelectRuntime: "探测前请先选择要检查的运行时。"
   adaptation: "适配"
+  bindingMeta: "绑定：%{binding} · 模式：%{profile} · 驱动：%{driver}"
+  bindingMetaNoDriver: "绑定：%{binding} · 模式：%{profile} · 驱动：无"
   selectRuntime: "选择一个运行时以检查能力。"
   inspectionOnly: "仅检查：没有运行时句柄；探测、打开会话和目录均跟随适配状态。"
   status:
@@ -143,6 +145,7 @@ inspector:
   probeRefused: "探测被拒绝"
   probeRuntime: "运行时：%{entry} · %{handle}"
   probeDriver: "驱动：%{driver}"
+  probeProfile: "模式：%{profile}"
   probeHandshake: "握手耗时：%{ms} ms"
 capabilities:
   tableTitle: "能力说明"

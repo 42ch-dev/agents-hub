@@ -3,6 +3,8 @@ import type {
   CapabilitySupport,
   CapabilitySupportView,
   DiscoveryView,
+  OneShotSupportView,
+  ProfileBindingView,
   PureReasoningSupportView,
 } from "agents-hub";
 import { t } from "nsh/i18n";
@@ -139,6 +141,32 @@ export function unobservedPureReasoningSupport(): PureReasoningSupportView {
   };
 }
 
+export function unobservedOneShotSupport(): OneShotSupportView {
+  return {
+    outputSchema: "unobserved",
+    deadline: "unobserved",
+  };
+}
+
+export function bindingForProfile(
+  adaptation: AdaptationView | null,
+  profile: Profile,
+): ProfileBindingView | null {
+  if (!adaptation) return null;
+  return adaptation.profileBindings.find((row) => row.profile === profile) ?? null;
+}
+
+export function resolveInspectorProfile(
+  filter: ProfileFilter,
+  supportedProfiles: readonly Profile[] | null | undefined,
+  adaptation?: AdaptationView | null,
+): Profile {
+  if (filter !== "all" && bindingForProfile(adaptation ?? null, filter)) {
+    return filter;
+  }
+  return inspectorProfile(filter, supportedProfiles);
+}
+
 export type CanonicalRuntimeRow = {
   entry: string;
   handle: string;
@@ -231,9 +259,10 @@ function bucketAdaptation(
       entry,
       status: "unadapted",
       reason: adaptation?.reason && adaptation.reason !== "none" ? adaptation.reason : "not_installed",
-      support: adaptation?.support ?? unobservedSupport(),
       supportedProfiles: adaptation?.supportedProfiles ?? [],
-      pureReasoningSupport: adaptation?.pureReasoningSupport ?? unobservedPureReasoningSupport(),
+      profileBindings: adaptation?.profileBindings ?? [],
+      catalogAvailable: adaptation?.catalogAvailable ?? false,
+      catalogSource: adaptation?.catalogSource ?? null,
     };
   }
   const fallback = bucket === "untrusted" ? "untrusted_file" : "discovery_probe_failed";
@@ -242,9 +271,10 @@ function bucketAdaptation(
     entry,
     status: "probe_failed",
     reason,
-    support: adaptation?.support ?? unobservedSupport(),
     supportedProfiles: adaptation?.supportedProfiles ?? [],
-    pureReasoningSupport: adaptation?.pureReasoningSupport ?? unobservedPureReasoningSupport(),
+    profileBindings: adaptation?.profileBindings ?? [],
+    catalogAvailable: adaptation?.catalogAvailable ?? false,
+    catalogSource: adaptation?.catalogSource ?? null,
   };
 }
 
@@ -355,7 +385,7 @@ export type UserTaskRow = {
   category: ReasonCategory;
 };
 
-export type TaskSupport = CapabilitySupportView & PureReasoningSupportView;
+export type TaskSupport = CapabilitySupportView & PureReasoningSupportView & OneShotSupportView;
 
 export function taskReasonCategory(support: CapabilitySupport | null | undefined): ReasonCategory {
   switch (support) {
@@ -429,13 +459,18 @@ export function categoryTextStyle(category: ReasonCategory) {
 export function combineSupport(
   support: CapabilitySupportView | TaskSupport | null | undefined,
   pureSupport?: PureReasoningSupportView | null,
+  oneShotSupport?: OneShotSupportView | null,
 ): TaskSupport | null {
-  if (!support && !pureSupport) return null;
+  if (!support && !pureSupport && !oneShotSupport) return null;
   const base = support ?? unobservedSupport();
   const candidate = support as Partial<TaskSupport> | null | undefined;
   const pure = pureSupport ?? {
     zeroToolSeal: candidate?.zeroToolSeal ?? "unobserved",
     destinationAttestation: candidate?.destinationAttestation ?? "unobserved",
+  };
+  const oneShot = oneShotSupport ?? {
+    outputSchema: candidate?.outputSchema ?? "unobserved",
+    deadline: candidate?.deadline ?? "unobserved",
   };
   return {
     streaming: base.streaming,
@@ -445,30 +480,22 @@ export function combineSupport(
     permissionPolicy: base.permissionPolicy,
     mcpInjection: base.mcpInjection,
     resume: base.resume,
+    outputSchema: oneShot.outputSchema,
+    deadline: oneShot.deadline,
   };
-}
-
-function oneShotFieldCategory(supportedProfiles: readonly Profile[] | null): ReasonCategory {
-  // OneShot requests always carry outputSchema and deadlineMs in the store; admission comes from DTO profiles.
-  return supportedProfiles === null || supportedProfiles.includes("one_shot")
-    ? "supported"
-    : "protocol-unsupported";
 }
 
 export function capabilityTasks(
   support: CapabilitySupportView | TaskSupport | null,
   profile: Profile = "agentic",
-  supportedProfiles: readonly Profile[] | null = null,
   overrideCategory: ReasonCategory | null = null,
   pureSupport?: PureReasoningSupportView | null,
+  oneShotSupport?: OneShotSupportView | null,
 ): UserTaskRow[] {
-  const combined = combineSupport(support, pureSupport);
+  const combined = combineSupport(support, pureSupport, oneShotSupport);
   return PROFILE_TASK_KEYS[profile].map((key) => {
     const category =
-      overrideCategory ??
-      (key === "outputSchema" || key === "deadline"
-        ? oneShotFieldCategory(supportedProfiles)
-        : taskReasonCategory(combined ? combined[key] : null));
+      overrideCategory ?? taskReasonCategory(combined ? combined[key] : null);
     return {
       key,
       technicalId: key,
@@ -482,16 +509,16 @@ export function capabilityTasks(
 export function capabilitySummary(
   support: CapabilitySupportView | TaskSupport | null,
   profile: Profile = "agentic",
-  supportedProfiles: readonly Profile[] | null = null,
   overrideCategory: ReasonCategory | null = null,
   pureSupport?: PureReasoningSupportView | null,
+  oneShotSupport?: OneShotSupportView | null,
 ): { ready: boolean; supported: number; total: number } {
-  const rows = capabilityTasks(support, profile, supportedProfiles, null, pureSupport);
+  const rows = capabilityTasks(support, profile, null, pureSupport, oneShotSupport);
   const total = rows.length;
   if (overrideCategory) {
     return { ready: false, supported: 0, total };
   }
-  const combined = combineSupport(support, pureSupport);
+  const combined = combineSupport(support, pureSupport, oneShotSupport);
   if (!combined) return { ready: false, supported: 0, total };
   const supported = rows.filter((row) => row.category === "supported").length;
   return {

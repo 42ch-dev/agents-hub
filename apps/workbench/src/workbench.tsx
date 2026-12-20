@@ -48,6 +48,7 @@ export {
   adaptationCopy,
   adaptationFor,
   attentionRows,
+  bindingForProfile,
   bucketRows,
   canonicalBucketRows,
   canonicalRuntimeRows,
@@ -59,9 +60,13 @@ export {
   primaryProfile,
   probeMode,
   PROFILE_ORDER,
+  resolveInspectorProfile,
   resolveSpelling,
   runtimeProfileGroups,
   taskReasonCategory,
+  unobservedOneShotSupport,
+  unobservedPureReasoningSupport,
+  unobservedSupport,
 } from "./helpers/capabilities";
 export type { UserTaskRow } from "./helpers/capabilities";
 export {

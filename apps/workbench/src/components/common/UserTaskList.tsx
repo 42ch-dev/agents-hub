@@ -1,5 +1,9 @@
 import { Text, View } from "nsh";
-import type { CapabilitySupportView, PureReasoningSupportView } from "agents-hub";
+import type {
+  CapabilitySupportView,
+  OneShotSupportView,
+  PureReasoningSupportView,
+} from "agents-hub";
 import {
   capabilityTasks,
   categoryLabel,
@@ -14,8 +18,8 @@ import { CopyTooltip } from "./CopyTooltip";
 export function UserTaskList(props: {
   support: () => CapabilitySupportView | null;
   pureSupport?: () => PureReasoningSupportView | null;
+  oneShotSupport?: () => OneShotSupportView | null;
   profile: () => Profile;
-  supportedProfiles: () => readonly Profile[] | null;
   overrideCategory?: () => ReasonCategory | null;
   testIDPrefix?: string;
 }) {
@@ -24,9 +28,9 @@ export function UserTaskList(props: {
     capabilityTasks(
       props.support(),
       props.profile(),
-      props.supportedProfiles(),
       props.overrideCategory?.() ?? null,
       props.pureSupport?.() ?? null,
+      props.oneShotSupport?.() ?? null,
     );
   return (
     <View style={styles.entryRow}>

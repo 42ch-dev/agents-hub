@@ -7,7 +7,7 @@ import {
   adaptationCopy,
   selectionAdaptationFor,
 } from "../../helpers/capabilities";
-import { entryProfiles, frameDetail, zeroCostBlock } from "../../helpers/format";
+import { entryProfiles, frameDetail, isFixtureEntry, zeroCostBlock } from "../../helpers/format";
 import type { Profile } from "../../helpers/format";
 import type { WorkbenchStore } from "../../store/create-store";
 import { styles } from "../../theme/styles";
@@ -39,7 +39,11 @@ export function Console(props: { store: WorkbenchStore }) {
     if (currentMode() !== "loopback") return false;
     const entry = selected()?.entry ?? null;
     if (entry === null) return false;
-    return !profilesForEntry(entry).includes(profile);
+    const profiles = profilesForEntry(entry);
+    if (!isFixtureEntry(entry)) {
+      return profile !== "pure_reasoning" || !profiles.includes("pure_reasoning");
+    }
+    return !profiles.includes(profile);
   }
 
   function openSessionTooltip(): JSX.Element | undefined {
@@ -124,7 +128,7 @@ export function Console(props: { store: WorkbenchStore }) {
               store.closing() ||
               zeroCostProfileLocked("agentic")
             }
-            onPress={() => store.profile.set("agentic")}
+            onPress={() => store.setProfile("agentic")}
           />
           <ToggleButton
             testID="profile-pure_reasoning"
@@ -137,7 +141,7 @@ export function Console(props: { store: WorkbenchStore }) {
               store.closing() ||
               zeroCostProfileLocked("pure_reasoning")
             }
-            onPress={() => store.profile.set("pure_reasoning")}
+            onPress={() => store.setProfile("pure_reasoning")}
           />
           <ToggleButton
             testID="profile-one_shot"
@@ -150,7 +154,7 @@ export function Console(props: { store: WorkbenchStore }) {
               store.closing() ||
               zeroCostProfileLocked("one_shot")
             }
-            onPress={() => store.profile.set("one_shot")}
+            onPress={() => store.setProfile("one_shot")}
           />
         </View>
       </View>
