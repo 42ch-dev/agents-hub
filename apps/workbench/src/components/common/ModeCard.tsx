@@ -111,9 +111,9 @@ export function ModeCard(props: { store: WorkbenchStore }) {
           testID="policy-allowAll"
           label="allowAll"
           selected={store.policyChoice() === "allowAll"}
-          disabled={policyDisabled() || store.capabilities()?.permissionPolicy !== true}
+          disabled={policyDisabled() || store.consoleCapabilities()?.permissionPolicy !== true}
           tooltip={
-            store.capabilities()?.permissionPolicy !== true ? allowAllTooltip() : undefined
+            store.consoleCapabilities()?.permissionPolicy !== true ? allowAllTooltip() : undefined
           }
           onPress={() => store.policyChoice.set("allowAll")}
         />

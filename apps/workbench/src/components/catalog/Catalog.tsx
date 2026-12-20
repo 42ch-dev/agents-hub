@@ -3,11 +3,7 @@ import { Button, Input } from "nsh/base";
 import type { JSX } from "nsh/jsx-runtime";
 import { t } from "nsh/i18n";
 import type { DestinationView, ModelCatalogView, ModelView, ProviderView } from "agents-hub";
-import {
-  adaptationControls,
-  adaptationCopy,
-  selectionAdaptationFor,
-} from "../../helpers/capabilities";
+import { adaptationCopy, selectionAdaptationFor } from "../../helpers/capabilities";
 import {
   catalogDestination,
   catalogReadonlyCopy,
@@ -132,12 +128,15 @@ export function Catalog(props: { store: WorkbenchStore }) {
   const selectedRuntime = () => store.selectedRuntime();
   const currentMode = () => store.mode();
   const selectedAdaptationRow = () => selectionAdaptationFor(store.discovery(), store.selected());
-  const selectedControls = () => adaptationControls(selectedAdaptationRow()?.status ?? null);
-  const sessionTargetAvailable = () =>
-    selectedRuntime() !== null && selectedControls().session;
+  const hostCatalogAvailable = () =>
+    selectedRuntime() !== null && selectedAdaptationRow()?.catalogAvailable !== false;
   const inputsEditable = () => store.inputsEditable();
-  const catalogUnsupported = () => store.catalogRefusal()?.code === "UNSUPPORTED";
-  const catalogDisabled = () => !sessionTargetAvailable() || catalogUnsupported();
+  const catalogUnsupported = () =>
+    store.catalogRefusal()?.code === "UNSUPPORTED" ||
+    (selectedRuntime() !== null && selectedAdaptationRow()?.catalogAvailable === false);
+  const catalogDisabled = () => !hostCatalogAvailable() || catalogUnsupported();
+  const catalogSourceLabel = () =>
+    store.catalog()?.source ?? selectedAdaptationRow()?.catalogSource ?? null;
   const destinationInputsDisabled = () =>
     !inputsEditable() ||
     catalogDisabled() ||
@@ -204,7 +203,7 @@ export function Catalog(props: { store: WorkbenchStore }) {
   }
 
   function catalogStatusLabel(): string {
-    if (!sessionTargetAvailable()) return t("catalog.statusUnavailable");
+    if (selectedRuntime() === null) return t("catalog.statusUnavailable");
     if (catalogUnsupported()) return t("catalog.statusUnsupported");
     return t("catalog.statusReady");
   }
@@ -241,11 +240,19 @@ export function Catalog(props: { store: WorkbenchStore }) {
         />
       );
     }
-    if (!selectedControls().session || !selectedRuntime()) {
+    if (!selectedRuntime()) {
       return (
         <CopyTooltip
           title={() => t("catalog.refreshUnavailable")}
           lines={() => [selectedAdaptationText()]}
+        />
+      );
+    }
+    if (selectedAdaptationRow()?.catalogAvailable === false) {
+      return (
+        <CopyTooltip
+          title={() => t("catalog.refreshUnavailable")}
+          lines={() => [t("catalog.unsupported")]}
         />
       );
     }
@@ -261,7 +268,7 @@ export function Catalog(props: { store: WorkbenchStore }) {
             <View
               style={[
                 styles.tag,
-                !sessionTargetAvailable()
+                selectedRuntime() === null
                   ? styles.tagWarn
                   : catalogUnsupported()
                     ? styles.tagBad
@@ -272,7 +279,7 @@ export function Catalog(props: { store: WorkbenchStore }) {
                 testID="catalog-status"
                 style={[
                   styles.tagText,
-                  !sessionTargetAvailable()
+                  selectedRuntime() === null
                     ? styles.tagTextWarn
                     : catalogUnsupported()
                       ? styles.tagTextBad
@@ -283,10 +290,10 @@ export function Catalog(props: { store: WorkbenchStore }) {
               </Text>
             </View>
           </View>
-          <If when={store.catalog()}>
-            {(current) => (
+          <If when={catalogSourceLabel() && !catalogUnsupported() ? catalogSourceLabel() : null}>
+            {(source) => (
               <Text testID="catalog-source" style={styles.muted}>
-                {t("catalog.source", { source: current().source })}
+                {t("catalog.source", { source: source() })}
               </Text>
             )}
           </If>
@@ -311,7 +318,7 @@ export function Catalog(props: { store: WorkbenchStore }) {
             disabled={
               !selectedRuntime() ||
               store.catalogLoading() ||
-              !selectedControls().session ||
+              !hostCatalogAvailable() ||
               catalogUnsupported() ||
               store.sessionOpen() ||
               store.opening() ||

@@ -276,7 +276,7 @@ export function Sidebar(props: { store: WorkbenchStore }) {
     <View testID="discovery-panel" style={styles.sidebar}>
       <ProfileSelector
         value={currentFilter}
-        onChange={(next) => store.profileFilter.set(next)}
+        onChange={(next) => store.setProfileFilter(next)}
       />
       <View style={styles.headerRow}>
         <View>

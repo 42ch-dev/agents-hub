@@ -74,7 +74,7 @@ catalog:
   statusReady: "Ready"
   statusUnsupported: "Unsupported"
   statusUnavailable: "Unavailable"
-  source: "source: %{source}"
+  source: "Host read-only catalog · source: %{source}"
   customize: "Customize"
   refresh: "Refresh"
   refreshing: "Refreshing…"
@@ -117,6 +117,8 @@ inspector:
   probeUnavailable: "Probe unavailable"
   probeSelectRuntime: "Select a runtime to inspect before probing."
   adaptation: "adaptation"
+  bindingMeta: "binding: %{binding} · profile: %{profile} · driver: %{driver}"
+  bindingMetaNoDriver: "binding: %{binding} · profile: %{profile} · driver: none"
   selectRuntime: "Select a runtime to inspect capabilities."
   inspectionOnly: "Inspection only: no runtime handle; Probe, Open Session and the catalog follow the adaptation status."
   status:
@@ -143,6 +145,7 @@ inspector:
   probeRefused: "Probe refused"
   probeRuntime: "runtime: %{entry} · %{handle}"
   probeDriver: "driver: %{driver}"
+  probeProfile: "profile: %{profile}"
   probeHandshake: "handshake: %{ms} ms"
 capabilities:
   tableTitle: "Capability explanations"

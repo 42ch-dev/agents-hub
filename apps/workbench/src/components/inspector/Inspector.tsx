@@ -4,25 +4,27 @@ import type { JSX } from "nsh/jsx-runtime";
 import { t } from "nsh/i18n";
 import type {
   CapabilitySupportView,
+  OneShotSupportView,
   ProbeView,
+  ProfileBindingView,
   PureReasoningSupportView,
 } from "agents-hub";
 import {
   adaptationCopy,
-  adaptationFor,
+  bindingForProfile,
   capabilitySummary,
   capabilityTableRows,
   capabilityTasks,
   categoryLabel,
   categoryTextStyle,
   categoryToneStyle,
-  inspectorProfile,
   probeMode,
+  resolveInspectorProfile,
   selectionAdaptationFor,
 } from "../../helpers/capabilities";
 import type { ReasonCategory } from "../../helpers/capabilities";
 import { handlePrefix } from "../../helpers/format";
-import type { Profile, ProfileFilter } from "../../helpers/format";
+import type { Profile } from "../../helpers/format";
 import type { WorkbenchStore } from "../../store/create-store";
 import { styles } from "../../theme/styles";
 import { AdaptationTag } from "../common/AdaptationTag";
@@ -35,17 +37,17 @@ import { profileLabel } from "../sidebar/ProfileGroup";
 function CapabilityTable(props: {
   support: () => CapabilitySupportView | null;
   pureSupport: () => PureReasoningSupportView | null;
+  oneShotSupport: () => OneShotSupportView | null;
   profile: () => Profile;
-  supportedProfiles: () => readonly Profile[] | null;
   overrideCategory: () => ReasonCategory | null;
 }) {
   const tasks = () =>
     capabilityTasks(
       props.support(),
       props.profile(),
-      props.supportedProfiles(),
       props.overrideCategory(),
       props.pureSupport(),
+      props.oneShotSupport(),
     );
   return (
     <View testID="capability-table" style={styles.entryRow}>
@@ -119,8 +121,7 @@ function CapabilityTable(props: {
   );
 }
 
-function ProbeResult(props: { probe: ProbeView; filter: () => ProfileFilter }) {
-  const profile = () => inspectorProfile(props.filter(), props.probe.supportedProfiles);
+function ProbeResult(props: { probe: ProbeView }) {
   return (
     <View testID="probe-result" style={styles.infoBox}>
       <Text style={styles.sectionTitle}>ProbeView</Text>
@@ -131,14 +132,17 @@ function ProbeResult(props: { probe: ProbeView; filter: () => ProfileFilter }) {
         })}
       </Text>
       <Text style={styles.body}>{t("inspector.probeDriver", { driver: props.probe.driver })}</Text>
+      <Text testID="probe-profile" style={styles.body}>
+        {t("inspector.probeProfile", { profile: props.probe.profile })}
+      </Text>
       <Text style={styles.body}>
         {t("inspector.probeHandshake", { ms: props.probe.handshakeMs.toFixed(1) })}
       </Text>
       <UserTaskList
         support={() => props.probe.support}
         pureSupport={() => props.probe.pureReasoningSupport}
-        profile={profile}
-        supportedProfiles={() => props.probe.supportedProfiles}
+        oneShotSupport={() => props.probe.oneShotSupport}
+        profile={() => props.probe.profile}
         testIDPrefix="probe-cap"
       />
     </View>
@@ -154,49 +158,66 @@ export function Inspector(props: { store: WorkbenchStore }) {
   const selectedProfiles = (): readonly Profile[] | null =>
     store.supportedProfiles() ?? selectedAdaptationRow()?.supportedProfiles ?? null;
   const activeProfile = (): Profile =>
-    inspectorProfile(store.profileFilter(), selectedProfiles());
+    resolveInspectorProfile(store.profileFilter(), selectedProfiles(), selectedAdaptationRow());
+  const activeBinding = (): ProfileBindingView | null =>
+    bindingForProfile(selectedAdaptationRow(), activeProfile());
+
+  function effectiveAdaptationStatus(): string | null {
+    if (!selectedRuntime()) return selectedAdaptationRow()?.status ?? null;
+    return activeBinding()?.status ?? selectedAdaptationRow()?.status ?? null;
+  }
+
+  function effectiveAdaptationReason(): string {
+    if (!selectedRuntime()) return selectedAdaptationRow()?.reason ?? "none";
+    return activeBinding()?.reason ?? selectedAdaptationRow()?.reason ?? "none";
+  }
 
   function inspectorCapabilitySupport(): CapabilitySupportView | null {
-    if (selectedRuntime()) return store.capabilitySupport();
-    const current = selected();
-    if (!current) return null;
-    const adaptation = adaptationFor(store.discovery(), current.entry) ?? selectedAdaptationRow();
-    return adaptation?.support ?? null;
+    if (selectedRuntime()) return store.capabilitySupport() ?? activeBinding()?.support ?? null;
+    return activeBinding()?.support ?? null;
   }
 
   function inspectorPureSupport(): PureReasoningSupportView | null {
-    if (selectedRuntime()) return store.pureReasoningSupport();
-    const current = selected();
-    if (!current) return null;
-    const adaptation = adaptationFor(store.discovery(), current.entry) ?? selectedAdaptationRow();
-    return adaptation?.pureReasoningSupport ?? null;
+    if (selectedRuntime()) {
+      return store.pureReasoningSupport() ?? activeBinding()?.pureReasoningSupport ?? null;
+    }
+    return activeBinding()?.pureReasoningSupport ?? null;
+  }
+
+  function inspectorOneShotSupport(): OneShotSupportView | null {
+    if (selectedRuntime()) {
+      return store.oneShotSupport() ?? activeBinding()?.oneShotSupport ?? null;
+    }
+    return activeBinding()?.oneShotSupport ?? null;
   }
 
   function inspectorOverrideCategory(): ReasonCategory | null {
-    if (selectedRuntime()) return null;
-    const adaptation = selectedAdaptationRow();
-    if (!adaptation) return null;
-    if (adaptation.status === "probe_failed") return "failed";
-    if (adaptation.status === "unadapted") {
-      if (adaptation.reason === "not_installed") return "not-installed";
-      if (adaptation.reason === "driver_not_registered") return "not-implemented";
+    const status = effectiveAdaptationStatus();
+    const reason = effectiveAdaptationReason();
+    if (!status) return null;
+    if (selectedRuntime() && status === "ready") return null;
+    if (!selectedRuntime() && status === "ready") return null;
+    if (status === "probe_failed") return "failed";
+    if (status === "unadapted") {
+      if (reason === "not_installed") return "not-installed";
+      if (reason === "driver_not_registered") return "not-implemented";
     }
     return null;
   }
 
   function inspectorFailureCause(): string | null {
     if (inspectorOverrideCategory() !== "failed") return null;
-    const adaptation = selectedAdaptationRow();
-    return adaptation ? adaptationCopy(adaptation.status, adaptation.reason) : null;
+    const status = effectiveAdaptationStatus();
+    return status ? adaptationCopy(status, effectiveAdaptationReason()) : null;
   }
 
   function inspectorStatusText(): string {
     const summary = capabilitySummary(
       inspectorCapabilitySupport(),
       activeProfile(),
-      selectedProfiles(),
       inspectorOverrideCategory(),
       inspectorPureSupport(),
+      inspectorOneShotSupport(),
     );
     return summary.ready
       ? t("inspector.status.ready", { supported: summary.supported, total: summary.total })
@@ -204,14 +225,17 @@ export function Inspector(props: { store: WorkbenchStore }) {
   }
 
   function probeState(): "probe" | "retry" | "disabled" {
-    const adaptation = selectedAdaptationRow();
-    return probeMode(adaptation?.status ?? null, selectedRuntime() !== null, adaptation?.reason ?? null);
+    return probeMode(
+      effectiveAdaptationStatus(),
+      selectedRuntime() !== null,
+      effectiveAdaptationReason(),
+    );
   }
 
   function selectedAdaptationText(): string {
-    const adaptation = selectedAdaptationRow();
-    return adaptation
-      ? adaptationCopy(adaptation.status, adaptation.reason)
+    const status = effectiveAdaptationStatus();
+    return status
+      ? adaptationCopy(status, effectiveAdaptationReason())
       : t("policy.selectRuntime");
   }
 
@@ -319,14 +343,33 @@ export function Inspector(props: { store: WorkbenchStore }) {
         </Button>
       </View>
       <If when={selectedAdaptationRow()}>
-        {(row) => (
+        {() => (
           <View testID="selected-adaptation-box" style={styles.infoBox}>
             <View style={styles.row}>
               <Text style={styles.label}>{t("inspector.adaptation")}</Text>
-              <AdaptationTag status={() => row().status} testID="selected-adaptation" />
+              <AdaptationTag
+                status={() => effectiveAdaptationStatus() ?? ""}
+                testID="selected-adaptation"
+              />
             </View>
+            <If when={activeBinding()}>
+              {(binding) => (
+                <Text testID="inspector-binding-meta" style={styles.muted}>
+                  {binding().driver
+                    ? t("inspector.bindingMeta", {
+                        binding: binding().binding,
+                        profile: binding().profile,
+                        driver: binding().driver ?? "",
+                      })
+                    : t("inspector.bindingMetaNoDriver", {
+                        binding: binding().binding,
+                        profile: binding().profile,
+                      })}
+                </Text>
+              )}
+            </If>
             <Text testID="selected-adaptation-copy" style={styles.body}>
-              {adaptationCopy(row().status, row().reason)}
+              {adaptationCopy(effectiveAdaptationStatus() ?? "", effectiveAdaptationReason())}
             </Text>
           </View>
         )}
@@ -336,8 +379,8 @@ export function Inspector(props: { store: WorkbenchStore }) {
           <UserTaskList
             support={() => inspectorCapabilitySupport()}
             pureSupport={() => inspectorPureSupport()}
+            oneShotSupport={() => inspectorOneShotSupport()}
             profile={activeProfile}
-            supportedProfiles={selectedProfiles}
             overrideCategory={() => inspectorOverrideCategory()}
           />
         )}
@@ -349,12 +392,15 @@ export function Inspector(props: { store: WorkbenchStore }) {
           </Text>
         )}
       </If>
-      <If when={!store.capabilities()}>
+      <If when={!store.capabilities() && !activeBinding()}>
         {() => (
           <Text style={styles.muted}>
             {selectedRuntime() ? t("inspector.selectRuntime") : t("inspector.inspectionOnly")}
           </Text>
         )}
+      </If>
+      <If when={!selectedRuntime() && activeBinding() !== null}>
+        {() => <Text style={styles.muted}>{t("inspector.inspectionOnly")}</Text>}
       </If>
       <Collapsible open={capabilitiesOpen()}>
         <Button
@@ -372,8 +418,8 @@ export function Inspector(props: { store: WorkbenchStore }) {
             <CapabilityTable
               support={() => inspectorCapabilitySupport()}
               pureSupport={() => inspectorPureSupport()}
+              oneShotSupport={() => inspectorOneShotSupport()}
               profile={activeProfile}
-              supportedProfiles={selectedProfiles}
               overrideCategory={() => inspectorOverrideCategory()}
             />
           )}
@@ -389,7 +435,7 @@ export function Inspector(props: { store: WorkbenchStore }) {
         )}
       </If>
       <If when={store.probe()}>
-        {(result) => <ProbeResult probe={result()} filter={() => store.profileFilter()} />}
+        {(result) => <ProbeResult probe={result()} />}
       </If>
       <If when={store.probeRefusal()}>
         {(error) => (

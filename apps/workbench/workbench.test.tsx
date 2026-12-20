@@ -2,13 +2,15 @@ import { expect, open, test } from "nsh/test";
 import type { App, LayoutTreeNode } from "nsh/test";
 import { AgentsHub } from "agents-hub";
 import type {
+  AdaptationView,
   CapabilitySupportView,
   CapabilityView,
   DiscoveryView,
-  DestinationView,
   FrameView,
   ModelCatalogView,
+  OneShotSupportView,
   ProbeView,
+  ProfileBindingView,
   PureReasoningSupportView,
   ReclaimProofView,
   RuntimeView,
@@ -23,6 +25,7 @@ import {
   adaptationCopy,
   adaptationFor,
   attentionRows,
+  bindingForProfile,
   bucketRows,
   canonicalBucketRows,
   canonicalRuntimeRows,
@@ -43,9 +46,13 @@ import {
   primaryProfile,
   probeMode,
   PROFILE_ORDER,
+  resolveInspectorProfile,
   resolveSpelling,
   runtimeProfileGroups,
   taskReasonCategory,
+  unobservedOneShotSupport,
+  unobservedPureReasoningSupport,
+  unobservedSupport,
   validateDestination,
   zeroCostBlock,
 } from "./src/workbench";
@@ -113,38 +120,100 @@ const READY_PURE_SUPPORT: PureReasoningSupportView = {
   zeroToolSeal: "supported",
   destinationAttestation: "supported",
 };
+const READY_ONE_SHOT_SUPPORT: OneShotSupportView = {
+  outputSchema: "supported",
+  deadline: "supported",
+};
+const UNOBSERVED_ONE_SHOT_SUPPORT: OneShotSupportView = unobservedOneShotSupport();
+const UNOBSERVED_PURE_SUPPORT: PureReasoningSupportView = unobservedPureReasoningSupport();
+const UNOBSERVED_SUPPORT: CapabilitySupportView = unobservedSupport();
 const MIXED_PURE_SUPPORT: PureReasoningSupportView = {
   zeroToolSeal: "protocol_unsupported",
   destinationAttestation: "unobserved",
 };
+const PARTIAL_ONE_SHOT_SUPPORT: OneShotSupportView = {
+  outputSchema: "not_implemented",
+  deadline: "unobserved",
+};
+
 function profilesForEntry(entry: string): SessionProfileView[] {
   if (entry === "codex") return ["agentic", "one_shot"];
-  if (entry === "omp") return ["pure_reasoning"];
+  if (entry === "omp") return ["agentic", "pure_reasoning"];
   if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning"];
   return ["agentic"];
 }
 
-function adaptationExtra(entry: string) {
+function driverForBinding(entry: string, profile: SessionProfileView): string {
+  if (entry === "omp") return profile === "pure_reasoning" ? "omp_rpc" : "acp";
+  if (entry === "codex") return "codex";
+  return "acp";
+}
+
+function catalogSourceFor(entry: string): string | null {
+  if (entry === "omp") return "omp_rpc_available_models";
+  if (entry === "codex") return "codex_model_list";
+  if (entry === "opencode") return "opencode_models";
+  if (entry.startsWith("fixture-")) return "fixture";
+  return null;
+}
+
+function makeBinding(
+  entry: string,
+  profile: SessionProfileView,
+  overrides: Partial<ProfileBindingView> = {},
+): ProfileBindingView {
   return {
-    supportedProfiles: profilesForEntry(entry),
-    pureReasoningSupport: READY_PURE_SUPPORT,
+    binding: profile,
+    profile,
+    status: "ready",
+    reason: "none",
+    driver: driverForBinding(entry, profile),
+    support: READY_SUPPORT,
+    pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
+    oneShotSupport: profile === "one_shot" ? READY_ONE_SHOT_SUPPORT : UNOBSERVED_ONE_SHOT_SUPPORT,
+    ...overrides,
   };
 }
 
-const ADAPTATION_EXTRA = {
-  supportedProfiles: profilesForEntry("acp"),
-  pureReasoningSupport: READY_PURE_SUPPORT,
-};
-const UNMANAGED_SUPPORT: CapabilitySupportView = {
-  ...READY_SUPPORT,
-  permissionPolicy: "not_implemented",
-};
+function makeAdaptation(
+  entry: string,
+  overrides: Partial<AdaptationView> = {},
+): AdaptationView {
+  const supportedProfiles = overrides.supportedProfiles ?? profilesForEntry(entry);
+  const status = overrides.status ?? "ready";
+  const reason = overrides.reason ?? "none";
+  const catalogSource =
+    overrides.catalogSource !== undefined ? overrides.catalogSource : catalogSourceFor(entry);
+  const profileBindings =
+    overrides.profileBindings ??
+    supportedProfiles.map((profile) =>
+      makeBinding(entry, profile, {
+        status,
+        reason,
+        driver: status === "ready" ? driverForBinding(entry, profile) : null,
+      }),
+    );
+  return {
+    entry,
+    status,
+    reason,
+    supportedProfiles,
+    profileBindings,
+    catalogAvailable: overrides.catalogAvailable ?? catalogSource !== null,
+    catalogSource,
+  };
+}
+
 const OMP_SUPPORT: CapabilitySupportView = {
   streaming: "supported",
   cancel: "supported",
   permissionPolicy: "not_implemented",
   mcpInjection: "not_implemented",
   resume: "not_implemented",
+};
+const UNMANAGED_SUPPORT: CapabilitySupportView = {
+  ...READY_SUPPORT,
+  permissionPolicy: "not_implemented",
 };
 const EMPTY_CATALOG: ModelCatalogView = {
   providers: [],
@@ -173,23 +242,37 @@ type FakeHubOptions = {
   capabilities?: CapabilityView;
   support?: CapabilitySupportView;
   pureSupport?: PureReasoningSupportView;
+  oneShotSupport?: OneShotSupportView;
+  capabilitiesFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilityView;
+  supportFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
+  pureSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
+  oneShotSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => OneShotSupportView;
+  supportedProfilesFor?: (runtime: RuntimeView) => SessionProfileView[];
   catalog?: ModelCatalogView;
   discover?: () => Promise<DiscoveryView>;
   listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
-  probe?: () => Promise<ProbeView>;
+  probeFor?: (runtime: RuntimeView, profile: SessionProfileView) => Promise<ProbeView>;
   openSession?: (runtime: RuntimeView, contract: unknown) => Promise<FakeSession>;
 };
 
 function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
   const hub = {
     discover: options.discover ?? (async () => discovery),
-    capabilities: () => options.capabilities ?? READY_CAPABILITIES,
-    capabilitySupport: () => options.support ?? READY_SUPPORT,
-    supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
-    pureReasoningSupport: () => options.pureSupport ?? READY_PURE_SUPPORT,
+    capabilitiesFor: (runtime: RuntimeView, profile: SessionProfileView) =>
+      options.capabilitiesFor?.(runtime, profile) ?? options.capabilities ?? READY_CAPABILITIES,
+    capabilitySupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
+      options.supportFor?.(runtime, profile) ?? options.support ?? READY_SUPPORT,
+    supportedProfiles: (runtime: RuntimeView) =>
+      options.supportedProfilesFor?.(runtime) ??
+      discovery.adaptations.find((item) => item.entry === runtime.entry)?.supportedProfiles ??
+      profilesForEntry(runtime.entry),
+    pureReasoningSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
+      options.pureSupportFor?.(runtime, profile) ?? options.pureSupport ?? READY_PURE_SUPPORT,
+    oneShotSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
+      options.oneShotSupportFor?.(runtime, profile) ?? options.oneShotSupport ?? READY_ONE_SHOT_SUPPORT,
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
-    probe:
-      options.probe ??
+    probeFor:
+      options.probeFor ??
       (async () => {
         throw new Error("probe not scripted");
       }),
@@ -230,9 +313,7 @@ function readyDiscovery(runtime: RuntimeView = FIXTURE_RUNTIME): DiscoveryView {
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [
-      { entry: runtime.entry, status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra(runtime.entry) },
-    ],
+    adaptations: [makeAdaptation(runtime.entry)],
     spellings: [{ spelling: runtime.entry, entry: runtime.entry }],
   };
 }
@@ -389,10 +470,16 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   if (app.shows("id:runtime-omp")) {
     await app.press("id:runtime-omp");
     await app.waitUntil(
-      () => app.shows("id:cap-reason-zeroToolSeal") && !app.enabled("id:policy-allowAll"),
+      () => app.shows("id:inspector-profile-badge-pure_reasoning"),
       { timeout: 15_000 },
     );
     expect(app.enabled("id:policy-allowAll")).toBe(false);
+    expect(app.enabled("id:profile-agentic")).toBe(false);
+    expect(app.enabled("id:profile-pure_reasoning")).toBe(true);
+    expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
+    expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+    await app.press("id:profile-filter-pure_reasoning");
+    await app.waitFor("id:cap-reason-zeroToolSeal", { timeout: 15_000 });
     expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
     expect(app.accessibility("id:cap-reason-zeroToolSeal")?.name).toBe("✓");
     expect(app.accessibility("id:cap-reason-destinationAttestation")?.name).toBe("✓");
@@ -401,18 +488,36 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
     );
     expect(app.shows("id:cap-reason-agentic")).toBe(false);
     expect(app.shows("id:cap-reason-permissionPolicy")).toBe(false);
-    expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
-    expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
   }
 });
 
-test("omp Inspector and ProbeResult stay PureReasoning-scoped with no protocol-unsupported noise", async () => {
+test("omp switches Agentic and Pure Reasoning with host read-only catalog readable on both profiles", async () => {
   const app = await launchHarness("omp-probe");
-  await app.waitFor("id:cap-reason-zeroToolSeal", { timeout: 30_000 });
-  expect(app.texts()).toContain("Ready to chat · 3 of 3 capabilities");
+  await app.waitFor("id:runtime-omp", { timeout: 30_000 });
+  await app.waitFor("id:catalog-source", { timeout: 15_000 });
+
+  // Default All filter shows omp primary Agentic with Pure Reasoning secondary badge.
+  expect(app.shows("id:profile-group-agentic")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
-  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
-  expect(app.shows("id:inspector-profile-badge-one_shot")).toBe(false);
+  expect(app.texts()).toContain("Host read-only catalog · source: omp_rpc_available_models");
+  expect(app.accessibility("id:catalog-status")?.name).toBe("Ready");
+  expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
+    "binding: agentic · profile: agentic · driver: acp",
+  );
+  expect(app.enabled("id:policy-allowAll")).toBe(true);
+
+  // Switch Inspector filter to Pure Reasoning: binding switches to omp_rpc, host catalog stays readable, allowAll stays driven by Console profile (agentic).
+  await app.press("id:profile-filter-pure_reasoning");
+  await app.waitFor("id:cap-reason-zeroToolSeal", { timeout: 15_000 });
+  expect(app.texts()).toContain("Ready to chat · 3 of 3 capabilities");
+  expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
+    "binding: pure_reasoning · profile: pure_reasoning · driver: omp_rpc",
+  );
+  expect(app.texts()).toContain("Host read-only catalog · source: omp_rpc_available_models");
+  expect(app.accessibility("id:catalog-status")?.name).toBe("Ready");
+  expect(app.enabled("id:policy-allowAll")).toBe(true);
   for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
   }
@@ -421,15 +526,34 @@ test("omp Inspector and ProbeResult stay PureReasoning-scoped with no protocol-u
   }
   expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 
+  // Probe captures the probed profile (pure_reasoning) and keeps it even after profileFilter changes.
   await app.press("id:probe-button");
   await app.waitFor("id:probe-result", { timeout: 15_000 });
+  expect(app.accessibility("id:probe-profile")?.name).toBe("profile: pure_reasoning");
+  expect(app.texts()).toContain("driver: omp_rpc");
   for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
     expect(app.accessibility(`id:probe-cap-reason-${key}`)?.name).toBe("✓");
   }
-  for (const key of ["agentic", "pureReasoning", "cancel", "outputSchema"]) {
-    expect(app.shows(`id:probe-cap-reason-${key}`)).toBe(false);
-  }
+  await app.press("id:profile-filter-agentic");
+  await app.waitFor("id:cap-reason-permissionPolicy", { timeout: 15_000 });
+  expect(app.accessibility("id:probe-profile")?.name).toBe("profile: pure_reasoning");
+  expect(app.shows("id:probe-cap-reason-zeroToolSeal")).toBe(true);
+  expect(app.shows("id:probe-cap-reason-permissionPolicy")).toBe(false);
+  expect(app.texts()).toContain("Host read-only catalog · source: omp_rpc_available_models");
   expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
+
+  // Switching Console profile to pure_reasoning disables allowAll independently of profileFilter=agentic.
+  await app.press("id:profile-pure_reasoning");
+  await app.waitUntil(() => !app.enabled("id:policy-allowAll"), { timeout: 5_000 });
+  expect(app.enabled("id:policy-allowAll")).toBe(false);
+
+  // Switching to loopback mode locks omp to pure_reasoning (agentic disabled).
+  await app.press("id:mode-loopback");
+  await app.waitUntil(() => !app.enabled("id:profile-agentic"), { timeout: 5_000 });
+  expect(app.enabled("id:profile-agentic")).toBe(false);
+  expect(app.enabled("id:profile-pure_reasoning")).toBe(true);
+  expect(app.enabled("id:profile-one_shot")).toBe(false);
+  expect(app.texts()).toContain("Host read-only catalog · source: omp_rpc_available_models");
 });
 
 test("fixture-scripted permission modes decide allowAll and denyAll with full reclaim proof", async () => {
@@ -584,7 +708,7 @@ test("model catalog populates from hub.listModels with Refresh and gated Customi
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
-  expect(app.texts()).toContain("source: fixture");
+  expect(app.texts()).toContain("Host read-only catalog · source: fixture");
   const destinationInfo = () => app.accessibility("id:catalog-destination-info")?.name ?? "";
   expect(destinationInfo()).toContain("provider fixture");
   expect(destinationInfo()).toContain("model fixture-model");
@@ -772,8 +896,8 @@ test("bucket aliases resolve through spellings without reordering", () => {
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "hermes", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
+      makeAdaptation("hermes", { status: "unadapted", reason: "not_installed" }),
     ],
     spellings: [
       { spelling: "claude", entry: "claude" },
@@ -783,13 +907,9 @@ test("bucket aliases resolve through spellings without reordering", () => {
   };
   expect(resolveSpelling(discovery, "claude-code")).toBe("claude");
   expect(resolveSpelling(discovery, "unknown")).toBe("unknown");
-  expect(adaptationFor(discovery, "claude-code")).toEqual({
-    entry: "claude",
-    status: "unadapted",
-    reason: "not_installed",
-    support: READY_SUPPORT,
-    ...ADAPTATION_EXTRA,
-  });
+  expect(adaptationFor(discovery, "claude-code")).toEqual(
+    makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
+  );
   const rows = bucketRows(discovery, "notInstalled");
   expect(rows.map((row) => row.spelling)).toEqual(["claude", "hermes"]);
   expect(rows[0].entry).toBe("claude");
@@ -837,9 +957,9 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
+      makeAdaptation("codex"),
+      makeAdaptation("fixture-scripted"),
+      makeAdaptation("omp"),
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -905,8 +1025,8 @@ test("real mode selection resets an incompatible Console profile to a supported 
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
+      makeAdaptation("codex"),
+      makeAdaptation("omp", { supportedProfiles: ["pure_reasoning"] }),
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -944,14 +1064,14 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") }],
+    adaptations: [makeAdaptation("omp", { supportedProfiles: ["pure_reasoning"] })],
     spellings: [{ spelling: "omp", entry: "omp" }],
   };
   const store = createStore(async () =>
     fakeHub(discovery, {
       capabilities: UNMANAGED_CAPABILITIES,
       support: UNMANAGED_SUPPORT,
-      probe: async () => {
+      probeFor: async () => {
         throw { code: "CONSENT_MISSING", message: "consent missing" };
       },
     }),
@@ -965,9 +1085,9 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
   const tasks = capabilityTasks(
     store.capabilitySupport(),
     inspectorProfile("all", store.supportedProfiles()),
-    store.supportedProfiles(),
     null,
     store.pureReasoningSupport(),
+    store.oneShotSupport(),
   );
   expect(tasks.map((task) => task.key)).toEqual([
     "streaming",
@@ -1033,9 +1153,9 @@ test("null catalog fields display not provided and loopback preset stays concret
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
+      makeAdaptation("codex"),
+      makeAdaptation("fixture-scripted"),
+      makeAdaptation("omp"),
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -1080,9 +1200,9 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
     probeFailed: ["hermes"],
     untrusted: [],
     adaptations: [
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      makeAdaptation("fixture-scripted"),
+      makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
+      makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
     ],
     spellings: [
       { spelling: "fixture-scripted", entry: "fixture-scripted" },
@@ -1101,13 +1221,9 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
   expect(store.catalog()).toBe(null);
   expect(store.probe()).toBe(null);
   expect(store.probeRefusal()).toBe(null);
-  expect(adaptationFor(store.discovery(), "grok")).toEqual({
-    entry: "grok",
-    status: "unadapted",
-    reason: "not_installed",
-    support: READY_SUPPORT,
-    ...ADAPTATION_EXTRA,
-  });
+  expect(adaptationFor(store.discovery(), "grok")).toEqual(
+    makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
+  );
   expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
   expect(adaptationControls("unadapted")).toEqual({
     probe: false,
@@ -1119,13 +1235,9 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
   expect(store.selectedRuntime()).toBe(null);
   expect(store.capabilities()).toBe(null);
   expect(store.catalog()).toBe(null);
-  expect(adaptationFor(store.discovery(), "hermes")).toEqual({
-    entry: "hermes",
-    status: "probe_failed",
-    reason: "discovery_probe_failed",
-    support: READY_SUPPORT,
-    ...ADAPTATION_EXTRA,
-  });
+  expect(adaptationFor(store.discovery(), "hermes")).toEqual(
+    makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
+  );
   expect(adaptationCopy("probe_failed", "discovery_probe_failed")).toBe(
     "Probe failed: capabilities are unconfirmed. Probe again.",
   );
@@ -1144,9 +1256,9 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     probeFailed: ["hermes"],
     untrusted: [],
     adaptations: [
-      { entry: "omp", status: "ready", reason: "", support: READY_SUPPORT, ...adaptationExtra("omp") },
-      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      makeAdaptation("omp", { status: "ready", reason: "" }),
+      makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
+      makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
     ],
     spellings: [
       { spelling: "omp", entry: "omp" },
@@ -1169,17 +1281,18 @@ test("stale probe completions cannot repopulate inspection selection", async () 
       discoverCalls += 1;
       return discovery;
     },
-    capabilities: () => capabilities,
-    capabilitySupport: () => READY_SUPPORT,
+    capabilitiesFor: () => capabilities,
+    capabilitySupportFor: () => READY_SUPPORT,
     supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
-    pureReasoningSupport: () => READY_PURE_SUPPORT,
+    pureReasoningSupportFor: () => READY_PURE_SUPPORT,
+    oneShotSupportFor: () => UNOBSERVED_ONE_SHOT_SUPPORT,
     listModels: async () => ({
       providers: [],
       source: "fixture",
       customizable: false,
       readonlyReason: "runtime_managed_destination",
     }),
-    probe: () => {
+    probeFor: () => {
       probeCalls += 1;
       return new Promise<ProbeView>((resolve, reject) => {
         pending.push({ resolve, reject });
@@ -1202,9 +1315,12 @@ test("stale probe completions cannot repopulate inspection selection", async () 
   const probeView: ProbeView = {
     runtime,
     driver: "acp",
+    profile: "agentic",
     negotiated: capabilities,
     support: READY_SUPPORT,
-    ...ADAPTATION_EXTRA,
+    supportedProfiles: profilesForEntry(runtime.entry),
+    pureReasoningSupport: READY_PURE_SUPPORT,
+    oneShotSupport: UNOBSERVED_ONE_SHOT_SUPPORT,
     handshakeMs: 1,
   };
   pending[0].resolve(probeView);
@@ -1262,8 +1378,8 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      makeAdaptation("fixture-scripted"),
+      makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
     ],
     spellings: [
       { spelling: "fixture-scripted", entry: "fixture-scripted" },
@@ -1277,13 +1393,9 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
   store.selectInspection("claude-code");
   expect(store.selected()).toEqual({ entry: "claude", spelling: "claude-code", handle: null });
   expect(store.selectedRuntime()).toBe(null);
-  expect(adaptationFor(store.discovery(), "claude-code")).toEqual({
-    entry: "claude",
-    status: "unadapted",
-    reason: "not_installed",
-    support: READY_SUPPORT,
-    ...ADAPTATION_EXTRA,
-  });
+  expect(adaptationFor(store.discovery(), "claude-code")).toEqual(
+    makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
+  );
   expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
   expect(adaptationControls("unadapted")).toEqual({
     probe: false,
@@ -1298,7 +1410,7 @@ test("refused session close keeps the session open and retry succeeds", async ()
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
+    adaptations: [makeAdaptation("fixture-scripted")],
     spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
   };
   let closeAttempts = 0;
@@ -1348,10 +1460,7 @@ test("one_shot turns send outputSchema and deadlineMs and agentic sends permissi
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
-    ],
+    adaptations: [makeAdaptation("codex"), makeAdaptation("fixture-scripted")],
     spellings: [
       { spelling: "codex", entry: "codex" },
       { spelling: "fixture-scripted", entry: "fixture-scripted" },
@@ -1427,12 +1536,12 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
     { spelling: "hermes", entry: "hermes" },
     { spelling: "probe-x", entry: "probe-x" },
   ];
-  const adaptations = [
-    { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
-    { entry: "kimi", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-    { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-    { entry: "hermes", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-    { entry: "probe-x", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+  const adaptations: AdaptationView[] = [
+    makeAdaptation("omp"),
+    makeAdaptation("kimi"),
+    makeAdaptation("claude", { status: "unadapted", reason: "not_installed" }),
+    makeAdaptation("hermes", { status: "probe_failed", reason: "untrusted_file" }),
+    makeAdaptation("probe-x"),
   ];
   const runtime = {
     handle: "rt_00000000000000000000000000000001",
@@ -1499,7 +1608,7 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
     notInstalled: [],
     probeFailed: ["hermes"],
     untrusted: [],
-    adaptations: [{ entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
+    adaptations: [makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" })],
     spellings: [{ spelling: "hermes", entry: "hermes" }],
   });
   expect(probeOnly[0].bucket).toBe("probeFailed");
@@ -1682,13 +1791,14 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.texts()).toContain("One-Shot");
   expect(app.texts()).toContain("Pure Reasoning");
 
-  // All: one row per host under its primary profile, secondary badge for codex.
+  // All: one row per host under its primary profile, secondary badges for codex and omp.
   expect(app.shows("id:profile-group-agentic")).toBe(true);
-  expect(app.shows("id:profile-group-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-group-pure_reasoning")).toBe(false);
   expect(app.shows("id:profile-group-one_shot")).toBe(false);
   expect(app.count("id:runtime-codex")).toBe(1);
+  expect(app.count("id:runtime-omp")).toBe(1);
   expect(app.shows("id:profile-badge-codex-one_shot")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-agentic")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
 
   // Pure Reasoning: strict filter, only omp remains; empty attention is hidden.
@@ -1697,6 +1807,7 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.shows("id:profile-group-pure_reasoning")).toBe(true);
   expect(app.shows("id:profile-group-agentic")).toBe(false);
   expect(app.shows("id:runtime-omp")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
   expect(app.shows("id:runtime-opencode")).toBe(false);
   expect(app.shows("id:bucket-attention")).toBe(false);
   expect(app.texts()).toContain("Discovered 1 verified · 0 not installed · 0 need attention");
@@ -1713,27 +1824,30 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.shows("id:profile-badge-codex-one_shot")).toBe(false);
   expect(app.shows("id:runtime-opencode")).toBe(false);
 
-  // Agentic: codex + opencode, not-installed stays collapsed, attention stays conditional.
+  // Agentic: omp + codex + opencode, not-installed stays collapsed, attention stays conditional.
   await app.press("id:profile-filter-agentic");
   await app.waitUntil(
-    () => app.shows("id:runtime-opencode") && !app.shows("id:runtime-omp"),
+    () => app.shows("id:runtime-opencode") && app.shows("id:runtime-omp"),
     { timeout: 5_000 },
   );
   expect(app.shows("id:runtime-codex")).toBe(true);
   expect(app.shows("id:profile-badge-codex-one_shot")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
-  expect(app.texts()).toContain("Discovered 2 verified · 3 not installed · 3 need attention");
+  expect(app.texts()).toContain("Discovered 3 verified · 3 not installed · 3 need attention");
   await app.press("id:bucket-notInstalled-toggle");
   await app.waitFor("id:bucket-row-notInstalled-kimi");
 
-  // All restores the single codex row with its secondary badge.
+  // All restores single rows with their secondary badges.
   await app.press("id:profile-filter-all");
   await app.waitUntil(
     () => app.shows("id:runtime-omp") && app.shows("id:runtime-opencode"),
     { timeout: 5_000 },
   );
   expect(app.count("id:runtime-codex")).toBe(1);
+  expect(app.count("id:runtime-omp")).toBe(1);
   expect(app.shows("id:profile-badge-codex-one_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
   expect(app.shows("id:profile-group-one_shot")).toBe(false);
   expect(app.shows("id:bucket-attention")).toBe(true);
 });
@@ -1779,7 +1893,7 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 On
   await app.press("id:runtime-omp");
   await app.waitFor("id:cap-reason-zeroToolSeal");
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
-  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
+  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-one_shot")).toBe(false);
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Ready to chat · 3 of 3 capabilities",
@@ -1812,9 +1926,9 @@ test("runtimeProfileGroups derives primary groups and strict filters from suppor
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
+      makeAdaptation("codex"),
+      makeAdaptation("omp"),
+      makeAdaptation("fixture-scripted"),
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -1825,18 +1939,17 @@ test("runtimeProfileGroups derives primary groups and strict filters from suppor
   };
   expect(PROFILE_ORDER).toEqual(["agentic", "one_shot", "pure_reasoning"]);
   expect(primaryProfile([])).toBe("agentic");
-  expect(entryProfiles(discovery, "oh-my-pi")).toEqual(["pure_reasoning"]);
+  expect(entryProfiles(discovery, "oh-my-pi")).toEqual(["agentic", "pure_reasoning"]);
   const entries = (filter: "all" | "agentic" | "one_shot" | "pure_reasoning") =>
     runtimeProfileGroups(discovery, filter).map((group) => ({
       profile: group.profile,
       entries: group.rows.map((row) => row.entry),
     }));
   expect(entries("all")).toEqual([
-    { profile: "agentic", entries: ["codex", "fixture-scripted"] },
-    { profile: "pure_reasoning", entries: ["omp"] },
+    { profile: "agentic", entries: ["codex", "omp", "fixture-scripted"] },
   ]);
   expect(entries("agentic")).toEqual([
-    { profile: "agentic", entries: ["codex", "fixture-scripted"] },
+    { profile: "agentic", entries: ["codex", "omp", "fixture-scripted"] },
   ]);
   expect(entries("one_shot")).toEqual([{ profile: "one_shot", entries: ["codex"] }]);
   expect(entries("pure_reasoning")).toEqual([
@@ -2448,9 +2561,9 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
   const tasks = capabilityTasks(
     mixedSupport,
     "agentic",
-    profilesForEntry("codex"),
     null,
     MIXED_PURE_SUPPORT,
+    READY_ONE_SHOT_SUPPORT,
   );
   const byKey = (rows: UserTaskRow[], key: string) => rows.find((row) => row.key === key);
   expect(tasks.map((row) => row.key)).toEqual([
@@ -2479,9 +2592,9 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
   const pureTasks = capabilityTasks(
     OMP_SUPPORT,
     "pure_reasoning",
-    profilesForEntry("omp"),
     null,
     READY_PURE_SUPPORT,
+    UNOBSERVED_ONE_SHOT_SUPPORT,
   );
   expect(pureTasks.map((row) => row.key)).toEqual([
     "streaming",
@@ -2493,33 +2606,49 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
   const blockedPure = capabilityTasks(
     READY_SUPPORT,
     "pure_reasoning",
-    profilesForEntry("omp"),
     null,
     {
       ...READY_PURE_SUPPORT,
       zeroToolSeal: "not_implemented",
     },
+    UNOBSERVED_ONE_SHOT_SUPPORT,
   );
   expect(byKey(blockedPure, "zeroToolSeal")?.category).toBe("not-implemented");
   expect(byKey(blockedPure, "streaming")?.category).toBe("supported");
   const mixedPure = capabilityTasks(
     READY_SUPPORT,
     "pure_reasoning",
-    profilesForEntry("omp"),
     null,
     MIXED_PURE_SUPPORT,
+    UNOBSERVED_ONE_SHOT_SUPPORT,
   );
   expect(byKey(mixedPure, "zeroToolSeal")?.category).toBe("protocol-unsupported");
   expect(byKey(mixedPure, "destinationAttestation")?.category).toBe("unobserved");
 
-  const oneShotTasks = capabilityTasks(READY_SUPPORT, "one_shot", profilesForEntry("codex"));
+  const oneShotTasks = capabilityTasks(
+    READY_SUPPORT,
+    "one_shot",
+    null,
+    UNOBSERVED_PURE_SUPPORT,
+    READY_ONE_SHOT_SUPPORT,
+  );
   expect(oneShotTasks.map((row) => row.key)).toEqual(["streaming", "outputSchema", "deadline"]);
   expect(oneShotTasks.every((row) => row.category === "supported")).toBe(true);
+
+  const partialOneShotTasks = capabilityTasks(
+    READY_SUPPORT,
+    "one_shot",
+    null,
+    UNOBSERVED_PURE_SUPPORT,
+    PARTIAL_ONE_SHOT_SUPPORT,
+  );
+  expect(byKey(partialOneShotTasks, "streaming")?.category).toBe("supported");
+  expect(byKey(partialOneShotTasks, "outputSchema")?.category).toBe("not-implemented");
+  expect(byKey(partialOneShotTasks, "deadline")?.category).toBe("unobserved");
 
   const unconfirmedAgentic = capabilityTasks(
     { ...READY_SUPPORT, streaming: "unobserved", cancel: "not_implemented" },
     "agentic",
-    profilesForEntry("codex"),
   );
   expect(byKey(unconfirmedAgentic, "streaming")?.category).toBe("unobserved");
   expect(byKey(unconfirmedAgentic, "cancel")?.category).toBe("not-implemented");
@@ -2527,69 +2656,90 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
   expect(inspectorProfile("all", profilesForEntry("codex"))).toBe("agentic");
   expect(inspectorProfile("one_shot", profilesForEntry("codex"))).toBe("one_shot");
   expect(inspectorProfile("pure_reasoning", profilesForEntry("codex"))).toBe("agentic");
-  expect(inspectorProfile("all", profilesForEntry("omp"))).toBe("pure_reasoning");
-  expect(inspectorProfile("one_shot", profilesForEntry("omp"))).toBe("pure_reasoning");
-  expect(inspectorProfile("pure_reasoning", profilesForEntry("omp"))).toBe("pure_reasoning");
+  expect(inspectorProfile("all", ["pure_reasoning"])).toBe("pure_reasoning");
+  expect(inspectorProfile("one_shot", ["pure_reasoning"])).toBe("pure_reasoning");
+  expect(inspectorProfile("pure_reasoning", ["pure_reasoning"])).toBe("pure_reasoning");
 
-  const failed = capabilityTasks(mixedSupport, "agentic", profilesForEntry("omp"), "failed");
+  const failed = capabilityTasks(mixedSupport, "agentic", "failed");
   expect(failed.length).toBe(5);
   expect(failed.every((row) => row.category === "failed" && row.status === "blocked")).toBe(true);
-  const notInstalled = capabilityTasks(mixedSupport, "agentic", profilesForEntry("kimi"), "not-installed");
+  const notInstalled = capabilityTasks(mixedSupport, "agentic", "not-installed");
   expect(notInstalled.every((row) => row.category === "not-installed")).toBe(true);
 
   expect(
     capabilitySummary(
       OMP_SUPPORT,
       "pure_reasoning",
-      profilesForEntry("omp"),
       null,
       READY_PURE_SUPPORT,
+      UNOBSERVED_ONE_SHOT_SUPPORT,
     ),
   ).toEqual({ ready: true, supported: 3, total: 3 });
-  expect(capabilitySummary(READY_SUPPORT, "agentic", profilesForEntry("codex"))).toEqual({
+  expect(capabilitySummary(READY_SUPPORT, "agentic")).toEqual({
     ready: true,
     supported: 3,
     total: 5,
   });
-  expect(capabilitySummary(READY_SUPPORT, "one_shot", profilesForEntry("codex"))).toEqual({
+  expect(
+    capabilitySummary(
+      READY_SUPPORT,
+      "one_shot",
+      null,
+      UNOBSERVED_PURE_SUPPORT,
+      READY_ONE_SHOT_SUPPORT,
+    ),
+  ).toEqual({
     ready: true,
     supported: 3,
     total: 3,
   });
   expect(
     capabilitySummary(
+      READY_SUPPORT,
+      "one_shot",
+      null,
+      UNOBSERVED_PURE_SUPPORT,
+      PARTIAL_ONE_SHOT_SUPPORT,
+    ),
+  ).toEqual({
+    ready: true,
+    supported: 1,
+    total: 3,
+  });
+  expect(
+    capabilitySummary(
       OMP_SUPPORT,
       "pure_reasoning",
-      profilesForEntry("omp"),
       "failed",
       READY_PURE_SUPPORT,
+      UNOBSERVED_ONE_SHOT_SUPPORT,
     ),
   ).toEqual({ ready: false, supported: 0, total: 3 });
   expect(
     capabilitySummary(
       OMP_SUPPORT,
       "pure_reasoning",
-      profilesForEntry("omp"),
       "not-installed",
       READY_PURE_SUPPORT,
+      UNOBSERVED_ONE_SHOT_SUPPORT,
     ),
   ).toEqual({ ready: false, supported: 0, total: 3 });
   expect(
     capabilitySummary(
       OMP_SUPPORT,
       "pure_reasoning",
-      profilesForEntry("omp"),
       "not-implemented",
       READY_PURE_SUPPORT,
+      UNOBSERVED_ONE_SHOT_SUPPORT,
     ),
   ).toEqual({ ready: false, supported: 0, total: 3 });
   expect(
     capabilitySummary(
       { ...READY_SUPPORT, streaming: "unobserved" },
       "agentic",
-      profilesForEntry("codex"),
       null,
       READY_PURE_SUPPORT,
+      UNOBSERVED_ONE_SHOT_SUPPORT,
     ),
   ).toEqual({ ready: false, supported: 2, total: 5 });
 
@@ -2762,9 +2912,9 @@ test("untrusted and probe_failed inspection states stay handle-less and disable 
     probeFailed: ["hermes"],
     untrusted: ["grok"],
     adaptations: [
-      { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      makeAdaptation("kimi", { status: "unadapted", reason: "not_installed" }),
+      makeAdaptation("hermes", { status: "probe_failed", reason: "discovery_probe_failed" }),
+      makeAdaptation("grok", { status: "probe_failed", reason: "untrusted_file" }),
     ],
     spellings: [
       { spelling: "kimi", entry: "kimi" },
@@ -2807,7 +2957,7 @@ test("stale discover completions cannot overwrite newer discovery or selection",
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "initial-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
+    adaptations: [makeAdaptation("initial-runtime")],
     spellings: [{ spelling: "initial-runtime", entry: "initial-runtime" }],
   };
   const older: DiscoveryView = {
@@ -2815,7 +2965,7 @@ test("stale discover completions cannot overwrite newer discovery or selection",
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "older-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
+    adaptations: [makeAdaptation("older-runtime")],
     spellings: [{ spelling: "older-runtime", entry: "older-runtime" }],
   };
   const newer: DiscoveryView = {
@@ -2823,7 +2973,7 @@ test("stale discover completions cannot overwrite newer discovery or selection",
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "newer-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
+    adaptations: [makeAdaptation("newer-runtime")],
     spellings: [{ spelling: "newer-runtime", entry: "newer-runtime" }],
   };
   let calls = 0;
@@ -2864,7 +3014,7 @@ test("discovery completion does not replace selection while a session is opening
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "other-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
+    adaptations: [makeAdaptation("other-runtime")],
     spellings: [{ spelling: "other-runtime", entry: "other-runtime" }],
   };
   let calls = 0;
@@ -2942,8 +3092,8 @@ test("stale loadCatalog completions cannot clobber an open session or a newer se
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "alpha-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "beta-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      makeAdaptation("alpha-runtime", { catalogAvailable: true, catalogSource: "fixture" }),
+      makeAdaptation("beta-runtime", { catalogAvailable: true, catalogSource: "fixture" }),
     ],
     spellings: [
       { spelling: "alpha-runtime", entry: "alpha-runtime" },
@@ -3055,10 +3205,7 @@ test("selection and mode changes are ignored during open and close transitions",
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [
-      { entry: "runtime-a", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "runtime-b", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-    ],
+    adaptations: [makeAdaptation("runtime-a"), makeAdaptation("runtime-b")],
     spellings: [
       { spelling: "runtime-a", entry: "runtime-a" },
       { spelling: "runtime-b", entry: "runtime-b" },
@@ -3111,8 +3258,8 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
-      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      makeAdaptation("fixture-scripted"),
+      makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
     ],
     spellings: [
       { spelling: "fixture-scripted", entry: "fixture-scripted" },
@@ -3143,9 +3290,12 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
   store.probe.set({
     runtime: FIXTURE_RUNTIME,
     driver: "acp",
+    profile: "agentic",
     negotiated: READY_CAPABILITIES,
     support: READY_SUPPORT,
-    ...ADAPTATION_EXTRA,
+    supportedProfiles: profilesForEntry(FIXTURE_RUNTIME.entry),
+    pureReasoningSupport: READY_PURE_SUPPORT,
+    oneShotSupport: UNOBSERVED_ONE_SHOT_SUPPORT,
     handshakeMs: 1,
   });
   store.selectInspection("grok");
@@ -3170,8 +3320,8 @@ test("loopback mode resets one_shot profiles and never autofills destinations fo
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
-      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      makeAdaptation("omp"),
+      makeAdaptation("grok", { status: "unadapted", reason: "not_installed" }),
     ],
     spellings: [
       { spelling: "omp", entry: "omp" },
@@ -3213,7 +3363,7 @@ test("customize destination validation rejects invalid URLs before opening or se
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") }],
+    adaptations: [makeAdaptation("omp")],
     spellings: [{ spelling: "omp", entry: "omp" }],
   };
   const catalog: ModelCatalogView = {
@@ -3383,4 +3533,155 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
   } finally {
     if (app.shows("id:language-en")) await app.press("id:language-en");
   }
+});
+
+test("codex one_shot Inspector and ProbeResult consume real OneShotSupportView levels", async () => {
+  const app = await launchHarness("codex-oneshot-partial");
+  await app.waitFor("id:runtime-codex", { timeout: 30_000 });
+  await app.waitFor("id:cap-reason-streaming", { timeout: 15_000 });
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 3 of 5 capabilities",
+  );
+
+  // Switch Inspector filter to one_shot: outputSchema/deadline reflect DTO (not hardcoded supported).
+  await app.press("id:profile-filter-one_shot");
+  await app.waitFor("id:cap-reason-outputSchema", { timeout: 15_000 });
+  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
+  expect(app.accessibility("id:cap-reason-outputSchema")?.name).toBe(
+    "Not implemented yet (planned)",
+  );
+  expect(app.accessibility("id:cap-reason-deadline")?.name).toBe(
+    "Not confirmed on this machine — click Probe",
+  );
+  expect(app.viewStyle("id:cap-reason-outputSchema")?.backgroundColor).toBe("#f1f3f5ff");
+  expect(app.viewStyle("id:cap-reason-deadline")?.backgroundColor).toBe("#fff1d9ff");
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 1 of 3 capabilities",
+  );
+
+  // Probe captures one_shot profile & oneShotSupport; stays pinned after profileFilter changes.
+  await app.press("id:probe-button");
+  await app.waitFor("id:probe-result", { timeout: 15_000 });
+  expect(app.accessibility("id:probe-profile")?.name).toBe("profile: one_shot");
+  expect(app.accessibility("id:probe-cap-reason-streaming")?.name).toBe("✓");
+  expect(app.accessibility("id:probe-cap-reason-outputSchema")?.name).toBe(
+    "Not implemented yet (planned)",
+  );
+  expect(app.accessibility("id:probe-cap-reason-deadline")?.name).toBe(
+    "Not confirmed on this machine — click Probe",
+  );
+
+  await app.press("id:profile-filter-agentic");
+  await app.waitFor("id:cap-reason-permissionPolicy", { timeout: 15_000 });
+  expect(app.accessibility("id:probe-profile")?.name).toBe("profile: one_shot");
+  expect(app.accessibility("id:probe-cap-reason-outputSchema")?.name).toBe(
+    "Not implemented yet (planned)",
+  );
+  expect(app.accessibility("id:probe-cap-reason-deadline")?.name).toBe(
+    "Not confirmed on this machine — click Probe",
+  );
+});
+
+test("partial-driver multi-binding host groups under ready profile and shows neutral unadapted binding without refusal card", async () => {
+  const app = await launchHarness("partial-binding");
+  await app.waitFor("id:runtime-partial-host", { timeout: 30_000 });
+  await app.waitFor("id:cap-reason-zeroToolSeal", { timeout: 15_000 });
+
+  // Sidebar groups strictly under supportedProfiles (["pure_reasoning"]).
+  expect(app.shows("id:profile-group-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-group-agentic")).toBe(false);
+  expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
+  expect(app.accessibility("id:selected-adaptation")?.name).toBe("Ready");
+  expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
+    "binding: pure_reasoning · profile: pure_reasoning · driver: omp_rpc",
+  );
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 3 of 3 capabilities",
+  );
+  expect(app.accessibility("id:catalog-status")?.name).toBe("Ready");
+  expect(app.texts()).toContain("Host read-only catalog · source: fixture");
+
+  // Switch Inspector filter to agentic: host stays selected via binding row, neutral unadapted, no red error card.
+  await app.press("id:profile-filter-agentic");
+  await app.waitFor("id:cap-reason-permissionPolicy", { timeout: 15_000 });
+  expect(app.shows("id:capability-refusal")).toBe(false);
+  expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
+  expect(app.accessibility("id:selected-adaptation")?.name).toBe("Unadapted");
+  expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
+    "binding: agentic · profile: agentic · driver: none",
+  );
+  expect(app.texts()).toContain("No headless driver is registered for this runtime in this build.");
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Not ready to chat · 0 of 5 capabilities",
+  );
+  expect(app.enabled("id:probe-button")).toBe(false);
+  for (const key of ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Not implemented yet (planned)");
+    expect(app.viewStyle(`id:cap-reason-${key}`)?.backgroundColor).toBe("#f1f3f5ff");
+  }
+  expect(app.shows("id:inspector-task-cause")).toBe(false);
+  expect(app.accessibility("id:catalog-status")?.name).toBe("Ready");
+});
+
+test("catalogAvailable false skips listModels spawn and allowAll follows Console profile independently of profileFilter", async () => {
+  let listModelsCalls = 0;
+  const partialRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000099",
+    entry: "omp",
+  };
+  const adaptation = makeAdaptation("omp", {
+    catalogAvailable: false,
+    catalogSource: null,
+  });
+  const discovery: DiscoveryView = {
+    runtimes: [partialRuntime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [adaptation],
+    spellings: [{ spelling: "omp", entry: "omp" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      capabilitiesFor: (_runtime, profile) => ({
+        ...READY_CAPABILITIES,
+        permissionPolicy: profile === "agentic",
+      }),
+      listModels: async () => {
+        listModelsCalls += 1;
+        return EMPTY_CATALOG;
+      },
+    }),
+  );
+  await store.discover();
+  await settle();
+  expect(listModelsCalls).toBe(0);
+  expect(store.catalog()).toBe(null);
+  expect(store.catalogRefusal()?.code).toBe("UNSUPPORTED");
+  expect(store.catalogLoading()).toBe(false);
+
+  // Console profile is agentic (permissionPolicy: true), Inspector filter is pure_reasoning (permissionPolicy: false).
+  expect(store.profile()).toBe("agentic");
+  expect(store.consoleCapabilities()?.permissionPolicy).toBe(true);
+  store.setProfileFilter("pure_reasoning");
+  expect(store.capabilities()?.permissionPolicy).toBe(false);
+  expect(store.consoleCapabilities()?.permissionPolicy).toBe(true);
+  store.policyChoice.set("allowAll");
+  expect(store.policyChoice()).toBe("allowAll");
+
+  // Changing Console profile to pure_reasoning clears allowAll independently of profileFilter.
+  store.setProfileFilter("agentic");
+  expect(store.capabilities()?.permissionPolicy).toBe(true);
+  store.setProfile("pure_reasoning");
+  expect(store.consoleCapabilities()?.permissionPolicy).toBe(false);
+  expect(store.policyChoice()).toBe("none");
+
+  expect(bindingForProfile(adaptation, "pure_reasoning")?.driver).toBe("omp_rpc");
+  expect(bindingForProfile(adaptation, "agentic")?.driver).toBe("acp");
+  expect(resolveInspectorProfile("one_shot", ["agentic", "pure_reasoning"], adaptation)).toBe(
+    "agentic",
+  );
+  store.dispose();
 });
