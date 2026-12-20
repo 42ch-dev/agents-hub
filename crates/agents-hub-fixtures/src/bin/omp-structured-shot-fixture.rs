@@ -1,5 +1,3 @@
-#![cfg(unix)]
-
 //! Deterministic fixture for the isolated omp StructuredShot headless driver.
 //!
 //! Every observation is written below the caller-owned fixture cwd. The fixture
@@ -9,10 +7,14 @@ use std::env;
 use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command, Stdio};
+use std::process;
 use std::thread;
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::process::{Child, Command, Stdio};
 
 use serde_json::{Map, Value, json};
 
@@ -20,6 +22,10 @@ const RAW_ENV_CANARY: &str = "raw-env-canary";
 const RAW_STDERR_CANARY: &str = "raw-stderr-canary";
 const RAW_TEXT_CANARY: &str = "raw-host-text-canary";
 
+#[cfg(not(unix))]
+fn main() {}
+
+#[cfg(unix)]
 fn main() {
     let code = run().unwrap_or_else(|error| {
         eprintln!("omp structured shot fixture failed: {error}");
@@ -71,18 +77,28 @@ fn run() -> Result<i32, Box<dyn Error>> {
         }),
     )?;
 
-    let child = if scenario == "hang" {
+    #[cfg(unix)]
+    let _child = if scenario == "hang" {
         Some(spawn_descendant()?)
     } else {
         None
     };
+    #[cfg(not(unix))]
+    let _child: Option<()> = None;
     let mut pids = vec![process::id()];
-    if let Some(child) = child.as_ref() {
+    #[cfg(unix)]
+    if let Some(child) = _child.as_ref() {
         pids.push(child.id());
     }
     fs::write(
         cwd.join("fixture-pids"),
-        format!("{}\n", pids.iter().map(u32::to_string).collect::<Vec<_>>().join("\n")),
+        format!(
+            "{}\n",
+            pids.iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
     )?;
 
     let mut prompt = Vec::new();
@@ -162,7 +178,10 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     "result": {"details": yielded()},
                 }),
             )?;
-            emit(&mut transcript, &json!({"type": "agent_end", "messages": []}))?;
+            emit(
+                &mut transcript,
+                &json!({"type": "agent_end", "messages": []}),
+            )?;
             finish(&cwd, 0)
         }
         "missing-yield" => {
@@ -176,25 +195,37 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     "result": {"details": {"ignored": "error-yield"}},
                 }),
             )?;
-            emit(&mut transcript, &json!({"type": "agent_end", "messages": []}))?;
+            emit(
+                &mut transcript,
+                &json!({"type": "agent_end", "messages": []}),
+            )?;
             finish(&cwd, 4)
         }
         "invalid-schema" => {
             emit_raw(&mut transcript, &cwd, &args, &home)?;
             emit_error(&mut transcript, &cwd, &args, &home, &schema_path)?;
-            eprintln!("invalid schema {} {RAW_STDERR_CANARY}", schema_path.display());
+            eprintln!(
+                "invalid schema {} {RAW_STDERR_CANARY}",
+                schema_path.display()
+            );
             finish(&cwd, 2)
         }
         "request-error" => {
             emit_raw(&mut transcript, &cwd, &args, &home)?;
             emit_error(&mut transcript, &cwd, &args, &home, &schema_path)?;
-            eprintln!("request failed {} {RAW_STDERR_CANARY}", schema_path.display());
+            eprintln!(
+                "request failed {} {RAW_STDERR_CANARY}",
+                schema_path.display()
+            );
             finish(&cwd, 1)
         }
         "cost-cap" => {
             emit_raw(&mut transcript, &cwd, &args, &home)?;
             emit_error(&mut transcript, &cwd, &args, &home, &schema_path)?;
-            eprintln!("cost cap reached {} {RAW_STDERR_CANARY}", schema_path.display());
+            eprintln!(
+                "cost cap reached {} {RAW_STDERR_CANARY}",
+                schema_path.display()
+            );
             finish(&cwd, 3)
         }
         "hang" => {
@@ -225,6 +256,7 @@ fn schema_path(args: &[String]) -> Result<PathBuf, io::Error> {
     Ok(PathBuf::from(value))
 }
 
+#[cfg(unix)]
 fn spawn_descendant() -> io::Result<Child> {
     Command::new("/bin/sleep")
         .arg("30")
@@ -302,8 +334,14 @@ fn write_json(path: &Path, value: &Value) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn mode(metadata: &fs::Metadata) -> u32 {
     metadata.permissions().mode() & 0o777
+}
+
+#[cfg(not(unix))]
+fn mode(_metadata: &fs::Metadata) -> u32 {
+    0
 }
 
 fn invalid_data(message: impl Into<String>) -> io::Error {

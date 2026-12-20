@@ -15,8 +15,7 @@ use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
     FrameSink, OmpStructuredShotDriver, PureReasoning, PureReasoningSupport, Refusal, Refused,
     RuntimeHandle, Session, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
-    StructuredShotTask,
-    Transport, TurnFrame, TurnRequest, VerifiedRuntime, same_transport,
+    StructuredShotTask, Transport, TurnFrame, TurnRequest, VerifiedRuntime, same_transport,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -57,8 +56,11 @@ impl Fixture {
         let bin = root.path().join("bin");
         fs::create_dir_all(&bin).expect("fixture bin");
         let executable = bin.join("omp");
-        fs::copy(env!("CARGO_BIN_EXE_omp-structured-shot-fixture"), &executable)
-            .expect("copy fixture executable");
+        fs::copy(
+            env!("CARGO_BIN_EXE_omp-structured-shot-fixture"),
+            &executable,
+        )
+        .expect("copy fixture executable");
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
             .expect("fixture executable mode");
 
@@ -92,18 +94,15 @@ impl Fixture {
             *counter += 1;
             *counter
         };
-        let dir = self
-            ._root
-            .path()
-            .join(format!("caller-{index}-{scenario}"));
+        let dir = self._root.path().join(format!("caller-{index}-{scenario}"));
         fs::create_dir_all(&dir).expect("fixture caller");
         fs::write(dir.join("fixture-scenario"), scenario).expect("fixture scenario");
         fs::canonicalize(dir).expect("canonical fixture caller")
     }
 
     async fn open(&self, caller: &Path, timeout: Option<Duration>) -> Box<dyn Session> {
-        let mut options = SessionOptions::new(caller.to_path_buf())
-            .with_profile(SessionProfile::StructuredShot);
+        let mut options =
+            SessionOptions::new(caller.to_path_buf()).with_profile(SessionProfile::StructuredShot);
         options.timeout = timeout;
         self.hub
             .open_session(&self.runtime, options)
@@ -289,26 +288,67 @@ fn assert_private_cleanup(observation: &SchemaObservation) {
     );
 }
 
-fn assert_no_host_leaks(text: &str, caller: &Path, observation: &SchemaObservation, pids: &[u32]) {
-    let forbidden = [
+fn host_detail_tokens(
+    caller: &Path,
+    observation: Option<&SchemaObservation>,
+    pids: &[u32],
+) -> Vec<String> {
+    let mut forbidden = vec![
         caller.as_os_str().to_string_lossy().into_owned(),
-        observation.schema_path.to_string_lossy().into_owned(),
-        observation.home.to_string_lossy().into_owned(),
         RAW_ENV_CANARY.to_owned(),
         RAW_STDERR_CANARY.to_owned(),
         RAW_TEXT_CANARY.to_owned(),
         "fixture-session".to_owned(),
-        "stdin-prompt-canary".to_owned(),
+        PROMPT.to_owned(),
     ];
-    for value in forbidden {
-        assert!(!text.contains(&value), "host detail leaked: {value:?}");
+    if let Some(observation) = observation {
+        forbidden.push(observation.schema_path.to_string_lossy().into_owned());
+        forbidden.push(observation.home.to_string_lossy().into_owned());
     }
-    for pid in pids {
+    if caller.join("fixture-args.json").exists() {
+        forbidden.extend(read_args(caller));
+    }
+    forbidden.extend(pids.iter().map(|pid| pid.to_string()));
+    forbidden.retain(|value| !value.is_empty());
+    forbidden
+}
+
+fn assert_text_redacted(text: &str, forbidden: &[String]) {
+    for value in forbidden {
         assert!(
-            !text.contains(&pid.to_string()),
-            "fixture pid leaked: {pid}"
+            !text.contains(value.as_str()),
+            "host detail leaked: {value:?}"
         );
     }
+}
+
+fn assert_error_chain_redacted(error: &Refused, forbidden: &[String]) {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    for _ in 0..16 {
+        let Some(error) = current else {
+            return;
+        };
+        for text in [format!("{error}"), format!("{error:?}")] {
+            assert_text_redacted(&text, forbidden);
+        }
+        current = error.source();
+    }
+    panic!("error chain exceeded depth bound");
+}
+
+fn assert_no_host_leaks(text: &str, caller: &Path, observation: &SchemaObservation, pids: &[u32]) {
+    let forbidden = host_detail_tokens(caller, Some(observation), pids);
+    assert_text_redacted(text, &forbidden);
+}
+
+fn assert_refused_redacted(
+    error: &Refused,
+    caller: &Path,
+    observation: Option<&SchemaObservation>,
+    pids: &[u32],
+) {
+    let forbidden = host_detail_tokens(caller, observation, pids);
+    assert_error_chain_redacted(error, &forbidden);
 }
 
 fn group_members(pgid: u32) -> Vec<u32> {
@@ -370,6 +410,62 @@ fn assert_clean_proof(proof: &ReclaimProof) {
     }
 }
 
+struct HangTeardown {
+    session: Arc<dyn Session>,
+    caller: PathBuf,
+    armed: bool,
+}
+
+impl HangTeardown {
+    fn new(session: Arc<dyn Session>, caller: PathBuf) -> Self {
+        Self {
+            session,
+            caller,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for HangTeardown {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(contents) = fs::read_to_string(self.caller.join("fixture-pids")) {
+            if let Some(pgid) = contents
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<u32>().ok())
+            {
+                if pgid > 1 && pgid != std::process::id() {
+                    let _ = Command::new("/bin/kill")
+                        .arg("-KILL")
+                        .arg(format!("-{pgid}"))
+                        .status();
+                }
+            }
+        }
+
+        // Drop cannot await on the test runtime, so close on a separately bounded runtime.
+        let session = Arc::clone(&self.session);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _ = std::thread::spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                let _ = runtime.block_on(tokio::time::timeout(WAIT_BUDGET, session.close()));
+            }
+            let _ = sender.send(());
+        });
+        let _ = receiver.recv_timeout(WAIT_BUDGET + Duration::from_secs(1));
+    }
+}
+
 #[tokio::test]
 async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() {
     let manifest = Discovery::builtin_manifest().expect("built-in manifest");
@@ -410,10 +506,7 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
 
     let headless = Transport::Headless {
         protocol: "omp-headless".to_owned(),
-        args: HEADLESS_ARGS
-            .iter()
-            .map(|arg| (*arg).to_owned())
-            .collect(),
+        args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
     };
     assert_eq!(entry.bindings[2].transport, headless);
     let expected_args = HEADLESS_ARGS
@@ -432,6 +525,13 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
         &headless,
         &Transport::Rpc {
             protocol: "omp-headless".to_owned(),
+            args: Vec::new(),
+        }
+    ));
+    assert!(!same_transport(
+        &headless,
+        &Transport::Headless {
+            protocol: "other-headless".to_owned(),
             args: Vec::new(),
         }
     ));
@@ -489,7 +589,10 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
         DriverId::OmpRpc
     );
     assert_eq!(
-        fixture.hub.supported_profiles(&fixture.runtime).expect("profiles"),
+        fixture
+            .hub
+            .supported_profiles(&fixture.runtime)
+            .expect("profiles"),
         vec![
             SessionProfile::Agentic,
             SessionProfile::PureReasoning,
@@ -532,6 +635,7 @@ async fn success_emits_only_the_last_yield_and_cleans_private_files() {
     let observation = assert_schema_observation(&caller, PROMPT, &schema);
     let pids = read_pids(&caller);
     assert_no_host_leaks(delta, &caller, &observation, &pids);
+    assert_no_host_leaks(&format!("{outcome:?}"), &caller, &observation, &pids);
     let transcript = read_transcript(&caller);
     assert_eq!(transcript[0]["type"].as_str(), Some("session"));
     assert_eq!(transcript[0]["cwd"].as_str(), caller.to_str());
@@ -553,7 +657,10 @@ async fn success_emits_only_the_last_yield_and_cleans_private_files() {
         })
         .expect("final yield frame");
     assert_eq!(last_yield["result"]["details"], yielded());
-    assert_eq!(transcript.last().and_then(|frame| frame["type"].as_str()), Some("agent_end"));
+    assert_eq!(
+        transcript.last().and_then(|frame| frame["type"].as_str()),
+        Some("agent_end")
+    );
 
     assert_clean_proof(&proof);
     assert_private_cleanup(&observation);
@@ -590,7 +697,7 @@ async fn exit_codes_map_to_refusals_without_host_detail_leaks() {
 
         let observation = assert_schema_observation(&caller, PROMPT, &schema);
         let pids = read_pids(&caller);
-        assert_no_host_leaks(&format!("{error:?}"), &caller, &observation, &pids);
+        assert_refused_redacted(&error, &caller, Some(&observation), &pids);
         assert_clean_proof(&proof);
         assert_private_cleanup(&observation);
     }
@@ -614,7 +721,10 @@ async fn structured_shot_driver_refuses_other_profiles_without_spawning() {
                 let _ = session.close().await;
                 panic!("{profile} open unexpectedly succeeded");
             }
-            Err(error) => assert_eq!(error.code, Refusal::Unsupported, "{profile}"),
+            Err(error) => {
+                assert_eq!(error.code, Refusal::Unsupported, "{profile}");
+                assert_refused_redacted(&error, &caller, None, &[]);
+            }
         }
         assert!(!caller.join("fixture-args.json").exists(), "{profile}");
         assert!(!caller.join("fixture-pids").exists(), "{profile}");
@@ -646,10 +756,9 @@ async fn structured_shot_driver_refuses_other_profiles_without_spawning() {
     }
     let proof = session.close().await.expect("close unspawned session");
     for result in results {
-        assert_eq!(
-            result.expect_err("non-StructuredShot turn").code,
-            Refusal::Unsupported
-        );
+        let error = result.expect_err("non-StructuredShot turn");
+        assert_eq!(error.code, Refusal::Unsupported);
+        assert_refused_redacted(&error, &caller, None, &[]);
     }
     assert!(recorder.frames().is_empty());
     assert!(!caller.join("fixture-args.json").exists());
@@ -663,12 +772,16 @@ async fn cancel_reclaims_the_hung_fixture_process_tree() {
     let fixture = Fixture::new();
     let caller = fixture.caller("hang");
     let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, None).await);
+    let mut teardown = HangTeardown::new(Arc::clone(&session), caller.clone());
     let recorder = Arc::new(Recorder::default());
     let turn_session = Arc::clone(&session);
     let turn_recorder = Arc::clone(&recorder);
     let turn = tokio::spawn(async move {
         turn_session
-            .turn(request(PROMPT, output_schema(), None), turn_recorder.as_ref())
+            .turn(
+                request(PROMPT, output_schema(), None),
+                turn_recorder.as_ref(),
+            )
             .await
     });
 
@@ -678,8 +791,14 @@ async fn cancel_reclaims_the_hung_fixture_process_tree() {
     assert_ne!(pids[0], pids[1], "leader and descendant must differ");
     wait_for_group_member(pids[0], pids[1]).await;
 
-    let cancel_result = session.cancel().await;
-    let proof = session.close().await.expect("close cancelled session");
+    let cancel_result = tokio::time::timeout(WAIT_BUDGET, session.cancel())
+        .await
+        .expect("cancel settle budget");
+    let proof = tokio::time::timeout(WAIT_BUDGET, session.close())
+        .await
+        .expect("close cancelled session settle budget")
+        .expect("close cancelled session");
+    teardown.disarm();
     let outcome = tokio::time::timeout(WAIT_BUDGET, turn)
         .await
         .expect("cancelled turn settle budget")
@@ -701,6 +820,7 @@ async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
     let fixture = Fixture::new();
     let caller = fixture.caller("hang");
     let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, None).await);
+    let mut teardown = HangTeardown::new(Arc::clone(&session), caller.clone());
     let recorder = Arc::new(Recorder::default());
     let turn_session = Arc::clone(&session);
     let turn_recorder = Arc::clone(&recorder);
@@ -723,13 +843,17 @@ async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
         .await
         .expect("timed turn settle budget")
         .expect("timed turn join");
-    let proof = session.close().await.expect("close timed session");
+    let proof = tokio::time::timeout(WAIT_BUDGET, session.close())
+        .await
+        .expect("close timed session settle budget")
+        .expect("close timed session");
+    teardown.disarm();
     let error = result.expect_err("hung fixture must time out");
     assert_eq!(error.code, Refusal::Timeout);
     assert!(recorder.frames().is_empty());
 
     let observation = assert_schema_observation(&caller, PROMPT, &output_schema());
-    assert_no_host_leaks(&format!("{error:?}"), &caller, &observation, &pids);
+    assert_refused_redacted(&error, &caller, Some(&observation), &pids);
     assert_clean_proof(&proof);
     assert!(group_members(proof.pgid.unwrap_or(pids[0])).is_empty());
     assert_private_cleanup(&observation);
