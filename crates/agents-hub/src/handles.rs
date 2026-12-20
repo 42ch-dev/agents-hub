@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use super::acp_agent::ClientInfo;
-use super::contracts::Transport;
+use super::contracts::{CatalogSource, SessionProfile, Transport};
+use super::manifest::{CatalogBinding, ProfileBinding, validate_routes};
 use super::refusal::{Refusal, Refused};
 
 macro_rules! opaque_handle {
@@ -99,6 +100,28 @@ impl FileId {
     }
 }
 
+/// One verified execution-profile binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBinding {
+    /// Binding identifier.
+    pub id: String,
+    /// Execution profiles owned by this binding.
+    pub profiles: Vec<SessionProfile>,
+    /// Verified transport recipe for these profiles.
+    pub transport: Transport,
+}
+
+/// One verified host-level read-only catalog binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCatalogBinding {
+    /// Binding identifier whose transport launches the catalog recipe.
+    pub binding: String,
+    /// Closed catalog recipe vocabulary.
+    pub source: CatalogSource,
+    /// Transport copied from the matching host binding.
+    pub transport: Transport,
+}
+
 /// A verified executable with metadata readable by the Rust driver boundary.
 ///
 /// The canonical path is never exposed over the NSHM/JS boundary, where only
@@ -110,18 +133,18 @@ pub struct VerifiedRuntime {
     pub handle: RuntimeHandle,
     /// The manifest entry identifier.
     pub entry_id: String,
-    /// The transport used to communicate with the executable.
-    pub transport: Transport,
     /// The verified canonical path, readable only within the Rust driver boundary.
     pub canonical: PathBuf,
-    /// Arguments belonging to the verified runtime recipe.
-    pub args: Vec<String>,
     /// The executable identity observed during verification.
     pub file_id: FileId,
     /// Optional ACP client identity applied at the initialize handshake.
     pub client_info: Option<ClientInfo>,
     /// Host environment variable names forwarded to the child process.
     pub env_keys: Vec<String>,
+    /// Verified execution-profile bindings in manifest order.
+    pub bindings: Vec<VerifiedBinding>,
+    /// Verified host-level read-only catalog binding, when declared.
+    pub catalog: Option<VerifiedCatalogBinding>,
 }
 
 /// Applies the executable trust rules and bounded shebang chain validation.
@@ -227,27 +250,69 @@ impl VerifiedRuntime {
     ///
     /// # Errors
     ///
-    /// Returns `UNTRUSTED_FILE` when the path cannot be canonicalized or is not a
-    /// trusted regular executable.
+    /// Returns `INVALID_INPUT` for malformed or missing route bindings and
+    /// `UNTRUSTED_FILE` when the path cannot be canonicalized or is not a trusted
+    /// regular executable.
     pub fn verify(
         entry_id: String,
-        transport: Transport,
+        bindings: Vec<ProfileBinding>,
+        catalog: Option<CatalogBinding>,
         path: &Path,
-        args: Vec<String>,
     ) -> Result<Self, Refused> {
+        validate_routes(&entry_id, &bindings, catalog.as_ref()).map_err(|error| Refused {
+            code: Refusal::InvalidInput,
+            message: error.to_string(),
+            source: None,
+        })?;
+        let bindings: Vec<VerifiedBinding> = bindings
+            .into_iter()
+            .map(|binding| VerifiedBinding {
+                id: binding.id,
+                profiles: binding.profiles,
+                transport: binding.transport,
+            })
+            .collect();
+        let catalog = catalog
+            .map(|catalog| {
+                let transport = bindings
+                    .iter()
+                    .find(|binding| binding.id == catalog.binding)
+                    .map(|binding| binding.transport.clone())
+                    .ok_or_else(|| Refused::from(Refusal::InvalidInput))?;
+                Ok::<_, Refused>(VerifiedCatalogBinding {
+                    binding: catalog.binding,
+                    source: catalog.source,
+                    transport,
+                })
+            })
+            .transpose()?;
         let uid = rustix::process::geteuid().as_raw();
         let (canonical, file_id) =
             trusted_file_chain(path, uid).map_err(|_| Refused::from(Refusal::UntrustedFile))?;
         Ok(Self {
             handle: RuntimeHandle::mint(),
             entry_id,
-            transport,
             canonical,
-            args,
             file_id,
             client_info: None,
             env_keys: Vec::new(),
+            bindings,
+            catalog,
         })
+    }
+
+    /// Returns the first verified binding owning `profile`.
+    #[must_use]
+    pub fn binding_for_profile(&self, profile: SessionProfile) -> Option<&VerifiedBinding> {
+        self.bindings
+            .iter()
+            .find(|binding| binding.profiles.contains(&profile))
+    }
+
+    /// Returns the verified host-level catalog binding, when declared.
+    #[must_use]
+    pub fn catalog_binding(&self) -> Option<&VerifiedCatalogBinding> {
+        self.catalog.as_ref()
     }
 
     /// Attaches launch-only settings before the runtime is issued.
@@ -265,7 +330,8 @@ impl fmt::Debug for VerifiedRuntime {
             .debug_struct("VerifiedRuntime")
             .field("handle", &self.handle)
             .field("entry_id", &self.entry_id)
-            .field("transport", &self.transport)
+            .field("bindings", &self.bindings)
+            .field("catalog", &self.catalog)
             .field("file_id", &self.file_id)
             .finish_non_exhaustive()
     }
@@ -357,6 +423,17 @@ impl RuntimeRegistry {
 mod tests {
     use super::{RuntimeHandle, SessionHandle, TurnHandle};
 
+    fn fixture_bindings() -> Vec<super::ProfileBinding> {
+        vec![super::ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![super::SessionProfile::Agentic],
+            transport: super::Transport::Rpc {
+                protocol: "fixture".into(),
+                args: vec![],
+            },
+        }]
+    }
+
     #[test]
     fn registry_resolves_revalidates_and_invalidates_issued_handles() {
         use std::fs;
@@ -375,16 +452,8 @@ mod tests {
         let canonical = fs::canonicalize(&executable).expect("canonicalize fixture");
         let registry = RuntimeRegistry::new();
         let handle = registry.issue(
-            VerifiedRuntime::verify(
-                "fixture".into(),
-                super::Transport::Rpc {
-                    protocol: "fixture".into(),
-                    args: vec![],
-                },
-                &executable,
-                vec![],
-            )
-            .expect("verify fixture"),
+            VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &executable)
+                .expect("verify fixture"),
         );
         assert_eq!(
             registry
@@ -433,7 +502,7 @@ mod tests {
         #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
 
-        use super::{Refusal, Transport, VerifiedRuntime};
+        use super::{Refusal, VerifiedRuntime};
 
         let directory = tempfile::tempdir().expect("create fixture directory");
         let plain = directory.path().join("plain");
@@ -441,45 +510,26 @@ mod tests {
         #[cfg(unix)]
         {
             assert_eq!(
-                VerifiedRuntime::verify(
-                    "fixture".into(),
-                    Transport::Rpc {
-                        protocol: "fixture".into(),
-                        args: vec![],
-                    },
-                    &plain,
-                    vec![],
-                )
-                .expect_err("non-executable file")
-                .code,
+                VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &plain)
+                    .expect_err("non-executable file")
+                    .code,
                 Refusal::UntrustedFile
             );
             fs::set_permissions(&plain, fs::Permissions::from_mode(0o775))
                 .expect("mark fixture writable");
             assert_eq!(
-                VerifiedRuntime::verify(
-                    "fixture".into(),
-                    Transport::Rpc {
-                        protocol: "fixture".into(),
-                        args: vec![],
-                    },
-                    &plain,
-                    vec![],
-                )
-                .expect_err("group-writable file")
-                .code,
+                VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &plain)
+                    .expect_err("group-writable file")
+                    .code,
                 Refusal::UntrustedFile
             );
         }
         assert_eq!(
             VerifiedRuntime::verify(
                 "fixture".into(),
-                Transport::Rpc {
-                    protocol: "fixture".into(),
-                    args: vec![],
-                },
+                fixture_bindings(),
+                None,
                 &directory.path().join("absent"),
-                vec![],
             )
             .expect_err("missing file")
             .code,
@@ -493,7 +543,7 @@ mod tests {
         use std::fs;
         use std::os::unix::fs::PermissionsExt as _;
 
-        use super::{Refusal, RuntimeRegistry, Transport, VerifiedRuntime};
+        use super::{Refusal, RuntimeRegistry, VerifiedRuntime};
 
         let directory = tempfile::tempdir().expect("create fixture directory");
         let executable = directory.path().join("fixture");
@@ -502,16 +552,8 @@ mod tests {
             .expect("mark fixture executable");
         let registry = RuntimeRegistry::new();
         let handle = registry.issue(
-            VerifiedRuntime::verify(
-                "fixture".into(),
-                Transport::Rpc {
-                    protocol: "fixture".into(),
-                    args: vec![],
-                },
-                &executable,
-                vec![],
-            )
-            .expect("verify fixture"),
+            VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &executable)
+                .expect("verify fixture"),
         );
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o775))
             .expect("make fixture group-writable");
@@ -577,6 +619,107 @@ mod tests {
                 .map(|path| path.to_string_lossy().into_owned()),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_runtime_resolves_bindings_and_catalog_and_rejects_invalid_routes() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use super::{
+            CatalogBinding, CatalogSource, ProfileBinding, Refusal, SessionProfile, Transport,
+            VerifiedRuntime,
+        };
+
+        let directory = tempfile::tempdir().expect("create fixture directory");
+        let executable = directory.path().join("fixture");
+        fs::write(&executable, b"#!/bin/sh\n").expect("write fixture executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("mark fixture executable");
+        let bindings = vec![
+            ProfileBinding {
+                id: "acp".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::Acp {
+                    args: vec!["--mode".to_owned(), "acp".to_owned()],
+                },
+            },
+            ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![SessionProfile::PureReasoning],
+                transport: Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            },
+        ];
+        let catalog = Some(CatalogBinding {
+            binding: "pure_reasoning".to_owned(),
+            source: CatalogSource::OmpRpcAvailableModels,
+        });
+        let verified = VerifiedRuntime::verify(
+            "omp".to_owned(),
+            bindings.clone(),
+            catalog.clone(),
+            &executable,
+        )
+        .expect("verify runtime");
+        assert_eq!(
+            verified
+                .binding_for_profile(SessionProfile::Agentic)
+                .map(|binding| binding.id.as_str()),
+            Some("acp")
+        );
+        assert_eq!(
+            verified
+                .binding_for_profile(SessionProfile::PureReasoning)
+                .map(|binding| binding.id.as_str()),
+            Some("pure_reasoning")
+        );
+        assert_eq!(verified.binding_for_profile(SessionProfile::OneShot), None);
+        let resolved_catalog = verified.catalog_binding().expect("catalog binding");
+        assert_eq!(resolved_catalog.binding, "pure_reasoning");
+        assert_eq!(
+            resolved_catalog.source,
+            CatalogSource::OmpRpcAvailableModels
+        );
+        assert_eq!(
+            resolved_catalog.transport,
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            }
+        );
+
+        let error = VerifiedRuntime::verify("omp".to_owned(), Vec::new(), None, &executable)
+            .expect_err("empty bindings fail");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        let error = VerifiedRuntime::verify(
+            "omp".to_owned(),
+            bindings.clone(),
+            Some(CatalogBinding {
+                binding: "missing".to_owned(),
+                source: CatalogSource::OmpRpcAvailableModels,
+            }),
+            &executable,
+        )
+        .expect_err("unknown catalog binding fails");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        let error = VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![ProfileBinding {
+                id: "dup".to_owned(),
+                profiles: vec![SessionProfile::Agentic, SessionProfile::Agentic],
+                transport: Transport::Acp { args: Vec::new() },
+            }],
+            None,
+            &executable,
+        )
+        .expect_err("duplicate profiles fail");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        let launched = verified.with_launch(None, vec!["EXAMPLE_KEY".to_owned()]);
+        assert_eq!(launched.env_keys, vec!["EXAMPLE_KEY".to_owned()]);
     }
 
     #[test]

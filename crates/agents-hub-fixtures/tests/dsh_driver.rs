@@ -170,7 +170,7 @@ impl Fixture {
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
         let manifest = Manifest::parse(
-            r#"{"version":1,"entries":[{"id":"dsh","command":"dsh","transport":{"native_sdk":{"sdk":"dsh","args":["--profile","sdk"]}}}]}"#,
+            r#"{"version":2,"entries":[{"id":"dsh","command":"dsh","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"dsh","args":["--profile","sdk"]}}}]}]}"#,
         ).expect("manifest");
         let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
         report
@@ -549,7 +549,10 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     let before = temp_attempt_dirs();
-    let report = driver.probe(&runtime, &registry).await.expect("probe");
+    let report = driver
+        .probe(&runtime, &registry, SessionProfile::Agentic)
+        .await
+        .expect("probe");
     assert_eq!(
         report.negotiated,
         Capabilities {
@@ -585,7 +588,11 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
     let env_file = temp.join("fixture-env.json");
     fs::write(&scenario, "cancel-waiting").expect("scenario");
     let driver = loopback_driver("http://127.0.0.1:8080/v1");
-    let probe_task = tokio::spawn(async move { driver.probe(&runtime, &registry).await });
+    let probe_task = tokio::spawn(async move {
+        driver
+            .probe(&runtime, &registry, SessionProfile::Agentic)
+            .await
+    });
     for _ in 0..1000 {
         if env_file.exists() {
             break;

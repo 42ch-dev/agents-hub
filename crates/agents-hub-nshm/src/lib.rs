@@ -31,6 +31,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
+use agents_hub::SessionProfile;
+#[cfg(test)]
 use agents_hub::discovery::Discovery;
 use agents_hub::discovery::{Discovered, ProbeEnv};
 #[cfg(any(feature = "fixture", test))]
@@ -39,7 +41,10 @@ use agents_hub::supervise::{
 };
 use agents_hub::{Capabilities, DriverId, Refusal, Refused, SessionOptions, Transport};
 #[cfg(feature = "fixture")]
-use agents_hub::{CatalogSource, Destination, ModelCatalog, ModelInfo, ProviderInfo, StopReason};
+use agents_hub::{
+    CatalogBinding, CatalogSource, Destination, ModelCatalog, ModelInfo, ProfileBinding,
+    ProviderInfo, StopReason,
+};
 #[cfg(any(feature = "fixture", test))]
 use agents_hub::{
     Driver, FrameSink, ProbeReport, RuntimeRegistry, Session as DriverSession, SessionHandle,
@@ -75,10 +80,11 @@ pub use session::Session;
 pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
     ClientInfoView, ContractView, DestinationView, DiscoveryView, McpServerView, McpTransportView,
-    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
-    ProviderView, PureReasoningSupportView, ReclaimProofView, RefusalCode, RefusalProbe,
-    RefusalView, RuntimeView, SessionProfileView, SpellingView, StopView, TurnOutcomeView,
-    TurnRequestView, parse_refusal, parse_runtime, refusal_to_js_error,
+    ModelCatalogView, ModelSelectionView, ModelView, OneShotSupportView, OpenOptions,
+    PermissionMode, ProbeView, ProfileBindingView, ProviderView, PureReasoningSupportView,
+    ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView, SessionProfileView,
+    SpellingView, StopView, TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime,
+    refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -205,7 +211,7 @@ impl AgentsHub {
                 .get(&entry.id)
                 .cloned()
                 .unwrap_or(Discovered::NotInstalled);
-            let adaptation = agents_hub::classify(&entry.id, &entry.transport, &discovered, &hub);
+            let adaptation = agents_hub::classify(entry, &discovered, &hub);
             view.adaptations.push(adaptation.into());
             if runtime_entries.contains(&entry.id) {
                 continue;
@@ -219,19 +225,30 @@ impl AgentsHub {
         }
         #[cfg(feature = "fixture")]
         {
-            let transport = Transport::Rpc {
-                protocol: "agents-hub-fixture".to_owned(),
-                args: Vec::new(),
-            };
-            let verify_transport = transport.clone();
+            let scripted_bindings = vec![ProfileBinding {
+                id: "fixture".to_owned(),
+                profiles: vec![
+                    agents_hub::SessionProfile::Agentic,
+                    agents_hub::SessionProfile::PureReasoning,
+                ],
+                transport: Transport::Rpc {
+                    protocol: "agents-hub-fixture".to_owned(),
+                    args: Vec::new(),
+                },
+            }];
+            let scripted_catalog = Some(CatalogBinding {
+                binding: "fixture".to_owned(),
+                source: CatalogSource::Fixture,
+            });
+            let verify_bindings = scripted_bindings.clone();
             let (verified, latency) = nsh_core::element::blocking(move || {
                 let executable =
                     std::env::current_exe().map_err(|_| Refused::from(Refusal::UntrustedFile))?;
                 let verified = agents_hub::VerifiedRuntime::verify(
                     "fixture-scripted".to_owned(),
-                    verify_transport,
+                    verify_bindings,
+                    scripted_catalog,
                     &executable,
-                    Vec::new(),
                 )?;
                 Ok::<_, Refused>((verified, fixture_process::optional_fixture(&executable)))
             })
@@ -240,33 +257,45 @@ impl AgentsHub {
             .map_err(refusal_to_js_error)?;
             let handle = hub.registry().issue(verified);
             let token = handle.as_str().to_owned();
-            hub.register_runtime(&handle, transport.clone());
             view.runtimes.push(RuntimeView {
                 handle: token,
                 entry: "fixture-scripted".to_owned(),
             });
-            let adaptation = agents_hub::classify(
-                "fixture-scripted",
-                &transport,
-                &Discovered::Verified(handle),
-                &hub,
-            );
+            let entry = agents_hub::manifest::Entry {
+                id: "fixture-scripted".to_owned(),
+                display_name: None,
+                command: None,
+                aliases: Vec::new(),
+                bindings: scripted_bindings,
+                catalog: Some(CatalogBinding {
+                    binding: "fixture".to_owned(),
+                    source: CatalogSource::Fixture,
+                }),
+                probe: None,
+            };
+            let adaptation = agents_hub::classify(&entry, &Discovered::Verified(handle), &hub);
             view.adaptations.push(adaptation.into());
             if let Some(verified) = latency {
                 let handle = hub.registry().issue(verified);
                 let token = handle.as_str().to_owned();
-                let transport = fixture_process::fixture_transport();
-                hub.register_runtime(&handle, transport.clone());
                 view.runtimes.push(RuntimeView {
                     handle: token,
                     entry: "fixture-latency-process".to_owned(),
                 });
-                let adaptation = agents_hub::classify(
-                    "fixture-latency-process",
-                    &transport,
-                    &Discovered::Verified(handle),
-                    &hub,
-                );
+                let entry = agents_hub::manifest::Entry {
+                    id: "fixture-latency-process".to_owned(),
+                    display_name: None,
+                    command: None,
+                    aliases: Vec::new(),
+                    bindings: vec![ProfileBinding {
+                        id: "agentic".to_owned(),
+                        profiles: vec![agents_hub::SessionProfile::Agentic],
+                        transport: fixture_process::fixture_transport(),
+                    }],
+                    catalog: None,
+                    probe: None,
+                };
+                let adaptation = agents_hub::classify(&entry, &Discovered::Verified(handle), &hub);
                 view.adaptations.push(adaptation.into());
             }
         }
@@ -299,47 +328,47 @@ impl AgentsHub {
         })
     }
 
-    /// Returns a runtime driver's declared capabilities.
+    /// Returns the declared capabilities of the driver bound to `profile`.
     ///
     /// # Errors
     /// Returns a refusal for an unknown runtime or unavailable driver.
-    pub fn capabilities(
+    pub fn capabilities_for(
         this: Instance<Self>,
         runtime: RuntimeView,
+        profile: SessionProfileView,
     ) -> Result<CapabilityView, JsError> {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
         let hub = this.with(|value| value.hub.clone());
-        let transport = hub
-            .runtime_transport(&runtime.handle)
+        let handle = hub
+            .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
         let declared = hub
-            .driver(&transport)
-            .map_err(refusal_to_js_error)?
-            .declared();
+            .capabilities_for(&handle, profile.into())
+            .map_err(refusal_to_js_error)?;
         Ok(declared.into())
     }
 
-    /// Returns a runtime driver's per-capability support levels.
+    /// Returns the support levels of the driver bound to `profile`.
     ///
     /// # Errors
     /// Returns a refusal for an unknown runtime or unavailable driver.
-    pub fn capability_support(
+    pub fn capability_support_for(
         this: Instance<Self>,
         runtime: RuntimeView,
+        profile: SessionProfileView,
     ) -> Result<CapabilitySupportView, JsError> {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
         let hub = this.with(|value| value.hub.clone());
-        let transport = hub
-            .runtime_transport(&runtime.handle)
+        let handle = hub
+            .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
         let support = hub
-            .driver(&transport)
-            .map_err(refusal_to_js_error)?
-            .support();
+            .capability_support_for(&handle, profile.into())
+            .map_err(refusal_to_js_error)?;
         Ok(support.into())
     }
 
@@ -364,13 +393,14 @@ impl AgentsHub {
         Ok(profiles.into_iter().map(Into::into).collect())
     }
 
-    /// Returns the runtime driver's PureReasoning-scoped support levels.
+    /// Returns the driver's PureReasoning-scoped support levels for `profile`.
     ///
     /// # Errors
     /// Returns a refusal for an unknown runtime or unavailable driver.
-    pub fn pure_reasoning_support(
+    pub fn pure_reasoning_support_for(
         this: Instance<Self>,
         runtime: RuntimeView,
+        profile: SessionProfileView,
     ) -> Result<PureReasoningSupportView, JsError> {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
@@ -380,36 +410,56 @@ impl AgentsHub {
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
         let support = hub
-            .pure_reasoning_support(&handle)
+            .pure_reasoning_support_for(&handle, profile.into())
             .map_err(refusal_to_js_error)?;
         Ok(support.into())
     }
 
-    /// Performs a handshake without sending a model prompt.
+    /// Returns the driver's OneShot-scoped support levels for `profile`.
     ///
     /// # Errors
-    /// Returns the driver's deterministic probe refusal.
-    pub async fn probe(this: Instance<Self>, runtime: RuntimeView) -> Result<ProbeView, JsError> {
+    /// Returns a refusal for an unknown runtime or unavailable driver.
+    pub fn one_shot_support_for(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+        profile: SessionProfileView,
+    ) -> Result<OneShotSupportView, JsError> {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
         let hub = this.with(|value| value.hub.clone());
-        let transport = hub
-            .runtime_transport(&runtime.handle)
+        let handle = hub
+            .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let driver = hub.driver(&transport).map_err(refusal_to_js_error)?;
+        let support = hub
+            .one_shot_support_for(&handle, profile.into())
+            .map_err(refusal_to_js_error)?;
+        Ok(support.into())
+    }
+
+    /// Performs a handshake for one profile without sending a model prompt.
+    ///
+    /// # Errors
+    /// Returns the driver's deterministic probe refusal.
+    pub async fn probe_for(
+        this: Instance<Self>,
+        runtime: RuntimeView,
+        profile: SessionProfileView,
+    ) -> Result<ProbeView, JsError> {
+        if this.is_disposed() {
+            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
+        }
+        let hub = this.with(|value| value.hub.clone());
         let handle = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
         let registry = hub.registry().clone();
-        let probe_registry = registry.clone();
+        let profile: agents_hub::SessionProfile = profile.into();
         let report =
-            nsh_core::element::background(
-                async move { driver.probe(&handle, &probe_registry).await },
-            )
-            .await
-            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-            .map_err(refusal_to_js_error)?;
+            nsh_core::element::background(async move { hub.probe_for(&handle, profile).await })
+                .await
+                .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+                .map_err(refusal_to_js_error)?;
         let verified = registry
             .resolve(&report.runtime)
             .map_err(refusal_to_js_error)?;
@@ -418,6 +468,7 @@ impl AgentsHub {
             entry: verified.entry_id.clone(),
         };
         let driver = driver_name(report.driver).to_owned();
+        let profile = report.profile.into();
         let negotiated = report.negotiated.into();
         let support = report.support.into();
         let supported_profiles = report
@@ -426,14 +477,17 @@ impl AgentsHub {
             .map(Into::into)
             .collect();
         let pure_reasoning_support = report.pure_reasoning_support.into();
+        let one_shot_support = report.one_shot_support.into();
         let handshake_ms = report.handshake.as_secs_f64() * 1000.0;
         Ok(ProbeView {
             runtime,
             driver,
+            profile,
             negotiated,
             support,
             supported_profiles,
             pure_reasoning_support,
+            one_shot_support,
             handshake_ms,
         })
     }
@@ -450,19 +504,13 @@ impl AgentsHub {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
         let hub = this.with(|value| value.hub.clone());
-        let transport = hub
-            .runtime_transport(&runtime.handle)
-            .map_err(refusal_to_js_error)?;
-        let driver = hub.driver(&transport).map_err(refusal_to_js_error)?;
         let handle = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let catalog = nsh_core::element::background(async move {
-            driver.list_models(&handle, hub.registry()).await
-        })
-        .await
-        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
-        .map_err(refusal_to_js_error)?;
+        let catalog = nsh_core::element::background(async move { hub.list_models(&handle).await })
+            .await
+            .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
+            .map_err(refusal_to_js_error)?;
         Ok(catalog.into())
     }
 
@@ -849,18 +897,25 @@ mod fixture {
             PureReasoningSupport::all(CapabilitySupport::Supported)
         }
 
+        fn supports_catalog(&self, source: CatalogSource) -> bool {
+            matches!(source, CatalogSource::Fixture)
+        }
+
         async fn probe(
             &self,
             runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
+            profile: SessionProfile,
         ) -> Result<ProbeReport, Refused> {
             Ok(ProbeReport {
                 runtime: runtime.clone(),
                 driver: DriverId::Acp,
+                profile,
                 negotiated: self.declared(),
                 support: self.support(),
                 supported_profiles: self.supported_profiles(),
                 pure_reasoning_support: self.pure_reasoning_support(),
+                one_shot_support: self.one_shot_support(),
                 handshake: Duration::ZERO,
             })
         }
@@ -1519,7 +1574,8 @@ mod tests {
             .entries
             .iter()
             .find(|entry| entry.id == id)
-            .map(|entry| entry.transport.clone())
+            .and_then(|entry| entry.bindings.first())
+            .map(|binding| binding.transport.clone())
             .unwrap_or_else(|| panic!("{id} manifest transport"))
     }
 
@@ -1622,7 +1678,12 @@ mod tests {
             .iter()
             .find(|entry| entry.id == "omp")
             .expect("omp manifest entry");
-        let transport = entry.transport.clone();
+        let transport = entry
+            .bindings
+            .iter()
+            .find(|binding| binding.profiles.contains(&SessionProfile::PureReasoning))
+            .map(|binding| binding.transport.clone())
+            .expect("omp pure reasoning binding");
         let driver = agents_hub::OmpRpcDriver::new();
         assert_eq!(transport, driver.transport());
         let backend = agents_hub::AgentsHub::new();
@@ -1639,28 +1700,29 @@ mod tests {
     #[test]
     fn every_acp_manifest_entry_resolves_to_acp_driver() {
         let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-        let acp_entries: Vec<_> = manifest
+        let acp_bindings: Vec<(String, Transport)> = manifest
             .entries
             .iter()
-            .filter(|entry| matches!(&entry.transport, Transport::Acp { .. }))
+            .flat_map(|entry| {
+                entry
+                    .bindings
+                    .iter()
+                    .filter(|binding| matches!(&binding.transport, Transport::Acp { .. }))
+                    .map(|binding| (entry.id.clone(), binding.transport.clone()))
+            })
             .collect();
-        assert!(!acp_entries.is_empty(), "manifest has no ACP entries");
+        assert!(!acp_bindings.is_empty(), "manifest has no ACP bindings");
         let backend = agents_hub::AgentsHub::new();
-        let mut resolved = 0;
-        for entry in &acp_entries {
-            let transport = &entry.transport;
+        for (id, transport) in &acp_bindings {
             assert_eq!(
                 backend
                     .driver(transport)
-                    .unwrap_or_else(|error| panic!("{} is unsupported: {error}", entry.id))
+                    .unwrap_or_else(|error| panic!("{id} is unsupported: {error}"))
                     .id(),
                 DriverId::Acp,
-                "entry {}",
-                entry.id
+                "entry {id}"
             );
-            resolved += 1;
         }
-        assert_eq!(resolved, acp_entries.len());
     }
 
     #[cfg(feature = "pi-rpc")]
@@ -1699,15 +1761,17 @@ mod tests {
         let mut drivers: Vec<Arc<dyn Driver>> = Vec::new();
         let mut seen: Vec<Transport> = Vec::new();
         for entry in &manifest.entries {
-            if !seen
-                .iter()
-                .any(|transport| agents_hub::same_transport(transport, &entry.transport))
-            {
-                seen.push(entry.transport.clone());
-                drivers.push(Arc::new(BoundaryDriver {
-                    transport: entry.transport.clone(),
-                    state: state.clone(),
-                }));
+            for binding in &entry.bindings {
+                if !seen
+                    .iter()
+                    .any(|transport| agents_hub::same_transport(transport, &binding.transport))
+                {
+                    seen.push(binding.transport.clone());
+                    drivers.push(Arc::new(BoundaryDriver {
+                        transport: binding.transport.clone(),
+                        state: state.clone(),
+                    }));
+                }
             }
         }
         let fixture = Transport::Rpc {
@@ -1727,12 +1791,33 @@ mod tests {
     }
 
     fn adaptation_view(
-        entry_id: &str,
-        transport: &Transport,
+        entry: &agents_hub::manifest::Entry,
         discovered: &Discovered,
         hub: &agents_hub::AgentsHub,
     ) -> AdaptationView {
-        agents_hub::classify(entry_id, transport, discovered, hub).into()
+        agents_hub::classify(entry, discovered, hub).into()
+    }
+
+    fn fixture_scripted_entry() -> agents_hub::manifest::Entry {
+        agents_hub::manifest::Entry {
+            id: "fixture-scripted".to_owned(),
+            display_name: None,
+            command: None,
+            aliases: Vec::new(),
+            bindings: vec![agents_hub::ProfileBinding {
+                id: "fixture".to_owned(),
+                profiles: vec![SessionProfile::Agentic, SessionProfile::PureReasoning],
+                transport: Transport::Rpc {
+                    protocol: "agents-hub-fixture".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            catalog: Some(agents_hub::CatalogBinding {
+                binding: "fixture".to_owned(),
+                source: agents_hub::CatalogSource::Fixture,
+            }),
+            probe: None,
+        }
     }
 
     #[test]
@@ -1749,11 +1834,11 @@ mod tests {
         let verified = || Discovered::Verified(agents_hub::RuntimeHandle::mint());
         let leak = "/tmp/host-home --profile sdk --mode rpc";
         let check = |id: &str,
-                     transport: &Transport,
+                     entry: &agents_hub::manifest::Entry,
                      discovered: &Discovered,
                      hub: &agents_hub::AgentsHub,
                      expected: (&str, &str)| {
-            let view = adaptation_view(id, transport, discovered, hub);
+            let view = adaptation_view(entry, discovered, hub);
             assert_eq!(
                 (
                     view.entry.as_str(),
@@ -1778,7 +1863,7 @@ mod tests {
         // Row 1: probe failed payload is never forwarded.
         check(
             "opencode",
-            &entry("opencode").transport,
+            entry("opencode"),
             &Discovered::ProbeFailed(leak.to_owned()),
             &hub,
             ("probe_failed", "discovery_probe_failed"),
@@ -1786,7 +1871,7 @@ mod tests {
         // Row 2: untrusted file payload is never forwarded.
         check(
             "kimi",
-            &entry("kimi").transport,
+            entry("kimi"),
             &Discovered::UntrustedFile(leak.to_owned()),
             &hub,
             ("probe_failed", "untrusted_file"),
@@ -1796,7 +1881,7 @@ mod tests {
         for discovered in [verified(), Discovered::NotInstalled] {
             check(
                 "pi",
-                &entry("pi").transport,
+                entry("pi"),
                 &discovered,
                 &empty,
                 ("unadapted", "driver_not_registered"),
@@ -1806,17 +1891,14 @@ mod tests {
         for id in ["opencode", "claude"] {
             check(
                 id,
-                &entry(id).transport,
+                entry(id),
                 &Discovered::NotInstalled,
                 &hub,
                 ("unadapted", "not_installed"),
             );
         }
         // Row 5: drivers that route permission requests are ready.
-        let fixture = Transport::Rpc {
-            protocol: "agents-hub-fixture".to_owned(),
-            args: Vec::new(),
-        };
+        let fixture = fixture_scripted_entry();
         check(
             "fixture-scripted",
             &fixture,
@@ -1825,14 +1907,173 @@ mod tests {
             ("ready", "none"),
         );
         for id in ["opencode", "kimi", "agy", "dsh", "omp", "pi", "claude"] {
-            check(
-                id,
-                &entry(id).transport,
-                &verified(),
-                &hub,
-                ("ready", "none"),
-            );
+            check(id, entry(id), &verified(), &hub, ("ready", "none"));
         }
+    }
+
+    #[cfg(feature = "fixture")]
+    #[tokio::test]
+    async fn partial_driver_multi_binding_host_adaptation_and_catalog() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let script = directory.path().join("omp");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("script mode");
+        }
+        let bindings = vec![
+            agents_hub::ProfileBinding {
+                id: "acp".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::Acp {
+                    args: vec!["--mode".to_owned(), "acp".to_owned()],
+                },
+            },
+            agents_hub::ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![SessionProfile::PureReasoning],
+                transport: Transport::Rpc {
+                    protocol: "agents-hub-fixture".to_owned(),
+                    args: Vec::new(),
+                },
+            },
+        ];
+        let catalog = Some(agents_hub::CatalogBinding {
+            binding: "pure_reasoning".to_owned(),
+            source: agents_hub::CatalogSource::Fixture,
+        });
+        let hub = agents_hub::AgentsHub::with_drivers(
+            vec![Arc::new(fixture::ScriptedDriver)],
+            std::env::temp_dir(),
+        );
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "partial-omp".to_owned(),
+            bindings.clone(),
+            catalog.clone(),
+            &script,
+        )
+        .expect("verified runtime");
+        let handle = hub.registry().issue(verified);
+        assert_eq!(
+            hub.supported_profiles(&handle).expect("supported profiles"),
+            vec![SessionProfile::PureReasoning]
+        );
+        assert_eq!(
+            hub.capabilities_for(&handle, SessionProfile::Agentic)
+                .expect_err("unregistered acp binding")
+                .code,
+            Refusal::Unsupported
+        );
+        assert_eq!(
+            hub.pure_reasoning_support_for(&handle, SessionProfile::PureReasoning)
+                .expect("pure reasoning support"),
+            agents_hub::PureReasoningSupport::all(agents_hub::CapabilitySupport::Supported)
+        );
+        assert_eq!(
+            hub.one_shot_support_for(&handle, SessionProfile::PureReasoning)
+                .expect("one shot support"),
+            agents_hub::OneShotSupport::all(agents_hub::CapabilitySupport::ProtocolUnsupported)
+        );
+        let model_catalog = hub.list_models(&handle).await.expect("fixture catalog");
+        assert_eq!(model_catalog.source, agents_hub::CatalogSource::Fixture);
+
+        let entry = agents_hub::manifest::Entry {
+            id: "partial-omp".to_owned(),
+            display_name: None,
+            command: None,
+            aliases: Vec::new(),
+            bindings,
+            catalog,
+            probe: None,
+        };
+        let view: AdaptationView =
+            agents_hub::classify(&entry, &Discovered::Verified(handle), &hub).into();
+        assert_eq!(
+            (
+                view.entry.as_str(),
+                view.status.as_str(),
+                view.reason.as_str()
+            ),
+            ("partial-omp", "ready", "none")
+        );
+        assert_eq!(
+            view.supported_profiles,
+            vec![SessionProfileView::PureReasoning]
+        );
+        assert_eq!(view.profile_bindings.len(), 2);
+        let acp = &view.profile_bindings[0];
+        assert_eq!(
+            (
+                acp.binding.as_str(),
+                acp.profile,
+                acp.status.as_str(),
+                acp.reason.as_str(),
+                acp.driver.as_deref()
+            ),
+            (
+                "acp",
+                SessionProfileView::Agentic,
+                "unadapted",
+                "driver_not_registered",
+                None
+            )
+        );
+        let json = nsh_core::element::to_json(acp).expect("acp row json");
+        assert_eq!(
+            json,
+            json!({
+                "binding": "acp",
+                "profile": "agentic",
+                "status": "unadapted",
+                "reason": "driver_not_registered",
+                "driver": null,
+                "support": {
+                    "streaming": "unobserved",
+                    "cancel": "unobserved",
+                    "permissionPolicy": "unobserved",
+                    "mcpInjection": "unobserved",
+                    "resume": "unobserved",
+                },
+                "pureReasoningSupport": {
+                    "zeroToolSeal": "unobserved",
+                    "destinationAttestation": "unobserved",
+                },
+                "oneShotSupport": {
+                    "outputSchema": "unobserved",
+                    "deadline": "unobserved",
+                },
+            })
+        );
+        let rpc = &view.profile_bindings[1];
+        assert_eq!(
+            (
+                rpc.binding.as_str(),
+                rpc.profile,
+                rpc.status.as_str(),
+                rpc.reason.as_str(),
+                rpc.driver.as_deref()
+            ),
+            (
+                "pure_reasoning",
+                SessionProfileView::PureReasoning,
+                "ready",
+                "none",
+                Some("acp")
+            )
+        );
+        assert_eq!(rpc.support.streaming, CapabilitySupport::Supported);
+        assert_eq!(
+            rpc.pure_reasoning_support.zero_tool_seal,
+            CapabilitySupport::Supported
+        );
+        assert_eq!(
+            rpc.one_shot_support.output_schema,
+            CapabilitySupport::ProtocolUnsupported
+        );
+        assert!(view.catalog_available);
+        assert_eq!(view.catalog_source.as_deref(), Some("fixture"));
     }
 
     #[test]
@@ -1868,7 +2109,7 @@ mod tests {
             assert!(candidates.len() > 1, "claude must probe at least one alias");
             let verdicts = agents_hub::collapse_verdicts(&manifest, &candidates);
             let discovered = verdicts.get(&entry.id).expect("claude verdict");
-            let view = adaptation_view(&entry.id, &entry.transport, discovered, &hub);
+            let view = adaptation_view(entry, discovered, &hub);
             assert_eq!(
                 (view.status.as_str(), view.reason.as_str()),
                 ("ready", "none"),
@@ -1909,19 +2150,10 @@ mod tests {
                 "kimi" => Discovered::UntrustedFile(leak.clone()),
                 _ => Discovered::Verified(agents_hub::RuntimeHandle::mint()),
             };
-            adaptations.push(adaptation_view(
-                &entry.id,
-                &entry.transport,
-                &discovered,
-                &hub,
-            ));
+            adaptations.push(adaptation_view(entry, &discovered, &hub));
         }
-        let fixture = Transport::Rpc {
-            protocol: "agents-hub-fixture".to_owned(),
-            args: Vec::new(),
-        };
+        let fixture = fixture_scripted_entry();
         adaptations.push(adaptation_view(
-            "fixture-scripted",
             &fixture,
             &Discovered::Verified(agents_hub::RuntimeHandle::mint()),
             &hub,
@@ -1947,14 +2179,15 @@ mod tests {
         );
         for item in items {
             let object = item.as_object().expect("adaptation object");
-            assert_eq!(object.len(), 6, "unexpected adaptation fields: {object:?}");
+            assert_eq!(object.len(), 7, "unexpected adaptation fields: {object:?}");
             for field in [
                 "entry",
                 "status",
                 "reason",
-                "support",
                 "supportedProfiles",
-                "pureReasoningSupport",
+                "profileBindings",
+                "catalogAvailable",
+                "catalogSource",
             ] {
                 assert!(
                     object.contains_key(field),
@@ -1962,7 +2195,7 @@ mod tests {
                 );
             }
         }
-        for forbidden in ["/", "--mode", "profile", "--profile", &host_token] {
+        for forbidden in ["/", "--mode", "--profile", "secret", &host_token] {
             assert!(
                 !encoded.contains(forbidden),
                 "adaptations leak {forbidden:?}: {encoded}"
@@ -1977,18 +2210,31 @@ mod tests {
                 "entry": "opencode",
                 "status": "probe_failed",
                 "reason": "discovery_probe_failed",
-                "support": {
-                    "streaming": "supported",
-                    "cancel": "supported",
-                    "permissionPolicy": "supported",
-                    "mcpInjection": "not_implemented",
-                    "resume": "not_implemented",
-                },
                 "supportedProfiles": ["agentic"],
-                "pureReasoningSupport": {
-                    "zeroToolSeal": "protocol_unsupported",
-                    "destinationAttestation": "protocol_unsupported",
-                },
+                "profileBindings": [{
+                    "binding": "agentic",
+                    "profile": "agentic",
+                    "status": "probe_failed",
+                    "reason": "discovery_probe_failed",
+                    "driver": "acp",
+                    "support": {
+                        "streaming": "supported",
+                        "cancel": "supported",
+                        "permissionPolicy": "supported",
+                        "mcpInjection": "not_implemented",
+                        "resume": "not_implemented",
+                    },
+                    "pureReasoningSupport": {
+                        "zeroToolSeal": "protocol_unsupported",
+                        "destinationAttestation": "protocol_unsupported",
+                    },
+                    "oneShotSupport": {
+                        "outputSchema": "protocol_unsupported",
+                        "deadline": "protocol_unsupported",
+                    },
+                }],
+                "catalogAvailable": false,
+                "catalogSource": null,
             })
         );
         assert_eq!(
@@ -2000,18 +2246,31 @@ mod tests {
                 "entry": "kimi",
                 "status": "probe_failed",
                 "reason": "untrusted_file",
-                "support": {
-                    "streaming": "supported",
-                    "cancel": "supported",
-                    "permissionPolicy": "supported",
-                    "mcpInjection": "not_implemented",
-                    "resume": "not_implemented",
-                },
                 "supportedProfiles": ["agentic"],
-                "pureReasoningSupport": {
-                    "zeroToolSeal": "protocol_unsupported",
-                    "destinationAttestation": "protocol_unsupported",
-                },
+                "profileBindings": [{
+                    "binding": "agentic",
+                    "profile": "agentic",
+                    "status": "probe_failed",
+                    "reason": "untrusted_file",
+                    "driver": "acp",
+                    "support": {
+                        "streaming": "supported",
+                        "cancel": "supported",
+                        "permissionPolicy": "supported",
+                        "mcpInjection": "not_implemented",
+                        "resume": "not_implemented",
+                    },
+                    "pureReasoningSupport": {
+                        "zeroToolSeal": "protocol_unsupported",
+                        "destinationAttestation": "protocol_unsupported",
+                    },
+                    "oneShotSupport": {
+                        "outputSchema": "protocol_unsupported",
+                        "deadline": "protocol_unsupported",
+                    },
+                }],
+                "catalogAvailable": false,
+                "catalogSource": null,
             })
         );
     }
@@ -2315,14 +2574,17 @@ mod tests {
             &self,
             runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
+            profile: SessionProfile,
         ) -> Result<ProbeReport, Refused> {
             Ok(ProbeReport {
                 runtime: runtime.clone(),
                 driver: DriverId::Acp,
+                profile,
                 negotiated: self.declared(),
                 support: self.support(),
                 supported_profiles: self.supported_profiles(),
                 pure_reasoning_support: self.pure_reasoning_support(),
+                one_shot_support: self.one_shot_support(),
                 handshake: Duration::ZERO,
             })
         }
@@ -2418,15 +2680,15 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("script mode");
         }
-        let verified = agents_hub::VerifiedRuntime::verify(
-            "boundary".to_owned(),
-            transport.clone(),
-            &script,
-            Vec::new(),
-        )
-        .expect("verified runtime");
+        let bindings = vec![agents_hub::ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: transport.clone(),
+        }];
+        let verified =
+            agents_hub::VerifiedRuntime::verify("boundary".to_owned(), bindings, None, &script)
+                .expect("verified runtime");
         let handle = hub.hub.registry().issue(verified);
-        hub.hub.register_runtime(&handle, transport);
         (
             RuntimeView {
                 handle: handle.as_str().to_owned(),
@@ -2442,12 +2704,20 @@ mod tests {
         let hub = AgentsHub::open(None).await.expect("hub");
         let (runtime, state, _dir) = register_boundary_driver(&hub, "static-mode-unmanaged", false);
         let instance = Instance::new(hub);
-        let capabilities =
-            AgentsHub::capabilities(instance.clone(), runtime.clone()).expect("capabilities");
+        let capabilities = AgentsHub::capabilities_for(
+            instance.clone(),
+            runtime.clone(),
+            SessionProfileView::Agentic,
+        )
+        .expect("capabilities");
         assert!(!capabilities.permission_policy);
-        let probed = AgentsHub::probe(instance.clone(), runtime.clone())
-            .await
-            .expect("probe");
+        let probed = AgentsHub::probe_for(
+            instance.clone(),
+            runtime.clone(),
+            SessionProfileView::Agentic,
+        )
+        .await
+        .expect("probe");
         assert!(!probed.negotiated.permission_policy);
         let session = AgentsHub::open_session(
             instance.clone(),
@@ -2662,15 +2932,23 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("script mode");
         }
+        let bindings = vec![agents_hub::ProfileBinding {
+            id: "fixture".to_owned(),
+            profiles: vec![SessionProfile::Agentic, SessionProfile::PureReasoning],
+            transport: transport.clone(),
+        }];
+        let catalog = Some(agents_hub::CatalogBinding {
+            binding: "fixture".to_owned(),
+            source: agents_hub::CatalogSource::Fixture,
+        });
         let verified = agents_hub::VerifiedRuntime::verify(
             "fixture-scripted".to_owned(),
-            transport.clone(),
+            bindings,
+            catalog,
             &script,
-            Vec::new(),
         )
         .expect("verified runtime");
         let handle = hub.hub.registry().issue(verified);
-        hub.hub.register_runtime(&handle, transport);
         let runtime = RuntimeView {
             handle: handle.as_str().to_owned(),
             entry: "fixture-scripted".to_owned(),
@@ -2982,15 +3260,15 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("script mode");
         }
-        let verified = agents_hub::VerifiedRuntime::verify(
-            "boundary".to_owned(),
-            transport.clone(),
-            &script,
-            Vec::new(),
-        )
-        .expect("verified runtime");
+        let bindings = vec![agents_hub::ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: transport.clone(),
+        }];
+        let verified =
+            agents_hub::VerifiedRuntime::verify("boundary".to_owned(), bindings, None, &script)
+                .expect("verified runtime");
         let handle = hub.hub.registry().issue(verified);
-        hub.hub.register_runtime(&handle, transport);
         let no_driver = RuntimeView {
             handle: handle.as_str().to_owned(),
             entry: "missing-driver".to_owned(),
@@ -3127,11 +3405,14 @@ done
             protocol: "omp-rpc".to_owned(),
             args: Vec::new(),
         };
-        let verified =
-            VerifiedRuntime::verify("omp".to_owned(), transport.clone(), &script, Vec::new())
-                .expect("verified fixture");
+        let bindings = vec![agents_hub::ProfileBinding {
+            id: "pure_reasoning".to_owned(),
+            profiles: vec![SessionProfile::PureReasoning],
+            transport: transport.clone(),
+        }];
+        let verified = VerifiedRuntime::verify("omp".to_owned(), bindings, None, &script)
+            .expect("verified fixture");
         let handle = hub.hub.registry().issue(verified);
-        hub.hub.register_runtime(&handle, transport);
         let session = AgentsHub::open_session(
             Instance::new(hub),
             RuntimeView {

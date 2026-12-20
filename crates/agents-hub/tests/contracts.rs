@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use agents_hub::{
     AgenticSession, Attestation, Capabilities, CatalogSource, Destination, DriverId, McpServer,
-    McpTransport, ModelCatalog, ModelInfo, ModelSelection, OneShotTask, PermissionMode,
-    ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    SessionBounds, SessionHandle, SessionOptions, SessionProfile, SessionSeal, Transport,
-    TurnFrame, TurnHandle, readonly_reason, validate_mcp_server,
+    McpTransport, ModelCatalog, ModelInfo, ModelSelection, OneShotSupport, OneShotTask,
+    PermissionMode, ProfileBinding, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Sdk, SessionBounds, SessionHandle, SessionOptions, SessionProfile,
+    SessionSeal, Transport, TurnFrame, TurnHandle, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
@@ -196,12 +196,16 @@ fn runtime_trust_pins_canonical_registration_retargeting_and_changed_identity() 
     let handle = registry.issue(
         VerifiedRuntime::verify(
             "fixture".to_owned(),
-            Transport::Rpc {
-                protocol: "fixture".to_owned(),
-                args: vec![],
-            },
+            vec![ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::Rpc {
+                    protocol: "fixture".to_owned(),
+                    args: vec![],
+                },
+            }],
+            None,
             &link,
-            vec![],
         )
         .expect("verify symlink"),
     );
@@ -568,19 +572,26 @@ fn verified_runtime_constructor_registers_through_public_ingress() {
     let handle = registry.issue(
         VerifiedRuntime::verify(
             "fixture".into(),
-            Transport::Rpc {
-                protocol: "fixture".into(),
-                args: vec![],
-            },
+            vec![ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::Rpc {
+                    protocol: "fixture".into(),
+                    args: vec!["--fixture".into()],
+                },
+            }],
+            None,
             &executable,
-            vec!["--fixture".into()],
         )
         .expect("verify fixture"),
     );
     let runtime = registry.resolve(&handle).expect("resolve issued handle");
     assert_eq!(runtime.entry_id, "fixture");
     assert_eq!(runtime.canonical, canonical);
-    assert_eq!(runtime.args, vec!["--fixture".to_owned()]);
+    assert_eq!(runtime.bindings.len(), 1);
+    assert_eq!(runtime.bindings[0].id, "agentic");
+    assert_eq!(runtime.bindings[0].profiles, vec![SessionProfile::Agentic]);
+    assert_eq!(runtime.bindings[0].transport.args(), ["--fixture"]);
     registry
         .revalidate(&handle)
         .expect("unchanged fixture is trusted");
@@ -774,6 +785,21 @@ fn one_shot_and_wire_contracts_keep_their_shapes() {
     assert_eq!(
         serde_json::to_value(&acp).expect("serialize transport"),
         json!({"acp": {"args": []}})
+    );
+    assert!(acp.args().is_empty());
+    assert_eq!(
+        Transport::NativeSdk {
+            sdk: Sdk::Codex,
+            args: vec!["--fixture".into()],
+        }
+        .args(),
+        ["--fixture"]
+    );
+    let one_shot = OneShotSupport::all(agents_hub::CapabilitySupport::Supported);
+    assert!(one_shot.is_supported());
+    assert_eq!(
+        serde_json::to_value(one_shot).expect("serialize one shot support"),
+        json!({"output_schema": "supported", "deadline": "supported"})
     );
     assert_eq!(
         serde_json::from_value::<Transport>(json!({"rpc": {"protocol": "fixture"}}))

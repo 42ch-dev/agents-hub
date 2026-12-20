@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use agents_hub::{
-    AcpDriver, CatalogSource, Driver, ModelCatalog, ModelInfo, ProviderInfo, Refusal, Refused,
-    RuntimeRegistry, Transport, VerifiedRuntime, readonly_reason,
+    AcpDriver, CatalogBinding, CatalogSource, Driver, ModelCatalog, ModelInfo, ProfileBinding,
+    ProviderInfo, Refusal, Refused, RuntimeRegistry, SessionProfile, Transport, VerifiedRuntime,
+    readonly_reason,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -126,10 +127,20 @@ fn assert_no_sentinel_env(lines: &[String]) {
 async fn list_models(
     entry_id: &str,
     transport: Transport,
+    source: CatalogSource,
     script: &Path,
 ) -> Result<ModelCatalog, Refused> {
     let registry = RuntimeRegistry::new();
-    let verified = VerifiedRuntime::verify(entry_id.to_owned(), transport, script, Vec::new())
+    let bindings = vec![ProfileBinding {
+        id: "catalog".to_owned(),
+        profiles: vec![SessionProfile::Agentic],
+        transport,
+    }];
+    let catalog = Some(CatalogBinding {
+        binding: "catalog".to_owned(),
+        source,
+    });
+    let verified = VerifiedRuntime::verify(entry_id.to_owned(), bindings, catalog, script)
         .expect("verify fixture script");
     let runtime = registry.issue(verified);
     AcpDriver::new().list_models(&runtime, &registry).await
@@ -212,9 +223,14 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
         &record_body(&record, &output),
     );
 
-    let catalog = list_models("kimi", acp_transport(), &script)
-        .await
-        .expect("kimi catalog");
+    let catalog = list_models(
+        "kimi",
+        acp_transport(),
+        CatalogSource::KimiProviderList,
+        &script,
+    )
+    .await
+    .expect("kimi catalog");
     assert_eq!(catalog.source, CatalogSource::KimiProviderList);
     assert!(!catalog.customizable);
     assert_eq!(
@@ -289,9 +305,14 @@ async fn kimi_adapter_refuses_nonzero_exit_and_malformed_json() {
             "printf '{\"providers\":{},\"models\":{}}'\nexit 3",
         ),
     );
-    let refused = list_models("kimi", acp_transport(), &nonzero)
-        .await
-        .expect_err("non-zero exit refuses");
+    let refused = list_models(
+        "kimi",
+        acp_transport(),
+        CatalogSource::KimiProviderList,
+        &nonzero,
+    )
+    .await
+    .expect_err("non-zero exit refuses");
     assert_eq!(refused.code, Refusal::ProtocolError);
     assert_eq!(
         recorded_args(&record_lines(&nonzero_record)),
@@ -299,9 +320,14 @@ async fn kimi_adapter_refuses_nonzero_exit_and_malformed_json() {
     );
 
     let malformed = write_script(root.path(), "kimi-malformed", "printf 'not-json'\n");
-    let refused = list_models("kimi", acp_transport(), &malformed)
-        .await
-        .expect_err("malformed JSON refuses");
+    let refused = list_models(
+        "kimi",
+        acp_transport(),
+        CatalogSource::KimiProviderList,
+        &malformed,
+    )
+    .await
+    .expect_err("malformed JSON refuses");
     assert_eq!(refused.code, Refusal::ProtocolError);
 }
 
@@ -332,9 +358,14 @@ async fn opencode_adapter_parses_and_sanitizes_lines_without_secrets() {
         &record_body(&record, &output),
     );
 
-    let catalog = list_models("opencode", acp_transport(), &script)
-        .await
-        .expect("opencode catalog");
+    let catalog = list_models(
+        "opencode",
+        acp_transport(),
+        CatalogSource::OpencodeModels,
+        &script,
+    )
+    .await
+    .expect("opencode catalog");
     assert_eq!(catalog.source, CatalogSource::OpencodeModels);
     assert!(!catalog.customizable);
     assert_eq!(
@@ -394,9 +425,14 @@ async fn opencode_adapter_refuses_malformed_only_and_accepts_blank_output() {
         "opencode-malformed-only",
         "printf 'Usage: opencode models\\n'\n",
     );
-    let refused = list_models("opencode", acp_transport(), &malformed)
-        .await
-        .expect_err("malformed-only output refuses");
+    let refused = list_models(
+        "opencode",
+        acp_transport(),
+        CatalogSource::OpencodeModels,
+        &malformed,
+    )
+    .await
+    .expect_err("malformed-only output refuses");
     assert_eq!(refused.code, Refusal::ProtocolError);
     assert!(!refused.message.contains("Usage"), "{}", refused.message);
     assert!(
@@ -411,9 +447,14 @@ async fn opencode_adapter_refuses_malformed_only_and_accepts_blank_output() {
         ("opencode-unsafe-only", "printf 'openai/access:token\\n'\n"),
     ] {
         let script = write_script(root.path(), name, body);
-        let catalog = list_models("opencode", acp_transport(), &script)
-            .await
-            .expect("blank or filtered-only output is an empty catalog");
+        let catalog = list_models(
+            "opencode",
+            acp_transport(),
+            CatalogSource::OpencodeModels,
+            &script,
+        )
+        .await
+        .expect("blank or filtered-only output is an empty catalog");
         assert_eq!(catalog.source, CatalogSource::OpencodeModels);
         assert!(catalog.providers.is_empty());
     }
@@ -429,9 +470,14 @@ async fn opencode_adapter_refuses_nonzero_exit_and_oversized_output() {
         "opencode-nonzero",
         "printf 'openai/gpt-5.4\\n'\nexit 4\n",
     );
-    let refused = list_models("opencode", acp_transport(), &nonzero)
-        .await
-        .expect_err("non-zero exit refuses");
+    let refused = list_models(
+        "opencode",
+        acp_transport(),
+        CatalogSource::OpencodeModels,
+        &nonzero,
+    )
+    .await
+    .expect_err("non-zero exit refuses");
     assert_eq!(refused.code, Refusal::ProtocolError);
 
     let oversized = write_script(
@@ -439,9 +485,14 @@ async fn opencode_adapter_refuses_nonzero_exit_and_oversized_output() {
         "opencode-oversized",
         "yes aaaaaaaa | head -c 5000000\n",
     );
-    let refused = list_models("opencode", acp_transport(), &oversized)
-        .await
-        .expect_err("oversized output refuses");
+    let refused = list_models(
+        "opencode",
+        acp_transport(),
+        CatalogSource::OpencodeModels,
+        &oversized,
+    )
+    .await
+    .expect_err("oversized output refuses");
     assert_eq!(refused.code, Refusal::ProtocolError);
 }
 
@@ -450,16 +501,26 @@ async fn adapter_deadline_refuses_with_timeout() {
     let _env = EnvSentinels::install();
     let root = tempfile::tempdir().expect("temp root");
     let slow = write_script(root.path(), "kimi-slow", "exec sleep 30\n");
-    let refused = list_models("kimi", acp_transport(), &slow)
-        .await
-        .expect_err("deadline refuses");
+    let refused = list_models(
+        "kimi",
+        acp_transport(),
+        CatalogSource::KimiProviderList,
+        &slow,
+    )
+    .await
+    .expect_err("deadline refuses");
     assert_eq!(refused.code, Refusal::Timeout);
 }
 
 #[tokio::test]
-async fn acp_dispatch_requires_acp_transport_and_uses_entry_id() {
+async fn acp_dispatch_requires_acp_transport_and_uses_catalog_source() {
     let _env = EnvSentinels::install();
     let root = tempfile::tempdir().expect("temp root");
+
+    let driver = AcpDriver::new();
+    assert!(driver.supports_catalog(CatalogSource::KimiProviderList));
+    assert!(driver.supports_catalog(CatalogSource::OpencodeModels));
+    assert!(!driver.supports_catalog(CatalogSource::CodexModelList));
 
     let non_acp_marker = root.path().join("non-acp-spawned");
     let non_acp = write_script(
@@ -476,6 +537,7 @@ async fn acp_dispatch_requires_acp_transport_and_uses_entry_id() {
             protocol: "omp-rpc".to_owned(),
             args: Vec::new(),
         },
+        CatalogSource::KimiProviderList,
         &non_acp,
     )
     .await
@@ -483,21 +545,43 @@ async fn acp_dispatch_requires_acp_transport_and_uses_entry_id() {
     assert_eq!(refused.code, Refusal::Unsupported);
     assert!(!non_acp_marker.exists(), "non-ACP transport must not spawn");
 
-    let other_marker = root.path().join("other-id-spawned");
-    let other = write_script(
+    let other_record = root.path().join("other-record");
+    let output = format!("cat <<'KIMI_JSON'\n{KIMI_JSON}\nKIMI_JSON");
+    let other = write_script(root.path(), "kimi", &record_body(&other_record, &output));
+    let catalog = list_models(
+        "acp-other",
+        acp_transport(),
+        CatalogSource::KimiProviderList,
+        &other,
+    )
+    .await
+    .expect("declared catalog recipe does not depend on entry id");
+    assert_eq!(catalog.source, CatalogSource::KimiProviderList);
+    assert_eq!(
+        recorded_args(&record_lines(&other_record)),
+        vec!["provider", "list", "--json"]
+    );
+
+    let unsupported_marker = root.path().join("unsupported-spawned");
+    let unsupported = write_script(
         root.path(),
-        "kimi",
+        "acp-other-unsupported",
         &format!(
             "printf spawned > '{}'\ncat <<'KIMI_JSON'\n{KIMI_JSON}\nKIMI_JSON\n",
-            other_marker.display()
+            unsupported_marker.display()
         ),
     );
-    let refused = list_models("acp-other", acp_transport(), &other)
-        .await
-        .expect_err("dispatch uses entry id, not executable name");
+    let refused = list_models(
+        "acp-other",
+        acp_transport(),
+        CatalogSource::CodexModelList,
+        &unsupported,
+    )
+    .await
+    .expect_err("undeclared ACP catalog recipe refuses");
     assert_eq!(refused.code, Refusal::Unsupported);
     assert!(
-        !other_marker.exists(),
-        "unknown entry id must not spawn a binary named kimi"
+        !unsupported_marker.exists(),
+        "unsupported catalog recipe must not spawn"
     );
 }

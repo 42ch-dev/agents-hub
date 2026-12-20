@@ -14,9 +14,10 @@ use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, PureReasoning, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile,
-    StopReason, Transport, TurnFrame, TurnRequest, Usage, VerifiedRuntime,
+    FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, Usage,
+    VerifiedRuntime,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -182,7 +183,7 @@ impl Fixture {
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
         let manifest = Manifest::parse(
-            r#"{"version":1,"entries":[{"id":"claude","command":"claude","transport":{"native_sdk":{"sdk":"claude"}}}]}"#,
+            r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
         )
         .expect("fixture manifest");
         let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
@@ -377,7 +378,10 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
         driver.pure_reasoning_support(),
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
-    let report = driver.probe(&runtime, &registry).await.expect("probe");
+    let report = driver
+        .probe(&runtime, &registry, SessionProfile::Agentic)
+        .await
+        .expect("probe");
     assert_eq!(report.driver, DriverId::Claude);
     assert_eq!(
         report.support,
@@ -1341,20 +1345,20 @@ async fn probe_requires_protocol_evidence_for_silent_executable() {
     )
     .expect("silent script");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("script mode");
-    let runtime = VerifiedRuntime::verify(
-        "claude".to_owned(),
-        Transport::NativeSdk {
+    let bindings = vec![ProfileBinding {
+        id: "agentic".to_owned(),
+        profiles: vec![SessionProfile::Agentic],
+        transport: Transport::NativeSdk {
             sdk: Sdk::Claude,
             args: Vec::new(),
         },
-        &script,
-        Vec::new(),
-    )
-    .expect("verified script runtime");
+    }];
+    let runtime = VerifiedRuntime::verify("claude".to_owned(), bindings, None, &script)
+        .expect("verified script runtime");
     let handle = registry.issue(runtime);
     let started = Instant::now();
     let error = ClaudeDriver
-        .probe(&handle, &registry)
+        .probe(&handle, &registry, SessionProfile::Agentic)
         .await
         .expect_err("silent executable has no protocol evidence");
     assert_eq!(error.code, Refusal::CapabilityUnproven);

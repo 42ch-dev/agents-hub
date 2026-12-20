@@ -850,6 +850,11 @@ impl Driver for DshDriver {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
 
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        matches!(source, CatalogSource::DshDriverProfile)
+            && matches!(self.model_config, ModelConfig::Loopback(_))
+    }
+
     async fn list_models(
         &self,
         _runtime: &RuntimeHandle,
@@ -876,11 +881,15 @@ impl Driver for DshDriver {
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
-        validate_transport(&verified.transport)?;
+        let binding = verified
+            .binding_for_profile(profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
         let cwd = std::env::temp_dir();
         let attempt_id = SessionHandle::mint();
         let connected = spawn_connected(
@@ -912,10 +921,12 @@ impl Driver for DshDriver {
         Ok(ProbeReport {
             runtime: runtime.clone(),
             driver: self.id(),
+            profile,
             negotiated: support.to_capabilities(),
             support,
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
+            one_shot_support: self.one_shot_support(),
             handshake: started.elapsed(),
         })
     }
@@ -929,7 +940,10 @@ impl Driver for DshDriver {
         crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
-        validate_transport(&verified.transport)?;
+        let binding = verified
+            .binding_for_profile(options.profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
         if !cwd.is_dir() {
@@ -954,7 +968,10 @@ impl DshDriver {
         crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
-        validate_transport(&verified.transport)?;
+        let binding = verified
+            .binding_for_profile(options.profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
         if !cwd.is_dir() {
@@ -1419,6 +1436,17 @@ mod tests {
         assert_eq!(params.provider, config.provider);
         assert_eq!(params.model, config.model);
         assert_eq!(driver.clone().declared(), declared_capabilities());
+    }
+
+    #[test]
+    fn catalog_support_requires_the_active_loopback_config() {
+        for driver in [DshDriver::new(), DshDriver::default()] {
+            assert!(!driver.supports_catalog(CatalogSource::DshDriverProfile));
+        }
+        let driver = DshDriver::with_model_config(loopback_config("http://127.0.0.1:8080/v1"))
+            .expect("valid loopback config");
+        assert!(driver.supports_catalog(CatalogSource::DshDriverProfile));
+        assert!(!driver.supports_catalog(CatalogSource::CodexModelList));
     }
 
     #[tokio::test]

@@ -4,7 +4,8 @@ use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     Adaptation, AdaptationReason, AdaptationStatus, AgentsHub, Capabilities, CapabilitySupport,
-    CapabilitySupportSet, Driver, DriverId, ProbeReport, PureReasoningSupport, Refusal, Refused,
+    CapabilitySupportSet, CatalogSource, Driver, DriverId, OneShotSupport, ProbeReport,
+    ProfileBinding, ProfileBindingAdaptation, PureReasoningSupport, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, Transport, classify,
     collapse_verdicts,
 };
@@ -13,12 +14,17 @@ struct StubDriver {
     transport: Transport,
     supported_profiles: Vec<SessionProfile>,
     pure_reasoning_support: PureReasoningSupport,
+    one_shot_support: OneShotSupport,
+    catalogs: Vec<CatalogSource>,
 }
 
 #[async_trait::async_trait]
 impl Driver for StubDriver {
     fn id(&self) -> DriverId {
-        DriverId::Acp
+        match &self.transport {
+            Transport::Rpc { protocol, .. } if protocol == "omp-rpc" => DriverId::OmpRpc,
+            _ => DriverId::Acp,
+        }
     }
 
     fn transport(&self) -> Transport {
@@ -37,10 +43,19 @@ impl Driver for StubDriver {
         self.pure_reasoning_support
     }
 
+    fn one_shot_support(&self) -> OneShotSupport {
+        self.one_shot_support
+    }
+
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        self.catalogs.contains(&source)
+    }
+
     async fn probe(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         Err(Refusal::Unsupported.into())
     }
@@ -65,14 +80,26 @@ fn classify_precedence_covers_five_rows() {
             .find(|entry| entry.id == id)
             .unwrap_or_else(|| panic!("missing manifest entry {id}"))
     };
-    let transport = entry("opencode").transport.clone();
+    let entry = entry("opencode");
+    assert_eq!(
+        entry.bindings,
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::Acp {
+                args: vec!["acp".to_owned()],
+            },
+        }]
+    );
     let registered = AgentsHub::with_drivers(
         vec![Arc::new(StubDriver {
             transport: Transport::Acp {
                 args: vec!["--stub".to_owned()],
             },
-            supported_profiles: vec![SessionProfile::PureReasoning],
+            supported_profiles: vec![SessionProfile::Agentic],
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
+            one_shot_support: OneShotSupport::all(CapabilitySupport::Supported),
+            catalogs: Vec::new(),
         })],
         std::env::temp_dir(),
     );
@@ -81,24 +108,37 @@ fn classify_precedence_covers_five_rows() {
     let leak = "/tmp/host-home --profile sdk --mode rpc";
     let unobserved = CapabilitySupportSet::all(CapabilitySupport::Unobserved);
     let stub_support = CapabilitySupportSet::all(CapabilitySupport::NotImplemented);
-    let stub_profiles = vec![SessionProfile::PureReasoning];
+    let stub_profiles = vec![SessionProfile::Agentic];
     let stub_pure_reasoning = PureReasoningSupport::all(CapabilitySupport::Supported);
+    let stub_one_shot = OneShotSupport::all(CapabilitySupport::Supported);
     let check = |hub: &AgentsHub,
                  discovered: &Discovered,
                  expected: (AdaptationStatus, AdaptationReason),
+                 driver: Option<DriverId>,
                  support: CapabilitySupportSet,
                  supported_profiles: Vec<SessionProfile>,
-                 pure_reasoning_support: PureReasoningSupport| {
-        let adaptation = classify("opencode", &transport, discovered, hub);
+                 pure_reasoning_support: PureReasoningSupport,
+                 one_shot_support: OneShotSupport| {
+        let adaptation = classify(entry, discovered, hub);
         assert_eq!(
             adaptation,
             Adaptation {
                 entry: "opencode".to_owned(),
                 status: expected.0,
                 reason: expected.1,
-                support,
                 supported_profiles,
-                pure_reasoning_support,
+                profile_bindings: vec![ProfileBindingAdaptation {
+                    binding: "agentic".to_owned(),
+                    profile: SessionProfile::Agentic,
+                    status: expected.0,
+                    reason: expected.1,
+                    driver,
+                    support,
+                    pure_reasoning_support,
+                    one_shot_support,
+                }],
+                catalog_available: false,
+                catalog_source: None,
             },
             "verdict {discovered:?}"
         );
@@ -112,9 +152,11 @@ fn classify_precedence_covers_five_rows() {
             AdaptationStatus::ProbeFailed,
             AdaptationReason::DiscoveryProbeFailed,
         ),
+        None,
         unobserved,
         Vec::new(),
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
+        OneShotSupport::all(CapabilitySupport::Unobserved),
     );
     // Row 2: untrusted file payload is never forwarded and outranks a missing driver.
     check(
@@ -124,9 +166,11 @@ fn classify_precedence_covers_five_rows() {
             AdaptationStatus::ProbeFailed,
             AdaptationReason::UntrustedFile,
         ),
+        None,
         unobserved,
         Vec::new(),
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
+        OneShotSupport::all(CapabilitySupport::Unobserved),
     );
     // Row 3: missing driver outranks verified and not-installed verdicts.
     for discovered in [verified(), Discovered::NotInstalled] {
@@ -137,9 +181,11 @@ fn classify_precedence_covers_five_rows() {
                 AdaptationStatus::Unadapted,
                 AdaptationReason::DriverNotRegistered,
             ),
+            None,
             unobserved,
             Vec::new(),
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
+            OneShotSupport::all(CapabilitySupport::Unobserved),
         );
     }
     // Row 4: registered driver without an installed runtime.
@@ -147,18 +193,22 @@ fn classify_precedence_covers_five_rows() {
         &registered,
         &Discovered::NotInstalled,
         (AdaptationStatus::Unadapted, AdaptationReason::NotInstalled),
+        Some(DriverId::Acp),
         stub_support,
         stub_profiles.clone(),
         stub_pure_reasoning,
+        stub_one_shot,
     );
     // Row 5: a registered driver with an installed runtime is ready.
     check(
         &registered,
         &verified(),
         (AdaptationStatus::Ready, AdaptationReason::None),
+        Some(DriverId::Acp),
         stub_support,
         stub_profiles,
         stub_pure_reasoning,
+        stub_one_shot,
     );
 }
 
@@ -223,8 +273,8 @@ fn partial_is_not_a_status() {
 #[test]
 fn collapse_verdicts_verified_outranks_non_verified() {
     let manifest = Manifest::parse(
-        r#"{"version":1,"entries":[
-            {"id":"fixture","command":"fixture","aliases":["fixture-alias"],"transport":{"acp":{"args":[]}}}
+        r#"{"version":2,"entries":[
+            {"id":"fixture","command":"fixture","aliases":["fixture-alias"],"bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}
         ]}"#,
     )
     .expect("fixture manifest");
@@ -261,4 +311,122 @@ fn collapse_verdicts_verified_outranks_non_verified() {
         matches!(verdicts.get("fixture"), Some(Discovered::Verified(_))),
         "verified primary must survive later uninstalled aliases"
     );
+}
+
+#[test]
+fn classify_partial_driver_multi_binding_host_stays_consistent() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    let omp = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp manifest entry")
+        .clone();
+    assert_eq!(omp.bindings.len(), 2);
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(StubDriver {
+            transport: Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            supported_profiles: vec![SessionProfile::PureReasoning],
+            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
+            one_shot_support: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            catalogs: vec![CatalogSource::OmpRpcAvailableModels],
+        })],
+        std::env::temp_dir(),
+    );
+    let adaptation = classify(&omp, &Discovered::Verified(RuntimeHandle::mint()), &hub);
+    assert_eq!(adaptation.status, AdaptationStatus::Ready);
+    assert_eq!(adaptation.reason, AdaptationReason::None);
+    assert_eq!(
+        adaptation.supported_profiles,
+        vec![SessionProfile::PureReasoning]
+    );
+    assert_eq!(adaptation.profile_bindings.len(), 2);
+    let unobserved = CapabilitySupportSet::all(CapabilitySupport::Unobserved);
+    assert_eq!(
+        adaptation.profile_bindings[0],
+        ProfileBindingAdaptation {
+            binding: "acp".to_owned(),
+            profile: SessionProfile::Agentic,
+            status: AdaptationStatus::Unadapted,
+            reason: AdaptationReason::DriverNotRegistered,
+            driver: None,
+            support: unobserved,
+            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Unobserved),
+            one_shot_support: OneShotSupport::all(CapabilitySupport::Unobserved),
+        }
+    );
+    assert_eq!(
+        adaptation.profile_bindings[1],
+        ProfileBindingAdaptation {
+            binding: "pure_reasoning".to_owned(),
+            profile: SessionProfile::PureReasoning,
+            status: AdaptationStatus::Ready,
+            reason: AdaptationReason::None,
+            driver: Some(DriverId::OmpRpc),
+            support: CapabilitySupportSet::all(CapabilitySupport::NotImplemented),
+            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
+            one_shot_support: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        }
+    );
+    assert!(adaptation.catalog_available);
+    assert_eq!(
+        adaptation.catalog_source,
+        Some(CatalogSource::OmpRpcAvailableModels)
+    );
+}
+
+#[test]
+fn classify_catalog_availability_requires_verified_discovery_and_catalog_support() {
+    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    let opencode = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "opencode")
+        .expect("opencode manifest entry")
+        .clone();
+    let with_catalog = AgentsHub::with_drivers(
+        vec![Arc::new(StubDriver {
+            transport: Transport::Acp {
+                args: vec!["acp".to_owned()],
+            },
+            supported_profiles: vec![SessionProfile::Agentic],
+            pure_reasoning_support: PureReasoningSupport::all(
+                CapabilitySupport::ProtocolUnsupported,
+            ),
+            one_shot_support: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            catalogs: vec![CatalogSource::OpencodeModels],
+        })],
+        std::env::temp_dir(),
+    );
+    let without_catalog = AgentsHub::with_drivers(
+        vec![Arc::new(StubDriver {
+            transport: Transport::Acp {
+                args: vec!["acp".to_owned()],
+            },
+            supported_profiles: vec![SessionProfile::Agentic],
+            pure_reasoning_support: PureReasoningSupport::all(
+                CapabilitySupport::ProtocolUnsupported,
+            ),
+            one_shot_support: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            catalogs: Vec::new(),
+        })],
+        std::env::temp_dir(),
+    );
+    let verified = Discovered::Verified(RuntimeHandle::mint());
+
+    let available = classify(&opencode, &verified, &with_catalog);
+    assert!(available.catalog_available);
+    assert_eq!(
+        available.catalog_source,
+        Some(CatalogSource::OpencodeModels)
+    );
+    let not_installed = classify(&opencode, &Discovered::NotInstalled, &with_catalog);
+    assert!(!not_installed.catalog_available);
+    assert_eq!(not_installed.catalog_source, None);
+    let unsupported = classify(&opencode, &verified, &without_catalog);
+    assert!(!unsupported.catalog_available);
+    assert_eq!(unsupported.catalog_source, None);
 }

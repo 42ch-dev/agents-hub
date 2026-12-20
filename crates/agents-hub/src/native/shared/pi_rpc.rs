@@ -192,13 +192,17 @@ impl Driver for PiRpcDriver {
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
-        validate_transport(&verified.transport)?;
+        let binding = verified
+            .binding_for_profile(profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
         let cwd = std::env::temp_dir();
-        let (stdin, process) = spawn_process(&verified, &cwd).await?;
+        let (stdin, process) = spawn_process(&verified, binding.transport.args(), &cwd).await?;
         let session = PiRpcSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
@@ -239,10 +243,12 @@ impl Driver for PiRpcDriver {
                 Ok(ProbeReport {
                     runtime: runtime.clone(),
                     driver: DriverId::PiRpc,
+                    profile,
                     negotiated: support.to_capabilities(),
                     support,
                     supported_profiles: self.supported_profiles(),
                     pure_reasoning_support: self.pure_reasoning_support(),
+                    one_shot_support: self.one_shot_support(),
                     handshake: elapsed,
                 })
             }
@@ -268,7 +274,10 @@ impl Driver for PiRpcDriver {
         crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
-        validate_transport(&verified.transport)?;
+        let binding = verified
+            .binding_for_profile(options.profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
         let cwd = fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "pi RPC working directory is missing"))?;
         if !cwd.is_dir() {
@@ -277,7 +286,7 @@ impl Driver for PiRpcDriver {
                 "pi RPC working directory is not a directory",
             ));
         }
-        let (stdin, process) = spawn_process(&verified, &cwd).await?;
+        let (stdin, process) = spawn_process(&verified, binding.transport.args(), &cwd).await?;
         let session = PiRpcSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
@@ -406,9 +415,10 @@ async fn read_frames(stdout: ChildStdout, sender: mpsc::Sender<FrameEvent>) {
 
 async fn spawn_process(
     verified: &VerifiedRuntime,
+    launch_args: &[String],
     cwd: &Path,
 ) -> Result<(ChildStdin, Process), Refused> {
-    let args: Vec<OsString> = RPC_ARGS.iter().map(OsString::from).collect();
+    let args: Vec<OsString> = launch_args.iter().map(OsString::from).collect();
     let env = non_secret_env();
     let spawned = match Supervisor::new()
         .spawn(SpawnSpec {

@@ -113,6 +113,33 @@ impl PureReasoningSupport {
     }
 }
 
+/// OneShot-scoped support levels for structured output and deadline bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OneShotSupport {
+    /// The session returns a response matching the requested JSON Schema.
+    pub output_schema: CapabilitySupport,
+    /// The session enforces the caller-supplied deadline.
+    pub deadline: CapabilitySupport,
+}
+
+impl OneShotSupport {
+    /// Returns a set with both levels set to `level`.
+    #[must_use]
+    pub const fn all(level: CapabilitySupport) -> Self {
+        Self {
+            output_schema: level,
+            deadline: level,
+        }
+    }
+
+    /// Returns true when both OneShot support levels are `Supported`.
+    #[must_use]
+    pub const fn is_supported(&self) -> bool {
+        matches!(self.output_schema, CapabilitySupport::Supported)
+            && matches!(self.deadline, CapabilitySupport::Supported)
+    }
+}
+
 /// One support level per capability in `Capabilities::NAMES` order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySupportSet {
@@ -279,6 +306,33 @@ mod tests {
     }
 
     #[test]
+    fn one_shot_support_checks_both_levels_and_serializes_snake_case() {
+        let supported = OneShotSupport::all(CapabilitySupport::Supported);
+        assert!(supported.is_supported());
+        assert!(!OneShotSupport::all(CapabilitySupport::ProtocolUnsupported).is_supported());
+        assert!(
+            !OneShotSupport {
+                output_schema: CapabilitySupport::Supported,
+                deadline: CapabilitySupport::ProtocolUnsupported,
+            }
+            .is_supported()
+        );
+        let encoded = serde_json::to_value(supported).expect("serialize one shot support");
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "output_schema": "supported",
+                "deadline": "supported",
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<OneShotSupport>(encoded)
+                .expect("deserialize one shot support"),
+            supported
+        );
+    }
+
+    #[test]
     fn capability_support_set_names_align_with_capabilities() {
         let all = CapabilitySupportSet::all(CapabilitySupport::Supported);
         assert_eq!(Capabilities::NAMES.len(), 5);
@@ -358,12 +412,14 @@ mod tests {
     #[test]
     fn capability_support_matrix_matches_builtin_drivers() {
         use crate::{
-            AcpDriver, ClaudeDriver, CodexDriver, Driver, DshDriver, OmpRpcDriver, PiRpcDriver,
-            SessionProfile,
+            AcpDriver, CatalogSource, ClaudeDriver, CodexDriver, Driver, DshDriver, OmpRpcDriver,
+            PiRpcDriver, SessionProfile,
         };
         let s = CapabilitySupport::Supported;
         let n = CapabilitySupport::NotImplemented;
         let p = CapabilitySupport::ProtocolUnsupported;
+        let no_shot = OneShotSupport::all(p);
+        let yes_shot = OneShotSupport::all(s);
         let row =
             |streaming, cancel, permission_policy, mcp_injection, resume| CapabilitySupportSet {
                 streaming,
@@ -385,6 +441,8 @@ mod tests {
             CapabilitySupportSet,
             Vec<SessionProfile>,
             PureReasoningSupport,
+            OneShotSupport,
+            Vec<CatalogSource>,
             &'a dyn Driver,
         );
         let cases: [Case; 6] = [
@@ -393,6 +451,11 @@ mod tests {
                 row(s, s, s, s, s),
                 vec![SessionProfile::Agentic],
                 none,
+                no_shot,
+                vec![
+                    CatalogSource::KimiProviderList,
+                    CatalogSource::OpencodeModels,
+                ],
                 &acp,
             ),
             (
@@ -400,6 +463,8 @@ mod tests {
                 row(s, s, n, s, s),
                 vec![SessionProfile::Agentic],
                 none,
+                no_shot,
+                Vec::new(),
                 &claude,
             ),
             (
@@ -407,6 +472,8 @@ mod tests {
                 row(s, s, s, s, s),
                 vec![SessionProfile::Agentic, SessionProfile::OneShot],
                 none,
+                yes_shot,
+                vec![CatalogSource::CodexModelList],
                 &codex,
             ),
             (
@@ -414,6 +481,8 @@ mod tests {
                 row(s, s, n, p, n),
                 vec![SessionProfile::Agentic],
                 none,
+                no_shot,
+                Vec::new(),
                 &dsh,
             ),
             (
@@ -421,6 +490,8 @@ mod tests {
                 row(s, s, n, n, n),
                 vec![SessionProfile::PureReasoning],
                 pure,
+                no_shot,
+                vec![CatalogSource::OmpRpcAvailableModels],
                 &omp,
             ),
             (
@@ -428,10 +499,12 @@ mod tests {
                 row(s, s, p, p, p),
                 vec![SessionProfile::Agentic],
                 none,
+                no_shot,
+                Vec::new(),
                 &pi,
             ),
         ];
-        for (name, expected, profiles, pure_reasoning, driver) in cases {
+        for (name, expected, profiles, pure_reasoning, one_shot, catalogs, driver) in cases {
             assert_eq!(driver.support(), expected, "{name} support()");
             assert_eq!(
                 driver.declared(),
@@ -448,6 +521,25 @@ mod tests {
                 pure_reasoning,
                 "{name} pure_reasoning_support()"
             );
+            assert_eq!(
+                driver.one_shot_support(),
+                one_shot,
+                "{name} one_shot_support()"
+            );
+            for source in [
+                CatalogSource::CodexModelList,
+                CatalogSource::OmpRpcAvailableModels,
+                CatalogSource::KimiProviderList,
+                CatalogSource::OpencodeModels,
+                CatalogSource::DshDriverProfile,
+                CatalogSource::Fixture,
+            ] {
+                assert_eq!(
+                    driver.supports_catalog(source),
+                    catalogs.contains(&source),
+                    "{name} supports_catalog({source:?})"
+                );
+            }
             for capability in Capabilities::NAMES {
                 assert_eq!(
                     driver.support().support_for(capability),

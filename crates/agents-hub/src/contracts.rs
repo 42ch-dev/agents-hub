@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::acp_agent::{validate_mcp_servers, validate_resume};
-use super::capability::{CapabilitySupport, PureReasoningSupport};
+use super::capability::{CapabilitySupport, OneShotSupport, PureReasoningSupport};
 use super::handles::{RuntimeHandle, RuntimeRegistry, SessionHandle};
 use super::refusal::{Refusal, Refused};
 
@@ -180,7 +180,8 @@ pub enum PermissionMode {
 }
 
 /// The calling mode a session is admitted for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionProfile {
     /// A resident multi-turn agent session.
     Agentic,
@@ -535,6 +536,16 @@ pub enum Transport {
     },
 }
 
+impl Transport {
+    /// Returns the launch arguments carried by this transport variant.
+    #[must_use]
+    pub fn args(&self) -> &[String] {
+        match self {
+            Self::Acp { args } | Self::NativeSdk { args, .. } | Self::Rpc { args, .. } => args,
+        }
+    }
+}
+
 /// Observations produced by a driver handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeReport {
@@ -542,6 +553,8 @@ pub struct ProbeReport {
     pub runtime: RuntimeHandle,
     /// Driver that performed the handshake.
     pub driver: DriverId,
+    /// Session profile probed.
+    pub profile: SessionProfile,
     /// Declared capabilities intersected with observations.
     pub negotiated: super::Capabilities,
     /// Driver support levels after probe narrowing; `negotiated` is its projection.
@@ -550,6 +563,8 @@ pub struct ProbeReport {
     pub supported_profiles: Vec<SessionProfile>,
     /// PureReasoning-scoped seal and attestation support levels.
     pub pure_reasoning_support: PureReasoningSupport,
+    /// OneShot-scoped structured output and deadline support levels.
+    pub one_shot_support: OneShotSupport,
     /// Time spent completing the handshake.
     pub handshake: Duration,
 }
@@ -768,7 +783,8 @@ pub trait Driver: Send + Sync {
     ///
     /// Profile selection and admission query this method rather than comparing
     /// `required_capabilities()` alone; the default derivation also requires
-    /// `pure_reasoning_support().is_supported()` for `PureReasoning`.
+    /// `pure_reasoning_support().is_supported()` for `PureReasoning` and
+    /// `one_shot_support().is_supported()` for `OneShot`.
     fn supported_profiles(&self) -> Vec<SessionProfile> {
         let declared = self.declared();
         SessionProfile::ALL
@@ -782,7 +798,7 @@ pub trait Driver: Send + Sync {
                 }
                 SessionProfile::OneShot => {
                     declared.covers(OneShotTask::required_capabilities())
-                        && self.supports_one_shot()
+                        && self.one_shot_support().is_supported()
                 }
             })
             .collect()
@@ -791,7 +807,11 @@ pub trait Driver: Send + Sync {
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
-    /// Performs a handshake without sending a model prompt.
+    /// Returns OneShot-scoped structured output and deadline support levels.
+    fn one_shot_support(&self) -> OneShotSupport {
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+    }
+    /// Performs a handshake for one execution profile without sending a model prompt.
     ///
     /// # Errors
     ///
@@ -800,9 +820,11 @@ pub trait Driver: Send + Sync {
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused>;
-    /// Returns whether the driver supports the `one_shot` profile.
-    fn supports_one_shot(&self) -> bool {
+    /// Returns whether this driver can read a catalog from `source`.
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        let _ = source;
         false
     }
     /// Returns whether the driver accepts a per-session model override.
@@ -906,6 +928,7 @@ mod tests {
             &self,
             _runtime: &RuntimeHandle,
             _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
         ) -> Result<ProbeReport, Refused> {
             Err(Refusal::Unsupported.into())
         }
@@ -918,6 +941,31 @@ mod tests {
         ) -> Result<Box<dyn Session>, Refused> {
             Err(Refusal::Unsupported.into())
         }
+    }
+
+    #[test]
+    fn transport_args_returns_variant_launch_args() {
+        let args = vec!["--mode".to_owned(), "acp".to_owned()];
+        assert_eq!(
+            Transport::Acp { args: args.clone() }.args(),
+            args.as_slice()
+        );
+        assert_eq!(
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: args.clone()
+            }
+            .args(),
+            args.as_slice()
+        );
+        assert_eq!(
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: args.clone()
+            }
+            .args(),
+            args.as_slice()
+        );
     }
 
     #[tokio::test]
@@ -934,7 +982,7 @@ mod tests {
     struct ProfileStub {
         declared: super::super::Capabilities,
         pure_reasoning: PureReasoningSupport,
-        one_shot: bool,
+        one_shot: OneShotSupport,
     }
 
     #[async_trait]
@@ -955,7 +1003,7 @@ mod tests {
             self.pure_reasoning
         }
 
-        fn supports_one_shot(&self) -> bool {
+        fn one_shot_support(&self) -> OneShotSupport {
             self.one_shot
         }
 
@@ -963,6 +1011,7 @@ mod tests {
             &self,
             _runtime: &RuntimeHandle,
             _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
         ) -> Result<ProbeReport, Refused> {
             Err(Refusal::Unsupported.into())
         }
@@ -997,20 +1046,41 @@ mod tests {
             mcp_injection: true,
             resume: true,
         };
+        let unsupported_one_shot = OneShotSupport::all(CapabilitySupport::ProtocolUnsupported);
+        let supported_one_shot = OneShotSupport::all(CapabilitySupport::Supported);
         let cases = [
-            (agentic_only, none, false, vec![SessionProfile::Agentic]),
+            (
+                agentic_only,
+                none,
+                unsupported_one_shot,
+                vec![SessionProfile::Agentic],
+            ),
             (
                 streaming_only,
                 pure,
-                false,
+                unsupported_one_shot,
                 vec![SessionProfile::PureReasoning],
             ),
-            (streaming_only, none, true, vec![SessionProfile::OneShot]),
-            (all, pure, true, SessionProfile::ALL.to_vec()),
+            (
+                streaming_only,
+                none,
+                supported_one_shot,
+                vec![SessionProfile::OneShot],
+            ),
+            (
+                streaming_only,
+                none,
+                OneShotSupport {
+                    output_schema: CapabilitySupport::Supported,
+                    deadline: CapabilitySupport::ProtocolUnsupported,
+                },
+                Vec::new(),
+            ),
+            (all, pure, supported_one_shot, SessionProfile::ALL.to_vec()),
             (
                 super::super::Capabilities::default(),
                 pure,
-                true,
+                supported_one_shot,
                 Vec::new(),
             ),
         ];

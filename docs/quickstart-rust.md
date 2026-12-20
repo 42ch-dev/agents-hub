@@ -86,22 +86,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (name, verdict) in &report.candidates {
         match verdict {
             Discovered::Verified(handle) => {
-                let capabilities = hub.capabilities(handle)?;
-                println!("{name}: verified, streaming={}", capabilities.streaming);
-                let support = hub.capability_support(handle)?;
-                println!("{name}: streaming={:?}", support.streaming);
                 let profiles = hub.supported_profiles(handle)?;
-                let pure_reasoning = hub.pure_reasoning_support(handle)?;
+                let Some(profile) = profiles
+                    .iter()
+                    .copied()
+                    .find(|candidate| *candidate == SessionProfile::Agentic)
+                else {
+                    continue;
+                };
+                let capabilities = hub.capabilities_for(handle, profile)?;
+                println!("{name}: verified, streaming={}", capabilities.streaming);
+                let support = hub.capability_support_for(handle, profile)?;
+                println!("{name}: streaming={:?}", support.streaming);
+                let pure_reasoning = hub.pure_reasoning_support_for(handle, profile)?;
+                let one_shot = hub.one_shot_support_for(handle, profile)?;
                 println!(
                     "{name}: profiles {profiles:?}, pure_reasoning \
-                     zero_tool_seal={} destination_attestation={}",
+                     zero_tool_seal={} destination_attestation={}, one_shot \
+                     output_schema={} deadline={}",
                     pure_reasoning.zero_tool_seal.as_str(),
-                    pure_reasoning.destination_attestation.as_str()
+                    pure_reasoning.destination_attestation.as_str(),
+                    one_shot.output_schema.as_str(),
+                    one_shot.deadline.as_str()
                 );
-                match hub.probe(handle).await {
+                match hub.probe_for(handle, profile).await {
                     Ok(probe) => println!(
-                        "{name}: probe ok, driver={:?}, support={:?}",
-                        probe.driver, probe.support
+                        "{name}: probe ok, profile={:?}, driver={:?}, support={:?}",
+                        probe.profile, probe.driver, probe.support
                     ),
                     Err(error) => println!("{name}: probe refused: {}", error.code.as_str()),
                 }
@@ -138,6 +149,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Notes:
 
+- Built-in `harnesses.json` is schema version 2: each manifest entry is a host with
+  ordered `bindings: Vec<ProfileBinding>` (`{ id, profiles, transport }`) and an
+  optional host-level `catalog: Option<CatalogBinding>` (`{ binding, source }`).
+  Discovery verifies one executable per host and issues one `RuntimeHandle`.
 - `ProbeEnv { shell, home, uid, deadline, env }` feeds discovery: `shell` selects the
   login shell probe, `home` is used for PATH enrichment, `uid` drives executable trust
   checks, `deadline` bounds the shell batch, and `env` supplies PATH-enrichment
@@ -148,50 +163,55 @@ Notes:
   `permission_policy`, `mcp_injection` and `resume` (`Capabilities::NAMES` order);
   a bool is `true` only when its `CapabilitySupport` level is `Supported`, so the
   bools are the conservative projection of `CapabilitySupportSet`.
-  `AgentsHub::capability_support(&handle)` returns the driver's five levels
-  (`Supported`, `NotImplemented`, `ProtocolUnsupported`, `Unobserved`) in
-  `Capabilities::NAMES` order.
-- `PureReasoningSupport { zero_tool_seal, destination_attestation }` holds the two
-  PureReasoning-scoped support levels (serde snake_case), with
-  `PureReasoningSupport::all(level)` and `is_supported()` (true only when both
-  levels are `Supported`). `Driver::pure_reasoning_support()` defaults to all
-  `ProtocolUnsupported`; `omp-rpc` overrides both levels to `Supported`. `Session`
-  also exposes `pure_reasoning_support()` for the prelude gate.
+  `AgentsHub::capability_support_for(&handle, profile)` returns the driver bound to
+  that profile's five levels (`Supported`, `NotImplemented`, `ProtocolUnsupported`,
+  `Unobserved`) in `Capabilities::NAMES` order. Profile-scoped queries resolve the
+  verified binding that owns `profile`, then the driver matching that binding's
+  transport by `same_transport`, and return `UNSUPPORTED` when either is absent;
+  `AgentsHub::supported_profiles(&handle)` is host-level and lists only profiles
+  on verified bindings whose registered driver admits them, in `SessionProfile::ALL`
+  order.
+- `PureReasoningSupport { zero_tool_seal, destination_attestation }` and
+  `OneShotSupport { output_schema, deadline }` hold the two profile-scoped support
+  levels (serde snake_case), each with `all(level)` and `is_supported()` (true only
+  when both levels are `Supported`). `Driver::pure_reasoning_support()` and
+  `Driver::one_shot_support()` default to all `ProtocolUnsupported`; `omp-rpc`
+  overrides PureReasoning levels to `Supported`, and `codex` overrides OneShot
+  levels to `Supported`. `Session` also exposes `pure_reasoning_support()` for the
+  prelude gate.
 - `Driver::supported_profiles() -> Vec<SessionProfile>` returns the admitted
   profiles in `SessionProfile::ALL` order (`Agentic`, `PureReasoning`, `OneShot`)
   and defaults to deriving them from `declared()`, `pure_reasoning_support()` and
-  `supports_one_shot()`. `AgentsHub::supported_profiles(&handle)` and
-  `AgentsHub::pure_reasoning_support(&handle)` are synchronous and return the same
-  refusals as `capabilities` (`UNKNOWN_RUNTIME`, `UNSUPPORTED`). Built-in
-  overrides: `acp`, `claude`, `dsh` and `pi-rpc` return `[Agentic]`, `codex`
-  returns `[Agentic, OneShot]`, and `omp-rpc` returns `[PureReasoning]`.
+  `one_shot_support()`. `AgentsHub::capabilities_for`,
+  `capability_support_for`, `pure_reasoning_support_for`, `one_shot_support_for`
+  and `probe_for` take the profile and return `UNKNOWN_RUNTIME` or `UNSUPPORTED`
+  from the binding and driver lookup. Built-in overrides: `acp`, `claude`, `dsh`
+  and `pi-rpc` return `[Agentic]`, `codex` returns `[Agentic, OneShot]`, and
+  `omp-rpc` returns `[PureReasoning]`.
 - `Driver::support()` defaults to projecting `declared()`, so a third-party
-  `Driver` implementation using the existing trait methods keeps compiling
-  without overriding it. This source compatibility covers the boolean API and
-  driver trait defaults only: `ProbeReport.support`,
-  `ProbeReport.supported_profiles`, `ProbeReport.pure_reasoning_support`,
-  `Adaptation.support`, `Adaptation.supported_profiles` and
-  `Adaptation.pure_reasoning_support` are additive required fields, so existing
-  struct literals must add them and exhaustive patterns must bind them. Migration:
-  set a `ProbeReport` literal's `support` from the driver's levels (narrowed with
-  handshake evidence when available), copy `supported_profiles` and
-  `pure_reasoning_support` from the driver, and derive
-  `negotiated = support.to_capabilities()`; set an `Adaptation` literal from the
-  registered driver's values, or all-`Unobserved` support, `Vec::new()`
-  supported profiles and all-`Unobserved` PureReasoning levels when no driver is
-  registered.
-- `ProbeReport.support` and `Adaptation.support` carry the same five core levels.
-  Probe narrowing applies to handshake-derived observations: a driver whose probe
-  observes handshake features marks a `Supported` level not observed as
-  `Unobserved` and its negotiated bool `false`, leaving non-`Supported` levels
-  unchanged. ACP narrows only `resume` from `loadSession` to
-  `Supported`/`ProtocolUnsupported` (unadvertised/false is `ProtocolUnsupported`,
-  not `Unobserved`) and keeps `mcp_injection` `Supported` from the ACP v1
-  mandatory stdio baseline; `mcpCapabilities` only gates HTTP/SSE transport at
-  session mapping. `Unobserved` means declared by the driver but not confirmed on
-  this host and is not a failure (hard probe failures stay `ProbeFailed`/refused);
-  `AdaptationStatus::Ready` means a trusted installed runtime plus a registered
-  driver for its transport, never that all capabilities are supported.
+  `Driver` implementation using existing trait methods keeps compiling without
+  overriding it. Trait defaults now include `one_shot_support()` (all
+  `ProtocolUnsupported`) and `supports_catalog(source)` (false), while `probe`
+  takes the requested profile and the OneShot gate is `one_shot_support()`. The v2
+  `ProbeReport` literal requires `runtime`, `driver`, `profile`, `negotiated`,
+  `support`, `supported_profiles`, `pure_reasoning_support`, `one_shot_support`
+  and `handshake`; copy profile-scoped metadata from the driver and set
+  `profile` to the profile the probe was called for.
+- `ProbeReport.support` and each `ProfileBindingAdaptation.support` row carry the
+  same five core levels; `Adaptation` has `profile_bindings` rows plus host-level
+  `catalog_available` and `catalog_source` instead of flat `support` or
+  `pure_reasoning_support`. Probe narrowing applies to handshake-derived
+  observations: a driver whose probe observes handshake features marks a
+  `Supported` level not observed as `Unobserved` and its negotiated bool `false`,
+  leaving non-`Supported` levels unchanged. ACP narrows only `resume` from
+  `loadSession` to `Supported`/`ProtocolUnsupported` (unadvertised/false is
+  `ProtocolUnsupported`, not `Unobserved`) and keeps `mcp_injection` `Supported`
+  from the ACP v1 mandatory stdio baseline; `mcpCapabilities` only gates HTTP/SSE
+  transport at session mapping. `Unobserved` means declared by the driver but not
+  confirmed on this host and is not a failure (hard probe failures stay
+  `ProbeFailed`/refused); a `Ready` binding row means a verified installed runtime,
+  a registered driver for the binding transport and a driver admitting that
+  profile, never that all capabilities are supported.
 - A `FrameSink::push` call receives each ordered `TurnFrame` (`Text`, `Thought`,
   `ToolCall`, `ToolCallUpdate`, `Status`). Keep delivery ordered and return a refusal if
   you can no longer accept frames.
@@ -207,16 +227,22 @@ Notes:
 - The example builds with the crate's dev-dependencies; in your own binary add
   `tokio = { version = "1", features = ["macros", "rt-multi-thread"] }`.
 
-For `pure_reasoning`, use `SessionProfile::PureReasoning` with an `omp-rpc` runtime
-and a `TurnRequest::PureReasoning(PureReasoning::new(destination, prompt, schema)?)`.
-For `one_shot`, use `SessionProfile::OneShot` with `codex` and `TurnRequest::OneShot`.
-Admission checks that the driver's `supported_profiles()` contains the requested
-profile before any spawn. `PureReasoning::required_capabilities()` returns only the
-core `streaming` requirement; profile selection queries `supported_profiles()`
-(whose PureReasoning derivation also requires `pure_reasoning_support().is_supported()`).
-The seal steps and refusal semantics of `Attestation::check_prelude` stay intact.
-See [concepts and security](concepts-and-security.md) for the admission rules and
-seal checks.
+For `pure_reasoning`, use `SessionProfile::PureReasoning` with a runtime whose
+verified binding owns `pure_reasoning` and whose driver is `omp-rpc`, and a
+`TurnRequest::PureReasoning(PureReasoning::new(destination, prompt, schema)?)`.
+For `one_shot`, use `SessionProfile::OneShot` with a `codex` runtime binding owning
+`one_shot` and `TurnRequest::OneShot`. Admission resolves the verified binding
+owning the requested profile, the driver for that binding transport by
+`same_transport`, and then checks that the driver's `supported_profiles()` contains
+the profile before any spawn. `PureReasoning::required_capabilities()` returns only
+the core `streaming` requirement; profile selection queries `supported_profiles()`
+(whose PureReasoning derivation also requires
+`pure_reasoning_support().is_supported()` and whose OneShot derivation requires
+`one_shot_support().is_supported()`). `AgentsHub::list_models(&handle)` resolves
+only the verified host catalog binding, independently of the active profile. The
+seal steps and refusal semantics of `Attestation::check_prelude` stay intact. See
+[concepts and security](concepts-and-security.md) for the admission rules and seal
+checks.
 
 ## Resume and MCP servers
 
@@ -334,10 +360,12 @@ let handle = hub
 ```
 
 `register_acp_agent` validates the specification, resolves `program` (a bare name) on
-the login PATH, verifies executable trust, and returns an opaque `RuntimeHandle` bound
-to the ACP transport. The id must not collide with a built-in entry or spelling.
-`env_keys` may forward only validated host environment variable names; base allowlist
-names and `FIXTURE_`/`LD_`/`DYLD_` prefixes are reserved.
+the login PATH, verifies executable trust, wraps the specification as one
+`ProfileBinding { id: "acp", profiles: [SessionProfile::Agentic], transport: Acp {
+args: spec.argv } }` with no catalog binding, and returns an opaque `RuntimeHandle`.
+The id must not collide with a built-in entry or spelling. `env_keys` may forward
+only validated host environment variable names; base allowlist names and
+`FIXTURE_`/`LD_`/`DYLD_` prefixes are reserved.
 
 ## Run the repository example
 
@@ -348,5 +376,5 @@ cargo run -p agents-hub --example discover_and_run --features all-drivers
 ```
 
 When no supported harness is installed, the example prints the empty-install state
-cleanly. See [supported harnesses](supported-harnesses.md) for the 26 built-in entries,
+cleanly. See [supported harnesses](supported-harnesses.md) for the 26 built-in hosts,
 capability support levels and verification tiers.

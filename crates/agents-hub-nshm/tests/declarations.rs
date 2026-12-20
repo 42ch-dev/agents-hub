@@ -38,9 +38,10 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "entry: string;",
         "status: string;",
         "reason: string;",
-        "support: CapabilitySupportView;",
         "supportedProfiles: (SessionProfileView)[];",
-        "pureReasoningSupport: PureReasoningSupportView;",
+        "profileBindings: (ProfileBindingView)[];",
+        "catalogAvailable: boolean;",
+        "catalogSource?: string | null;",
     ] {
         assert!(
             dts.contains(field),
@@ -65,11 +66,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
     for signature in [
         "static open(options?: OpenOptions | null): Promise<AgentsHub>",
         "discover(): Promise<DiscoveryView>",
-        "capabilities(runtime: RuntimeView): CapabilityView",
-        "capabilitySupport(runtime: RuntimeView): CapabilitySupportView",
+        "capabilitiesFor(runtime: RuntimeView, profile: SessionProfileView): CapabilityView",
+        "capabilitySupportFor(runtime: RuntimeView, profile: SessionProfileView): CapabilitySupportView",
         "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
-        "pureReasoningSupport(runtime: RuntimeView): PureReasoningSupportView",
-        "probe(runtime: RuntimeView): Promise<ProbeView>",
+        "pureReasoningSupportFor(runtime: RuntimeView, profile: SessionProfileView): PureReasoningSupportView",
+        "oneShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): OneShotSupportView",
+        "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
         "registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>",
@@ -135,7 +137,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 15] = [
+    let expectations: [(&str, &[&str]); 17] = [
         ("SpellingView", &["spelling: string;", "entry: string;"]),
         (
             "CapabilityView",
@@ -153,9 +155,30 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "entry: string;",
                 "status: string;",
                 "reason: string;",
-                "support: CapabilitySupportView;",
                 "supportedProfiles: (SessionProfileView)[];",
+                "profileBindings: (ProfileBindingView)[];",
+                "catalogAvailable: boolean;",
+                "catalogSource?: string | null;",
+            ],
+        ),
+        (
+            "ProfileBindingView",
+            &[
+                "binding: string;",
+                "profile: SessionProfileView;",
+                "status: string;",
+                "reason: string;",
+                "driver?: string | null;",
+                "support: CapabilitySupportView;",
                 "pureReasoningSupport: PureReasoningSupportView;",
+                "oneShotSupport: OneShotSupportView;",
+            ],
+        ),
+        (
+            "OneShotSupportView",
+            &[
+                "outputSchema: CapabilitySupport;",
+                "deadline: CapabilitySupport;",
             ],
         ),
         (
@@ -163,10 +186,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
             &[
                 "runtime: RuntimeView;",
                 "driver: string;",
+                "profile: SessionProfileView;",
                 "negotiated: CapabilityView;",
                 "support: CapabilitySupportView;",
                 "supportedProfiles: (SessionProfileView)[];",
                 "pureReasoningSupport: PureReasoningSupportView;",
+                "oneShotSupport: OneShotSupportView;",
                 "handshakeMs: number;",
             ],
         ),

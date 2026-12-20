@@ -13,9 +13,9 @@ use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, ReclaimClass, Supervisor, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, PureReasoning, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile,
-    StopReason, Transport, TurnFrame, TurnRequest,
+    FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
 use serde_json::{Value, json};
@@ -154,7 +154,7 @@ impl Fixture {
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
         let manifest = Manifest::parse(
-            r#"{"version":1,"entries":[{"id":"pi","command":"pi","transport":{"rpc":{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}]}"#,
+            r#"{"version":2,"entries":[{"id":"pi","command":"pi","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"rpc":{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}]}]}"#,
         )
         .expect("fixture manifest");
         let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
@@ -426,7 +426,7 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
     );
     let before = temp_probe_dirs();
     let report = driver
-        .probe(&runtime, &registry)
+        .probe(&runtime, &registry, SessionProfile::Agentic)
         .await
         .expect("probe handshake");
     assert_eq!(
@@ -457,14 +457,18 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
 
     let wrong = agents_hub::VerifiedRuntime::verify(
         "wrong".to_owned(),
-        Transport::Acp { args: Vec::new() },
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::Acp { args: Vec::new() },
+        }],
+        None,
         &fixture.home.join("bin/pi"),
-        Vec::new(),
     )
     .expect("verified fixture");
     let wrong_runtime = registry.issue(wrong);
     let error = driver
-        .probe(&wrong_runtime, &registry)
+        .probe(&wrong_runtime, &registry, SessionProfile::Agentic)
         .await
         .expect_err("wrong transport");
     assert_eq!(error.code, Refusal::Unsupported);
@@ -1180,7 +1184,7 @@ async fn live_probe_tool(tool: &str) -> String {
         env: HashMap::new(),
     };
     let manifest = Manifest::parse(&format!(
-        r#"{{"version":1,"entries":[{{"id":"{tool}","command":"{tool}","transport":{{"rpc":{{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}}}}]}}"#
+        r#"{{"version":2,"entries":[{{"id":"{tool}","command":"{tool}","bindings":[{{"id":"agentic","profiles":["agentic"],"transport":{{"rpc":{{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}}}}]}}]}}"#
     ))
     .expect("live pi rpc manifest");
     let registry = RuntimeRegistry::new();

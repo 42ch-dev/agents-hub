@@ -21,9 +21,9 @@ use agents_hub::supervise::{
     SpawnSpec, StdioMode, Supervisor, TreeExit, TreeStdio,
 };
 use agents_hub::{
-    CapabilitySupport, Driver, FrameSink, PermissionMode, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, VerifiedRuntime,
+    CapabilitySupport, Driver, FrameSink, PermissionMode, ProfileBinding, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -314,8 +314,13 @@ fn manifest_args(peer: &str) -> Result<Vec<String>, String> {
         .as_array()
         .and_then(|entries| entries.iter().find(|entry| entry["id"] == peer))
         .ok_or_else(|| format!("manifest entry missing for {peer}"))?;
-    entry["transport"]["acp"]["args"]
+    entry["bindings"]
         .as_array()
+        .and_then(|bindings| {
+            bindings
+                .iter()
+                .find_map(|binding| binding["transport"]["acp"]["args"].as_array())
+        })
         .ok_or_else(|| format!("manifest ACP args missing for {peer}"))?
         .iter()
         .map(|arg| {
@@ -327,12 +332,19 @@ fn manifest_args(peer: &str) -> Result<Vec<String>, String> {
 }
 
 fn runtime(program: &Path, args: &[String]) -> Result<(RuntimeRegistry, RuntimeHandle), String> {
-    let transport = Transport::Acp {
-        args: args.to_vec(),
-    };
-    let verified =
-        VerifiedRuntime::verify("loopback-acp".to_owned(), transport, program, args.to_vec())
-            .map_err(|error| format!("runtime verify failed: {:?}", error.code))?;
+    let verified = VerifiedRuntime::verify(
+        "loopback-acp".to_owned(),
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::Acp {
+                args: args.to_vec(),
+            },
+        }],
+        None,
+        program,
+    )
+    .map_err(|error| format!("runtime verify failed: {:?}", error.code))?;
     let registry = RuntimeRegistry::new();
     let handle = registry.issue(verified);
     Ok((registry, handle))
@@ -838,15 +850,18 @@ async fn run_advertise_child(peer: &str) {
     let wrapper =
         sandbox_wrapper(&home, &format!("{peer}-probe"), &program).expect("private probe wrapper");
     let (registry, handle) = runtime(&wrapper, &args).unwrap_or_else(|detail| panic!("{detail}"));
-    let report = timeout(OPEN_BUDGET, AcpDriver::new().probe(&handle, &registry))
-        .await
-        .unwrap_or_else(|_| panic!("ACP advertise probe timed out for {peer}"))
-        .unwrap_or_else(|error| {
-            panic!(
-                "ACP advertise probe refused for {peer}: {:?} {}",
-                error.code, error.message
-            )
-        });
+    let report = timeout(
+        OPEN_BUDGET,
+        AcpDriver::new().probe(&handle, &registry, SessionProfile::Agentic),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("ACP advertise probe timed out for {peer}"))
+    .unwrap_or_else(|error| {
+        panic!(
+            "ACP advertise probe refused for {peer}: {:?} {}",
+            error.code, error.message
+        )
+    });
     assert_eq!(
         report.support.resume,
         CapabilitySupport::Supported,

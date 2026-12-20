@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::discovery::Discovered;
 use crate::hub::AgentsHub;
-use crate::manifest::Manifest;
+use crate::manifest::{Entry, Manifest};
 use crate::{
-    CapabilitySupport, CapabilitySupportSet, PureReasoningSupport, SessionProfile, Transport,
+    CapabilitySupport, CapabilitySupportSet, CatalogSource, DriverId, OneShotSupport,
+    PureReasoningSupport, SessionProfile,
 };
 
 /// How far a manifest entry can be adapted on this host.
@@ -46,7 +47,7 @@ pub enum AdaptationReason {
     None,
     /// Discovery did not report the entry's command.
     NotInstalled,
-    /// No registered driver serves the entry's transport.
+    /// No registered driver serves the entry's transport or profile.
     DriverNotRegistered,
     /// Discovery found a file that failed trust checks.
     UntrustedFile,
@@ -77,21 +78,44 @@ impl AdaptationReason {
     }
 }
 
+/// The adaptation verdict for one `(binding, profile)` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileBindingAdaptation {
+    /// Binding identifier.
+    pub binding: String,
+    /// Execution profile owned by the binding.
+    pub profile: SessionProfile,
+    /// Binding adaptation status.
+    pub status: AdaptationStatus,
+    /// Stable machine-readable reason.
+    pub reason: AdaptationReason,
+    /// Registered driver identifier, when a driver serves the binding transport.
+    pub driver: Option<DriverId>,
+    /// Driver support levels, or all `Unobserved` when no driver is registered.
+    pub support: CapabilitySupportSet,
+    /// PureReasoning-scoped support, or all `Unobserved` when no driver is registered.
+    pub pure_reasoning_support: PureReasoningSupport,
+    /// OneShot-scoped support, or all `Unobserved` when no driver is registered.
+    pub one_shot_support: OneShotSupport,
+}
+
 /// The adaptation verdict for one manifest entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Adaptation {
     /// Manifest entry identifier.
     pub entry: String,
-    /// Adaptation status.
+    /// Aggregated host adaptation status.
     pub status: AdaptationStatus,
     /// Stable machine-readable reason.
     pub reason: AdaptationReason,
-    /// Driver support levels, or all `Unobserved` when no driver is registered.
-    pub support: CapabilitySupportSet,
-    /// Declared session profiles, or empty when no driver is registered.
+    /// Deduplicated driver-admitted binding profiles in `SessionProfile::ALL` order.
     pub supported_profiles: Vec<SessionProfile>,
-    /// PureReasoning-scoped support, or all `Unobserved` when no driver is registered.
-    pub pure_reasoning_support: PureReasoningSupport,
+    /// Per-binding, per-profile adaptation rows in manifest order.
+    pub profile_bindings: Vec<ProfileBindingAdaptation>,
+    /// Whether the host catalog binding resolves to a registered catalog driver.
+    pub catalog_available: bool,
+    /// Catalog recipe vocabulary when available; `None` otherwise.
+    pub catalog_source: Option<CatalogSource>,
 }
 
 fn verdict_rank(discovered: &Discovered) -> u8 {
@@ -127,74 +151,171 @@ pub fn collapse_verdicts(
     verdicts
 }
 
-/// Classifies one manifest entry with first-match-wins precedence:
-/// probe failure, untrusted file, missing driver, not installed, else ready.
-#[must_use]
-pub fn classify(
-    entry_id: &str,
-    transport: &Transport,
+fn binding_verdict(
     discovered: &Discovered,
-    hub: &AgentsHub,
-) -> Adaptation {
-    let driver = hub.driver(transport).ok();
-    let support = driver.as_ref().map_or_else(
-        || CapabilitySupportSet::all(CapabilitySupport::Unobserved),
-        |driver| driver.support(),
-    );
-    let supported_profiles = driver
-        .as_ref()
-        .map_or_else(Vec::new, |driver| driver.supported_profiles());
-    let pure_reasoning_support = driver.as_ref().map_or_else(
-        || PureReasoningSupport::all(CapabilitySupport::Unobserved),
-        |driver| driver.pure_reasoning_support(),
-    );
-    let verdict = |status, reason| Adaptation {
-        entry: entry_id.to_owned(),
-        status,
-        reason,
-        support,
-        supported_profiles: supported_profiles.clone(),
-        pure_reasoning_support,
-    };
-    if matches!(discovered, Discovered::ProbeFailed(_)) {
-        return verdict(
+    driver_present: bool,
+    profile_admitted: bool,
+) -> (AdaptationStatus, AdaptationReason) {
+    match discovered {
+        Discovered::ProbeFailed(_) => (
             AdaptationStatus::ProbeFailed,
             AdaptationReason::DiscoveryProbeFailed,
-        );
-    }
-    if matches!(discovered, Discovered::UntrustedFile(_)) {
-        return verdict(
+        ),
+        Discovered::UntrustedFile(_) => (
             AdaptationStatus::ProbeFailed,
             AdaptationReason::UntrustedFile,
-        );
-    }
-    if driver.is_none() {
-        return verdict(
+        ),
+        _ if !driver_present || !profile_admitted => (
             AdaptationStatus::Unadapted,
             AdaptationReason::DriverNotRegistered,
+        ),
+        Discovered::NotInstalled => (AdaptationStatus::Unadapted, AdaptationReason::NotInstalled),
+        Discovered::Verified(_) => (AdaptationStatus::Ready, AdaptationReason::None),
+    }
+}
+
+/// Classifies one manifest entry with first-match-wins precedence per row:
+/// probe failure, untrusted file, missing driver/profile, not installed, else ready.
+#[must_use]
+pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adaptation {
+    let mut rows = Vec::new();
+    for binding in &entry.bindings {
+        let driver = hub.driver(&binding.transport).ok();
+        let driver_id = driver.as_ref().map(|driver| driver.id());
+        let support = driver.as_ref().map_or_else(
+            || CapabilitySupportSet::all(CapabilitySupport::Unobserved),
+            |driver| driver.support(),
         );
+        let pure_reasoning_support = driver.as_ref().map_or_else(
+            || PureReasoningSupport::all(CapabilitySupport::Unobserved),
+            |driver| driver.pure_reasoning_support(),
+        );
+        let one_shot_support = driver.as_ref().map_or_else(
+            || OneShotSupport::all(CapabilitySupport::Unobserved),
+            |driver| driver.one_shot_support(),
+        );
+        let admitted_profiles = driver
+            .as_ref()
+            .map(|driver| driver.supported_profiles())
+            .unwrap_or_default();
+        for profile in &binding.profiles {
+            let (status, reason) = binding_verdict(
+                discovered,
+                driver.as_ref().is_some(),
+                admitted_profiles.contains(profile),
+            );
+            rows.push(ProfileBindingAdaptation {
+                binding: binding.id.clone(),
+                profile: *profile,
+                status,
+                reason,
+                driver: driver_id,
+                support,
+                pure_reasoning_support,
+                one_shot_support,
+            });
+        }
     }
-    if matches!(discovered, Discovered::NotInstalled) {
-        return verdict(AdaptationStatus::Unadapted, AdaptationReason::NotInstalled);
+
+    let supported_profiles = SessionProfile::ALL
+        .iter()
+        .copied()
+        .filter(|profile| {
+            entry.bindings.iter().any(|binding| {
+                binding.profiles.contains(profile)
+                    && hub
+                        .driver(&binding.transport)
+                        .is_ok_and(|driver| driver.supported_profiles().contains(profile))
+            })
+        })
+        .collect();
+
+    let (catalog_available, catalog_source) = match (discovered, &entry.catalog) {
+        (Discovered::Verified(_), Some(catalog)) => {
+            let available = entry
+                .bindings
+                .iter()
+                .find(|binding| binding.id == catalog.binding)
+                .and_then(|binding| hub.driver(&binding.transport).ok())
+                .is_some_and(|driver| driver.supports_catalog(catalog.source));
+            if available {
+                (true, Some(catalog.source))
+            } else {
+                (false, None)
+            }
+        }
+        _ => (false, None),
+    };
+
+    let (status, reason) = match discovered {
+        Discovered::ProbeFailed(_) => (
+            AdaptationStatus::ProbeFailed,
+            AdaptationReason::DiscoveryProbeFailed,
+        ),
+        Discovered::UntrustedFile(_) => (
+            AdaptationStatus::ProbeFailed,
+            AdaptationReason::UntrustedFile,
+        ),
+        _ if rows.iter().any(|row| row.status == AdaptationStatus::Ready) => {
+            (AdaptationStatus::Ready, AdaptationReason::None)
+        }
+        _ if rows
+            .iter()
+            .any(|row| row.reason == AdaptationReason::DriverNotRegistered) =>
+        {
+            (
+                AdaptationStatus::Unadapted,
+                AdaptationReason::DriverNotRegistered,
+            )
+        }
+        _ if rows
+            .iter()
+            .any(|row| row.reason == AdaptationReason::NotInstalled) =>
+        {
+            (AdaptationStatus::Unadapted, AdaptationReason::NotInstalled)
+        }
+        _ => (
+            AdaptationStatus::Unadapted,
+            AdaptationReason::DriverNotRegistered,
+        ),
+    };
+
+    Adaptation {
+        entry: entry.id.clone(),
+        status,
+        reason,
+        supported_profiles,
+        profile_bindings: rows,
+        catalog_available,
+        catalog_source,
     }
-    verdict(AdaptationStatus::Ready, AdaptationReason::None)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::RuntimeHandle;
-    use crate::manifest::Entry;
+    use crate::manifest::{CatalogBinding, ProfileBinding};
+    use crate::{
+        Capabilities, Driver, DriverId, ProbeReport, Refusal, Refused, RuntimeHandle,
+        RuntimeRegistry, Session, SessionOptions, Transport,
+    };
 
     fn test_manifest() -> Manifest {
         Manifest {
-            version: 1,
+            version: 2,
             entries: vec![Entry {
                 id: "tool".to_owned(),
                 display_name: None,
                 command: Some("tool".to_owned()),
                 aliases: vec!["tool-alias".to_owned()],
-                transport: Transport::Acp { args: Vec::new() },
+                bindings: vec![ProfileBinding {
+                    id: "agentic".to_owned(),
+                    profiles: vec![SessionProfile::Agentic],
+                    transport: Transport::Acp { args: Vec::new() },
+                }],
+                catalog: None,
                 probe: None,
             }],
         }
@@ -206,6 +327,81 @@ mod tests {
             2 => Discovered::UntrustedFile("untrusted".to_owned()),
             1 => Discovered::ProbeFailed("failed".to_owned()),
             _ => Discovered::NotInstalled,
+        }
+    }
+
+    struct StubDriver {
+        transport: Transport,
+        supported_profiles: Vec<SessionProfile>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for StubDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            self.transport.clone()
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities::default()
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            self.supported_profiles.clone()
+        }
+
+        fn supports_catalog(&self, source: CatalogSource) -> bool {
+            matches!(source, CatalogSource::OmpRpcAvailableModels)
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    fn multi_profile_entry() -> Entry {
+        Entry {
+            id: "omp".to_owned(),
+            display_name: None,
+            command: Some("omp".to_owned()),
+            aliases: Vec::new(),
+            bindings: vec![
+                ProfileBinding {
+                    id: "acp".to_owned(),
+                    profiles: vec![SessionProfile::Agentic],
+                    transport: Transport::Acp { args: Vec::new() },
+                },
+                ProfileBinding {
+                    id: "pure_reasoning".to_owned(),
+                    profiles: vec![SessionProfile::PureReasoning],
+                    transport: Transport::Rpc {
+                        protocol: "omp-rpc".to_owned(),
+                        args: Vec::new(),
+                    },
+                },
+            ],
+            catalog: Some(CatalogBinding {
+                binding: "pure_reasoning".to_owned(),
+                source: CatalogSource::OmpRpcAvailableModels,
+            }),
+            probe: None,
         }
     }
 
@@ -253,6 +449,149 @@ mod tests {
         assert_eq!(
             collapse_verdicts(&manifest, &candidates).get("tool"),
             Some(&Discovered::UntrustedFile("first".to_owned()))
+        );
+    }
+
+    #[test]
+    fn classify_partial_driver_keeps_registered_binding_ready() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(StubDriver {
+                transport: Transport::Acp { args: Vec::new() },
+                supported_profiles: vec![SessionProfile::Agentic],
+            })],
+            std::env::temp_dir(),
+        );
+        let adaptation = classify(
+            &multi_profile_entry(),
+            &Discovered::Verified(RuntimeHandle::mint()),
+            &hub,
+        );
+        assert_eq!(adaptation.status, AdaptationStatus::Ready);
+        assert_eq!(adaptation.reason, AdaptationReason::None);
+        assert_eq!(adaptation.supported_profiles, vec![SessionProfile::Agentic]);
+        assert_eq!(adaptation.profile_bindings.len(), 2);
+        let ready = &adaptation.profile_bindings[0];
+        assert_eq!(ready.binding, "acp");
+        assert_eq!(ready.profile, SessionProfile::Agentic);
+        assert_eq!(ready.status, AdaptationStatus::Ready);
+        assert_eq!(ready.reason, AdaptationReason::None);
+        assert_eq!(ready.driver, Some(DriverId::Acp));
+        assert_eq!(
+            ready.support,
+            CapabilitySupportSet::all(CapabilitySupport::NotImplemented)
+        );
+        let unregistered = &adaptation.profile_bindings[1];
+        assert_eq!(unregistered.binding, "pure_reasoning");
+        assert_eq!(unregistered.profile, SessionProfile::PureReasoning);
+        assert_eq!(unregistered.status, AdaptationStatus::Unadapted);
+        assert_eq!(unregistered.reason, AdaptationReason::DriverNotRegistered);
+        assert_eq!(unregistered.driver, None);
+        assert_eq!(
+            unregistered.support,
+            CapabilitySupportSet::all(CapabilitySupport::Unobserved)
+        );
+        assert_eq!(
+            unregistered.pure_reasoning_support,
+            PureReasoningSupport::all(CapabilitySupport::Unobserved)
+        );
+        assert_eq!(
+            unregistered.one_shot_support,
+            OneShotSupport::all(CapabilitySupport::Unobserved)
+        );
+        assert!(!adaptation.catalog_available);
+        assert_eq!(adaptation.catalog_source, None);
+    }
+
+    #[test]
+    fn classify_catalog_and_precedence_follow_discovery_and_driver_metadata() {
+        let hub = AgentsHub::with_drivers(
+            vec![
+                Arc::new(StubDriver {
+                    transport: Transport::Acp { args: Vec::new() },
+                    supported_profiles: vec![SessionProfile::Agentic],
+                }),
+                Arc::new(StubDriver {
+                    transport: Transport::Rpc {
+                        protocol: "omp-rpc".to_owned(),
+                        args: Vec::new(),
+                    },
+                    supported_profiles: vec![SessionProfile::PureReasoning],
+                }),
+            ],
+            std::env::temp_dir(),
+        );
+        let entry = multi_profile_entry();
+        let ready = classify(&entry, &Discovered::Verified(RuntimeHandle::mint()), &hub);
+        assert_eq!(ready.status, AdaptationStatus::Ready);
+        assert_eq!(ready.reason, AdaptationReason::None);
+        assert_eq!(
+            ready.supported_profiles,
+            vec![SessionProfile::Agentic, SessionProfile::PureReasoning]
+        );
+        assert!(
+            ready
+                .profile_bindings
+                .iter()
+                .all(|row| row.status == AdaptationStatus::Ready)
+        );
+        assert!(ready.catalog_available);
+        assert_eq!(
+            ready.catalog_source,
+            Some(CatalogSource::OmpRpcAvailableModels)
+        );
+
+        let not_installed = classify(&entry, &Discovered::NotInstalled, &hub);
+        assert_eq!(not_installed.status, AdaptationStatus::Unadapted);
+        assert_eq!(not_installed.reason, AdaptationReason::NotInstalled);
+        assert!(
+            not_installed
+                .profile_bindings
+                .iter()
+                .all(|row| row.status == AdaptationStatus::Unadapted
+                    && row.reason == AdaptationReason::NotInstalled)
+        );
+        assert!(!not_installed.catalog_available);
+        assert_eq!(not_installed.catalog_source, None);
+
+        let probe_failed = classify(
+            &entry,
+            &Discovered::ProbeFailed("/secret/path".to_owned()),
+            &hub,
+        );
+        assert_eq!(probe_failed.status, AdaptationStatus::ProbeFailed);
+        assert_eq!(probe_failed.reason, AdaptationReason::DiscoveryProbeFailed);
+        assert!(!probe_failed.catalog_available);
+        let untrusted = classify(
+            &entry,
+            &Discovered::UntrustedFile("/secret/path".to_owned()),
+            &hub,
+        );
+        assert_eq!(untrusted.status, AdaptationStatus::ProbeFailed);
+        assert_eq!(untrusted.reason, AdaptationReason::UntrustedFile);
+    }
+
+    #[test]
+    fn classify_marks_undeclared_profile_as_driver_not_registered() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(StubDriver {
+                transport: Transport::Acp { args: Vec::new() },
+                supported_profiles: Vec::new(),
+            })],
+            std::env::temp_dir(),
+        );
+        let adaptation = classify(
+            &multi_profile_entry(),
+            &Discovered::Verified(RuntimeHandle::mint()),
+            &hub,
+        );
+        assert_eq!(adaptation.status, AdaptationStatus::Unadapted);
+        assert_eq!(adaptation.reason, AdaptationReason::DriverNotRegistered);
+        assert!(adaptation.supported_profiles.is_empty());
+        assert!(
+            adaptation
+                .profile_bindings
+                .iter()
+                .all(|row| row.reason == AdaptationReason::DriverNotRegistered)
         );
     }
 }

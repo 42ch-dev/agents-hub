@@ -14,9 +14,10 @@ use crate::supervise::{
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
     DriverId, FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection,
-    OneShotTask, PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
+    OneShotSupport, OneShotTask, PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
+    readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
@@ -195,8 +196,12 @@ impl Driver for CodexDriver {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
 
-    fn supports_one_shot(&self) -> bool {
-        true
+    fn one_shot_support(&self) -> OneShotSupport {
+        OneShotSupport::all(CapabilitySupport::Supported)
+    }
+
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        matches!(source, CatalogSource::CodexModelList)
     }
 
     fn supports_model_selection(&self) -> bool {
@@ -207,11 +212,18 @@ impl Driver for CodexDriver {
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let reclaim_file = fixture_reclaim_file(None);
-        let (mut client, tree) =
-            spawn_app_client(runtime, registry, &std::env::temp_dir(), None).await?;
+        let (mut client, tree) = spawn_app_client(
+            runtime,
+            registry,
+            &std::env::temp_dir(),
+            None,
+            Some(profile),
+        )
+        .await?;
         let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
             tokio::time::timeout(
                 HANDSHAKE_REQUEST_BUDGET,
@@ -251,10 +263,12 @@ impl Driver for CodexDriver {
                 Ok(ProbeReport {
                     runtime: runtime.clone(),
                     driver: self.id(),
+                    profile,
                     negotiated: support.to_capabilities(),
                     support,
                     supported_profiles: self.supported_profiles(),
                     pure_reasoning_support: self.pure_reasoning_support(),
+                    one_shot_support: self.one_shot_support(),
                     handshake: started.elapsed(),
                 })
             }
@@ -300,6 +314,7 @@ impl Driver for CodexDriver {
             options.model.as_ref(),
             options.resume.as_deref(),
             mcp_config,
+            options.profile,
         )
         .await?;
         Ok(Box::new(CodexSession {
@@ -357,14 +372,29 @@ async fn spawn_app_client(
     registry: &RuntimeRegistry,
     cwd: &Path,
     catalog_home: Option<&Path>,
+    profile: Option<SessionProfile>,
 ) -> Result<(AppClient, TreeGuard), Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
-    validate_transport(&verified.transport)?;
+    let transport = match profile {
+        Some(profile) => {
+            &verified
+                .binding_for_profile(profile)
+                .ok_or_else(|| Refused::from(Refusal::Unsupported))?
+                .transport
+        }
+        None => {
+            &verified
+                .catalog_binding()
+                .ok_or_else(|| Refused::from(Refusal::Unsupported))?
+                .transport
+        }
+    };
+    validate_transport(transport)?;
     let builder = AppServerBuilder::new()
         .command(verified.canonical.clone())
         .working_directory(cwd)
-        .extra_args(verified.args.iter().cloned());
+        .extra_args(transport.args().iter().cloned());
     let mut command = builder.build_command().map_err(sdk_error)?;
     apply_non_secret_env(&mut command);
     #[cfg(any(test, debug_assertions))]
@@ -399,6 +429,7 @@ async fn spawn_app_client(
 ///
 /// The SDK owns the child and the supervisor retains its process-group identity.
 /// Reclaim the tree before dropping the client so SDK cleanup cannot race the ladder.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_connected(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
@@ -407,9 +438,10 @@ pub(crate) async fn spawn_connected(
     model: Option<&ModelSelection>,
     resume: Option<&str>,
     mcp_config: Option<serde_json::Value>,
+    profile: SessionProfile,
 ) -> Result<Connected, Refused> {
     let reclaim_file = fixture_reclaim_file(None);
-    let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None).await?;
+    let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None, Some(profile)).await?;
 
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
         tokio::time::timeout(
@@ -522,7 +554,8 @@ async fn list_codex_models(
 ) -> Result<ModelCatalog, Refused> {
     let cwd = CatalogCwd::new()?;
     let reclaim_file = fixture_reclaim_file(catalog_home);
-    let (mut client, tree) = spawn_app_client(runtime, registry, cwd.path(), catalog_home).await?;
+    let (mut client, tree) =
+        spawn_app_client(runtime, registry, cwd.path(), catalog_home, None).await?;
     let deadline = Instant::now() + DEFAULT_CATALOG_BUDGET;
     let result = tokio::time::timeout(DEFAULT_CATALOG_BUDGET, async {
         tokio::time::timeout(
@@ -675,8 +708,12 @@ impl Driver for CodexCatalogDriver {
         CodexDriver.pure_reasoning_support()
     }
 
-    fn supports_one_shot(&self) -> bool {
-        CodexDriver.supports_one_shot()
+    fn one_shot_support(&self) -> OneShotSupport {
+        CodexDriver.one_shot_support()
+    }
+
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        CodexDriver.supports_catalog(source)
     }
 
     fn supports_model_selection(&self) -> bool {
@@ -687,8 +724,9 @@ impl Driver for CodexCatalogDriver {
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        CodexDriver.probe(runtime, registry).await
+        CodexDriver.probe(runtime, registry, profile).await
     }
 
     async fn list_models(

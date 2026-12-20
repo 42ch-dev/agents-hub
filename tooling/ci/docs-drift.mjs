@@ -58,8 +58,7 @@ function parseTable(text, heading) {
   return { headers, rows };
 }
 
-function transportInfo(entry) {
-  const transport = entry.transport;
+function transportInfo(transport) {
   if (!transport || typeof transport !== 'object') return null;
   const keys = Object.keys(transport);
   if (keys.length !== 1) return null;
@@ -71,20 +70,79 @@ function transportInfo(entry) {
   return { kind, detail, args };
 }
 
-function harnessRow(entry) {
-  const info = transportInfo(entry);
-  const transport = info
-    ? info.kind === 'acp'
-      ? '`acp`'
-      : `\`${info.kind}\` (\`${info.detail}\`)`
+function transportLabel(info) {
+  if (!info) return '?';
+  const base = info.kind === 'acp' ? '`acp`' : `\`${info.kind}\` (\`${info.detail}\`)`;
+  return info.args.length ? `${base} args \`${info.args.join(' ')}\`` : base;
+}
+
+function bindingCell(binding) {
+  const info = transportInfo(binding.transport);
+  const profiles = Array.isArray(binding.profiles)
+    ? binding.profiles.map((profile) => `\`${profile}\``).join(', ')
     : '?';
+  return `\`${binding.id}\`: ${profiles} → ${transportLabel(info)}`;
+}
+
+function catalogCell(catalog) {
+  if (!catalog) return '—';
+  return `\`${catalog.binding}\` → \`${catalog.source}\``;
+}
+
+function harnessRow(entry) {
+  const bindings = Array.isArray(entry.bindings) ? entry.bindings : [];
+  const binding = bindings.length ? bindings.map(bindingCell).join('; ') : '?';
   const command = entry.command ? `\`${entry.command}\`` : '—';
   const aliases =
     entry.aliases && entry.aliases.length
       ? entry.aliases.map((alias) => `\`${alias}\``).join(', ')
       : '—';
-  const args = info && info.args.length ? `\`${info.args.join(' ')}\`` : '—';
-  return [`\`${entry.id}\``, transport, command, aliases, args];
+  return [`\`${entry.id}\``, command, aliases, binding, catalogCell(entry.catalog)];
+}
+
+function validateManifestRoutes(manifest) {
+  const errors = [];
+  if (manifest.version !== 2) errors.push(`harnesses.json version is ${manifest.version}, expected 2`);
+  if (!Array.isArray(manifest.entries)) return [...errors, 'harnesses.json entries is not an array'];
+  for (const entry of manifest.entries) {
+    if (!Array.isArray(entry.bindings) || entry.bindings.length === 0) {
+      errors.push(`harness ${entry.id}: bindings must be a non-empty array`);
+      continue;
+    }
+    const bindingIds = new Set();
+    const profiles = new Set();
+    for (const binding of entry.bindings) {
+      if (typeof binding.id !== 'string' || binding.id.trim() === '') {
+        errors.push(`harness ${entry.id}: binding id must be non-empty`);
+        continue;
+      }
+      if (bindingIds.has(binding.id)) {
+        errors.push(`harness ${entry.id}: duplicate binding id ${JSON.stringify(binding.id)}`);
+      }
+      bindingIds.add(binding.id);
+      if (!Array.isArray(binding.profiles) || binding.profiles.length === 0) {
+        errors.push(`harness ${entry.id}: binding ${binding.id} has no profiles`);
+        continue;
+      }
+      for (const profile of binding.profiles) {
+        if (profiles.has(profile)) {
+          errors.push(`harness ${entry.id}: duplicate profile ${JSON.stringify(profile)}`);
+        }
+        profiles.add(profile);
+      }
+    }
+    if (entry.catalog) {
+      if (typeof entry.catalog.binding !== 'string' || !bindingIds.has(entry.catalog.binding)) {
+        errors.push(
+          `harness ${entry.id}: catalog binding ${JSON.stringify(entry.catalog.binding)} is not declared by the host`,
+        );
+      }
+      if (typeof entry.catalog.source !== 'string' || entry.catalog.source.trim() === '') {
+        errors.push(`harness ${entry.id}: catalog source must be non-empty`);
+      }
+    }
+  }
+  return errors;
 }
 
 function checkHarnessTable(root) {
@@ -101,10 +159,12 @@ function checkHarnessTable(root) {
   } catch (error) {
     return [`cannot read docs/supported-harnesses.md: ${error.message}`];
   }
-  if (!Array.isArray(manifest.entries)) return ['harnesses.json entries is not an array'];
+  const routeErrors = validateManifestRoutes(manifest);
+  if (routeErrors.some((error) => error.includes('entries is not an array'))) return routeErrors;
+  errors.push(...routeErrors);
   const parsed = parseTable(doc, '## Built-in harnesses');
   if (parsed.error) return [parsed.error];
-  const expectedHeader = ['ID', 'Transport', 'Command', 'Aliases', 'Args'];
+  const expectedHeader = ['ID', 'Command', 'Aliases', 'Bindings', 'Catalog'];
   if (
     parsed.headers.length !== expectedHeader.length ||
     parsed.headers.some((header, index) => header !== expectedHeader[index])
@@ -113,7 +173,7 @@ function checkHarnessTable(root) {
       `header mismatch: expected ${JSON.stringify(expectedHeader)}, got ${JSON.stringify(parsed.headers)}`,
     ];
   }
-  const entries = manifest.entries;
+  const entries = Array.isArray(manifest.entries) ? manifest.entries : [];
   if (parsed.rows.length !== entries.length) {
     errors.push(`row count ${parsed.rows.length} differs from manifest entries ${entries.length}`);
   }
@@ -152,6 +212,15 @@ const CAPABILITY_FIELDS = [
   'resume',
 ];
 const PURE_REASONING_FIELDS = ['zero_tool_seal', 'destination_attestation'];
+const ONE_SHOT_FIELDS = ['output_schema', 'deadline'];
+const CATALOG_SOURCE_LITERALS = {
+  CodexModelList: 'codex_model_list',
+  OmpRpcAvailableModels: 'omp_rpc_available_models',
+  KimiProviderList: 'kimi_provider_list',
+  OpencodeModels: 'opencode_models',
+  DshDriverProfile: 'dsh_driver_profile',
+  Fixture: 'fixture',
+};
 
 const MATRIX_FEATURES = ['acp', 'claude', 'codex', 'dsh', 'omp-rpc', 'pi-rpc'];
 const MATRIX_HEADERS = [
@@ -475,6 +544,104 @@ function isPureReasoningSupported(levels) {
   return levels.zero_tool_seal === 'supported' && levels.destination_attestation === 'supported';
 }
 
+function parseOneShotLiteral(body, label) {
+  const normalized = stripRustComments(body).replace(/\s+/g, ' ').trim();
+  const all =
+    /^OneShotSupport::all\(\s*CapabilitySupport::(Supported|NotImplemented|ProtocolUnsupported|Unobserved)\s*\)$/.exec(
+      normalized,
+    );
+  if (all) {
+    const level = SUPPORT_LEVEL_LITERALS[all[1]];
+    return { levels: { output_schema: level, deadline: level } };
+  }
+  const literal =
+    /^OneShotSupport\s*\{\s*output_schema\s*:\s*CapabilitySupport::(Supported|NotImplemented|ProtocolUnsupported|Unobserved)\s*,\s*deadline\s*:\s*CapabilitySupport::(Supported|NotImplemented|ProtocolUnsupported|Unobserved)\s*,?\s*\}$/.exec(
+      normalized,
+    );
+  if (literal) {
+    return {
+      levels: {
+        output_schema: SUPPORT_LEVEL_LITERALS[literal[1]],
+        deadline: SUPPORT_LEVEL_LITERALS[literal[2]],
+      },
+    };
+  }
+  return { error: `${label}: unrecognized one_shot_support levels` };
+}
+
+function parseOneShotSupport(impl, source, label) {
+  const code = stripRustComments(impl.block);
+  const declarations = code.match(/\bfn\s+one_shot_support\s*\(/g) || [];
+  if (declarations.length === 0) {
+    return { levels: { output_schema: 'protocol_unsupported', deadline: 'protocol_unsupported' } };
+  }
+  if (declarations.length !== 1) {
+    return {
+      error: `${label}: expected at most one one_shot_support override, found ${declarations.length}`,
+    };
+  }
+  const block = extractBlock(
+    code,
+    /fn\s+one_shot_support\s*\(\s*&self\s*\)\s*->\s*OneShotSupport\s*\{/,
+    `${label}: one_shot_support`,
+  );
+  if (block.error) return { error: block.error };
+  const body = stripRustComments(block.block.slice(1, -1)).replace(/\s+/g, ' ').trim();
+  if (/^one_shot_support\s*\(\s*\)$/.test(body)) {
+    const helper = extractBlock(
+      stripRustComments(source),
+      /fn\s+one_shot_support\s*\(\s*\)\s*->\s*OneShotSupport\s*\{/,
+      `${label}: one_shot_support helper`,
+    );
+    if (helper.error) return { error: helper.error };
+    return parseOneShotLiteral(
+      helper.block.slice(1, -1),
+      `${label}: one_shot_support helper`,
+    );
+  }
+  return parseOneShotLiteral(body, `${label}: one_shot_support`);
+}
+
+function isOneShotSupported(levels) {
+  return levels.output_schema === 'supported' && levels.deadline === 'supported';
+}
+
+function parseSupportsCatalog(impl, label) {
+  const code = stripRustComments(impl.block);
+  const declarations = code.match(/\bfn\s+supports_catalog\s*\(/g) || [];
+  if (declarations.length === 0) return { sources: [] };
+  if (declarations.length !== 1) {
+    return {
+      error: `${label}: expected at most one supports_catalog override, found ${declarations.length}`,
+    };
+  }
+  const block = extractBlock(
+    code,
+    /fn\s+supports_catalog\s*\(\s*&self\s*,\s*source\s*:\s*CatalogSource\s*\)\s*->\s*bool\s*\{/,
+    `${label}: supports_catalog`,
+  );
+  if (block.error) return { error: block.error };
+  const body = stripRustComments(block.block.slice(1, -1)).replace(/\s+/g, ' ').trim();
+  const sourcesPattern = /CatalogSource::[A-Za-z]+(?:\s*\|\s*CatalogSource::[A-Za-z]+)*/;
+  const list = sourcesPattern.exec(body);
+  if (
+    !list ||
+    !/^(?:matches!\(\s*source\s*,\s*CatalogSource::[A-Za-z]+(?:\s*\|\s*CatalogSource::[A-Za-z]+)*\s*\)|matches!\(\s*source\s*,\s*CatalogSource::[A-Za-z]+(?:\s*\|\s*CatalogSource::[A-Za-z]+)*\s*\)\s*&&\s*matches!\(\s*self\.model_config\s*,\s*ModelConfig::Loopback\(_\)\s*\))$/.test(
+      body,
+    )
+  ) {
+    return { error: `${label}: unrecognized supports_catalog override` };
+  }
+  const sources = [...list[0].matchAll(/CatalogSource::([A-Za-z]+)/g)].map((match) => {
+    const literal = CATALOG_SOURCE_LITERALS[match[1]];
+    return literal;
+  });
+  if (sources.some((source) => source === undefined)) {
+    return { error: `${label}: unrecognized supports_catalog source` };
+  }
+  return { sources };
+}
+
 function checkDeclaredDelegation(impl, helperBlock, label) {
   const declared = extractBlock(
     impl.block,
@@ -548,25 +715,95 @@ function admissionRuleDepth(code, index) {
   return depth;
 }
 
+function compactRustBlock(block) {
+  return stripRustComments(block)
+    .replace(/\s+/g, ' ')
+    .replace(/\s+\./g, '.')
+    .replace(/\s+,/g, ',')
+    .trim();
+}
+
+function findTopLevelRule(code, pattern, label, name) {
+  const global = new RegExp(pattern.source, 'g');
+  const matches = [...code.matchAll(global)];
+  if (matches.length !== 1) {
+    return { error: `${label}: expected one ${name}, found ${matches.length}` };
+  }
+  const [match] = matches;
+  if (admissionRuleDepth(code, match.index) !== 1) {
+    return { error: `${label}: ${name} must run unconditionally at function top level` };
+  }
+  const prefix = code.slice(0, match.index).trimEnd();
+  if (!['{', ';', '}'].includes(prefix[prefix.length - 1] ?? '')) {
+    return { error: `${label}: ${name} must be an unconditional top-level statement` };
+  }
+  return { index: match.index, pattern };
+}
+
 function parseAdmissionRules(source) {
   const code = stripRustComments(source);
+  const banned =
+    /\bDriverId::|\brequired_capabilities\b|\bsupports_one_shot\b|\bmatch\s+options\.profile\b/;
+  const profileDriver = extractBlock(
+    code,
+    /fn\s+profile_driver\b[^{]*\{/,
+    'AgentsHub::profile_driver',
+  );
+  if (profileDriver.error) return { error: profileDriver.error };
+  const profileCode = compactRustBlock(profileDriver.block);
+  const profileRules = [
+    [
+      'binding lookup',
+      /let binding = verified\.binding_for_profile\(profile\)\.ok_or_else\(\|\| Refused::from\(Refusal::Unsupported\)\)\?;/,
+    ],
+    ['driver lookup by binding transport', /let driver = self\.driver\(&binding\.transport\)\?;/],
+    [
+      'supported_profiles admission',
+      /if !driver\.supported_profiles\(\)\.contains\(&profile\) \{ return Err\(Refusal::Unsupported\.into\(\)\); \}/,
+    ],
+  ];
+  const profilePositions = {};
+  for (const [name, pattern] of profileRules) {
+    const found = findTopLevelRule(profileCode, pattern, 'profile_driver', name);
+    if (found.error) return { error: found.error };
+    profilePositions[name] = found.index;
+  }
+  if (
+    !(
+      profilePositions['binding lookup'] < profilePositions['driver lookup by binding transport'] &&
+      profilePositions['driver lookup by binding transport'] <
+        profilePositions['supported_profiles admission']
+    )
+  ) {
+    return { error: 'profile_driver: expected binding lookup, driver lookup, then supported_profiles admission' };
+  }
+  const profileRejects = (
+    profileCode.match(/return Err\(Refusal::Unsupported\.into\(\)\);/g) || []
+  ).length;
+  if (profileRejects !== 1) {
+    return {
+      error: `profile_driver: unrecognized Unsupported admission rule(s): ${profileRejects}`,
+    };
+  }
+  if (banned.test(profileCode)) {
+    return {
+      error: `profile_driver: unrecognized admission rule outside binding lookup and supported_profiles`,
+    };
+  }
+
   const open = extractBlock(
     code,
     /pub\s+async\s+fn\s+open_session\b[^{]*\{/,
     'AgentsHub::open_session',
   );
   if (open.error) return { error: open.error };
-  let fnCode = open.block.replace(/\s+/g, ' ');
-  const declaredRule = /let declared = driver\.declared\(\);/g;
-  if ((fnCode.match(declaredRule) || []).length !== 1) {
-    return { error: 'open_session: expected one driver.declared() binding' };
-  }
-  fnCode = fnCode.replace(declaredRule, ' ');
+  const openCode = compactRustBlock(open.block);
   const rules = [
     [
-      'supported_profiles admission',
-      /if !driver\.supported_profiles\(\)\.contains\(&options\.profile\) \{ return Err\(Refusal::Unsupported\.into\(\)\); \}/,
+      'profile_driver binding lookup',
+      /let driver = self\.profile_driver\(runtime, options\.profile\)\?;/,
     ],
+    ['driver.declared() binding', /let declared = driver\.declared\(\);/],
     [
       'Agentic AllowAll permission policy rule',
       /if options\.profile == SessionProfile::Agentic && options\.permission_mode == PermissionMode::AllowAll && !declared\.permission_policy \{ return Err\(Refusal::Unsupported\.into\(\)\); \}/,
@@ -575,59 +812,94 @@ function parseAdmissionRules(source) {
       'model/supports_model_selection rule',
       /if options\.model\.is_some\(\) && !driver\.supports_model_selection\(\) \{ return Err\(Refusal::Unsupported\.into\(\)\); \}/,
     ],
+    [
+      'session option validation',
+      /crate::contracts::validate_session_options\(&\*driver, &options\)\?;/,
+    ],
+    [
+      'driver.open call',
+      /let session = driver\.open\(runtime, &self\.registry, options\)\.await\?;/,
+    ],
   ];
-  let remainder = fnCode;
+  const positions = {};
+  let remainder = openCode;
   for (const [name, pattern] of rules) {
-    const global = new RegExp(pattern.source, 'g');
-    const matches = [...remainder.matchAll(global)];
-    if (matches.length !== 1) {
-      return { error: `open_session: expected one ${name}, found ${matches.length}` };
+    const found = findTopLevelRule(remainder, pattern, 'open_session', name);
+    if (found.error) return { error: found.error };
+    positions[name] = found.index;
+    remainder = remainder.replace(new RegExp(pattern.source, 'g'), ' ');
+  }
+  const order = [
+    ['profile_driver binding lookup', 'driver.declared() binding'],
+    ['profile_driver binding lookup', 'Agentic AllowAll permission policy rule'],
+    ['driver.declared() binding', 'Agentic AllowAll permission policy rule'],
+    ['Agentic AllowAll permission policy rule', 'model/supports_model_selection rule'],
+    ['model/supports_model_selection rule', 'session option validation'],
+    ['session option validation', 'driver.open call'],
+  ];
+  for (const [before, after] of order) {
+    if (positions[before] >= positions[after]) {
+      return { error: `open_session: ${before} must run before ${after}` };
     }
-    const [match] = matches;
-    if (admissionRuleDepth(remainder, match.index) !== 1) {
-      return {
-        error: `open_session: ${name} must run unconditionally at function top level`,
-      };
-    }
-    const prefix = remainder.slice(0, match.index).trimEnd();
-    if (!['{', ';', '}'].includes(prefix[prefix.length - 1] ?? '')) {
-      return {
-        error: `open_session: ${name} must be an unconditional top-level statement`,
-      };
-    }
-    const openMatches = [...remainder.matchAll(/\bdriver\.open\s*\(/g)];
-    if (openMatches.length !== 1) {
-      return { error: 'open_session: expected one driver.open call' };
-    }
-    if (match.index > openMatches[0].index) {
-      return { error: `open_session: ${name} must run before driver.open` };
-    }
-    remainder = remainder.replace(global, ' ');
+  }
+  const openCalls = [...openCode.matchAll(/\bdriver\.open\s*\(/g)];
+  if (openCalls.length !== 1) {
+    return { error: 'open_session: expected one driver.open call' };
   }
   const rejects = (remainder.match(/return Err\(Refusal::Unsupported\.into\(\)\);/g) || []).length;
   if (rejects !== 0) {
     return { error: `open_session: unrecognized Unsupported admission rule(s): ${rejects}` };
   }
-  if (
-    /\bDriverId::|\brequired_capabilities\b|\bsupports_one_shot\b|\bmatch\s+options\.profile\b/.test(
-      remainder,
-    )
-  ) {
-    return { error: 'open_session: unrecognized admission rule outside supported_profiles and option checks' };
+  if (banned.test(remainder)) {
+    return {
+      error: 'open_session: unrecognized admission rule outside binding lookup, supported_profiles and option checks',
+    };
   }
   return {};
 }
 
+const EXPECTED_TRANSPORT_KIND = {
+  acp: 'acp',
+  claude: 'native_sdk',
+  codex: 'native_sdk',
+  dsh: 'native_sdk',
+  'omp-rpc': 'rpc',
+  'pi-rpc': 'rpc',
+};
+
+function entryBindings(entry) {
+  return Array.isArray(entry.bindings) ? entry.bindings : [];
+}
+
 function transportKindFor(spec, entries) {
-  if (spec.feature === 'acp') {
-    const entry = entries.find((candidate) => candidate.transport && 'acp' in candidate.transport);
-    return entry ? 'acp' : null;
+  const expected = EXPECTED_TRANSPORT_KIND[spec.feature];
+  if (!expected) return null;
+  const candidates = spec.manifestEntry
+    ? entries.filter((entry) => entry.id === spec.manifestEntry)
+    : entries;
+  for (const entry of candidates) {
+    for (const binding of entryBindings(entry)) {
+      const info = transportInfo(binding.transport);
+      if (info && info.kind === expected) return info.kind;
+    }
   }
-  const entry = entries.find((candidate) => candidate.id === spec.manifestEntry);
-  if (!entry || !entry.transport || typeof entry.transport !== 'object') return null;
-  const keys = Object.keys(entry.transport);
-  if (keys.length !== 1) return null;
-  return keys[0];
+  return null;
+}
+
+function driverFeatureForTransport(transport) {
+  const info = transportInfo(transport);
+  if (!info) return null;
+  if (info.kind === 'acp') return 'acp';
+  if (info.kind === 'native_sdk') {
+    if (info.detail === 'claude') return 'claude';
+    if (info.detail === 'codex') return 'codex';
+    if (info.detail === 'dsh') return 'dsh';
+  }
+  if (info.kind === 'rpc') {
+    if (info.detail === 'omp-rpc') return 'omp-rpc';
+    if (info.detail === 'pi-rpc') return 'pi-rpc';
+  }
+  return null;
 }
 
 function checkCapabilityMatrix(root) {
@@ -700,6 +972,23 @@ function checkCapabilityMatrix(root) {
       `PureReasoning row count ${pureParsed.rows.length} differs from expected ${DRIVER_SPECS.length}`,
     );
   }
+  const oneShotParsed = parseTable(doc, '### OneShot profile support');
+  if (oneShotParsed.error) return [oneShotParsed.error];
+  const oneShotHeaders = ['Feature', ...ONE_SHOT_FIELDS];
+  if (
+    oneShotParsed.headers.length !== oneShotHeaders.length ||
+    oneShotParsed.headers.some((header, index) => header !== oneShotHeaders[index])
+  ) {
+    return [
+      `OneShot header mismatch: expected ${JSON.stringify(oneShotHeaders)}, got ${JSON.stringify(oneShotParsed.headers)}`,
+    ];
+  }
+  if (oneShotParsed.rows.length !== DRIVER_SPECS.length) {
+    errors.push(
+      `OneShot row count ${oneShotParsed.rows.length} differs from expected ${DRIVER_SPECS.length}`,
+    );
+  }
+  const catalogSupportByFeature = new Map();
 
   for (let index = 0; index < DRIVER_SPECS.length; index += 1) {
     const spec = DRIVER_SPECS[index];
@@ -770,15 +1059,22 @@ function checkCapabilityMatrix(root) {
     }
     const profiles = parsedProfiles.profiles;
     const pureLevels = parsedPure.levels;
-    const oneShotSupport = parseSupports(
-      impl.block,
-      'supports_one_shot',
-      `${spec.feature} ${spec.file}`,
+    const parsedOneShot = parseOneShotSupport(
+      impl,
+      source,
+      `${spec.feature}: ${spec.file}`,
     );
-    if (oneShotSupport.error) {
-      errors.push(oneShotSupport.error);
+    if (parsedOneShot.error) {
+      errors.push(parsedOneShot.error);
       continue;
     }
+    const oneShotLevels = parsedOneShot.levels;
+    const catalogSupport = parseSupportsCatalog(impl, `${spec.feature}: ${spec.file}`);
+    if (catalogSupport.error) {
+      errors.push(catalogSupport.error);
+      continue;
+    }
+    catalogSupportByFeature.set(spec.feature, catalogSupport);
     const modelSelectionSupport = parseSupports(
       impl.block,
       'supports_model_selection',
@@ -788,7 +1084,8 @@ function checkCapabilityMatrix(root) {
       errors.push(modelSelectionSupport.error);
       continue;
     }
-    const listModels = /fn\s+list_models\s*\(/.test(impl.block);
+    const listModels =
+      /fn\s+list_models\s*\(/.test(impl.block) && catalogSupport.sources.length > 0;
     const transportKind = transportKindFor(spec, entries);
     if (!transportKind) {
       errors.push(`${spec.feature}: cannot derive transport from harnesses.json`);
@@ -815,10 +1112,10 @@ function checkCapabilityMatrix(root) {
       }
       if (
         profile === 'OneShot' &&
-        (!covers(caps, requiredCapabilities.OneShotTask) || !oneShotSupport.value)
+        (!covers(caps, requiredCapabilities.OneShotTask) || !isOneShotSupported(oneShotLevels))
       ) {
         profileErrors.push(
-          `${spec.feature} supported_profiles includes OneShot but declared()/supports_one_shot() do not satisfy it`,
+          `${spec.feature} supported_profiles includes OneShot but declared()/one_shot_support() do not satisfy it`,
         );
       }
     }
@@ -862,6 +1159,30 @@ function checkCapabilityMatrix(root) {
       }
     }
 
+    const oneShotRow = oneShotParsed.rows[index];
+    if (!oneShotRow) {
+      errors.push(`${spec.feature}: missing OneShot profile support row`);
+    } else if (oneShotRow.length !== oneShotHeaders.length) {
+      errors.push(
+        `${spec.feature}: OneShot row has ${oneShotRow.length} cells, expected ${oneShotHeaders.length}`,
+      );
+    } else {
+      if (oneShotRow[0] !== `\`${spec.feature}\``) {
+        errors.push(
+          `OneShot row ${index + 1} feature: expected ${JSON.stringify(`\`${spec.feature}\``)}, got ${JSON.stringify(oneShotRow[0])}`,
+        );
+      }
+      for (let column = 1; column < oneShotHeaders.length; column += 1) {
+        const header = oneShotHeaders[column];
+        const want = oneShotLevels[header];
+        if (oneShotRow[column] !== want) {
+          errors.push(
+            `${spec.feature} OneShot ${header}: expected ${JSON.stringify(want)}, got ${JSON.stringify(oneShotRow[column])}`,
+          );
+        }
+      }
+    }
+
     const row = parsed.rows[index];
     if (!row) {
       errors.push(`${spec.feature}: missing capability row`);
@@ -899,6 +1220,36 @@ function checkCapabilityMatrix(root) {
           `${spec.feature} ${header}: expected ${JSON.stringify(want)}, got ${JSON.stringify(cell)}`,
         );
       }
+    }
+  }
+  for (const entry of entries) {
+    if (!entry.catalog) continue;
+    const binding = entryBindings(entry).find(
+      (candidate) => candidate.id === entry.catalog.binding,
+    );
+    if (!binding) {
+      errors.push(
+        `harness ${entry.id}: catalog binding ${JSON.stringify(entry.catalog.binding)} is not declared by the host`,
+      );
+      continue;
+    }
+    if (!Object.values(CATALOG_SOURCE_LITERALS).includes(entry.catalog.source)) {
+      errors.push(`harness ${entry.id}: unknown catalog source ${JSON.stringify(entry.catalog.source)}`);
+    }
+    const feature = driverFeatureForTransport(binding.transport);
+    if (!feature) {
+      errors.push(`harness ${entry.id}: catalog binding transport has no built-in driver`);
+      continue;
+    }
+    const support = catalogSupportByFeature.get(feature);
+    if (!support) {
+      errors.push(`harness ${entry.id}: catalog driver ${feature} supports_catalog unavailable`);
+      continue;
+    }
+    if (!support.sources.includes(entry.catalog.source)) {
+      errors.push(
+        `harness ${entry.id}: catalog source ${entry.catalog.source} is not accepted by ${feature} supports_catalog`,
+      );
     }
   }
   return errors;

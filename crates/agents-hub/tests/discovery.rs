@@ -6,7 +6,7 @@ use std::time::Duration;
 use agents_hub::discovery::{Discovered, Discovery, PathEnrichment, ProbeEnv, ShellAnswer};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::Supervisor;
-use agents_hub::{RuntimeRegistry, Transport};
+use agents_hub::{CatalogSource, RuntimeRegistry, SessionProfile, Transport};
 
 struct Fixture {
     _root: tempfile::TempDir,
@@ -56,11 +56,11 @@ impl Fixture {
         let entries = commands
             .iter()
             .map(|command| {
-                format!("{{\"id\":\"{command}\",\"command\":\"{command}\",\"transport\":{{\"acp\":{{\"args\":[]}}}}}}")
+                format!("{{\"id\":\"{command}\",\"command\":\"{command}\",\"bindings\":[{{\"id\":\"agentic\",\"profiles\":[\"agentic\"],\"transport\":{{\"acp\":{{\"args\":[]}}}}}}]}}")
             })
             .collect::<Vec<_>>()
             .join(",");
-        Manifest::parse(&format!("{{\"version\":1,\"entries\":[{entries}]}}"))
+        Manifest::parse(&format!("{{\"version\":2,\"entries\":[{entries}]}}"))
             .expect("fixture manifest")
     }
 
@@ -148,10 +148,10 @@ async fn failed_probe_is_distinct_from_not_installed_and_untrusted() {
     ));
 
     let failing_manifest = Manifest::parse(
-        r#"{"version":1,"entries":[
-            {"id":"ke-bucket-missing","command":"ke-bucket-missing","transport":{"acp":{"args":[]}}},
-            {"id":"ke-bucket-untrusted","command":"ke-bucket-untrusted","transport":{"acp":{"args":[]}}},
-            {"id":"ke-bucket-poison","command":"\u0000","transport":{"acp":{"args":[]}}}
+        r#"{"version":2,"entries":[
+            {"id":"ke-bucket-missing","command":"ke-bucket-missing","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]},
+            {"id":"ke-bucket-untrusted","command":"ke-bucket-untrusted","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]},
+            {"id":"ke-bucket-poison","command":"\u0000","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}
         ]}"#,
     )
     .expect("failing fixture manifest");
@@ -259,7 +259,7 @@ async fn verified_runtime_is_registered_and_alias_reuses_it() {
     fixture.executable("ke-fixture", "exit 0");
     fixture.executable("ke-fixture-alias", "exit 0");
     let manifest = Manifest::parse(
-        r#"{"version":1,"entries":[{"id":"fixture","command":"ke-fixture","aliases":["ke-fixture-alias"],"transport":{"acp":{"args":[]}}}]}"#,
+        r#"{"version":2,"entries":[{"id":"fixture","command":"ke-fixture","aliases":["ke-fixture-alias"],"bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
     )
     .expect("manifest");
     fs::create_dir_all(fixture.home.join(".local/bin")).expect("local bin");
@@ -282,7 +282,76 @@ async fn verified_runtime_is_registered_and_alias_reuses_it() {
     assert_eq!(registry.list(), vec![handle.clone()]);
     let runtime = registry.resolve(handle).expect("registered runtime");
     assert_eq!(runtime.entry_id, "fixture");
-    assert!(matches!(runtime.transport, Transport::Acp { .. }));
+    assert_eq!(runtime.bindings.len(), 1);
+    assert_eq!(runtime.bindings[0].id, "agentic");
+    assert_eq!(runtime.bindings[0].profiles, vec![SessionProfile::Agentic]);
+    assert!(matches!(
+        runtime.bindings[0].transport,
+        Transport::Acp { .. }
+    ));
+}
+
+#[tokio::test]
+async fn one_executable_issues_one_handle_for_a_multi_binding_host() {
+    let fixture = Fixture::new();
+    fixture.executable("ke-multi-host", "exit 0");
+    let manifest = Manifest::parse(
+        r#"{"version":2,"entries":[{
+            "id":"omp",
+            "command":"ke-multi-host",
+            "bindings":[
+                {"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":["--mode","acp"]}}},
+                {"id":"pure_reasoning","profiles":["pure_reasoning"],"transport":{"rpc":{"protocol":"omp-rpc"}}}
+            ],
+            "catalog":{"binding":"pure_reasoning","source":"omp_rpc_available_models"}
+        }]}"#,
+    )
+    .expect("multi-binding manifest");
+    let registry = RuntimeRegistry::new();
+    let report = Discovery::run(
+        &manifest,
+        &fixture.env("/bin/zsh"),
+        &Supervisor::new(),
+        &registry,
+    )
+    .await;
+    let verified: Vec<&Discovered> = report
+        .candidates
+        .iter()
+        .map(|(_, verdict)| verdict)
+        .collect();
+    assert_eq!(verified.len(), 1);
+    let Discovered::Verified(handle) = verified[0] else {
+        panic!("expected one verified host: {report:#?}");
+    };
+    assert_eq!(registry.list(), vec![handle.clone()]);
+    let runtime = registry.resolve(handle).expect("registered runtime");
+    assert_eq!(runtime.entry_id, "omp");
+    assert_eq!(runtime.bindings.len(), 2);
+    assert_eq!(runtime.bindings[0].id, "acp");
+    assert_eq!(runtime.bindings[0].profiles, vec![SessionProfile::Agentic]);
+    assert_eq!(
+        runtime.bindings[0].transport,
+        Transport::Acp {
+            args: vec!["--mode".to_owned(), "acp".to_owned()],
+        }
+    );
+    assert_eq!(runtime.bindings[1].id, "pure_reasoning");
+    assert_eq!(
+        runtime.bindings[1].profiles,
+        vec![SessionProfile::PureReasoning]
+    );
+    assert_eq!(
+        runtime.bindings[1].transport,
+        Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        }
+    );
+    let catalog = runtime.catalog_binding().expect("catalog binding");
+    assert_eq!(catalog.binding, "pure_reasoning");
+    assert_eq!(catalog.source, CatalogSource::OmpRpcAvailableModels);
+    assert_eq!(catalog.transport, runtime.bindings[1].transport);
 }
 
 #[tokio::test]
@@ -432,18 +501,23 @@ async fn discovery_finds_tools_under_env_override_directories() {
 #[test]
 fn builtin_manifest_has_no_null_transports() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+    assert_eq!(manifest.version, 2);
     assert_eq!(manifest.entries.len(), 26);
     let encoded = serde_json::to_string(&manifest).expect("serialize builtin manifest");
     assert!(!encoded.contains("\"transport\":null"), "{encoded}");
+    assert!(!encoded.contains("\"bindings\":null"), "{encoded}");
     for entry in &manifest.entries {
-        assert!(
-            matches!(
-                entry.transport,
-                Transport::Acp { .. } | Transport::NativeSdk { .. } | Transport::Rpc { .. }
-            ),
-            "{}",
-            entry.id
-        );
+        assert!(!entry.bindings.is_empty(), "{}", entry.id);
+        for binding in &entry.bindings {
+            assert!(
+                matches!(
+                    binding.transport,
+                    Transport::Acp { .. } | Transport::NativeSdk { .. } | Transport::Rpc { .. }
+                ),
+                "{}",
+                entry.id
+            );
+        }
     }
     for removed in [
         "vela",

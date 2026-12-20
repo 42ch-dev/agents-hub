@@ -15,18 +15,21 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::Supervisor;
 use agents_hub::supervise::{Cleanup, TreeExit};
-use agents_hub::{PermissionMode, Refusal, Refused, RuntimeRegistry, Session, SessionOptions};
+use agents_hub::{
+    PermissionMode, ProfileBinding, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
+    SessionProfile,
+};
 use tempfile::TempDir;
 
 static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Pinned local ACP recipes for the five Task 3 probes (extraction-contracts §5.4).
+/// Pinned local ACP recipes for the five harness probes.
 const HARNESSES: [(&str, &[&str]); 5] = [
     ("kimi", &["acp"]),
     ("opencode", &["acp"]),
     ("agy", &["acp", "--process-per-session"]),
     ("hermes", &["acp"]),
-    ("omp", &["acp"]),
+    ("omp", &["--mode", "acp"]),
 ];
 
 /// Pinned local ACP recipes for the three herdr entries admitted in `harnesses.json`.
@@ -66,7 +69,7 @@ fn manifest_for(tool: &str, command: &str, args: &[&str]) -> Manifest {
         .collect::<Vec<_>>()
         .join(",");
     Manifest::parse(&format!(
-        r#"{{"version":1,"entries":[{{"id":"{tool}","command":"{command}","transport":{{"acp":{{"args":[{args_json}]}}}}}}]}}"#
+        r#"{{"version":2,"entries":[{{"id":"{tool}","command":"{command}","bindings":[{{"id":"agentic","profiles":["agentic"],"transport":{{"acp":{{"args":[{args_json}]}}}}}}]}}]}}"#
     ))
     .expect("probe manifest")
 }
@@ -420,10 +423,14 @@ fn admitted_probe_recipes_match_manifest() {
             .find(|entry| entry.id == tool)
             .unwrap_or_else(|| panic!("{tool} manifest entry missing"));
         assert_eq!(
-            entry.transport,
-            agents_hub::Transport::Acp {
-                args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-            },
+            entry.bindings,
+            vec![ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: agents_hub::Transport::Acp {
+                    args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+                },
+            }],
             "{tool} manifest transport drifted from probe recipe"
         );
     }

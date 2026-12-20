@@ -23,10 +23,10 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
-    Driver, DriverId, FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    VerifiedRuntime,
+    Driver, DriverId, FrameSink, ModelCatalog, ModelInfo, OneShotSupport, ProbeReport,
+    ProviderInfo, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -358,6 +358,38 @@ impl StderrTail {
                     .find(|code| *code == token)
             })
     }
+
+    fn contains_missing_default_model(&self) -> bool {
+        const MARKER: &[u8] = b"No default model selected";
+        self.tail
+            .windows(MARKER.len())
+            .any(|window| window == MARKER)
+    }
+}
+
+const MISSING_DEFAULT_MODEL_MESSAGE: &str =
+    "omp RPC exited before ready: no default model selected";
+
+fn map_catalog_error(error: Refused, pre_ready: bool, stderr: &StderrTail) -> Refused {
+    if pre_ready && error.code == Refusal::ProtocolError && stderr.contains_missing_default_model()
+    {
+        refused(Refusal::ProbeFailed, MISSING_DEFAULT_MODEL_MESSAGE)
+    } else {
+        error
+    }
+}
+
+fn append_catalog_stderr(mut error: Refused, stderr: &StderrTail) -> Refused {
+    if stderr.bytes > 0 {
+        error.message = match stderr.safe_code() {
+            Some(code) => format!(
+                "{} (stderr: {} bytes, code: {code})",
+                error.message, stderr.bytes
+            ),
+            None => format!("{} (stderr: {} bytes)", error.message, stderr.bytes),
+        };
+    }
+    error
 }
 
 async fn drain_stderr(mut stderr: ChildStderr, state: Arc<Mutex<StderrTail>>) {
@@ -385,7 +417,10 @@ async fn read_catalog(
 ) -> Result<ModelCatalog, Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
-    if !matches!(&verified.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
+    let catalog = verified
+        .catalog_binding()
+        .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?;
+    if !matches!(&catalog.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
     {
         return Err(refused(
             Refusal::Unsupported,
@@ -465,6 +500,7 @@ async fn read_catalog(
     let cancel_requested = AtomicBool::new(false);
     let cancel_notify = Notify::new();
     let observation = RpcWriteObservation::default();
+    let pre_ready = AtomicBool::new(true);
     let result = tokio::time::timeout(timeouts.catalog, async {
         handshake(
             &mut process,
@@ -475,6 +511,7 @@ async fn read_catalog(
             &observation,
         )
         .await?;
+        pre_ready.store(false, Ordering::Release);
         let data = request(
             &mut process,
             "models",
@@ -519,22 +556,13 @@ async fn read_catalog(
             {
                 stderr_task.abort();
             }
-            let (bytes, code) = {
-                let state = stderr_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (state.bytes, state.safe_code())
-            };
-            let mut error = with_reclaim_verdict(error, ensure_reclaimed(proof));
-            if bytes > 0 {
-                error.message = match code {
-                    Some(code) => {
-                        format!("{} (stderr: {bytes} bytes, code: {code})", error.message)
-                    }
-                    None => format!("{} (stderr: {bytes} bytes)", error.message),
-                };
-            }
-            Err(error)
+            let reclaim = ensure_reclaimed(proof);
+            let state = stderr_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let error = map_catalog_error(error, pre_ready.load(Ordering::Acquire), &state);
+            let error = with_reclaim_verdict(error, reclaim);
+            Err(append_catalog_stderr(error, &state))
         }
     }
 }
@@ -592,10 +620,15 @@ impl Driver for OmpRpcDriver {
         pure_reasoning_support()
     }
 
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        matches!(source, CatalogSource::OmpRpcAvailableModels)
+    }
+
     async fn probe(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         // Launch argv pins a consented provider/model; probe carries no consent.
         Err(refused(
@@ -621,17 +654,20 @@ impl Driver for OmpRpcDriver {
         crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
-        if !matches!(&verified.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
-        {
-            return Err(refused(
-                Refusal::Unsupported,
-                "runtime transport is not omp RPC",
-            ));
-        }
         if options.profile != SessionProfile::PureReasoning {
             return Err(refused(
                 Refusal::Unsupported,
                 "omp RPC supports only PureReasoning sessions",
+            ));
+        }
+        let binding = verified
+            .binding_for_profile(options.profile)
+            .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no binding for profile"))?;
+        if !matches!(&binding.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
+        {
+            return Err(refused(
+                Refusal::Unsupported,
+                "runtime transport is not omp RPC",
             ));
         }
         let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
@@ -691,12 +727,21 @@ impl Driver for OmpRpcCatalogDriver {
         self.base().pure_reasoning_support()
     }
 
+    fn one_shot_support(&self) -> OneShotSupport {
+        self.base().one_shot_support()
+    }
+
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        self.base().supports_catalog(source)
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        self.base().probe(runtime, registry).await
+        self.base().probe(runtime, registry, profile).await
     }
 
     async fn list_models(
@@ -2417,9 +2462,13 @@ mod tests {
         };
         let verified = crate::VerifiedRuntime::verify(
             "omp".to_owned(),
-            transport,
+            vec![crate::ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![crate::SessionProfile::PureReasoning],
+                transport,
+            }],
+            None,
             std::path::Path::new("/bin/sh"),
-            Vec::new(),
         )
         .expect("verified sh");
         let consent = crate::Destination {
@@ -2446,6 +2495,37 @@ mod tests {
         )
         .await;
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed() {
+        let mut missing = super::StderrTail::default();
+        missing.push(
+            b"No default model selected. Use /login, set an API key environment variable, or select a local model with /model or --model.\nSee /secret/path/models.yml\n",
+        );
+        let error = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
+        let mapped = super::map_catalog_error(error, true, &missing);
+        assert_eq!(mapped.code, Refusal::ProbeFailed);
+        assert_eq!(mapped.message, super::MISSING_DEFAULT_MODEL_MESSAGE);
+        let message = super::append_catalog_stderr(mapped, &missing).message;
+        assert!(message.starts_with("omp RPC exited before ready: no default model selected"));
+        assert!(message.contains("stderr:"));
+        assert!(!message.contains("/secret/path"));
+        assert!(!message.contains("models.yml"));
+
+        let generic = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
+        let after_ready = super::map_catalog_error(generic, false, &missing);
+        assert_eq!(after_ready.code, Refusal::ProtocolError);
+
+        let mut coded = super::StderrTail::default();
+        coded.push(b"spawn failed ENOENT /secret/path");
+        let generic = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
+        let mapped = super::map_catalog_error(generic, true, &coded);
+        assert_eq!(mapped.code, Refusal::ProtocolError);
+        let message = super::append_catalog_stderr(mapped, &coded).message;
+        assert!(message.contains("stderr:"));
+        assert!(message.contains("code: ENOENT"));
+        assert!(!message.contains("/secret/path"));
     }
 
     #[test]

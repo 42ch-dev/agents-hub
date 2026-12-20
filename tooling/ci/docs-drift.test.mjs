@@ -117,8 +117,8 @@ test('A1 fails when the harness table drifts from harnesses.json', (t) => {
   const root = makeFixture(t);
   mutate(root, 'docs/supported-harnesses.md', (text) =>
     text.replace(
-      '| `codex` | `native_sdk` (`codex`) | `codex` | — | — |',
-      '| `codex` | `native_sdk` (`codex`) | `codex-old` | — | — |',
+      '| `codex` | `codex` | — |',
+      '| `codex` | `codex-old` | — |',
     ),
   );
   assertFailsOn(runDrift(root), 'A1');
@@ -131,11 +131,67 @@ test('A1 fails when the manifest gains an unlisted harness', (t) => {
     manifest.entries.push({
       id: 'new-harness',
       command: 'new-harness',
-      transport: { acp: { args: ['acp'] } },
+      bindings: [
+        {
+          id: 'agentic',
+          profiles: ['agentic'],
+          transport: { acp: { args: ['acp'] } },
+        },
+      ],
     });
     return `${JSON.stringify(manifest, null, 2)}\n`;
   });
   assertFailsOn(runDrift(root), 'A1');
+});
+
+test('A1 fails when manifest v2 bindings or catalog references are invalid', async (t) => {
+  const cases = [
+    {
+      name: 'unsupported manifest version',
+      transform: (manifest) => {
+        manifest.version = 1;
+      },
+    },
+    {
+      name: 'unknown catalog binding',
+      transform: (manifest) => {
+        manifest.entries.find((entry) => entry.id === 'codex').catalog.binding = 'missing';
+      },
+    },
+    {
+      name: 'empty bindings',
+      transform: (manifest) => {
+        manifest.entries.find((entry) => entry.id === 'claude').bindings = [];
+      },
+    },
+    {
+      name: 'duplicate binding id',
+      transform: (manifest) => {
+        const omp = manifest.entries.find((entry) => entry.id === 'omp');
+        omp.bindings[1].id = omp.bindings[0].id;
+      },
+    },
+    {
+      name: 'duplicate profile across host bindings',
+      transform: (manifest) => {
+        const omp = manifest.entries.find((entry) => entry.id === 'omp');
+        omp.bindings[1].profiles.push('agentic');
+      },
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, transform }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, 'crates/agents-hub/harnesses.json', (text) => {
+          const manifest = JSON.parse(text);
+          transform(manifest);
+          return `${JSON.stringify(manifest, null, 2)}\n`;
+        });
+        assertFailsOn(runDrift(root), 'A1');
+      });
+    }),
+  );
 });
 
 test('A2 fails when a capability-matrix cell drifts', (t) => {
@@ -253,7 +309,7 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
       name: 'supported_profiles admission changed',
       transform: (text) =>
         text.replace(
-          '!driver.supported_profiles().contains(&options.profile)',
+          '!driver.supported_profiles().contains(&profile)',
           'driver.supported_profiles().is_empty()',
         ),
     },
@@ -261,8 +317,24 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
       name: 'supported_profiles admission gated to Agentic only',
       transform: (text) =>
         text.replace(
-          '        if !driver.supported_profiles().contains(&options.profile) {\n            return Err(Refusal::Unsupported.into());\n        }',
-          '        if options.profile == SessionProfile::Agentic {\n            if !driver.supported_profiles().contains(&options.profile) {\n                return Err(Refusal::Unsupported.into());\n            }\n        }',
+          '        if !driver.supported_profiles().contains(&profile) {\n            return Err(Refusal::Unsupported.into());\n        }',
+          '        if profile == SessionProfile::Agentic {\n            if !driver.supported_profiles().contains(&profile) {\n                return Err(Refusal::Unsupported.into());\n            }\n        }',
+        ),
+    },
+    {
+      name: 'binding lookup changed',
+      transform: (text) =>
+        text.replace(
+          'let binding = verified\n            .binding_for_profile(profile)\n            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;',
+          'let binding = verified.bindings.first();',
+        ),
+    },
+    {
+      name: 'driver.declared() binding removed',
+      transform: (text) =>
+        text.replace(
+          'let declared = driver.declared();',
+          'let declared = driver.support().to_capabilities();',
         ),
     },
     {
@@ -290,11 +362,35 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
         ),
     },
     {
+      name: 'session option validation removed',
+      transform: (text) =>
+        text.replace(
+          '        crate::contracts::validate_session_options(&*driver, &options)?;\n',
+          '',
+        ),
+    },
+    {
+      name: 'session option validation after driver.open',
+      transform: (text) =>
+        text.replace(
+          '        crate::contracts::validate_session_options(&*driver, &options)?;\n        let timeout = options.timeout;\n        let mut options = options;\n        options.cwd = cwd;\n        let session = driver.open(runtime, &self.registry, options).await?;',
+          '        let timeout = options.timeout;\n        let mut options = options;\n        options.cwd = cwd;\n        let session = driver.open(runtime, &self.registry, options).await?;\n        crate::contracts::validate_session_options(&*driver, &options)?;',
+        ),
+    },
+    {
       name: 'DriverId hardcode rejected',
       transform: (text) =>
         text.replace(
-          'if !driver.supported_profiles().contains(&options.profile)',
-          'if driver.id() == DriverId::OmpRpc || !driver.supported_profiles().contains(&options.profile)',
+          'if !driver.supported_profiles().contains(&profile)',
+          'if driver.id() == DriverId::OmpRpc || !driver.supported_profiles().contains(&profile)',
+        ),
+    },
+    {
+      name: 'required_capabilities comparison reintroduced',
+      transform: (text) =>
+        text.replace(
+          'let declared = driver.declared();',
+          'let _ = PureReasoning::required_capabilities();\n        let declared = driver.declared();',
         ),
     },
     {
@@ -317,16 +413,17 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
   );
 });
 
-test('A2 fails on present but unrecognized supports_* overrides', async (t) => {
+test('A2 fails on present but unrecognized one_shot_support or supports_* overrides', async (t) => {
   const cases = [
     {
-      name: 'non-literal supports_one_shot override',
+      name: 'non-literal one_shot_support override',
       file: 'crates/agents-hub/src/native/shared/codex.rs',
       transform: (text) =>
         text.replace(
-          'fn supports_one_shot(&self) -> bool {\n        true\n    }',
-          'fn supports_one_shot(&self) -> bool {\n        true && true\n    }',
+          'fn one_shot_support(&self) -> OneShotSupport {\n        OneShotSupport::all(CapabilitySupport::Supported)\n    }',
+          'fn one_shot_support(&self) -> OneShotSupport {\n        OneShotSupport::default()\n    }',
         ),
+      pattern: /unrecognized one_shot_support/,
     },
     {
       name: 'non-literal supports_model_selection override',
@@ -336,31 +433,113 @@ test('A2 fails on present but unrecognized supports_* overrides', async (t) => {
           'fn supports_model_selection(&self) -> bool {\n        true\n    }',
           'fn supports_model_selection(&self) -> bool {\n        cfg!(feature = "codex")\n    }',
         ),
+      pattern: /unrecognized supports_model_selection/,
     },
     {
-      name: 'malformed override on a driver with the default',
+      name: 'malformed supports_catalog override on a driver with the default',
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
         text.replace(
-          '    fn declared(&self) -> Capabilities {\n        declared_capabilities()\n    }\n',
-          '    fn declared(&self) -> Capabilities {\n        declared_capabilities()\n    }\n\n    fn supports_one_shot(&self) -> bool {\n        self.declared().streaming\n    }\n',
+          '    fn pure_reasoning_support(&self) -> PureReasoningSupport {\n        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)\n    }\n',
+          '    fn pure_reasoning_support(&self) -> PureReasoningSupport {\n        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)\n    }\n\n    fn supports_catalog(&self, source: CatalogSource) -> bool {\n        self.declared().streaming\n    }\n',
         ),
+      pattern: /unrecognized supports_catalog/,
+    },
+    {
+      name: 'malformed one_shot_support override on a driver with the default',
+      file: 'crates/agents-hub/src/native/shared/claude.rs',
+      transform: (text) =>
+        text.replace(
+          '    fn pure_reasoning_support(&self) -> PureReasoningSupport {\n        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)\n    }\n',
+          '    fn pure_reasoning_support(&self) -> PureReasoningSupport {\n        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)\n    }\n\n    fn one_shot_support(&self) -> OneShotSupport {\n        self.declared().streaming\n    }\n',
+        ),
+      pattern: /unrecognized one_shot_support/,
     },
   ];
   await Promise.all(
-    cases.map(async ({ name, file, transform }) => {
+    cases.map(async ({ name, file, transform, pattern }) => {
       await t.test(name, (subtest) => {
         const root = makeFixture(subtest);
         mutate(root, file, transform);
         const result = runDrift(root);
         assertFailsOn(result, 'A2');
-        assert.match(result.stdout, /unrecognized supports_/);
+        assert.match(result.stdout, pattern);
       });
     }),
   );
 });
 
-test('A2 fails when profile metadata or the PureReasoning table drifts', async (t) => {
+test('A2 fails when supports_catalog recipes drift from the manifest', async (t) => {
+  const cases = [
+    {
+      name: 'codex accepts a different catalog source',
+      file: 'crates/agents-hub/src/native/shared/codex.rs',
+      transform: (text) =>
+        text.replace(
+          'matches!(source, CatalogSource::CodexModelList)',
+          'matches!(source, CatalogSource::OmpRpcAvailableModels)',
+        ),
+      pattern: /not accepted by codex supports_catalog/,
+    },
+    {
+      name: 'acp drops an ACP catalog recipe',
+      file: 'crates/agents-hub/src/acp/shared/mod.rs',
+      transform: (text) =>
+        text.replace(
+          'CatalogSource::KimiProviderList | CatalogSource::OpencodeModels',
+          'CatalogSource::KimiProviderList',
+        ),
+      pattern: /not accepted by acp supports_catalog/,
+    },
+    {
+      name: 'dsh accepts a different catalog source',
+      file: 'crates/agents-hub/src/native/shared/dsh.rs',
+      transform: (text) =>
+        text.replace(
+          'matches!(source, CatalogSource::DshDriverProfile)',
+          'matches!(source, CatalogSource::CodexModelList)',
+        ),
+      pattern: /not accepted by dsh supports_catalog/,
+    },
+    {
+      name: 'manifest catalog source changes',
+      file: 'crates/agents-hub/harnesses.json',
+      transform: (text) => {
+        const manifest = JSON.parse(text);
+        manifest.entries.find((entry) => entry.id === 'codex').catalog.source =
+          'dsh_driver_profile';
+        return `${JSON.stringify(manifest, null, 2)}\n`;
+      },
+      pattern: /not accepted by codex supports_catalog/,
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, file, transform, pattern }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, file, transform);
+        const result = runDrift(root);
+        assertFailsOn(result, 'A2');
+        assert.match(result.stdout, pattern);
+      });
+    }),
+  );
+});
+
+test('A2 fails when a manifest binding transport drifts from its driver', (t) => {
+  const root = makeFixture(t);
+  mutate(root, 'crates/agents-hub/harnesses.json', (text) => {
+    const manifest = JSON.parse(text);
+    const pi = manifest.entries.find((entry) => entry.id === 'pi');
+    pi.bindings[0].transport = { acp: { args: ['--mode', 'acp'] } };
+    return `${JSON.stringify(manifest, null, 2)}\n`;
+  });
+  const result = runDrift(root);
+  assertFailsOn(result, 'A2');
+  assert.match(result.stdout, /pi-rpc: cannot derive transport from harnesses\.json/);
+});
+
+test('A2 fails when profile metadata, OneShot or PureReasoning tables drift', async (t) => {
   const cases = [
     {
       name: 'matrix profile column drift',
@@ -390,12 +569,39 @@ test('A2 fails when profile metadata or the PureReasoning table drifts', async (
         ),
     },
     {
+      name: 'OneShot profile support table cell drift',
+      file: 'docs/supported-harnesses.md',
+      transform: (text) =>
+        text.replace(
+          '| `codex` | supported | supported |\n',
+          '| `codex` | supported | protocol_unsupported |\n',
+        ),
+    },
+    {
       name: 'supported_profiles includes unsupported PureReasoning',
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
         text.replace(
           'vec![SessionProfile::Agentic]',
           'vec![SessionProfile::Agentic, SessionProfile::PureReasoning]',
+        ),
+    },
+    {
+      name: 'supported_profiles includes unsupported OneShot',
+      file: 'crates/agents-hub/src/native/shared/claude.rs',
+      transform: (text) =>
+        text.replace(
+          'vec![SessionProfile::Agentic]',
+          'vec![SessionProfile::Agentic, SessionProfile::OneShot]',
+        ),
+    },
+    {
+      name: 'one_shot_support override drift',
+      file: 'crates/agents-hub/src/native/shared/codex.rs',
+      transform: (text) =>
+        text.replace(
+          'OneShotSupport::all(CapabilitySupport::Supported)',
+          'OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)',
         ),
     },
     {

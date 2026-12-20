@@ -35,8 +35,13 @@ mod refusal;
 pub mod supervise;
 
 pub use acp_agent::{AcpAgentSpec, ClientInfo, validate_mcp_server};
-pub use adaptation::{Adaptation, AdaptationReason, AdaptationStatus, classify, collapse_verdicts};
-pub use capability::{Capabilities, CapabilitySupport, CapabilitySupportSet, PureReasoningSupport};
+pub use adaptation::{
+    Adaptation, AdaptationReason, AdaptationStatus, ProfileBindingAdaptation, classify,
+    collapse_verdicts,
+};
+pub use capability::{
+    Capabilities, CapabilitySupport, CapabilitySupportSet, OneShotSupport, PureReasoningSupport,
+};
 pub use contracts::{
     AgenticSession, Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink,
     McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, OneShotTask, PermissionMode,
@@ -45,9 +50,11 @@ pub use contracts::{
     readonly_reason,
 };
 pub use handles::{
-    FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedRuntime,
+    FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedBinding,
+    VerifiedCatalogBinding, VerifiedRuntime,
 };
 pub use hub::{AgentsHub, canonical_cwd, same_transport};
+pub use manifest::{CatalogBinding, ProfileBinding};
 pub use refusal::{Refusal, Refused};
 
 #[cfg(feature = "acp")]

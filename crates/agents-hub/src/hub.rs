@@ -8,13 +8,13 @@ use std::time::Duration;
 use crate::acp_agent::{AcpAgentSpec, refusal, validate_acp_agent_spec};
 use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
 use crate::handles::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
-use crate::manifest::{Entry, Manifest};
+use crate::manifest::{Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{
     Attestation, Capabilities, CapabilitySupportSet, Driver, FrameSink, ModelCatalog,
-    PermissionMode, ProbeReport, PureReasoningSupport, Session, SessionHandle, SessionOptions,
-    SessionProfile, Transport, TurnOutcome, TurnRequest,
+    OneShotSupport, PermissionMode, ProbeReport, PureReasoningSupport, Session, SessionHandle,
+    SessionOptions, SessionProfile, Transport, TurnOutcome, TurnRequest,
 };
 
 pub(crate) const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);
@@ -22,11 +22,10 @@ const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 type DriverEntries = Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>;
 
-/// One hub over a runtime registry, a verified-handle transport map and an ordered driver set.
+/// One hub over a runtime registry and an ordered driver set.
 #[derive(Clone)]
 pub struct AgentsHub {
     registry: RuntimeRegistry,
-    runtimes: Arc<Mutex<BTreeMap<String, Transport>>>,
     drivers: DriverEntries,
     registered_acp_agents: Arc<tokio::sync::Mutex<BTreeMap<String, (AcpAgentSpec, RuntimeHandle)>>>,
     cwd: PathBuf,
@@ -63,7 +62,6 @@ impl AgentsHub {
     pub fn with_drivers(drivers: Vec<Arc<dyn Driver>>, cwd: impl Into<PathBuf>) -> Self {
         let hub = Self {
             registry: RuntimeRegistry::new(),
-            runtimes: Arc::new(Mutex::new(BTreeMap::new())),
             drivers: Arc::new(Mutex::new(Vec::new())),
             registered_acp_agents: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
             cwd: cwd.into(),
@@ -116,23 +114,6 @@ impl AgentsHub {
             .ok_or_else(|| Refusal::Unsupported.into())
     }
 
-    /// Binds an issued runtime handle token to its manifest transport.
-    ///
-    /// Handles not issued by this hub's registry and transports that disagree
-    /// with the verified record are ignored.
-    pub fn register_runtime(&self, handle: &RuntimeHandle, transport: Transport) {
-        let Ok(verified) = self.registry.resolve(handle) else {
-            return;
-        };
-        if !same_transport(&verified.transport, &transport) {
-            return;
-        }
-        self.runtimes
-            .lock()
-            .expect("runtime registry poisoned")
-            .insert(handle.as_str().to_owned(), transport);
-    }
-
     /// Resolves a token that was issued by this hub's runtime registry.
     ///
     /// # Errors
@@ -142,21 +123,6 @@ impl AgentsHub {
             .list()
             .into_iter()
             .find(|handle| handle.as_str() == token)
-            .ok_or_else(|| Refusal::UnknownRuntime.into())
-    }
-
-    /// Returns the transport registered for an issued runtime token.
-    ///
-    /// # Errors
-    /// Returns `UNKNOWN_RUNTIME` when the token was not issued by this hub's registry,
-    /// was invalidated, or has no registered transport.
-    pub fn runtime_transport(&self, token: &str) -> Result<Transport, Refused> {
-        self.runtime_handle(token)?;
-        self.runtimes
-            .lock()
-            .expect("runtime registry poisoned")
-            .get(token)
-            .cloned()
             .ok_or_else(|| Refusal::UnknownRuntime.into())
     }
 
@@ -172,23 +138,13 @@ impl AgentsHub {
         })
     }
 
-    /// Runs discovery and binds every verified handle token to its entry transport.
+    /// Runs discovery and registers each verified host runtime directly in the registry.
     ///
     /// # Errors
-    /// Returns `INTERNAL` when the built-in manifest is invalid, or `UNSUPPORTED`
-    /// when a verified command has no manifest entry.
+    /// Returns `INTERNAL` when the built-in manifest is invalid.
     pub async fn discover(&self, env: &ProbeEnv) -> Result<DiscoveryReport, Refused> {
         let manifest = self.manifest()?;
-        let report = Discovery::run(&manifest, env, &Supervisor::new(), &self.registry).await;
-        for (command, discovered) in &report.candidates {
-            if let Discovered::Verified(handle) = discovered {
-                let entry = manifest
-                    .normalize(command)
-                    .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-                self.register_runtime(handle, entry.transport.clone());
-            }
-        }
-        Ok(report)
+        Ok(Discovery::run(&manifest, env, &Supervisor::new(), &self.registry).await)
     }
 
     /// Registers a custom ACP agent subprocess after validation and trust checks.
@@ -218,16 +174,22 @@ impl AgentsHub {
         }
         let builtin = self.manifest()?;
         validate_acp_agent_spec(&spec, &builtin)?;
+        let bindings = vec![ProfileBinding {
+            id: "acp".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::Acp {
+                args: spec.argv.clone(),
+            },
+        }];
         let manifest = Manifest {
-            version: 1,
+            version: 2,
             entries: vec![Entry {
                 id: spec.id.clone(),
                 display_name: None,
                 command: Some(spec.program.clone()),
                 aliases: Vec::new(),
-                transport: Transport::Acp {
-                    args: spec.argv.clone(),
-                },
+                bindings: bindings.clone(),
+                catalog: None,
                 probe: None,
             }],
         };
@@ -251,31 +213,16 @@ impl AgentsHub {
                     })?
                     .canonical
                     .clone();
-                let verified = VerifiedRuntime::verify(
-                    spec.id.clone(),
-                    Transport::Acp {
-                        args: spec.argv.clone(),
-                    },
-                    &program,
-                    spec.argv.clone(),
-                )
-                .map_err(|_| {
+                let verified = VerifiedRuntime::verify(spec.id.clone(), bindings, None, &program)
+                    .map_err(|_| {
                     refusal(
                         Refusal::UntrustedFile,
                         &spec.id,
                         "program or shebang interpreter is not a trusted file",
                     )
                 })?;
-                let handle = self
-                    .registry
-                    .issue(verified.with_launch(spec.client_info.clone(), spec.env_keys.clone()));
-                self.register_runtime(
-                    &handle,
-                    Transport::Acp {
-                        args: spec.argv.clone(),
-                    },
-                );
-                handle
+                self.registry
+                    .issue(verified.with_launch(spec.client_info.clone(), spec.env_keys.clone()))
             }
             Some(Discovered::NotInstalled) => {
                 return Err(refusal(
@@ -310,68 +257,128 @@ impl AgentsHub {
         Ok(handle)
     }
 
-    /// Returns the declared capabilities of the runtime's driver.
-    ///
-    /// # Errors
-    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without a driver.
-    pub fn capabilities(&self, runtime: &RuntimeHandle) -> Result<Capabilities, Refused> {
-        let transport = self.runtime_transport(runtime.as_str())?;
-        Ok(self.driver(&transport)?.declared())
-    }
-
-    /// Returns the honest support levels of the runtime's driver.
-    ///
-    /// # Errors
-    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without a driver.
-    pub fn capability_support(
+    fn profile_driver(
         &self,
         runtime: &RuntimeHandle,
-    ) -> Result<CapabilitySupportSet, Refused> {
-        let transport = self.runtime_transport(runtime.as_str())?;
-        Ok(self.driver(&transport)?.support())
+        profile: SessionProfile,
+    ) -> Result<Arc<dyn Driver>, Refused> {
+        let verified = self.registry.resolve(runtime)?;
+        let binding = verified
+            .binding_for_profile(profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        let driver = self.driver(&binding.transport)?;
+        if !driver.supported_profiles().contains(&profile) {
+            return Err(Refusal::Unsupported.into());
+        }
+        Ok(driver)
     }
 
-    /// Returns the session profiles the runtime's driver declares.
+    /// Returns the declared capabilities of the driver bound to `profile`.
     ///
     /// # Errors
-    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without a driver.
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without
+    /// a binding owning the profile or a driver admitting it.
+    pub fn capabilities_for(
+        &self,
+        runtime: &RuntimeHandle,
+        profile: SessionProfile,
+    ) -> Result<Capabilities, Refused> {
+        Ok(self.profile_driver(runtime, profile)?.declared())
+    }
+
+    /// Returns the honest support levels of the driver bound to `profile`.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without
+    /// a binding owning the profile or a driver admitting it.
+    pub fn capability_support_for(
+        &self,
+        runtime: &RuntimeHandle,
+        profile: SessionProfile,
+    ) -> Result<CapabilitySupportSet, Refused> {
+        Ok(self.profile_driver(runtime, profile)?.support())
+    }
+
+    /// Returns every verified binding profile admitted by a registered driver
+    /// in `SessionProfile::ALL` order.
+    ///
+    /// # Errors
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token.
     pub fn supported_profiles(
         &self,
         runtime: &RuntimeHandle,
     ) -> Result<Vec<SessionProfile>, Refused> {
-        let transport = self.runtime_transport(runtime.as_str())?;
-        Ok(self.driver(&transport)?.supported_profiles())
+        let verified = self.registry.resolve(runtime)?;
+        Ok(SessionProfile::ALL
+            .iter()
+            .copied()
+            .filter(|profile| {
+                verified.bindings.iter().any(|binding| {
+                    binding.profiles.contains(profile)
+                        && self
+                            .driver(&binding.transport)
+                            .is_ok_and(|driver| driver.supported_profiles().contains(profile))
+                })
+            })
+            .collect())
     }
 
-    /// Returns the runtime driver's PureReasoning-scoped support levels.
+    /// Returns the PureReasoning-scoped support levels of the driver bound to `profile`.
     ///
     /// # Errors
-    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without a driver.
-    pub fn pure_reasoning_support(
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without
+    /// a binding owning the profile or a driver admitting it.
+    pub fn pure_reasoning_support_for(
         &self,
         runtime: &RuntimeHandle,
+        profile: SessionProfile,
     ) -> Result<PureReasoningSupport, Refused> {
-        let transport = self.runtime_transport(runtime.as_str())?;
-        Ok(self.driver(&transport)?.pure_reasoning_support())
+        Ok(self
+            .profile_driver(runtime, profile)?
+            .pure_reasoning_support())
     }
 
-    /// Performs the driver handshake for a registered runtime.
+    /// Returns the OneShot-scoped support levels of the driver bound to `profile`.
     ///
     /// # Errors
-    /// Returns the driver's deterministic probe refusal or `UNKNOWN_RUNTIME`.
-    pub async fn probe(&self, runtime: &RuntimeHandle) -> Result<ProbeReport, Refused> {
-        let transport = self.runtime_transport(runtime.as_str())?;
-        let driver = self.driver(&transport)?;
-        driver.probe(runtime, &self.registry).await
+    /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without
+    /// a binding owning the profile or a driver admitting it.
+    pub fn one_shot_support_for(
+        &self,
+        runtime: &RuntimeHandle,
+        profile: SessionProfile,
+    ) -> Result<OneShotSupport, Refused> {
+        Ok(self.profile_driver(runtime, profile)?.one_shot_support())
     }
 
-    /// Lists the models reported by a registered runtime's driver.
+    /// Performs the driver handshake for the binding owning `profile`.
     ///
     /// # Errors
-    /// Returns the driver's deterministic refusal or `UNKNOWN_RUNTIME`.
+    /// Returns the driver's deterministic probe refusal, `UNKNOWN_RUNTIME` or `UNSUPPORTED`.
+    pub async fn probe_for(
+        &self,
+        runtime: &RuntimeHandle,
+        profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        let driver = self.profile_driver(runtime, profile)?;
+        driver.probe(runtime, &self.registry, profile).await
+    }
+
+    /// Reads the model catalog through the verified host catalog binding only.
+    ///
+    /// # Errors
+    /// Returns `UNSUPPORTED` without spawning when no catalog binding is declared,
+    /// no driver serves its transport, or the driver does not support its recipe;
+    /// otherwise the driver's deterministic catalog refusal or `UNKNOWN_RUNTIME`.
     pub async fn list_models(&self, runtime: &RuntimeHandle) -> Result<ModelCatalog, Refused> {
-        let transport = self.runtime_transport(runtime.as_str())?;
-        let driver = self.driver(&transport)?;
+        let verified = self.registry.resolve(runtime)?;
+        let catalog = verified
+            .catalog_binding()
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        let driver = self.driver(&catalog.transport)?;
+        if !driver.supports_catalog(catalog.source) {
+            return Err(Refusal::Unsupported.into());
+        }
         driver.list_models(runtime, &self.registry).await
     }
 
@@ -387,8 +394,7 @@ impl AgentsHub {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let cwd = canonical_cwd(&options.cwd)?;
-        let transport = self.runtime_transport(runtime.as_str())?;
-        let driver = self.driver(&transport)?;
+        let driver = self.profile_driver(runtime, options.profile)?;
         if options.profile != SessionProfile::Agentic
             && (options.permission_mode != PermissionMode::DenyAll
                 || options.model.is_some()
@@ -404,9 +410,6 @@ impl AgentsHub {
             return Err(Refusal::InvalidInput.into());
         }
         let declared = driver.declared();
-        if !driver.supported_profiles().contains(&options.profile) {
-            return Err(Refusal::Unsupported.into());
-        }
         if options.profile == SessionProfile::Agentic
             && options.permission_mode == PermissionMode::AllowAll
             && !declared.permission_policy
@@ -567,5 +570,339 @@ pub fn same_transport(a: &Transport, b: &Transport) -> bool {
         (Transport::NativeSdk { sdk: x, .. }, Transport::NativeSdk { sdk: y, .. }) => x == y,
         (Transport::Rpc { protocol: x, .. }, Transport::Rpc { protocol: y, .. }) => x == y,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{CatalogBinding, ProfileBinding};
+    use crate::refusal::Refused;
+    use crate::{
+        CapabilitySupport, CatalogSource, DriverId, ModelCatalog, OneShotSupport,
+        PureReasoningSupport, Refusal, Session, SessionOptions,
+    };
+
+    fn acp_transport() -> Transport {
+        Transport::Acp {
+            args: vec!["--mode".to_owned(), "acp".to_owned()],
+        }
+    }
+
+    fn rpc_transport() -> Transport {
+        Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        }
+    }
+
+    fn bindings() -> Vec<ProfileBinding> {
+        vec![
+            ProfileBinding {
+                id: "acp".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: acp_transport(),
+            },
+            ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![SessionProfile::PureReasoning],
+                transport: rpc_transport(),
+            },
+        ]
+    }
+
+    fn issue(
+        registry: &RuntimeRegistry,
+        bindings: Vec<ProfileBinding>,
+        catalog: Option<CatalogBinding>,
+    ) -> RuntimeHandle {
+        let verified =
+            VerifiedRuntime::verify("host".to_owned(), bindings, catalog, Path::new("/bin/sh"))
+                .expect("verify fixture host");
+        registry.issue(verified)
+    }
+
+    struct StubDriver {
+        transport: Transport,
+        profiles: Vec<SessionProfile>,
+        declared: Capabilities,
+        pure_reasoning: PureReasoningSupport,
+        one_shot: OneShotSupport,
+        catalogs: Vec<CatalogSource>,
+        open_code: Option<Refusal>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for StubDriver {
+        fn id(&self) -> DriverId {
+            match self.transport {
+                Transport::Acp { .. } => DriverId::Acp,
+                Transport::Rpc { .. } => DriverId::OmpRpc,
+                Transport::NativeSdk { .. } => DriverId::Codex,
+            }
+        }
+
+        fn transport(&self) -> Transport {
+            self.transport.clone()
+        }
+
+        fn declared(&self) -> Capabilities {
+            self.declared
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            self.profiles.clone()
+        }
+
+        fn pure_reasoning_support(&self) -> PureReasoningSupport {
+            self.pure_reasoning
+        }
+
+        fn one_shot_support(&self) -> OneShotSupport {
+            self.one_shot
+        }
+
+        fn supports_catalog(&self, source: CatalogSource) -> bool {
+            self.catalogs.contains(&source)
+        }
+
+        async fn probe(
+            &self,
+            runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Ok(ProbeReport {
+                runtime: runtime.clone(),
+                driver: self.id(),
+                profile,
+                negotiated: self.declared,
+                support: self.support(),
+                supported_profiles: self.profiles.clone(),
+                pure_reasoning_support: self.pure_reasoning,
+                one_shot_support: self.one_shot,
+                handshake: Duration::ZERO,
+            })
+        }
+
+        async fn list_models(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+        ) -> Result<ModelCatalog, Refused> {
+            let source = self
+                .catalogs
+                .first()
+                .copied()
+                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            Ok(ModelCatalog::readonly(source, Vec::new(), "stub"))
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            match self.open_code {
+                Some(code) => Err(Refused {
+                    code,
+                    message: "stub open".to_owned(),
+                    source: None,
+                }),
+                None => Err(Refusal::Unsupported.into()),
+            }
+        }
+    }
+
+    fn acp_driver(open_code: Option<Refusal>) -> StubDriver {
+        StubDriver {
+            transport: acp_transport(),
+            profiles: vec![SessionProfile::Agentic],
+            declared: Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            },
+            pure_reasoning: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+            one_shot: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            catalogs: Vec::new(),
+            open_code,
+        }
+    }
+
+    fn rpc_driver(open_code: Option<Refusal>) -> StubDriver {
+        StubDriver {
+            transport: rpc_transport(),
+            profiles: vec![SessionProfile::PureReasoning],
+            declared: Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            },
+            pure_reasoning: PureReasoningSupport::all(CapabilitySupport::Supported),
+            one_shot: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            catalogs: vec![CatalogSource::OmpRpcAvailableModels],
+            open_code,
+        }
+    }
+
+    #[test]
+    fn hub_routes_profile_queries_by_binding_and_driver() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(acp_driver(None)), Arc::new(rpc_driver(None))],
+            std::env::temp_dir(),
+        );
+        let runtime = issue(&hub.registry, bindings(), None);
+        let expected = Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        };
+        assert_eq!(
+            hub.capabilities_for(&runtime, SessionProfile::Agentic)
+                .expect("agentic capabilities"),
+            expected
+        );
+        assert_eq!(
+            hub.capability_support_for(&runtime, SessionProfile::Agentic)
+                .expect("agentic support"),
+            CapabilitySupportSet::from_capabilities(expected)
+        );
+        assert_eq!(
+            hub.pure_reasoning_support_for(&runtime, SessionProfile::PureReasoning)
+                .expect("pure reasoning support"),
+            PureReasoningSupport::all(CapabilitySupport::Supported)
+        );
+        assert_eq!(
+            hub.one_shot_support_for(&runtime, SessionProfile::Agentic)
+                .expect("one shot support"),
+            OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+        );
+        assert_eq!(
+            hub.supported_profiles(&runtime)
+                .expect("supported profiles"),
+            vec![SessionProfile::Agentic, SessionProfile::PureReasoning]
+        );
+        assert_eq!(
+            hub.capabilities_for(&runtime, SessionProfile::OneShot)
+                .expect_err("missing binding")
+                .code,
+            Refusal::Unsupported
+        );
+        assert_eq!(
+            hub.capabilities_for(&RuntimeHandle::mint(), SessionProfile::Agentic)
+                .expect_err("unknown runtime")
+                .code,
+            Refusal::UnknownRuntime
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_probe_for_sets_profile_and_refuses_unadmitted_profiles() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(acp_driver(None)), Arc::new(rpc_driver(None))],
+            std::env::temp_dir(),
+        );
+        let runtime = issue(&hub.registry, bindings(), None);
+        let report = hub
+            .probe_for(&runtime, SessionProfile::Agentic)
+            .await
+            .expect("probe agentic");
+        assert_eq!(report.profile, SessionProfile::Agentic);
+        assert_eq!(report.driver, DriverId::Acp);
+        let report = hub
+            .probe_for(&runtime, SessionProfile::PureReasoning)
+            .await
+            .expect("probe pure reasoning");
+        assert_eq!(report.profile, SessionProfile::PureReasoning);
+        assert_eq!(report.driver, DriverId::OmpRpc);
+        assert_eq!(
+            hub.probe_for(&runtime, SessionProfile::OneShot)
+                .await
+                .expect_err("missing binding")
+                .code,
+            Refusal::Unsupported
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_open_session_routes_by_profile_binding() {
+        let hub = AgentsHub::with_drivers(
+            vec![
+                Arc::new(acp_driver(Some(Refusal::Internal))),
+                Arc::new(rpc_driver(Some(Refusal::SpawnFailed))),
+            ],
+            std::env::temp_dir(),
+        );
+        let runtime = issue(&hub.registry, bindings(), None);
+        let cwd = tempfile::tempdir().expect("cwd");
+        let error = hub
+            .open_session(
+                &runtime,
+                SessionOptions::new(cwd.path()).with_profile(SessionProfile::Agentic),
+            )
+            .await
+            .err()
+            .expect("agentic open refuses in stub");
+        assert_eq!(error.code, Refusal::Internal);
+        let error = hub
+            .open_session(
+                &runtime,
+                SessionOptions::new(cwd.path()).with_profile(SessionProfile::PureReasoning),
+            )
+            .await
+            .err()
+            .expect("pure reasoning open refuses in stub");
+        assert_eq!(error.code, Refusal::SpawnFailed);
+        let error = hub
+            .open_session(
+                &runtime,
+                SessionOptions::new(cwd.path()).with_profile(SessionProfile::OneShot),
+            )
+            .await
+            .err()
+            .expect("missing binding refuses");
+        assert_eq!(error.code, Refusal::Unsupported);
+    }
+
+    #[tokio::test]
+    async fn hub_list_models_resolves_only_the_host_catalog_binding() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(acp_driver(None)), Arc::new(rpc_driver(None))],
+            std::env::temp_dir(),
+        );
+        let catalog = Some(CatalogBinding {
+            binding: "pure_reasoning".to_owned(),
+            source: CatalogSource::OmpRpcAvailableModels,
+        });
+        let runtime = issue(&hub.registry, bindings(), catalog);
+        let models = hub.list_models(&runtime).await.expect("host catalog");
+        assert_eq!(models.source, CatalogSource::OmpRpcAvailableModels);
+
+        let no_catalog = issue(&hub.registry, bindings(), None);
+        assert_eq!(
+            hub.list_models(&no_catalog)
+                .await
+                .expect_err("no catalog binding")
+                .code,
+            Refusal::Unsupported
+        );
+
+        let unsupported = issue(
+            &hub.registry,
+            bindings(),
+            Some(CatalogBinding {
+                binding: "pure_reasoning".to_owned(),
+                source: CatalogSource::CodexModelList,
+            }),
+        );
+        assert_eq!(
+            hub.list_models(&unsupported)
+                .await
+                .expect_err("unsupported recipe")
+                .code,
+            Refusal::Unsupported
+        );
     }
 }

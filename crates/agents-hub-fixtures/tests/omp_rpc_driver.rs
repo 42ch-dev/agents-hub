@@ -214,7 +214,7 @@ impl Fixture {
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
         let manifest = Manifest::parse(
-            r#"{"version":1,"entries":[{"id":"omp","command":"omp","transport":{"rpc":{"protocol":"omp-rpc"}}}]}"#,
+            r#"{"version":2,"entries":[{"id":"omp","command":"omp","bindings":[{"id":"pure_reasoning","profiles":["pure_reasoning"],"transport":{"rpc":{"protocol":"omp-rpc"}}}],"catalog":{"binding":"pure_reasoning","source":"omp_rpc_available_models"}}]}"#,
         )
         .expect("fixture manifest");
         let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
@@ -511,7 +511,7 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
     );
     assert_eq!(driver.support().resume, CapabilitySupport::NotImplemented);
     let error = driver
-        .probe(&runtime, &registry)
+        .probe(&runtime, &registry, SessionProfile::PureReasoning)
         .await
         .expect_err("probe has no consent destination");
     assert_eq!(error.code, Refusal::ConsentMissing);
@@ -1144,6 +1144,52 @@ async fn catalog_reports_bounded_content_free_stderr_on_failure() {
         messages.push(error.message);
     }
     assert_ne!(messages[0], messages[1]);
+}
+
+#[tokio::test]
+async fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed() {
+    let hint = "No default model selected. Use /login or set an API key.\nSee /Users/alice/.omp/models.yml pid=1234 API_KEY=sk-proj-demo file:///private/tmp/secret NOTACODE\n";
+    let script = format!("#!/bin/sh\nprintf '%s' '{hint}' >&2\nexit 1\n");
+    let fixture = Fixture::with_launcher(&script);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("missing default model refuses");
+    assert_eq!(error.code, Refusal::ProbeFailed);
+    assert!(
+        error.message.contains("no default model selected"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains(&format!("stderr: {} bytes", hint.len())),
+        "{}",
+        error.message
+    );
+    for forbidden in [
+        "/Users/alice",
+        ".omp",
+        "models.yml",
+        "pid=1234",
+        "1234",
+        "API_KEY",
+        "sk-proj-demo",
+        "file://",
+        "secret",
+        "NOTACODE",
+        "Use /login",
+    ] {
+        assert!(
+            !error.message.contains(forbidden),
+            "leaked {forbidden:?}: {}",
+            error.message
+        );
+    }
 }
 
 #[tokio::test]

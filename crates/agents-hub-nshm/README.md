@@ -43,7 +43,7 @@ const hub = await AgentsHub.open({ cwd: "/path/to/working-dir" });
 try {
   const discovery = await hub.discover();
   for (const runtime of discovery.runtimes) {
-    const capabilities = hub.capabilities(runtime);
+    const capabilities = hub.capabilitiesFor(runtime, "agentic");
     console.log(runtime.entry, capabilities.streaming);
   }
 } finally {
@@ -52,11 +52,17 @@ try {
 ```
 
 Runtime handles are opaque; `DiscoveryView` exposes only `runtimes`, `notInstalled`,
-`untrusted`, `probeFailed`, `spellings` and `adaptations`. Sessions stream sanitized
-`FrameView` events through `session.turn(request, onFrame)` with `hub.ack(frame.seq)`,
-support `session.cancel()`, and return a `ReclaimProofView` from `session.close()`.
-Permission policy is a closed static field (`denyAll` or `allowAll`); there are no
-JavaScript permission callbacks.
+`untrusted`, `probeFailed`, `spellings` and `adaptations`. Each adaptation row
+carries `supportedProfiles`, `profileBindings` (per-binding, per-profile `binding`,
+`profile`, `status`, `reason`, `driver`, `support`, `pureReasoningSupport`,
+`oneShotSupport`) and host `catalogAvailable`/`catalogSource`. Profile-routed
+methods are `capabilitiesFor`, `capabilitySupportFor`, `pureReasoningSupportFor`,
+`oneShotSupportFor` and `probeFor`; host `supportedProfiles` and the host read-only
+`listModels` are separate from the active execution profile. Sessions stream
+sanitized `FrameView` events through `session.turn(request, onFrame)` with
+`hub.ack(frame.seq)`, support `session.cancel()`, and return a `ReclaimProofView`
+from `session.close()`. Permission policy is a closed static field (`denyAll` or
+`allowAll`); there are no JavaScript permission callbacks.
 
 See the Native Shell quickstart for the complete flow, custom ACP registration and
 local `nsh check` / `nsh test --release` hints.
