@@ -151,19 +151,27 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
   opaque `RuntimeView { handle, entry }` values. Declarations reject fields such as
   `command`, `shell`, `path`, `exec`, `spawn`, `environ`, `credential` and `pid`;
   runtime tokens are shape-checked 32-hex handles minted by the kernel registry.
-- **Credential zero-touch:** child processes receive only a safe environment
-  allowlist. ACP base allowlist: `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `LC_CTYPE`,
-  `TERM`, `TMPDIR`, `SHELL`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`; custom ACP `env_keys`
-  must be validated variable names, and base names plus `FIXTURE_`, `LD_` and `DYLD_`
-  prefixes are reserved. `agents-hub` does not copy credential files; harnesses own
-  their credentials (Codex credential refresh requests are refused as owned by the
-  harness).
+- **Credential zero-touch:** child processes receive only the shared non-secret
+  environment allowlist declared by `ENV_ALLOWLIST` in
+  `crates/agents-hub/src/supervise/env.rs` (authoritative): `PATH`, `TMPDIR`, `TMP`,
+  `LANG`, `LC_ALL`, `LC_CTYPE`, `HOME`, `USER`, `SHELL`, `TERM`,
+  `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
+  `XDG_RUNTIME_DIR`, `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY`, `https_proxy`,
+  `ALL_PROXY`, `all_proxy`, `NO_PROXY`, `no_proxy`, `SSL_CERT_FILE`,
+  `SSL_CERT_DIR`, `OMP_AGENT_DIR`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `DSH_HOME`
+  and `PI_CODING_AGENT_DIR`. Non-UTF-8 proxy values and values containing `@`,
+  whitespace or control characters are omitted. Custom ACP `env_keys` are limited
+  to explicitly approved non-secret extension names; base names plus `FIXTURE_`,
+  `LD_` and `DYLD_` namespaces are reserved. `agents-hub` does not copy credential
+  files; harnesses own their credentials (Codex credential refresh requests are
+  refused as owned by the harness).
 - **omp StructuredShot isolation:** the `omp` `headless` binding launches one fresh
   process per turn with a private `0700` guard directory, a `0600` schema file and an
-  isolated `0700` `HOME`. Host `HOME`, XDG and `OMP_AGENT_DIR` state is not forwarded;
-  `PI_CODING_AGENT_DIR` is removed. The prompt goes only to stdin, and only the final
-  valid `yield` payload becomes a frame. Live authenticated yield and auth-environment
-  behavior remain unverified.
+  isolated `0700` `HOME`. On top of the shared allowlist, host `HOME`, all five XDG
+  entries and `OMP_AGENT_DIR` are removed, and `PI_CODING_AGENT_DIR` is not forwarded;
+  the child instead receives the private `HOME`. The prompt goes only to stdin, and
+  only the final valid `yield` payload becomes a frame. Live authenticated yield and
+  auth-environment behavior remain unverified.
 - **Process supervision and reclaim:** driver child processes run in supervised process
   groups. `cancel` is cooperative; session close runs a bounded termination ladder
   (including escalation to `SIGKILL` when needed) and returns a `ReclaimProof` /

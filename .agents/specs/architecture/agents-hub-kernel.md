@@ -125,6 +125,49 @@ fixture test plans and raw measurement logs live with the code or local evidence
   operation resolves the verified binding first, then the registered transport
   driver, then profile admission. `list_models` resolves only the verified host
   catalog binding and `Driver::supports_catalog(source)`.
+- **Resume and MCP injection.** `SessionOptions.resume` is validated as 1 to 512
+  ASCII graphic bytes (`0x21..=0x7e`) and never echoed. Hub/driver admission
+  validates `SessionOptions.mcp_servers` as a list of at most 16 unique
+  `[a-z0-9][a-z0-9-_]*` server names up to 64 bytes, and the public
+  `validate_mcp_server(server)` enforces the per-server rules: stdio bare program
+  names up to 256 bytes (no `/`, not `.`/`..`), at most 64 args of at most 4096
+  bytes without NUL, and at most 32 `[A-Z_][A-Z0-9_]*` env key names up to 128
+  bytes with no duplicates and no credential-shaped or reserved names;
+  `http`/`https` URLs of 1 to 2048 bytes with a host and no whitespace, control
+  characters, userinfo or fragment; every failure is `INVALID_INPUT` before any
+  spawn and names the server, never the value. Hub admission and direct driver
+  opens share one guard before any spawn: resume/MCP on non-agentic profiles
+  return `INVALID_INPUT`, and resume/MCP return `UNSUPPORTED` unless the driver's
+  `support().resume` / `support().mcp_injection` is `Supported`;
+  `AgenticSession::new` stores requested servers and delegates refusal to
+  admission. Refusal messages and source chains never retain raw peer or SDK
+  error values that could echo tokens or MCP config. MCP specs and NSHM views
+  carry key names only: values are read from the hub process environment at spawn
+  for those keys, missing keys are skipped, and values never enter NSHM, errors
+  or logs. Final five-capability support levels are: `acp` resume/MCP
+  `Supported` (probe narrows only resume from `loadSession` to
+  `Supported`/`ProtocolUnsupported` and keeps `mcp_injection` `Supported` from
+  the stdio baseline; `mcpCapabilities` gates only HTTP/SSE transport at session
+  mapping); `claude` resume/MCP `Supported` from fixture argv/JSON evidence only
+  (real binary absent on this host, disclosed); `codex` resume and stdio MCP
+  config `Supported` (http/sse refused `UNSUPPORTED`); `dsh` resume
+  `NotImplemented` (the shipped driver allocates attempt-scoped private
+  HOME/DSH_HOME removed on close, so a raw shared-store `session/resume` runtime
+  falsifier does not constitute driver support) and MCP `ProtocolUnsupported`
+  (no SDK JSON-RPC MCP field); `omp-rpc` resume/MCP `NotImplemented` by its
+  sealed PureReasoning driver profile; `omp-structured-shot` resume/MCP
+  `ProtocolUnsupported`; `pi-rpc` `ProtocolUnsupported`. PureReasoning
+  seal/attestation support is not part of that set:
+  `Driver::pure_reasoning_support()` reports `zero_tool_seal` and
+  `destination_attestation` as `Supported` for `omp-rpc` and
+  `ProtocolUnsupported` for every other built-in driver;
+  `Driver::structured_shot_support()` reports `output_schema` as `Supported` for
+  `codex` and `omp-structured-shot`, `NotImplemented` for `claude`, and
+  `ProtocolUnsupported` for every other built-in driver.
+- **Seal and prelude refusal.** PureReasoning requires an empty system prompt,
+  empty tool surface, empty history, one readable pinned model, and a sealed
+  destination matching the consumer's consent. Any mismatch refuses before the
+  prompt is written with a stable refusal code and zero prompt writes.
 - **StructuredShot isolation.** The omp headless driver owns one process and one
   private schema/HOME guard per turn, emits only the final valid yield, maps exit
   status deterministically, and proves reclaim on success, refusal, cancellation,
@@ -144,6 +187,62 @@ fixture test plans and raw measurement logs live with the code or local evidence
   order with monotonically increasing per-turn `seq`; success or error resolves
   only after pending frames drain. `ack(seq)` is a separate consumer clock hook.
   Callback and answer values remain engine-thread-only and non-`Send`.
+- **Driver identity.** The core `AgentsHub` facade matches a manifest transport
+  to a registered driver (`same_transport`) by variant plus `sdk` for
+  `NativeSdk` or `protocol` for `Rpc` and `Headless`; launch `args` are
+  configuration and never identity. First registered match wins, a miss returns
+  `Refusal::Unsupported`, and transport identity does not come from launch
+  arguments. Launch arguments for a profile always come from the verified
+  binding's transport (`Transport::args()` for ACP, codex, pi-rpc and the matching
+  binding/catalog transport), never from a flattened manifest field.
+- **Catalog honesty.** A model catalog is read only through a headless protocol
+  or driver-owned configuration selected by the verified host catalog binding
+  and `CatalogSource`, with zero prompts and no configured-file writes;
+  production codex/omp reads use the ambient user `HOME` with a temporary working
+  directory, omp-rpc catalog spawns pass only the offline `--config` overlay,
+  tests isolate `HOME` per child, and a driver without a matching catalog
+  binding/recipe returns `UNSUPPORTED` without spawning. `omp --mode acp` has no
+  ACP model listing; `omp` catalogs use the `omp-rpc`
+  `omp_rpc_available_models` recipe. Catalog values carry no credentials, headers
+  or host paths and are filtered for unsafe provider, model, API and URL strings
+  before entering NSHM; a provider whose sanitized model list is empty is omitted
+  from the catalog view.
+- **Adaptation status honesty.** `AdaptationView` rows are one per manifest entry
+  in manifest order, followed by fixture rows when the `fixture` feature is
+  enabled, each with `profileBindings` rows in `(binding, profile)` manifest
+  order, `supportedProfiles`, `catalogAvailable` and `catalogSource`; fixed
+  status/reason literals are `ready`, `unadapted`, `probe_failed` and `none`,
+  `not_installed`, `untrusted_file`, `discovery_probe_failed`,
+  `driver_not_registered` (no `partial`, no probe payloads or host details).
+  Discovery exposes four buckets (`runtimes`, `notInstalled`, `untrusted`,
+  `probeFailed`); non-verified buckets carry at most one canonical manifest
+  `entry.id` per entry in manifest order, never raw alias spellings, and omit
+  entries already present in `runtimes`; `collapse_verdicts` resolves per entry
+  with precedence `Verified > UntrustedFile > ProbeFailed > NotInstalled` while
+  ties keep the first verdict; untrusted entries stay in `untrusted` with a
+  `probe_failed` / `untrusted_file` row. Row classification follows fixed
+  first-match precedence: (1) `ProbeFailed` → `probe_failed` /
+  `discovery_probe_failed`; (2) `UntrustedFile` → `probe_failed` /
+  `untrusted_file`; (3) missing driver or driver profile refusal → `unadapted` /
+  `driver_not_registered`; (4) `NotInstalled` → `unadapted` / `not_installed`;
+  (5) otherwise → `ready` / `none`. Host aggregation reports discovery failure
+  first, then `Ready` when any row is `Ready`, else `Unadapted` with
+  `DriverNotRegistered` when any row has that reason, else `NotInstalled`, else
+  `DriverNotRegistered`. Partial-driver multi-binding consistency is mandatory:
+  unregistered binding rows stay `Unadapted`/`DriverNotRegistered` with
+  all-`Unobserved` metadata, registered rows stay `Ready` when verified, host
+  `supported_profiles` contains only registered+admitted profiles, and host
+  `status` is `Ready` when any row is `Ready`; `AdaptationStatus::Ready` never
+  implies all capabilities or profiles are supported. `catalog_available` is true
+  only for a verified host whose catalog binding resolves to a registered driver
+  accepting its source, and `catalog_source` is `Some(source)` exactly then.
+  `Unobserved` is declared but not confirmed on this host, never a failure: hard
+  probe failures remain `ProbeFailed` / `discovery_probe_failed`, untrusted files
+  remain `ProbeFailed` / `untrusted_file`, and probe refusals remain `Refused`.
+- **Finite bounds and stable refusals.** Handshakes and session operations carry
+  finite deadlines, and protocol or transport failures map to stable `Refusal`
+  codes; raw SDK messages and stderr stay local and never enter NSHM DTOs.
+  Refusal code spellings are stable programmatic contracts.
 
 ## Where it lives
 

@@ -429,10 +429,11 @@ Column meaning and derivation:
   DSH, `omp-rpc`, `omp-structured-shot` and `pi-rpc`, including handshakes,
   streaming frames, cancellation, resume/MCP wire mapping and refusals, reclaim
   proofs, PureReasoning prelude seals, isolated omp schema/HOME handling,
-  final-yield framing, exit mapping and deadline reclaim, and a multi-profile host
+  final-yield framing, exit mapping and deadline reclaim, and a two-profile host
   wrapper proving one runtime handle serving ACP `agentic`, `omp-rpc`
-  `pure_reasoning`, omp `structured_shot` and a host read-only catalog. Fixture
-  tests use no real harness binaries, credentials or network and never count as
+  `pure_reasoning` and a host read-only catalog. The omp `structured_shot` route
+  is exercised separately by `omp_structured_shot_driver.rs`. Fixture tests use
+  no real harness binaries, credentials or network and never count as
   real-binary verification; claude resume/MCP is fixture-only because the real
   binary is absent on this host. Live authenticated omp yield and auth-environment
   behavior remain unverified.

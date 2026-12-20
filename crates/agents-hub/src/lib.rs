@@ -4,9 +4,10 @@
 //! verifies runtime executables, issues opaque runtime handles, runs bounded
 //! sessions with ordered streaming frames, and proves process-tree reclaim on close.
 //! Drivers are feature-gated and disabled by default (`default = []`): `acp`,
-//! `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, or `all-drivers` for all six. The
-//! built-in manifest declares 26 harness entries; opening a session requires both
-//! the matching driver feature and an installed, trusted executable.
+//! `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, or
+//! `all-drivers` for all seven. The built-in manifest declares 26 harness
+//! entries; opening a session requires both the matching driver feature and an
+//! installed, trusted executable.
 //!
 //! # Example
 //!
