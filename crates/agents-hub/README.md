@@ -27,9 +27,14 @@ or enable `all-drivers`:
 Only `agents-hub` has `all-drivers`. The `agents-hub-nshm` crate forwards each driver
 feature explicitly and has no `all-drivers` feature.
 
-The crate embeds `harnesses.json`, which declares 26 built-in harnesses (21 `acp`,
-3 `native_sdk` and 2 `rpc`). Opening a session for a runtime whose transport has no
-enabled driver returns `UNSUPPORTED`.
+The crate embeds `harnesses.json` (schema version 2), which declares 26 built-in
+hosts with ordered profile bindings and optional host-level read-only catalog
+bindings: 22 hosts include an `acp` binding, 3 use `native_sdk` (`claude`, `codex`,
+`dsh`), and 2 use `rpc` (`omp`, `pi`). Discovery verifies one executable per host
+and issues one runtime handle; `omp` exposes both `agentic` (ACP) and
+`pure_reasoning` (`omp-rpc`) from one handle. Opening a session for a profile whose
+binding transport has no enabled driver, or that the driver does not admit, returns
+`UNSUPPORTED`.
 
 ## Minimal usage
 
@@ -38,6 +43,7 @@ use agents_hub::discovery::Discovery;
 use agents_hub::{AgentsHub, PermissionMode, SessionOptions};
 
 let manifest = Discovery::builtin_manifest().expect("built-in manifest parses");
+assert_eq!(manifest.version, 2);
 assert!(!manifest.entries.is_empty());
 
 let hub = AgentsHub::new().with_cwd(std::env::temp_dir());
@@ -45,9 +51,11 @@ let options = SessionOptions::new(hub.cwd());
 assert_eq!(options.permission_mode, PermissionMode::DenyAll);
 ```
 
-Discovery, capability inspection and probe work with default features. Enable the
-matching driver feature (or `all-drivers`) before opening a session for a transport.
-See the Rust quickstart for the full discover to open/probe/turn/close flow.
+Discovery and manifest inspection work with default features; capability, profile,
+probe and catalog queries resolve through host bindings and registered drivers.
+Enable the matching driver feature (or `all-drivers`) before querying or opening a
+session for a binding transport. See the Rust quickstart for the full discover to
+open/probe/turn/close flow.
 
 ## Documentation
 

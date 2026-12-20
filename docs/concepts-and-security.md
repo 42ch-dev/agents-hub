@@ -37,20 +37,27 @@ Driver-specific behavior:
 
 ## Session profiles
 
-Profile admission is driven by each driver's declared profiles, not by driver identity:
-`AgentsHub::open_session` checks `driver.supported_profiles().contains(&options.profile)`
-before any spawn and returns `UNSUPPORTED` when the profile is absent. The five core
-capabilities are `streaming`, `cancel`, `permission_policy`, `mcp_injection` and
-`resume`; PureReasoning seal and attestation support is separate
-`PureReasoningSupport` metadata (`zero_tool_seal`, `destination_attestation`).
+Profile admission is driven by verified host bindings and each driver's declared
+profiles, not by driver identity. A profile-scoped query, probe or
+`AgentsHub::open_session` first resolves the verified binding that owns the requested
+profile (`UNSUPPORTED` when absent), resolves the driver for that binding's transport
+by `same_transport` (`UNSUPPORTED` when absent), and checks
+`driver.supported_profiles().contains(&profile)` before any spawn (`UNSUPPORTED` when
+absent). A host's `AgentsHub::supported_profiles(runtime)` returns every verified
+binding profile admitted by a registered driver in `SessionProfile::ALL` order. The
+five core capabilities are `streaming`, `cancel`, `permission_policy`,
+`mcp_injection` and `resume`; PureReasoning and OneShot support are separate
+profile-scoped metadata (`PureReasoningSupport` with `zero_tool_seal` and
+`destination_attestation`; `OneShotSupport` with `output_schema` and `deadline`).
 
 `Driver::supported_profiles()` defaults to deriving each profile from the driver's
 declaration in `SessionProfile::ALL` order: `agentic` when `declared()` covers
 `AgenticSession::required_capabilities()`, `pure_reasoning` when it covers
 `PureReasoning::required_capabilities()` and
 `pure_reasoning_support().is_supported()` (both levels `supported`), and `one_shot`
-when it covers `OneShotTask::required_capabilities()` and `supports_one_shot()` is
-true. Built-in drivers override it with their honest profile set:
+when it covers `OneShotTask::required_capabilities()` and
+`one_shot_support().is_supported()` (both levels `supported`). Built-in drivers
+override it with their honest profile set:
 
 | Profile | Built-in drivers | Purpose |
 |---|---|---|
@@ -62,9 +69,20 @@ true. Built-in drivers override it with their honest profile set:
 for it without any `DriverId` special case. `PureReasoningSupport` reports
 `zero_tool_seal` and `destination_attestation` as `supported` for `omp-rpc` and
 `protocol_unsupported` for every other built-in driver; only `omp-rpc` includes
-`pure_reasoning`. `one_shot` and `model_selection` are supported only by `codex`.
-`AgentsHub::supported_profiles` and `AgentsHub::pure_reasoning_support` expose the
-same synchronous metadata with the same refusals as `capabilities`.
+`pure_reasoning`. `OneShotSupport` reports `output_schema` and `deadline` as
+`supported` for `codex` and `protocol_unsupported` for every other built-in driver;
+only `codex` includes `one_shot`. `model_selection` is supported only by `codex`.
+`AgentsHub::capabilities_for`, `capability_support_for`,
+`pure_reasoning_support_for`, `one_shot_support_for`, `probe_for` and the host-level
+`supported_profiles` expose the same synchronous metadata (or profile-routed probe)
+with the same refusals as the binding and driver lookup.
+
+Per-profile routing is separate from the host-level read-only model catalog:
+`AgentsHub::list_models` resolves only the verified host catalog binding and its
+`CatalogSource` recipe, never the active execution profile, and returns `UNSUPPORTED`
+without spawning when the host declares no catalog binding, the binding transport
+has no registered driver, or the driver's `supports_catalog(source)` refuses the
+recipe.
 
 ### Fail-closed PureReasoning
 
@@ -98,8 +116,9 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
 - `model` (`{ provider?, modelId }`) requires a driver with `supports_model_selection`
   (`codex` only); otherwise `UNSUPPORTED`.
 - `one_shot` turns carry an `outputSchema` and a deadline (the Native Shell boundary
-  accepts `deadlineMs` in `1..=3_600_000`); for pure reasoning, `consent` is required
-  and `deadlineMs` is rejected.
+  accepts `deadlineMs` in `1..=3_600_000`); `OneShotSupport` reports the separate
+  `output_schema` and `deadline` levels (`supported` for `codex` only). For pure
+  reasoning, `consent` is required and `deadlineMs` is rejected.
 
 ## Loopback zero-cost mode
 

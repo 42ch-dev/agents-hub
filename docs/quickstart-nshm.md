@@ -44,6 +44,7 @@ import { AgentsHub } from "agents-hub";
 import type {
   CapabilitySupportView,
   FrameView,
+  OneShotSupportView,
   PureReasoningSupportView,
   RuntimeView,
   SessionProfileView,
@@ -57,47 +58,54 @@ try {
   // discovery.untrusted: string[]
   // discovery.probeFailed: string[]
   // discovery.spellings: { spelling, entry }[]  (command/alias -> manifest entry)
-  // discovery.adaptations: { entry, status, reason, support, supportedProfiles,
-  //   pureReasoningSupport }[]
+  // discovery.adaptations: { entry, status, reason, supportedProfiles,
+  //   profileBindings, catalogAvailable, catalogSource }[]
   //   status: "ready" | "unadapted" | "probe_failed"
-  //   support: CapabilitySupportView (all "unobserved" when no driver is registered)
-  //   supportedProfiles: SessionProfileView[] ([] when no driver is registered)
-  //   pureReasoningSupport: PureReasoningSupportView (all "unobserved" without a driver)
+  //   supportedProfiles: SessionProfileView[] (registered+admitted binding profiles only)
+  //   profileBindings: ProfileBindingView[] ({ binding, profile, status, reason,
+  //     driver, support, pureReasoningSupport, oneShotSupport })
+  //   catalogAvailable / catalogSource: host read-only catalog availability and recipe
 
   const runtime: RuntimeView | undefined = discovery.runtimes[0];
   if (runtime) {
-    const capabilities = hub.capabilities(runtime);
-    // capabilities: streaming, cancel, permissionPolicy, mcpInjection, resume (booleans)
-    const support: CapabilitySupportView = hub.capabilitySupport(runtime);
-    // support: same five fields, each
-    //   "supported" | "not_implemented" | "protocol_unsupported" | "unobserved"
     const supportedProfiles: SessionProfileView[] = hub.supportedProfiles(runtime);
     // supportedProfiles: "agentic" | "pure_reasoning" | "one_shot"
-    const pureReasoningSupport: PureReasoningSupportView = hub.pureReasoningSupport(runtime);
+    const profile: SessionProfileView = "agentic"; // must be in supportedProfiles
+    const capabilities = hub.capabilitiesFor(runtime, profile);
+    // capabilities: streaming, cancel, permissionPolicy, mcpInjection, resume (booleans)
+    const support: CapabilitySupportView = hub.capabilitySupportFor(runtime, profile);
+    // support: same five fields, each
+    //   "supported" | "not_implemented" | "protocol_unsupported" | "unobserved"
+    const pureReasoningSupport: PureReasoningSupportView =
+      hub.pureReasoningSupportFor(runtime, profile);
     // pureReasoningSupport: { zeroToolSeal, destinationAttestation }, each a
     //   CapabilitySupportView level
+    const oneShotSupport: OneShotSupportView = hub.oneShotSupportFor(runtime, profile);
+    // oneShotSupport: { outputSchema, deadline }, each a CapabilitySupportView level
 
     try {
-      const probe = await hub.probe(runtime);
+      const probe = await hub.probeFor(runtime, profile);
       console.log(
         runtime.entry,
+        probe.profile,
         probe.driver,
         probe.handshakeMs,
         probe.negotiated,
         probe.support,
         probe.supportedProfiles,
         probe.pureReasoningSupport,
+        probe.oneShotSupport,
       );
     } catch (error) {
       const refusal = AgentsHub.parseRefusal(error);
       if (refusal) console.error(refusal.code, refusal.message);
     }
 
-    // Optional model catalog where the driver supports it:
+    // Host read-only model catalog, resolved from the host catalog binding:
     // const catalog = await hub.listModels(runtime);
 
     const session = await hub.openSession(runtime, {
-      profile: "agentic", // must be in hub.supportedProfiles(runtime)
+      profile, // must be in hub.supportedProfiles(runtime)
       permissionMode: "allowAll", // requires capabilities.permissionPolicy; default is "denyAll"
       cwd: "/path/to/working-dir",
       timeoutMs: 30_000,
@@ -148,61 +156,82 @@ Call shapes:
   may override `cwd`).
 - `hub.discover()` returns opaque runtime handles plus `notInstalled`, `untrusted`,
   `probeFailed`, `spellings` and `adaptations`; it never returns executables or paths.
-- `hub.capabilities(runtime)` is synchronous and returns the driver's five declared
-  core capability booleans (`streaming`, `cancel`, `permissionPolicy`,
-  `mcpInjection`, `resume`), the conservative projection of the support levels (a
-  bool is `true` only when its level is `"supported"`).
-- `hub.capabilitySupport(runtime)` is synchronous and returns the driver's
-  `CapabilitySupportView` levels for the same five fields (`"supported"`,
+- `hub.capabilitiesFor(runtime, profile)` is synchronous and returns the driver
+  bound to that profile's five declared core capability booleans (`streaming`,
+  `cancel`, `permissionPolicy`, `mcpInjection`, `resume`), the conservative
+  projection of the support levels (a bool is `true` only when its level is
+  `"supported"`). Profile-scoped queries resolve the verified binding owning
+  `profile`, then the driver matching that binding transport by `same_transport`;
+  a missing binding, missing driver or driver profile refusal throws `UNSUPPORTED`
+  (an unissued handle throws `UNKNOWN_RUNTIME`).
+- `hub.capabilitySupportFor(runtime, profile)` is synchronous and returns the
+  driver's `CapabilitySupportView` levels for the same five fields (`"supported"`,
   `"not_implemented"`, `"protocol_unsupported"` or `"unobserved"` per capability).
   `unobserved` means declared by the driver but not confirmed on this host; it is
   not a failure, and hard probe failures or untrusted files remain `probe_failed`
-  adaptations or probe refusals. A `ready` adaptation means a trusted installed
-  runtime plus a registered driver for its transport, not that every capability
-  is supported.
-- `hub.supportedProfiles(runtime)` is synchronous and returns the driver's
-  `SessionProfileView[]` (`"agentic"`, `"pure_reasoning"`, `"one_shot"` in profile
-  declaration order), and `hub.pureReasoningSupport(runtime)` is synchronous and
-  returns `PureReasoningSupportView { zeroToolSeal, destinationAttestation }`.
-  Both mirror `capabilities` refusals (`UNKNOWN_RUNTIME`, `UNSUPPORTED`). Built-in
-  drivers report `[agentic]` for `acp`, `claude`, `dsh` and `pi-rpc`,
-  `[agentic, one_shot]` for `codex`, and `[pure_reasoning]` for `omp-rpc`;
-  `omp-rpc` reports both PureReasoning levels `"supported"` and every other
-  built-in driver reports `"protocol_unsupported"`.
-- `hub.probe(runtime)` runs a handshake without a model prompt and may reject with a
-  structured refusal. Its `ProbeView` returns `support` after probe narrowing and
-  copies `supportedProfiles` and `pureReasoningSupport` from the driver
-  declaration: handshake-derived drivers map a `supported` level not confirmed to
-  `unobserved` (negotiated false), while ACP narrows only `resume` from
-  `loadSession` to `supported`/`protocol_unsupported` (never `unobserved`) and
-  keeps `mcp_injection` `supported` from the ACP v1 mandatory stdio baseline;
+  adaptations or probe refusals. A `ready` `ProfileBindingView` row means a
+  verified installed runtime, a registered driver for the binding transport and a
+  driver admitting that profile, not that every capability is supported.
+- `hub.supportedProfiles(runtime)` is synchronous and host-level: it returns the
+  deduplicated `SessionProfileView[]` (`"agentic"`, `"pure_reasoning"`, `"one_shot"`
+  in `SessionProfile::ALL` order) of verified binding profiles whose registered
+  driver admits them. `hub.pureReasoningSupportFor(runtime, profile)` returns
+  `PureReasoningSupportView { zeroToolSeal, destinationAttestation }` and
+  `hub.oneShotSupportFor(runtime, profile)` returns `OneShotSupportView {
+  outputSchema, deadline }`; both mirror profile-query refusals. Built-in drivers
+  report `[agentic]` for `acp`, `claude`, `dsh` and `pi-rpc`, `[agentic, one_shot]`
+  for `codex`, and `[pure_reasoning]` for `omp-rpc`; `omp-rpc` reports both
+  PureReasoning levels `"supported"`, `codex` reports both OneShot levels
+  `"supported"`, and every other built-in driver reports `"protocol_unsupported"`.
+- `hub.probeFor(runtime, profile)` runs a handshake for that profile without a
+  model prompt and may reject with a structured refusal. Its `ProbeView` returns
+  `runtime`, `driver`, `profile`, `negotiated`, `support` after probe narrowing,
+  `supportedProfiles`, `pureReasoningSupport`, `oneShotSupport` and `handshakeMs`:
+  handshake-derived drivers map a `supported` level not confirmed to `unobserved`
+  (negotiated false), while ACP narrows only `resume` from `loadSession` to
+  `supported`/`protocol_unsupported` (never `unobserved`) and keeps
+  `mcp_injection` `supported` from the ACP v1 mandatory stdio baseline;
   `mcpCapabilities` gates only HTTP/SSE transport at session mapping. `negotiated`
-  equals the supported projection.
-- `discovery.adaptations` rows carry `support`, `supportedProfiles` and
-  `pureReasoningSupport` from the registered driver, or all `unobserved`, `[]`
-  and all `unobserved` when no driver is registered for the transport.
+  equals the supported projection; profile-scoped levels are copied from the
+  driver declaration without probe narrowing.
+- `discovery.adaptations` rows carry host `supportedProfiles`, `profileBindings`,
+  `catalogAvailable` and `catalogSource`. Each `ProfileBindingView` row has
+  `binding`, `profile`, `status`, `reason`, `driver`, `support`,
+  `pureReasoningSupport` and `oneShotSupport`; rows carry the registered driver's
+  values for that binding transport, or all `unobserved` levels when no driver is
+  registered for it. For a multi-binding host with only one registered binding
+  driver, the unregistered rows are `unadapted` / `driver_not_registered`,
+  `supportedProfiles` contains only registered+admitted profiles, and host status
+  is `ready` when at least one binding row is `ready`.
+- `hub.listModels(runtime)` returns the host-level read-only model catalog resolved
+  from the verified host catalog binding, independent of the active execution
+  profile. A host without a catalog binding, without a registered driver for the
+  catalog binding transport, or whose driver `supports_catalog(source)` refuses the
+  declared recipe throws `UNSUPPORTED` without spawning.
 - `hub.openSession(runtime, contract)` accepts `{ profile, permissionMode, cwd,
-  timeoutMs, model, resume, mcpServers }`. `profile` must be present in
-  `hub.supportedProfiles(runtime)`, otherwise `UNSUPPORTED` is thrown before any
-  spawn; `PureReasoning::required_capabilities()` returns only the core
-  requirement and profile admission never compares that literal alone. On
-  `agentic`, `allowAll` requires the driver's `permissionPolicy` bool to be `true`
-  (`acp`, `codex`) and `model` requires `supports_model_selection()`
-  (`codex` only), otherwise `UNSUPPORTED` is thrown before spawn. `permissionMode`
-  (`"denyAll"` or `"allowAll"`), `model` (`{ provider?, modelId }`), `resume` and
-  `mcpServers` are agentic-only overrides: on non-agentic profiles
-  (`pure_reasoning`, `one_shot`) an omitted or explicit `denyAll` is accepted,
-  while `allowAll`, `model`, `resume` and `mcpServers` return `INVALID_INPUT`.
-  `timeoutMs` is `1` to `3_600_000` milliseconds.
+  timeoutMs, model, resume, mcpServers }`. `openSession` resolves the verified
+  binding owning `profile`, the driver for that binding transport by
+  `same_transport`, and requires that driver's `supported_profiles()` to contain
+  the profile, otherwise `UNSUPPORTED` is thrown before any spawn;
+  `PureReasoning::required_capabilities()` returns only the core requirement and
+  profile admission never compares that literal alone. On `agentic`, `allowAll`
+  requires the driver's `permissionPolicy` bool to be `true` (`acp`, `codex`) and
+  `model` requires `supports_model_selection()` (`codex` only), otherwise
+  `UNSUPPORTED` is thrown before spawn. `permissionMode` (`"denyAll"` or
+  `"allowAll"`), `model` (`{ provider?, modelId }`), `resume` and `mcpServers` are
+  agentic-only overrides: on non-agentic profiles (`pure_reasoning`, `one_shot`)
+  an omitted or explicit `denyAll` is accepted, while `allowAll`, `model`,
+  `resume` and `mcpServers` return `INVALID_INPUT`. `timeoutMs` is `1` to
+  `3_600_000` milliseconds.
 - `session.turn(request, onFrame)` streams sanitized `FrameView` events
   (`text`, `thought`, `tool_call`, `tool_call_update`, `status`) with a per-turn `seq`.
   Call `hub.ack(frame.seq)` for each frame. `TurnRequestView` accepts `{ profile,
   prompt, consent?, outputSchema?, deadlineMs? }`; `pure_reasoning` requires `consent`
   (`{ provider, modelId, api, baseUrl }`), and `one_shot` requires `outputSchema` and
-  `deadlineMs`. When `hub.pureReasoningSupport(runtime)` is not both `"supported"`
-  (every built-in driver except `omp-rpc`), `Session::prepare_turn` runs `attest()`
-  then `check_prelude()` and propagates the actual refusal instead of a fixed code;
-  the seal and prelude refusal semantics stay unchanged.
+  `deadlineMs`. When `hub.pureReasoningSupportFor(runtime, profile)` is not both
+  `"supported"` (every built-in driver except `omp-rpc`), `Session::prepare_turn`
+  runs `attest()` then `check_prelude()` and propagates the actual refusal instead
+  of a fixed code; the seal and prelude refusal semantics stay unchanged.
 - `session.cancel()` requests cancellation during an active turn; `session.close()`
   returns a `ReclaimProofView` with `reason`, `leaderExit`, `treeExit`, `survivors`,
   `abort`, `cleanup`, `escalatedToKill` and `class`.
