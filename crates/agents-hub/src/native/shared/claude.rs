@@ -20,7 +20,8 @@ use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
     FrameSink, McpServer, McpTransport, ProbeReport, PureReasoningSupport, Refusal, Refused,
     RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, VerifiedRuntime,
+    StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
+    VerifiedRuntime,
 };
 use async_trait::async_trait;
 use claude_codes::client_async::ResponseStream;
@@ -322,6 +323,10 @@ impl Driver for ClaudeDriver {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
 
+    fn structured_shot_support(&self) -> StructuredShotSupport {
+        StructuredShotSupport::all(CapabilitySupport::NotImplemented)
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -363,7 +368,7 @@ impl Driver for ClaudeDriver {
             support,
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
-            one_shot_support: self.one_shot_support(),
+            structured_shot_support: self.structured_shot_support(),
             handshake: started.elapsed(),
         })
     }
@@ -734,7 +739,7 @@ impl Session for ClaudeSession {
         }
         let prompt = match request {
             TurnRequest::Agentic { prompt } => prompt,
-            TurnRequest::OneShot(_) => return Err(Refusal::Unsupported.into()),
+            TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
         self.cancel_requested.store(false, Ordering::Release);

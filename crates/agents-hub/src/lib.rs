@@ -40,14 +40,15 @@ pub use adaptation::{
     collapse_verdicts,
 };
 pub use capability::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, OneShotSupport, PureReasoningSupport,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, PureReasoningSupport,
+    StructuredShotSupport,
 };
 pub use contracts::{
     AgenticSession, Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink,
-    McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, OneShotTask, PermissionMode,
-    ProbeReport, ProviderInfo, PureReasoning, Sdk, Session, SessionBounds, SessionOptions,
-    SessionProfile, SessionSeal, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
-    readonly_reason,
+    McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
+    ProviderInfo, PureReasoning, Sdk, Session, SessionBounds, SessionOptions, SessionProfile,
+    SessionSeal, StopReason, StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Usage, readonly_reason,
 };
 pub use handles::{
     FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedBinding,

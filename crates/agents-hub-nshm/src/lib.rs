@@ -80,10 +80,10 @@ pub use session::Session;
 pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
     ClientInfoView, ContractView, DestinationView, DiscoveryView, McpServerView, McpTransportView,
-    ModelCatalogView, ModelSelectionView, ModelView, OneShotSupportView, OpenOptions,
-    PermissionMode, ProbeView, ProfileBindingView, ProviderView, PureReasoningSupportView,
-    ReclaimProofView, RefusalCode, RefusalProbe, RefusalView, RuntimeView, SessionProfileView,
-    SpellingView, StopView, TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime,
+    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
+    ProfileBindingView, ProviderView, PureReasoningSupportView, ReclaimProofView, RefusalCode,
+    RefusalProbe, RefusalView, RuntimeView, SessionProfileView, SpellingView, StopView,
+    StructuredShotSupportView, TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime,
     refusal_to_js_error,
 };
 
@@ -416,15 +416,15 @@ impl AgentsHub {
         Ok(support.into())
     }
 
-    /// Returns the driver's OneShot-scoped support levels for `profile`.
+    /// Returns the driver's StructuredShot-scoped support levels for `profile`.
     ///
     /// # Errors
     /// Returns a refusal for an unknown runtime or unavailable driver.
-    pub fn one_shot_support_for(
+    pub fn structured_shot_support_for(
         this: Instance<Self>,
         runtime: RuntimeView,
         profile: SessionProfileView,
-    ) -> Result<OneShotSupportView, JsError> {
+    ) -> Result<StructuredShotSupportView, JsError> {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
@@ -433,7 +433,7 @@ impl AgentsHub {
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
         let support = hub
-            .one_shot_support_for(&handle, profile.into())
+            .structured_shot_support_for(&handle, profile.into())
             .map_err(refusal_to_js_error)?;
         Ok(support.into())
     }
@@ -478,7 +478,7 @@ impl AgentsHub {
             .map(Into::into)
             .collect();
         let pure_reasoning_support = report.pure_reasoning_support.into();
-        let one_shot_support = report.one_shot_support.into();
+        let structured_shot_support = report.structured_shot_support.into();
         let handshake_ms = report.handshake.as_secs_f64() * 1000.0;
         Ok(ProbeView {
             runtime,
@@ -488,7 +488,7 @@ impl AgentsHub {
             support,
             supported_profiles,
             pure_reasoning_support,
-            one_shot_support,
+            structured_shot_support,
             handshake_ms,
         })
     }
@@ -1988,9 +1988,9 @@ mod tests {
             agents_hub::PureReasoningSupport::all(agents_hub::CapabilitySupport::Supported)
         );
         assert_eq!(
-            hub.one_shot_support_for(&handle, SessionProfile::PureReasoning)
-                .expect("one shot support"),
-            agents_hub::OneShotSupport::all(agents_hub::CapabilitySupport::ProtocolUnsupported)
+            hub.structured_shot_support_for(&handle, SessionProfile::PureReasoning)
+                .expect("structured shot support"),
+            agents_hub::StructuredShotSupport::all(agents_hub::CapabilitySupport::Supported)
         );
         let model_catalog = hub.list_models(&handle).await.expect("fixture catalog");
         assert_eq!(model_catalog.source, agents_hub::CatalogSource::Fixture);
@@ -2056,9 +2056,8 @@ mod tests {
                     "zeroToolSeal": "unobserved",
                     "destinationAttestation": "unobserved",
                 },
-                "oneShotSupport": {
+                "structuredShotSupport": {
                     "outputSchema": "unobserved",
-                    "deadline": "unobserved",
                 },
             })
         );
@@ -2085,8 +2084,8 @@ mod tests {
             CapabilitySupport::Supported
         );
         assert_eq!(
-            rpc.one_shot_support.output_schema,
-            CapabilitySupport::ProtocolUnsupported
+            rpc.structured_shot_support.output_schema,
+            CapabilitySupport::Supported
         );
         assert!(view.catalog_available);
         assert_eq!(view.catalog_source.as_deref(), Some("fixture"));
@@ -2244,9 +2243,8 @@ mod tests {
                         "zeroToolSeal": "protocol_unsupported",
                         "destinationAttestation": "protocol_unsupported",
                     },
-                    "oneShotSupport": {
+                    "structuredShotSupport": {
                         "outputSchema": "protocol_unsupported",
-                        "deadline": "protocol_unsupported",
                     },
                 }],
                 "catalogAvailable": false,
@@ -2280,9 +2278,8 @@ mod tests {
                         "zeroToolSeal": "protocol_unsupported",
                         "destinationAttestation": "protocol_unsupported",
                     },
-                    "oneShotSupport": {
+                    "structuredShotSupport": {
                         "outputSchema": "protocol_unsupported",
-                        "deadline": "protocol_unsupported",
                     },
                 }],
                 "catalogAvailable": false,
@@ -2600,7 +2597,7 @@ mod tests {
                 support: self.support(),
                 supported_profiles: self.supported_profiles(),
                 pure_reasoning_support: self.pure_reasoning_support(),
-                one_shot_support: self.one_shot_support(),
+                structured_shot_support: self.structured_shot_support(),
                 handshake: Duration::ZERO,
             })
         }
@@ -3067,10 +3064,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_shot_requires_schema_and_deadline() {
-        let (_session, driver, _state, _dir) = open_boundary_agentic("prepare-one-shot").await;
+    async fn structured_shot_requires_schema_and_accepts_an_optional_deadline() {
+        let (_session, driver, _state, _dir) =
+            open_boundary_agentic("prepare-structured-shot").await;
         let request = |output_schema, deadline_ms| TurnRequestView {
-            profile: "one_shot".to_owned(),
+            profile: "structured_shot".to_owned(),
             consent: None,
             prompt: r#"{"task":true}"#.to_owned(),
             output_schema,
@@ -3078,30 +3076,32 @@ mod tests {
         };
         for (schema, deadline) in [
             (None, Some(1_000)),
-            (Some(json!({"type": "object"})), None),
             (Some(json!({"type": "object"})), Some(0)),
             (Some(json!({"type": "object"})), Some(3_600_001)),
         ] {
-            let error = Session::prepare_turn(&driver, "one_shot", request(schema, deadline))
-                .await
-                .expect_err("one-shot input must be validated");
+            let error =
+                Session::prepare_turn(&driver, "structured_shot", request(schema, deadline))
+                    .await
+                    .expect_err("invalid structured-shot input must be validated");
             assert_eq!(error.code(), Some("INVALID_INPUT"));
         }
-        let prepared = Session::prepare_turn(
-            &driver,
-            "one_shot",
-            request(Some(json!({"type": "object"})), Some(1_500)),
-        )
-        .await
-        .expect("valid one-shot request");
-        assert_eq!(
-            prepared,
-            TurnRequest::OneShot(agents_hub::OneShotTask {
-                prompt: r#"{"task":true}"#.to_owned(),
-                output_schema: json!({"type": "object"}),
-                deadline: Duration::from_millis(1_500),
-            })
-        );
+        for (deadline_ms, expected) in [(None, None), (Some(1_500), Some(1_500))] {
+            let prepared = Session::prepare_turn(
+                &driver,
+                "structured_shot",
+                request(Some(json!({"type": "object"})), deadline_ms),
+            )
+            .await
+            .expect("valid structured-shot request");
+            assert_eq!(
+                prepared,
+                TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
+                    prompt: r#"{"task":true}"#.to_owned(),
+                    output_schema: json!({"type": "object"}),
+                    deadline: expected.map(Duration::from_millis),
+                })
+            );
+        }
     }
 
     #[tokio::test]

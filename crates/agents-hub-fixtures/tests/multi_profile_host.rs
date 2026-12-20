@@ -12,9 +12,9 @@ use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, Supervisor, TreeExit};
 use agents_hub::{
     AcpDriver, AgentsHub, CapabilitySupport, CatalogSource, Driver, DriverId, FrameSink, ModelInfo,
-    OmpRpcCatalogDriver, OmpRpcDriver, OneShotSupport, PermissionMode, ProviderInfo,
-    PureReasoningSupport, Refusal, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest,
+    OmpRpcCatalogDriver, OmpRpcDriver, PermissionMode, ProviderInfo, PureReasoningSupport, Refusal,
+    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame,
+    TurnRequest,
 };
 use tempfile::TempDir;
 
@@ -228,20 +228,20 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
     );
     assert_eq!(
         host.hub
-            .one_shot_support_for(&host.handle, SessionProfile::Agentic)
+            .structured_shot_support_for(&host.handle, SessionProfile::Agentic)
             .expect("agentic one shot support"),
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(
         host.hub
-            .one_shot_support_for(&host.handle, SessionProfile::PureReasoning)
+            .structured_shot_support_for(&host.handle, SessionProfile::PureReasoning)
             .expect("pure one shot support"),
-        host.rpc_driver.one_shot_support()
+        host.rpc_driver.structured_shot_support()
     );
     assert_eq!(
         host.hub
-            .capabilities_for(&host.handle, SessionProfile::OneShot)
-            .expect_err("one_shot has no binding")
+            .capabilities_for(&host.handle, SessionProfile::StructuredShot)
+            .expect_err("structured_shot has no binding")
             .code,
         Refusal::Unsupported
     );
@@ -256,8 +256,8 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
     assert_eq!(agentic_probe.runtime, host.handle);
     assert!(agentic_probe.negotiated.streaming);
     assert_eq!(
-        agentic_probe.one_shot_support,
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+        agentic_probe.structured_shot_support,
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     let pure_probe = host
         .hub

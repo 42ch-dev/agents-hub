@@ -120,7 +120,7 @@ impl Driver for RecordingDriver {
             support,
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
-            one_shot_support: self.one_shot_support(),
+            structured_shot_support: self.structured_shot_support(),
             handshake: Duration::ZERO,
         })
     }
@@ -543,8 +543,8 @@ async fn registered_runtime_is_usable_through_hub_probe_and_open() {
     assert_eq!(report.runtime, handle);
     assert_eq!(report.profile, SessionProfile::Agentic);
     assert_eq!(
-        report.one_shot_support,
-        agents_hub::OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+        report.structured_shot_support,
+        agents_hub::StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
 

@@ -1017,7 +1017,7 @@ impl Driver for AcpDriver {
             support,
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
-            one_shot_support: self.one_shot_support(),
+            structured_shot_support: self.structured_shot_support(),
             handshake,
         })
     }
@@ -1148,7 +1148,7 @@ impl Session for AcpSession {
         let prompt = match request {
             TurnRequest::PureReasoning(pure) => crate::acp::pure::prepare_pure(pure).await?,
             TurnRequest::Agentic { prompt } => prompt,
-            TurnRequest::OneShot(_) => return Err(Refusal::Unsupported.into()),
+            TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
         };
         let turn_id = self.shared.next_turn.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, mut rx) = mpsc::unbounded_channel();

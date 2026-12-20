@@ -831,7 +831,11 @@ const CAPABILITY_SUPPORT_MEMBERS: &[FieldPair] = &[
 const SESSION_PROFILE_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::SessionProfile, Agentic, "agentic"),
     string_member!(agents_hub::SessionProfile, PureReasoning, "pure_reasoning"),
-    string_member!(agents_hub::SessionProfile, OneShot, "one_shot"),
+    string_member!(
+        agents_hub::SessionProfile,
+        StructuredShot,
+        "structured_shot"
+    ),
 ];
 
 const PAIRS: &[Pair] = &[
@@ -920,20 +924,13 @@ const PAIRS: &[Pair] = &[
         ],
     ),
     Pair::dto(
-        "OneShotSupport",
-        "OneShotSupportView",
-        &[
-            field!(
-                agents_hub::OneShotSupport,
-                output_schema,
-                "outputSchema: CapabilitySupport"
-            ),
-            field!(
-                agents_hub::OneShotSupport,
-                deadline,
-                "deadline: CapabilitySupport"
-            ),
-        ],
+        "StructuredShotSupport",
+        "StructuredShotSupportView",
+        &[field!(
+            agents_hub::StructuredShotSupport,
+            output_schema,
+            "outputSchema: CapabilitySupport"
+        )],
     ),
     Pair::string_union(
         "CapabilitySupport",
@@ -989,8 +986,8 @@ const PAIRS: &[Pair] = &[
             ),
             field!(
                 agents_hub::ProbeReport,
-                one_shot_support,
-                "oneShotSupport: OneShotSupportView"
+                structured_shot_support,
+                "structuredShotSupport: StructuredShotSupportView"
             ),
             field!(agents_hub::ProbeReport, handshake, "handshakeMs: number"),
         ],
@@ -1147,8 +1144,8 @@ const PAIRS: &[Pair] = &[
             ),
             field!(
                 agents_hub::ProfileBindingAdaptation,
-                one_shot_support,
-                "oneShotSupport: OneShotSupportView"
+                structured_shot_support,
+                "structuredShotSupport: StructuredShotSupportView"
             ),
         ],
     ),
@@ -1432,9 +1429,9 @@ const PAIRS: &[Pair] = &[
         "pureReasoningSupportFor(runtime: RuntimeView, profile: SessionProfileView): PureReasoningSupportView",
     ),
     Pair::method(
-        "AgentsHub::one_shot_support_for",
-        "AgentsHub::oneShotSupportFor",
-        "oneShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): OneShotSupportView",
+        "AgentsHub::structured_shot_support_for",
+        "AgentsHub::structuredShotSupportFor",
+        "structuredShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): StructuredShotSupportView",
     ),
     Pair::method(
         "AgentsHub::probe_for",
@@ -1543,7 +1540,7 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("Attestation", "Rust-only prelude attestation evidence"),
     ("SessionSeal", "Rust-only sealed session state"),
     ("PureReasoning", "Rust-only sealed reasoning turn contract"),
-    ("OneShotTask", "Rust-only stateless task contract"),
+    ("StructuredShotTask", "Rust-only stateless task contract"),
     ("TurnRequest", "Rust-only per-turn request union"),
     ("SessionOptions", "Rust-only driver session options"),
     ("VerifiedRuntime", "Rust-only verified executable metadata"),
@@ -2001,7 +1998,7 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::ModelCatalog>();
     let _ = TypeId::of::<agents_hub::ModelInfo>();
     let _ = TypeId::of::<agents_hub::ModelSelection>();
-    let _ = TypeId::of::<agents_hub::OneShotTask>();
+    let _ = TypeId::of::<agents_hub::StructuredShotTask>();
     let _ = TypeId::of::<agents_hub::SessionProfile>();
     let _ = TypeId::of::<agents_hub::PermissionMode>();
     let _ = TypeId::of::<agents_hub::ProbeReport>();
@@ -2062,7 +2059,7 @@ fn rust_names_exist() {
     let _ = agents_hub::AgentsHub::capability_support_for;
     let _ = agents_hub::AgentsHub::supported_profiles;
     let _ = agents_hub::AgentsHub::pure_reasoning_support_for;
-    let _ = agents_hub::AgentsHub::one_shot_support_for;
+    let _ = agents_hub::AgentsHub::structured_shot_support_for;
     let _ = agents_hub::AgentsHub::probe_for;
     let _ = agents_hub::AgentsHub::list_models;
     let _ = agents_hub::AgentsHub::open_session;
@@ -2081,7 +2078,7 @@ fn rust_names_exist() {
     let _: fn(agents_hub::ModelSelection) -> agents_hub_nshm::ModelSelectionView =
         agents_hub_nshm::ModelSelectionView::from;
     let _ = agents_hub::SessionProfile::parse;
-    let _ = <dyn agents_hub::Driver as agents_hub::Driver>::one_shot_support;
+    let _ = <dyn agents_hub::Driver as agents_hub::Driver>::structured_shot_support;
     let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_catalog;
     let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_model_selection;
     let _ = agents_hub_nshm::PermissionMode::DenyAll;
@@ -2187,7 +2184,7 @@ fn rust_projection_sources_are_anchored() {
         let _: agents_hub::CapabilitySupportSet = report.support;
         let _: &Vec<agents_hub::SessionProfile> = &report.supported_profiles;
         let _: agents_hub::PureReasoningSupport = report.pure_reasoning_support;
-        let _: agents_hub::OneShotSupport = report.one_shot_support;
+        let _: agents_hub::StructuredShotSupport = report.structured_shot_support;
         let _: std::time::Duration = report.handshake;
     };
 
@@ -2244,11 +2241,10 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<agents_hub::DriverId> = &row.driver;
         let _: agents_hub::CapabilitySupportSet = row.support;
         let _: agents_hub::PureReasoningSupport = row.pure_reasoning_support;
-        let _: agents_hub::OneShotSupport = row.one_shot_support;
+        let _: agents_hub::StructuredShotSupport = row.structured_shot_support;
     };
-    let _ = |support: &agents_hub::OneShotSupport| {
+    let _ = |support: &agents_hub::StructuredShotSupport| {
         let _: agents_hub::CapabilitySupport = support.output_schema;
-        let _: agents_hub::CapabilitySupport = support.deadline;
     };
     let _ = agents_hub::AdaptationStatus::ALL;
     let _ = agents_hub::AdaptationStatus::as_str;
@@ -2365,7 +2361,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &String = &view.model_id;
     };
 
-    // SessionOptions and OneShotTask fields backing ContractView / TurnRequestView
+    // SessionOptions and StructuredShotTask fields backing ContractView / TurnRequestView
     let _ = |options: &agents_hub::SessionOptions| {
         let _: &agents_hub::SessionProfile = &options.profile;
         let _: &agents_hub::PermissionMode = &options.permission_mode;
@@ -2375,24 +2371,27 @@ fn rust_projection_sources_are_anchored() {
         let _: &Option<String> = &options.resume;
         let _: &Vec<agents_hub::McpServer> = &options.mcp_servers;
     };
-    let _ = |task: &agents_hub::OneShotTask| {
+    let _ = |task: &agents_hub::StructuredShotTask| {
         let _: &String = &task.prompt;
         let _: &serde_json::Value = &task.output_schema;
-        let _: &std::time::Duration = &task.deadline;
+        let _: &Option<std::time::Duration> = &task.deadline;
     };
 
     // SessionProfile literals -> SessionProfileView and the string profile fields
     let _ = |profile: agents_hub::SessionProfile| match profile {
         agents_hub::SessionProfile::Agentic => "agentic",
         agents_hub::SessionProfile::PureReasoning => "pure_reasoning",
-        agents_hub::SessionProfile::OneShot => "one_shot",
+        agents_hub::SessionProfile::StructuredShot => "structured_shot",
     };
     assert_eq!(agents_hub::SessionProfile::Agentic.as_str(), "agentic");
     assert_eq!(
         agents_hub::SessionProfile::PureReasoning.as_str(),
         "pure_reasoning"
     );
-    assert_eq!(agents_hub::SessionProfile::OneShot.as_str(), "one_shot");
+    assert_eq!(
+        agents_hub::SessionProfile::StructuredShot.as_str(),
+        "structured_shot"
+    );
 
     // AcpAgentSpec/ClientInfo -> AcpAgentSpecView/ClientInfoView
     let _ = |spec: &agents_hub::AcpAgentSpec| {
@@ -2572,7 +2571,7 @@ fn session_profile_literals_match_nshm_contract() {
     for profile in [
         agents_hub::SessionProfile::Agentic,
         agents_hub::SessionProfile::PureReasoning,
-        agents_hub::SessionProfile::OneShot,
+        agents_hub::SessionProfile::StructuredShot,
     ] {
         let literal = format!("\"{}\"", profile.as_str());
         assert!(
@@ -2599,9 +2598,12 @@ fn session_profile_literals_match_nshm_contract() {
     {
         use agents_hub::Driver as _;
         let driver = agents_hub::CodexDriver;
-        assert!(driver.one_shot_support().is_supported());
+        assert!(driver.structured_shot_support().is_supported());
         assert!(driver.supports_model_selection());
-        assert_eq!(agents_hub::SessionProfile::OneShot.as_str(), "one_shot");
+        assert_eq!(
+            agents_hub::SessionProfile::StructuredShot.as_str(),
+            "structured_shot"
+        );
     }
 }
 

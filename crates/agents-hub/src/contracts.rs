@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::acp_agent::{validate_mcp_servers, validate_resume};
-use super::capability::{CapabilitySupport, OneShotSupport, PureReasoningSupport};
+use super::capability::{CapabilitySupport, PureReasoningSupport, StructuredShotSupport};
 use super::handles::{RuntimeHandle, RuntimeRegistry, SessionHandle};
 use super::refusal::{Refusal, Refused};
 
@@ -188,12 +188,12 @@ pub enum SessionProfile {
     /// A sealed zero-tool, zero-context reasoning turn.
     PureReasoning,
     /// A bounded stateless structured-execution task.
-    OneShot,
+    StructuredShot,
 }
 
 impl SessionProfile {
     /// Every session profile in declaration order.
-    pub const ALL: &'static [Self] = &[Self::Agentic, Self::PureReasoning, Self::OneShot];
+    pub const ALL: &'static [Self] = &[Self::Agentic, Self::PureReasoning, Self::StructuredShot];
 
     /// Returns the stable snake_case literal for this profile.
     #[must_use]
@@ -201,7 +201,7 @@ impl SessionProfile {
         match self {
             Self::Agentic => "agentic",
             Self::PureReasoning => "pure_reasoning",
-            Self::OneShot => "one_shot",
+            Self::StructuredShot => "structured_shot",
         }
     }
 
@@ -214,7 +214,7 @@ impl SessionProfile {
         match value {
             "agentic" => Ok(Self::Agentic),
             "pure_reasoning" => Ok(Self::PureReasoning),
-            "one_shot" => Ok(Self::OneShot),
+            "structured_shot" => Ok(Self::StructuredShot),
             _ => Err(Refusal::InvalidInput.into()),
         }
     }
@@ -367,22 +367,22 @@ impl std::fmt::Debug for AgenticSession {
 
 /// A bounded stateless structured-execution request.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OneShotTask {
+pub struct StructuredShotTask {
     /// Prompt supplied to the task.
     pub prompt: String,
     /// JSON Schema required for the result.
     pub output_schema: serde_json::Value,
-    /// Deadline applied by the caller around the turn.
-    pub deadline: Duration,
+    /// Optional deadline applied by the caller around the turn.
+    pub deadline: Option<Duration>,
 }
 
-impl OneShotTask {
+impl StructuredShotTask {
     /// Returns the capabilities required to prove this contract.
     #[must_use]
     pub const fn required_capabilities() -> super::Capabilities {
         super::Capabilities {
             streaming: true,
-            cancel: false,
+            cancel: true,
             permission_policy: false,
             mcp_injection: false,
             resume: false,
@@ -398,7 +398,7 @@ pub enum TurnRequest {
     /// An agentic prompt using the session's permission mode.
     Agentic { prompt: String },
     /// A stateless structured task.
-    OneShot(OneShotTask),
+    StructuredShot(StructuredShotTask),
 }
 
 /// One streamed frame emitted during a turn.
@@ -563,8 +563,8 @@ pub struct ProbeReport {
     pub supported_profiles: Vec<SessionProfile>,
     /// PureReasoning-scoped seal and attestation support levels.
     pub pure_reasoning_support: PureReasoningSupport,
-    /// OneShot-scoped structured output and deadline support levels.
-    pub one_shot_support: OneShotSupport,
+    /// StructuredShot-scoped structured output support.
+    pub structured_shot_support: StructuredShotSupport,
     /// Time spent completing the handshake.
     pub handshake: Duration,
 }
@@ -784,7 +784,7 @@ pub trait Driver: Send + Sync {
     /// Profile selection and admission query this method rather than comparing
     /// `required_capabilities()` alone; the default derivation also requires
     /// `pure_reasoning_support().is_supported()` for `PureReasoning` and
-    /// `one_shot_support().is_supported()` for `OneShot`.
+    /// `structured_shot_support().is_supported()` for `StructuredShot`.
     fn supported_profiles(&self) -> Vec<SessionProfile> {
         let declared = self.declared();
         SessionProfile::ALL
@@ -796,9 +796,9 @@ pub trait Driver: Send + Sync {
                     declared.covers(PureReasoning::required_capabilities())
                         && self.pure_reasoning_support().is_supported()
                 }
-                SessionProfile::OneShot => {
-                    declared.covers(OneShotTask::required_capabilities())
-                        && self.one_shot_support().is_supported()
+                SessionProfile::StructuredShot => {
+                    declared.covers(StructuredShotTask::required_capabilities())
+                        && self.structured_shot_support().is_supported()
                 }
             })
             .collect()
@@ -807,9 +807,9 @@ pub trait Driver: Send + Sync {
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
-    /// Returns OneShot-scoped structured output and deadline support levels.
-    fn one_shot_support(&self) -> OneShotSupport {
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+    /// Returns StructuredShot-scoped structured output support.
+    fn structured_shot_support(&self) -> StructuredShotSupport {
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
     /// Performs a handshake for one execution profile without sending a model prompt.
     ///
@@ -982,7 +982,7 @@ mod tests {
     struct ProfileStub {
         declared: super::super::Capabilities,
         pure_reasoning: PureReasoningSupport,
-        one_shot: OneShotSupport,
+        structured_shot: StructuredShotSupport,
     }
 
     #[async_trait]
@@ -1003,8 +1003,8 @@ mod tests {
             self.pure_reasoning
         }
 
-        fn one_shot_support(&self) -> OneShotSupport {
-            self.one_shot
+        fn structured_shot_support(&self) -> StructuredShotSupport {
+            self.structured_shot
         }
 
         async fn probe(
@@ -1046,49 +1046,47 @@ mod tests {
             mcp_injection: true,
             resume: true,
         };
-        let unsupported_one_shot = OneShotSupport::all(CapabilitySupport::ProtocolUnsupported);
-        let supported_one_shot = OneShotSupport::all(CapabilitySupport::Supported);
+        let unsupported_structured_shot =
+            StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported);
+        let supported_structured_shot = StructuredShotSupport::all(CapabilitySupport::Supported);
         let cases = [
             (
                 agentic_only,
                 none,
-                unsupported_one_shot,
+                unsupported_structured_shot,
                 vec![SessionProfile::Agentic],
             ),
             (
                 streaming_only,
                 pure,
-                unsupported_one_shot,
+                unsupported_structured_shot,
                 vec![SessionProfile::PureReasoning],
             ),
+            (streaming_only, none, supported_structured_shot, Vec::new()),
             (
-                streaming_only,
+                agentic_only,
                 none,
-                supported_one_shot,
-                vec![SessionProfile::OneShot],
+                supported_structured_shot,
+                vec![SessionProfile::Agentic, SessionProfile::StructuredShot],
             ),
             (
-                streaming_only,
-                none,
-                OneShotSupport {
-                    output_schema: CapabilitySupport::Supported,
-                    deadline: CapabilitySupport::ProtocolUnsupported,
-                },
-                Vec::new(),
+                all,
+                pure,
+                supported_structured_shot,
+                SessionProfile::ALL.to_vec(),
             ),
-            (all, pure, supported_one_shot, SessionProfile::ALL.to_vec()),
             (
                 super::super::Capabilities::default(),
                 pure,
-                supported_one_shot,
+                supported_structured_shot,
                 Vec::new(),
             ),
         ];
-        for (declared, pure_reasoning, one_shot, expected) in cases {
+        for (declared, pure_reasoning, structured_shot, expected) in cases {
             let driver = ProfileStub {
                 declared,
                 pure_reasoning,
-                one_shot,
+                structured_shot,
             };
             assert_eq!(driver.supported_profiles(), expected);
         }

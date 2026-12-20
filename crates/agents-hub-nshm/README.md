@@ -55,9 +55,9 @@ Runtime handles are opaque; `DiscoveryView` exposes only `runtimes`, `notInstall
 `untrusted`, `probeFailed`, `spellings` and `adaptations`. Each adaptation row
 carries `supportedProfiles`, `profileBindings` (per-binding, per-profile `binding`,
 `profile`, `status`, `reason`, `driver`, `support`, `pureReasoningSupport`,
-`oneShotSupport`) and host `catalogAvailable`/`catalogSource`. Profile-routed
+`structuredShotSupport`) and host `catalogAvailable`/`catalogSource`. Profile-routed
 methods are `capabilitiesFor`, `capabilitySupportFor`, `pureReasoningSupportFor`,
-`oneShotSupportFor` and `probeFor`; host `supportedProfiles` and the host read-only
+`structuredShotSupportFor` and `probeFor`; host `supportedProfiles` and the host read-only
 `listModels` are separate from the active execution profile. Sessions stream
 sanitized `FrameView` events through `session.turn(request, onFrame)` with
 `hub.ack(frame.seq)`, support `session.cancel()`, and return a `ReclaimProofView`

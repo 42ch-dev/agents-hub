@@ -567,14 +567,14 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
             &runtime,
             &registry,
             SessionOptions::new(pure_caller.clone())
-                .with_profile(SessionProfile::OneShot)
+                .with_profile(SessionProfile::StructuredShot)
                 .with_resume(Some("valid-resume-token".to_owned())),
         )
         .await
         .map(|_| ())
         .expect_err("one shot resume");
     assert_eq!(error.code, Refusal::InvalidInput);
-    assert!(error.message.contains("OneShot"));
+    assert!(error.message.contains("StructuredShot"));
     assert!(!pure_caller.join("fixture-args.json").exists());
     for (label, options) in [
         (

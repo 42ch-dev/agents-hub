@@ -14,10 +14,10 @@ use crate::supervise::{
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
     DriverId, FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection,
-    OneShotSupport, OneShotTask, PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
-    readonly_reason,
+    PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
+    StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnOutcome,
+    TurnRequest, Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
@@ -189,15 +189,15 @@ impl Driver for CodexDriver {
     }
 
     fn supported_profiles(&self) -> Vec<SessionProfile> {
-        vec![SessionProfile::Agentic, SessionProfile::OneShot]
+        vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
 
-    fn one_shot_support(&self) -> OneShotSupport {
-        OneShotSupport::all(CapabilitySupport::Supported)
+    fn structured_shot_support(&self) -> StructuredShotSupport {
+        StructuredShotSupport::all(CapabilitySupport::Supported)
     }
 
     fn supports_catalog(&self, source: CatalogSource) -> bool {
@@ -268,7 +268,7 @@ impl Driver for CodexDriver {
                     support,
                     supported_profiles: self.supported_profiles(),
                     pure_reasoning_support: self.pure_reasoning_support(),
-                    one_shot_support: self.one_shot_support(),
+                    structured_shot_support: self.structured_shot_support(),
                     handshake: started.elapsed(),
                 })
             }
@@ -708,8 +708,8 @@ impl Driver for CodexCatalogDriver {
         CodexDriver.pure_reasoning_support()
     }
 
-    fn one_shot_support(&self) -> OneShotSupport {
-        CodexDriver.one_shot_support()
+    fn structured_shot_support(&self) -> StructuredShotSupport {
+        CodexDriver.structured_shot_support()
     }
 
     fn supports_catalog(&self, source: CatalogSource) -> bool {
@@ -1009,8 +1009,10 @@ impl Session for CodexSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
-        if let TurnRequest::OneShot(task) = &request
-            && (task.deadline.is_zero() || task.deadline > crate::hub::MAX_TURN_TIMEOUT)
+        if let TurnRequest::StructuredShot(task) = &request
+            && task.deadline.is_some_and(|deadline| {
+                deadline.is_zero() || deadline > crate::hub::MAX_TURN_TIMEOUT
+            })
         {
             return Err(Refusal::InvalidInput.into());
         }
@@ -1019,7 +1021,7 @@ impl Session for CodexSession {
             TurnRequest::PureReasoning(_) => {
                 return Err(crate::native::pure::unsupported_turn());
             }
-            TurnRequest::OneShot(OneShotTask {
+            TurnRequest::StructuredShot(StructuredShotTask {
                 prompt,
                 output_schema,
                 ..

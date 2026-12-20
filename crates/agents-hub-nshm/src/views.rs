@@ -6,9 +6,9 @@ use agents_hub::supervise::{
 };
 use agents_hub::{
     AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, CatalogSource, ClientInfo,
-    DriverId, McpServer, McpTransport, ModelCatalog, ModelInfo, OneShotSupport,
-    ProfileBindingAdaptation, ProviderInfo, PureReasoningSupport, Refusal, SessionProfile,
-    StopReason, TurnOutcome,
+    DriverId, McpServer, McpTransport, ModelCatalog, ModelInfo, ProfileBindingAdaptation,
+    ProviderInfo, PureReasoningSupport, Refusal, SessionProfile, StopReason, StructuredShotSupport,
+    TurnOutcome,
 };
 use nsh_core::element::{JsError, JsObject, PropEnum};
 use serde_json::Value;
@@ -23,8 +23,8 @@ pub enum SessionProfileView {
     #[prop(rename = "pure_reasoning")]
     PureReasoning,
     /// A bounded stateless structured-execution task.
-    #[prop(rename = "one_shot")]
-    OneShot,
+    #[prop(rename = "structured_shot")]
+    StructuredShot,
 }
 
 impl From<SessionProfile> for SessionProfileView {
@@ -32,7 +32,7 @@ impl From<SessionProfile> for SessionProfileView {
         match profile {
             SessionProfile::Agentic => Self::Agentic,
             SessionProfile::PureReasoning => Self::PureReasoning,
-            SessionProfile::OneShot => Self::OneShot,
+            SessionProfile::StructuredShot => Self::StructuredShot,
         }
     }
 }
@@ -42,7 +42,7 @@ impl From<SessionProfileView> for SessionProfile {
         match profile {
             SessionProfileView::Agentic => Self::Agentic,
             SessionProfileView::PureReasoning => Self::PureReasoning,
-            SessionProfileView::OneShot => Self::OneShot,
+            SessionProfileView::StructuredShot => Self::StructuredShot,
         }
     }
 }
@@ -66,21 +66,18 @@ impl From<PureReasoningSupport> for PureReasoningSupportView {
     }
 }
 
-/// OneShot-scoped support levels for structured output and deadline bounds.
+/// StructuredShot-scoped support for schema-constrained output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
 #[prop(exact)]
-pub struct OneShotSupportView {
+pub struct StructuredShotSupportView {
     /// The session returns a response matching the requested JSON Schema.
     pub output_schema: CapabilitySupport,
-    /// The session enforces the caller-supplied deadline.
-    pub deadline: CapabilitySupport,
 }
 
-impl From<OneShotSupport> for OneShotSupportView {
-    fn from(support: OneShotSupport) -> Self {
+impl From<StructuredShotSupport> for StructuredShotSupportView {
+    fn from(support: StructuredShotSupport) -> Self {
         Self {
             output_schema: capability_support(support.output_schema),
-            deadline: capability_support(support.deadline),
         }
     }
 }
@@ -103,8 +100,8 @@ pub struct ProfileBindingView {
     pub support: CapabilitySupportView,
     /// PureReasoning-scoped seal and attestation support levels.
     pub pure_reasoning_support: PureReasoningSupportView,
-    /// OneShot-scoped structured output and deadline support levels.
-    pub one_shot_support: OneShotSupportView,
+    /// StructuredShot-scoped structured output support.
+    pub structured_shot_support: StructuredShotSupportView,
 }
 
 impl From<ProfileBindingAdaptation> for ProfileBindingView {
@@ -117,7 +114,7 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
             driver: adaptation.driver.map(driver_name).map(str::to_owned),
             support: adaptation.support.into(),
             pure_reasoning_support: adaptation.pure_reasoning_support.into(),
-            one_shot_support: adaptation.one_shot_support.into(),
+            structured_shot_support: adaptation.structured_shot_support.into(),
         }
     }
 }
@@ -268,8 +265,8 @@ pub struct ProbeView {
     pub supported_profiles: Vec<SessionProfileView>,
     /// PureReasoning-scoped seal and attestation support levels.
     pub pure_reasoning_support: PureReasoningSupportView,
-    /// OneShot-scoped structured output and deadline support levels.
-    pub one_shot_support: OneShotSupportView,
+    /// StructuredShot-scoped structured output support.
+    pub structured_shot_support: StructuredShotSupportView,
     /// Handshake duration in milliseconds.
     pub handshake_ms: f64,
 }
@@ -427,9 +424,9 @@ pub struct TurnRequestView {
     pub consent: Option<DestinationView>,
     /// Prompt sent to the harness.
     pub prompt: String,
-    /// Consumer output schema for a sealed or one-shot turn.
+    /// Consumer output schema for a sealed or structured-shot turn.
     pub output_schema: Option<Value>,
-    /// One-shot deadline in milliseconds.
+    /// Optional structured-shot deadline in milliseconds.
     pub deadline_ms: Option<u64>,
 }
 

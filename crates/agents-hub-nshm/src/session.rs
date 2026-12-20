@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::{
-    Destination, FrameSink, OneShotTask, PureReasoning, Refusal, Refused, Session as DriverSession,
-    TurnFrame, TurnRequest,
+    Destination, FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession,
+    StructuredShotTask, TurnFrame, TurnRequest,
 };
 #[cfg(feature = "fixture")]
 use nsh_core::element::JsObject;
@@ -128,19 +128,21 @@ impl Session {
                     .map_err(refusal_to_js_error)?,
                 )
             }
-            "one_shot" => {
+            "structured_shot" => {
                 if request.consent.is_some() {
                     return Err(invalid());
                 }
                 let output_schema = request.output_schema.ok_or_else(invalid)?;
-                let deadline_ms = request.deadline_ms.ok_or_else(invalid)?;
-                if !(1..=MAX_DURATION_MS).contains(&deadline_ms) {
+                if request
+                    .deadline_ms
+                    .is_some_and(|deadline_ms| !(1..=MAX_DURATION_MS).contains(&deadline_ms))
+                {
                     return Err(invalid());
                 }
-                TurnRequest::OneShot(OneShotTask {
+                TurnRequest::StructuredShot(StructuredShotTask {
                     prompt: request.prompt,
                     output_schema,
-                    deadline: Duration::from_millis(deadline_ms),
+                    deadline: request.deadline_ms.map(Duration::from_millis),
                 })
             }
             _ => return Err(invalid()),

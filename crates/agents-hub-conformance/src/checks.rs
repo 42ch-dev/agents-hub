@@ -756,7 +756,7 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
     if report.profile != profile {
         return Err(Refusal::ProtocolError);
     }
-    if report.one_shot_support != suite.driver.one_shot_support() {
+    if report.structured_shot_support != suite.driver.structured_shot_support() {
         return Err(Refusal::ProtocolError);
     }
     if declared.narrow(report.negotiated) != report.negotiated {

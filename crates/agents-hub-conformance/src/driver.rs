@@ -15,8 +15,8 @@ use agents_hub::Driver;
 )))]
 use agents_hub::Refusal;
 use agents_hub::{
-    Capabilities, OneShotSupport, ProbeReport, PureReasoningSupport, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionOptions, SessionProfile,
+    Capabilities, ProbeReport, PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionOptions, SessionProfile, StructuredShotSupport,
 };
 
 /// Driver selected for a conformance run.
@@ -92,18 +92,18 @@ impl ActiveDriver {
         }
     }
 
-    pub(crate) fn one_shot_support(&self) -> OneShotSupport {
+    pub(crate) fn structured_shot_support(&self) -> StructuredShotSupport {
         match self {
             #[cfg(feature = "acp")]
-            Self::Acp(driver) => driver.one_shot_support(),
+            Self::Acp(driver) => driver.structured_shot_support(),
             #[cfg(feature = "codex")]
-            Self::Codex(driver) => driver.one_shot_support(),
+            Self::Codex(driver) => driver.structured_shot_support(),
             #[cfg(feature = "dsh")]
-            Self::Dsh(driver) => driver.one_shot_support(),
+            Self::Dsh(driver) => driver.structured_shot_support(),
             #[cfg(feature = "omp-rpc")]
-            Self::OmpRpc(driver) => driver.one_shot_support(),
+            Self::OmpRpc(driver) => driver.structured_shot_support(),
             #[cfg(feature = "pi-rpc")]
-            Self::PiRpc(driver) => driver.one_shot_support(),
+            Self::PiRpc(driver) => driver.structured_shot_support(),
             #[cfg(not(any(
                 feature = "acp",
                 feature = "codex",
@@ -112,7 +112,7 @@ impl ActiveDriver {
                 feature = "pi-rpc"
             )))]
             Self::Unavailable => {
-                OneShotSupport::all(agents_hub::CapabilitySupport::ProtocolUnsupported)
+                StructuredShotSupport::all(agents_hub::CapabilitySupport::ProtocolUnsupported)
             }
         }
     }

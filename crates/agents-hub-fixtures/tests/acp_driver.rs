@@ -1136,7 +1136,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
 }
 
 #[tokio::test]
-async fn one_shot_turn_is_unsupported() {
+async fn structured_shot_turn_is_unsupported() {
     let harness = Harness::new("echo 1 4").await;
     let session = harness
         .driver
@@ -1150,10 +1150,10 @@ async fn one_shot_turn_is_unsupported() {
     let sink = Collector::default();
     let error = session
         .turn(
-            TurnRequest::OneShot(agents_hub::OneShotTask {
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
                 prompt: "task".to_owned(),
                 output_schema: serde_json::json!({"type": "object"}),
-                deadline: Duration::from_secs(5),
+                deadline: Some(Duration::from_secs(5)),
             }),
             &sink,
         )
@@ -1658,7 +1658,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
         (
             "one shot resume",
             SessionOptions::new(&harness.cwd)
-                .with_profile(agents_hub::SessionProfile::OneShot)
+                .with_profile(agents_hub::SessionProfile::StructuredShot)
                 .with_resume(Some("valid-resume-token".to_owned())),
         ),
     ];

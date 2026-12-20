@@ -8,8 +8,8 @@ use crate::discovery::Discovered;
 use crate::hub::AgentsHub;
 use crate::manifest::{Entry, Manifest};
 use crate::{
-    CapabilitySupport, CapabilitySupportSet, CatalogSource, DriverId, OneShotSupport,
-    PureReasoningSupport, SessionProfile,
+    CapabilitySupport, CapabilitySupportSet, CatalogSource, DriverId, PureReasoningSupport,
+    SessionProfile, StructuredShotSupport,
 };
 
 /// How far a manifest entry can be adapted on this host.
@@ -95,8 +95,8 @@ pub struct ProfileBindingAdaptation {
     pub support: CapabilitySupportSet,
     /// PureReasoning-scoped support, or all `Unobserved` when no driver is registered.
     pub pure_reasoning_support: PureReasoningSupport,
-    /// OneShot-scoped support, or all `Unobserved` when no driver is registered.
-    pub one_shot_support: OneShotSupport,
+    /// StructuredShot-scoped support, or all `Unobserved` when no driver is registered.
+    pub structured_shot_support: StructuredShotSupport,
 }
 
 /// The adaptation verdict for one manifest entry.
@@ -190,9 +190,9 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
             || PureReasoningSupport::all(CapabilitySupport::Unobserved),
             |driver| driver.pure_reasoning_support(),
         );
-        let one_shot_support = driver.as_ref().map_or_else(
-            || OneShotSupport::all(CapabilitySupport::Unobserved),
-            |driver| driver.one_shot_support(),
+        let structured_shot_support = driver.as_ref().map_or_else(
+            || StructuredShotSupport::all(CapabilitySupport::Unobserved),
+            |driver| driver.structured_shot_support(),
         );
         let admitted_profiles = driver
             .as_ref()
@@ -212,7 +212,7 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
                 driver: driver_id,
                 support,
                 pure_reasoning_support,
-                one_shot_support,
+                structured_shot_support: structured_shot_support,
             });
         }
     }
@@ -495,8 +495,8 @@ mod tests {
             PureReasoningSupport::all(CapabilitySupport::Unobserved)
         );
         assert_eq!(
-            unregistered.one_shot_support,
-            OneShotSupport::all(CapabilitySupport::Unobserved)
+            unregistered.structured_shot_support,
+            StructuredShotSupport::all(CapabilitySupport::Unobserved)
         );
         assert!(!adaptation.catalog_available);
         assert_eq!(adaptation.catalog_source, None);

@@ -24,7 +24,7 @@ fn three_entries() -> Manifest {
                     "id": "codex",
                     "command": "codex",
                     "bindings": [
-                        {"id": "agentic", "profiles": ["agentic", "one_shot"], "transport": {"native_sdk": {"sdk": "codex"}}}
+                        {"id": "agentic", "profiles": ["agentic", "structured_shot"], "transport": {"native_sdk": {"sdk": "codex"}}}
                     ],
                     "catalog": {"binding": "agentic", "source": "codex_model_list"}
                 },
@@ -58,7 +58,7 @@ fn three_entry_manifest_round_trips_through_json() {
     assert_eq!(manifest.entries[0].bindings.len(), 1);
     assert_eq!(
         manifest.entries[1].bindings[0].profiles,
-        vec![SessionProfile::Agentic, SessionProfile::OneShot]
+        vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
     );
     assert_eq!(manifest.entries[2].bindings.len(), 2);
     assert_eq!(
@@ -335,7 +335,7 @@ fn manifest_v2_rejects_invalid_binding_routes_and_catalog_references() {
     for bindings in [
         "[]",
         r#"[{"id":"agentic","profiles":[],"transport":{"acp":{"args":[]}}}]"#,
-        r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["one_shot"],"transport":{"acp":{"args":[]}}}]"#,
+        r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["structured_shot"],"transport":{"acp":{"args":[]}}}]"#,
         r#"[{"id":"a","profiles":["agentic","agentic"],"transport":{"acp":{"args":[]}}}]"#,
         r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"b","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
         r#"[{"id":" ","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
@@ -348,7 +348,7 @@ fn manifest_v2_rejects_invalid_binding_routes_and_catalog_references() {
     let empty = Manifest::parse(&entry_json("[]")).expect_err("empty bindings");
     assert!(matches!(empty, ManifestError::EmptyBindings(id) if id == "host"));
     let duplicate = Manifest::parse(&entry_json(
-        r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["one_shot"],"transport":{"acp":{"args":[]}}}]"#,
+        r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["structured_shot"],"transport":{"acp":{"args":[]}}}]"#,
     ))
     .expect_err("duplicate binding id");
     assert!(matches!(duplicate, ManifestError::DuplicateBindingId(id) if id == "a"));
@@ -542,7 +542,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
             ]
         } else {
             let profiles = if id == "codex" {
-                vec![SessionProfile::Agentic, SessionProfile::OneShot]
+                vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
             } else {
                 vec![SessionProfile::Agentic]
             };
@@ -700,7 +700,7 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
     let builtin = three_entries().entries.remove(0);
     let override_binding = ProfileBinding {
         id: "override".to_owned(),
-        profiles: vec![SessionProfile::OneShot],
+        profiles: vec![SessionProfile::StructuredShot],
         transport: Transport::Rpc {
             protocol: "override-v1".into(),
             args: vec![],

@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use agents_hub::{
     AgenticSession, Attestation, Capabilities, CatalogSource, Destination, DriverId, McpServer,
-    McpTransport, ModelCatalog, ModelInfo, ModelSelection, OneShotSupport, OneShotTask,
-    PermissionMode, ProfileBinding, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Sdk, SessionBounds, SessionHandle, SessionOptions, SessionProfile,
-    SessionSeal, Transport, TurnFrame, TurnHandle, readonly_reason, validate_mcp_server,
+    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProfileBinding,
+    ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
+    SessionBounds, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
+    StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnHandle, readonly_reason,
+    validate_mcp_server,
 };
 use serde_json::json;
 
@@ -759,11 +760,12 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
 }
 
 #[test]
-fn one_shot_and_wire_contracts_keep_their_shapes() {
+fn structured_shot_and_wire_contracts_keep_their_shapes() {
     assert_eq!(
-        OneShotTask::required_capabilities(),
+        StructuredShotTask::required_capabilities(),
         Capabilities {
             streaming: true,
+            cancel: true,
             ..Capabilities::default()
         }
     );
@@ -795,11 +797,11 @@ fn one_shot_and_wire_contracts_keep_their_shapes() {
         .args(),
         ["--fixture"]
     );
-    let one_shot = OneShotSupport::all(agents_hub::CapabilitySupport::Supported);
-    assert!(one_shot.is_supported());
+    let structured_shot = StructuredShotSupport::all(agents_hub::CapabilitySupport::Supported);
+    assert!(structured_shot.is_supported());
     assert_eq!(
-        serde_json::to_value(one_shot).expect("serialize one shot support"),
-        json!({"output_schema": "supported", "deadline": "supported"})
+        serde_json::to_value(structured_shot).expect("serialize structured shot support"),
+        json!({"output_schema": "supported"})
     );
     assert_eq!(
         serde_json::from_value::<Transport>(json!({"rpc": {"protocol": "fixture"}}))
@@ -859,13 +861,13 @@ fn session_profile_parses_and_converts() {
         [
             SessionProfile::Agentic,
             SessionProfile::PureReasoning,
-            SessionProfile::OneShot,
+            SessionProfile::StructuredShot,
         ]
     );
     for (profile, literal) in [
         (SessionProfile::Agentic, "agentic"),
         (SessionProfile::PureReasoning, "pure_reasoning"),
-        (SessionProfile::OneShot, "one_shot"),
+        (SessionProfile::StructuredShot, "structured_shot"),
     ] {
         assert_eq!(profile.as_str(), literal);
         assert_eq!(<&'static str>::from(profile), literal);
@@ -905,16 +907,16 @@ fn session_options_v2_defaults_and_builder() {
     assert!(options.mcp_servers.is_empty());
     let server = mcp_stdio("fixture-mcp", Vec::new(), Vec::new());
     let options = options
-        .with_profile(SessionProfile::OneShot)
+        .with_profile(SessionProfile::StructuredShot)
         .with_resume(Some("resume-token".into()))
         .with_mcp_servers(vec![server.clone()]);
-    assert_eq!(options.profile, SessionProfile::OneShot);
+    assert_eq!(options.profile, SessionProfile::StructuredShot);
     assert_eq!(options.resume.as_deref(), Some("resume-token"));
     assert_eq!(options.mcp_servers, vec![server]);
     let options = options.with_resume(None);
     assert_eq!(options.resume, None);
     let debug = format!("{options:?}");
-    assert!(debug.contains("profile: OneShot"));
+    assert!(debug.contains("profile: StructuredShot"));
     assert!(debug.contains("timeout: None"));
     assert!(debug.contains("model: None"));
     let selection = ModelSelection {
