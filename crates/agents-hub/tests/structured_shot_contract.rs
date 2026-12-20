@@ -11,14 +11,13 @@ use agents_hub::supervise::{
 };
 use agents_hub::{
     AgentsHub, Attestation, Capabilities, CapabilitySupport, Driver, DriverId, FrameSink,
-    ProfileBinding, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    ProbeReport, ProfileBinding, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
     SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
     StructuredShotTask, Transport, TurnOutcome, TurnRequest, VerifiedRuntime, classify,
 };
 use serde_json::json;
 use tokio::sync::Notify;
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 const SHORT_DEADLINE: Duration = Duration::from_millis(20);
 const LONG_DEADLINE: Duration = Duration::from_millis(3_600_000);
 
@@ -250,33 +249,42 @@ async fn assert_timeout_cancels(
     session: Box<dyn Session>,
     state: Arc<TurnState>,
     request: TurnRequest,
+    expected: Duration,
 ) {
     let session: Arc<dyn Session> = Arc::from(session);
     let turn_session = Arc::clone(&session);
-    let mut turn = tokio::spawn(async move { turn_session.turn(request, &NoopSink).await });
-    let observed = tokio::time::timeout(TEST_TIMEOUT, async {
-        state.turn_started.notified().await;
-        state.cancel_entered.notified().await;
-    })
-    .await;
-    if observed.is_err() {
-        turn.abort();
-        let _ = turn.await;
-        panic!("structured shot turn did not reach cancel within {TEST_TIMEOUT:?}");
-    }
-    let result = tokio::time::timeout(TEST_TIMEOUT, &mut turn).await;
-    if result.is_err() {
-        turn.abort();
-        let _ = turn.await;
-        panic!("structured shot turn did not settle after cancel within {TEST_TIMEOUT:?}");
-    }
-    let joined = result
-        .expect("structured shot turn completes before the test timeout")
-        .expect("structured shot turn joins");
+    let turn = tokio::spawn(async move { turn_session.turn(request, &NoopSink).await });
+    state.turn_started.notified().await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        state.cancelled.load(Ordering::SeqCst),
+        0,
+        "structured shot turn cancelled before its deadline"
+    );
+
+    tokio::time::advance(expected - Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        state.cancelled.load(Ordering::SeqCst),
+        0,
+        "structured shot turn cancelled before its deadline"
+    );
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        state.cancelled.load(Ordering::SeqCst),
+        1,
+        "structured shot turn must cancel exactly once at its deadline"
+    );
+    let joined = turn.await.expect("structured shot turn joins");
     let error = joined.expect_err("expired structured shot turn refuses");
     assert_eq!(error.code, Refusal::Timeout);
     assert_eq!(state.cancelled.load(Ordering::SeqCst), 1);
-    session.close().await.expect("close structured shot session");
+    session
+        .close()
+        .await
+        .expect("close structured shot session");
 }
 
 #[test]
@@ -345,11 +353,7 @@ fn structured_shot_admission_requires_streaming_cancel_and_output_schema_support
         ..Capabilities::default()
     };
     let cases = [
-        (
-            streaming_and_cancel,
-            CapabilitySupport::Supported,
-            true,
-        ),
+        (streaming_and_cancel, CapabilitySupport::Supported, true),
         (
             Capabilities {
                 cancel: true,
@@ -373,11 +377,8 @@ fn structured_shot_admission_requires_streaming_cancel_and_output_schema_support
         ),
     ];
     for (declared, output_schema, expected) in cases {
-        let (driver, _state) = ContractDriver::new(
-            declared,
-            StructuredShotSupport::all(output_schema),
-            false,
-        );
+        let (driver, _state) =
+            ContractDriver::new(declared, StructuredShotSupport::all(output_schema), false);
         assert_eq!(
             driver
                 .supported_profiles()
@@ -455,7 +456,10 @@ async fn structured_shot_without_a_deadline_completes_without_a_session_timeout(
         other => panic!("unexpected structured shot requests: {other:?}"),
     }
     drop(requests);
-    session.close().await.expect("close structured shot session");
+    session
+        .close()
+        .await
+        .expect("close structured shot session");
 }
 
 #[tokio::test]
@@ -472,23 +476,31 @@ async fn structured_shot_rejects_invalid_supplied_deadlines_before_the_turn() {
         assert_eq!(error.code, Refusal::InvalidInput);
         assert_eq!(state.started.load(Ordering::SeqCst), 0);
         assert_eq!(state.cancelled.load(Ordering::SeqCst), 0);
-        session.close().await.expect("close structured shot session");
+        session
+            .close()
+            .await
+            .expect("close structured shot session");
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn structured_shot_deadline_and_session_timeout_cancel_on_expiry() {
-    for (session_timeout, task_deadline) in [
-        (None, Some(SHORT_DEADLINE)),
-        (Some(SHORT_DEADLINE), None),
-        (Some(Duration::from_secs(5)), Some(SHORT_DEADLINE)),
-        (Some(SHORT_DEADLINE), Some(LONG_DEADLINE)),
+    for (session_timeout, task_deadline, expected) in [
+        (None, Some(SHORT_DEADLINE), SHORT_DEADLINE),
+        (Some(SHORT_DEADLINE), None, SHORT_DEADLINE),
+        (
+            Some(Duration::from_secs(5)),
+            Some(SHORT_DEADLINE),
+            SHORT_DEADLINE,
+        ),
+        (Some(SHORT_DEADLINE), Some(LONG_DEADLINE), SHORT_DEADLINE),
     ] {
         let (session, state) = open_structured_shot(session_timeout, true).await;
         assert_timeout_cancels(
             session,
             state,
             TurnRequest::StructuredShot(structured_shot_task(task_deadline)),
+            expected,
         )
         .await;
     }

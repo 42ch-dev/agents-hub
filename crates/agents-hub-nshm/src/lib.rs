@@ -43,7 +43,7 @@ use agents_hub::{Capabilities, DriverId, Refusal, Refused, SessionOptions, Trans
 #[cfg(feature = "fixture")]
 use agents_hub::{
     CatalogBinding, CatalogSource, Destination, ModelCatalog, ModelInfo, ProfileBinding,
-    ProviderInfo, StopReason,
+    ProviderInfo, StopReason, StructuredShotSupport,
 };
 #[cfg(any(feature = "fixture", test))]
 use agents_hub::{
@@ -230,6 +230,7 @@ impl AgentsHub {
                 profiles: vec![
                     agents_hub::SessionProfile::Agentic,
                     agents_hub::SessionProfile::PureReasoning,
+                    agents_hub::SessionProfile::StructuredShot,
                 ],
                 transport: Transport::Rpc {
                     protocol: "agents-hub-fixture".to_owned(),
@@ -890,11 +891,19 @@ mod fixture {
         }
 
         fn supported_profiles(&self) -> Vec<SessionProfile> {
-            vec![SessionProfile::Agentic, SessionProfile::PureReasoning]
+            vec![
+                SessionProfile::Agentic,
+                SessionProfile::PureReasoning,
+                SessionProfile::StructuredShot,
+            ]
         }
 
         fn pure_reasoning_support(&self) -> PureReasoningSupport {
             PureReasoningSupport::all(CapabilitySupport::Supported)
+        }
+
+        fn structured_shot_support(&self) -> StructuredShotSupport {
+            StructuredShotSupport::all(CapabilitySupport::Supported)
         }
 
         fn supports_catalog(&self, source: CatalogSource) -> bool {
@@ -915,7 +924,7 @@ mod fixture {
                 support: self.support(),
                 supported_profiles: self.supported_profiles(),
                 pure_reasoning_support: self.pure_reasoning_support(),
-                one_shot_support: self.one_shot_support(),
+                structured_shot_support: self.structured_shot_support(),
                 handshake: Duration::ZERO,
             })
         }
@@ -1054,6 +1063,13 @@ mod fixture {
             request: TurnRequest,
             sink: &dyn FrameSink,
         ) -> Result<TurnOutcome, Refused> {
+            if let TurnRequest::StructuredShot(_) = &request {
+                STATE.prompt_count.fetch_add(1, Ordering::SeqCst);
+                return Ok(TurnOutcome {
+                    stop: StopReason::EndTurn,
+                    usage: None,
+                });
+            }
             let plan = STATE
                 .plan
                 .lock()
