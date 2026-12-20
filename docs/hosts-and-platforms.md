@@ -49,8 +49,9 @@ probing are not fixed in this documentation pass.
 acceptance app `dev.42ch.agents-hub.workbench` (manifest name `agents-hub-workbench`).
 It discovers runtimes, inspects capabilities, probes runtimes, and runs Agentic
 and PureReasoning sessions with streaming frames, refusal cards and reclaim
-proofs. StructuredShot alignment is pending Track B after Barrier 1; until then,
-the app does not provide the Track A StructuredShot session workflow.
+proofs. StructuredShot support in the Workbench is not yet available. The
+existing Workbench build targets the previous structured-output API and is not
+compatible with the new NSHM contract until its migration lands.
 
 Key paths:
 
@@ -60,9 +61,9 @@ Key paths:
 - `apps/workbench/src/workbench.tsx` — workbench component and session flows.
 - `apps/workbench/scripts/loopback-server.ts` — standalone loopback helper.
 
-The StructuredShot Workbench workflow is pending Track B after Barrier 1. Until
-then, `nsh check`, `nsh test --release` and `nsh dev` are not documented here as a
-working StructuredShot path.
+The Workbench does not yet provide a StructuredShot workflow. Until its
+migration to the new NSHM contract lands, `nsh check`, `nsh test --release` and
+`nsh dev` are not documented here as a working StructuredShot path.
 
 The app's zero-cost Loopback/Mock mode uses the standalone helper
 `apps/workbench/scripts/loopback-server.ts`, which binds `127.0.0.1` only and
