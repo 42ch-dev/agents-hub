@@ -101,9 +101,10 @@ table, platform matrix and workbench details.
 
 [`apps/workbench`](apps/workbench/README.md) is the Native Shell 0.10 desktop app
 `dev.42ch.agents-hub.workbench` for interactive discovery, capability inspection,
-probes and Agentic/PureReasoning/StructuredShot sessions. Run it from `apps/workbench` with
-`nsh check`, `nsh test --release` and `nsh dev`. Its zero-cost Loopback/Mock mode uses
-the `127.0.0.1`-only helper at `apps/workbench/scripts/loopback-server.ts`.
+probes and Agentic/PureReasoning sessions. StructuredShot alignment is pending
+Track B after Barrier 1; until then, the app does not provide the Track A
+StructuredShot session workflow. Its zero-cost Loopback/Mock mode uses the
+`127.0.0.1`-only helper at `apps/workbench/scripts/loopback-server.ts`.
 
 ## Documentation
 

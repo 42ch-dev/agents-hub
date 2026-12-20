@@ -38,11 +38,12 @@ Claude reports `NotImplemented`, and the other built-in drivers report
 `ProtocolUnsupported`.
 
 **Deadline is optional per turn.** `StructuredShotTask.deadline` and NSHM
-`TurnRequestView.deadlineMs` are optional. A supplied deadline must be in
-`1..=3_600_000` milliseconds and is bounded by the session timeout when both
-exist. A missing task deadline uses the session timeout when present; with
-neither bound the turn runs without a deadline. `BoundedSession` cancels and
-reclaims on expiry. Deadline is not a support level.
+`TurnRequestView.deadlineMs` are optional. Rust accepts any nonzero `Duration` up
+to one hour, including sub-millisecond values; NSHM constrains `deadlineMs` to
+`1..=3_600_000` milliseconds. A supplied deadline is bounded by the session
+timeout when both exist. A missing task deadline uses the session timeout when
+present; with neither bound the turn runs without a deadline. `BoundedSession`
+cancels and reclaims on expiry. Deadline is not a support level.
 
 **omp has a third binding over `Transport::Headless`.** The built-in manifest
 adds `DriverId::OmpStructuredShot`, feature `omp-structured-shot`, and binding

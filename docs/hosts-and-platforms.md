@@ -47,9 +47,10 @@ probing are not fixed in this documentation pass.
 
 [`apps/workbench`](../apps/workbench/README.md) is the Native Shell 0.10 desktop
 acceptance app `dev.42ch.agents-hub.workbench` (manifest name `agents-hub-workbench`).
-It discovers runtimes, inspects capabilities, probes runtimes, and runs Agentic,
-PureReasoning and StructuredShot sessions with streaming frames, refusal cards and reclaim
-proofs.
+It discovers runtimes, inspects capabilities, probes runtimes, and runs Agentic
+and PureReasoning sessions with streaming frames, refusal cards and reclaim
+proofs. StructuredShot alignment is pending Track B after Barrier 1; until then,
+the app does not provide the Track A StructuredShot session workflow.
 
 Key paths:
 
@@ -59,21 +60,17 @@ Key paths:
 - `apps/workbench/src/workbench.tsx` — workbench component and session flows.
 - `apps/workbench/scripts/loopback-server.ts` — standalone loopback helper.
 
-Run from `apps/workbench`:
+The StructuredShot Workbench workflow is pending Track B after Barrier 1. Until
+then, `nsh check`, `nsh test --release` and `nsh dev` are not documented here as a
+working StructuredShot path.
 
-```sh
-nsh check
-nsh test --release
-nsh dev
-```
-
-`nsh dev` launches the native macOS host with hot reload. The app's zero-cost
-Loopback/Mock mode uses the standalone helper `apps/workbench/scripts/loopback-server.ts`,
-which binds `127.0.0.1` only and speaks deterministic OpenAI/Anthropic frames. The app
-grants only `${dataDir}` filesystem writes plus the optional
-`AGENTS_HUB_LOOPBACK_BASE_URL` and `AGENTS_HUB_LOOPBACK_MODEL` environment variables.
-The app manifest enables `agents-hub-nshm` features `acp`, `claude`, `codex`, `dsh`,
-`omp-rpc`, `pi-rpc` and `fixture`.
+The app's zero-cost Loopback/Mock mode uses the standalone helper
+`apps/workbench/scripts/loopback-server.ts`, which binds `127.0.0.1` only and
+speaks deterministic OpenAI/Anthropic frames. The app grants only `${dataDir}`
+filesystem writes plus the optional `AGENTS_HUB_LOOPBACK_BASE_URL` and
+`AGENTS_HUB_LOOPBACK_MODEL` environment variables. The app manifest enables
+`agents-hub-nshm` features `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc` and
+`fixture`.
 
 ## Workspace crate map
 

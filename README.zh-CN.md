@@ -90,9 +90,10 @@ harness）。`omp-structured-shot` 的受限 JSON 输出能力基于确定性 fi
 
 [`apps/workbench`](apps/workbench/README.md) 是 Native Shell 0.10 桌面应用
 `dev.42ch.agents-hub.workbench`，用于交互式发现、能力查看、探测以及
-Agentic/PureReasoning/StructuredShot 会话。在 `apps/workbench` 下运行 `nsh check`、
-`nsh test --release` 和 `nsh dev`。其零成本 Loopback/Mock 模式使用仅绑定
-`127.0.0.1` 的 `apps/workbench/scripts/loopback-server.ts` 助手。
+Agentic/PureReasoning 会话。StructuredShot 对齐将在 Barrier 1 之后由 Track B
+完成；在此之前，应用尚不提供 Track A 的 StructuredShot 会话流程。其零成本
+Loopback/Mock 模式使用仅绑定 `127.0.0.1` 的
+`apps/workbench/scripts/loopback-server.ts` 助手。
 
 ## 文档
 

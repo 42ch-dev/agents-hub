@@ -55,12 +55,14 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `[StructuredShot]` for omp StructuredShot. `omp-structured-shot` uses
   `Transport::Headless { protocol: "omp-headless", args }`, declares streaming and
   cancel, and reports `StructuredShotSupport.output_schema = Supported`.
-- **StructuredShot deadline.** A task deadline is optional. When present it must
-  be in `1..=3_600_000` milliseconds and is bounded by the session timeout when
-  both exist. A missing task deadline uses the session timeout when present; with
-  neither bound the turn runs without a deadline. Expiry cancels and reclaims the
-  driver turn before returning `TIMEOUT`. Deadline enforcement is not a
-  `StructuredShotSupport` level.
+- **StructuredShot deadline.** A task deadline is optional. Rust accepts any
+  nonzero `Duration` up to one hour, including sub-millisecond values; NSHM
+  `TurnRequestView.deadlineMs` accepts `1..=3_600_000` milliseconds. A supplied
+  deadline is bounded by the session timeout when both exist. A missing task
+  deadline uses the session timeout when present; with neither bound the turn
+  runs without a deadline. Expiry cancels and reclaims the driver turn before
+  returning `TIMEOUT`. Deadline enforcement is not a `StructuredShotSupport`
+  level.
 - **omp StructuredShot isolation.** Each turn creates a private `0700` guard
   directory containing a `0600` schema file and an isolated `0700` `HOME`, spawns
   one fresh `omp --mode json` process, writes the prompt only to stdin, and closes
@@ -86,9 +88,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
 - **NSHM surface.** `agents-hub-nshm` exposes only `AgentsHub` and `Session` plus
   opaque DTOs. `SessionProfileView` is `agentic | pure_reasoning |
   structured_shot`; `StructuredShotSupportView` has only `outputSchema`.
-  `ProfileBindingView`, `ProbeView` and `AdaptationView` expose
-  `structuredShotSupport`, and `hub.structuredShotSupportFor(runtime, profile)`
-  mirrors the Rust query. `TurnRequestView` accepts `outputSchema` and optional
+  `ProfileBindingView` and `ProbeView` expose `structuredShotSupport`;
+  `AdaptationView` carries it through `profileBindings`, not as a flat field.
+  `hub.structuredShotSupportFor(runtime, profile)` mirrors the Rust query.
+  `TurnRequestView` accepts `outputSchema` and optional
   `deadlineMs`; `structured_shot` rejects `consent`. Async hub operations offload
   only engine-thread-free `Send` values through `nsh_core::element::background`.
   Frames remain FIFO with per-turn sequence numbers and bounded delivery.
