@@ -1237,8 +1237,16 @@ mod tests {
     use crate::supervise::{AbortObservation, Cleanup, LeaderExit, ReclaimReason, TreeExit};
 
     #[test]
-    fn v1_session_update_deserializes_available_commands_and_session_info() {
+    fn v1_metadata_session_updates_are_routed_and_ignored() {
         use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
+
+        let (active, _rx) = watch::channel(false);
+        let shared = SessionShared {
+            session: Mutex::new(Some(SessionId::new("sess_1"))),
+            turn: Mutex::new(None),
+            next_turn: AtomicU64::new(0),
+            active,
+        };
 
         let commands: SessionNotification = serde_json::from_value(serde_json::json!({
             "sessionId": "sess_1",
@@ -1252,6 +1260,7 @@ mod tests {
             commands.update,
             SessionUpdate::AvailableCommandsUpdate(_)
         ));
+        assert!(map_notification(&commands, &shared).is_none());
 
         let info: SessionNotification = serde_json::from_value(serde_json::json!({
             "sessionId": "sess_1",
@@ -1263,6 +1272,20 @@ mod tests {
         }))
         .expect("session_info_update deserializes");
         assert!(matches!(info.update, SessionUpdate::SessionInfoUpdate(_)));
+        assert!(map_notification(&info, &shared).is_none());
+
+        let message: SessionNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "sess_1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "hello"}
+            }
+        }))
+        .expect("agent_message_chunk deserializes");
+        assert!(matches!(
+            map_notification(&message, &shared),
+            Some(TurnFrame::Text { ref delta }) if delta == "hello"
+        ));
     }
 
     #[test]

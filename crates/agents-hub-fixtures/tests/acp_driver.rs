@@ -2072,35 +2072,6 @@ async fn register_acp_fixture_delivers_client_info_to_the_handshake() {
     );
 }
 
-#[test]
-fn v1_session_update_deserializes_available_commands_and_session_info() {
-    use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
-
-    let commands: SessionNotification = serde_json::from_value(serde_json::json!({
-        "sessionId": "sess_1",
-        "update": {
-            "sessionUpdate": "available_commands_update",
-            "availableCommands": [{"name": "help", "description": "Show help"}]
-        }
-    }))
-    .expect("available_commands_update deserializes");
-    assert!(matches!(
-        commands.update,
-        SessionUpdate::AvailableCommandsUpdate(_)
-    ));
-
-    let info: SessionNotification = serde_json::from_value(serde_json::json!({
-        "sessionId": "sess_1",
-        "update": {
-            "sessionUpdate": "session_info_update",
-            "title": "omp session",
-            "updatedAt": "2026-12-20T00:00:00Z"
-        }
-    }))
-    .expect("session_info_update deserializes");
-    assert!(matches!(info.update, SessionUpdate::SessionInfoUpdate(_)));
-}
-
 #[tokio::test]
 async fn register_acp_agent_refusal_matrix_and_idempotency() {
     let _guard = fixture_lock();
