@@ -6,14 +6,14 @@ use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::Transport;
+use crate::{CatalogSource, SessionProfile, Transport};
 
 /// A versioned collection of declarative harness entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
-    /// Schema version; currently only version 1 is accepted.
-    #[serde(default = "version_one")]
+    /// Schema version; currently only version 2 is accepted.
+    #[serde(default = "version_two")]
     pub version: u32,
     /// Entries in discovery order.
     #[serde(default)]
@@ -35,11 +35,36 @@ pub struct Entry {
     /// Alternative names accepted by discovery.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
-    /// Headless transport recipe.
-    pub transport: Transport,
+    /// Execution-profile bindings in manifest order.
+    pub bindings: Vec<ProfileBinding>,
+    /// Optional host-level read-only catalog binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<CatalogBinding>,
     /// Shells used for batch discovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<Probe>,
+}
+
+/// One ordered profile binding and its transport recipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct ProfileBinding {
+    /// Binding identifier, unique within one host entry.
+    pub id: String,
+    /// Execution profiles owned by this binding.
+    pub profiles: Vec<SessionProfile>,
+    /// Headless transport recipe used for these profiles.
+    pub transport: Transport,
+}
+
+/// A host-level read-only catalog recipe bound to one host binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct CatalogBinding {
+    /// Binding identifier whose transport launches the catalog recipe.
+    pub binding: String,
+    /// Closed catalog recipe vocabulary.
+    pub source: CatalogSource,
 }
 
 /// Shell selection for discovery; empty means all supported shells.
@@ -81,6 +106,21 @@ pub enum ManifestError {
     /// Two entries have the same id.
     #[error("duplicate entry id `{0}`")]
     DuplicateId(String),
+    /// An entry declares no profile bindings.
+    #[error("entry `{0}` has no bindings")]
+    EmptyBindings(String),
+    /// Two bindings of one host share the same id.
+    #[error("duplicate binding id `{0}`")]
+    DuplicateBindingId(String),
+    /// One binding declares no profiles.
+    #[error("binding `{0}` has no profiles")]
+    EmptyBindingProfiles(String),
+    /// One profile is bound more than once on a host.
+    #[error("profile `{0}` is bound more than once")]
+    DuplicateProfile(String),
+    /// A catalog binding names a binding not declared by the same host.
+    #[error("catalog binding `{0}` is not declared by the entry")]
+    UnknownCatalogBinding(String),
     /// An override names a different entry id.
     #[error("override entry id `{actual}` does not match `{expected}`")]
     IdMismatch { expected: String, actual: String },
@@ -89,25 +129,64 @@ pub enum ManifestError {
     Parse(#[from] serde_json::Error),
 }
 
-fn version_one() -> u32 {
-    1
+fn version_two() -> u32 {
+    2
 }
 
 fn normalize_name(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
+pub(crate) fn validate_routes(
+    entry_id: &str,
+    bindings: &[ProfileBinding],
+    catalog: Option<&CatalogBinding>,
+) -> Result<(), ManifestError> {
+    if bindings.is_empty() {
+        return Err(ManifestError::EmptyBindings(entry_id.to_owned()));
+    }
+    let mut binding_ids = BTreeMap::new();
+    let mut profiles: Vec<SessionProfile> = Vec::new();
+    for binding in bindings {
+        if binding.id.trim().is_empty() {
+            return Err(ManifestError::Parse(serde_json::Error::custom(format!(
+                "entry `{entry_id}` has a binding with an empty id"
+            ))));
+        }
+        if binding_ids.insert(binding.id.as_str(), ()).is_some() {
+            return Err(ManifestError::DuplicateBindingId(binding.id.clone()));
+        }
+        if binding.profiles.is_empty() {
+            return Err(ManifestError::EmptyBindingProfiles(binding.id.clone()));
+        }
+        for profile in &binding.profiles {
+            if profiles.contains(profile) {
+                return Err(ManifestError::DuplicateProfile(profile.to_string()));
+            }
+            profiles.push(*profile);
+        }
+    }
+    if let Some(catalog) = catalog
+        && !binding_ids.contains_key(catalog.binding.as_str())
+    {
+        return Err(ManifestError::UnknownCatalogBinding(
+            catalog.binding.clone(),
+        ));
+    }
+    Ok(())
+}
+
 impl Manifest {
-    /// Parses JSON and rejects duplicate ids and ambiguous command/alias names.
+    /// Parses JSON and rejects duplicate ids, ambiguous names and invalid routes.
     ///
     /// # Errors
-    /// Returns [`ManifestError::Parse`] for malformed JSON or a version other than 1,
-    /// and a validation error for duplicate ids or ambiguous names.
+    /// Returns [`ManifestError::Parse`] for malformed JSON or a version other than 2,
+    /// and a validation error for duplicate ids, ambiguous names or invalid bindings.
     pub fn parse(json: &str) -> Result<Manifest, ManifestError> {
         let manifest: Self = serde_json::from_str(json)?;
-        if manifest.version != 1 {
+        if manifest.version != 2 {
             return Err(serde_json::Error::custom(format!(
-                "unsupported manifest version {}; expected 1",
+                "unsupported manifest version {}; expected 2",
                 manifest.version
             ))
             .into());
@@ -136,6 +215,7 @@ impl Manifest {
                     return Err(ManifestError::AmbiguousAlias(name));
                 }
             }
+            validate_routes(&entry.id, &entry.bindings, entry.catalog.as_ref())?;
         }
         Ok(())
     }
@@ -179,8 +259,8 @@ impl Manifest {
 impl Entry {
     /// Layers set fields from `override_` over this entry.
     ///
-    /// `None` options and empty vectors inherit the existing value; the override transport replaces
-    /// the existing one. The ids must match.
+    /// `None` options and empty vectors inherit the existing value; the override bindings replace
+    /// the existing bindings when non-empty. The ids must match.
     ///
     /// # Errors
     /// Returns [`ManifestError::IdMismatch`] when the override names another entry.
@@ -205,7 +285,12 @@ impl Entry {
             } else {
                 override_.aliases.clone()
             },
-            transport: override_.transport.clone(),
+            bindings: if override_.bindings.is_empty() {
+                self.bindings.clone()
+            } else {
+                override_.bindings.clone()
+            },
+            catalog: override_.catalog.clone().or_else(|| self.catalog.clone()),
             probe: override_.probe.clone().or_else(|| self.probe.clone()),
         })
     }
@@ -215,7 +300,8 @@ impl Entry {
 /// New ids are appended in user then application order.
 ///
 /// # Errors
-/// Returns a validation error when the merged manifest has duplicate ids or ambiguous names.
+/// Returns a validation error when the merged manifest has duplicate ids, ambiguous names
+/// or invalid bindings.
 pub fn resolve(builtin: &Manifest, overrides: &Overrides) -> Result<Manifest, ManifestError> {
     let mut resolved = builtin.clone();
     for layer in [&overrides.user, &overrides.app].into_iter().flatten() {
@@ -233,4 +319,254 @@ pub fn resolve(builtin: &Manifest, overrides: &Overrides) -> Result<Manifest, Ma
     }
     resolved.validate()?;
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CatalogSource, SessionProfile, Transport};
+
+    fn acp_binding(id: &str, profiles: &[SessionProfile]) -> ProfileBinding {
+        ProfileBinding {
+            id: id.to_owned(),
+            profiles: profiles.to_vec(),
+            transport: Transport::Acp {
+                args: vec!["acp".to_owned()],
+            },
+        }
+    }
+
+    fn entry_json(bindings: &str) -> String {
+        format!(
+            r#"{{"version":2,"entries":[{{"id":"host","command":"host","bindings":{bindings}}}]}}"#
+        )
+    }
+
+    #[test]
+    fn manifest_v2_round_trips_and_validates_routes() {
+        let json = r#"{
+            "version": 2,
+            "entries": [{
+                "id": "omp",
+                "command": "omp",
+                "bindings": [
+                    {"id": "acp", "profiles": ["agentic"], "transport": {"acp": {"args": ["--mode", "acp"]}}},
+                    {"id": "pure_reasoning", "profiles": ["pure_reasoning"], "transport": {"rpc": {"protocol": "omp-rpc"}}}
+                ],
+                "catalog": {"binding": "pure_reasoning", "source": "omp_rpc_available_models"}
+            }]
+        }"#;
+        let manifest = Manifest::parse(json).expect("parse v2 manifest");
+        assert_eq!(manifest.version, 2);
+        let entry = &manifest.entries[0];
+        assert_eq!(entry.bindings.len(), 2);
+        assert_eq!(entry.bindings[0].profiles, vec![SessionProfile::Agentic]);
+        assert_eq!(
+            entry.catalog,
+            Some(CatalogBinding {
+                binding: "pure_reasoning".to_owned(),
+                source: CatalogSource::OmpRpcAvailableModels,
+            })
+        );
+        let encoded = serde_json::to_string(&manifest).expect("serialize manifest");
+        assert_eq!(Manifest::parse(&encoded).expect("reparse"), manifest);
+    }
+
+    #[test]
+    fn builtin_harnesses_json_is_v2_with_26_hosts_and_pinned_routes() {
+        let manifest = crate::discovery::Discovery::builtin_manifest()
+            .expect("built-in manifest parses as v2");
+        assert_eq!(manifest.version, 2);
+        assert_eq!(manifest.entries.len(), 26);
+        let entry = |id: &str| {
+            manifest
+                .entries
+                .iter()
+                .find(|entry| entry.id == id)
+                .unwrap_or_else(|| panic!("missing host {id}"))
+        };
+        let omp = entry("omp");
+        assert_eq!(omp.bindings.len(), 2);
+        assert_eq!(omp.bindings[0].id, "acp");
+        assert_eq!(omp.bindings[0].profiles, vec![SessionProfile::Agentic]);
+        assert_eq!(
+            omp.bindings[0].transport,
+            Transport::Acp {
+                args: vec!["--mode".to_owned(), "acp".to_owned()],
+            }
+        );
+        assert_eq!(omp.bindings[1].id, "pure_reasoning");
+        assert_eq!(
+            omp.bindings[1].profiles,
+            vec![SessionProfile::PureReasoning]
+        );
+        assert_eq!(
+            omp.bindings[1].transport,
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            }
+        );
+        assert_eq!(
+            omp.catalog,
+            Some(CatalogBinding {
+                binding: "pure_reasoning".to_owned(),
+                source: CatalogSource::OmpRpcAvailableModels,
+            })
+        );
+        let codex = entry("codex");
+        assert_eq!(
+            codex.bindings[0].profiles,
+            vec![SessionProfile::Agentic, SessionProfile::OneShot]
+        );
+        assert_eq!(
+            codex.catalog,
+            Some(CatalogBinding {
+                binding: "agentic".to_owned(),
+                source: CatalogSource::CodexModelList,
+            })
+        );
+        assert_eq!(
+            entry("dsh").catalog.as_ref().map(|catalog| catalog.source),
+            Some(CatalogSource::DshDriverProfile)
+        );
+        assert_eq!(
+            entry("kimi").catalog.as_ref().map(|catalog| catalog.source),
+            Some(CatalogSource::KimiProviderList)
+        );
+        assert_eq!(
+            entry("opencode")
+                .catalog
+                .as_ref()
+                .map(|catalog| catalog.source),
+            Some(CatalogSource::OpencodeModels)
+        );
+        assert_eq!(
+            entry("pi").bindings[0].transport,
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: vec![
+                    "--mode".to_owned(),
+                    "rpc".to_owned(),
+                    "--no-session".to_owned(),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_version_one() {
+        let error = Manifest::parse(r#"{"version":1,"entries":[]}"#).expect_err("v1 refused");
+        assert!(matches!(error, ManifestError::Parse(_)));
+    }
+
+    #[test]
+    fn manifest_rejects_invalid_binding_routes() {
+        for bindings in [
+            "[]",
+            r#"[{"id":"agentic","profiles":[],"transport":{"acp":{"args":[]}}}]"#,
+            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["one_shot"],"transport":{"acp":{"args":[]}}}]"#,
+            r#"[{"id":"a","profiles":["agentic","agentic"],"transport":{"acp":{"args":[]}}}]"#,
+            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"b","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
+            r#"[{"id":" ","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
+        ] {
+            assert!(
+                Manifest::parse(&entry_json(bindings)).is_err(),
+                "bindings {bindings} must fail"
+            );
+        }
+        Manifest::parse(&entry_json(
+            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
+        ))
+        .expect("valid bindings");
+        let empty = Manifest::parse(&entry_json("[]")).expect_err("empty bindings");
+        assert!(matches!(empty, ManifestError::EmptyBindings(id) if id == "host"));
+        let duplicate = Manifest::parse(&entry_json(
+            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["one_shot"],"transport":{"acp":{"args":[]}}}]"#,
+        ))
+        .expect_err("duplicate binding id");
+        assert!(matches!(duplicate, ManifestError::DuplicateBindingId(id) if id == "a"));
+        let empty_profiles = Manifest::parse(&entry_json(
+            r#"[{"id":"a","profiles":[],"transport":{"acp":{"args":[]}}}]"#,
+        ))
+        .expect_err("empty profiles");
+        assert!(matches!(empty_profiles, ManifestError::EmptyBindingProfiles(id) if id == "a"));
+        let duplicate_profile = Manifest::parse(&entry_json(
+            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"b","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
+        ))
+        .expect_err("duplicate profile ownership");
+        assert!(
+            matches!(duplicate_profile, ManifestError::DuplicateProfile(profile) if profile == "agentic")
+        );
+        let unknown_catalog = Manifest::parse(
+            r#"{"version":2,"entries":[{"id":"host","bindings":[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}}],"catalog":{"binding":"missing","source":"codex_model_list"}}]}"#,
+        )
+        .expect_err("unknown catalog binding");
+        assert!(
+            matches!(unknown_catalog, ManifestError::UnknownCatalogBinding(id) if id == "missing")
+        );
+    }
+
+    #[test]
+    fn entry_over_layers_v2_fields() {
+        let base = Entry {
+            id: "host".to_owned(),
+            display_name: Some("Host".to_owned()),
+            command: Some("host".to_owned()),
+            aliases: vec!["host-alias".to_owned()],
+            bindings: vec![acp_binding("agentic", &[SessionProfile::Agentic])],
+            catalog: Some(CatalogBinding {
+                binding: "agentic".to_owned(),
+                source: CatalogSource::KimiProviderList,
+            }),
+            probe: Some(Probe {
+                shells: vec![ProbeShell::Posix],
+            }),
+        };
+        let override_ = Entry {
+            id: "host".to_owned(),
+            display_name: None,
+            command: None,
+            aliases: Vec::new(),
+            bindings: Vec::new(),
+            catalog: None,
+            probe: None,
+        };
+        assert_eq!(base.over(&override_).expect("inherit"), base);
+
+        let replacement_binding = acp_binding("other", &[SessionProfile::OneShot]);
+        let layered = base
+            .over(&Entry {
+                id: "host".to_owned(),
+                display_name: Some("Override".to_owned()),
+                command: Some("host-override".to_owned()),
+                aliases: vec!["alias".to_owned()],
+                bindings: vec![replacement_binding.clone()],
+                catalog: Some(CatalogBinding {
+                    binding: "other".to_owned(),
+                    source: CatalogSource::Fixture,
+                }),
+                probe: Some(Probe {
+                    shells: vec![ProbeShell::Sh],
+                }),
+            })
+            .expect("layer");
+        assert_eq!(layered.display_name.as_deref(), Some("Override"));
+        assert_eq!(layered.command.as_deref(), Some("host-override"));
+        assert_eq!(layered.aliases, vec!["alias"]);
+        assert_eq!(layered.bindings, vec![replacement_binding]);
+        assert_eq!(
+            layered.catalog.as_ref().map(|catalog| catalog.source),
+            Some(CatalogSource::Fixture)
+        );
+        assert_eq!(layered.probe.expect("probe").shells, vec![ProbeShell::Sh]);
+
+        let error = base
+            .over(&Entry {
+                id: "other".to_owned(),
+                ..override_
+            })
+            .expect_err("mismatched ids");
+        assert!(matches!(error, ManifestError::IdMismatch { .. }));
+    }
 }

@@ -593,10 +593,14 @@ async fn spawn_acp(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     cwd: &Path,
+    profile: SessionProfile,
 ) -> Result<(ProcessTree, TreeStdio, RuntimeHandle, Option<ClientInfo>), Refused> {
     registry.revalidate(runtime)?;
     let verified = registry.resolve(runtime)?;
-    let Transport::Acp { args } = &verified.transport else {
+    let binding = verified
+        .binding_for_profile(profile)
+        .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no binding for profile"))?;
+    let Transport::Acp { args } = &binding.transport else {
         return Err(refused(
             Refusal::Unsupported,
             "runtime transport is not ACP",
@@ -678,8 +682,14 @@ impl AcpDriver {
     ) -> Result<AcpSession, Refused> {
         crate::contracts::validate_session_options(self, &options)?;
         let deadlines = Deadlines::new();
-        let (mut tree, stdio, runtime_handle, client_info) =
-            spawn_acp(&self.supervisor, runtime, registry, &options.cwd).await?;
+        let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
+            &self.supervisor,
+            runtime,
+            registry,
+            &options.cwd,
+            options.profile,
+        )
+        .await?;
 
         let active = watch::channel(false).0;
         let shared = Arc::new(SessionShared {
@@ -888,15 +898,23 @@ impl Driver for AcpDriver {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
 
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        matches!(
+            source,
+            CatalogSource::KimiProviderList | CatalogSource::OpencodeModels
+        )
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let mut deadlines = Deadlines::new();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         let (mut tree, stdio, runtime_handle, client_info) =
-            spawn_acp(&self.supervisor, runtime, registry, &cwd).await?;
+            spawn_acp(&self.supervisor, runtime, registry, &cwd, profile).await?;
 
         let mode = PermissionMode::DenyAll;
         let trace = HandshakeTrace::new(deadlines.started);
@@ -994,10 +1012,12 @@ impl Driver for AcpDriver {
         Ok(ProbeReport {
             runtime: runtime_handle,
             driver: DriverId::Acp,
+            profile,
             negotiated: support.to_capabilities(),
             support,
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
+            one_shot_support: self.one_shot_support(),
             handshake,
         })
     }
@@ -1009,14 +1029,17 @@ impl Driver for AcpDriver {
     ) -> Result<ModelCatalog, Refused> {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
-        if !matches!(&verified.transport, Transport::Acp { .. }) {
+        let Some(catalog) = verified.catalog_binding() else {
+            return Err(Refusal::Unsupported.into());
+        };
+        if !matches!(&catalog.transport, Transport::Acp { .. }) {
             return Err(refused(
                 Refusal::Unsupported,
                 "runtime transport is not ACP",
             ));
         }
-        match verified.entry_id.as_str() {
-            "kimi" => {
+        match catalog.source {
+            CatalogSource::KimiProviderList => {
                 let providers = crate::catalog::cli::list_kimi(&verified).await?;
                 Ok(ModelCatalog::readonly(
                     CatalogSource::KimiProviderList,
@@ -1024,7 +1047,7 @@ impl Driver for AcpDriver {
                     readonly_reason::RUNTIME_MANAGED_DESTINATION,
                 ))
             }
-            "opencode" => {
+            CatalogSource::OpencodeModels => {
                 let providers = crate::catalog::cli::list_opencode(&verified).await?;
                 Ok(ModelCatalog::readonly(
                     CatalogSource::OpencodeModels,
@@ -1212,6 +1235,35 @@ impl Session for AcpSession {
 mod tests {
     use super::*;
     use crate::supervise::{AbortObservation, Cleanup, LeaderExit, ReclaimReason, TreeExit};
+
+    #[test]
+    fn v1_session_update_deserializes_available_commands_and_session_info() {
+        use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
+
+        let commands: SessionNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "sess_1",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{"name": "help", "description": "Show help"}]
+            }
+        }))
+        .expect("available_commands_update deserializes");
+        assert!(matches!(
+            commands.update,
+            SessionUpdate::AvailableCommandsUpdate(_)
+        ));
+
+        let info: SessionNotification = serde_json::from_value(serde_json::json!({
+            "sessionId": "sess_1",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "title": "omp session",
+                "updatedAt": "2026-12-20T00:00:00Z"
+            }
+        }))
+        .expect("session_info_update deserializes");
+        assert!(matches!(info.update, SessionUpdate::SessionInfoUpdate(_)));
+    }
 
     #[test]
     fn initialize_request_applies_optional_client_info() {

@@ -115,18 +115,13 @@ impl Discovery {
                 Discovered::Verified(handle.clone())
             } else {
                 let paths = &reported[&command];
-                let transport = entry.transport.clone();
-                let args = transport_arguments(&transport)
-                    .into_iter()
-                    .flat_map(|(_, values)| values.iter().cloned())
-                    .collect::<Vec<_>>();
                 let verified = paths.iter().find_map(|path| {
                     let (canonical, _) = probe::trusted_file(path, env.uid).ok()?;
                     VerifiedRuntime::verify(
                         entry_id.clone(),
-                        transport.clone(),
+                        entry.bindings.clone(),
+                        entry.catalog.clone(),
                         &canonical,
-                        args.clone(),
                     )
                     .ok()
                 });
@@ -151,14 +146,6 @@ impl Discovery {
             answers,
             candidates,
         }
-    }
-}
-
-fn transport_arguments(transport: &crate::Transport) -> Vec<(&'static str, &[String])> {
-    match transport {
-        crate::Transport::Acp { args } => vec![("acp", args)],
-        crate::Transport::NativeSdk { args, .. } => vec![("native_sdk", args)],
-        crate::Transport::Rpc { args, .. } => vec![("rpc", args)],
     }
 }
 
@@ -243,7 +230,7 @@ mod tests {
             "{failure:?}"
         );
         let manifest = Manifest::parse(
-            r#"{"version":1,"entries":[{"id":"ke-missing","command":"ke-missing","transport":{"acp":{"args":[]}}}]}"#,
+            r#"{"version":2,"entries":[{"id":"ke-missing","command":"ke-missing","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
         )
         .expect("manifest");
         let report = staging_failure_report(&manifest, failure);

@@ -326,11 +326,15 @@ impl Driver for ClaudeDriver {
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
-        validate_transport(&verified.transport)?;
+        let binding = verified
+            .binding_for_profile(profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
         let mut connected =
             spawn_connected(&verified, &std::env::temp_dir(), None, None, None).await?;
         let evidence = tokio::time::timeout(
@@ -354,10 +358,12 @@ impl Driver for ClaudeDriver {
         Ok(ProbeReport {
             runtime: runtime.clone(),
             driver: self.id(),
+            profile,
             negotiated,
             support,
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
+            one_shot_support: self.one_shot_support(),
             handshake: started.elapsed(),
         })
     }
@@ -371,7 +377,10 @@ impl Driver for ClaudeDriver {
         crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
-        validate_transport(&verified.transport)?;
+        let binding = verified
+            .binding_for_profile(options.profile)
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        validate_transport(&binding.transport)?;
         let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
             Some(config) => Some(write_private_mcp_config(&config)?),
             None => None,
@@ -853,12 +862,16 @@ mod tests {
             .expect("executable mode");
         let verified = VerifiedRuntime::verify(
             "claude".to_owned(),
-            Transport::NativeSdk {
-                sdk: Sdk::Claude,
-                args: Vec::new(),
-            },
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::NativeSdk {
+                    sdk: Sdk::Claude,
+                    args: Vec::new(),
+                },
+            }],
+            None,
             &executable,
-            Vec::new(),
         )
         .expect("verified fixture");
         fs::remove_file(&executable).expect("remove executable");
