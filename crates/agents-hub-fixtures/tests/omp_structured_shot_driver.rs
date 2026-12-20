@@ -1,0 +1,736 @@
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use agents_hub::discovery::Discovery;
+use agents_hub::manifest::CatalogBinding;
+use agents_hub::supervise::{Cleanup, ReclaimProof, TreeExit};
+use agents_hub::{
+    AgentsHub, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
+    FrameSink, OmpStructuredShotDriver, PureReasoning, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, Session, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
+    StructuredShotTask,
+    Transport, TurnFrame, TurnRequest, VerifiedRuntime, same_transport,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const HEADLESS_ARGS: &[&str] = &[
+    "-p",
+    "--mode",
+    "json",
+    "--output-schema-mode",
+    "strict",
+    "--no-session",
+    "--no-tools",
+    "--no-extensions",
+    "--no-skills",
+    "--no-rules",
+    "--no-context-files",
+    "--no-lsp",
+    "--no-title",
+];
+const WAIT_BUDGET: Duration = Duration::from_secs(10);
+const TURN_DEADLINE: Duration = Duration::from_secs(2);
+const PROMPT: &str = "stdin-prompt-canary: keep this out of argv and frames";
+const RAW_ENV_CANARY: &str = "raw-env-canary";
+const RAW_STDERR_CANARY: &str = "raw-stderr-canary";
+const RAW_TEXT_CANARY: &str = "raw-host-text-canary";
+
+struct Fixture {
+    _root: TempDir,
+    hub: AgentsHub,
+    runtime: RuntimeHandle,
+    counter: Mutex<usize>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().expect("fixture root");
+        let bin = root.path().join("bin");
+        fs::create_dir_all(&bin).expect("fixture bin");
+        let executable = bin.join("omp");
+        fs::copy(env!("CARGO_BIN_EXE_omp-structured-shot-fixture"), &executable)
+            .expect("copy fixture executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("fixture executable mode");
+
+        let manifest = Discovery::builtin_manifest().expect("built-in manifest");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "omp")
+            .expect("omp manifest entry")
+            .clone();
+        let verified = VerifiedRuntime::verify(
+            entry.id.clone(),
+            entry.bindings.clone(),
+            entry.catalog.clone(),
+            &executable,
+        )
+        .expect("verify fixture runtime");
+        let hub = AgentsHub::new().with_cwd(root.path());
+        let runtime = hub.registry().issue(verified);
+        Self {
+            _root: root,
+            hub,
+            runtime,
+            counter: Mutex::new(0),
+        }
+    }
+
+    fn caller(&self, scenario: &str) -> PathBuf {
+        let index = {
+            let mut counter = self.counter.lock().expect("fixture counter");
+            *counter += 1;
+            *counter
+        };
+        let dir = self
+            ._root
+            .path()
+            .join(format!("caller-{index}-{scenario}"));
+        fs::create_dir_all(&dir).expect("fixture caller");
+        fs::write(dir.join("fixture-scenario"), scenario).expect("fixture scenario");
+        fs::canonicalize(dir).expect("canonical fixture caller")
+    }
+
+    async fn open(&self, caller: &Path, timeout: Option<Duration>) -> Box<dyn Session> {
+        let mut options = SessionOptions::new(caller.to_path_buf())
+            .with_profile(SessionProfile::StructuredShot);
+        options.timeout = timeout;
+        self.hub
+            .open_session(&self.runtime, options)
+            .await
+            .expect("open StructuredShot session")
+    }
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<TurnFrame>>);
+
+impl Recorder {
+    fn frames(&self) -> Vec<TurnFrame> {
+        self.0.lock().expect("recorder lock").clone()
+    }
+}
+
+impl FrameSink for Recorder {
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        self.0.lock().expect("recorder lock").push(frame);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SchemaObservation {
+    cwd: PathBuf,
+    schema_path: PathBuf,
+    schema: Value,
+    file_mode: u32,
+    directory_mode: u32,
+    home: PathBuf,
+    home_mode: u32,
+    home_in_guard: bool,
+}
+
+fn output_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"],
+    })
+}
+
+fn yielded() -> Value {
+    json!({
+        "answer": 42,
+        "nested": {"ok": true},
+        "items": ["alpha", 3, true],
+    })
+}
+
+fn request(prompt: &str, schema: Value, deadline: Option<Duration>) -> TurnRequest {
+    TurnRequest::StructuredShot(StructuredShotTask {
+        prompt: prompt.to_owned(),
+        output_schema: schema,
+        deadline,
+    })
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> T {
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("parse {}: {error}", path.display()))
+}
+
+fn read_args(caller: &Path) -> Vec<String> {
+    read_json(&caller.join("fixture-args.json"))
+}
+
+fn read_env(caller: &Path) -> BTreeMap<String, String> {
+    read_json(&caller.join("fixture-env.json"))
+}
+
+fn read_observation(caller: &Path) -> SchemaObservation {
+    read_json(&caller.join("fixture-schema-observation.json"))
+}
+
+fn read_pids(caller: &Path) -> Vec<u32> {
+    fs::read_to_string(caller.join("fixture-pids"))
+        .expect("fixture pids")
+        .split_whitespace()
+        .map(|value| value.parse().expect("fixture pid"))
+        .collect()
+}
+
+fn read_exit_code(caller: &Path) -> i32 {
+    fs::read_to_string(caller.join("fixture-exit-code"))
+        .expect("fixture exit code")
+        .trim()
+        .parse()
+        .expect("numeric fixture exit code")
+}
+
+fn read_transcript(caller: &Path) -> Vec<Value> {
+    fs::read_to_string(caller.join("fixture-stdout.ndjson"))
+        .expect("fixture transcript")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("fixture NDJSON frame"))
+        .collect()
+}
+
+fn assert_schema_observation(
+    caller: &Path,
+    prompt: &str,
+    expected_schema: &Value,
+) -> SchemaObservation {
+    let observation = read_observation(caller);
+    assert_eq!(observation.cwd, caller, "fixture cwd");
+    assert_eq!(&observation.schema, expected_schema, "schema file content");
+    assert!(observation.schema_path.is_absolute(), "schema path");
+    assert_eq!(observation.file_mode, 0o600, "schema file mode");
+    assert_eq!(observation.directory_mode, 0o700, "guard directory mode");
+    assert_eq!(observation.home_mode, 0o700, "isolated HOME mode");
+    assert!(observation.home_in_guard, "HOME must stay inside the guard");
+    assert_ne!(observation.home, caller.to_path_buf(), "isolated HOME");
+    if let Some(real_home) = std::env::var_os("HOME") {
+        assert_ne!(
+            observation.home,
+            PathBuf::from(real_home),
+            "fixture must not inherit the user HOME"
+        );
+    }
+
+    let args = read_args(caller);
+    assert!(
+        args.len() >= HEADLESS_ARGS.len() + 3,
+        "fixture argv is incomplete: {args:?}"
+    );
+    let expected_prefix = HEADLESS_ARGS
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        &args[1..=HEADLESS_ARGS.len()],
+        expected_prefix.as_slice(),
+        "locked headless argv"
+    );
+    let schema_flag = args.len() - 2;
+    assert_eq!(args[schema_flag], "--output-schema", "schema flag suffix");
+    assert_eq!(
+        PathBuf::from(&args[schema_flag + 1]),
+        observation.schema_path,
+        "schema path suffix"
+    );
+    assert!(
+        !args.iter().any(|arg| arg.contains(prompt)),
+        "prompt leaked into argv"
+    );
+    assert!(
+        !args.iter().any(|arg| arg == &expected_schema.to_string()),
+        "schema was passed inline instead of by private file"
+    );
+
+    let stdin = fs::read(caller.join("fixture-stdin.bin")).expect("fixture stdin");
+    assert_eq!(stdin, prompt.as_bytes(), "stdin prompt");
+    assert!(caller.join("fixture-stdin-eof").exists(), "stdin EOF");
+    let env = read_env(caller);
+    assert_eq!(
+        Path::new(env.get("HOME").expect("fixture HOME")),
+        observation.home,
+        "fixture HOME"
+    );
+    observation
+}
+
+fn assert_private_cleanup(observation: &SchemaObservation) {
+    assert!(
+        !observation.schema_path.exists(),
+        "schema file survived: {}",
+        observation.schema_path.display()
+    );
+    let guard = observation.schema_path.parent().expect("schema guard");
+    assert!(
+        !guard.exists(),
+        "schema guard survived: {}",
+        guard.display()
+    );
+    assert!(
+        !observation.home.exists(),
+        "isolated HOME survived: {}",
+        observation.home.display()
+    );
+}
+
+fn assert_no_host_leaks(text: &str, caller: &Path, observation: &SchemaObservation, pids: &[u32]) {
+    let forbidden = [
+        caller.as_os_str().to_string_lossy().into_owned(),
+        observation.schema_path.to_string_lossy().into_owned(),
+        observation.home.to_string_lossy().into_owned(),
+        RAW_ENV_CANARY.to_owned(),
+        RAW_STDERR_CANARY.to_owned(),
+        RAW_TEXT_CANARY.to_owned(),
+        "fixture-session".to_owned(),
+        "stdin-prompt-canary".to_owned(),
+    ];
+    for value in forbidden {
+        assert!(!text.contains(&value), "host detail leaked: {value:?}");
+    }
+    for pid in pids {
+        assert!(
+            !text.contains(&pid.to_string()),
+            "fixture pid leaked: {pid}"
+        );
+    }
+}
+
+fn group_members(pgid: u32) -> Vec<u32> {
+    let output = Command::new("/bin/ps")
+        .args(["-axo", "pgid=,stat=,pid="])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let group: u32 = fields.next()?.parse().ok()?;
+            let stat = fields.next()?;
+            let pid: u32 = fields.next()?.parse().ok()?;
+            (group == pgid && !stat.starts_with('Z')).then_some(pid)
+        })
+        .collect()
+}
+
+async fn wait_for_file(path: &Path) {
+    tokio::time::timeout(WAIT_BUDGET, async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        panic!("fixture never wrote {}: {error}", path.display());
+    });
+}
+
+async fn wait_for_group_member(pgid: u32, member: u32) {
+    tokio::time::timeout(WAIT_BUDGET, async {
+        while !group_members(pgid).contains(&member) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        panic!("fixture descendant {member} never joined group {pgid}: {error}");
+    });
+}
+
+fn assert_clean_proof(proof: &ReclaimProof) {
+    assert!(
+        matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
+        "tree was not reclaimed: {proof:?}"
+    );
+    assert!(
+        matches!(proof.cleanup, Cleanup::Done { .. }),
+        "cleanup failed: {proof:?}"
+    );
+    if let Some(pgid) = proof.pgid {
+        assert!(
+            group_members(pgid).is_empty(),
+            "process group {pgid} still has members: {:?}",
+            group_members(pgid)
+        );
+    }
+}
+
+#[tokio::test]
+async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() {
+    let manifest = Discovery::builtin_manifest().expect("built-in manifest");
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp manifest entry");
+    assert_eq!(
+        entry
+            .bindings
+            .iter()
+            .map(|binding| binding.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["acp", "pure_reasoning", "structured_shot"],
+        "omp binding order"
+    );
+    assert_eq!(
+        entry.bindings[0].transport,
+        Transport::Acp {
+            args: vec!["--mode".to_owned(), "acp".to_owned()],
+        }
+    );
+    assert_eq!(
+        entry.bindings[1].transport,
+        Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        }
+    );
+    assert_eq!(
+        entry.catalog,
+        Some(CatalogBinding {
+            binding: "pure_reasoning".to_owned(),
+            source: CatalogSource::OmpRpcAvailableModels,
+        })
+    );
+
+    let headless = Transport::Headless {
+        protocol: "omp-headless".to_owned(),
+        args: HEADLESS_ARGS
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect(),
+    };
+    assert_eq!(entry.bindings[2].transport, headless);
+    let expected_args = HEADLESS_ARGS
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(headless.args(), expected_args.as_slice());
+    assert!(same_transport(
+        &headless,
+        &Transport::Headless {
+            protocol: "omp-headless".to_owned(),
+            args: vec!["different".to_owned()],
+        }
+    ));
+    assert!(!same_transport(
+        &headless,
+        &Transport::Rpc {
+            protocol: "omp-headless".to_owned(),
+            args: Vec::new(),
+        }
+    ));
+
+    let driver = OmpStructuredShotDriver::new();
+    assert_eq!(driver.id(), DriverId::OmpStructuredShot);
+    assert_eq!(driver.transport(), headless);
+    assert_eq!(
+        driver.declared(),
+        Capabilities {
+            streaming: true,
+            cancel: true,
+            ..Capabilities::default()
+        }
+    );
+    assert_eq!(
+        driver.supported_profiles(),
+        vec![SessionProfile::StructuredShot]
+    );
+    assert_eq!(
+        driver.structured_shot_support(),
+        StructuredShotSupport::all(CapabilitySupport::Supported)
+    );
+    assert_eq!(
+        driver.pure_reasoning_support(),
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
+    assert!(!driver.supports_catalog(CatalogSource::OmpRpcAvailableModels));
+    assert!(!driver.supports_model_selection());
+
+    let fixture = Fixture::new();
+    assert_eq!(
+        fixture.hub.driver(&headless).expect("headless driver").id(),
+        DriverId::OmpStructuredShot
+    );
+    assert_eq!(
+        fixture
+            .hub
+            .driver(&Transport::Acp {
+                args: vec!["--mode".to_owned(), "acp".to_owned()],
+            })
+            .expect("ACP driver")
+            .id(),
+        DriverId::Acp
+    );
+    assert_eq!(
+        fixture
+            .hub
+            .driver(&Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            })
+            .expect("RPC driver")
+            .id(),
+        DriverId::OmpRpc
+    );
+    assert_eq!(
+        fixture.hub.supported_profiles(&fixture.runtime).expect("profiles"),
+        vec![
+            SessionProfile::Agentic,
+            SessionProfile::PureReasoning,
+            SessionProfile::StructuredShot,
+        ]
+    );
+    assert_eq!(
+        fixture
+            .hub
+            .structured_shot_support_for(&fixture.runtime, SessionProfile::StructuredShot)
+            .expect("StructuredShot support")
+            .output_schema,
+        CapabilitySupport::Supported
+    );
+}
+
+#[tokio::test]
+async fn success_emits_only_the_last_yield_and_cleans_private_files() {
+    let fixture = Fixture::new();
+    let caller = fixture.caller("success");
+    let session = fixture.open(&caller, None).await;
+    let recorder = Recorder::default();
+    let schema = output_schema();
+    let result = session
+        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .await;
+    let proof = session.close().await.expect("close successful session");
+    let outcome = result.expect("successful StructuredShot turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+
+    let frames = recorder.frames();
+    assert_eq!(frames.len(), 1, "only the yielded JSON may be framed");
+    let delta = match &frames[0] {
+        TurnFrame::Text { delta } => delta,
+        other => panic!("expected one Text frame, got {other:?}"),
+    };
+    let emitted: Value = serde_json::from_str(delta).expect("yielded JSON text frame");
+    assert_eq!(emitted, yielded(), "last non-error yield payload");
+
+    let observation = assert_schema_observation(&caller, PROMPT, &schema);
+    let pids = read_pids(&caller);
+    assert_no_host_leaks(delta, &caller, &observation, &pids);
+    let transcript = read_transcript(&caller);
+    assert_eq!(transcript[0]["type"].as_str(), Some("session"));
+    assert_eq!(transcript[0]["cwd"].as_str(), caller.to_str());
+    assert!(
+        transcript
+            .iter()
+            .any(|frame| frame["type"].as_str() == Some("host_raw"))
+    );
+    let yields = transcript
+        .iter()
+        .filter(|frame| frame["toolName"].as_str() == Some("yield"))
+        .count();
+    assert_eq!(yields, 3, "error, decoy, and final yield frames");
+    let last_yield = transcript
+        .iter()
+        .rev()
+        .find(|frame| {
+            frame["toolName"].as_str() == Some("yield") && frame["isError"] == Value::Bool(false)
+        })
+        .expect("final yield frame");
+    assert_eq!(last_yield["result"]["details"], yielded());
+    assert_eq!(transcript.last().and_then(|frame| frame["type"].as_str()), Some("agent_end"));
+
+    assert_clean_proof(&proof);
+    assert_private_cleanup(&observation);
+}
+
+#[tokio::test]
+async fn exit_codes_map_to_refusals_without_host_detail_leaks() {
+    // The stable refusal vocabulary has no schema or cost-cap variants, so
+    // output-schema, request/runtime, and cost-cap exits are protocol refusals.
+    let cases = [
+        ("missing-yield", 4, Refusal::ProtocolError, output_schema()),
+        (
+            "invalid-schema",
+            2,
+            Refusal::InvalidInput,
+            json!({"type": "not_a_real_type"}),
+        ),
+        ("request-error", 1, Refusal::ProtocolError, output_schema()),
+        ("cost-cap", 3, Refusal::ProtocolError, output_schema()),
+    ];
+    for (scenario, exit_code, expected_refusal, schema) in cases {
+        let fixture = Fixture::new();
+        let caller = fixture.caller(scenario);
+        let session = fixture.open(&caller, None).await;
+        let recorder = Recorder::default();
+        let result = session
+            .turn(request(PROMPT, schema.clone(), None), &recorder)
+            .await;
+        let proof = session.close().await.expect("close refused session");
+        let error = result.expect_err("fixture failure must refuse");
+        assert_eq!(error.code, expected_refusal, "scenario {scenario}");
+        assert!(recorder.frames().is_empty(), "scenario {scenario}");
+        assert_eq!(read_exit_code(&caller), exit_code, "scenario {scenario}");
+
+        let observation = assert_schema_observation(&caller, PROMPT, &schema);
+        let pids = read_pids(&caller);
+        assert_no_host_leaks(&format!("{error:?}"), &caller, &observation, &pids);
+        assert_clean_proof(&proof);
+        assert_private_cleanup(&observation);
+    }
+}
+
+#[tokio::test]
+async fn structured_shot_driver_refuses_other_profiles_without_spawning() {
+    let fixture = Fixture::new();
+    let driver = OmpStructuredShotDriver::new();
+    for profile in [SessionProfile::Agentic, SessionProfile::PureReasoning] {
+        let caller = fixture.caller("success");
+        let result = driver
+            .open(
+                &fixture.runtime,
+                fixture.hub.registry(),
+                SessionOptions::new(caller.clone()).with_profile(profile),
+            )
+            .await;
+        match result {
+            Ok(session) => {
+                let _ = session.close().await;
+                panic!("{profile} open unexpectedly succeeded");
+            }
+            Err(error) => assert_eq!(error.code, Refusal::Unsupported, "{profile}"),
+        }
+        assert!(!caller.join("fixture-args.json").exists(), "{profile}");
+        assert!(!caller.join("fixture-pids").exists(), "{profile}");
+    }
+
+    let caller = fixture.caller("success");
+    let session = fixture.open(&caller, None).await;
+    let recorder = Recorder::default();
+    let pure = PureReasoning::new(
+        Destination {
+            provider: "loopback".to_owned(),
+            model_id: "synthetic-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "http://127.0.0.1:43117/v1".to_owned(),
+        },
+        "{}".to_owned(),
+        json!({}),
+    )
+    .expect("fixture PureReasoning request");
+    let requests = [
+        TurnRequest::Agentic {
+            prompt: PROMPT.to_owned(),
+        },
+        TurnRequest::PureReasoning(pure),
+    ];
+    let mut results = Vec::new();
+    for request in requests {
+        results.push(session.turn(request, &recorder).await);
+    }
+    let proof = session.close().await.expect("close unspawned session");
+    for result in results {
+        assert_eq!(
+            result.expect_err("non-StructuredShot turn").code,
+            Refusal::Unsupported
+        );
+    }
+    assert!(recorder.frames().is_empty());
+    assert!(!caller.join("fixture-args.json").exists());
+    assert!(!caller.join("fixture-stdin.bin").exists());
+    assert_eq!(proof.pgid, None);
+    assert_eq!(proof.cleanup, Cleanup::Skipped);
+}
+
+#[tokio::test]
+async fn cancel_reclaims_the_hung_fixture_process_tree() {
+    let fixture = Fixture::new();
+    let caller = fixture.caller("hang");
+    let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, None).await);
+    let recorder = Arc::new(Recorder::default());
+    let turn_session = Arc::clone(&session);
+    let turn_recorder = Arc::clone(&recorder);
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(request(PROMPT, output_schema(), None), turn_recorder.as_ref())
+            .await
+    });
+
+    wait_for_file(&caller.join("fixture-ready")).await;
+    let pids = read_pids(&caller);
+    assert_eq!(pids.len(), 2, "leader and descendant pids: {pids:?}");
+    assert_ne!(pids[0], pids[1], "leader and descendant must differ");
+    wait_for_group_member(pids[0], pids[1]).await;
+
+    let cancel_result = session.cancel().await;
+    let proof = session.close().await.expect("close cancelled session");
+    let outcome = tokio::time::timeout(WAIT_BUDGET, turn)
+        .await
+        .expect("cancelled turn settle budget")
+        .expect("cancelled turn join")
+        .expect("cancelled turn outcome");
+    cancel_result.expect("cancel");
+    assert_eq!(outcome.stop, StopReason::Cancelled);
+    assert!(recorder.frames().is_empty());
+
+    let observation = assert_schema_observation(&caller, PROMPT, &output_schema());
+    assert_no_host_leaks(&format!("{outcome:?}"), &caller, &observation, &pids);
+    assert_clean_proof(&proof);
+    assert!(group_members(proof.pgid.unwrap_or(pids[0])).is_empty());
+    assert_private_cleanup(&observation);
+}
+
+#[tokio::test]
+async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
+    let fixture = Fixture::new();
+    let caller = fixture.caller("hang");
+    let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, None).await);
+    let recorder = Arc::new(Recorder::default());
+    let turn_session = Arc::clone(&session);
+    let turn_recorder = Arc::clone(&recorder);
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                request(PROMPT, output_schema(), Some(TURN_DEADLINE)),
+                turn_recorder.as_ref(),
+            )
+            .await
+    });
+
+    wait_for_file(&caller.join("fixture-ready")).await;
+    let pids = read_pids(&caller);
+    assert_eq!(pids.len(), 2, "leader and descendant pids: {pids:?}");
+    assert_ne!(pids[0], pids[1], "leader and descendant must differ");
+    wait_for_group_member(pids[0], pids[1]).await;
+
+    let result = tokio::time::timeout(WAIT_BUDGET, turn)
+        .await
+        .expect("timed turn settle budget")
+        .expect("timed turn join");
+    let proof = session.close().await.expect("close timed session");
+    let error = result.expect_err("hung fixture must time out");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(recorder.frames().is_empty());
+
+    let observation = assert_schema_observation(&caller, PROMPT, &output_schema());
+    assert_no_host_leaks(&format!("{error:?}"), &caller, &observation, &pids);
+    assert_clean_proof(&proof);
+    assert!(group_members(proof.pgid.unwrap_or(pids[0])).is_empty());
+    assert_private_cleanup(&observation);
+}
