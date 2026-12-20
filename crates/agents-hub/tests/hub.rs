@@ -7,11 +7,12 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
 use agents_hub::{
-    AgentsHub, Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver,
-    DriverId, FrameSink, McpServer, McpTransport, ModelCatalog, ModelSelection, OneShotTask,
-    PermissionMode, ProbeReport, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnOutcome, TurnRequest, same_transport,
+    AgentsHub, Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogBinding,
+    CatalogSource, Driver, DriverId, FrameSink, McpServer, McpTransport, ModelCatalog,
+    ModelSelection, OneShotSupport, OneShotTask, PermissionMode, ProbeReport, ProfileBinding,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnOutcome, TurnRequest,
+    VerifiedRuntime, same_transport,
 };
 
 struct StubDriver {
@@ -40,6 +41,7 @@ impl Driver for StubDriver {
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Err(Refusal::Unsupported.into())
@@ -86,7 +88,19 @@ fn counting_stub(
     )
 }
 
-fn issued_handle(hub: &AgentsHub, transport: Transport) -> RuntimeHandle {
+fn binding(id: &str, profiles: &[SessionProfile], transport: Transport) -> ProfileBinding {
+    ProfileBinding {
+        id: id.to_owned(),
+        profiles: profiles.to_vec(),
+        transport,
+    }
+}
+
+fn issued_runtime(
+    hub: &AgentsHub,
+    bindings: Vec<ProfileBinding>,
+    catalog: Option<CatalogBinding>,
+) -> RuntimeHandle {
     let directory = tempfile::tempdir().expect("fixture directory");
     let executable = directory.path().join("fixture");
     std::fs::write(&executable, b"#!/bin/sh\n").expect("write fixture");
@@ -96,14 +110,17 @@ fn issued_handle(hub: &AgentsHub, transport: Transport) -> RuntimeHandle {
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
             .expect("mark fixture executable");
     }
-    let runtime = agents_hub::VerifiedRuntime::verify(
-        "fixture".to_owned(),
-        transport,
-        &executable,
-        Vec::new(),
-    )
-    .expect("verify fixture");
+    let runtime = VerifiedRuntime::verify("fixture".to_owned(), bindings, catalog, &executable)
+        .expect("verify fixture");
     hub.registry().issue(runtime)
+}
+
+fn issued_handle(hub: &AgentsHub, transport: Transport) -> RuntimeHandle {
+    issued_runtime(
+        hub,
+        vec![binding("agentic", &[SessionProfile::Agentic], transport)],
+        None,
+    )
 }
 
 #[test]
@@ -300,6 +317,7 @@ fn pi_manifest_transport_is_unsupported_without_pi_rpc_feature() {
         .iter()
         .find(|entry| entry.id == "pi")
         .expect("pi manifest entry")
+        .bindings[0]
         .transport
         .clone();
     let hub = AgentsHub::new();
@@ -351,28 +369,21 @@ fn native_drivers_are_absent_without_their_features() {
 }
 
 #[test]
-fn register_runtime_round_trips_handle_and_transport() {
+fn runtime_handle_round_trips_issued_handle() {
     let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
     let transport = Transport::Rpc {
         protocol: "fixture".to_owned(),
         args: vec!["--mode".to_owned(), "rpc".to_owned()],
     };
-    let handle = issued_handle(&hub, transport.clone());
+    let handle = issued_handle(&hub, transport);
     let token = handle.as_str().to_owned();
 
     assert_eq!(hub.runtime_handle(&token).expect("issued handle"), handle);
     assert_eq!(
-        hub.runtime_transport(&token)
-            .expect_err("unregistered transport")
+        hub.runtime_handle("rt_unknown")
+            .expect_err("unknown runtime handle")
             .code,
         Refusal::UnknownRuntime
-    );
-
-    hub.register_runtime(&handle, transport.clone());
-    assert_eq!(hub.runtime_handle(&token).expect("issued handle"), handle);
-    assert_eq!(
-        hub.runtime_transport(&token).expect("registered transport"),
-        transport
     );
 }
 
@@ -383,12 +394,6 @@ fn unknown_runtime_token_is_refused() {
         assert_eq!(
             hub.runtime_handle(token)
                 .expect_err("unknown runtime handle")
-                .code,
-            Refusal::UnknownRuntime
-        );
-        assert_eq!(
-            hub.runtime_transport(token)
-                .expect_err("unknown runtime transport")
                 .code,
             Refusal::UnknownRuntime
         );
@@ -423,33 +428,41 @@ async fn registered_runtime_delegates_to_its_driver() {
     };
     let declared = Capabilities {
         streaming: true,
+        cancel: true,
         ..Capabilities::default()
     };
     let hub = AgentsHub::with_drivers(
         vec![stub(DriverId::OmpRpc, transport.clone(), declared)],
         std::env::temp_dir(),
     );
-    let handle = issued_handle(&hub, transport.clone());
-    hub.register_runtime(&handle, transport);
+    let handle = issued_handle(&hub, transport);
 
     assert_eq!(
-        hub.capabilities(&handle).expect("declared capabilities"),
+        hub.capabilities_for(&handle, SessionProfile::Agentic)
+            .expect("declared capabilities"),
         declared
     );
     assert_eq!(
-        hub.capability_support(&handle).expect("driver support"),
+        hub.capability_support_for(&handle, SessionProfile::Agentic)
+            .expect("driver support"),
         CapabilitySupportSet::from_capabilities(declared)
     );
     assert_eq!(
         hub.supported_profiles(&handle).expect("driver profiles"),
-        Vec::new()
+        vec![SessionProfile::Agentic]
     );
     assert_eq!(
-        hub.pure_reasoning_support(&handle).expect("pure support"),
+        hub.pure_reasoning_support_for(&handle, SessionProfile::Agentic)
+            .expect("pure support"),
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(
-        hub.probe(&handle)
+        hub.one_shot_support_for(&handle, SessionProfile::Agentic)
+            .expect("one shot support"),
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
+    assert_eq!(
+        hub.probe_for(&handle, SessionProfile::Agentic)
             .await
             .expect_err("stub probe refuses")
             .code,
@@ -472,30 +485,25 @@ async fn registered_runtime_delegates_to_its_driver() {
     );
 
     let unregistered = RuntimeHandle::mint();
-    assert_eq!(
-        hub.capabilities(&unregistered)
+    for code in [
+        hub.capabilities_for(&unregistered, SessionProfile::Agentic)
             .expect_err("unregistered handle")
             .code,
-        Refusal::UnknownRuntime
-    );
-    assert_eq!(
-        hub.capability_support(&unregistered)
+        hub.capability_support_for(&unregistered, SessionProfile::Agentic)
             .expect_err("unregistered handle")
             .code,
-        Refusal::UnknownRuntime
-    );
-    assert_eq!(
         hub.supported_profiles(&unregistered)
             .expect_err("unregistered handle")
             .code,
-        Refusal::UnknownRuntime
-    );
-    assert_eq!(
-        hub.pure_reasoning_support(&unregistered)
+        hub.pure_reasoning_support_for(&unregistered, SessionProfile::Agentic)
             .expect_err("unregistered handle")
             .code,
-        Refusal::UnknownRuntime
-    );
+        hub.one_shot_support_for(&unregistered, SessionProfile::Agentic)
+            .expect_err("unregistered handle")
+            .code,
+    ] {
+        assert_eq!(code, Refusal::UnknownRuntime);
+    }
 }
 
 struct SupportProbeDriver {
@@ -535,6 +543,7 @@ impl Driver for SupportProbeDriver {
         &self,
         runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let support = self
             .support()
@@ -546,10 +555,12 @@ impl Driver for SupportProbeDriver {
         Ok(ProbeReport {
             runtime: runtime.clone(),
             driver: self.id(),
+            profile,
             negotiated: support.to_capabilities(),
             support,
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
+            one_shot_support: self.one_shot_support(),
             handshake: Duration::ZERO,
         })
     }
@@ -573,10 +584,9 @@ async fn probe_narrowing_marks_unobserved_and_protocol_unsupported_unavailable()
         })],
         std::env::temp_dir(),
     );
-    let handle = issued_handle(&hub, transport.clone());
-    hub.register_runtime(&handle, transport);
+    let handle = issued_handle(&hub, transport);
     assert_eq!(
-        hub.capability_support(&handle)
+        hub.capability_support_for(&handle, SessionProfile::Agentic)
             .expect("declared driver support"),
         CapabilitySupportSet {
             streaming: CapabilitySupport::Supported,
@@ -586,7 +596,11 @@ async fn probe_narrowing_marks_unobserved_and_protocol_unsupported_unavailable()
             resume: CapabilitySupport::NotImplemented,
         }
     );
-    let report = hub.probe(&handle).await.expect("probe succeeds");
+    let report = hub
+        .probe_for(&handle, SessionProfile::Agentic)
+        .await
+        .expect("probe succeeds");
+    assert_eq!(report.profile, SessionProfile::Agentic);
     assert_eq!(report.support.streaming, CapabilitySupport::Supported);
     assert_eq!(
         report.support.cancel,
@@ -604,6 +618,10 @@ async fn probe_narrowing_marks_unobserved_and_protocol_unsupported_unavailable()
     assert_eq!(
         report.pure_reasoning_support,
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
+    assert_eq!(
+        report.one_shot_support,
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(report.negotiated, report.support.to_capabilities());
     assert!(report.negotiated.streaming);
@@ -635,6 +653,7 @@ impl Driver for UnmanagedDriver {
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         Err(Refusal::Unsupported.into())
     }
@@ -714,8 +733,7 @@ fn unmanaged_hub() -> (AgentsHub, RuntimeHandle, Arc<AtomicUsize>) {
         opened: Arc::clone(&opened),
     });
     let hub = AgentsHub::with_drivers(vec![driver], std::env::temp_dir());
-    let handle = issued_handle(&hub, transport.clone());
-    hub.register_runtime(&handle, transport);
+    let handle = issued_handle(&hub, transport);
     (hub, handle, opened)
 }
 
@@ -756,28 +774,34 @@ async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
     };
     let declared = Capabilities {
         streaming: true,
+        cancel: true,
         ..Capabilities::default()
     };
     let (driver, calls) = counting_stub(DriverId::OmpRpc, transport.clone(), declared);
     let hub = AgentsHub::with_drivers(vec![driver], std::env::temp_dir());
     let handle = issued_handle(&hub, transport.clone());
-    hub.register_runtime(&handle, transport.clone());
 
     assert_eq!(
-        hub.capabilities(&handle).expect("issued registration"),
+        hub.capabilities_for(&handle, SessionProfile::Agentic)
+            .expect("issued registration"),
         declared
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let before = calls.load(Ordering::SeqCst);
+    assert!(before > 0, "driver declared must be consulted");
 
     hub.registry().invalidate(&handle);
-    let before = calls.load(Ordering::SeqCst);
     let options = SessionOptions::new(hub.cwd());
     assert_eq!(
-        hub.capabilities(&handle).expect_err("invalidated").code,
+        hub.capabilities_for(&handle, SessionProfile::Agentic)
+            .expect_err("invalidated")
+            .code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
-        hub.probe(&handle).await.expect_err("invalidated").code,
+        hub.probe_for(&handle, SessionProfile::Agentic)
+            .await
+            .expect_err("invalidated")
+            .code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
@@ -802,21 +826,21 @@ async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
     );
 
     let minted = RuntimeHandle::mint();
-    hub.register_runtime(&minted, transport.clone());
     assert_eq!(
-        hub.runtime_transport(minted.as_str())
+        hub.runtime_handle(minted.as_str())
             .expect_err("minted handle")
             .code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
-        hub.capabilities(&minted).expect_err("minted").code,
+        hub.capabilities_for(&minted, SessionProfile::Agentic)
+            .expect_err("minted")
+            .code,
         Refusal::UnknownRuntime
     );
 
     let foreign_hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
     let foreign = issued_handle(&foreign_hub, transport.clone());
-    hub.register_runtime(&foreign, transport.clone());
     assert_eq!(
         hub.runtime_handle(foreign.as_str())
             .expect_err("foreign handle")
@@ -824,35 +848,29 @@ async fn invalidated_and_unissued_handles_refuse_before_driver_call() {
         Refusal::UnknownRuntime
     );
     assert_eq!(
-        hub.runtime_transport(foreign.as_str())
+        hub.capabilities_for(&foreign, SessionProfile::Agentic)
             .expect_err("foreign handle")
             .code,
         Refusal::UnknownRuntime
     );
-    assert_eq!(
-        hub.capabilities(&foreign).expect_err("foreign handle").code,
-        Refusal::UnknownRuntime
-    );
 
-    let mismatched = issued_handle(&hub, transport);
-    hub.register_runtime(
-        &mismatched,
+    let no_driver = issued_handle(
+        &hub,
         Transport::Rpc {
             protocol: "other".to_owned(),
             args: Vec::new(),
         },
     );
-    assert!(hub.runtime_handle(mismatched.as_str()).is_ok());
     assert_eq!(
-        hub.runtime_transport(mismatched.as_str())
-            .expect_err("mismatched transport")
+        hub.capabilities_for(&no_driver, SessionProfile::Agentic)
+            .expect_err("missing driver")
             .code,
-        Refusal::UnknownRuntime
+        Refusal::Unsupported
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
         before,
-        "driver must not be called for unissued, foreign, or mismatched handles"
+        "driver must not be called for unissued, foreign, or driverless handles"
     );
 }
 
@@ -923,6 +941,7 @@ impl Driver for MatrixDriver {
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         Err(Refusal::Unsupported.into())
     }
@@ -1124,6 +1143,11 @@ fn build_matrix_fixture(
     let started = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(tokio::sync::Notify::new());
     let last = Arc::new(Mutex::new(None));
+    let binding_profiles = if profiles.is_empty() {
+        vec![SessionProfile::Agentic]
+    } else {
+        profiles.clone()
+    };
     let hub = AgentsHub::with_drivers(
         vec![Arc::new(MatrixDriver {
             id,
@@ -1144,8 +1168,11 @@ fn build_matrix_fixture(
         })],
         std::env::temp_dir(),
     );
-    let handle = issued_handle(&hub, transport.clone());
-    hub.register_runtime(&handle, transport);
+    let handle = issued_runtime(
+        &hub,
+        vec![binding("matrix", &binding_profiles, transport)],
+        None,
+    );
     MatrixFixture {
         hub,
         handle,
@@ -1568,8 +1595,7 @@ async fn invalid_cwd_precedes_unknown_runtime_and_missing_driver() {
         protocol: "missing-driver".to_owned(),
         args: Vec::new(),
     };
-    let handle = issued_handle(&hub, transport.clone());
-    hub.register_runtime(&handle, transport);
+    let handle = issued_handle(&hub, transport);
     let error = hub
         .open_session(&handle, SessionOptions::new(&missing))
         .await
@@ -1599,17 +1625,29 @@ async fn bad_cwd_is_invalid_input() {
 
 #[tokio::test]
 async fn misplaced_mode_model_and_duration_are_invalid_input() {
+    let pure = pure_reasoning_fixture(DriverId::OmpRpc, streaming_and_cancel());
+    let error = pure
+        .hub
+        .open_session(
+            &pure.handle,
+            SessionOptions {
+                profile: SessionProfile::PureReasoning,
+                permission_mode: PermissionMode::AllowAll,
+                ..SessionOptions::new(pure.hub.cwd())
+            },
+        )
+        .await
+        .err()
+        .expect("non-agentic allow-all must be refused");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert_eq!(pure.opened.load(Ordering::SeqCst), 0);
+
     let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, true, false);
     let selection = ModelSelection {
         provider: None,
         model_id: "model".to_owned(),
     };
     for options in [
-        SessionOptions {
-            profile: SessionProfile::PureReasoning,
-            permission_mode: PermissionMode::AllowAll,
-            ..SessionOptions::new(fixture.hub.cwd())
-        },
         SessionOptions {
             profile: SessionProfile::OneShot,
             model: Some(selection.clone()),
@@ -1953,4 +1991,665 @@ fn every_builtin_driver_declared_projects_support() {
         assert!(driver.declared().resume);
         assert_eq!(driver.declared().narrow(all_true), driver.declared());
     }
+}
+
+struct RoutingCounters {
+    probe_profiles: Arc<Mutex<Vec<SessionProfile>>>,
+    opened_profiles: Arc<Mutex<Vec<SessionProfile>>>,
+    catalog_calls: Arc<AtomicUsize>,
+}
+
+struct RoutingDriver {
+    id: DriverId,
+    transport: Transport,
+    profiles: Vec<SessionProfile>,
+    declared: Capabilities,
+    pure_reasoning_support: PureReasoningSupport,
+    one_shot_support: OneShotSupport,
+    catalogs: Vec<CatalogSource>,
+    open_code: Refusal,
+    counters: RoutingCounters,
+}
+
+#[async_trait::async_trait]
+impl Driver for RoutingDriver {
+    fn id(&self) -> DriverId {
+        self.id
+    }
+
+    fn transport(&self) -> Transport {
+        self.transport.clone()
+    }
+
+    fn declared(&self) -> Capabilities {
+        self.declared
+    }
+
+    fn supported_profiles(&self) -> Vec<SessionProfile> {
+        self.profiles.clone()
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        self.pure_reasoning_support
+    }
+
+    fn one_shot_support(&self) -> OneShotSupport {
+        self.one_shot_support
+    }
+
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        self.catalogs.contains(&source)
+    }
+
+    async fn probe(
+        &self,
+        runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        profile: SessionProfile,
+    ) -> Result<ProbeReport, Refused> {
+        self.counters
+            .probe_profiles
+            .lock()
+            .expect("probe profiles lock")
+            .push(profile);
+        Ok(ProbeReport {
+            runtime: runtime.clone(),
+            driver: self.id,
+            profile,
+            negotiated: self.declared,
+            support: self.support(),
+            supported_profiles: self.profiles.clone(),
+            pure_reasoning_support: self.pure_reasoning_support,
+            one_shot_support: self.one_shot_support,
+            handshake: Duration::ZERO,
+        })
+    }
+
+    async fn list_models(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+    ) -> Result<ModelCatalog, Refused> {
+        self.counters.catalog_calls.fetch_add(1, Ordering::SeqCst);
+        let source = self
+            .catalogs
+            .first()
+            .copied()
+            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+        Ok(ModelCatalog::readonly(
+            source,
+            Vec::new(),
+            "routing-fixture",
+        ))
+    }
+
+    async fn open(
+        &self,
+        _runtime: &RuntimeHandle,
+        _registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        self.counters
+            .opened_profiles
+            .lock()
+            .expect("opened profiles lock")
+            .push(options.profile);
+        Err(Refused {
+            code: self.open_code,
+            message: "routing fixture".to_owned(),
+            source: None,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn routing_driver(
+    id: DriverId,
+    transport: Transport,
+    profiles: Vec<SessionProfile>,
+    declared: Capabilities,
+    pure_reasoning_support: PureReasoningSupport,
+    one_shot_support: OneShotSupport,
+    catalogs: Vec<CatalogSource>,
+    open_code: Refusal,
+) -> (Arc<dyn Driver>, RoutingCounters) {
+    let counters = RoutingCounters {
+        probe_profiles: Arc::new(Mutex::new(Vec::new())),
+        opened_profiles: Arc::new(Mutex::new(Vec::new())),
+        catalog_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let driver: Arc<dyn Driver> = Arc::new(RoutingDriver {
+        id,
+        transport,
+        profiles,
+        declared,
+        pure_reasoning_support,
+        one_shot_support,
+        catalogs,
+        open_code,
+        counters: RoutingCounters {
+            probe_profiles: Arc::clone(&counters.probe_profiles),
+            opened_profiles: Arc::clone(&counters.opened_profiles),
+            catalog_calls: Arc::clone(&counters.catalog_calls),
+        },
+    });
+    (driver, counters)
+}
+
+fn acp_transport() -> Transport {
+    Transport::Acp {
+        args: vec!["--mode".to_owned(), "acp".to_owned()],
+    }
+}
+
+fn omp_rpc_transport() -> Transport {
+    Transport::Rpc {
+        protocol: "omp-rpc".to_owned(),
+        args: Vec::new(),
+    }
+}
+
+fn codex_transport() -> Transport {
+    Transport::NativeSdk {
+        sdk: Sdk::Codex,
+        args: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
+    let acp_declared = Capabilities {
+        streaming: true,
+        cancel: true,
+        ..Capabilities::default()
+    };
+    let rpc_declared = Capabilities {
+        streaming: true,
+        ..Capabilities::default()
+    };
+    let codex_declared = Capabilities {
+        streaming: true,
+        cancel: true,
+        ..Capabilities::default()
+    };
+    let (acp, acp_counters) = routing_driver(
+        DriverId::Acp,
+        acp_transport(),
+        vec![SessionProfile::Agentic],
+        acp_declared,
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        Vec::new(),
+        Refusal::Internal,
+    );
+    let (rpc, rpc_counters) = routing_driver(
+        DriverId::OmpRpc,
+        omp_rpc_transport(),
+        vec![SessionProfile::PureReasoning],
+        rpc_declared,
+        PureReasoningSupport::all(CapabilitySupport::Supported),
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        vec![CatalogSource::OmpRpcAvailableModels],
+        Refusal::SpawnFailed,
+    );
+    let (codex, codex_counters) = routing_driver(
+        DriverId::Codex,
+        codex_transport(),
+        vec![SessionProfile::OneShot],
+        codex_declared,
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+        OneShotSupport::all(CapabilitySupport::Supported),
+        vec![CatalogSource::CodexModelList],
+        Refusal::ProtocolError,
+    );
+    let hub = AgentsHub::with_drivers(vec![acp, rpc, codex], std::env::temp_dir());
+    let runtime = issued_runtime(
+        &hub,
+        vec![
+            binding("one_shot", &[SessionProfile::OneShot], codex_transport()),
+            binding(
+                "pure_reasoning",
+                &[SessionProfile::PureReasoning],
+                omp_rpc_transport(),
+            ),
+            binding("acp", &[SessionProfile::Agentic], acp_transport()),
+        ],
+        None,
+    );
+
+    assert_eq!(
+        hub.capabilities_for(&runtime, SessionProfile::Agentic)
+            .expect("agentic capabilities"),
+        acp_declared
+    );
+    assert_eq!(
+        hub.capabilities_for(&runtime, SessionProfile::PureReasoning)
+            .expect("pure reasoning capabilities"),
+        rpc_declared
+    );
+    assert_eq!(
+        hub.capabilities_for(&runtime, SessionProfile::OneShot)
+            .expect("one shot capabilities"),
+        codex_declared
+    );
+    assert_eq!(
+        hub.capability_support_for(&runtime, SessionProfile::PureReasoning)
+            .expect("pure reasoning support"),
+        CapabilitySupportSet::from_capabilities(rpc_declared)
+    );
+    assert_eq!(
+        hub.pure_reasoning_support_for(&runtime, SessionProfile::PureReasoning)
+            .expect("pure reasoning scoped support"),
+        PureReasoningSupport::all(CapabilitySupport::Supported)
+    );
+    assert_eq!(
+        hub.pure_reasoning_support_for(&runtime, SessionProfile::Agentic)
+            .expect("agentic pure reasoning scoped support"),
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
+    assert_eq!(
+        hub.one_shot_support_for(&runtime, SessionProfile::OneShot)
+            .expect("one shot scoped support"),
+        OneShotSupport::all(CapabilitySupport::Supported)
+    );
+    assert_eq!(
+        hub.one_shot_support_for(&runtime, SessionProfile::Agentic)
+            .expect("agentic one shot scoped support"),
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
+    assert_eq!(
+        hub.supported_profiles(&runtime)
+            .expect("supported profiles"),
+        vec![
+            SessionProfile::Agentic,
+            SessionProfile::PureReasoning,
+            SessionProfile::OneShot,
+        ]
+    );
+
+    let agentic = hub
+        .probe_for(&runtime, SessionProfile::Agentic)
+        .await
+        .expect("agentic probe");
+    assert_eq!(agentic.profile, SessionProfile::Agentic);
+    assert_eq!(agentic.driver, DriverId::Acp);
+    assert_eq!(
+        agentic.one_shot_support,
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
+    let pure = hub
+        .probe_for(&runtime, SessionProfile::PureReasoning)
+        .await
+        .expect("pure reasoning probe");
+    assert_eq!(pure.profile, SessionProfile::PureReasoning);
+    assert_eq!(pure.driver, DriverId::OmpRpc);
+    assert_eq!(
+        pure.pure_reasoning_support,
+        PureReasoningSupport::all(CapabilitySupport::Supported)
+    );
+    let one_shot = hub
+        .probe_for(&runtime, SessionProfile::OneShot)
+        .await
+        .expect("one shot probe");
+    assert_eq!(one_shot.profile, SessionProfile::OneShot);
+    assert_eq!(one_shot.driver, DriverId::Codex);
+    assert_eq!(
+        one_shot.one_shot_support,
+        OneShotSupport::all(CapabilitySupport::Supported)
+    );
+    assert_eq!(
+        *acp_counters
+            .probe_profiles
+            .lock()
+            .expect("probe profiles lock"),
+        vec![SessionProfile::Agentic]
+    );
+    assert_eq!(
+        *rpc_counters
+            .probe_profiles
+            .lock()
+            .expect("probe profiles lock"),
+        vec![SessionProfile::PureReasoning]
+    );
+    assert_eq!(
+        *codex_counters
+            .probe_profiles
+            .lock()
+            .expect("probe profiles lock"),
+        vec![SessionProfile::OneShot]
+    );
+
+    let limited = issued_runtime(
+        &hub,
+        vec![binding("acp", &[SessionProfile::Agentic], acp_transport())],
+        None,
+    );
+    assert_eq!(
+        hub.capabilities_for(&limited, SessionProfile::OneShot)
+            .expect_err("missing binding")
+            .code,
+        Refusal::Unsupported
+    );
+    assert_eq!(
+        hub.probe_for(&limited, SessionProfile::OneShot)
+            .await
+            .expect_err("missing binding")
+            .code,
+        Refusal::Unsupported
+    );
+    assert_eq!(
+        *acp_counters
+            .probe_profiles
+            .lock()
+            .expect("probe profiles lock"),
+        vec![SessionProfile::Agentic]
+    );
+}
+
+#[tokio::test]
+async fn open_session_routes_by_profile_and_refuses_missing_binding_or_driver() {
+    let declared = Capabilities {
+        streaming: true,
+        cancel: true,
+        ..Capabilities::default()
+    };
+    let (acp, acp_counters) = routing_driver(
+        DriverId::Acp,
+        acp_transport(),
+        vec![SessionProfile::Agentic],
+        declared,
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        Vec::new(),
+        Refusal::Internal,
+    );
+    let (rpc, rpc_counters) = routing_driver(
+        DriverId::OmpRpc,
+        omp_rpc_transport(),
+        vec![SessionProfile::PureReasoning],
+        declared,
+        PureReasoningSupport::all(CapabilitySupport::Supported),
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        Vec::new(),
+        Refusal::SpawnFailed,
+    );
+    let (codex, codex_counters) = routing_driver(
+        DriverId::Codex,
+        codex_transport(),
+        vec![SessionProfile::OneShot],
+        declared,
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+        OneShotSupport::all(CapabilitySupport::Supported),
+        Vec::new(),
+        Refusal::ProtocolError,
+    );
+    let hub = AgentsHub::with_drivers(vec![acp, rpc, codex], std::env::temp_dir());
+    let cwd = tempfile::tempdir().expect("session cwd");
+    let runtime = issued_runtime(
+        &hub,
+        vec![
+            binding("acp", &[SessionProfile::Agentic], acp_transport()),
+            binding(
+                "pure_reasoning",
+                &[SessionProfile::PureReasoning],
+                omp_rpc_transport(),
+            ),
+            binding("codex", &[SessionProfile::OneShot], codex_transport()),
+        ],
+        None,
+    );
+
+    for (profile, expected) in [
+        (SessionProfile::Agentic, Refusal::Internal),
+        (SessionProfile::PureReasoning, Refusal::SpawnFailed),
+        (SessionProfile::OneShot, Refusal::ProtocolError),
+    ] {
+        let error = hub
+            .open_session(
+                &runtime,
+                SessionOptions::new(cwd.path()).with_profile(profile),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("routing stub must refuse {profile}"));
+        assert_eq!(error.code, expected, "{profile}");
+    }
+    assert_eq!(
+        *acp_counters
+            .opened_profiles
+            .lock()
+            .expect("opened profiles lock"),
+        vec![SessionProfile::Agentic]
+    );
+    assert_eq!(
+        *rpc_counters
+            .opened_profiles
+            .lock()
+            .expect("opened profiles lock"),
+        vec![SessionProfile::PureReasoning]
+    );
+    assert_eq!(
+        *codex_counters
+            .opened_profiles
+            .lock()
+            .expect("opened profiles lock"),
+        vec![SessionProfile::OneShot]
+    );
+
+    let limited = issued_runtime(
+        &hub,
+        vec![binding("acp", &[SessionProfile::Agentic], acp_transport())],
+        None,
+    );
+    for profile in [SessionProfile::PureReasoning, SessionProfile::OneShot] {
+        let error = hub
+            .open_session(
+                &limited,
+                SessionOptions::new(cwd.path()).with_profile(profile),
+            )
+            .await
+            .err()
+            .expect("missing binding refuses");
+        assert_eq!(error.code, Refusal::Unsupported, "{profile}");
+    }
+
+    let driverless = issued_runtime(
+        &hub,
+        vec![binding(
+            "missing",
+            &[SessionProfile::PureReasoning],
+            Transport::Rpc {
+                protocol: "absent-rpc".to_owned(),
+                args: Vec::new(),
+            },
+        )],
+        None,
+    );
+    let error = hub
+        .open_session(
+            &driverless,
+            SessionOptions::new(cwd.path()).with_profile(SessionProfile::PureReasoning),
+        )
+        .await
+        .err()
+        .expect("missing driver refuses");
+    assert_eq!(error.code, Refusal::Unsupported);
+
+    let unadmitted = issued_runtime(
+        &hub,
+        vec![binding(
+            "acp_one_shot",
+            &[SessionProfile::OneShot],
+            acp_transport(),
+        )],
+        None,
+    );
+    let error = hub
+        .open_session(
+            &unadmitted,
+            SessionOptions::new(cwd.path()).with_profile(SessionProfile::OneShot),
+        )
+        .await
+        .err()
+        .expect("driver profile refusal");
+    assert_eq!(error.code, Refusal::Unsupported);
+    assert_eq!(
+        hub.capabilities_for(&unadmitted, SessionProfile::OneShot)
+            .expect_err("driver profile refusal")
+            .code,
+        Refusal::Unsupported
+    );
+    assert_eq!(
+        hub.probe_for(&unadmitted, SessionProfile::OneShot)
+            .await
+            .expect_err("driver profile refusal")
+            .code,
+        Refusal::Unsupported
+    );
+
+    assert_eq!(
+        *acp_counters
+            .opened_profiles
+            .lock()
+            .expect("opened profiles lock"),
+        vec![SessionProfile::Agentic]
+    );
+    assert_eq!(
+        *rpc_counters
+            .opened_profiles
+            .lock()
+            .expect("opened profiles lock"),
+        vec![SessionProfile::PureReasoning]
+    );
+    assert_eq!(
+        *codex_counters
+            .opened_profiles
+            .lock()
+            .expect("opened profiles lock"),
+        vec![SessionProfile::OneShot]
+    );
+}
+
+#[tokio::test]
+async fn hub_list_models_resolves_only_the_host_catalog_binding() {
+    let declared = Capabilities {
+        streaming: true,
+        cancel: true,
+        ..Capabilities::default()
+    };
+    let (acp, acp_counters) = routing_driver(
+        DriverId::Acp,
+        acp_transport(),
+        vec![SessionProfile::Agentic],
+        declared,
+        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        Vec::new(),
+        Refusal::Internal,
+    );
+    let (rpc, rpc_counters) = routing_driver(
+        DriverId::OmpRpc,
+        omp_rpc_transport(),
+        vec![SessionProfile::PureReasoning],
+        declared,
+        PureReasoningSupport::all(CapabilitySupport::Supported),
+        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        vec![CatalogSource::OmpRpcAvailableModels],
+        Refusal::SpawnFailed,
+    );
+    let hub = AgentsHub::with_drivers(vec![acp, rpc], std::env::temp_dir());
+    let bindings = || {
+        vec![
+            binding("acp", &[SessionProfile::Agentic], acp_transport()),
+            binding(
+                "pure_reasoning",
+                &[SessionProfile::PureReasoning],
+                omp_rpc_transport(),
+            ),
+        ]
+    };
+
+    let runtime = issued_runtime(
+        &hub,
+        bindings(),
+        Some(CatalogBinding {
+            binding: "pure_reasoning".to_owned(),
+            source: CatalogSource::OmpRpcAvailableModels,
+        }),
+    );
+    let models = hub.list_models(&runtime).await.expect("host catalog");
+    assert_eq!(models.source, CatalogSource::OmpRpcAvailableModels);
+    assert!(
+        hub.capabilities_for(&runtime, SessionProfile::Agentic)
+            .expect("agentic routing remains intact")
+            .streaming
+    );
+    assert_eq!(rpc_counters.catalog_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(acp_counters.catalog_calls.load(Ordering::SeqCst), 0);
+
+    let no_catalog = issued_runtime(&hub, bindings(), None);
+    assert_eq!(
+        hub.list_models(&no_catalog)
+            .await
+            .expect_err("no catalog binding")
+            .code,
+        Refusal::Unsupported
+    );
+    assert_eq!(rpc_counters.catalog_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(acp_counters.catalog_calls.load(Ordering::SeqCst), 0);
+
+    let acp_catalog = issued_runtime(
+        &hub,
+        bindings(),
+        Some(CatalogBinding {
+            binding: "acp".to_owned(),
+            source: CatalogSource::OmpRpcAvailableModels,
+        }),
+    );
+    assert_eq!(
+        hub.list_models(&acp_catalog)
+            .await
+            .expect_err("catalog driver refuses recipe")
+            .code,
+        Refusal::Unsupported
+    );
+    let rpc_unsupported_recipe = issued_runtime(
+        &hub,
+        bindings(),
+        Some(CatalogBinding {
+            binding: "pure_reasoning".to_owned(),
+            source: CatalogSource::CodexModelList,
+        }),
+    );
+    assert_eq!(
+        hub.list_models(&rpc_unsupported_recipe)
+            .await
+            .expect_err("unsupported recipe")
+            .code,
+        Refusal::Unsupported
+    );
+    let driverless_catalog = issued_runtime(
+        &hub,
+        vec![binding(
+            "catalog_only",
+            &[SessionProfile::PureReasoning],
+            Transport::Rpc {
+                protocol: "absent-rpc".to_owned(),
+                args: Vec::new(),
+            },
+        )],
+        Some(CatalogBinding {
+            binding: "catalog_only".to_owned(),
+            source: CatalogSource::OmpRpcAvailableModels,
+        }),
+    );
+    assert_eq!(
+        hub.list_models(&driverless_catalog)
+            .await
+            .expect_err("catalog binding driver missing")
+            .code,
+        Refusal::Unsupported
+    );
+    assert_eq!(rpc_counters.catalog_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(acp_counters.catalog_calls.load(Ordering::SeqCst), 0);
 }

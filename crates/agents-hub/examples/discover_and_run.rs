@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, ProbeEnv};
-use agents_hub::{AgentsHub, SessionOptions};
+use agents_hub::{AgentsHub, SessionOptions, SessionProfile};
 
 fn probe_env() -> ProbeEnv {
     let shell = std::env::var_os("SHELL")
@@ -75,9 +75,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
 
-    let capabilities = hub.capabilities(handle)?;
+    let profile = SessionProfile::Agentic;
+    let capabilities = hub.capabilities_for(handle, profile)?;
     let profiles = hub.supported_profiles(handle)?;
-    let pure_reasoning = hub.pure_reasoning_support(handle)?;
+    let pure_reasoning = hub.pure_reasoning_support_for(handle, profile)?;
     println!(
         "{name}: capabilities streaming={} cancel={} permission_policy={} \
          mcp_injection={} resume={}",
@@ -94,7 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pure_reasoning.destination_attestation.as_str()
     );
 
-    match hub.probe(handle).await {
+    match hub.probe_for(handle, profile).await {
         Ok(probe) => println!(
             "{name}: probe ok (driver={:?}, handshake={:?})",
             probe.driver, probe.handshake

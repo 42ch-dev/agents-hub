@@ -12,7 +12,7 @@ use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
     ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
-    Transport,
+    SessionProfile, Transport, VerifiedBinding,
 };
 
 unsafe extern "C" {
@@ -107,6 +107,7 @@ impl Driver for RecordingDriver {
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         self.probe_calls.fetch_add(1, Ordering::SeqCst);
         registry.resolve(runtime)?;
@@ -114,10 +115,12 @@ impl Driver for RecordingDriver {
         Ok(ProbeReport {
             runtime: runtime.clone(),
             driver: DriverId::Acp,
+            profile,
             negotiated: support.to_capabilities(),
             support,
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
+            one_shot_support: self.one_shot_support(),
             handshake: Duration::ZERO,
         })
     }
@@ -362,19 +365,20 @@ async fn registration_is_idempotent_for_an_identical_spec() {
         .expect("registered runtime resolves");
     assert_eq!(verified.entry_id, "custom-agent");
     assert_eq!(
-        verified.transport,
-        Transport::Acp {
-            args: vec!["acp".to_owned()]
-        }
+        verified.bindings,
+        vec![VerifiedBinding {
+            id: "acp".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::Acp {
+                args: vec!["acp".to_owned()]
+            },
+        }]
     );
     assert_eq!(verified.client_info, spec.client_info);
     assert_eq!(verified.env_keys, spec.env_keys);
     assert_eq!(
-        hub.runtime_transport(first.as_str())
-            .expect("runtime transport"),
-        Transport::Acp {
-            args: vec!["acp".to_owned()]
-        }
+        hub.runtime_handle(first.as_str()).expect("issued runtime"),
+        first
     );
     assert_eq!(open_calls.load(Ordering::SeqCst), 0);
     assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
@@ -516,21 +520,32 @@ async fn registered_runtime_is_usable_through_hub_probe_and_open() {
         .expect("registration");
 
     assert!(
-        hub.capabilities(&handle)
+        hub.capabilities_for(&handle, SessionProfile::Agentic)
             .expect("capabilities resolve")
             .streaming
     );
-    let support = hub.capability_support(&handle).expect("support resolves");
+    let support = hub
+        .capability_support_for(&handle, SessionProfile::Agentic)
+        .expect("support resolves");
     assert_eq!(support.streaming, CapabilitySupport::Supported);
     assert_eq!(support.cancel, CapabilitySupport::Supported);
     assert_eq!(support.permission_policy, CapabilitySupport::Supported);
     assert_eq!(support.resume, CapabilitySupport::NotImplemented);
     assert_eq!(
         support.to_capabilities(),
-        hub.capabilities(&handle).expect("capabilities")
+        hub.capabilities_for(&handle, SessionProfile::Agentic)
+            .expect("capabilities")
     );
-    let report = hub.probe(&handle).await.expect("probe reaches driver");
+    let report = hub
+        .probe_for(&handle, SessionProfile::Agentic)
+        .await
+        .expect("probe reaches driver");
     assert_eq!(report.runtime, handle);
+    assert_eq!(report.profile, SessionProfile::Agentic);
+    assert_eq!(
+        report.one_shot_support,
+        agents_hub::OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+    );
     assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
 
     let error = hub
@@ -547,19 +562,22 @@ async fn registered_runtime_is_usable_through_hub_probe_and_open() {
 
     let unknown = RuntimeHandle::mint();
     assert_eq!(
-        hub.capabilities(&unknown)
+        hub.capabilities_for(&unknown, SessionProfile::Agentic)
             .expect_err("unknown runtime")
             .code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
-        hub.capability_support(&unknown)
+        hub.capability_support_for(&unknown, SessionProfile::Agentic)
             .expect_err("unknown runtime")
             .code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
-        hub.probe(&unknown).await.expect_err("unknown runtime").code,
+        hub.probe_for(&unknown, SessionProfile::Agentic)
+            .await
+            .expect_err("unknown runtime")
+            .code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
@@ -573,13 +591,16 @@ async fn registered_runtime_is_usable_through_hub_probe_and_open() {
 
     hub.registry().invalidate(&handle);
     assert_eq!(
-        hub.runtime_transport(handle.as_str())
+        hub.runtime_handle(handle.as_str())
             .expect_err("closed handle")
             .code,
         Refusal::UnknownRuntime
     );
     assert_eq!(
-        hub.probe(&handle).await.expect_err("closed handle").code,
+        hub.probe_for(&handle, SessionProfile::Agentic)
+            .await
+            .expect_err("closed handle")
+            .code,
         Refusal::UnknownRuntime
     );
     let reissued = hub
@@ -588,7 +609,7 @@ async fn registered_runtime_is_usable_through_hub_probe_and_open() {
         .expect("re-register after invalidation");
     assert_ne!(reissued, handle);
     assert!(hub.registry().resolve(&reissued).is_ok());
-    hub.probe(&reissued)
+    hub.probe_for(&reissued, SessionProfile::Agentic)
         .await
         .expect("re-verified runtime probes");
 }
@@ -649,7 +670,9 @@ async fn argv_with_nul_is_invalid_input_without_echo_and_allows_retry() {
         .await
         .expect("corrected retry");
     let verified = hub.registry().resolve(&handle).expect("resolves");
-    assert_eq!(verified.args, vec![String::new(), "with space".to_owned()]);
+    assert_eq!(verified.bindings.len(), 1);
+    assert_eq!(verified.bindings[0].id, "acp");
+    assert_eq!(verified.bindings[0].transport.args(), ["", "with space"]);
 }
 
 #[tokio::test]
@@ -717,12 +740,12 @@ async fn registered_runtime_forwards_client_info_and_allowlisted_env_only() {
             .env_keys,
         vec!["AGENTS_HUB_TEST_FORWARD".to_owned()]
     );
-    let mut probe_result = hub.probe(&registered).await;
+    let mut probe_result = hub.probe_for(&registered, SessionProfile::Agentic).await;
     for _ in 0..2 {
         if capture.exists() {
             break;
         }
-        probe_result = hub.probe(&registered).await;
+        probe_result = hub.probe_for(&registered, SessionProfile::Agentic).await;
     }
     // SAFETY: the static lock serializes process-environment mutation in this test binary.
     unsafe {
@@ -784,18 +807,22 @@ async fn direct_launch_refuses_fixture_env_keys_in_release_builds() {
     }
     let verified = VerifiedRuntime::verify(
         "fixture-env-sentinel".to_owned(),
-        Transport::Acp {
-            args: vec![capture_path],
-        },
+        vec![agents_hub::ProfileBinding {
+            id: "acp".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::Acp {
+                args: vec![capture_path],
+            },
+        }],
+        None,
         &program,
-        Vec::new(),
     )
     .expect("verify capture program")
     .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
     let registry = RuntimeRegistry::new();
     let runtime = registry.issue(verified);
     let refusal = AcpDriver::new()
-        .probe(&runtime, &registry)
+        .probe(&runtime, &registry, SessionProfile::Agentic)
         .await
         .expect_err("fixture env key must be refused in release builds");
     // SAFETY: the static lock serializes process-environment mutation in this test binary.
