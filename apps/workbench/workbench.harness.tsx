@@ -7,8 +7,10 @@ import type {
   FrameView,
   ModelCatalogView,
   ProbeView,
+  PureReasoningSupportView,
   ReclaimProofView,
   RuntimeView,
+  SessionProfileView,
   TurnOutcomeView,
 } from "agents-hub";
 import { App } from "./src/workbench";
@@ -16,8 +18,6 @@ import { App } from "./src/workbench";
 const READY_CAPABILITIES: CapabilityView = {
   streaming: true,
   cancel: true,
-  zeroToolSeal: true,
-  destinationAttestation: true,
   permissionPolicy: true,
   mcpInjection: false,
   resume: false,
@@ -26,18 +26,43 @@ const READY_CAPABILITIES: CapabilityView = {
 const READY_SUPPORT: CapabilitySupportView = {
   streaming: "supported",
   cancel: "supported",
-  zeroToolSeal: "supported",
-  destinationAttestation: "supported",
   permissionPolicy: "supported",
   mcpInjection: "not_implemented",
   resume: "not_implemented",
 };
 
+const READY_PURE_SUPPORT: PureReasoningSupportView = {
+  zeroToolSeal: "supported",
+  destinationAttestation: "supported",
+};
+
+const MIXED_PURE_SUPPORT: PureReasoningSupportView = {
+  zeroToolSeal: "protocol_unsupported",
+  destinationAttestation: "unobserved",
+};
+
+function profilesForEntry(entry: string): SessionProfileView[] {
+  if (entry === "codex") return ["agentic", "one_shot"];
+  if (entry === "omp") return ["pure_reasoning"];
+  if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning"];
+  return ["agentic"];
+}
+
+function adaptationExtra(entry: string) {
+  return {
+    supportedProfiles: profilesForEntry(entry),
+    pureReasoningSupport: READY_PURE_SUPPORT,
+  };
+}
+
+const ADAPTATION_EXTRA = {
+  supportedProfiles: profilesForEntry("acp"),
+  pureReasoningSupport: READY_PURE_SUPPORT,
+};
+
 const MIXED_SUPPORT: CapabilitySupportView = {
   streaming: "supported",
   cancel: "unobserved",
-  zeroToolSeal: "protocol_unsupported",
-  destinationAttestation: "unobserved",
   permissionPolicy: "not_implemented",
   mcpInjection: "protocol_unsupported",
   resume: "not_implemented",
@@ -46,8 +71,6 @@ const MIXED_SUPPORT: CapabilitySupportView = {
 const MIXED_CAPABILITIES: CapabilityView = {
   streaming: true,
   cancel: false,
-  zeroToolSeal: false,
-  destinationAttestation: false,
   permissionPolicy: false,
   mcpInjection: false,
   resume: false,
@@ -80,8 +103,10 @@ type FakeSession = {
 type FakeHubOptions = {
   capabilities?: CapabilityView;
   support?: CapabilitySupportView;
+  pureSupport?: PureReasoningSupportView;
   capabilitiesFor?: (runtime: RuntimeView) => CapabilityView;
   supportFor?: (runtime: RuntimeView) => CapabilitySupportView;
+  pureSupportFor?: (runtime: RuntimeView) => PureReasoningSupportView;
   catalog?: ModelCatalogView;
   listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
   discover?: () => Promise<DiscoveryView>;
@@ -96,6 +121,9 @@ function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): Agents
       options.capabilitiesFor?.(runtime) ?? options.capabilities ?? READY_CAPABILITIES,
     capabilitySupport: (runtime: RuntimeView) =>
       options.supportFor?.(runtime) ?? options.support ?? READY_SUPPORT,
+    supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
+    pureReasoningSupport: (runtime: RuntimeView) =>
+      options.pureSupportFor?.(runtime) ?? options.pureSupport ?? READY_PURE_SUPPORT,
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
     probe:
       options.probe ??
@@ -124,7 +152,9 @@ function readyDiscovery(runtime: RuntimeView): DiscoveryView {
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: runtime.entry, status: "ready", reason: "none", support: READY_SUPPORT }],
+    adaptations: [
+      { entry: runtime.entry, status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra(runtime.entry) },
+    ],
     spellings: [{ spelling: runtime.entry, entry: runtime.entry }],
   };
 }
@@ -193,13 +223,13 @@ const DISCOVERY_SPELLINGS = [
 ];
 
 const DISCOVERY_ADAPTATIONS = [
-  { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT },
-  { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-  { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-  { entry: "dsh", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-  { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
-  { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
-  { entry: "pi", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
+  { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
+  { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+  { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+  { entry: "dsh", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+  { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+  { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+  { entry: "pi", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
 ];
 
 const DISCOVERY_TEMPLATE: DiscoveryView = {
@@ -235,9 +265,9 @@ const INSPECTION_DISCOVERY: DiscoveryView = {
   probeFailed: ["hermes"],
   untrusted: ["grok"],
   adaptations: [
-    { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
-    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
+    { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
   ],
   spellings: [
     { spelling: "kimi", entry: "kimi" },
@@ -252,8 +282,8 @@ const ATTENTION_RETRY_INITIAL: DiscoveryView = {
   probeFailed: ["hermes"],
   untrusted: ["grok"],
   adaptations: [
-    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
-    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
+    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
   ],
   spellings: [
     { spelling: "grok", entry: "grok" },
@@ -266,8 +296,8 @@ const ATTENTION_RETRY_REFRESHED: DiscoveryView = {
   runtimes: [{ handle: "rt_00000000000000000000000000000301", entry: "hermes" }],
   probeFailed: [],
   adaptations: [
-    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
-    { entry: "hermes", status: "ready", reason: "none", support: READY_SUPPORT },
+    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "hermes", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
   ],
 };
 
@@ -294,8 +324,6 @@ const OMP_CAPTURE_SUPPORT: CapabilitySupportView = {
 const CODEX_CAPTURE_SUPPORT: CapabilitySupportView = {
   streaming: "supported",
   cancel: "unobserved",
-  zeroToolSeal: "protocol_unsupported",
-  destinationAttestation: "unobserved",
   permissionPolicy: "supported",
   mcpInjection: "protocol_unsupported",
   resume: "not_implemented",
@@ -304,8 +332,6 @@ const CODEX_CAPTURE_SUPPORT: CapabilitySupportView = {
 const OPENCODE_CAPTURE_SUPPORT: CapabilitySupportView = {
   streaming: "supported",
   cancel: "supported",
-  zeroToolSeal: "not_implemented",
-  destinationAttestation: "not_implemented",
   permissionPolicy: "not_implemented",
   mcpInjection: "not_implemented",
   resume: "not_implemented",
@@ -317,21 +343,27 @@ const CAPTURE_SUPPORTS: Record<string, CapabilitySupportView> = {
   opencode: OPENCODE_CAPTURE_SUPPORT,
 };
 
+const CAPTURE_PURE_SUPPORTS: Record<string, PureReasoningSupportView> = {
+  omp: READY_PURE_SUPPORT,
+  codex: { zeroToolSeal: "protocol_unsupported", destinationAttestation: "unobserved" },
+  opencode: { zeroToolSeal: "not_implemented", destinationAttestation: "not_implemented" },
+};
+
 const CAPTURE_DISCOVERY: DiscoveryView = {
   runtimes: [OMP_RUNTIME, CAPTURE_CODEX_RUNTIME, OPENCODE_RUNTIME],
   notInstalled: ["kimi", "claude", "dsh"],
   probeFailed: ["hermes", "pi"],
   untrusted: ["grok"],
   adaptations: [
-    { entry: "omp", status: "ready", reason: "none", support: OMP_CAPTURE_SUPPORT },
-    { entry: "codex", status: "ready", reason: "none", support: CODEX_CAPTURE_SUPPORT },
-    { entry: "opencode", status: "ready", reason: "none", support: OPENCODE_CAPTURE_SUPPORT },
-    { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-    { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-    { entry: "dsh", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
-    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
-    { entry: "pi", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
+    { entry: "omp", status: "ready", reason: "none", support: OMP_CAPTURE_SUPPORT, ...adaptationExtra("omp") },
+    { entry: "codex", status: "ready", reason: "none", support: CODEX_CAPTURE_SUPPORT, ...adaptationExtra("codex") },
+    { entry: "opencode", status: "ready", reason: "none", support: OPENCODE_CAPTURE_SUPPORT, ...adaptationExtra("opencode") },
+    { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "dsh", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "pi", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
   ],
   spellings: [
     ...DISCOVERY_SPELLINGS,
@@ -339,9 +371,65 @@ const CAPTURE_DISCOVERY: DiscoveryView = {
   ],
 };
 
+const AC5_CODEX_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000204",
+  entry: "codex",
+};
+const AC5_OMP_RUNTIME: RuntimeView = {
+  handle: "rt_00000000000000000000000000000205",
+  entry: "omp",
+};
+const AC5_AGENTIC_SUPPORT: CapabilitySupportView = {
+  streaming: "supported",
+  cancel: "supported",
+  permissionPolicy: "supported",
+  mcpInjection: "supported",
+  resume: "supported",
+};
+const AC5_OMP_SUPPORT: CapabilitySupportView = {
+  streaming: "supported",
+  cancel: "supported",
+  permissionPolicy: "not_implemented",
+  mcpInjection: "not_implemented",
+  resume: "not_implemented",
+};
+const AC5_CODEX_PURE_SUPPORT: PureReasoningSupportView = {
+  zeroToolSeal: "protocol_unsupported",
+  destinationAttestation: "protocol_unsupported",
+};
+const AC5_DISCOVERY: DiscoveryView = {
+  runtimes: [AC5_CODEX_RUNTIME, AC5_OMP_RUNTIME],
+  notInstalled: [],
+  probeFailed: [],
+  untrusted: [],
+  adaptations: [
+    {
+      entry: "codex",
+      status: "ready",
+      reason: "none",
+      support: AC5_AGENTIC_SUPPORT,
+      supportedProfiles: profilesForEntry("codex"),
+      pureReasoningSupport: AC5_CODEX_PURE_SUPPORT,
+    },
+    {
+      entry: "omp",
+      status: "ready",
+      reason: "none",
+      support: AC5_OMP_SUPPORT,
+      supportedProfiles: profilesForEntry("omp"),
+      pureReasoningSupport: READY_PURE_SUPPORT,
+    },
+  ],
+  spellings: [
+    { spelling: "codex", entry: "codex" },
+    { spelling: "omp", entry: "omp" },
+  ],
+};
+
 function captureHub(): AgentsHub {
   return fakeHub(CAPTURE_DISCOVERY, {
     supportFor: (runtime) => CAPTURE_SUPPORTS[runtime.entry] ?? READY_SUPPORT,
+    pureSupportFor: (runtime) => CAPTURE_PURE_SUPPORTS[runtime.entry] ?? READY_PURE_SUPPORT,
     listModels: async (runtime) =>
       runtime.entry === "omp" ? catalog381() : EMPTY_CATALOG,
   });
@@ -369,7 +457,7 @@ function createScenarioHub(): AgentsHub {
         probeFailed: [],
         untrusted: [],
         adaptations: [
-          { entry: "devin", status: "unadapted", reason: "driver_not_registered", support: READY_SUPPORT },
+          { entry: "devin", status: "unadapted", reason: "driver_not_registered", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
         ],
         spellings: [{ spelling: "devin", entry: "devin" }],
       });
@@ -384,6 +472,24 @@ function createScenarioHub(): AgentsHub {
     }
     case "capture":
       return captureHub();
+    case "loopback-agentic":
+      return fakeHub({
+        runtimes: [{ handle: "rt_00000000000000000000000000000206", entry: "fixture-scripted" }],
+        notInstalled: [],
+        probeFailed: [],
+        untrusted: [],
+        adaptations: [
+          {
+            entry: "fixture-scripted",
+            status: "ready",
+            reason: "none",
+            support: READY_SUPPORT,
+            supportedProfiles: ["agentic"],
+            pureReasoningSupport: READY_PURE_SUPPORT,
+          },
+        ],
+        spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
+      });
     case "omp-probe":
       return fakeHub(readyDiscovery(OMP_RUNTIME), {
         capabilities: { ...READY_CAPABILITIES, permissionPolicy: false },
@@ -393,13 +499,23 @@ function createScenarioHub(): AgentsHub {
           driver: "omp-rpc",
           negotiated: { ...READY_CAPABILITIES, permissionPolicy: false },
           support: OMP_CAPTURE_SUPPORT,
+          supportedProfiles: profilesForEntry(OMP_RUNTIME.entry),
+          pureReasoningSupport: READY_PURE_SUPPORT,
           handshakeMs: 7.5,
         }),
+      });
+    case "ac5":
+      return fakeHub(AC5_DISCOVERY, {
+        supportFor: (runtime) =>
+          runtime.entry === "omp" ? AC5_OMP_SUPPORT : AC5_AGENTIC_SUPPORT,
+        pureSupportFor: (runtime) =>
+          runtime.entry === "omp" ? READY_PURE_SUPPORT : AC5_CODEX_PURE_SUPPORT,
       });
     case "support-mixed":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {
         capabilities: MIXED_CAPABILITIES,
         support: MIXED_SUPPORT,
+        pureSupport: MIXED_PURE_SUPPORT,
         probe: async () => ({
           runtime: CODEX_RUNTIME,
           driver: "acp",
@@ -407,11 +523,14 @@ function createScenarioHub(): AgentsHub {
           support: {
             streaming: "supported",
             cancel: "supported",
-            zeroToolSeal: "protocol_unsupported",
-            destinationAttestation: "protocol_unsupported",
             permissionPolicy: "supported",
             mcpInjection: "supported",
             resume: "not_implemented",
+          },
+          supportedProfiles: profilesForEntry(CODEX_RUNTIME.entry),
+          pureReasoningSupport: {
+            zeroToolSeal: "protocol_unsupported",
+            destinationAttestation: "protocol_unsupported",
           },
           handshakeMs: 12.5,
         }),

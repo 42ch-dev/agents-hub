@@ -9,8 +9,10 @@ import type {
   FrameView,
   ModelCatalogView,
   ProbeView,
+  PureReasoningSupportView,
   ReclaimProofView,
   RuntimeView,
+  SessionProfileView,
 } from "agents-hub";
 import {
   ADAPTATION_LEGEND_GROUPS,
@@ -33,10 +35,16 @@ import {
   createStore,
   destinationDisplay,
   destinationInfoText,
+  entryProfiles,
   filteredCatalogProviders,
+  filterRowsByProfile,
+  inspectorProfile,
   loopbackDefaults,
+  primaryProfile,
   probeMode,
+  PROFILE_ORDER,
   resolveSpelling,
+  runtimeProfileGroups,
   taskReasonCategory,
   validateDestination,
   zeroCostBlock,
@@ -89,8 +97,6 @@ const OMP_RUNTIME: RuntimeView = {
 const UNMANAGED_CAPABILITIES: CapabilityView = {
   streaming: true,
   cancel: true,
-  zeroToolSeal: true,
-  destinationAttestation: true,
   permissionPolicy: false,
   mcpInjection: false,
   resume: false,
@@ -99,11 +105,35 @@ const READY_CAPABILITIES: CapabilityView = { ...UNMANAGED_CAPABILITIES, permissi
 const READY_SUPPORT: CapabilitySupportView = {
   streaming: "supported",
   cancel: "supported",
-  zeroToolSeal: "supported",
-  destinationAttestation: "supported",
   permissionPolicy: "supported",
   mcpInjection: "not_implemented",
   resume: "not_implemented",
+};
+const READY_PURE_SUPPORT: PureReasoningSupportView = {
+  zeroToolSeal: "supported",
+  destinationAttestation: "supported",
+};
+const MIXED_PURE_SUPPORT: PureReasoningSupportView = {
+  zeroToolSeal: "protocol_unsupported",
+  destinationAttestation: "unobserved",
+};
+function profilesForEntry(entry: string): SessionProfileView[] {
+  if (entry === "codex") return ["agentic", "one_shot"];
+  if (entry === "omp") return ["pure_reasoning"];
+  if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning"];
+  return ["agentic"];
+}
+
+function adaptationExtra(entry: string) {
+  return {
+    supportedProfiles: profilesForEntry(entry),
+    pureReasoningSupport: READY_PURE_SUPPORT,
+  };
+}
+
+const ADAPTATION_EXTRA = {
+  supportedProfiles: profilesForEntry("acp"),
+  pureReasoningSupport: READY_PURE_SUPPORT,
 };
 const UNMANAGED_SUPPORT: CapabilitySupportView = {
   ...READY_SUPPORT,
@@ -112,8 +142,6 @@ const UNMANAGED_SUPPORT: CapabilitySupportView = {
 const OMP_SUPPORT: CapabilitySupportView = {
   streaming: "supported",
   cancel: "supported",
-  zeroToolSeal: "supported",
-  destinationAttestation: "supported",
   permissionPolicy: "not_implemented",
   mcpInjection: "not_implemented",
   resume: "not_implemented",
@@ -144,6 +172,7 @@ type FakeSession = {
 type FakeHubOptions = {
   capabilities?: CapabilityView;
   support?: CapabilitySupportView;
+  pureSupport?: PureReasoningSupportView;
   catalog?: ModelCatalogView;
   discover?: () => Promise<DiscoveryView>;
   listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
@@ -156,6 +185,8 @@ function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): Agents
     discover: options.discover ?? (async () => discovery),
     capabilities: () => options.capabilities ?? READY_CAPABILITIES,
     capabilitySupport: () => options.support ?? READY_SUPPORT,
+    supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
+    pureReasoningSupport: () => options.pureSupport ?? READY_PURE_SUPPORT,
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
     probe:
       options.probe ??
@@ -199,7 +230,9 @@ function readyDiscovery(runtime: RuntimeView = FIXTURE_RUNTIME): DiscoveryView {
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: runtime.entry, status: "ready", reason: "none", support: READY_SUPPORT }],
+    adaptations: [
+      { entry: runtime.entry, status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra(runtime.entry) },
+    ],
     spellings: [{ spelling: runtime.entry, entry: runtime.entry }],
   };
 }
@@ -308,24 +341,27 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(app.enabled("id:profile-one_shot")).toBe(false);
   const loopbackTexts = app.texts();
   for (const label of [
-    "Isolated no-tools reasoning",
-    "Use tools in an agent session",
     "Chat with streaming replies",
     "Stop a reply mid-way",
-    "Keep isolated turns free of tools and history",
-    "Verify the destination before each prompt",
     "Permission mode: deny all / allow all",
     "Attach MCP tool servers",
     "Resume an earlier conversation",
   ]) {
     expect(loopbackTexts).toContain(label);
   }
+  for (const hidden of [
+    "Isolated no-tools reasoning",
+    "Use tools in an agent session",
+    "Keep isolated turns free of tools and history",
+    "Verify the destination before each prompt",
+    "Get a structured reply",
+    "Finish within the time limit",
+  ]) {
+    expect(loopbackTexts).not.toContain(hidden);
+  }
   for (const technicalId of [
-    "pureReasoning",
     "streaming",
     "cancel",
-    "zeroToolSeal",
-    "destinationAttestation",
     "permissionPolicy",
     "mcpInjection",
     "resume",
@@ -336,7 +372,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(app.accessibility("id:cap-reason-mcpInjection")?.name).toBe("Not implemented yet (planned)");
   expect(app.accessibility("id:cap-reason-resume")?.name).toBe("Not implemented yet (planned)");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
-    "Ready to chat · 5 of 7 capabilities",
+    "Ready to chat · 3 of 5 capabilities",
   );
 
   await app.press("id:probe-button");
@@ -353,41 +389,47 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   if (app.shows("id:runtime-omp")) {
     await app.press("id:runtime-omp");
     await app.waitUntil(
-      () => app.shows("id:cap-permissionPolicy") && !app.enabled("id:policy-allowAll"),
+      () => app.shows("id:cap-reason-zeroToolSeal") && !app.enabled("id:policy-allowAll"),
       { timeout: 15_000 },
     );
     expect(app.enabled("id:policy-allowAll")).toBe(false);
-    expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe(
-      "Not implemented yet (planned)",
-    );
+    expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
+    expect(app.accessibility("id:cap-reason-zeroToolSeal")?.name).toBe("✓");
+    expect(app.accessibility("id:cap-reason-destinationAttestation")?.name).toBe("✓");
     expect(app.accessibility("id:inspector-status")?.name).toBe(
-      "Ready to chat · 4 of 7 capabilities",
+      "Ready to chat · 3 of 3 capabilities",
     );
-    expect(app.accessibility("id:cap-reason-agentic")?.name).toBe(
-      "Not possible with this runtime's protocol",
-    );
+    expect(app.shows("id:cap-reason-agentic")).toBe(false);
+    expect(app.shows("id:cap-reason-permissionPolicy")).toBe(false);
+    expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+    expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
   }
 });
 
-test("omp agentic is protocol-unsupported in Inspector and ProbeResult", async () => {
+test("omp Inspector and ProbeResult stay PureReasoning-scoped with no protocol-unsupported noise", async () => {
   const app = await launchHarness("omp-probe");
-  await app.waitFor("id:cap-reason-agentic", { timeout: 30_000 });
-  expect(app.texts()).toContain("Ready to chat · 4 of 7 capabilities");
-  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
-  expect(app.accessibility("id:cap-reason-pureReasoning")?.name).toBe("✓");
-  expect(app.accessibility("id:cap-reason-agentic")?.name).toBe(
-    "Not possible with this runtime's protocol",
-  );
-  expect(app.viewStyle("id:cap-reason-agentic")?.backgroundColor).toBe("#f2f2f7ff");
+  await app.waitFor("id:cap-reason-zeroToolSeal", { timeout: 30_000 });
+  expect(app.texts()).toContain("Ready to chat · 3 of 3 capabilities");
+  expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
+  expect(app.shows("id:inspector-profile-badge-one_shot")).toBe(false);
+  for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  for (const key of ["cancel", "permissionPolicy", "mcpInjection", "resume", "outputSchema", "deadline"]) {
+    expect(app.shows(`id:cap-reason-${key}`)).toBe(false);
+  }
+  expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 
   await app.press("id:probe-button");
   await app.waitFor("id:probe-result", { timeout: 15_000 });
-  expect(app.accessibility("id:probe-cap-reason-streaming")?.name).toBe("✓");
-  expect(app.accessibility("id:probe-cap-reason-pureReasoning")?.name).toBe("✓");
-  expect(app.accessibility("id:probe-cap-reason-agentic")?.name).toBe(
-    "Not possible with this runtime's protocol",
-  );
-  expect(app.viewStyle("id:probe-cap-reason-agentic")?.backgroundColor).toBe("#f2f2f7ff");
+  for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
+    expect(app.accessibility(`id:probe-cap-reason-${key}`)?.name).toBe("✓");
+  }
+  for (const key of ["agentic", "pureReasoning", "cancel", "outputSchema"]) {
+    expect(app.shows(`id:probe-cap-reason-${key}`)).toBe(false);
+  }
+  expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 });
 
 test("fixture-scripted permission modes decide allowAll and denyAll with full reclaim proof", async () => {
@@ -482,9 +524,16 @@ test("streaming frames, pure_reasoning refusal cards and probe refusal render st
 
 });
 
-test("adaptation controls and agentic task stay separated from permissionPolicy", () => {
-  const tasks = capabilityTasks(UNMANAGED_CAPABILITIES, UNMANAGED_SUPPORT);
-  expect(tasks.find((task) => task.key === "agentic")?.category).toBe("supported");
+test("adaptation controls stay separated from permissionPolicy in Agentic tasks", () => {
+  const tasks = capabilityTasks(UNMANAGED_SUPPORT, "agentic");
+  expect(tasks.map((task) => task.key)).toEqual([
+    "streaming",
+    "cancel",
+    "permissionPolicy",
+    "mcpInjection",
+    "resume",
+  ]);
+  expect(tasks.find((task) => task.key === "streaming")?.category).toBe("supported");
   expect(tasks.find((task) => task.key === "permissionPolicy")?.category).toBe("not-implemented");
 
   expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
@@ -584,7 +633,7 @@ test("unsupported model catalog shows explicit reason and disables Customize wit
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
-  expect(app.accessibility("id:cap-reason-agentic")?.name).toBe("✓");
+  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
   expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe("✓");
 
   await app.fake("agents-hub", "script", ["catalog unsupported"]);
@@ -592,7 +641,7 @@ test("unsupported model catalog shows explicit reason and disables Customize wit
   await app.waitFor("id:catalog-unsupported", { timeout: 15_000 });
   const texts = app.texts();
   expect(texts).toContain(CATALOG_UNSUPPORTED_COPY);
-  expect(app.accessibility("id:cap-reason-agentic")?.name).toBe("✓");
+  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
   expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe("✓");
   expect(app.enabled("id:catalog-customize")).toBe(false);
   expect(app.shows("id:consent-provider")).toBe(false);
@@ -723,8 +772,8 @@ test("bucket aliases resolve through spellings without reordering", () => {
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-      { entry: "hermes", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+      { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "hermes", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
     spellings: [
       { spelling: "claude", entry: "claude" },
@@ -739,6 +788,7 @@ test("bucket aliases resolve through spellings without reordering", () => {
     status: "unadapted",
     reason: "not_installed",
     support: READY_SUPPORT,
+    ...ADAPTATION_EXTRA,
   });
   const rows = bucketRows(discovery, "notInstalled");
   expect(rows.map((row) => row.spelling)).toEqual(["claude", "hermes"]);
@@ -752,15 +802,27 @@ test("bucket aliases resolve through spellings without reordering", () => {
 test("zero-cost blocking matrix and probe retry mode", () => {
   const local = loopbackDefaults();
   const remote = { ...local, baseUrl: "https://api.example.com/v1" };
-  expect(zeroCostBlock("real", "codex", "agentic", remote)).toBeNull();
-  expect(zeroCostBlock("loopback", "fixture-scripted", "agentic", remote)).toBeNull();
-  expect(zeroCostBlock("loopback", "fixture-scripted", "pure_reasoning", remote)).toBeNull();
-  expect(zeroCostBlock("loopback", "fixture-scripted", "one_shot", remote)).toBe(ZERO_COST_GUARD_COPY);
-  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", local)).toBeNull();
-  expect(zeroCostBlock("loopback", "omp", "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
-  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", remote)).toBe(ZERO_COST_GUARD_COPY);
-  expect(zeroCostBlock("loopback", "codex", "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
-  expect(zeroCostBlock("loopback", null, "agentic", local)).toBe(ZERO_COST_GUARD_COPY);
+  expect(zeroCostBlock("real", "codex", "agentic", remote, profilesForEntry("codex"))).toBeNull();
+  expect(
+    zeroCostBlock("loopback", "fixture-scripted", "agentic", remote, profilesForEntry("fixture-scripted")),
+  ).toBeNull();
+  expect(
+    zeroCostBlock("loopback", "fixture-scripted", "pure_reasoning", remote, profilesForEntry("fixture-scripted")),
+  ).toBeNull();
+  expect(
+    zeroCostBlock("loopback", "fixture-scripted", "one_shot", remote, profilesForEntry("fixture-scripted")),
+  ).toBe(ZERO_COST_GUARD_COPY);
+  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", local, profilesForEntry("omp"))).toBeNull();
+  expect(zeroCostBlock("loopback", "omp", "agentic", local, profilesForEntry("omp"))).toBe(
+    ZERO_COST_GUARD_COPY,
+  );
+  expect(zeroCostBlock("loopback", "omp", "pure_reasoning", remote, profilesForEntry("omp"))).toBe(
+    ZERO_COST_GUARD_COPY,
+  );
+  expect(zeroCostBlock("loopback", "codex", "agentic", local, profilesForEntry("codex"))).toBe(
+    ZERO_COST_GUARD_COPY,
+  );
+  expect(zeroCostBlock("loopback", null, "agentic", local, [])).toBe(ZERO_COST_GUARD_COPY);
   expect(probeMode("probe_failed", false)).toBe("retry");
   expect(probeMode("probe_failed", true)).toBe("probe");
   expect(probeMode("ready", true)).toBe("probe");
@@ -775,9 +837,9 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT },
+      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
+      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -808,7 +870,15 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
     baseUrl: "https://fixture.invalid",
   });
   expect(adaptationControls("ready").session).toBe(true);
-  expect(zeroCostBlock("loopback", "fixture-scripted", "agentic", store.effectiveConsent())).toBe(null);
+  expect(
+    zeroCostBlock(
+      "loopback",
+      "fixture-scripted",
+      "agentic",
+      store.effectiveConsent(),
+      profilesForEntry("fixture-scripted"),
+    ),
+  ).toBe(null);
 
   store.selectRuntime(CODEX_RUNTIME, "loopback");
   await store.openSession();
@@ -820,10 +890,52 @@ test("zero-cost mode clears real selection and only keeps fixture or local omp",
   expect(store.effectiveConsent().baseUrl).toBe("http://127.0.0.1:43117/v1");
   expect(store.profile()).toBe("pure_reasoning");
   expect(store.policyChoice()).toBe("none");
-  expect(zeroCostBlock("loopback", "omp", store.profile(), store.effectiveConsent())).toBe(null);
+  expect(
+    zeroCostBlock("loopback", "omp", store.profile(), store.effectiveConsent(), profilesForEntry("omp")),
+  ).toBe(null);
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
   store.dispose();
+});
+
+test("real mode selection resets an incompatible Console profile to a supported choice", async () => {
+  const discovery: DiscoveryView = {
+    runtimes: [CODEX_RUNTIME, OMP_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
+      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
+    ],
+    spellings: [
+      { spelling: "codex", entry: "codex" },
+      { spelling: "omp", entry: "omp" },
+    ],
+  };
+  const store = createStore(async () => fakeHub(discovery));
+  await store.discover();
+  await settle();
+  expect(store.mode()).toBe("real");
+  expect(store.selectedRuntime()?.entry).toBe("codex");
+  expect(store.profile()).toBe("agentic");
+  store.selectRuntime(OMP_RUNTIME, "real");
+  await settle();
+  expect(store.profile()).toBe("pure_reasoning");
+  store.selectRuntime(CODEX_RUNTIME, "real");
+  await settle();
+  expect(store.profile()).toBe("agentic");
+  store.dispose();
+});
+
+test("loopback disables Pure Reasoning when supportedProfiles excludes it", async () => {
+  const app = await launchHarness("loopback-agentic");
+  await app.waitFor("id:mode-loopback", { timeout: 30_000 });
+  await app.press("id:mode-loopback");
+  await app.waitFor("id:cap-permissionPolicy");
+  expect(app.enabled("id:profile-agentic")).toBe(true);
+  expect(app.enabled("id:profile-pure_reasoning")).toBe(false);
+  expect(app.enabled("id:profile-one_shot")).toBe(false);
 });
 
 test("unmanaged runtime keeps agentic controls and surfaces probe refusal", async () => {
@@ -832,7 +944,7 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT }],
+    adaptations: [{ entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") }],
     spellings: [{ spelling: "omp", entry: "omp" }],
   };
   const store = createStore(async () =>
@@ -848,13 +960,22 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
   await settle();
   expect(store.selectedRuntime()?.entry).toBe("omp");
   expect(store.capabilitySupport()).toEqual(UNMANAGED_SUPPORT);
+  expect(inspectorProfile("all", store.supportedProfiles())).toBe("pure_reasoning");
+  expect(inspectorProfile("one_shot", store.supportedProfiles())).toBe("pure_reasoning");
   const tasks = capabilityTasks(
-    store.capabilities()!,
     store.capabilitySupport(),
-    store.selected()?.entry ?? null,
+    inspectorProfile("all", store.supportedProfiles()),
+    store.supportedProfiles(),
+    null,
+    store.pureReasoningSupport(),
   );
-  expect(tasks.find((task) => task.key === "agentic")?.category).toBe("protocol-unsupported");
-  expect(tasks.find((task) => task.key === "permissionPolicy")?.category).toBe("not-implemented");
+  expect(tasks.map((task) => task.key)).toEqual([
+    "streaming",
+    "zeroToolSeal",
+    "destinationAttestation",
+  ]);
+  expect(tasks.every((task) => task.category === "supported")).toBe(true);
+  expect(tasks.find((task) => task.key === "permissionPolicy")).toBe(undefined);
   expect(adaptationFor(store.discovery(), "omp")?.status).toBe("ready");
   expect(adaptationControls("ready")).toEqual({ probe: true, session: true });
   expect(adaptationCopy("ready", "none")).toBe("Driver registered and runtime discovered; per-capability support is shown in the task list.");
@@ -912,9 +1033,9 @@ test("null catalog fields display not provided and loopback preset stays concret
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT },
+      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
+      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -959,9 +1080,9 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
     probeFailed: ["hermes"],
     untrusted: [],
     adaptations: [
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
     spellings: [
       { spelling: "fixture-scripted", entry: "fixture-scripted" },
@@ -985,6 +1106,7 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
     status: "unadapted",
     reason: "not_installed",
     support: READY_SUPPORT,
+    ...ADAPTATION_EXTRA,
   });
   expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
   expect(adaptationControls("unadapted")).toEqual({
@@ -1002,6 +1124,7 @@ test("bucket rows enter inspection state without a runtime handle", async () => 
     status: "probe_failed",
     reason: "discovery_probe_failed",
     support: READY_SUPPORT,
+    ...ADAPTATION_EXTRA,
   });
   expect(adaptationCopy("probe_failed", "discovery_probe_failed")).toBe(
     "Probe failed: capabilities are unconfirmed. Probe again.",
@@ -1021,9 +1144,9 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     probeFailed: ["hermes"],
     untrusted: [],
     adaptations: [
-      { entry: "omp", status: "ready", reason: "", support: READY_SUPPORT },
-      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
+      { entry: "omp", status: "ready", reason: "", support: READY_SUPPORT, ...adaptationExtra("omp") },
+      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
     spellings: [
       { spelling: "omp", entry: "omp" },
@@ -1034,8 +1157,6 @@ test("stale probe completions cannot repopulate inspection selection", async () 
   const capabilities = {
     streaming: true,
     cancel: true,
-    zeroToolSeal: true,
-    destinationAttestation: true,
     permissionPolicy: true,
     mcpInjection: false,
     resume: false,
@@ -1050,6 +1171,8 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     },
     capabilities: () => capabilities,
     capabilitySupport: () => READY_SUPPORT,
+    supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
+    pureReasoningSupport: () => READY_PURE_SUPPORT,
     listModels: async () => ({
       providers: [],
       source: "fixture",
@@ -1081,6 +1204,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     driver: "acp",
     negotiated: capabilities,
     support: READY_SUPPORT,
+    ...ADAPTATION_EXTRA,
     handshakeMs: 1,
   };
   pending[0].resolve(probeView);
@@ -1138,8 +1262,8 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
     spellings: [
       { spelling: "fixture-scripted", entry: "fixture-scripted" },
@@ -1158,6 +1282,7 @@ test("alias spelling inspection selects the mapped adaptation tag", async () => 
     status: "unadapted",
     reason: "not_installed",
     support: READY_SUPPORT,
+    ...ADAPTATION_EXTRA,
   });
   expect(adaptationCopy("unadapted", "not_installed")).toBe("Not installed on this host.");
   expect(adaptationControls("unadapted")).toEqual({
@@ -1173,7 +1298,7 @@ test("refused session close keeps the session open and retry succeeds", async ()
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT }],
+    adaptations: [{ entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
     spellings: [{ spelling: "fixture-scripted", entry: "fixture-scripted" }],
   };
   let closeAttempts = 0;
@@ -1224,8 +1349,8 @@ test("one_shot turns send outputSchema and deadlineMs and agentic sends permissi
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT },
+      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
     ],
     spellings: [
       { spelling: "codex", entry: "codex" },
@@ -1303,11 +1428,11 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
     { spelling: "probe-x", entry: "probe-x" },
   ];
   const adaptations = [
-    { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT },
-    { entry: "kimi", status: "ready", reason: "none", support: READY_SUPPORT },
-    { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-    { entry: "hermes", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
-    { entry: "probe-x", status: "ready", reason: "none", support: READY_SUPPORT },
+    { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
+    { entry: "kimi", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "claude", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "hermes", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+    { entry: "probe-x", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
   ];
   const runtime = {
     handle: "rt_00000000000000000000000000000001",
@@ -1374,7 +1499,7 @@ test("canonical sidebar aggregates aliases, suppresses verified entries and neve
     notInstalled: [],
     probeFailed: ["hermes"],
     untrusted: [],
-    adaptations: [{ entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT }],
+    adaptations: [{ entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
     spellings: [{ spelling: "hermes", entry: "hermes" }],
   });
   expect(probeOnly[0].bucket).toBe("probeFailed");
@@ -1544,6 +1669,184 @@ test("inspection selection disables console, permission and prompt for not-insta
   }
 });
 
+test("profile selector groups hosts and filters strictly from DTO profiles", async () => {
+  const app = await launchHarness("capture");
+  await app.waitFor("id:runtime-codex", { timeout: 30_000 });
+  await app.waitFor("id:runtime-omp");
+  expect(app.shows("id:profile-selector")).toBe(true);
+  for (const filter of ["all", "agentic", "one_shot", "pure_reasoning"]) {
+    expect(app.shows(`id:profile-filter-${filter}`)).toBe(true);
+  }
+  expect(app.texts()).toContain("All");
+  expect(app.texts()).toContain("Agentic");
+  expect(app.texts()).toContain("One-Shot");
+  expect(app.texts()).toContain("Pure Reasoning");
+
+  // All: one row per host under its primary profile, secondary badge for codex.
+  expect(app.shows("id:profile-group-agentic")).toBe(true);
+  expect(app.shows("id:profile-group-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-group-one_shot")).toBe(false);
+  expect(app.count("id:runtime-codex")).toBe(1);
+  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-agentic")).toBe(false);
+  expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
+
+  // Pure Reasoning: strict filter, only omp remains; empty attention is hidden.
+  await app.press("id:profile-filter-pure_reasoning");
+  await app.waitUntil(() => !app.shows("id:runtime-codex"), { timeout: 5_000 });
+  expect(app.shows("id:profile-group-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-group-agentic")).toBe(false);
+  expect(app.shows("id:runtime-omp")).toBe(true);
+  expect(app.shows("id:runtime-opencode")).toBe(false);
+  expect(app.shows("id:bucket-attention")).toBe(false);
+  expect(app.texts()).toContain("Discovered 1 verified · 0 not installed · 0 need attention");
+
+  // One-Shot: codex only, no secondary badge inside a specific Profile tab.
+  await app.press("id:profile-filter-one_shot");
+  await app.waitUntil(
+    () => app.shows("id:runtime-codex") && !app.shows("id:runtime-omp"),
+    { timeout: 5_000 },
+  );
+  expect(app.shows("id:profile-group-one_shot")).toBe(true);
+  expect(app.shows("id:profile-group-agentic")).toBe(false);
+  expect(app.count("id:runtime-codex")).toBe(1);
+  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(false);
+  expect(app.shows("id:runtime-opencode")).toBe(false);
+
+  // Agentic: codex + opencode, not-installed stays collapsed, attention stays conditional.
+  await app.press("id:profile-filter-agentic");
+  await app.waitUntil(
+    () => app.shows("id:runtime-opencode") && !app.shows("id:runtime-omp"),
+    { timeout: 5_000 },
+  );
+  expect(app.shows("id:runtime-codex")).toBe(true);
+  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(false);
+  expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
+  expect(app.texts()).toContain("Discovered 2 verified · 3 not installed · 3 need attention");
+  await app.press("id:bucket-notInstalled-toggle");
+  await app.waitFor("id:bucket-row-notInstalled-kimi");
+
+  // All restores the single codex row with its secondary badge.
+  await app.press("id:profile-filter-all");
+  await app.waitUntil(
+    () => app.shows("id:runtime-omp") && app.shows("id:runtime-opencode"),
+    { timeout: 5_000 },
+  );
+  expect(app.count("id:runtime-codex")).toBe(1);
+  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(true);
+  expect(app.shows("id:profile-group-one_shot")).toBe(false);
+  expect(app.shows("id:bucket-attention")).toBe(true);
+});
+
+test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 OneShot without noise", async () => {
+  const app = await launchHarness("ac5");
+  await app.waitFor("id:runtime-codex", { timeout: 30_000 });
+  await app.waitFor("id:cap-reason-streaming");
+
+  // Agentic: 5 core capabilities only; codex PureReasoning protocol_unsupported never leaks.
+  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-one_shot")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(false);
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 5 of 5 capabilities",
+  );
+  expect(countLayoutTestIDs(app.layoutTree(), "cap-reason-")).toBe(5);
+  for (const key of ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  for (const key of ["zeroToolSeal", "destinationAttestation", "outputSchema", "deadline"]) {
+    expect(app.shows(`id:cap-${key}`)).toBe(false);
+  }
+  expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
+
+  // One-Shot: streaming + existing OneShot outputSchema/deadline.
+  await app.press("id:profile-filter-one_shot");
+  await app.waitFor("id:cap-reason-outputSchema");
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 3 of 3 capabilities",
+  );
+  expect(countLayoutTestIDs(app.layoutTree(), "cap-reason-")).toBe(3);
+  for (const key of ["streaming", "outputSchema", "deadline"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  for (const key of ["cancel", "permissionPolicy", "resume", "zeroToolSeal", "destinationAttestation"]) {
+    expect(app.shows(`id:cap-reason-${key}`)).toBe(false);
+  }
+  expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
+
+  // PureReasoning: only for omp (DTO supportedProfiles).
+  await app.press("id:profile-filter-pure_reasoning");
+  await app.press("id:runtime-omp");
+  await app.waitFor("id:cap-reason-zeroToolSeal");
+  expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-agentic")).toBe(false);
+  expect(app.shows("id:inspector-profile-badge-one_shot")).toBe(false);
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 3 of 3 capabilities",
+  );
+  expect(countLayoutTestIDs(app.layoutTree(), "cap-reason-")).toBe(3);
+  for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  for (const key of ["cancel", "permissionPolicy", "mcpInjection", "resume", "outputSchema", "deadline"]) {
+    expect(app.shows(`id:cap-reason-${key}`)).toBe(false);
+  }
+  expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
+
+  expect(app.accessibility("id:capability-table-toggle")?.expanded).toBe(false);
+  await app.press("id:capability-table-toggle");
+  await app.waitFor("id:capability-table");
+  expect(app.accessibility("id:capability-table-toggle")?.expanded).toBe(true);
+  for (const key of ["streaming", "zeroToolSeal", "destinationAttestation"]) {
+    expect(app.count(`id:capability-row-${key}`)).toBe(1);
+  }
+  for (const key of ["cancel", "permissionPolicy", "outputSchema", "deadline"]) {
+    expect(app.shows(`id:capability-row-${key}`)).toBe(false);
+  }
+});
+
+test("runtimeProfileGroups derives primary groups and strict filters from supportedProfiles", () => {
+  const discovery: DiscoveryView = {
+    runtimes: [CODEX_RUNTIME, OMP_RUNTIME, FIXTURE_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      { entry: "codex", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("codex") },
+      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("fixture-scripted") },
+    ],
+    spellings: [
+      { spelling: "codex", entry: "codex" },
+      { spelling: "omp", entry: "omp" },
+      { spelling: "oh-my-pi", entry: "omp" },
+      { spelling: "fixture-scripted", entry: "fixture-scripted" },
+    ],
+  };
+  expect(PROFILE_ORDER).toEqual(["agentic", "one_shot", "pure_reasoning"]);
+  expect(primaryProfile([])).toBe("agentic");
+  expect(entryProfiles(discovery, "oh-my-pi")).toEqual(["pure_reasoning"]);
+  const entries = (filter: "all" | "agentic" | "one_shot" | "pure_reasoning") =>
+    runtimeProfileGroups(discovery, filter).map((group) => ({
+      profile: group.profile,
+      entries: group.rows.map((row) => row.entry),
+    }));
+  expect(entries("all")).toEqual([
+    { profile: "agentic", entries: ["codex", "fixture-scripted"] },
+    { profile: "pure_reasoning", entries: ["omp"] },
+  ]);
+  expect(entries("agentic")).toEqual([
+    { profile: "agentic", entries: ["codex", "fixture-scripted"] },
+  ]);
+  expect(entries("one_shot")).toEqual([{ profile: "one_shot", entries: ["codex"] }]);
+  expect(entries("pure_reasoning")).toEqual([
+    { profile: "pure_reasoning", entries: ["omp", "fixture-scripted"] },
+  ]);
+  expect(
+    filterRowsByProfile(canonicalRuntimeRows(discovery), "pure_reasoning").map((row) => row.entry),
+  ).toEqual(["omp", "fixture-scripted"]);
+});
+
 test("Needs attention group is hidden when no attention rows exist", async () => {
   const app = await launchHarness("catalog-381");
   await app.waitFor("id:runtime-codex", { timeout: 30_000 });
@@ -1620,25 +1923,33 @@ test("UNSUPPORTED catalog disables the whole Provider & Model card with status t
   expect(app.enabled("id:open-session")).toBe(true);
 });
 
-test("capability table is collapsed by default and expands to nine user-language rows", async () => {
+test("theme toggle switches light and dark tokens", async () => {
+  const app = await launch();
+  await app.press("id:mode-loopback");
+  await app.press("id:runtime-fixture-scripted");
+  await app.waitFor("id:cap-reason-streaming", { timeout: 15_000 });
+  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#e4f5ebff");
+  await app.press("id:theme-dark");
+  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#19382dff");
+  await app.press("id:theme-light");
+  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#e4f5ebff");
+});
+
+test("capability table is collapsed by default and expands to five Agentic user-language rows", async () => {
   const app = await launch();
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
   expect(app.shows("id:capability-table")).toBe(false);
-  expect(app.shows("id:capability-row-pureReasoning")).toBe(false);
+  expect(app.shows("id:capability-row-streaming")).toBe(false);
   expect(app.accessibility("id:capability-table-toggle")?.expanded).toBe(false);
   await app.press("id:capability-table-toggle");
   await app.waitFor("id:capability-table");
   expect(app.accessibility("id:capability-table-toggle")?.expanded).toBe(true);
   const rows = capabilityTableRows();
   expect(rows.map((row) => row.key)).toEqual([
-    "pureReasoning",
-    "agentic",
     "streaming",
     "cancel",
-    "zeroToolSeal",
-    "destinationAttestation",
     "permissionPolicy",
     "mcpInjection",
     "resume",
@@ -1662,19 +1973,18 @@ test("capability table is collapsed by default and expands to nine user-language
     expect(texts).toContain(row.onText);
     expect(texts).toContain(row.offText);
   }
-  expect(app.shows("id:capability-tip-pureReasoning")).toBe(true);
+  expect(app.shows("id:capability-tip-streaming")).toBe(true);
   for (const technicalId of [
-    "pureReasoning",
-    "zeroToolSeal",
-    "destinationAttestation",
+    "streaming",
     "permissionPolicy",
     "mcpInjection",
+    "resume",
   ]) {
     expect(texts).not.toContain(technicalId);
   }
   await app.scroll("id:main-scroll", 800);
-  const tableTip = await tooltipTexts(app, "id:capability-tip-pureReasoning");
-  expect(tableTip).toContain("pureReasoning");
+  const tableTip = await tooltipTexts(app, "id:capability-tip-streaming");
+  expect(tableTip).toContain("streaming");
 });
 
 test("model selection marker, selected style and target summary react to click and Customize drafts", async () => {
@@ -1714,25 +2024,65 @@ test("model selection marker, selected style and target summary react to click a
   );
 });
 
-test("catalog search and bounded scroll control the model list", async () => {
+test("catalog Master-Detail picker keeps fixed height and bounded scroll on fixture catalog", async () => {
   const app = await launch();
   await app.press("id:mode-loopback");
   await app.press("id:runtime-fixture-scripted");
   await app.waitFor("id:catalog-model-fixture-fixture-model", { timeout: 15_000 });
   expect(app.shows("id:catalog-search")).toBe(true);
+  expect(app.shows("id:catalog-picker")).toBe(true);
+  expect(app.shows("id:catalog-provider-rail")).toBe(true);
   expect(app.shows("id:catalog-scroll")).toBe(true);
   expect(app.shows("id:catalog-provider-scroll")).toBe(true);
   expect(app.shows("id:catalog-provider-fixture")).toBe(true);
+  expect(app.layout("id:catalog-picker")?.height).toBe(300);
+  expect(app.layout("id:catalog-search")!.y).toBeLessThan(app.layout("id:catalog-picker")!.y);
+  const rail = app.layout("id:catalog-provider-rail");
+  const models = app.layout("id:catalog-models");
+  expect(rail).not.toBeNull();
+  expect(models).not.toBeNull();
+  expect(rail!.x).toBeLessThan(models!.x);
+  expect(rail!.width).toBeLessThan(models!.width);
+  expect(rail!.height).toBeGreaterThan(0);
+  expect(rail!.height).toBeLessThanOrEqual(300);
+  expect(models!.height).toBe(rail!.height);
+  const providerScroll = findLayoutNode(app.layoutTree(), "catalog-provider-scroll");
   const scrollNode = findLayoutNode(app.layoutTree(), "catalog-scroll");
+  expect(providerScroll?.type).toBe("scroll");
   expect(scrollNode?.type).toBe("scroll");
-  expect(scrollNode!.frame.height).toBeLessThanOrEqual(320);
+  expect(providerScroll!.frame.height).toBeGreaterThan(0);
+  expect(providerScroll!.frame.height).toBeLessThanOrEqual(300);
+  expect(scrollNode!.frame.height).toBeGreaterThan(0);
+  expect(scrollNode!.frame.height).toBeLessThanOrEqual(300);
+  const fullModelRow = app.layout("id:catalog-model-fixture-fixture-model");
+  expect(fullModelRow).not.toBeNull();
+  expect(fullModelRow!.x).toBe(models!.x);
+  expect(fullModelRow!.width).toBe(models!.width);
+  expect(fullModelRow!.width).toBe(scrollNode!.frame.width);
+  expect(app.accessibility("id:catalog-provider-fixture")?.name).toBe(
+    "fixture · models: 1",
+  );
+  expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
+    "Selected: fixture / fixture-model · Loopback default",
+  );
+  expect(app.shows("id:catalog-model-selected-fixture-fixture-model")).toBe(true);
+  expect(app.accessibility("id:catalog-destination-info")?.name).toContain(
+    "Destination: provider fixture · model fixture-model",
+  );
+  expect(app.shows("id:consent-provider")).toBe(false);
+  expect(app.shows("id:consent-modelId")).toBe(false);
+  expect(app.shows("id:consent-api")).toBe(false);
+  expect(app.shows("id:consent-baseUrl")).toBe(false);
   await app.type("id:catalog-search", "no-such-model");
   await app.waitFor("id:catalog-no-matches", { timeout: 5_000 });
+  expect(app.shows("id:catalog-provider-scroll")).toBe(true);
+  expect(app.shows("id:catalog-scroll")).toBe(true);
   await app.waitUntil(() => !app.shows("id:catalog-model-fixture-fixture-model"), { timeout: 5_000 });
   await app.clear("id:catalog-search");
   await app.waitFor("id:catalog-model-fixture-fixture-model");
   await app.type("id:catalog-search", "fixture-model");
   await app.waitFor("id:catalog-model-fixture-fixture-model");
+  expect(app.shows("id:catalog-provider-fixture")).toBe(true);
 });
 
 test("event feed retains a bounded frame window in order and renders inside a Scroll", async () => {
@@ -1840,10 +2190,20 @@ test("381-model catalog fixture keeps provider counts and unique destinations", 
   store.dispose();
 });
 
-test("mounted 381-model catalog renders two-level picker, search, bounded scroll and selection", async () => {
+test("mounted 381-model catalog renders Master-Detail picker, search, bounded scroll and selection", async () => {
   const app = await launchHarness("catalog-381");
   await app.waitFor("id:catalog-provider-provider-0", { timeout: 30_000 });
-  const texts = app.texts();
+  expect(app.layout("id:catalog-picker")?.height).toBe(300);
+  const cardHeight = app.layout("id:catalog-card")?.height;
+  const rail = app.layout("id:catalog-provider-rail");
+  const models = app.layout("id:catalog-models");
+  expect(rail).not.toBeNull();
+  expect(models).not.toBeNull();
+  expect(rail!.x).toBeLessThan(models!.x);
+  expect(rail!.width).toBeLessThan(models!.width);
+  expect(rail!.height).toBeGreaterThan(0);
+  expect(rail!.height).toBeLessThanOrEqual(300);
+  expect(models!.height).toBe(rail!.height);
   for (const [provider, count] of [
     ["provider-0", 128],
     ["provider-1", 128],
@@ -1857,20 +2217,32 @@ test("mounted 381-model catalog renders two-level picker, search, bounded scroll
   expect(app.count("id:catalog-provider-scroll")).toBe(1);
   const providerScroll = findLayoutNode(app.layoutTree(), "catalog-provider-scroll");
   expect(providerScroll?.type).toBe("scroll");
-  expect(providerScroll!.frame.height).toBeLessThanOrEqual(320);
+  expect(providerScroll!.frame.height).toBeGreaterThan(0);
+  expect(providerScroll!.frame.height).toBeLessThanOrEqual(300);
   expect(countLayoutTestIDs(app.layoutTree(), "catalog-model-provider-")).toBe(128);
+  expect(app.count("id:catalog-model-row")).toBe(128);
   expect(app.shows("id:catalog-model-provider-1-model-1-0")).toBe(false);
   const scroll = findLayoutNode(app.layoutTree(), "catalog-scroll");
   expect(scroll?.type).toBe("scroll");
-  expect(scroll!.frame.height).toBeLessThanOrEqual(320);
+  expect(scroll!.frame.height).toBeGreaterThan(0);
+  expect(scroll!.frame.height).toBeLessThanOrEqual(300);
+  const firstModel = app.layout("id:catalog-model-provider-0-model-0-0");
+  expect(firstModel).not.toBeNull();
+  expect(firstModel!.x).toBe(models!.x);
+  expect(firstModel!.width).toBe(models!.width);
+  expect(firstModel!.width).toBe(scroll!.frame.width);
   expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
     "Selected: provider-0 / model-0-0 · Catalog",
   );
   expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(true);
   const selectedStyle = app.viewStyle("id:catalog-model-provider-0-model-0-0");
   expect(selectedStyle?.backgroundColor).toBeDefined();
+  expect(selectedStyle?.boxShadow).toBeDefined();
   const selectedProviderStyle = app.viewStyle("id:catalog-provider-provider-0")?.backgroundColor;
   expect(selectedProviderStyle).toBeDefined();
+  expect(app.shows("id:catalog-destination-info")).toBe(true);
+  expect(app.shows("id:consent-provider")).toBe(false);
+  expect(app.shows("id:consent-modelId")).toBe(false);
 
   await app.press("id:catalog-provider-provider-1");
   await app.waitUntil(
@@ -1879,6 +2251,8 @@ test("mounted 381-model catalog renders two-level picker, search, bounded scroll
       !app.shows("id:catalog-model-provider-0-model-0-0"),
     { timeout: 5_000 },
   );
+  expect(app.layout("id:catalog-picker")?.height).toBe(300);
+  expect(app.layout("id:catalog-card")?.height).toBe(cardHeight);
   expect(countLayoutTestIDs(app.layoutTree(), "catalog-model-provider-")).toBe(128);
   expect(app.shows("id:catalog-model-provider-2-model-2-0")).toBe(false);
   expect(app.viewStyle("id:catalog-provider-provider-0")?.backgroundColor).not.toBe(
@@ -1887,6 +2261,10 @@ test("mounted 381-model catalog renders two-level picker, search, bounded scroll
   expect(app.viewStyle("id:catalog-provider-provider-1")?.backgroundColor).toBe(
     selectedProviderStyle,
   );
+  expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
+    "Selected: provider-0 / model-0-0 · Catalog",
+  );
+  expect(app.shows("id:catalog-model-selected-provider-0-model-0-0")).toBe(false);
   await app.press("id:catalog-model-provider-1-model-1-0");
   await app.waitFor("id:catalog-model-selected-provider-1-model-1-0", { timeout: 5_000 });
   await app.waitUntil(
@@ -1902,10 +2280,16 @@ test("mounted 381-model catalog renders two-level picker, search, bounded scroll
   await app.waitUntil(
     () =>
       app.shows("id:catalog-model-provider-1-model-1-127") &&
-      app.texts().includes("provider: provider-1"),
+      app.count("id:catalog-model-row") === 1,
     { timeout: 5_000 },
   );
-  expect(app.shows("id:catalog-provider-scroll")).toBe(false);
+  expect(app.shows("id:catalog-provider-provider-0")).toBe(false);
+  expect(app.shows("id:catalog-provider-provider-2")).toBe(false);
+  expect(app.accessibility("id:catalog-provider-provider-1")?.name).toBe(
+    "provider-1 · models: 1",
+  );
+  expect(app.shows("id:catalog-provider-scroll")).toBe(true);
+  expect(app.shows("id:catalog-scroll")).toBe(true);
   expect(app.shows("id:catalog-model-provider-0-model-0-0")).toBe(false);
   await app.clear("id:catalog-search");
   await app.waitFor("id:catalog-provider-provider-0");
@@ -1917,26 +2301,41 @@ test("mounted 381-model catalog renders two-level picker, search, bounded scroll
   await app.waitUntil(
     () =>
       app.shows("id:catalog-model-provider-2-model-2-124") &&
-      app.texts().includes("provider: provider-2"),
+      app.count("id:catalog-model-row") === 125,
     { timeout: 5_000 },
+  );
+  expect(app.shows("id:catalog-provider-provider-0")).toBe(false);
+  expect(app.shows("id:catalog-provider-provider-1")).toBe(false);
+  expect(app.accessibility("id:catalog-provider-provider-2")?.name).toBe(
+    "provider-2 · models: 125",
+  );
+  expect(app.accessibility("id:catalog-target-summary")?.name).toBe(
+    "Selected: provider-1 / model-1-0 · Catalog",
   );
   expect(app.shows("id:catalog-model-provider-0-model-0-0")).toBe(false);
   await app.clear("id:catalog-search");
   await app.waitFor("id:catalog-provider-provider-0");
+  await app.waitUntil(() => app.shows("id:catalog-model-provider-1-model-1-0"), {
+    timeout: 5_000,
+  });
 });
 
-test("mounted duplicate provider, model and frame rows are all rendered", async () => {
+test("mounted duplicate provider, model and frame rows preserve duplicate ids", async () => {
   const app = await launchHarness("duplicates");
   await app.waitFor("id:catalog-provider-dup", { timeout: 30_000 });
   expect(app.count("id:catalog-provider-dup")).toBe(2);
+  expect(app.count("id:catalog-provider-rail")).toBe(1);
+  expect(app.count("id:catalog-model-row")).toBe(2);
   expect(app.count("id:catalog-model-dup-same")).toBe(2);
   const catalogTexts = app.texts();
   expect(catalogTexts.filter((text) => text === "same · a · https://one.invalid/v1").length).toBe(1);
   expect(catalogTexts.filter((text) => text === "same · b · https://two.invalid/v1").length).toBe(1);
   await app.type("id:catalog-search", "same");
-  await app.waitUntil(() => app.count("id:catalog-model-dup-same") === 3, { timeout: 5_000 });
+  await app.waitUntil(() => app.count("id:catalog-model-dup-same") === 2, { timeout: 5_000 });
+  expect(app.count("id:catalog-provider-dup")).toBe(2);
+  expect(app.count("id:catalog-model-row")).toBe(2);
   const searchTexts = app.texts();
-  expect(searchTexts.filter((text) => text === "same · a · https://one.invalid/v1").length).toBe(2);
+  expect(searchTexts.filter((text) => text === "same · a · https://one.invalid/v1").length).toBe(1);
   expect(searchTexts.filter((text) => text === "same · b · https://two.invalid/v1").length).toBe(1);
   await app.clear("id:catalog-search");
   await app.waitFor("id:catalog-provider-dup");
@@ -2032,7 +2431,7 @@ test("validateDestination and probeMode enforce loopback, URL and untrusted-prob
   expect(probeMode("probe_failed", false)).toBe("retry");
 });
 
-test("support DTO maps reason categories and derived tasks take the strongest blocking category", () => {
+test("support DTO maps reason categories and profile-scoped tasks stay exact", () => {
   expect(taskReasonCategory("supported")).toBe("supported");
   expect(taskReasonCategory("not_implemented")).toBe("not-implemented");
   expect(taskReasonCategory("protocol_unsupported")).toBe("protocol-unsupported");
@@ -2042,83 +2441,181 @@ test("support DTO maps reason categories and derived tasks take the strongest bl
   const mixedSupport: CapabilitySupportView = {
     streaming: "supported",
     cancel: "unobserved",
-    zeroToolSeal: "protocol_unsupported",
-    destinationAttestation: "unobserved",
     permissionPolicy: "not_implemented",
     mcpInjection: "protocol_unsupported",
     resume: "not_implemented",
   };
-  const tasks = capabilityTasks(READY_CAPABILITIES, mixedSupport, "codex");
+  const tasks = capabilityTasks(
+    mixedSupport,
+    "agentic",
+    profilesForEntry("codex"),
+    null,
+    MIXED_PURE_SUPPORT,
+  );
   const byKey = (rows: UserTaskRow[], key: string) => rows.find((row) => row.key === key);
+  expect(tasks.map((row) => row.key)).toEqual([
+    "streaming",
+    "cancel",
+    "permissionPolicy",
+    "mcpInjection",
+    "resume",
+  ]);
   expect(byKey(tasks, "streaming")).toMatchObject({ status: "supported", category: "supported" });
   expect(byKey(tasks, "cancel")).toMatchObject({ status: "blocked", category: "unobserved" });
-  expect(byKey(tasks, "agentic")?.category).toBe("unobserved");
-  expect(byKey(tasks, "pureReasoning")?.category).toBe("unobserved");
-  expect(byKey(tasks, "zeroToolSeal")?.category).toBe("protocol-unsupported");
-  expect(byKey(tasks, "destinationAttestation")?.category).toBe("unobserved");
   expect(byKey(tasks, "permissionPolicy")?.category).toBe("not-implemented");
   expect(byKey(tasks, "mcpInjection")?.category).toBe("protocol-unsupported");
   expect(byKey(tasks, "resume")?.category).toBe("not-implemented");
-  expect(byKey(tasks, "agentic")?.technicalId).toBe("agentic");
+  for (const absent of [
+    "agentic",
+    "pureReasoning",
+    "zeroToolSeal",
+    "destinationAttestation",
+    "outputSchema",
+    "deadline",
+  ]) {
+    expect(byKey(tasks, absent)).toBe(undefined);
+  }
 
-  const blockedPure = capabilityTasks(READY_CAPABILITIES, {
-    ...READY_SUPPORT,
-    zeroToolSeal: "not_implemented",
-  });
-  expect(byKey(blockedPure, "pureReasoning")?.category).toBe("not-implemented");
-  const unconfirmedAgentic = capabilityTasks(READY_CAPABILITIES, {
-    ...READY_SUPPORT,
-    streaming: "unobserved",
-    cancel: "not_implemented",
-  });
-  expect(byKey(unconfirmedAgentic, "agentic")?.category).toBe("unobserved");
+  const pureTasks = capabilityTasks(
+    OMP_SUPPORT,
+    "pure_reasoning",
+    profilesForEntry("omp"),
+    null,
+    READY_PURE_SUPPORT,
+  );
+  expect(pureTasks.map((row) => row.key)).toEqual([
+    "streaming",
+    "zeroToolSeal",
+    "destinationAttestation",
+  ]);
+  expect(pureTasks.every((row) => row.category === "supported")).toBe(true);
 
-  const failed = capabilityTasks(READY_CAPABILITIES, mixedSupport, "omp", "failed");
+  const blockedPure = capabilityTasks(
+    READY_SUPPORT,
+    "pure_reasoning",
+    profilesForEntry("omp"),
+    null,
+    {
+      ...READY_PURE_SUPPORT,
+      zeroToolSeal: "not_implemented",
+    },
+  );
+  expect(byKey(blockedPure, "zeroToolSeal")?.category).toBe("not-implemented");
+  expect(byKey(blockedPure, "streaming")?.category).toBe("supported");
+  const mixedPure = capabilityTasks(
+    READY_SUPPORT,
+    "pure_reasoning",
+    profilesForEntry("omp"),
+    null,
+    MIXED_PURE_SUPPORT,
+  );
+  expect(byKey(mixedPure, "zeroToolSeal")?.category).toBe("protocol-unsupported");
+  expect(byKey(mixedPure, "destinationAttestation")?.category).toBe("unobserved");
+
+  const oneShotTasks = capabilityTasks(READY_SUPPORT, "one_shot", profilesForEntry("codex"));
+  expect(oneShotTasks.map((row) => row.key)).toEqual(["streaming", "outputSchema", "deadline"]);
+  expect(oneShotTasks.every((row) => row.category === "supported")).toBe(true);
+
+  const unconfirmedAgentic = capabilityTasks(
+    { ...READY_SUPPORT, streaming: "unobserved", cancel: "not_implemented" },
+    "agentic",
+    profilesForEntry("codex"),
+  );
+  expect(byKey(unconfirmedAgentic, "streaming")?.category).toBe("unobserved");
+  expect(byKey(unconfirmedAgentic, "cancel")?.category).toBe("not-implemented");
+
+  expect(inspectorProfile("all", profilesForEntry("codex"))).toBe("agentic");
+  expect(inspectorProfile("one_shot", profilesForEntry("codex"))).toBe("one_shot");
+  expect(inspectorProfile("pure_reasoning", profilesForEntry("codex"))).toBe("agentic");
+  expect(inspectorProfile("all", profilesForEntry("omp"))).toBe("pure_reasoning");
+  expect(inspectorProfile("one_shot", profilesForEntry("omp"))).toBe("pure_reasoning");
+  expect(inspectorProfile("pure_reasoning", profilesForEntry("omp"))).toBe("pure_reasoning");
+
+  const failed = capabilityTasks(mixedSupport, "agentic", profilesForEntry("omp"), "failed");
+  expect(failed.length).toBe(5);
   expect(failed.every((row) => row.category === "failed" && row.status === "blocked")).toBe(true);
-  const notInstalled = capabilityTasks(null, mixedSupport, "kimi", "not-installed");
+  const notInstalled = capabilityTasks(mixedSupport, "agentic", profilesForEntry("kimi"), "not-installed");
   expect(notInstalled.every((row) => row.category === "not-installed")).toBe(true);
 
-  const codexSupported = capabilityTasks(READY_CAPABILITIES, OMP_SUPPORT, "codex");
-  expect(byKey(codexSupported, "agentic")?.category).toBe("supported");
-  const ompSupported = capabilityTasks(READY_CAPABILITIES, OMP_SUPPORT, "omp");
-  expect(byKey(ompSupported, "agentic")).toMatchObject({
-    status: "blocked",
-    category: "protocol-unsupported",
-  });
-  expect(byKey(ompSupported, "pureReasoning")?.category).toBe("supported");
-  const ompProtocol = capabilityTasks(READY_CAPABILITIES, {
-    ...OMP_SUPPORT,
-    cancel: "protocol_unsupported",
-  }, "omp");
-  expect(byKey(ompProtocol, "agentic")?.category).toBe("protocol-unsupported");
-
-  expect(capabilitySummary(READY_CAPABILITIES, OMP_SUPPORT, "omp")).toEqual({
+  expect(
+    capabilitySummary(
+      OMP_SUPPORT,
+      "pure_reasoning",
+      profilesForEntry("omp"),
+      null,
+      READY_PURE_SUPPORT,
+    ),
+  ).toEqual({ ready: true, supported: 3, total: 3 });
+  expect(capabilitySummary(READY_SUPPORT, "agentic", profilesForEntry("codex"))).toEqual({
     ready: true,
-    supported: 4,
-    total: 7,
+    supported: 3,
+    total: 5,
   });
-  expect(capabilitySummary(READY_CAPABILITIES, OMP_SUPPORT, "omp", "failed")).toEqual({
-    ready: false,
-    supported: 0,
-    total: 7,
-  });
-  expect(capabilitySummary(READY_CAPABILITIES, OMP_SUPPORT, "omp", "not-installed")).toEqual({
-    ready: false,
-    supported: 0,
-    total: 7,
-  });
-  expect(capabilitySummary(READY_CAPABILITIES, OMP_SUPPORT, "omp", "not-implemented")).toEqual({
-    ready: false,
-    supported: 0,
-    total: 7,
+  expect(capabilitySummary(READY_SUPPORT, "one_shot", profilesForEntry("codex"))).toEqual({
+    ready: true,
+    supported: 3,
+    total: 3,
   });
   expect(
-    capabilitySummary(READY_CAPABILITIES, { ...READY_SUPPORT, streaming: "unobserved" }),
-  ).toEqual({ ready: false, supported: 4, total: 7 });
+    capabilitySummary(
+      OMP_SUPPORT,
+      "pure_reasoning",
+      profilesForEntry("omp"),
+      "failed",
+      READY_PURE_SUPPORT,
+    ),
+  ).toEqual({ ready: false, supported: 0, total: 3 });
+  expect(
+    capabilitySummary(
+      OMP_SUPPORT,
+      "pure_reasoning",
+      profilesForEntry("omp"),
+      "not-installed",
+      READY_PURE_SUPPORT,
+    ),
+  ).toEqual({ ready: false, supported: 0, total: 3 });
+  expect(
+    capabilitySummary(
+      OMP_SUPPORT,
+      "pure_reasoning",
+      profilesForEntry("omp"),
+      "not-implemented",
+      READY_PURE_SUPPORT,
+    ),
+  ).toEqual({ ready: false, supported: 0, total: 3 });
+  expect(
+    capabilitySummary(
+      { ...READY_SUPPORT, streaming: "unobserved" },
+      "agentic",
+      profilesForEntry("codex"),
+      null,
+      READY_PURE_SUPPORT,
+    ),
+  ).toEqual({ ready: false, supported: 2, total: 5 });
 
   const rows = capabilityTableRows();
-  expect(rows.length).toBe(9);
-  for (const row of rows) {
+  expect(rows.map((row) => row.key)).toEqual([
+    "streaming",
+    "cancel",
+    "permissionPolicy",
+    "mcpInjection",
+    "resume",
+  ]);
+  expect(capabilityTableRows("pure_reasoning").map((row) => row.key)).toEqual([
+    "streaming",
+    "zeroToolSeal",
+    "destinationAttestation",
+  ]);
+  expect(capabilityTableRows("one_shot").map((row) => row.key)).toEqual([
+    "streaming",
+    "outputSchema",
+    "deadline",
+  ]);
+  for (const row of [
+    ...rows,
+    ...capabilityTableRows("pure_reasoning"),
+    ...capabilityTableRows("one_shot"),
+  ]) {
     expect(row.label.length).toBeGreaterThan(0);
     expect(row.onText.length).toBeGreaterThan(0);
     expect(row.offText.length).toBeGreaterThan(0);
@@ -2131,26 +2628,29 @@ test("Inspector renders support categories with reason styles, header status and
   const app = await launchHarness("support-mixed");
   await app.waitFor("id:cap-reason-streaming", { timeout: 30_000 });
   const texts = app.texts();
-  expect(texts).toContain("Ready to chat · 1 of 7 capabilities");
+  expect(texts).toContain("Ready to chat · 1 of 5 capabilities");
   for (const label of [
-    "Isolated no-tools reasoning",
-    "Use tools in an agent session",
     "Chat with streaming replies",
     "Stop a reply mid-way",
-    "Keep isolated turns free of tools and history",
-    "Verify the destination before each prompt",
     "Permission mode: deny all / allow all",
     "Attach MCP tool servers",
     "Resume an earlier conversation",
   ]) {
     expect(texts).toContain(label);
   }
+  for (const hidden of [
+    "Isolated no-tools reasoning",
+    "Use tools in an agent session",
+    "Keep isolated turns free of tools and history",
+    "Verify the destination before each prompt",
+    "Get a structured reply",
+    "Finish within the time limit",
+  ]) {
+    expect(texts).not.toContain(hidden);
+  }
   for (const technicalId of [
-    "pureReasoning",
     "streaming",
     "cancel",
-    "zeroToolSeal",
-    "destinationAttestation",
     "permissionPolicy",
     "mcpInjection",
     "resume",
@@ -2161,15 +2661,6 @@ test("Inspector renders support categories with reason styles, header status and
   expect(app.accessibility("id:cap-reason-cancel")?.name).toBe(
     "Not confirmed on this machine — click Probe",
   );
-  expect(app.accessibility("id:cap-reason-agentic")?.name).toBe(
-    "Not confirmed on this machine — click Probe",
-  );
-  expect(app.accessibility("id:cap-reason-pureReasoning")?.name).toBe(
-    "Not confirmed on this machine — click Probe",
-  );
-  expect(app.accessibility("id:cap-reason-zeroToolSeal")?.name).toBe(
-    "Not possible with this runtime's protocol",
-  );
   expect(app.accessibility("id:cap-reason-permissionPolicy")?.name).toBe(
     "Not implemented yet (planned)",
   );
@@ -2179,12 +2670,14 @@ test("Inspector renders support categories with reason styles, header status and
   expect(app.accessibility("id:cap-reason-resume")?.name).toBe(
     "Not implemented yet (planned)",
   );
-  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#e7f6edff");
-  expect(app.viewStyle("id:cap-reason-permissionPolicy")?.backgroundColor).toBe("#f2f2f7ff");
-  expect(app.viewStyle("id:cap-reason-zeroToolSeal")?.backgroundColor).toBe("#f2f2f7ff");
-  expect(app.viewStyle("id:cap-reason-cancel")?.backgroundColor).toBe("#fff8e6ff");
-  for (const key of ["streaming", "cancel", "agentic", "pureReasoning", "zeroToolSeal", "permissionPolicy", "mcpInjection", "resume"]) {
-    expect(app.viewStyle(`id:cap-reason-${key}`)?.backgroundColor).not.toBe("#fdececff");
+  expect(app.shows("id:cap-reason-zeroToolSeal")).toBe(false);
+  expect(app.shows("id:cap-reason-agentic")).toBe(false);
+  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#e4f5ebff");
+  expect(app.viewStyle("id:cap-reason-permissionPolicy")?.backgroundColor).toBe("#f1f3f5ff");
+  expect(app.viewStyle("id:cap-reason-mcpInjection")?.backgroundColor).toBe("#f1f3f5ff");
+  expect(app.viewStyle("id:cap-reason-cancel")?.backgroundColor).toBe("#fff1d9ff");
+  for (const key of ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]) {
+    expect(app.viewStyle(`id:cap-reason-${key}`)?.backgroundColor).not.toBe("#fcebeaff");
   }
   const techTip = await tooltipTexts(app, "id:cap-streaming");
   expect(techTip).toContain("streaming");
@@ -2193,10 +2686,13 @@ test("Inspector renders support categories with reason styles, header status and
   await app.waitFor("id:probe-result", { timeout: 15_000 });
   expect(app.accessibility("id:probe-cap-reason-streaming")?.name).toBe("✓");
   expect(app.accessibility("id:probe-cap-reason-cancel")?.name).toBe("✓");
+  expect(app.accessibility("id:probe-cap-reason-permissionPolicy")?.name).toBe("✓");
   expect(app.accessibility("id:probe-cap-reason-mcpInjection")?.name).toBe("✓");
   expect(app.accessibility("id:probe-cap-reason-resume")?.name).toBe(
     "Not implemented yet (planned)",
   );
+  expect(app.shows("id:probe-cap-reason-zeroToolSeal")).toBe(false);
+  expect(app.shows("id:probe-cap-reason-outputSchema")).toBe(false);
 });
 
 test("inspection selections render Not installed and failure categories with cause", async () => {
@@ -2206,23 +2702,14 @@ test("inspection selections render Not installed and failure categories with cau
   await app.waitFor("id:bucket-row-notInstalled-kimi");
   await app.press("id:bucket-row-notInstalled-kimi");
   await app.waitFor("id:cap-reason-streaming");
-  const taskKeys = [
-    "pureReasoning",
-    "agentic",
-    "streaming",
-    "cancel",
-    "zeroToolSeal",
-    "destinationAttestation",
-    "permissionPolicy",
-    "mcpInjection",
-    "resume",
-  ];
+  const taskKeys = ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"];
   for (const key of taskKeys) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Not installed");
   }
-  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#f2f2f7ff");
+  expect(app.shows("id:cap-reason-zeroToolSeal")).toBe(false);
+  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#f1f3f5ff");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
-    "Not ready to chat · 0 of 7 capabilities",
+    "Not ready to chat · 0 of 5 capabilities",
   );
   expect(app.shows("id:inspector-task-cause")).toBe(false);
 
@@ -2231,11 +2718,11 @@ test("inspection selections render Not installed and failure categories with cau
   for (const key of taskKeys) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Failed on this machine");
   }
-  expect(app.viewStyle("id:cap-reason-agentic")?.backgroundColor).toBe("#fdececff");
+  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#fcebeaff");
   expect(app.shows("id:inspector-task-cause")).toBe(true);
   expect(app.texts()).toContain("The runtime file failed trust checks.");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
-    "Not ready to chat · 0 of 7 capabilities",
+    "Not ready to chat · 0 of 5 capabilities",
   );
 
   await app.press("id:bucket-row-attention-hermes");
@@ -2243,8 +2730,8 @@ test("inspection selections render Not installed and failure categories with cau
     () => app.texts().includes("Probe failed: capabilities are unconfirmed. Probe again."),
     { timeout: 5_000 },
   );
-  expect(app.accessibility("id:cap-reason-pureReasoning")?.name).toBe("Failed on this machine");
-  expect(app.viewStyle("id:cap-reason-pureReasoning")?.backgroundColor).toBe("#fdececff");
+  expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("Failed on this machine");
+  expect(app.viewStyle("id:cap-reason-streaming")?.backgroundColor).toBe("#fcebeaff");
 });
 
 test("driver_not_registered inspection stays neutral, not-ready and without failure red", async () => {
@@ -2254,27 +2741,17 @@ test("driver_not_registered inspection stays neutral, not-ready and without fail
   await app.waitFor("id:bucket-row-notInstalled-devin");
   await app.press("id:bucket-row-notInstalled-devin");
   await app.waitFor("id:cap-reason-streaming");
-  const taskKeys = [
-    "pureReasoning",
-    "agentic",
-    "streaming",
-    "cancel",
-    "zeroToolSeal",
-    "destinationAttestation",
-    "permissionPolicy",
-    "mcpInjection",
-    "resume",
-  ];
+  const taskKeys = ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"];
   const texts = app.texts();
   expect(texts).not.toContain("Failed on this machine");
   expect(app.shows("id:inspector-task-cause")).toBe(false);
   for (const key of taskKeys) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("Not implemented yet (planned)");
-    expect(app.viewStyle(`id:cap-reason-${key}`)?.backgroundColor).toBe("#f2f2f7ff");
+    expect(app.viewStyle(`id:cap-reason-${key}`)?.backgroundColor).toBe("#f1f3f5ff");
   }
   expect(texts).toContain("No headless driver is registered for this runtime in this build.");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
-    "Not ready to chat · 0 of 7 capabilities",
+    "Not ready to chat · 0 of 5 capabilities",
   );
 });
 
@@ -2285,9 +2762,9 @@ test("untrusted and probe_failed inspection states stay handle-less and disable 
     probeFailed: ["hermes"],
     untrusted: ["grok"],
     adaptations: [
-      { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
-      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT },
-      { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT },
+      { entry: "kimi", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "hermes", status: "probe_failed", reason: "discovery_probe_failed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "grok", status: "probe_failed", reason: "untrusted_file", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
     spellings: [
       { spelling: "kimi", entry: "kimi" },
@@ -2330,7 +2807,7 @@ test("stale discover completions cannot overwrite newer discovery or selection",
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "initial-runtime", status: "ready", reason: "none", support: READY_SUPPORT }],
+    adaptations: [{ entry: "initial-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
     spellings: [{ spelling: "initial-runtime", entry: "initial-runtime" }],
   };
   const older: DiscoveryView = {
@@ -2338,7 +2815,7 @@ test("stale discover completions cannot overwrite newer discovery or selection",
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "older-runtime", status: "ready", reason: "none", support: READY_SUPPORT }],
+    adaptations: [{ entry: "older-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
     spellings: [{ spelling: "older-runtime", entry: "older-runtime" }],
   };
   const newer: DiscoveryView = {
@@ -2346,7 +2823,7 @@ test("stale discover completions cannot overwrite newer discovery or selection",
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "newer-runtime", status: "ready", reason: "none", support: READY_SUPPORT }],
+    adaptations: [{ entry: "newer-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
     spellings: [{ spelling: "newer-runtime", entry: "newer-runtime" }],
   };
   let calls = 0;
@@ -2387,7 +2864,7 @@ test("discovery completion does not replace selection while a session is opening
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "other-runtime", status: "ready", reason: "none", support: READY_SUPPORT }],
+    adaptations: [{ entry: "other-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA }],
     spellings: [{ spelling: "other-runtime", entry: "other-runtime" }],
   };
   let calls = 0;
@@ -2465,8 +2942,8 @@ test("stale loadCatalog completions cannot clobber an open session or a newer se
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "alpha-runtime", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "beta-runtime", status: "ready", reason: "none", support: READY_SUPPORT },
+      { entry: "alpha-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "beta-runtime", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
     spellings: [
       { spelling: "alpha-runtime", entry: "alpha-runtime" },
@@ -2579,8 +3056,8 @@ test("selection and mode changes are ignored during open and close transitions",
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "runtime-a", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "runtime-b", status: "ready", reason: "none", support: READY_SUPPORT },
+      { entry: "runtime-a", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "runtime-b", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
     spellings: [
       { spelling: "runtime-a", entry: "runtime-a" },
@@ -2634,8 +3111,8 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+      { entry: "fixture-scripted", status: "ready", reason: "none", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
+      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
     spellings: [
       { spelling: "fixture-scripted", entry: "fixture-scripted" },
@@ -2668,6 +3145,7 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
     driver: "acp",
     negotiated: READY_CAPABILITIES,
     support: READY_SUPPORT,
+    ...ADAPTATION_EXTRA,
     handshakeMs: 1,
   });
   store.selectInspection("grok");
@@ -2692,8 +3170,8 @@ test("loopback mode resets one_shot profiles and never autofills destinations fo
     probeFailed: [],
     untrusted: [],
     adaptations: [
-      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT },
-      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT },
+      { entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") },
+      { entry: "grok", status: "unadapted", reason: "not_installed", support: READY_SUPPORT, ...ADAPTATION_EXTRA },
     ],
     spellings: [
       { spelling: "omp", entry: "omp" },
@@ -2735,7 +3213,7 @@ test("customize destination validation rejects invalid URLs before opening or se
     notInstalled: [],
     probeFailed: [],
     untrusted: [],
-    adaptations: [{ entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT }],
+    adaptations: [{ entry: "omp", status: "ready", reason: "none", support: READY_SUPPORT, ...adaptationExtra("omp") }],
     spellings: [{ spelling: "omp", entry: "omp" }],
   };
   const catalog: ModelCatalogView = {
@@ -2802,7 +3280,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     expect(app.texts()).toContain("agents-hub workbench");
     expect(app.texts()).toContain("Read-only: fixture_managed_destination");
     expect(app.texts()).toContain("Driver registered and runtime discovered; per-capability support is shown in the task list.");
-    expect(app.texts()).toContain("Ready to chat · 5 of 7 capabilities");
+    expect(app.texts()).toContain("Ready to chat · 3 of 5 capabilities");
     expect(app.texts()).toContain("Chat with streaming replies");
     expect(app.texts()).toContain("Not implemented yet (planned)");
 
@@ -2815,12 +3293,16 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     );
     const zhTexts = app.texts();
     expect(zhTexts).toContain("agents-hub 工作台");
+    expect(zhTexts).toContain("全部");
+    expect(zhTexts).toContain("智能体");
+    expect(zhTexts).toContain("单次任务");
+    expect(zhTexts).toContain("纯推理");
     expect(zhTexts).toContain("发现");
     expect(zhTexts).toContain("运行时检查器");
     expect(zhTexts).toContain("能力说明表");
     expect(zhTexts).toContain("只读：夹具管理目的地");
     expect(zhTexts).toContain("已注册驱动并发现运行时；各项能力支持情况见任务列表。");
-    expect(zhTexts).toContain("可以开始聊天 · 7 项能力中 5 项可用");
+    expect(zhTexts).toContain("可以开始聊天 · 5 项能力中 3 项可用");
     expect(zhTexts).toContain("流式回复聊天");
     expect(zhTexts).toContain("尚未实现（计划中）");
     expect(zhTexts).toContain("已选择：fixture / fixture-model · 回环默认值");
@@ -2833,6 +3315,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
       "discovery-panel",
       "runtime-fixture-scripted",
       "mode-loopback",
+      "profile-filter-all",
       "profile-agentic",
       "profile-pure_reasoning",
       "profile-one_shot",
@@ -2878,11 +3361,16 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     );
     const enTexts = app.texts();
     expect(enTexts).toContain("Runtime Inspector");
+    expect(enTexts).toContain("All");
+    expect(enTexts).toContain("One-Shot");
+    expect(enTexts).toContain("Pure Reasoning");
     expect(enTexts).toContain("Read-only: fixture_managed_destination");
-    expect(enTexts).toContain("Ready to chat · 5 of 7 capabilities");
+    expect(enTexts).toContain("Ready to chat · 3 of 5 capabilities");
     expect(enTexts).toContain("Chat with streaming replies");
     expect(enTexts).toContain("Not implemented yet (planned)");
     expect(enTexts).toContain("What you can do");
+    expect(enTexts).toContain("Attach MCP tool servers");
+    expect(enTexts).not.toContain("挂载 MCP 工具服务器");
     expect(enTexts).not.toContain("你可以做什么");
     expect(enTexts).toContain("Selected: fixture / fixture-model · Loopback default");
     expect(enTexts).toContain(

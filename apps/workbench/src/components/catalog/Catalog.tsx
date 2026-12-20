@@ -1,0 +1,547 @@
+import { Scroll, Text, View, signal } from "nsh";
+import { Button, Input } from "nsh/base";
+import type { JSX } from "nsh/jsx-runtime";
+import { t } from "nsh/i18n";
+import type { DestinationView, ModelCatalogView, ModelView, ProviderView } from "agents-hub";
+import {
+  adaptationControls,
+  adaptationCopy,
+  selectionAdaptationFor,
+} from "../../helpers/capabilities";
+import {
+  catalogDestination,
+  catalogReadonlyCopy,
+  destinationInfoText,
+  filteredCatalogProviderEntries,
+  isLoopbackUrl,
+} from "../../helpers/format";
+import type { WorkbenchStore } from "../../store/create-store";
+import { styles } from "../../theme/styles";
+import { CopyTooltip } from "../common/CopyTooltip";
+import { RefusalCard } from "../common/RefusalCard";
+import { ToggleButton } from "../common/ToggleButton";
+
+function CatalogModelRow(props: {
+  providerId: string;
+  providerIndex: number;
+  model: () => ModelView;
+  effectiveConsent: () => DestinationView;
+  selectDestination: (destination: DestinationView, providerIndex: number) => void;
+  loopbackLocalOnly: () => boolean;
+  disabled: () => boolean;
+}) {
+  const destination = () => catalogDestination(props.providerId, props.model());
+  const selectedModel = () => {
+    const effective = props.effectiveConsent();
+    const d = destination();
+    return (
+      effective.provider === d.provider &&
+      effective.modelId === d.modelId &&
+      effective.api === d.api &&
+      effective.baseUrl === d.baseUrl
+    );
+  };
+  const detail = () => {
+    const entry = props.model();
+    return `${entry.modelId}${entry.api ? ` · ${entry.api}` : ""}${entry.baseUrl ? ` · ${entry.baseUrl}` : ""}`;
+  };
+  return (
+    <View testID="catalog-model-row" style={styles.catalogModelRowWrap}>
+      <Button
+        testID={`catalog-model-${props.providerId}-${props.model().modelId}`}
+        accessibilityLabel={detail()}
+        disabled={
+          props.disabled() ||
+          (props.loopbackLocalOnly() && !isLoopbackUrl(props.model().baseUrl ?? ""))
+        }
+        selected={selectedModel()}
+        style={[
+          styles.catalogListRow,
+          styles.catalogModelRow,
+          selectedModel() && styles.catalogModelRowSelected,
+        ]}
+        selectedStyle={styles.catalogModelRowSelected}
+        disabledStyle={styles.disabledStyle}
+        onPress={() => props.selectDestination(destination(), props.providerIndex)}
+      >
+        <Text style={[styles.catalogRowText, selectedModel() && styles.catalogRowTextSelected]}>
+          {detail()}
+        </Text>
+        <If when={selectedModel()}>
+          {() => (
+            <Text
+              testID={`catalog-model-selected-${props.providerId}-${props.model().modelId}`}
+              style={styles.catalogSelectedCheck}
+            >
+              ✓
+            </Text>
+          )}
+        </If>
+      </Button>
+    </View>
+  );
+}
+
+function CatalogProviderRow(props: {
+  provider: () => ProviderView;
+  count: () => number;
+  selected: () => boolean;
+  onSelect: () => void;
+  disabled: () => boolean;
+}) {
+  const selected = () => props.selected();
+  const label = () =>
+    `${props.provider().id} · ${t("catalog.modelCount", { count: props.count() })}`;
+  return (
+    <Button
+      testID={`catalog-provider-${props.provider().id}`}
+      accessibilityLabel={label()}
+      selected={selected()}
+      disabled={props.disabled()}
+      style={[styles.catalogListRow, selected() && styles.catalogRowSelected]}
+      selectedStyle={styles.catalogRowSelected}
+      disabledStyle={styles.disabledStyle}
+      onPress={props.onSelect}
+    >
+      <Text
+        style={[styles.catalogRowText, selected() && styles.catalogRowTextSelected]}
+      >
+        {props.provider().id}
+      </Text>
+      <Text
+        style={[
+          styles.catalogProviderCount,
+          selected() && styles.catalogRowCountSelected,
+        ]}
+      >
+        {String(props.count())}
+      </Text>
+    </Button>
+  );
+}
+
+export function Catalog(props: { store: WorkbenchStore }) {
+  const store = props.store;
+  const catalogQuery = signal("");
+  const selectedProvider = signal<{
+    catalog: ModelCatalogView;
+    index: number;
+    consentProvider: string;
+  } | null>(null);
+  const selected = () => store.selected();
+  const selectedRuntime = () => store.selectedRuntime();
+  const currentMode = () => store.mode();
+  const selectedAdaptationRow = () => selectionAdaptationFor(store.discovery(), store.selected());
+  const selectedControls = () => adaptationControls(selectedAdaptationRow()?.status ?? null);
+  const sessionTargetAvailable = () =>
+    selectedRuntime() !== null && selectedControls().session;
+  const inputsEditable = () => store.inputsEditable();
+  const catalogUnsupported = () => store.catalogRefusal()?.code === "UNSUPPORTED";
+  const catalogDisabled = () => !sessionTargetAvailable() || catalogUnsupported();
+  const destinationInputsDisabled = () =>
+    !inputsEditable() ||
+    catalogDisabled() ||
+    store.sessionOpen() ||
+    store.opening() ||
+    store.closing();
+
+  function providerEntries() {
+    const current = store.catalog();
+    return current ? filteredCatalogProviderEntries(current, catalogQuery()) : [];
+  }
+
+  function activeEntryIndex(): number | null {
+    const current = store.catalog();
+    const entries = providerEntries();
+    if (!current || entries.length === 0) return null;
+    const wanted = store.effectiveConsent().provider;
+    const chosen = selectedProvider();
+    if (
+      chosen !== null &&
+      chosen.catalog === current &&
+      chosen.consentProvider === wanted
+    ) {
+      const match = entries.findIndex((entry) => entry.index === chosen.index);
+      if (match >= 0) return match;
+    }
+    if (catalogQuery().trim() === "") {
+      const match = entries.findIndex((entry) => entry.provider.id === wanted);
+      if (match >= 0) return match;
+    }
+    return 0;
+  }
+
+  function chooseCatalogProvider(index: number) {
+    const current = store.catalog();
+    if (!current) return;
+    selectedProvider.set({
+      catalog: current,
+      index,
+      consentProvider: store.effectiveConsent().provider,
+    });
+  }
+
+  function activeEntry() {
+    const entries = providerEntries();
+    const index = activeEntryIndex();
+    return index === null ? null : entries[index] ?? null;
+  }
+
+  function activeProvider(): ProviderView | null {
+    return activeEntry()?.provider ?? null;
+  }
+
+  function selectCatalogDestination(destination: DestinationView, providerIndex: number) {
+    store.selectCatalogDestination(destination);
+    const current = store.catalog();
+    if (current && providerIndex >= 0 && providerIndex < current.providers.length) {
+      selectedProvider.set({
+        catalog: current,
+        index: providerIndex,
+        consentProvider: destination.provider,
+      });
+    }
+  }
+
+  function catalogStatusLabel(): string {
+    if (!sessionTargetAvailable()) return t("catalog.statusUnavailable");
+    if (catalogUnsupported()) return t("catalog.statusUnsupported");
+    return t("catalog.statusReady");
+  }
+
+  function targetSource(): string {
+    if (store.customize() && store.override() !== null) return t("catalog.sourceCustomize");
+    if (currentMode() === "loopback") return t("catalog.sourceLoopback");
+    if (store.catalog() && store.catalog()?.customizable !== true) return t("catalog.sourceReadonly");
+    return t("catalog.sourceCatalog");
+  }
+
+  function targetSummaryText(): string {
+    const effective = store.effectiveConsent();
+    return t("catalog.targetSummary", {
+      provider: effective.provider || t("catalog.notProvided"),
+      modelId: effective.modelId || t("catalog.notProvided"),
+      source: targetSource(),
+    });
+  }
+
+  function selectedAdaptationText(): string {
+    const adaptation = selectedAdaptationRow();
+    return adaptation
+      ? adaptationCopy(adaptation.status, adaptation.reason)
+      : t("policy.selectRuntime");
+  }
+
+  function catalogRefreshTooltip(): JSX.Element | undefined {
+    if (!selected()) {
+      return (
+        <CopyTooltip
+          title={() => t("catalog.refreshUnavailable")}
+          lines={() => [t("catalog.selectRuntime")]}
+        />
+      );
+    }
+    if (!selectedControls().session || !selectedRuntime()) {
+      return (
+        <CopyTooltip
+          title={() => t("catalog.refreshUnavailable")}
+          lines={() => [selectedAdaptationText()]}
+        />
+      );
+    }
+    return undefined;
+  }
+
+  return (
+    <View testID="catalog-card" style={[styles.card, catalogDisabled() && styles.cardDisabled]}>
+      <View style={styles.headerRow}>
+        <View>
+          <View style={styles.row}>
+            <Text style={styles.sectionTitle}>{t("catalog.title")}</Text>
+            <View
+              style={[
+                styles.tag,
+                !sessionTargetAvailable()
+                  ? styles.tagWarn
+                  : catalogUnsupported()
+                    ? styles.tagBad
+                    : styles.tagGood,
+              ]}
+            >
+              <Text
+                testID="catalog-status"
+                style={[
+                  styles.tagText,
+                  !sessionTargetAvailable()
+                    ? styles.tagTextWarn
+                    : catalogUnsupported()
+                      ? styles.tagTextBad
+                      : styles.tagTextGood,
+                ]}
+              >
+                {catalogStatusLabel()}
+              </Text>
+            </View>
+          </View>
+          <If when={store.catalog()}>
+            {(current) => (
+              <Text testID="catalog-source" style={styles.muted}>
+                {t("catalog.source", { source: current().source })}
+              </Text>
+            )}
+          </If>
+        </View>
+        <View style={styles.row}>
+          <ToggleButton
+            testID="catalog-customize"
+            label={() => t("catalog.customize")}
+            selected={store.customize()}
+            disabled={
+              store.catalog()?.customizable !== true ||
+              catalogDisabled() ||
+              store.sessionOpen() ||
+              store.opening() ||
+              store.closing()
+            }
+            onPress={() => store.toggleCustomize()}
+          />
+          <Button
+            testID="catalog-refresh"
+            onPress={() => void store.refreshCatalog()}
+            disabled={
+              !selectedRuntime() ||
+              store.catalogLoading() ||
+              !selectedControls().session ||
+              catalogUnsupported() ||
+              store.sessionOpen() ||
+              store.opening() ||
+              store.closing()
+            }
+            tooltip={catalogRefreshTooltip()}
+            style={styles.button}
+            disabledStyle={styles.disabledStyle}
+          >
+            <Text style={styles.buttonText}>
+              {store.catalogLoading() ? t("catalog.refreshing") : t("catalog.refresh")}
+            </Text>
+          </Button>
+        </View>
+      </View>
+      <If when={store.catalog()}>
+        {() => (
+          <View style={styles.catalogBody}>
+            <Input
+              testID="catalog-search"
+              value={catalogQuery()}
+              onChange={(event) => catalogQuery.set(event.value)}
+              placeholder={t("catalog.searchPlaceholder")}
+              readonly={catalogDisabled()}
+              disabled={catalogDisabled()}
+              style={[styles.input, catalogDisabled() && styles.readOnlyInput]}
+              disabledStyle={styles.disabledInput}
+            />
+            <View testID="catalog-picker" style={styles.catalogPicker}>
+              <View testID="catalog-provider-rail" style={styles.catalogRail}>
+                <View style={styles.catalogColumnHeader}>
+                  <Text style={styles.catalogColumnLabel}>{t("catalog.provider")}</Text>
+                  <Text testID="catalog-provider-count" style={styles.catalogColumnCount}>
+                    {String(providerEntries().length)}
+                  </Text>
+                </View>
+                <Scroll testID="catalog-provider-scroll" style={styles.catalogListScroll}>
+                  <Each
+                    of={providerEntries()}
+                    key={(entry) => `${entry.provider.id}-${String(entry.index)}`}
+                  >
+                    {(entry) => (
+                      <CatalogProviderRow
+                        provider={() => entry().provider}
+                        count={() => entry().provider.models.length}
+                        selected={() => activeEntry()?.index === entry().index}
+                        onSelect={() => chooseCatalogProvider(entry().index)}
+                        disabled={() =>
+                          catalogDisabled() ||
+                          store.sessionOpen() ||
+                          store.opening() ||
+                          store.closing()
+                        }
+                      />
+                    )}
+                  </Each>
+                </Scroll>
+              </View>
+              <View testID="catalog-models" style={styles.catalogModelsColumn}>
+                <View style={styles.catalogColumnHeader}>
+                  <Text style={styles.catalogColumnLabel}>{t("catalog.modelId")}</Text>
+                  <Text testID="catalog-model-count" style={styles.catalogColumnCount}>
+                    {String(activeProvider()?.models.length ?? 0)}
+                  </Text>
+                </View>
+                <Scroll testID="catalog-scroll" style={styles.catalogListScroll}>
+                  <If when={activeEntry()}>
+                    {(entry) => (
+                      <Each
+                        of={entry().provider.models}
+                        key={(model, modelIndex) => `${model.modelId}-${String(modelIndex)}`}
+                      >
+                        {(model) => (
+                          <CatalogModelRow
+                            providerId={entry().provider.id}
+                            providerIndex={entry().index}
+                            model={model}
+                            effectiveConsent={() => store.effectiveConsent()}
+                            selectDestination={selectCatalogDestination}
+                            loopbackLocalOnly={() =>
+                              currentMode() === "loopback" &&
+                              selected()?.entry !== "fixture-scripted"
+                            }
+                            disabled={() =>
+                              catalogDisabled() ||
+                              store.sessionOpen() ||
+                              store.opening() ||
+                              store.closing()
+                            }
+                          />
+                        )}
+                      </Each>
+                    )}
+                  </If>
+                  <If when={activeEntry() === null}>
+                    {() => (
+                      <Text testID="catalog-no-matches" style={styles.catalogEmpty}>
+                        {t("catalog.noMatches")}
+                      </Text>
+                    )}
+                  </If>
+                </Scroll>
+              </View>
+            </View>
+          </View>
+        )}
+      </If>
+      <View style={styles.catalogDestination}>
+        <Text testID="catalog-target-summary" style={styles.body}>
+          {targetSummaryText()}
+        </Text>
+        <Text testID="catalog-destination-info" style={styles.muted}>
+          {destinationInfoText(store.effectiveConsent())}
+        </Text>
+      </View>
+      <If when={inputsEditable()}>
+        {() => (
+          <View style={styles.entryRow}>
+            <View style={styles.fieldRow}>
+              <View style={styles.field}>
+                <Text style={styles.label}>{t("catalog.provider")}</Text>
+                <Input
+                  testID="consent-provider"
+                  value={store.effectiveConsent().provider}
+                  disabled={destinationInputsDisabled()}
+                  onChange={(event) => store.editDestination("provider", event.value)}
+                  placeholder={t("catalog.providerPlaceholder")}
+                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                  disabledStyle={styles.disabledInput}
+                />
+              </View>
+              <View style={styles.field}>
+                <Text style={styles.label}>{t("catalog.modelId")}</Text>
+                <Input
+                  testID="consent-modelId"
+                  value={store.effectiveConsent().modelId}
+                  disabled={destinationInputsDisabled()}
+                  onChange={(event) => store.editDestination("modelId", event.value)}
+                  placeholder={t("catalog.modelIdPlaceholder")}
+                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                  disabledStyle={styles.disabledInput}
+                />
+              </View>
+            </View>
+            <View style={styles.fieldRow}>
+              <View style={styles.field}>
+                <Text style={styles.label}>{t("catalog.api")}</Text>
+                <Input
+                  testID="consent-api"
+                  value={store.effectiveConsent().api}
+                  disabled={destinationInputsDisabled()}
+                  onChange={(event) => store.editDestination("api", event.value)}
+                  placeholder={t("catalog.notProvided")}
+                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                  disabledStyle={styles.disabledInput}
+                />
+              </View>
+              <View style={styles.field}>
+                <Text style={styles.label}>{t("catalog.baseUrl")}</Text>
+                <Input
+                  testID="consent-baseUrl"
+                  value={store.effectiveConsent().baseUrl}
+                  disabled={destinationInputsDisabled()}
+                  onChange={(event) => store.editDestination("baseUrl", event.value)}
+                  placeholder={t("catalog.notProvided")}
+                  style={[styles.input, destinationInputsDisabled() && styles.readOnlyInput]}
+                  disabledStyle={styles.disabledInput}
+                />
+              </View>
+            </View>
+          </View>
+        )}
+      </If>
+      <If when={store.customizeError()}>
+        {(error) => (
+          <View testID="customize-error" style={styles.warningBox}>
+            <Text style={styles.warningText}>{error()}</Text>
+          </View>
+        )}
+      </If>
+      <If when={store.catalog()}>
+        {(current) => (
+          <View style={styles.catalogDestination}>
+            <If when={!current().customizable}>
+              {() => (
+                <Text testID="catalog-readonly" style={styles.muted}>
+                  {catalogReadonlyCopy(current().readonlyReason ?? null)}
+                </Text>
+              )}
+            </If>
+            <If when={current().customizable}>
+              {() => (
+                <Text style={styles.muted}>
+                  {store.customize()
+                    ? t("catalog.customizeEnabled")
+                    : t("catalog.customizeHint")}
+                </Text>
+              )}
+            </If>
+            <If when={currentMode() === "loopback" && selected()?.entry !== "fixture-scripted"}>
+              {() => (
+                <Text testID="loopback-catalog-note" style={styles.muted}>
+                  {t("catalog.loopbackNote")}
+                </Text>
+              )}
+            </If>
+          </View>
+        )}
+      </If>
+      <If when={store.catalogLoading()}>
+        {() => <Text style={styles.muted}>{t("catalog.loading")}</Text>}
+      </If>
+      <If when={store.catalogRefusal()}>
+        {(refusal) =>
+          refusal().code === "UNSUPPORTED" ? (
+            <View testID="catalog-unsupported" style={styles.warningBox}>
+              <Text style={styles.warningText}>{t("catalog.unsupported")}</Text>
+            </View>
+          ) : (
+            <RefusalCard
+              title={() => t("catalog.refusedTitle")}
+              refusal={refusal()}
+              testID="catalog-refusal"
+            />
+          )
+        }
+      </If>
+      <If when={!selected()}>
+        {() => <Text style={styles.muted}>{t("catalog.selectRuntime")}</Text>}
+      </If>
+    </View>
+  );
+}
