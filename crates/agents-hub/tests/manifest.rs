@@ -375,7 +375,10 @@ fn manifest_v2_rejects_invalid_binding_routes_and_catalog_references() {
 fn missing_or_null_bindings_is_rejected() {
     let missing = Manifest::parse(r#"{"version":2,"entries":[{"id":"missing"}]}"#)
         .expect_err("missing bindings must fail");
-    assert!(matches!(missing, ManifestError::Parse(_)), "{missing:?}");
+    assert!(
+        matches!(&missing, ManifestError::EmptyBindings(id) if id == "missing"),
+        "{missing:?}"
+    );
     let null = Manifest::parse(r#"{"version":2,"entries":[{"id":"null","bindings":null}]}"#)
         .expect_err("null bindings must fail");
     assert!(matches!(null, ManifestError::Parse(_)), "{null:?}");
@@ -879,4 +882,108 @@ fn probe_commands_returns_each_command_and_alias() {
             ("one".into(), "1".into()),
         ]
     );
+}
+
+#[test]
+fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
+    let builtin = Discovery::builtin_manifest().expect("builtin manifest");
+    let omp_builtin = builtin
+        .entries
+        .iter()
+        .find(|entry| entry.id == "omp")
+        .expect("builtin omp entry");
+    let omp_bindings = omp_builtin.bindings.clone();
+
+    let field_only = Manifest::parse_overrides(
+        r#"{"version": 2, "entries": [{"id": "omp", "display_name": "OMP Override", "command": "omp-override"}]}"#,
+    )
+    .expect("field-only override parses");
+    assert!(field_only.entries[0].bindings.is_empty());
+    let resolved = resolve(
+        &builtin,
+        &Overrides {
+            user: Some(field_only),
+            app: None,
+        },
+    )
+    .expect("resolve field-only override");
+    let omp = resolved
+        .normalize("omp-override")
+        .expect("renamed omp entry");
+    assert_eq!(omp.display_name.as_deref(), Some("OMP Override"));
+    assert_eq!(omp.command.as_deref(), Some("omp-override"));
+    assert_eq!(omp.bindings, omp_bindings);
+    assert_eq!(omp.catalog, omp_builtin.catalog);
+
+    let catalog_only = Manifest::parse_overrides(
+        r#"{"version": 2, "entries": [{"id": "omp", "catalog": {"binding": "pure_reasoning", "source": "fixture"}}]}"#,
+    )
+    .expect("catalog-only override parses");
+    assert!(catalog_only.entries[0].bindings.is_empty());
+    let resolved = resolve(
+        &builtin,
+        &Overrides {
+            user: None,
+            app: Some(catalog_only),
+        },
+    )
+    .expect("resolve catalog-only override");
+    let omp = resolved.normalize("omp").expect("omp entry");
+    assert_eq!(omp.bindings, omp_bindings);
+    assert_eq!(
+        omp.catalog,
+        Some(CatalogBinding {
+            binding: "pure_reasoning".to_owned(),
+            source: CatalogSource::Fixture,
+        })
+    );
+
+    let explicit_empty = Manifest::parse_overrides(
+        r#"{"version": 2, "entries": [{"id": "omp", "bindings": [], "display_name": "Inherited"}]}"#,
+    )
+    .expect("explicit empty bindings override parses");
+    let resolved = resolve(
+        &builtin,
+        &Overrides {
+            user: Some(explicit_empty),
+            app: None,
+        },
+    )
+    .expect("resolve explicit empty bindings override");
+    let omp = resolved.normalize("omp").expect("omp entry");
+    assert_eq!(omp.display_name.as_deref(), Some("Inherited"));
+    assert_eq!(omp.bindings, omp_bindings);
+
+    for json in [
+        r#"{"version": 2, "entries": [{"id": "standalone", "command": "standalone"}]}"#,
+        r#"{"version": 2, "entries": [{"id": "standalone", "command": "standalone", "bindings": []}]}"#,
+    ] {
+        let layer = Manifest::parse_overrides(json).expect("standalone override parses");
+        let error = resolve(
+            &builtin,
+            &Overrides {
+                user: Some(layer),
+                app: None,
+            },
+        )
+        .expect_err("standalone host without bindings must fail resolve");
+        assert!(matches!(error, ManifestError::EmptyBindings(id) if id == "standalone"));
+    }
+
+    let missing_bindings =
+        Manifest::parse(r#"{"version": 2, "entries": [{"id": "host", "command": "host"}]}"#)
+            .expect_err("full parse requires bindings");
+    assert!(matches!(missing_bindings, ManifestError::EmptyBindings(id) if id == "host"));
+
+    let empty_bindings = Manifest::parse(
+        r#"{"version": 2, "entries": [{"id": "host", "command": "host", "bindings": []}]}"#,
+    )
+    .expect_err("full parse rejects empty bindings");
+    assert!(matches!(empty_bindings, ManifestError::EmptyBindings(id) if id == "host"));
+
+    let unknown_catalog = Manifest::parse(
+        r#"{"version": 2, "entries": [{"id": "host", "command": "host", "bindings": [{"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": []}}}], "catalog": {"binding": "missing", "source": "fixture"}}]}"#,
+    )
+    .expect_err("full parse rejects unknown catalog binding");
+    assert!(matches!(unknown_catalog, ManifestError::UnknownCatalogBinding(id) if id == "missing"));
 }

@@ -36,6 +36,7 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     /// Execution-profile bindings in manifest order.
+    #[serde(default)]
     pub bindings: Vec<ProfileBinding>,
     /// Optional host-level read-only catalog binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,7 +143,16 @@ pub(crate) fn validate_routes(
     bindings: &[ProfileBinding],
     catalog: Option<&CatalogBinding>,
 ) -> Result<(), ManifestError> {
-    if bindings.is_empty() {
+    validate_routes_with(entry_id, bindings, catalog, true)
+}
+
+fn validate_routes_with(
+    entry_id: &str,
+    bindings: &[ProfileBinding],
+    catalog: Option<&CatalogBinding>,
+    require_complete: bool,
+) -> Result<(), ManifestError> {
+    if require_complete && bindings.is_empty() {
         return Err(ManifestError::EmptyBindings(entry_id.to_owned()));
     }
     let mut binding_ids = BTreeMap::new();
@@ -166,7 +176,8 @@ pub(crate) fn validate_routes(
             profiles.push(*profile);
         }
     }
-    if let Some(catalog) = catalog
+    if require_complete
+        && let Some(catalog) = catalog
         && !binding_ids.contains_key(catalog.binding.as_str())
     {
         return Err(ManifestError::UnknownCatalogBinding(
@@ -183,6 +194,27 @@ impl Manifest {
     /// Returns [`ManifestError::Parse`] for malformed JSON or a version other than 2,
     /// and a validation error for duplicate ids, ambiguous names or invalid bindings.
     pub fn parse(json: &str) -> Result<Manifest, ManifestError> {
+        let manifest = Self::parse_version_two(json)?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Parses a user or application override layer for version 2.
+    ///
+    /// Empty bindings and catalog references are accepted here and enforced by the final
+    /// full-host validation inside [`resolve`], while present binding ids and profiles are
+    /// validated immediately.
+    ///
+    /// # Errors
+    /// Returns [`ManifestError::Parse`] for malformed JSON or a version other than 2,
+    /// and a validation error for duplicate ids, ambiguous names or invalid present bindings.
+    pub fn parse_overrides(json: &str) -> Result<Manifest, ManifestError> {
+        let manifest = Self::parse_version_two(json)?;
+        manifest.validate_overrides()?;
+        Ok(manifest)
+    }
+
+    fn parse_version_two(json: &str) -> Result<Manifest, ManifestError> {
         let manifest: Self = serde_json::from_str(json)?;
         if manifest.version != 2 {
             return Err(serde_json::Error::custom(format!(
@@ -191,11 +223,18 @@ impl Manifest {
             ))
             .into());
         }
-        manifest.validate()?;
         Ok(manifest)
     }
 
     fn validate(&self) -> Result<(), ManifestError> {
+        self.validate_entries(true)
+    }
+
+    fn validate_overrides(&self) -> Result<(), ManifestError> {
+        self.validate_entries(false)
+    }
+
+    fn validate_entries(&self, require_complete_routes: bool) -> Result<(), ManifestError> {
         let mut ids = BTreeMap::new();
         let mut names = BTreeMap::new();
         for entry in &self.entries {
@@ -215,7 +254,12 @@ impl Manifest {
                     return Err(ManifestError::AmbiguousAlias(name));
                 }
             }
-            validate_routes(&entry.id, &entry.bindings, entry.catalog.as_ref())?;
+            validate_routes_with(
+                &entry.id,
+                &entry.bindings,
+                entry.catalog.as_ref(),
+                require_complete_routes,
+            )?;
         }
         Ok(())
     }
@@ -568,5 +612,144 @@ mod tests {
             })
             .expect_err("mismatched ids");
         assert!(matches!(error, ManifestError::IdMismatch { .. }));
+    }
+
+    fn base_override_manifest() -> Manifest {
+        Manifest::parse(
+            r#"{"version":2,"entries":[{
+                "id":"host",
+                "display_name":"Host",
+                "command":"host",
+                "bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}],
+                "catalog":{"binding":"agentic","source":"codex_model_list"}
+            }]}"#,
+        )
+        .expect("parse base manifest")
+    }
+
+    #[test]
+    fn parse_overrides_allows_inherited_bindings_and_resolve_enforces_routes() {
+        let builtin = base_override_manifest();
+
+        let field_only = Manifest::parse_overrides(
+            r#"{"version":2,"entries":[{"id":"host","display_name":"Renamed","command":"host-bin"}]}"#,
+        )
+        .expect("parse field-only override");
+        assert!(field_only.entries[0].bindings.is_empty());
+        let resolved = resolve(
+            &builtin,
+            &Overrides {
+                user: Some(field_only),
+                app: None,
+            },
+        )
+        .expect("resolve field-only override");
+        assert_eq!(resolved.entries[0].display_name.as_deref(), Some("Renamed"));
+        assert_eq!(resolved.entries[0].command.as_deref(), Some("host-bin"));
+        assert_eq!(resolved.entries[0].bindings, builtin.entries[0].bindings);
+        assert_eq!(resolved.entries[0].catalog, builtin.entries[0].catalog);
+
+        let catalog_only = Manifest::parse_overrides(
+            r#"{"version":2,"entries":[{"id":"host","catalog":{"binding":"agentic","source":"fixture"}}]}"#,
+        )
+        .expect("parse catalog-only override");
+        assert!(catalog_only.entries[0].bindings.is_empty());
+        let resolved = resolve(
+            &builtin,
+            &Overrides {
+                user: None,
+                app: Some(catalog_only),
+            },
+        )
+        .expect("resolve catalog-only override");
+        assert_eq!(resolved.entries[0].bindings, builtin.entries[0].bindings);
+        assert_eq!(
+            resolved.entries[0].catalog,
+            Some(CatalogBinding {
+                binding: "agentic".to_owned(),
+                source: CatalogSource::Fixture,
+            })
+        );
+
+        let explicit_empty = Manifest::parse_overrides(
+            r#"{"version":2,"entries":[{"id":"host","bindings":[],"display_name":"Inherited"}]}"#,
+        )
+        .expect("parse explicit empty bindings override");
+        let resolved = resolve(
+            &builtin,
+            &Overrides {
+                user: Some(explicit_empty),
+                app: None,
+            },
+        )
+        .expect("resolve explicit empty bindings override");
+        assert_eq!(
+            resolved.entries[0].display_name.as_deref(),
+            Some("Inherited")
+        );
+        assert_eq!(resolved.entries[0].bindings, builtin.entries[0].bindings);
+
+        for json in [
+            r#"{"version":2,"entries":[{"id":"standalone"}]}"#,
+            r#"{"version":2,"entries":[{"id":"standalone","bindings":[]}]}"#,
+        ] {
+            let layer = Manifest::parse_overrides(json).expect("parse standalone override");
+            let error = resolve(
+                &builtin,
+                &Overrides {
+                    user: Some(layer),
+                    app: None,
+                },
+            )
+            .expect_err("standalone host without bindings must fail resolve");
+            assert!(matches!(error, ManifestError::EmptyBindings(id) if id == "standalone"));
+        }
+
+        let unknown_catalog = Manifest::parse_overrides(
+            r#"{"version":2,"entries":[{"id":"standalone","bindings":[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}}],"catalog":{"binding":"missing","source":"fixture"}}]}"#,
+        )
+        .expect("catalog binding check deferred");
+        let error = resolve(
+            &builtin,
+            &Overrides {
+                user: Some(unknown_catalog),
+                app: None,
+            },
+        )
+        .expect_err("unknown catalog binding must fail resolve");
+        assert!(matches!(error, ManifestError::UnknownCatalogBinding(id) if id == "missing"));
+    }
+
+    #[test]
+    fn parse_overrides_validates_version_names_and_present_bindings() {
+        let version = Manifest::parse_overrides(r#"{"version":1,"entries":[]}"#)
+            .expect_err("version one refused");
+        assert!(matches!(version, ManifestError::Parse(_)));
+
+        let duplicate_id =
+            Manifest::parse_overrides(r#"{"version":2,"entries":[{"id":"same"},{"id":"same"}]}"#)
+                .expect_err("duplicate id refused");
+        assert!(matches!(duplicate_id, ManifestError::DuplicateId(id) if id == "same"));
+
+        let ambiguous = Manifest::parse_overrides(
+            r#"{"version":2,"entries":[{"id":"one","aliases":["shared"]},{"id":"two","command":"SHARED"}]}"#,
+        )
+        .expect_err("ambiguous alias refused");
+        assert!(matches!(ambiguous, ManifestError::AmbiguousAlias(name) if name == "shared"));
+
+        let duplicate_binding = Manifest::parse_overrides(
+            r#"{"version":2,"entries":[{"id":"host","bindings":[
+                {"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},
+                {"id":"a","profiles":["one_shot"],"transport":{"acp":{"args":[]}}}
+            ]}]}"#,
+        )
+        .expect_err("duplicate binding id refused");
+        assert!(matches!(duplicate_binding, ManifestError::DuplicateBindingId(id) if id == "a"));
+
+        let empty_profiles = Manifest::parse_overrides(
+            r#"{"version":2,"entries":[{"id":"host","bindings":[{"id":"a","profiles":[],"transport":{"acp":{"args":[]}}}]}]}"#,
+        )
+        .expect_err("empty binding profiles refused");
+        assert!(matches!(empty_profiles, ManifestError::EmptyBindingProfiles(id) if id == "a"));
     }
 }
