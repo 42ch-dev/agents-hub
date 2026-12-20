@@ -23,9 +23,9 @@ use agents_hub::supervise::{
     Supervisor, TreeExit,
 };
 use agents_hub::{
-    CapabilitySupport, Destination, Driver, FrameSink, McpServer, McpTransport, PureReasoning,
-    Refusal, Refused, RuntimeRegistry, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest, VerifiedRuntime,
+    CapabilitySupport, Destination, Driver, FrameSink, McpServer, McpTransport, ProfileBinding,
+    PureReasoning, Refusal, Refused, RuntimeRegistry, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession};
 use agents_hub_loopback::LoopbackServer;
@@ -446,12 +446,16 @@ async fn run_case(
     let runtime = registry.issue(
         VerifiedRuntime::verify(
             "omp".to_owned(),
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
+            vec![ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![SessionProfile::PureReasoning],
+                transport: Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
             &executable,
-            Vec::new(),
         )
         .expect("verified omp wrapper"),
     );
@@ -545,12 +549,16 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
     let runtime = registry.issue(
         VerifiedRuntime::verify(
             "omp".to_owned(),
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
+            vec![ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![SessionProfile::PureReasoning],
+                transport: Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
             &executable,
-            Vec::new(),
         )
         .expect("verified omp wrapper"),
     );
@@ -688,12 +696,16 @@ async fn run_boundary_refusals(real_omp: &Path, scratch: &Path) {
     let runtime = registry.issue(
         VerifiedRuntime::verify(
             "omp".to_owned(),
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
+            vec![ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![SessionProfile::PureReasoning],
+                transport: Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
             &executable,
-            Vec::new(),
         )
         .expect("verified omp wrapper"),
     );

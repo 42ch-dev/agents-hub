@@ -13,8 +13,9 @@ use std::time::Duration;
 use agents_hub::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
 use agents_hub::{DshApi, DshDriver, DshModelConfig};
 use agents_hub::{
-    FrameSink, PermissionMode, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionOptions, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    FrameSink, PermissionMode, ProfileBinding, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
+    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    VerifiedRuntime,
 };
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -157,12 +158,16 @@ impl DshRuntime {
         let registry = RuntimeRegistry::new();
         let runtime = VerifiedRuntime::verify(
             "dsh".to_owned(),
-            Transport::NativeSdk {
-                sdk: Sdk::Dsh,
-                args: vec!["--profile".into(), "sdk".into()],
-            },
+            vec![ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::NativeSdk {
+                    sdk: Sdk::Dsh,
+                    args: vec!["--profile".into(), "sdk".into()],
+                },
+            }],
+            None,
             &program,
-            vec!["--profile".into(), "sdk".into()],
         )
         .ok()?;
         let handle = registry.issue(runtime);

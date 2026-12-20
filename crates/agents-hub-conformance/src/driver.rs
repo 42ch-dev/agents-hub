@@ -15,8 +15,8 @@ use agents_hub::Driver;
 )))]
 use agents_hub::Refusal;
 use agents_hub::{
-    Capabilities, ProbeReport, PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionOptions,
+    Capabilities, OneShotSupport, ProbeReport, PureReasoningSupport, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, SessionProfile,
 };
 
 /// Driver selected for a conformance run.
@@ -92,22 +92,48 @@ impl ActiveDriver {
         }
     }
 
+    pub(crate) fn one_shot_support(&self) -> OneShotSupport {
+        match self {
+            #[cfg(feature = "acp")]
+            Self::Acp(driver) => driver.one_shot_support(),
+            #[cfg(feature = "codex")]
+            Self::Codex(driver) => driver.one_shot_support(),
+            #[cfg(feature = "dsh")]
+            Self::Dsh(driver) => driver.one_shot_support(),
+            #[cfg(feature = "omp-rpc")]
+            Self::OmpRpc(driver) => driver.one_shot_support(),
+            #[cfg(feature = "pi-rpc")]
+            Self::PiRpc(driver) => driver.one_shot_support(),
+            #[cfg(not(any(
+                feature = "acp",
+                feature = "codex",
+                feature = "dsh",
+                feature = "omp-rpc",
+                feature = "pi-rpc"
+            )))]
+            Self::Unavailable => {
+                OneShotSupport::all(agents_hub::CapabilitySupport::ProtocolUnsupported)
+            }
+        }
+    }
+
     pub(crate) async fn probe(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
+        _profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         match self {
             #[cfg(feature = "acp")]
-            Self::Acp(driver) => driver.probe(_runtime, _registry).await,
+            Self::Acp(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(feature = "codex")]
-            Self::Codex(driver) => driver.probe(_runtime, _registry).await,
+            Self::Codex(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(feature = "dsh")]
-            Self::Dsh(driver) => driver.probe(_runtime, _registry).await,
+            Self::Dsh(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(feature = "omp-rpc")]
-            Self::OmpRpc(driver) => driver.probe(_runtime, _registry).await,
+            Self::OmpRpc(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(feature = "pi-rpc")]
-            Self::PiRpc(driver) => driver.probe(_runtime, _registry).await,
+            Self::PiRpc(driver) => driver.probe(_runtime, _registry, _profile).await,
             #[cfg(not(any(
                 feature = "acp",
                 feature = "codex",

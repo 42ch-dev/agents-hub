@@ -237,7 +237,17 @@ async fn run_tier1_with_env(
         selected.command.as_deref().unwrap_or(&selected.id),
         &env.home,
     );
-    let transport = selected.transport.clone();
+    let profile = if selected.id == "omp" {
+        SessionProfile::PureReasoning
+    } else {
+        SessionProfile::Agentic
+    };
+    let binding = selected
+        .bindings
+        .iter()
+        .find(|binding| binding.profiles.contains(&profile))
+        .ok_or(Refusal::Unsupported)?;
+    let transport = binding.transport.clone();
     let driver = match &transport {
         Transport::Acp { .. } => active_acp().ok_or(Refusal::Unsupported)?,
         Transport::NativeSdk { sdk, .. } => match sdk {
@@ -339,7 +349,7 @@ async fn run_tier1_with_env(
 
     let probe = match tokio::time::timeout(
         Duration::from_secs(15),
-        driver.probe(&runtime, &registry),
+        driver.probe(&runtime, &registry, profile),
     )
     .await
     {
@@ -401,11 +411,7 @@ async fn run_tier1_with_env(
             &runtime,
             &registry,
             SessionOptions {
-                profile: if selected.id == "omp" {
-                    SessionProfile::PureReasoning
-                } else {
-                    SessionProfile::Agentic
-                },
+                profile,
                 permission_mode: PermissionMode::DenyAll,
                 ..SessionOptions::new(cwd)
             },

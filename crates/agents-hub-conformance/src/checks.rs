@@ -18,7 +18,7 @@ use agents_hub::supervise::{
 };
 use agents_hub::{
     AgenticSession, Attestation, Capabilities, CapabilitySupport, Destination, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, ProbeReport, PureReasoning,
+    FrameSink, McpServer, McpTransport, PermissionMode, ProbeReport, ProfileBinding, PureReasoning,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
     SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
     TurnRequest, VerifiedRuntime,
@@ -151,6 +151,13 @@ fn fixture_name(fixture: FixtureKind) -> &'static str {
     }
 }
 
+fn fixture_profile(fixture: FixtureKind) -> SessionProfile {
+    match fixture {
+        FixtureKind::OmpRpc => SessionProfile::PureReasoning,
+        _ => SessionProfile::Agentic,
+    }
+}
+
 fn sub_suite(
     suite: &Suite,
     fixture: FixtureKind,
@@ -195,36 +202,32 @@ fn build_runtime(
         args.push((*flag).to_owned());
         args.push((*value).to_owned());
     }
-    let (transport, verify_args) = match suite.config.fixture {
-        FixtureKind::Acp => (Transport::Acp { args: args.clone() }, args.clone()),
-        FixtureKind::Codex => (
-            Transport::NativeSdk {
-                sdk: Sdk::Codex,
-                args: args.clone(),
-            },
-            args.clone(),
-        ),
-        FixtureKind::Dsh => (
-            Transport::NativeSdk {
-                sdk: Sdk::Dsh,
-                args: vec!["--profile".to_owned(), "sdk".to_owned()],
-            },
-            Vec::new(),
-        ),
-        FixtureKind::OmpRpc => (
-            Transport::Rpc {
-                protocol: "omp-rpc".to_owned(),
-                args: Vec::new(),
-            },
-            Vec::new(),
-        ),
+    let profile = fixture_profile(suite.config.fixture);
+    let transport = match suite.config.fixture {
+        FixtureKind::Acp => Transport::Acp { args: args.clone() },
+        FixtureKind::Codex => Transport::NativeSdk {
+            sdk: Sdk::Codex,
+            args: args.clone(),
+        },
+        FixtureKind::Dsh => Transport::NativeSdk {
+            sdk: Sdk::Dsh,
+            args: vec!["--profile".to_owned(), "sdk".to_owned()],
+        },
+        FixtureKind::OmpRpc => Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        },
         FixtureKind::Claude => return Err(Refusal::Unsupported),
     };
     let verified = VerifiedRuntime::verify(
         format!("conformance-{}", fixture_protocol(suite.config.fixture)),
-        transport,
+        vec![ProfileBinding {
+            id: profile.as_str().to_owned(),
+            profiles: vec![profile],
+            transport,
+        }],
+        None,
         &suite.binary,
-        verify_args,
     )
     .map_err(|error| error.code)?;
     let registry = RuntimeRegistry::new();
@@ -432,11 +435,7 @@ async fn open_driver(
             runtime,
             registry,
             SessionOptions {
-                profile: if is_omp {
-                    SessionProfile::PureReasoning
-                } else {
-                    SessionProfile::Agentic
-                },
+                profile: fixture_profile(suite.config.fixture),
                 permission_mode: PermissionMode::DenyAll,
                 ..SessionOptions::new(temp.path().to_path_buf())
             },
@@ -604,10 +603,10 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
     fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o777))
         .map_err(|_| Refusal::Internal)?;
     let manifest = Manifest::parse(
-        r#"{"version":1,"entries":[
-            {"id":"alias-target","command":"conf-tool","aliases":["conf-alias"],"transport":{"acp":{"args":[]}}},
-            {"id":"absent-tool","command":"conf-absent","transport":{"acp":{"args":[]}}},
-            {"id":"untrusted-tool","command":"conf-untrusted","transport":{"acp":{"args":[]}}}
+        r#"{"version":2,"entries":[
+            {"id":"alias-target","command":"conf-tool","aliases":["conf-alias"],"bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]},
+            {"id":"absent-tool","command":"conf-absent","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]},
+            {"id":"untrusted-tool","command":"conf-untrusted","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}
         ]}"#,
     )
     .map_err(|_| Refusal::InvalidInput)?;
@@ -717,10 +716,11 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
     let (runtime, registry) = build_runtime(suite, "basic", &temp, &[])?;
     let started = Instant::now();
     let declared = suite.driver.declared();
+    let profile = fixture_profile(suite.config.fixture);
     if suite.config.fixture == FixtureKind::OmpRpc {
         let error = suite
             .driver
-            .probe(&runtime, &registry)
+            .probe(&runtime, &registry, profile)
             .await
             .expect_err("omp RPC probe requires a consent destination");
         if error.code != Refusal::ConsentMissing {
@@ -744,13 +744,19 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
     }
     let report = suite
         .driver
-        .probe(&runtime, &registry)
+        .probe(&runtime, &registry, profile)
         .await
         .map_err(|error| error.code)?;
     if report.driver != suite.config.driver {
         return Err(Refusal::ProtocolError);
     }
     if report.runtime != runtime {
+        return Err(Refusal::ProtocolError);
+    }
+    if report.profile != profile {
+        return Err(Refusal::ProtocolError);
+    }
+    if report.one_shot_support != suite.driver.one_shot_support() {
         return Err(Refusal::ProtocolError);
     }
     if declared.narrow(report.negotiated) != report.negotiated {
@@ -1924,6 +1930,7 @@ impl Driver for AdmissionStub {
         &'life0 self,
         _runtime: &'life1 RuntimeHandle,
         _registry: &'life2 RuntimeRegistry,
+        _profile: SessionProfile,
     ) -> Pin<Box<dyn Future<Output = Result<ProbeReport, Refused>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -1973,18 +1980,20 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
     }
 
     let temp = tempfile::tempdir().map_err(|_| Refusal::Internal)?;
-    let transport = Transport::Acp { args: Vec::new() };
     let verified = VerifiedRuntime::verify(
         "conformance-admission".to_owned(),
-        transport.clone(),
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic, SessionProfile::PureReasoning],
+            transport: Transport::Acp { args: Vec::new() },
+        }],
+        None,
         &suite.binary,
-        Vec::new(),
     )
     .map_err(|error| error.code)?;
     let stub = Arc::new(AdmissionStub::default());
     let hub = agents_hub::AgentsHub::with_drivers(vec![stub.clone()], temp.path());
     let handle = hub.registry().issue(verified);
-    hub.register_runtime(&handle, transport);
 
     let mut evidence = vec![
         format!(
