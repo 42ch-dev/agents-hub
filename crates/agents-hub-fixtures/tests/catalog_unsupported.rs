@@ -4,8 +4,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use agents_hub::{
-    AcpDriver, CatalogSource, Driver, DshApi, DshDriver, DshModelConfig, ModelCatalog, ModelInfo,
-    ProviderInfo, Refusal, RuntimeRegistry, Sdk, Transport, VerifiedRuntime, readonly_reason,
+    AcpDriver, CatalogBinding, CatalogSource, Driver, DshApi, DshDriver, DshModelConfig,
+    ModelCatalog, ModelInfo, ProfileBinding, ProviderInfo, Refusal, RuntimeRegistry, Sdk,
+    SessionProfile, Transport, VerifiedRuntime, readonly_reason,
 };
 
 fn write_executable(path: &std::path::Path, script: &str) {
@@ -25,24 +26,48 @@ async fn list_models_refuses_unsupported_without_spawning_or_sending_rpcs() {
     );
     write_executable(&wrapper, &script);
 
+    let bindings = || {
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::Acp { args: Vec::new() },
+        }]
+    };
     let registry = RuntimeRegistry::new();
-    let verified = VerifiedRuntime::verify(
-        "acp-catalog".to_owned(),
-        Transport::Acp { args: Vec::new() },
-        &wrapper,
-        Vec::new(),
-    )
-    .expect("verify wrapper");
+    let verified = VerifiedRuntime::verify("acp-catalog".to_owned(), bindings(), None, &wrapper)
+        .expect("verify wrapper");
     let runtime = registry.issue(verified);
 
     let refused = AcpDriver::new()
         .list_models(&runtime, &registry)
         .await
-        .expect_err("unknown ACP runtime ids have no headless model catalog");
+        .expect_err("runtime without a catalog binding has no headless model catalog");
     assert_eq!(refused.code, Refusal::Unsupported);
     assert!(
         !marker.exists(),
         "list_models must not spawn the peer or send initialize/session-new/prompt RPCs"
+    );
+
+    let registry = RuntimeRegistry::new();
+    let verified = VerifiedRuntime::verify(
+        "acp-catalog".to_owned(),
+        bindings(),
+        Some(CatalogBinding {
+            binding: "agentic".to_owned(),
+            source: CatalogSource::CodexModelList,
+        }),
+        &wrapper,
+    )
+    .expect("verify wrapper with unsupported catalog recipe");
+    let runtime = registry.issue(verified);
+    let refused = AcpDriver::new()
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("ACP does not dispatch undeclared catalog recipes");
+    assert_eq!(refused.code, Refusal::Unsupported);
+    assert!(
+        !marker.exists(),
+        "unsupported catalog recipe must not spawn the peer"
     );
 }
 
@@ -58,16 +83,20 @@ async fn dsh_official_catalog_refuses_without_spawning_and_loopback_catalog_rema
     write_executable(&wrapper, &script);
 
     let registry = RuntimeRegistry::new();
-    let verified = VerifiedRuntime::verify(
-        "dsh".to_owned(),
-        Transport::NativeSdk {
+    let bindings = vec![ProfileBinding {
+        id: "agentic".to_owned(),
+        profiles: vec![SessionProfile::Agentic],
+        transport: Transport::NativeSdk {
             sdk: Sdk::Dsh,
             args: vec!["--profile".to_owned(), "sdk".to_owned()],
         },
-        &wrapper,
-        Vec::new(),
-    )
-    .expect("verify wrapper");
+    }];
+    let catalog = Some(CatalogBinding {
+        binding: "agentic".to_owned(),
+        source: CatalogSource::DshDriverProfile,
+    });
+    let verified = VerifiedRuntime::verify("dsh".to_owned(), bindings, catalog, &wrapper)
+        .expect("verify wrapper");
     let runtime = registry.issue(verified);
 
     let refused = DshDriver::new()

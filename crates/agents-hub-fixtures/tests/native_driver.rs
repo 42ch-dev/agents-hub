@@ -11,15 +11,33 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::Supervisor;
 use agents_hub::{
-    AcpDriver, AgentsHub, Capabilities, CapabilitySupport, CatalogSource, ClaudeDriver,
-    CodexDriver, Driver, DriverId, DshDriver, FrameSink, McpServer, McpTransport, ModelInfo,
-    ModelSelection, OmpRpcDriver, OneShotTask, PermissionMode, PiRpcDriver, ProviderInfo,
-    PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, readonly_reason,
+    AcpDriver, AgentsHub, Capabilities, CapabilitySupport, CatalogBinding, CatalogSource,
+    ClaudeDriver, CodexDriver, Driver, DriverId, DshDriver, FrameSink, McpServer, McpTransport,
+    ModelInfo, ModelSelection, OmpRpcDriver, OneShotTask, PermissionMode, PiRpcDriver,
+    ProfileBinding, ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, readonly_reason,
 };
 use tempfile::TempDir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn codex_bindings() -> Vec<ProfileBinding> {
+    vec![ProfileBinding {
+        id: "agentic".to_owned(),
+        profiles: vec![SessionProfile::Agentic, SessionProfile::OneShot],
+        transport: Transport::NativeSdk {
+            sdk: agents_hub::Sdk::Codex,
+            args: Vec::new(),
+        },
+    }]
+}
+
+fn codex_catalog() -> Option<CatalogBinding> {
+    Some(CatalogBinding {
+        binding: "agentic".to_owned(),
+        source: CatalogSource::CodexModelList,
+    })
+}
 
 fn lock_env() -> MutexGuard<'static, ()> {
     ENV_LOCK
@@ -99,7 +117,7 @@ impl Fixture {
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> agents_hub::RuntimeHandle {
-        let manifest = Manifest::parse(r#"{"version":1,"entries":[{"id":"codex","command":"codex","transport":{"native_sdk":{"sdk":"codex"}}}]}"#).expect("fixture manifest");
+        let manifest = Manifest::parse(r#"{"version":2,"entries":[{"id":"codex","command":"codex","bindings":[{"id":"agentic","profiles":["agentic","one_shot"],"transport":{"native_sdk":{"sdk":"codex"}}}],"catalog":{"binding":"agentic","source":"codex_model_list"}}]}"#).expect("fixture manifest");
         let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
         report
             .candidates
@@ -140,15 +158,11 @@ impl Fixture {
     }
 
     fn verified_runtime(&self, registry: &RuntimeRegistry) -> agents_hub::RuntimeHandle {
-        let transport = Transport::NativeSdk {
-            sdk: agents_hub::Sdk::Codex,
-            args: Vec::new(),
-        };
         let verified = agents_hub::VerifiedRuntime::verify(
             "codex".to_owned(),
-            transport,
+            codex_bindings(),
+            codex_catalog(),
             &self.home.join("bin/codex"),
-            Vec::new(),
         )
         .expect("verified fixture runtime");
         registry.issue(verified)
@@ -167,16 +181,12 @@ fn stdio_server(name: &str, command: &str, args: &[&str], env_keys: &[&str]) -> 
 }
 
 async fn open_hub_session(fixture: &Fixture, options: SessionOptions) -> Box<dyn Session> {
-    let transport = Transport::NativeSdk {
-        sdk: agents_hub::Sdk::Codex,
-        args: Vec::new(),
-    };
     let executable = fixture.home.join("bin/codex");
     let verified = agents_hub::VerifiedRuntime::verify(
         "codex".to_owned(),
-        transport.clone(),
+        codex_bindings(),
+        codex_catalog(),
         &executable,
-        Vec::new(),
     )
     .expect("verified fixture runtime");
     let hub = AgentsHub::with_drivers(
@@ -184,7 +194,6 @@ async fn open_hub_session(fixture: &Fixture, options: SessionOptions) -> Box<dyn
         fixture.home.clone(),
     );
     let handle = hub.registry().issue(verified);
-    hub.register_runtime(&handle, transport);
     hub.open_session(&handle, options)
         .await
         .expect("open hub session")
@@ -630,13 +639,13 @@ async fn codex_catalog_from_script(script: &str) -> Result<agents_hub::ModelCata
     fs::write(&executable, script).expect("install codex script");
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("script mode");
-    let transport = Transport::NativeSdk {
-        sdk: agents_hub::Sdk::Codex,
-        args: Vec::new(),
-    };
-    let verified =
-        agents_hub::VerifiedRuntime::verify("codex".to_owned(), transport, &executable, Vec::new())
-            .expect("verified codex script");
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "codex".to_owned(),
+        codex_bindings(),
+        codex_catalog(),
+        &executable,
+    )
+    .expect("verified codex script");
     let registry = RuntimeRegistry::new();
     let runtime = registry.issue(verified);
     let catalog_home = catalog_home_for("script");
@@ -741,8 +750,7 @@ async fn probe_failure_peer(
     name: &str,
 ) -> (RuntimeRegistry, agents_hub::RuntimeHandle, PathBuf) {
     let registry = RuntimeRegistry::new();
-    let runtime = fixture.discover(&registry).await;
-    let verified = registry.resolve(&runtime).expect("verified runtime");
+    let _runtime = fixture.discover(&registry).await;
     let peer_path = fixture.home.join("bin").join(name);
     let peer_pid_file = fixture.home.join(format!("{name}.pid"));
     fs::write(
@@ -758,9 +766,9 @@ async fn probe_failure_peer(
     let runtime = registry.issue(
         agents_hub::VerifiedRuntime::verify(
             "codex".to_owned(),
-            verified.transport.clone(),
+            codex_bindings(),
+            codex_catalog(),
             &peer_path,
-            Vec::new(),
         )
         .expect("failure peer"),
     );
@@ -776,9 +784,12 @@ async fn assert_probe_failure_reclaims(
 ) {
     let (registry, runtime, peer_pid_file) = probe_failure_peer(fixture, script, name).await;
     let started = std::time::Instant::now();
-    let result = tokio::time::timeout(probe_budget, CodexDriver.probe(&runtime, &registry))
-        .await
-        .expect("probe deadline");
+    let result = tokio::time::timeout(
+        probe_budget,
+        CodexDriver.probe(&runtime, &registry, SessionProfile::Agentic),
+    )
+    .await
+    .expect("probe deadline");
     let peer = fs::read_to_string(peer_pid_file)
         .expect("peer pid file")
         .trim()
@@ -901,7 +912,10 @@ async fn probe_and_session_capabilities_are_honest() {
     let _env = FixtureEnv::set(&fixture, "echo 1 1");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let report = CodexDriver.probe(&runtime, &registry).await.expect("probe");
+    let report = CodexDriver
+        .probe(&runtime, &registry, SessionProfile::Agentic)
+        .await
+        .expect("probe");
     assert_eq!(report.driver, DriverId::Codex);
     let probe_requests =
         fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
@@ -991,12 +1005,9 @@ async fn with_catalog_home_ignores_ambient_codex_home_and_secrets() {
     let runtime = registry.issue(
         agents_hub::VerifiedRuntime::verify(
             "codex".to_owned(),
-            Transport::NativeSdk {
-                sdk: agents_hub::Sdk::Codex,
-                args: Vec::new(),
-            },
+            codex_bindings(),
+            codex_catalog(),
             &wrapper,
-            Vec::new(),
         )
         .expect("verified wrapper"),
     );
@@ -1048,12 +1059,9 @@ async fn open_isolates_secrets_and_forwards_allowlist() {
     let runtime = registry.issue(
         agents_hub::VerifiedRuntime::verify(
             "codex".to_owned(),
-            Transport::NativeSdk {
-                sdk: agents_hub::Sdk::Codex,
-                args: Vec::new(),
-            },
+            codex_bindings(),
+            codex_catalog(),
             &wrapper,
-            Vec::new(),
         )
         .expect("verified wrapper"),
     );
@@ -1122,20 +1130,29 @@ async fn codex_validates_transport_before_spawning() {
     .expect("wrong transport peer");
     fs::set_permissions(&peer, fs::Permissions::from_mode(0o755)).expect("peer mode");
     let registry = RuntimeRegistry::new();
+    let wrong_bindings = vec![ProfileBinding {
+        id: "agentic".to_owned(),
+        profiles: vec![SessionProfile::Agentic, SessionProfile::OneShot],
+        transport: Transport::NativeSdk {
+            sdk: agents_hub::Sdk::Claude,
+            args: Vec::new(),
+        },
+    }];
+    let wrong_catalog = Some(CatalogBinding {
+        binding: "agentic".to_owned(),
+        source: CatalogSource::CodexModelList,
+    });
     let runtime = registry.issue(
         agents_hub::VerifiedRuntime::verify(
             "codex".to_owned(),
-            Transport::NativeSdk {
-                sdk: agents_hub::Sdk::Claude,
-                args: Vec::new(),
-            },
+            wrong_bindings,
+            wrong_catalog,
             &peer,
-            Vec::new(),
         )
         .expect("verified wrong transport"),
     );
     let probe = CodexDriver
-        .probe(&runtime, &registry)
+        .probe(&runtime, &registry, SessionProfile::Agentic)
         .await
         .expect_err("probe wrong transport");
     assert_eq!(probe.code, Refusal::Unsupported);
@@ -1713,7 +1730,7 @@ async fn one_shot_is_unsupported_on_non_codex_drivers() {
     ];
     for (driver, transport, id) in drivers {
         assert_eq!(driver.id(), id);
-        assert!(!driver.supports_one_shot(), "{id:?}");
+        assert!(!driver.one_shot_support().is_supported(), "{id:?}");
         assert!(!driver.supports_model_selection(), "{id:?}");
         assert!(
             !driver
@@ -1722,15 +1739,19 @@ async fn one_shot_is_unsupported_on_non_codex_drivers() {
             "{id:?}"
         );
         let hub = AgentsHub::with_drivers(vec![driver], cwd.path());
+        let bindings = vec![ProfileBinding {
+            id: "fixture".to_owned(),
+            profiles: vec![SessionProfile::Agentic, SessionProfile::OneShot],
+            transport: transport.clone(),
+        }];
         let verified = agents_hub::VerifiedRuntime::verify(
             "fixture".to_owned(),
-            transport.clone(),
+            bindings,
+            None,
             &runtime_file,
-            Vec::new(),
         )
         .expect("verified fixture runtime");
         let handle = hub.registry().issue(verified);
-        hub.register_runtime(&handle, transport);
         let error = hub
             .open_session(
                 &handle,
@@ -2484,7 +2505,10 @@ async fn codex_destination_attestation_remains_protocol_unsupported() {
     let _env = FixtureEnv::set(&fixture, "echo 1 1");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.verified_runtime(&registry);
-    let report = CodexDriver.probe(&runtime, &registry).await.expect("probe");
+    let report = CodexDriver
+        .probe(&runtime, &registry, SessionProfile::Agentic)
+        .await
+        .expect("probe");
     // thread/start and thread/resume echo model/modelProvider labels only; no
     // response attests provider wire API or base URL.
     assert_eq!(

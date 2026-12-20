@@ -16,10 +16,10 @@ use agents_hub::supervise::{
     ReclaimRequest, Supervisor, TreeExit,
 };
 use agents_hub::{
-    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest, VerifiedRuntime,
+    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, CatalogBinding, ClientInfo, Driver,
+    DriverId, FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use tempfile::TempDir;
 
@@ -112,11 +112,24 @@ fn enable_fixture_env(registry: &RuntimeRegistry, handle: &RuntimeHandle) -> Run
     let verified = registry
         .resolve(handle)
         .expect("discovered fixture runtime");
+    let bindings = verified
+        .bindings
+        .iter()
+        .map(|binding| ProfileBinding {
+            id: binding.id.clone(),
+            profiles: binding.profiles.clone(),
+            transport: binding.transport.clone(),
+        })
+        .collect();
+    let catalog = verified.catalog.as_ref().map(|catalog| CatalogBinding {
+        binding: catalog.binding.clone(),
+        source: catalog.source,
+    });
     let verified = VerifiedRuntime::verify(
         verified.entry_id.clone(),
-        verified.transport.clone(),
+        bindings,
+        catalog,
         &verified.canonical,
-        verified.args.clone(),
     )
     .expect("re-verify fixture runtime")
     .with_launch(None, fixture_env_keys());
@@ -181,7 +194,7 @@ impl Harness {
             std::env::set_var("FIXTURE_REQUESTS_FILE", &requests_file);
         }
         let manifest = Manifest::parse(
-            r#"{"version":1,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","transport":{"acp":{"args":[]}}}]}"#,
+            r#"{"version":2,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
         )
         .expect("manifest");
         let registry = RuntimeRegistry::new();
@@ -353,7 +366,7 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
     assert_eq!(harness.driver.declared(), declared());
     let report = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect("probe handshake");
     println!(
@@ -404,7 +417,7 @@ async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
     let started = Instant::now();
     let refusal = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect_err("silent probe must time out");
     assert_eq!(refusal.code, Refusal::Timeout);
@@ -436,7 +449,7 @@ async fn oversized_stdout_line_is_refused() {
     let started = Instant::now();
     let refusal = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect_err("oversized stdout line must be refused");
     assert_eq!(refusal.code, Refusal::ProtocolError);
@@ -453,7 +466,7 @@ async fn padded_stdout_line_below_bound_succeeds() {
     let started = Instant::now();
     let report = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect("in-limit padded response must be accepted");
     assert_eq!(report.driver, DriverId::Acp);
@@ -619,7 +632,11 @@ async fn attest_refuses_unsupported_and_unknown_runtime_is_deterministic() {
     assert_eq!(refusal.code, Refusal::Unsupported);
     let unknown = harness
         .driver
-        .probe(&harness.runtime, &RuntimeRegistry::new())
+        .probe(
+            &harness.runtime,
+            &RuntimeRegistry::new(),
+            SessionProfile::Agentic,
+        )
         .await
         .expect_err("unknown runtime");
     assert_eq!(unknown.code, Refusal::UnknownRuntime);
@@ -965,7 +982,7 @@ async fn unknown_fixture_plan_maps_to_probe_failed() {
     let harness = Harness::new("no-such-plan").await;
     let refusal = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect_err("bad fixture must fail the handshake");
     assert_eq!(refusal.code, Refusal::ProbeFailed);
@@ -1151,7 +1168,7 @@ async fn probe_advertisement_drives_support_levels() {
     let harness = Harness::new("caps load-session http").await;
     let report = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect("probe advertised peer");
     assert_eq!(report.support.resume, CapabilitySupport::Supported);
@@ -1169,7 +1186,7 @@ async fn probe_advertisement_drives_support_levels() {
     harness.set_plan("caps");
     let bare = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect("probe bare peer");
     assert_eq!(bare.support.resume, CapabilitySupport::ProtocolUnsupported);
@@ -1182,7 +1199,7 @@ async fn probe_advertisement_drives_support_levels() {
     harness.set_plan("caps load-session http sse");
     let full = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect("probe full peer");
     assert_eq!(full.support, harness.driver.support());
@@ -1516,18 +1533,16 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
         .join("home")
         .join("bin")
         .join("acp-peer-fixture");
-    let transport = Transport::Acp { args: Vec::new() };
-    let verified = VerifiedRuntime::verify(
-        "acp-fixture".to_owned(),
-        transport.clone(),
-        &fixture,
-        Vec::new(),
-    )
-    .expect("verify fixture")
-    .with_launch(None, fixture_env_keys());
+    let bindings = vec![ProfileBinding {
+        id: "acp".to_owned(),
+        profiles: vec![SessionProfile::Agentic],
+        transport: Transport::Acp { args: Vec::new() },
+    }];
+    let verified = VerifiedRuntime::verify("acp-fixture".to_owned(), bindings, None, &fixture)
+        .expect("verify fixture")
+        .with_launch(None, fixture_env_keys());
     let hub = AgentsHub::new().with_cwd(&harness.cwd);
     let handle = hub.registry().issue(verified);
-    hub.register_runtime(&handle, transport);
 
     for (label, options) in [
         (
@@ -1691,23 +1706,23 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     ]);
     let _host_env = HostEnv::set(&vars);
     let registry = RuntimeRegistry::new();
-    let transport = Transport::Acp {
-        args: vec![
-            env_out.to_string_lossy().into_owned(),
-            fixture_path.to_string_lossy().into_owned(),
-        ],
-    };
-    let verified = agents_hub::VerifiedRuntime::verify(
-        "env-check".to_owned(),
-        transport,
-        &wrapper,
-        Vec::new(),
-    )
-    .expect("verify env wrapper")
-    .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
+    let bindings = vec![ProfileBinding {
+        id: "acp".to_owned(),
+        profiles: vec![SessionProfile::Agentic],
+        transport: Transport::Acp {
+            args: vec![
+                env_out.to_string_lossy().into_owned(),
+                fixture_path.to_string_lossy().into_owned(),
+            ],
+        },
+    }];
+    let verified =
+        agents_hub::VerifiedRuntime::verify("env-check".to_owned(), bindings, None, &wrapper)
+            .expect("verify env wrapper")
+            .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
     let runtime = registry.issue(verified);
     AcpDriver::new()
-        .probe(&runtime, &registry)
+        .probe(&runtime, &registry, SessionProfile::Agentic)
         .await
         .expect("probe through env wrapper");
     let env_text = fs::read_to_string(&env_out).expect("child environment");
@@ -1819,17 +1834,22 @@ async fn credential_shaped_env_key_is_refused_at_spawn_boundary() {
         "HTTPS_PROXY",
         "CUSTOM_MODE",
     ] {
+        let bindings = vec![ProfileBinding {
+            id: "acp".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: transport.clone(),
+        }];
         let verified = agents_hub::VerifiedRuntime::verify(
             "credential-env".to_owned(),
-            transport.clone(),
+            bindings,
+            None,
             &wrapper,
-            Vec::new(),
         )
         .expect("verify env wrapper")
         .with_launch(None, vec![key.to_owned()]);
         let runtime = registry.issue(verified);
         let refusal = AcpDriver::new()
-            .probe(&runtime, &registry)
+            .probe(&runtime, &registry, SessionProfile::Agentic)
             .await
             .expect_err("disallowed env key must be refused");
         assert_eq!(refusal.code, Refusal::InvalidInput, "key {key}");
@@ -1880,23 +1900,23 @@ async fn authenticated_proxy_values_are_refused_for_acp_spawn() {
     ];
     let _host_env = HostEnv::set(&unsafe_proxies);
     let registry = RuntimeRegistry::new();
-    let transport = Transport::Acp {
-        args: vec![
-            env_out.to_string_lossy().into_owned(),
-            fixture_path.to_string_lossy().into_owned(),
-        ],
-    };
-    let verified = agents_hub::VerifiedRuntime::verify(
-        "proxy-env".to_owned(),
-        transport,
-        &wrapper,
-        Vec::new(),
-    )
-    .expect("verify env wrapper")
-    .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
+    let bindings = vec![ProfileBinding {
+        id: "acp".to_owned(),
+        profiles: vec![SessionProfile::Agentic],
+        transport: Transport::Acp {
+            args: vec![
+                env_out.to_string_lossy().into_owned(),
+                fixture_path.to_string_lossy().into_owned(),
+            ],
+        },
+    }];
+    let verified =
+        agents_hub::VerifiedRuntime::verify("proxy-env".to_owned(), bindings, None, &wrapper)
+            .expect("verify env wrapper")
+            .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
     let runtime = registry.issue(verified);
     AcpDriver::new()
-        .probe(&runtime, &registry)
+        .probe(&runtime, &registry, SessionProfile::Agentic)
         .await
         .expect("probe through env wrapper");
     let env_text = fs::read_to_string(&env_out).expect("child environment");
@@ -1959,11 +1979,16 @@ async fn register_acp_fixture_round_trip_leaves_no_orphans() {
         .await
         .expect("idempotent registration");
     assert_eq!(repeated, handle);
-    let capabilities = hub.capabilities(&handle).expect("capabilities");
+    let capabilities = hub
+        .capabilities_for(&handle, SessionProfile::Agentic)
+        .expect("capabilities");
     assert!(capabilities.streaming);
     assert!(capabilities.cancel);
     assert!(capabilities.permission_policy);
-    let report = hub.probe(&handle).await.expect("probe fixture");
+    let report = hub
+        .probe_for(&handle, SessionProfile::Agentic)
+        .await
+        .expect("probe fixture");
     assert_eq!(report.runtime, handle);
     assert_eq!(report.driver, DriverId::Acp);
     let session = hub
@@ -2016,25 +2041,23 @@ async fn register_acp_fixture_delivers_client_info_to_the_handshake() {
         std::env::set_var("FIXTURE_PLAN", "echo 1 4");
         std::env::set_var("FIXTURE_PID_FILE", &pid_file);
     }
-    let transport = Transport::Acp { args: Vec::new() };
-    let verified = VerifiedRuntime::verify(
-        "acp-client-info".to_owned(),
-        transport.clone(),
-        &fixture,
-        Vec::new(),
-    )
-    .expect("verify fixture")
-    .with_launch(
-        Some(ClientInfo {
-            name: "fixture-client".to_owned(),
-            version: "2.5.1".to_owned(),
-        }),
-        fixture_env_keys(),
-    );
+    let bindings = vec![ProfileBinding {
+        id: "acp".to_owned(),
+        profiles: vec![SessionProfile::Agentic],
+        transport: Transport::Acp { args: Vec::new() },
+    }];
+    let verified = VerifiedRuntime::verify("acp-client-info".to_owned(), bindings, None, &fixture)
+        .expect("verify fixture")
+        .with_launch(
+            Some(ClientInfo {
+                name: "fixture-client".to_owned(),
+                version: "2.5.1".to_owned(),
+            }),
+            fixture_env_keys(),
+        );
     let hub = AgentsHub::new().with_cwd(root.path());
     let handle = hub.registry().issue(verified);
-    hub.register_runtime(&handle, transport);
-    let result = hub.probe(&handle).await;
+    let result = hub.probe_for(&handle, SessionProfile::Agentic).await;
     // SAFETY: the fixture lock serializes env mutation across this test binary.
     unsafe {
         std::env::remove_var("FIXTURE_PLAN");
@@ -2047,6 +2070,35 @@ async fn register_acp_fixture_delivers_client_info_to_the_handshake() {
             .any(|line| line == "client_info=fixture-client@2.5.1"),
         "client_info missing from pid file:\n{pids}"
     );
+}
+
+#[test]
+fn v1_session_update_deserializes_available_commands_and_session_info() {
+    use agent_client_protocol::v1::schema::{SessionNotification, SessionUpdate};
+
+    let commands: SessionNotification = serde_json::from_value(serde_json::json!({
+        "sessionId": "sess_1",
+        "update": {
+            "sessionUpdate": "available_commands_update",
+            "availableCommands": [{"name": "help", "description": "Show help"}]
+        }
+    }))
+    .expect("available_commands_update deserializes");
+    assert!(matches!(
+        commands.update,
+        SessionUpdate::AvailableCommandsUpdate(_)
+    ));
+
+    let info: SessionNotification = serde_json::from_value(serde_json::json!({
+        "sessionId": "sess_1",
+        "update": {
+            "sessionUpdate": "session_info_update",
+            "title": "omp session",
+            "updatedAt": "2026-12-20T00:00:00Z"
+        }
+    }))
+    .expect("session_info_update deserializes");
+    assert!(matches!(info.update, SessionUpdate::SessionInfoUpdate(_)));
 }
 
 #[tokio::test]

@@ -20,8 +20,8 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{AbortObservation, ReclaimRequest, Supervisor};
 use agents_hub::{
-    Driver, PermissionMode, Refusal, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
-    VerifiedRuntime,
+    CatalogBinding, Driver, PermissionMode, ProfileBinding, Refusal, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, SessionProfile, VerifiedRuntime,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -91,7 +91,7 @@ impl Harness {
             std::env::set_var("FIXTURE_PID_FILE", &pid_file);
         }
         let manifest = Manifest::parse(
-            r#"{"version":1,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","transport":{"acp":{"args":[]}}}]}"#,
+            r#"{"version":2,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
         )
         .expect("manifest");
         let registry = RuntimeRegistry::new();
@@ -114,12 +114,25 @@ impl Harness {
         let verified = registry
             .resolve(&discovered)
             .expect("discovered fixture runtime");
+        let bindings = verified
+            .bindings
+            .iter()
+            .map(|binding| ProfileBinding {
+                id: binding.id.clone(),
+                profiles: binding.profiles.clone(),
+                transport: binding.transport.clone(),
+            })
+            .collect();
+        let catalog = verified.catalog.as_ref().map(|catalog| CatalogBinding {
+            binding: catalog.binding.clone(),
+            source: catalog.source,
+        });
         let runtime = registry.issue(
             VerifiedRuntime::verify(
                 verified.entry_id.clone(),
-                verified.transport.clone(),
+                bindings,
+                catalog,
                 &verified.canonical,
-                verified.args.clone(),
             )
             .expect("re-verify fixture runtime")
             .with_launch(
@@ -152,7 +165,7 @@ async fn no_first_byte_times_out_at_startup_stage() {
     let started = Instant::now();
     let refusal = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect_err("silent probe must time out");
     let elapsed = started.elapsed();
@@ -193,7 +206,7 @@ async fn delayed_initialize_past_first_byte_bound_times_out_at_startup_stage() {
     let started = Instant::now();
     let refusal = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect_err("delayed initialize must time out");
     let elapsed = started.elapsed();
@@ -215,7 +228,7 @@ async fn delayed_first_byte_near_three_seconds_succeeds_for_probe_and_open() {
     let started = Instant::now();
     let report = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect("delayed first byte near 3s must succeed under startup bound");
     let elapsed = started.elapsed();
@@ -245,7 +258,7 @@ async fn partial_initialize_frame_times_out_at_initialize_stage() {
     let started = Instant::now();
     let refusal = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect_err("stalled initialize must time out");
     let elapsed = started.elapsed();
@@ -311,7 +324,7 @@ async fn delayed_initialize_inside_bound_succeeds() {
     let harness = Harness::new("delay-init 500").await;
     let report = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect("delayed initialize within bound succeeds");
     assert!(report.handshake >= Duration::from_millis(450));
@@ -330,7 +343,7 @@ async fn wrong_protocol_version_is_protocol_error() {
     let harness = Harness::new("version 2").await;
     let refusal = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect_err("wrong version must fail");
     assert_eq!(refusal.code, Refusal::ProtocolError);
@@ -351,7 +364,7 @@ async fn malformed_json_and_immediate_eof_are_protocol_errors() {
         let started = Instant::now();
         let refusal = harness
             .driver
-            .probe(&harness.runtime, &harness.registry)
+            .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
             .await
             .expect_err("malformed frame must fail");
         assert_eq!(refusal.code, Refusal::ProtocolError);
@@ -362,7 +375,7 @@ async fn malformed_json_and_immediate_eof_are_protocol_errors() {
     let started = Instant::now();
     let refusal = harness
         .driver
-        .probe(&harness.runtime, &harness.registry)
+        .probe(&harness.runtime, &harness.registry, SessionProfile::Agentic)
         .await
         .expect_err("immediate EOF must fail");
     assert_eq!(refusal.code, Refusal::ProtocolError);
@@ -554,7 +567,7 @@ async fn discover_diagnosis_target(
         .collect::<Vec<_>>()
         .join(",");
     let manifest = Manifest::parse(&format!(
-        r#"{{"version":1,"entries":[{{"id":"{tool}","command":"{tool}","transport":{{"acp":{{"args":[{args_json}]}}}}}}]}}"#
+        r#"{{"version":2,"entries":[{{"id":"{tool}","command":"{tool}","bindings":[{{"id":"acp","profiles":["agentic"],"transport":{{"acp":{{"args":[{args_json}]}}}}}}]}}]}}"#
     )).expect("diagnosis manifest");
     let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
     let verdict = report
@@ -1081,7 +1094,7 @@ async fn diagnosis_rejects_untrusted_candidate() {
         &format!("echo launched > '{}'", marker.display()),
         0o777,
     );
-    let manifest = Manifest::parse(r#"{"version":1,"entries":[{"id":"diagnosis-peer","command":"diagnosis-peer","transport":{"acp":{"args":[]}}}]}"#).expect("manifest");
+    let manifest = Manifest::parse(r#"{"version":2,"entries":[{"id":"diagnosis-peer","command":"diagnosis-peer","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#).expect("manifest");
     let env = ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
         home,
@@ -1114,7 +1127,7 @@ async fn diagnosis_classifies_failed_and_absent_discovery_without_launch() {
     // argument unspawnable, so all batches fail deterministically instead of
     // racing a zero deadline against a shell that exits cleanly.
     let failing = Manifest::parse(
-        r#"{"version":1,"entries":[{"id":"failing-discovery","command":"failing-discovery\u0000","transport":{"acp":{"args":[]}}}]}"#,
+        r#"{"version":2,"entries":[{"id":"failing-discovery","command":"failing-discovery\u0000","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
     )
     .expect("manifest");
     assert!(
@@ -1145,7 +1158,7 @@ async fn diagnosis_classifies_failed_and_absent_discovery_without_launch() {
     );
 
     let absent = Manifest::parse(
-        r#"{"version":1,"entries":[{"id":"absent-discovery","command":"absent-discovery","transport":{"acp":{"args":[]}}}]}"#,
+        r#"{"version":2,"entries":[{"id":"absent-discovery","command":"absent-discovery","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
     )
     .expect("manifest");
     let report = Discovery::run(&absent, &env, &Supervisor::new(), &registry).await;
@@ -1398,8 +1411,13 @@ async fn live_probe_tool(tool: &str, args: &[&str]) {
                         .registry
                         .resolve(&target.runtime)
                         .expect("verified runtime");
-                    let os_args: Vec<std::ffi::OsString> =
-                        verified.args.iter().map(std::ffi::OsString::from).collect();
+                    let os_args: Vec<std::ffi::OsString> = verified
+                        .binding_for_profile(SessionProfile::Agentic)
+                        .map(|binding| binding.transport.args())
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(std::ffi::OsString::from)
+                        .collect();
                     direct_probe_observed_in(
                         &verified.canonical,
                         &os_args,
