@@ -22,6 +22,7 @@ printf spawned > spawned
 exit 0
 "#;
 const ENV_SCRIPT: &str = r#"#!/bin/sh
+[ -d "$HOME" ] || exit 91
 case " $* " in
     *" --version "*) env > "$0.probe-env"; exit 0 ;;
 esac
@@ -30,6 +31,16 @@ cat >/dev/null
 printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
 "#;
 const ENV_CHILD_TEST: &str = "probe_and_turn_environment_child";
+const HOST_HOME: &str = "/host/home-canary";
+const REMOVED_ENV_KEYS: &[&str] = &[
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "OMP_AGENT_DIR",
+    "PI_CODING_AGENT_DIR",
+];
 
 struct Fixture {
     _root: TempDir,
@@ -120,11 +131,19 @@ fn read_env(path: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn assert_pi_agent_dir_absent(path: &Path) {
+fn assert_isolated_environment(path: &Path) {
     let env = read_env(path);
+    for key in REMOVED_ENV_KEYS {
+        assert!(
+            !env.contains_key(*key),
+            "isolated child inherited {key}: {env:?}"
+        );
+    }
+    let home = env.get("HOME").expect("isolated child HOME");
+    assert_ne!(home, HOST_HOME, "isolated child inherited host HOME");
     assert!(
-        !env.contains_key("PI_CODING_AGENT_DIR"),
-        "isolated child inherited PI_CODING_AGENT_DIR: {env:?}"
+        Path::new(home).is_absolute(),
+        "private HOME is not absolute"
     );
 }
 
@@ -139,7 +158,7 @@ async fn assert_environment_isolated() {
         )
         .await
         .expect("probe isolated environment");
-    assert_pi_agent_dir_absent(&sidecar(&fixture.executable, ".probe-env"));
+    assert_isolated_environment(&sidecar(&fixture.executable, ".probe-env"));
 
     let session = fixture.open().await;
     let recorder = Recorder::default();
@@ -148,16 +167,21 @@ async fn assert_environment_isolated() {
         .await
         .expect("isolated turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_pi_agent_dir_absent(&sidecar(&fixture.executable, ".turn-env"));
+    assert_isolated_environment(&sidecar(&fixture.executable, ".turn-env"));
     session.close().await.expect("close isolated session");
 }
 
 #[test]
-fn probe_and_turn_do_not_forward_pi_coding_agent_dir() {
-    let output = Command::new(std::env::current_exe().expect("current test executable"))
+fn probe_and_turn_remove_host_environment_state() {
+    let mut command = Command::new(std::env::current_exe().expect("current test executable"));
+    command
         .args(["--exact", ENV_CHILD_TEST, "--nocapture"])
         .env("OMP_STRUCTURED_SHOT_ENV_CHILD", "1")
-        .env("PI_CODING_AGENT_DIR", "/host/agent-dir-canary")
+        .env("HOME", HOST_HOME);
+    for key in REMOVED_ENV_KEYS {
+        command.env(key, format!("/host/{key}-canary"));
+    }
+    let output = command
         .output()
         .expect("run isolated environment child test");
     assert!(

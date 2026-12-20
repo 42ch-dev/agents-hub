@@ -46,7 +46,6 @@ const HEADLESS_ARGS: &[&str] = &[
     "--no-lsp",
     "--no-title",
 ];
-const WRITE_BUDGET: Duration = Duration::from_secs(10);
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
@@ -232,11 +231,26 @@ async fn spawn_process(
 async fn write_prompt(
     stdin: &mut ChildStdin,
     prompt: &str,
+    deadline: Option<Instant>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<(), Refused> {
-    let write = tokio::time::timeout(WRITE_BUDGET, stdin.write_all(prompt.as_bytes()));
+    let write = async {
+        stdin
+            .write_all(prompt.as_bytes())
+            .await
+            .map_err(|_| protocol_error("omp headless prompt write failed"))
+    };
+    let delay = async {
+        match deadline {
+            Some(deadline) => {
+                tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
     tokio::pin!(write);
+    tokio::pin!(delay);
     tokio::select! {
         biased;
         _ = cancel_notify.notified() => {
@@ -245,10 +259,9 @@ async fn write_prompt(
             }
             write.await
         }
+        _ = &mut delay => Err(Refusal::Timeout.into()),
         result = &mut write => result,
     }
-    .map_err(|_| Refused::from(Refusal::Timeout))?
-    .map_err(|_| protocol_error("omp headless prompt write failed"))
 }
 
 async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option<Vec<u8>>, ()> {
@@ -350,10 +363,10 @@ async fn read_transcript(
                 if frame.get("toolName").and_then(Value::as_str) == Some("yield")
                     && frame.get("isError").and_then(Value::as_bool) == Some(false) =>
             {
-                if let Some(details) = frame.get("result").and_then(|result| result.get("details"))
-                {
-                    yielded = Some(details.clone());
-                }
+                yielded = frame
+                    .get("result")
+                    .and_then(|result| result.get("details"))
+                    .cloned();
             }
             Some("agent_end") => agent_end = true,
             _ => {}
@@ -668,6 +681,7 @@ struct SpawnBarrier {
     release: Notify,
     close_started: Notify,
     cancel_started: Notify,
+    pgid: Mutex<Option<u32>>,
 }
 
 /// A live session that spawns one isolated process per StructuredShot turn.
@@ -758,6 +772,7 @@ impl OmpStructuredShotSession {
         write_prompt(
             &mut stdin,
             prompt,
+            deadline,
             &self.cancel_requested,
             &self.cancel_notify,
         )
@@ -798,6 +813,7 @@ impl OmpStructuredShotSession {
             let (tree, stdio) = spawned.into_parts();
             #[cfg(test)]
             if let Some(barrier) = &self.spawn_barrier {
+                *barrier.pgid.lock().expect("spawn pgid lock") = Some(tree.id().pgid);
                 barrier.spawned.notify_one();
                 barrier.release.notified().await;
             }
@@ -920,6 +936,7 @@ impl Session for OmpStructuredShotSession {
         {
             let _process = self.process.lock().await;
             self.closed.store(true, Ordering::Release);
+            self.cancel_requested.store(true, Ordering::Release);
         }
         self.cancel_notify.notify_one();
         let abort = if self.cancel_requested.load(Ordering::Acquire) {
@@ -941,6 +958,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     use std::task::Poll;
+    use tempfile::TempDir;
 
     const WAIT_BUDGET: Duration = Duration::from_secs(10);
     const SUCCESS_SCRIPT: &str = r#"#!/bin/sh
@@ -951,10 +969,15 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
     const HANG_SCRIPT: &str = r#"#!/bin/sh
 sleep 60 &
 child=$!
-printf '%s %s\n' "$$" "$child" > pids
+printf '%s %s\n' "$$" "$child" > pids.tmp && mv pids.tmp pids && : > ready
 cat >/dev/null
 wait
 "#;
+    const NON_READING_SCRIPT: &str = r#"#!/bin/sh
+exec sleep 60
+"#;
+    const YIELD_LINE: &str = r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}"#;
+    const AGENT_END_LINE: &str = r#"{"type":"agent_end"}"#;
 
     #[derive(Default)]
     struct Recorder(Mutex<Vec<TurnFrame>>);
@@ -1000,8 +1023,12 @@ wait
     }
 
     fn request(deadline: Option<Duration>) -> TurnRequest {
+        request_with_prompt("deterministic prompt".to_owned(), deadline)
+    }
+
+    fn request_with_prompt(prompt: String, deadline: Option<Duration>) -> TurnRequest {
         TurnRequest::StructuredShot(crate::StructuredShotTask {
-            prompt: "deterministic prompt".to_owned(),
+            prompt,
             output_schema: serde_json::json!({"type": "object"}),
             deadline,
         })
@@ -1012,6 +1039,120 @@ wait
         fs::write(&program, script).expect("write fixture executable");
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
             .expect("fixture executable mode");
+    }
+
+    fn protocol_script(body: &str) -> String {
+        format!(
+            "#!/bin/sh\nfor arg do schema=$arg; done\nprintf '%s\\n' \"$HOME\" \"$schema\" > private-paths\n{body}\n"
+        )
+    }
+
+    fn success_suffix() -> String {
+        format!("{YIELD_LINE}\n{AGENT_END_LINE}\n")
+    }
+
+    fn assert_private_cleanup(root: &Path) {
+        let observed = fs::read_to_string(root.join("private-paths")).expect("private paths");
+        let mut paths = observed.lines();
+        let home = PathBuf::from(paths.next().expect("private HOME path"));
+        let schema = PathBuf::from(paths.next().expect("private schema path"));
+        assert!(!home.exists(), "private HOME survived: {}", home.display());
+        assert!(
+            !schema.exists(),
+            "private schema survived: {}",
+            schema.display()
+        );
+        let guard = schema.parent().expect("private schema guard");
+        assert!(
+            !guard.exists(),
+            "private guard survived: {}",
+            guard.display()
+        );
+    }
+
+    type FixtureResult = (Result<TurnOutcome, Refused>, Vec<TurnFrame>, ReclaimProof);
+    type TurnJoin = tokio::task::JoinHandle<Result<TurnOutcome, Refused>>;
+
+    async fn run_session_fixture(root: &Path, script: &str, prompt: &str) -> FixtureResult {
+        write_executable(root, script);
+        let session = test_session(root, None);
+        let recorder = Recorder::default();
+        let result = session
+            .turn(request_with_prompt(prompt.to_owned(), None), &recorder)
+            .await;
+        let proof = session.close().await.expect("close fixture session");
+        assert_clean_proof(&proof);
+        assert_private_cleanup(root);
+        (result, recorder.frames(), proof)
+    }
+
+    async fn run_fixture(script: &str, prompt: &str) -> FixtureResult {
+        let root = tempfile::tempdir().expect("fixture root");
+        run_session_fixture(root.path(), script, prompt).await
+    }
+
+    async fn run_transcript_fixture(transcript: &[u8]) -> FixtureResult {
+        let root = tempfile::tempdir().expect("fixture root");
+        fs::write(root.path().join("transcript"), transcript).expect("fixture transcript");
+        run_session_fixture(
+            root.path(),
+            &protocol_script("cat >/dev/null\ncat transcript"),
+            "deterministic prompt",
+        )
+        .await
+    }
+
+    fn assert_protocol_failure(
+        result: &Result<TurnOutcome, Refused>,
+        frames: &[TurnFrame],
+        case: &str,
+    ) {
+        let error = result
+            .as_ref()
+            .expect_err(&format!("{case} must fail closed"));
+        assert_eq!(
+            error.code,
+            Refusal::ProtocolError,
+            "{case}: unexpected refusal {error:?}"
+        );
+        assert!(frames.is_empty(), "{case}: emitted frames {frames:?}");
+    }
+
+    fn line_bound_transcript(line_bytes: usize) -> Vec<u8> {
+        let mut transcript = br#"{"type":"noop"}"#.to_vec();
+        assert!(line_bytes > transcript.len(), "line bound is too small");
+        transcript.resize(line_bytes, b' ');
+        transcript.push(b'\n');
+        transcript.extend_from_slice(success_suffix().as_bytes());
+        transcript
+    }
+
+    fn padded_noop_transcript(extra_byte: bool) -> Vec<u8> {
+        let suffix = success_suffix();
+        let target = MAX_TRANSCRIPT_BYTES + usize::from(extra_byte);
+        let filler_bytes = MAX_TRANSCRIPT_BYTES - suffix.len();
+        let lines = 64;
+        let base = filler_bytes / lines;
+        let remainder = filler_bytes % lines;
+        assert!(base <= MAX_LINE_BYTES, "filler line exceeds the line bound");
+        let mut transcript = Vec::with_capacity(target);
+        for index in 0..lines {
+            let line_bytes = base + usize::from(index < remainder);
+            let prefix = br#"{"type":"noop"}"#;
+            assert!(
+                line_bytes > prefix.len(),
+                "filler line is too small for its JSON prefix"
+            );
+            transcript.extend_from_slice(prefix);
+            transcript.resize(transcript.len() + line_bytes - prefix.len() - 1, b' ');
+            transcript.push(b'\n');
+        }
+        transcript.extend_from_slice(suffix.as_bytes());
+        if extra_byte {
+            transcript.push(b'\n');
+        }
+        assert_eq!(transcript.len(), target, "transcript bound fixture size");
+        transcript
     }
 
     fn test_session(root: &Path, barrier: Option<Arc<SpawnBarrier>>) -> OmpStructuredShotSession {
@@ -1071,6 +1212,117 @@ wait
         .unwrap_or_else(|error| panic!("fixture never wrote {}: {error}", path.display()));
     }
 
+    async fn spawn_blocked_turn(
+        deadline: Option<Duration>,
+    ) -> (
+        Arc<OmpStructuredShotSession>,
+        TurnJoin,
+        Arc<Recorder>,
+        TempDir,
+    ) {
+        let root = tempfile::tempdir().expect("fixture root");
+        write_executable(root.path(), NON_READING_SCRIPT);
+        let barrier = Arc::new(SpawnBarrier::default());
+        barrier.release.notify_one();
+        let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
+        let recorder = Arc::new(Recorder::default());
+        let turn_session = Arc::clone(&session);
+        let turn_recorder = Arc::clone(&recorder);
+        let turn = tokio::spawn(async move {
+            turn_session
+                .turn(
+                    request_with_prompt("x".repeat(1024 * 1024), deadline),
+                    turn_recorder.as_ref(),
+                )
+                .await
+        });
+        tokio::time::timeout(WAIT_BUDGET, barrier.published.notified())
+            .await
+            .expect("blocked-write publication settle budget");
+        tokio::task::yield_now().await;
+        (session, turn, recorder, root)
+    }
+
+    async fn assert_blocked_write_survives(deadline: Option<Duration>, elapsed: Duration) {
+        let (session, turn, recorder, _root) = spawn_blocked_turn(deadline).await;
+        tokio::time::advance(elapsed).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !turn.is_finished(),
+            "blocked write hit an implicit timeout before {elapsed:?}"
+        );
+
+        let close_session = Arc::clone(&session);
+        let (proof, outcome) = tokio::time::timeout(WAIT_BUDGET, async {
+            tokio::join!(close_session.close(), turn)
+        })
+        .await
+        .expect("blocked-write close/turn settle budget");
+        let proof = proof.expect("close blocked-write session");
+        let outcome = outcome
+            .expect("blocked-write turn join")
+            .expect("cancelled blocked-write outcome");
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+        assert!(recorder.frames().is_empty());
+        assert_clean_proof(&proof);
+        assert!(group_members(proof.pgid.expect("blocked-write pgid")).is_empty());
+    }
+
+    struct HungTurn {
+        session: Arc<OmpStructuredShotSession>,
+        turn: TurnJoin,
+        recorder: Arc<Recorder>,
+        teardown: ProcessTeardown,
+        pgid: u32,
+        _root: TempDir,
+    }
+
+    async fn hung_turn() -> HungTurn {
+        let root = tempfile::tempdir().expect("fixture root");
+        write_executable(root.path(), HANG_SCRIPT);
+        let barrier = Arc::new(SpawnBarrier::default());
+        barrier.release.notify_one();
+        let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
+        let recorder = Arc::new(Recorder::default());
+        let turn_session = Arc::clone(&session);
+        let turn_recorder = Arc::clone(&recorder);
+        let turn = tokio::spawn(async move {
+            turn_session
+                .turn(request(None), turn_recorder.as_ref())
+                .await
+        });
+        tokio::time::timeout(WAIT_BUDGET, barrier.published.notified())
+            .await
+            .expect("hung-turn publication settle budget");
+        let pgid = *barrier
+            .pgid
+            .lock()
+            .expect("spawn pgid lock")
+            .as_ref()
+            .expect("spawned tree pgid");
+        let teardown = ProcessTeardown {
+            pgid,
+            barrier: Arc::clone(&barrier),
+            armed: true,
+        };
+        wait_for_file(&root.path().join("ready")).await;
+        let pids = fs::read_to_string(root.path().join("pids"))
+            .expect("fixture pids")
+            .split_whitespace()
+            .map(|pid| pid.parse::<u32>().expect("numeric fixture pid"))
+            .collect::<Vec<_>>();
+        assert_eq!(pids.len(), 2, "leader and descendant pids: {pids:?}");
+        assert_eq!(pids[0], pgid, "fixture leader must match the spawned pgid");
+        HungTurn {
+            session,
+            turn,
+            recorder,
+            teardown,
+            pgid,
+            _root: root,
+        }
+    }
+
     async fn assert_turn_survives_former_budget(deadline: Option<Duration>, elapsed: Duration) {
         let root = tempfile::tempdir().expect("fixture root");
         write_executable(root.path(), SUCCESS_SCRIPT);
@@ -1126,6 +1378,120 @@ wait
             .await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn unbounded_blocked_write_has_no_implicit_timeout() {
+        assert_blocked_write_survives(None, Duration::from_secs(61)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_blocked_write_uses_the_task_deadline() {
+        assert_blocked_write_survives(Some(Duration::from_secs(61)), Duration::from_secs(60)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_direct_deadline_bounds_blocked_write() {
+        let (session, turn, recorder, _root) =
+            spawn_blocked_turn(Some(Duration::from_millis(500))).await;
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_millis(750)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            turn.is_finished(),
+            "direct deadline did not bound the blocked prompt write"
+        );
+        let error = tokio::time::timeout(WAIT_BUDGET, turn)
+            .await
+            .expect("blocked-write settle budget")
+            .expect("blocked-write turn join")
+            .expect_err("blocked write must time out");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(recorder.frames().is_empty());
+        let proof = session
+            .close()
+            .await
+            .expect("close timed-out blocked-write session");
+        assert_clean_proof(&proof);
+        assert!(group_members(proof.pgid.expect("blocked-write pgid")).is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_final_yield_does_not_reuse_an_earlier_payload() {
+        let script = protocol_script(
+            r#"cat >/dev/null
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"tool_execution_end","toolName":"yield","isError":false}' '{"type":"agent_end"}'"#,
+        );
+        let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
+        assert_protocol_failure(&result, &frames, "malformed final yield");
+    }
+
+    #[tokio::test]
+    async fn malformed_ndjson_records_fail_closed_and_clean_up() {
+        for (case, record) in [
+            ("invalid UTF-8", "printf '\\377\\n'"),
+            ("malformed JSON", "printf '%s\\n' '{'"),
+            ("non-object record", "printf '%s\\n' '[]'"),
+        ] {
+            let script = protocol_script(&format!("cat >/dev/null\n{record}"));
+            let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
+            assert_protocol_failure(&result, &frames, case);
+        }
+    }
+
+    #[tokio::test]
+    async fn line_bound_accepts_exact_and_refuses_over() {
+        let (result, frames, _) =
+            run_transcript_fixture(&line_bound_transcript(MAX_LINE_BYTES)).await;
+        let outcome = result.expect("exact line bound must succeed");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        assert_eq!(frames.len(), 1, "exact line bound emitted {frames:?}");
+        let TurnFrame::Text { delta } = &frames[0] else {
+            panic!("exact line bound did not emit Text: {frames:?}");
+        };
+        let emitted: Value = serde_json::from_str(delta).expect("line-bound yield JSON");
+        assert_eq!(emitted, serde_json::json!({"answer": 42}));
+
+        let (result, frames, _) =
+            run_transcript_fixture(&line_bound_transcript(MAX_LINE_BYTES + 1)).await;
+        assert_protocol_failure(&result, &frames, "over-limit line");
+    }
+
+    #[tokio::test]
+    async fn transcript_bound_accepts_exact_and_refuses_over() {
+        let (result, frames, _) = run_transcript_fixture(&padded_noop_transcript(false)).await;
+        let outcome = result.expect("exact transcript bound must succeed");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        assert_eq!(frames.len(), 1, "exact transcript bound emitted {frames:?}");
+
+        let (result, frames, _) = run_transcript_fixture(&padded_noop_transcript(true)).await;
+        assert_protocol_failure(&result, &frames, "over-limit transcript");
+    }
+
+    #[tokio::test]
+    async fn close_alone_interrupts_active_turn_and_reclaims() {
+        let mut hung = hung_turn().await;
+        assert!(hung.session.active.load(Ordering::Acquire));
+        assert!(!hung.turn.is_finished(), "turn settled before close");
+        let close_session = Arc::clone(&hung.session);
+        let close = tokio::spawn(async move { close_session.close().await });
+        let (proof, outcome) =
+            tokio::time::timeout(WAIT_BUDGET, async { tokio::join!(close, hung.turn) })
+                .await
+                .expect("close-only turn settle budget");
+        let proof = proof
+            .expect("close-only close join")
+            .expect("close session");
+        let outcome = outcome
+            .expect("close-only turn join")
+            .expect("close-only turn outcome");
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+        assert!(hung.recorder.frames().is_empty());
+        assert_eq!(proof.pgid, Some(hung.pgid));
+        assert_clean_proof(&proof);
+        assert!(group_members(hung.pgid).is_empty());
+        hung.teardown.armed = false;
+    }
+
     #[tokio::test]
     async fn close_and_cancel_wait_for_atomic_tree_publication() {
         let root = tempfile::tempdir().expect("fixture root");
@@ -1144,31 +1510,36 @@ wait
         tokio::time::timeout(WAIT_BUDGET, barrier.spawned.notified())
             .await
             .expect("spawn barrier settle budget");
-        wait_for_file(&root.path().join("pids")).await;
+        let pgid = *barrier
+            .pgid
+            .lock()
+            .expect("spawn pgid lock")
+            .as_ref()
+            .expect("spawned tree pgid");
+        let mut teardown = ProcessTeardown {
+            pgid,
+            barrier: Arc::clone(&barrier),
+            armed: true,
+        };
+        wait_for_file(&root.path().join("ready")).await;
         let pids = fs::read_to_string(root.path().join("pids"))
             .expect("fixture pids")
             .split_whitespace()
             .map(|pid| pid.parse::<u32>().expect("numeric fixture pid"))
             .collect::<Vec<_>>();
         assert_eq!(pids.len(), 2, "leader and descendant pids: {pids:?}");
-        let mut teardown = ProcessTeardown {
-            pgid: pids[0],
-            barrier: Arc::clone(&barrier),
-            armed: true,
-        };
+        assert_eq!(pids[0], pgid, "fixture leader must match the spawned pgid");
 
-        let close_session = Arc::clone(&session);
-        let close = tokio::spawn(async move { close_session.close().await });
         let cancel_session = Arc::clone(&session);
         let cancel = tokio::spawn(async move { cancel_session.cancel().await });
-        tokio::time::timeout(WAIT_BUDGET, async {
-            tokio::join!(
-                barrier.close_started.notified(),
-                barrier.cancel_started.notified()
-            );
-        })
-        .await
-        .expect("close/cancel startup settle budget");
+        tokio::time::timeout(WAIT_BUDGET, barrier.cancel_started.notified())
+            .await
+            .expect("cancel startup settle budget");
+        let close_session = Arc::clone(&session);
+        let close = tokio::spawn(async move { close_session.close().await });
+        tokio::time::timeout(WAIT_BUDGET, barrier.close_started.notified())
+            .await
+            .expect("close startup settle budget");
         tokio::task::yield_now().await;
         assert!(
             session.reclaim.proof().is_none(),
@@ -1189,9 +1560,9 @@ wait
             .expect("cancelled turn outcome");
         assert_eq!(outcome.stop, StopReason::Cancelled);
         assert!(recorder.frames().is_empty());
-        assert_eq!(proof.pgid, Some(pids[0]));
+        assert_eq!(proof.pgid, Some(pgid));
         assert_clean_proof(&proof);
-        assert!(group_members(pids[0]).is_empty());
+        assert!(group_members(pgid).is_empty());
         teardown.armed = false;
     }
 
