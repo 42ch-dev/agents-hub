@@ -173,21 +173,17 @@ export function Inspector(props: { store: WorkbenchStore }) {
   }
 
   function inspectorCapabilitySupport(): CapabilitySupportView | null {
-    if (selectedRuntime()) return store.capabilitySupport() ?? activeBinding()?.support ?? null;
+    if (selectedRuntime()) return store.capabilitySupport();
     return activeBinding()?.support ?? null;
   }
 
   function inspectorPureSupport(): PureReasoningSupportView | null {
-    if (selectedRuntime()) {
-      return store.pureReasoningSupport() ?? activeBinding()?.pureReasoningSupport ?? null;
-    }
+    if (selectedRuntime()) return store.pureReasoningSupport();
     return activeBinding()?.pureReasoningSupport ?? null;
   }
 
   function inspectorOneShotSupport(): OneShotSupportView | null {
-    if (selectedRuntime()) {
-      return store.oneShotSupport() ?? activeBinding()?.oneShotSupport ?? null;
-    }
+    if (selectedRuntime()) return store.oneShotSupport();
     return activeBinding()?.oneShotSupport ?? null;
   }
 

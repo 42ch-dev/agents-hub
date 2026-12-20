@@ -3685,3 +3685,19 @@ test("catalogAvailable false skips listModels spawn and allowAll follows Console
   );
   store.dispose();
 });
+
+test("non-UNSUPPORTED capability refusal does not fall back to static binding support", async () => {
+  const app = await launchHarness("capability-refusal-with-binding");
+  await app.waitFor("id:runtime-codex", { timeout: 30_000 });
+  await app.waitFor("id:capability-refusal", { timeout: 15_000 });
+
+  expect(app.shows("id:capability-refusal")).toBe(true);
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Not ready to chat · 0 of 5 capabilities",
+  );
+  for (const key of ["streaming", "cancel", "permissionPolicy", "mcpInjection", "resume"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe(
+      "Not confirmed on this machine — click Probe",
+    );
+  }
+});

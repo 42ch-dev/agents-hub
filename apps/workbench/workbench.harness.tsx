@@ -676,6 +676,12 @@ function createScenarioHub(): AgentsHub {
     }
     case "capture":
       return captureHub();
+    case "capability-refusal-with-binding":
+      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
+        capabilitiesFor: () => {
+          throw { code: "PROTOCOL_ERROR", message: "capability fetch failed" };
+        },
+      });
     case "partial-binding":
       return fakeHub(PARTIAL_BINDING_DISCOVERY, {
         capabilitiesFor: (_runtime, profile) => {
