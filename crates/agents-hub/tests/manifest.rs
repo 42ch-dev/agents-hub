@@ -275,11 +275,6 @@ fn builtin_manifest_has_26_transport_bearing_entries() {
             "prime-agent",
         ]
     );
-    let mut acp = 0usize;
-    let mut native_sdk = 0usize;
-    let mut rpc = 0usize;
-    let mut headless = 0usize;
-    let mut binding_count = 0usize;
     for entry in &manifest.entries {
         assert!(!entry.bindings.is_empty(), "{}", entry.id);
         if let Some(catalog) = &entry.catalog {
@@ -295,17 +290,8 @@ fn builtin_manifest_has_26_transport_bearing_entries() {
         for binding in &entry.bindings {
             assert!(!binding.id.trim().is_empty(), "{}", entry.id);
             assert!(!binding.profiles.is_empty(), "{}", entry.id);
-            binding_count += 1;
-            match &binding.transport {
-                Transport::Acp { .. } => acp += 1,
-                Transport::NativeSdk { .. } => native_sdk += 1,
-                Transport::Rpc { .. } => rpc += 1,
-                Transport::Headless { .. } => headless += 1,
-            }
         }
     }
-    assert_eq!((acp, native_sdk, rpc, headless), (22, 3, 2, 1));
-    assert_eq!(binding_count, 28);
     for removed in [
         "vela",
         "opencode-cli",

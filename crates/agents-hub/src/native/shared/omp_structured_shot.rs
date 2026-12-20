@@ -47,7 +47,6 @@ const HEADLESS_ARGS: &[&str] = &[
     "--no-title",
 ];
 const WRITE_BUDGET: Duration = Duration::from_secs(10);
-const RESULT_BUDGET: Duration = Duration::from_secs(60);
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
@@ -203,6 +202,7 @@ fn isolated_environment(home: &Path) -> Vec<(String, OsString)> {
                 | "XDG_STATE_HOME"
                 | "XDG_RUNTIME_DIR"
                 | "OMP_AGENT_DIR"
+                | "PI_CODING_AGENT_DIR"
         )
     });
     env.push(("HOME".to_owned(), home.as_os_str().to_owned()));
@@ -281,7 +281,7 @@ async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option
 
 async fn next_line(
     reader: &mut BufReader<ChildStdout>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<Option<Vec<u8>>, Refused> {
@@ -289,12 +289,18 @@ async fn next_line(
         if cancel_requested.load(Ordering::Acquire) {
             return Err(Refusal::Cancelled.into());
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Refusal::Timeout.into());
         }
         let read = read_line_limited(reader);
-        let delay = tokio::time::sleep(remaining);
+        let delay = async {
+            match deadline {
+                Some(deadline) => {
+                    tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::pin!(read);
         tokio::pin!(delay);
         tokio::select! {
@@ -312,7 +318,7 @@ async fn next_line(
 
 async fn read_transcript(
     stdout: ChildStdout,
-    deadline: Instant,
+    deadline: Option<Instant>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<(Option<Value>, bool), Refused> {
@@ -472,7 +478,7 @@ impl ReclaimShared {
         state.proof = Some(proof);
         state.inflight = false;
         drop(state);
-        self.notify.notify_one();
+        self.notify.notify_waiters();
     }
 
     async fn wait(&self) -> ReclaimProof {
@@ -628,6 +634,8 @@ impl Driver for OmpStructuredShotDriver {
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
             reclaim: ReclaimShared::new(),
+            #[cfg(test)]
+            spawn_barrier: None,
         }))
     }
 }
@@ -652,6 +660,16 @@ async fn wait_for_exit(tree: &mut ProcessTree, deadline: Instant) -> Result<Opti
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct SpawnBarrier {
+    spawned: Notify,
+    published: Notify,
+    release: Notify,
+    close_started: Notify,
+    cancel_started: Notify,
+}
+
 /// A live session that spawns one isolated process per StructuredShot turn.
 pub struct OmpStructuredShotSession {
     handle: SessionHandle,
@@ -666,10 +684,12 @@ pub struct OmpStructuredShotSession {
     turning: AsyncMutex<()>,
     process: AsyncMutex<Option<ProcessTree>>,
     reclaim: Arc<ReclaimShared>,
+    #[cfg(test)]
+    spawn_barrier: Option<Arc<SpawnBarrier>>,
 }
 
 impl OmpStructuredShotSession {
-    async fn wait_for_exit(&self, deadline: Instant) -> Result<Option<i32>, Refused> {
+    async fn wait_for_exit(&self, deadline: Option<Instant>) -> Result<Option<i32>, Refused> {
         loop {
             let state = {
                 let mut process = self.process.lock().await;
@@ -685,11 +705,15 @@ impl OmpStructuredShotSession {
                 }
                 Some(LeaderState::Alive) => {}
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let remaining =
+                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            if remaining == Some(Duration::ZERO) {
                 return Err(Refusal::Timeout.into());
             }
-            tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+            let delay = remaining.map_or(Duration::from_millis(5), |remaining| {
+                Duration::from_millis(5).min(remaining)
+            });
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -727,7 +751,7 @@ impl OmpStructuredShotSession {
         &self,
         stdio: TreeStdio,
         prompt: &str,
-        deadline: Instant,
+        deadline: Option<Instant>,
         sink: &dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let TreeStdio { mut stdin, stdout } = stdio;
@@ -760,9 +784,9 @@ impl OmpStructuredShotSession {
         let mut args: Vec<OsString> = self.args.iter().map(OsString::from).collect();
         args.push(OsString::from("--output-schema"));
         args.push(OsString::from(guard.schema_path()));
-        let deadline = Instant::now() + RESULT_BUDGET;
-        let spawned = {
-            let _process = self.process.lock().await;
+        let deadline = task.deadline.map(|deadline| Instant::now() + deadline);
+        let stdio = {
+            let mut process = self.process.lock().await;
             if self.closed.load(Ordering::Acquire) {
                 return Err(Refusal::HandleClosed.into());
             }
@@ -770,10 +794,20 @@ impl OmpStructuredShotSession {
                 return Err(Refusal::Cancelled.into());
             }
             self.reclaim.reset();
-            spawn_process(&self.program, &args, &self.cwd, &env).await?
+            let spawned = spawn_process(&self.program, &args, &self.cwd, &env).await?;
+            let (tree, stdio) = spawned.into_parts();
+            #[cfg(test)]
+            if let Some(barrier) = &self.spawn_barrier {
+                barrier.spawned.notify_one();
+                barrier.release.notified().await;
+            }
+            *process = Some(tree);
+            #[cfg(test)]
+            if let Some(barrier) = &self.spawn_barrier {
+                barrier.published.notify_one();
+            }
+            stdio
         };
-        let (tree, stdio) = spawned.into_parts();
-        *self.process.lock().await = Some(tree);
         let result = self.execute(stdio, &task.prompt, deadline, sink).await;
         let result = if self.cancel_requested.load(Ordering::Acquire) {
             Err(Refusal::Cancelled.into())
@@ -824,6 +858,13 @@ impl Session for OmpStructuredShotSession {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
         }
+        if let TurnRequest::StructuredShot(task) = &request
+            && task.deadline.is_some_and(|deadline| {
+                deadline.is_zero() || deadline > crate::hub::MAX_TURN_TIMEOUT
+            })
+        {
+            return Err(Refusal::InvalidInput.into());
+        }
         let TurnRequest::StructuredShot(task) = request else {
             return Err(Refusal::Unsupported.into());
         };
@@ -854,6 +895,10 @@ impl Session for OmpStructuredShotSession {
         if self.cancel_requested.swap(true, Ordering::AcqRel) {
             return Err(Refusal::InvalidInput.into());
         }
+        #[cfg(test)]
+        if let Some(barrier) = &self.spawn_barrier {
+            barrier.cancel_started.notify_one();
+        }
         self.cancel_notify.notify_one();
         let proof = self
             .reclaim(ReclaimReason::Cancelled, AbortObservation::Requested)
@@ -868,6 +913,10 @@ impl Session for OmpStructuredShotSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
+        #[cfg(test)]
+        if let Some(barrier) = &self.spawn_barrier {
+            barrier.close_started.notify_one();
+        }
         {
             let _process = self.process.lock().await;
             self.closed.store(true, Ordering::Release);
@@ -883,5 +932,305 @@ impl Session for OmpStructuredShotSession {
             .await
             .map_err(|_| Refused::from(Refusal::Timeout))?;
         validate_close_proof(&proof)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::task::Poll;
+
+    const WAIT_BUDGET: Duration = Duration::from_secs(10);
+    const SUCCESS_SCRIPT: &str = r#"#!/bin/sh
+cat >/dev/null
+while [ ! -f release ]; do sleep 0.01; done
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
+"#;
+    const HANG_SCRIPT: &str = r#"#!/bin/sh
+sleep 60 &
+child=$!
+printf '%s %s\n' "$$" "$child" > pids
+cat >/dev/null
+wait
+"#;
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<TurnFrame>>);
+
+    impl Recorder {
+        fn frames(&self) -> Vec<TurnFrame> {
+            self.0.lock().expect("recorder lock").clone()
+        }
+    }
+
+    impl FrameSink for Recorder {
+        fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+            self.0.lock().expect("recorder lock").push(frame);
+            Ok(())
+        }
+    }
+
+    struct ReleaseOnDrop(PathBuf);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.0, b"");
+        }
+    }
+
+    struct ProcessTeardown {
+        pgid: u32,
+        barrier: Arc<SpawnBarrier>,
+        armed: bool,
+    }
+
+    impl Drop for ProcessTeardown {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            self.barrier.release.notify_one();
+            let _ = Command::new("/bin/kill")
+                .arg("-KILL")
+                .arg(format!("-{}", self.pgid))
+                .status();
+        }
+    }
+
+    fn request(deadline: Option<Duration>) -> TurnRequest {
+        TurnRequest::StructuredShot(crate::StructuredShotTask {
+            prompt: "deterministic prompt".to_owned(),
+            output_schema: serde_json::json!({"type": "object"}),
+            deadline,
+        })
+    }
+
+    fn write_executable(root: &Path, script: &str) {
+        let program = root.join("omp");
+        fs::write(&program, script).expect("write fixture executable");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("fixture executable mode");
+    }
+
+    fn test_session(root: &Path, barrier: Option<Arc<SpawnBarrier>>) -> OmpStructuredShotSession {
+        OmpStructuredShotSession {
+            handle: SessionHandle::mint(),
+            capabilities: declared_capabilities(),
+            program: root.join("omp"),
+            args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            cwd: root.to_path_buf(),
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(false),
+            cancel_notify: Notify::new(),
+            turning: AsyncMutex::new(()),
+            process: AsyncMutex::new(None),
+            reclaim: ReclaimShared::new(),
+            spawn_barrier: barrier,
+        }
+    }
+
+    fn group_members(pgid: u32) -> Vec<u32> {
+        let output = Command::new("/bin/ps")
+            .args(["-axo", "pgid=,stat=,pid="])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let group: u32 = fields.next()?.parse().ok()?;
+                let stat = fields.next()?;
+                let pid: u32 = fields.next()?.parse().ok()?;
+                (group == pgid && !stat.starts_with('Z')).then_some(pid)
+            })
+            .collect()
+    }
+
+    fn assert_clean_proof(proof: &ReclaimProof) {
+        assert!(proof.pgid.is_some(), "missing process group: {proof:?}");
+        assert!(
+            matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
+            "tree was not reclaimed: {proof:?}"
+        );
+        assert!(
+            matches!(proof.cleanup, Cleanup::Done { .. }),
+            "cleanup did not finish: {proof:?}"
+        );
+    }
+
+    async fn wait_for_file(path: &Path) {
+        tokio::time::timeout(WAIT_BUDGET, async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|error| panic!("fixture never wrote {}: {error}", path.display()));
+    }
+
+    async fn assert_turn_survives_former_budget(deadline: Option<Duration>, elapsed: Duration) {
+        let root = tempfile::tempdir().expect("fixture root");
+        write_executable(root.path(), SUCCESS_SCRIPT);
+        let release = root.path().join("release");
+        let _release = ReleaseOnDrop(release.clone());
+        let barrier = Arc::new(SpawnBarrier::default());
+        barrier.release.notify_one();
+        let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
+        let recorder = Arc::new(Recorder::default());
+        let turn_session = Arc::clone(&session);
+        let turn_recorder = Arc::clone(&recorder);
+        let turn = tokio::spawn(async move {
+            turn_session
+                .turn(request(deadline), turn_recorder.as_ref())
+                .await
+        });
+
+        tokio::time::timeout(WAIT_BUDGET, barrier.published.notified())
+            .await
+            .expect("turn publication settle budget");
+        tokio::time::advance(elapsed).await;
+        tokio::time::resume();
+        fs::write(release, b"").expect("release fixture");
+        let outcome = tokio::time::timeout(WAIT_BUDGET, turn)
+            .await
+            .expect("turn settle budget")
+            .expect("turn join")
+            .expect("turn outcome");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+
+        let frames = recorder.frames();
+        assert_eq!(frames.len(), 1, "only the yielded JSON may be framed");
+        let TurnFrame::Text { delta } = &frames[0] else {
+            panic!("expected one Text frame, got {:?}", frames[0]);
+        };
+        let emitted: Value = serde_json::from_str(delta).expect("yielded JSON text frame");
+        assert_eq!(emitted, serde_json::json!({"answer": 42}));
+        let proof = tokio::time::timeout(WAIT_BUDGET, session.close())
+            .await
+            .expect("close settle budget")
+            .expect("close session");
+        assert_clean_proof(&proof);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unbounded_turn_outlives_the_former_result_budget() {
+        assert_turn_survives_former_budget(None, Duration::from_secs(61)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turn_deadline_longer_than_the_former_result_budget_is_preserved() {
+        assert_turn_survives_former_budget(Some(Duration::from_secs(61)), Duration::from_secs(60))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn close_and_cancel_wait_for_atomic_tree_publication() {
+        let root = tempfile::tempdir().expect("fixture root");
+        write_executable(root.path(), HANG_SCRIPT);
+        let barrier = Arc::new(SpawnBarrier::default());
+        let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
+        let recorder = Arc::new(Recorder::default());
+        let turn_session = Arc::clone(&session);
+        let turn_recorder = Arc::clone(&recorder);
+        let turn = tokio::spawn(async move {
+            turn_session
+                .turn(request(None), turn_recorder.as_ref())
+                .await
+        });
+
+        tokio::time::timeout(WAIT_BUDGET, barrier.spawned.notified())
+            .await
+            .expect("spawn barrier settle budget");
+        wait_for_file(&root.path().join("pids")).await;
+        let pids = fs::read_to_string(root.path().join("pids"))
+            .expect("fixture pids")
+            .split_whitespace()
+            .map(|pid| pid.parse::<u32>().expect("numeric fixture pid"))
+            .collect::<Vec<_>>();
+        assert_eq!(pids.len(), 2, "leader and descendant pids: {pids:?}");
+        let mut teardown = ProcessTeardown {
+            pgid: pids[0],
+            barrier: Arc::clone(&barrier),
+            armed: true,
+        };
+
+        let close_session = Arc::clone(&session);
+        let close = tokio::spawn(async move { close_session.close().await });
+        let cancel_session = Arc::clone(&session);
+        let cancel = tokio::spawn(async move { cancel_session.cancel().await });
+        tokio::time::timeout(WAIT_BUDGET, async {
+            tokio::join!(
+                barrier.close_started.notified(),
+                barrier.cancel_started.notified()
+            );
+        })
+        .await
+        .expect("close/cancel startup settle budget");
+        tokio::task::yield_now().await;
+        assert!(
+            session.reclaim.proof().is_none(),
+            "close/cancel cached an empty proof while spawn was unpublished"
+        );
+
+        barrier.release.notify_one();
+        let (close_result, cancel_result, turn_result) =
+            tokio::time::timeout(WAIT_BUDGET, async { tokio::join!(close, cancel, turn) })
+                .await
+                .expect("close/cancel/turn settle budget");
+        let proof = close_result
+            .expect("close join")
+            .expect("close cancelled session");
+        cancel_result.expect("cancel join").expect("cancel session");
+        let outcome = turn_result
+            .expect("turn join")
+            .expect("cancelled turn outcome");
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+        assert!(recorder.frames().is_empty());
+        assert_eq!(proof.pgid, Some(pids[0]));
+        assert_clean_proof(&proof);
+        assert!(group_members(pids[0]).is_empty());
+        teardown.armed = false;
+    }
+
+    #[tokio::test]
+    async fn reclaim_completion_wakes_all_waiters() {
+        let shared = ReclaimShared::new();
+        assert!(shared.claim());
+        let expected = ReclaimProof {
+            pgid: Some(123),
+            reason: ReclaimReason::Cancelled,
+            leader_exit: LeaderExit::Gone,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::Requested,
+            cleanup: Cleanup::Done {
+                escalated_to_kill: false,
+            },
+        };
+        let mut waiters = (0..3).map(|_| Box::pin(shared.wait())).collect::<Vec<_>>();
+        std::future::poll_fn(|cx| {
+            for waiter in &mut waiters {
+                assert!(
+                    matches!(waiter.as_mut().poll(cx), Poll::Pending),
+                    "waiter completed before reclaim proof was published"
+                );
+            }
+            Poll::Ready(())
+        })
+        .await;
+
+        shared.complete(expected.clone());
+        std::future::poll_fn(|cx| {
+            for waiter in &mut waiters {
+                match waiter.as_mut().poll(cx) {
+                    Poll::Ready(actual) => assert_eq!(actual, expected),
+                    Poll::Pending => panic!("reclaim waiter was not awakened"),
+                }
+            }
+            Poll::Ready(())
+        })
+        .await;
     }
 }

@@ -43,6 +43,7 @@ pub(crate) enum ActiveDriver {
         feature = "codex",
         feature = "dsh",
         feature = "omp-rpc",
+        feature = "omp-structured-shot",
         feature = "pi-rpc"
     )))]
     Unavailable,

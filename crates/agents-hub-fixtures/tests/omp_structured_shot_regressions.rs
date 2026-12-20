@@ -1,0 +1,204 @@
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use agents_hub::discovery::Discovery;
+use agents_hub::{
+    Driver, FrameSink, OmpStructuredShotDriver, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionOptions, SessionProfile, StopReason, StructuredShotTask, TurnFrame,
+    TurnRequest, VerifiedRuntime,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+const SPAWN_SCRIPT: &str = r#"#!/bin/sh
+printf spawned > spawned
+exit 0
+"#;
+const ENV_SCRIPT: &str = r#"#!/bin/sh
+case " $* " in
+    *" --version "*) env > "$0.probe-env"; exit 0 ;;
+esac
+env > "$0.turn-env"
+cat >/dev/null
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
+"#;
+const ENV_CHILD_TEST: &str = "probe_and_turn_environment_child";
+
+struct Fixture {
+    _root: TempDir,
+    executable: PathBuf,
+    caller: PathBuf,
+    runtime: RuntimeHandle,
+    registry: RuntimeRegistry,
+}
+
+impl Fixture {
+    fn new(script: &str) -> Self {
+        let root = tempfile::tempdir().expect("fixture root");
+        let bin = root.path().join("bin");
+        fs::create_dir_all(&bin).expect("fixture bin");
+        let executable = bin.join("omp");
+        fs::write(&executable, script).expect("write fixture executable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))
+            .expect("fixture executable mode");
+
+        let manifest = Discovery::builtin_manifest().expect("builtin manifest");
+        let entry = manifest
+            .entries
+            .iter()
+            .find(|entry| entry.id == "omp")
+            .expect("omp manifest entry")
+            .clone();
+        let verified =
+            VerifiedRuntime::verify(entry.id, entry.bindings, entry.catalog, &executable)
+                .expect("verify fixture runtime");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let caller = root.path().join("caller");
+        fs::create_dir_all(&caller).expect("fixture caller");
+        Self {
+            _root: root,
+            executable,
+            caller,
+            runtime,
+            registry,
+        }
+    }
+
+    async fn open(&self) -> Box<dyn Session> {
+        OmpStructuredShotDriver::new()
+            .open(
+                &self.runtime,
+                &self.registry,
+                SessionOptions::new(self.caller.clone())
+                    .with_profile(SessionProfile::StructuredShot),
+            )
+            .await
+            .expect("open direct StructuredShot session")
+    }
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<TurnFrame>>);
+
+impl FrameSink for Recorder {
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        self.0.lock().expect("recorder lock").push(frame);
+        Ok(())
+    }
+}
+
+fn request(deadline: Option<Duration>) -> TurnRequest {
+    TurnRequest::StructuredShot(StructuredShotTask {
+        prompt: "deterministic prompt".to_owned(),
+        output_schema: json!({"type": "object"}),
+        deadline,
+    })
+}
+
+fn sidecar(executable: &Path, suffix: &str) -> PathBuf {
+    let mut path = executable.as_os_str().to_owned();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
+fn read_env(path: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            Some((key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+fn assert_pi_agent_dir_absent(path: &Path) {
+    let env = read_env(path);
+    assert!(
+        !env.contains_key("PI_CODING_AGENT_DIR"),
+        "isolated child inherited PI_CODING_AGENT_DIR: {env:?}"
+    );
+}
+
+async fn assert_environment_isolated() {
+    let fixture = Fixture::new(ENV_SCRIPT);
+    let driver = OmpStructuredShotDriver::new();
+    driver
+        .probe(
+            &fixture.runtime,
+            &fixture.registry,
+            SessionProfile::StructuredShot,
+        )
+        .await
+        .expect("probe isolated environment");
+    assert_pi_agent_dir_absent(&sidecar(&fixture.executable, ".probe-env"));
+
+    let session = fixture.open().await;
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(request(None), &recorder)
+        .await
+        .expect("isolated turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_pi_agent_dir_absent(&sidecar(&fixture.executable, ".turn-env"));
+    session.close().await.expect("close isolated session");
+}
+
+#[test]
+fn probe_and_turn_do_not_forward_pi_coding_agent_dir() {
+    let output = Command::new(std::env::current_exe().expect("current test executable"))
+        .args(["--exact", ENV_CHILD_TEST, "--nocapture"])
+        .env("OMP_STRUCTURED_SHOT_ENV_CHILD", "1")
+        .env("PI_CODING_AGENT_DIR", "/host/agent-dir-canary")
+        .output()
+        .expect("run isolated environment child test");
+    assert!(
+        output.status.success(),
+        "environment child failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn probe_and_turn_environment_child() {
+    if std::env::var_os("OMP_STRUCTURED_SHOT_ENV_CHILD").is_none() {
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("environment child runtime")
+        .block_on(assert_environment_isolated());
+}
+
+#[tokio::test]
+async fn direct_sessions_reject_invalid_deadlines_before_spawn() {
+    let fixture = Fixture::new(SPAWN_SCRIPT);
+    let session = fixture.open().await;
+    let recorder = Recorder::default();
+    for deadline in [Duration::ZERO, Duration::from_millis(3_600_001)] {
+        let error = session
+            .turn(request(Some(deadline)), &recorder)
+            .await
+            .expect_err("invalid direct deadline must be refused");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert!(
+            !fixture.caller.join("spawned").exists(),
+            "deadline {deadline:?} reached process creation"
+        );
+    }
+    assert!(recorder.0.lock().expect("recorder lock").is_empty());
+    session
+        .close()
+        .await
+        .expect("close invalid-deadline session");
+}
