@@ -919,6 +919,22 @@ const PAIRS: &[Pair] = &[
             ),
         ],
     ),
+    Pair::dto(
+        "OneShotSupport",
+        "OneShotSupportView",
+        &[
+            field!(
+                agents_hub::OneShotSupport,
+                output_schema,
+                "outputSchema: CapabilitySupport"
+            ),
+            field!(
+                agents_hub::OneShotSupport,
+                deadline,
+                "deadline: CapabilitySupport"
+            ),
+        ],
+    ),
     Pair::string_union(
         "CapabilitySupport",
         "CapabilitySupport",
@@ -948,6 +964,11 @@ const PAIRS: &[Pair] = &[
             field!(agents_hub::ProbeReport, driver, "driver: string"),
             field!(
                 agents_hub::ProbeReport,
+                profile,
+                "profile: SessionProfileView"
+            ),
+            field!(
+                agents_hub::ProbeReport,
                 negotiated,
                 "negotiated: CapabilityView"
             ),
@@ -965,6 +986,11 @@ const PAIRS: &[Pair] = &[
                 agents_hub::ProbeReport,
                 pure_reasoning_support,
                 "pureReasoningSupport: PureReasoningSupportView"
+            ),
+            field!(
+                agents_hub::ProbeReport,
+                one_shot_support,
+                "oneShotSupport: OneShotSupportView"
             ),
             field!(agents_hub::ProbeReport, handshake, "handshakeMs: number"),
         ],
@@ -1060,18 +1086,69 @@ const PAIRS: &[Pair] = &[
             field!(agents_hub::Adaptation, reason, "reason: string"),
             field!(
                 agents_hub::Adaptation,
-                support,
-                "support: CapabilitySupportView"
-            ),
-            field!(
-                agents_hub::Adaptation,
                 supported_profiles,
                 "supportedProfiles: (SessionProfileView)[]"
             ),
             field!(
                 agents_hub::Adaptation,
+                profile_bindings,
+                "profileBindings: (ProfileBindingView)[]"
+            ),
+            field!(
+                agents_hub::Adaptation,
+                catalog_available,
+                "catalogAvailable: boolean"
+            ),
+            field!(
+                agents_hub::Adaptation,
+                catalog_source,
+                "catalogSource?: string | null"
+            ),
+        ],
+    ),
+    Pair::dto(
+        "ProfileBindingAdaptation",
+        "ProfileBindingView",
+        &[
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                binding,
+                "binding: string"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                profile,
+                "profile: SessionProfileView"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                status,
+                "status: string"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                reason,
+                "reason: string"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                driver,
+                "driver?: string | null"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                support,
+                "support: CapabilitySupportView"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
                 pure_reasoning_support,
                 "pureReasoningSupport: PureReasoningSupportView"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                one_shot_support,
+                "oneShotSupport: OneShotSupportView"
             ),
         ],
     ),
@@ -1335,14 +1412,14 @@ const PAIRS: &[Pair] = &[
         "discover(): Promise<DiscoveryView>",
     ),
     Pair::method(
-        "AgentsHub::capabilities",
-        "AgentsHub::capabilities",
-        "capabilities(runtime: RuntimeView): CapabilityView",
+        "AgentsHub::capabilities_for",
+        "AgentsHub::capabilitiesFor",
+        "capabilitiesFor(runtime: RuntimeView, profile: SessionProfileView): CapabilityView",
     ),
     Pair::method(
-        "AgentsHub::capability_support",
-        "AgentsHub::capabilitySupport",
-        "capabilitySupport(runtime: RuntimeView): CapabilitySupportView",
+        "AgentsHub::capability_support_for",
+        "AgentsHub::capabilitySupportFor",
+        "capabilitySupportFor(runtime: RuntimeView, profile: SessionProfileView): CapabilitySupportView",
     ),
     Pair::method(
         "AgentsHub::supported_profiles",
@@ -1350,14 +1427,19 @@ const PAIRS: &[Pair] = &[
         "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
     ),
     Pair::method(
-        "AgentsHub::pure_reasoning_support",
-        "AgentsHub::pureReasoningSupport",
-        "pureReasoningSupport(runtime: RuntimeView): PureReasoningSupportView",
+        "AgentsHub::pure_reasoning_support_for",
+        "AgentsHub::pureReasoningSupportFor",
+        "pureReasoningSupportFor(runtime: RuntimeView, profile: SessionProfileView): PureReasoningSupportView",
     ),
     Pair::method(
-        "AgentsHub::probe",
-        "AgentsHub::probe",
-        "probe(runtime: RuntimeView): Promise<ProbeView>",
+        "AgentsHub::one_shot_support_for",
+        "AgentsHub::oneShotSupportFor",
+        "oneShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): OneShotSupportView",
+    ),
+    Pair::method(
+        "AgentsHub::probe_for",
+        "AgentsHub::probeFor",
+        "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
     ),
     Pair::method(
         "AgentsHub::list_models",
@@ -1536,16 +1618,24 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("AgentsHub::registry", "Rust-only facade registry accessor"),
     ("AgentsHub::driver", "Rust-only facade driver lookup"),
     (
-        "AgentsHub::register_runtime",
-        "Rust-only facade runtime token registration",
-    ),
-    (
         "AgentsHub::runtime_handle",
         "Rust-only facade runtime handle lookup",
     ),
     (
-        "AgentsHub::runtime_transport",
-        "Rust-only facade runtime transport lookup",
+        "ProfileBinding",
+        "Rust-only manifest profile binding declaration",
+    ),
+    (
+        "CatalogBinding",
+        "Rust-only manifest catalog binding declaration",
+    ),
+    (
+        "VerifiedBinding",
+        "Rust-only verified profile binding metadata",
+    ),
+    (
+        "VerifiedCatalogBinding",
+        "Rust-only verified catalog binding metadata",
     ),
     (
         "AgentsHub::manifest",
@@ -1965,15 +2055,15 @@ fn rust_names_exist() {
     let _ = agents_hub::AgentsHub::cwd;
     let _ = agents_hub::AgentsHub::registry;
     let _ = agents_hub::AgentsHub::driver;
-    let _ = agents_hub::AgentsHub::register_runtime;
     let _ = agents_hub::AgentsHub::runtime_handle;
-    let _ = agents_hub::AgentsHub::runtime_transport;
     let _ = agents_hub::AgentsHub::manifest;
     let _ = agents_hub::AgentsHub::discover;
-    let _ = agents_hub::AgentsHub::capabilities;
+    let _ = agents_hub::AgentsHub::capabilities_for;
+    let _ = agents_hub::AgentsHub::capability_support_for;
     let _ = agents_hub::AgentsHub::supported_profiles;
-    let _ = agents_hub::AgentsHub::pure_reasoning_support;
-    let _ = agents_hub::AgentsHub::probe;
+    let _ = agents_hub::AgentsHub::pure_reasoning_support_for;
+    let _ = agents_hub::AgentsHub::one_shot_support_for;
+    let _ = agents_hub::AgentsHub::probe_for;
     let _ = agents_hub::AgentsHub::list_models;
     let _ = agents_hub::AgentsHub::open_session;
     let _ = agents_hub::AgentsHub::register_acp_agent;
@@ -1991,7 +2081,8 @@ fn rust_names_exist() {
     let _: fn(agents_hub::ModelSelection) -> agents_hub_nshm::ModelSelectionView =
         agents_hub_nshm::ModelSelectionView::from;
     let _ = agents_hub::SessionProfile::parse;
-    let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_one_shot;
+    let _ = <dyn agents_hub::Driver as agents_hub::Driver>::one_shot_support;
+    let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_catalog;
     let _ = <dyn agents_hub::Driver as agents_hub::Driver>::supports_model_selection;
     let _ = agents_hub_nshm::PermissionMode::DenyAll;
     let _ = agents_hub_nshm::PermissionMode::AllowAll;
@@ -2091,10 +2182,12 @@ fn rust_projection_sources_are_anchored() {
     let _ = |report: &agents_hub::ProbeReport| {
         let _: &agents_hub::RuntimeHandle = &report.runtime;
         let _: agents_hub::DriverId = report.driver;
+        let _: agents_hub::SessionProfile = report.profile;
         let _: agents_hub::Capabilities = report.negotiated;
         let _: agents_hub::CapabilitySupportSet = report.support;
         let _: &Vec<agents_hub::SessionProfile> = &report.supported_profiles;
         let _: agents_hub::PureReasoningSupport = report.pure_reasoning_support;
+        let _: agents_hub::OneShotSupport = report.one_shot_support;
         let _: std::time::Duration = report.handshake;
     };
 
@@ -2138,9 +2231,24 @@ fn rust_projection_sources_are_anchored() {
         let _: &String = &adaptation.entry;
         let _: agents_hub::AdaptationStatus = adaptation.status;
         let _: agents_hub::AdaptationReason = adaptation.reason;
-        let _: agents_hub::CapabilitySupportSet = adaptation.support;
         let _: &Vec<agents_hub::SessionProfile> = &adaptation.supported_profiles;
-        let _: agents_hub::PureReasoningSupport = adaptation.pure_reasoning_support;
+        let _: &Vec<agents_hub::ProfileBindingAdaptation> = &adaptation.profile_bindings;
+        let _: bool = adaptation.catalog_available;
+        let _: &Option<agents_hub::CatalogSource> = &adaptation.catalog_source;
+    };
+    let _ = |row: &agents_hub::ProfileBindingAdaptation| {
+        let _: &String = &row.binding;
+        let _: agents_hub::SessionProfile = row.profile;
+        let _: agents_hub::AdaptationStatus = row.status;
+        let _: agents_hub::AdaptationReason = row.reason;
+        let _: &Option<agents_hub::DriverId> = &row.driver;
+        let _: agents_hub::CapabilitySupportSet = row.support;
+        let _: agents_hub::PureReasoningSupport = row.pure_reasoning_support;
+        let _: agents_hub::OneShotSupport = row.one_shot_support;
+    };
+    let _ = |support: &agents_hub::OneShotSupport| {
+        let _: agents_hub::CapabilitySupport = support.output_schema;
+        let _: agents_hub::CapabilitySupport = support.deadline;
     };
     let _ = agents_hub::AdaptationStatus::ALL;
     let _ = agents_hub::AdaptationStatus::as_str;
@@ -2420,13 +2528,10 @@ fn refusal_and_adaptation_literals_match_core() {
             entry: "fixture".to_owned(),
             status: *status,
             reason: agents_hub::AdaptationReason::None,
-            support: agents_hub::CapabilitySupportSet::all(
-                agents_hub::CapabilitySupport::Unobserved,
-            ),
             supported_profiles: Vec::new(),
-            pure_reasoning_support: agents_hub::PureReasoningSupport::all(
-                agents_hub::CapabilitySupport::Unobserved,
-            ),
+            profile_bindings: Vec::new(),
+            catalog_available: false,
+            catalog_source: None,
         }
         .into();
         assert_eq!(view.status, status.as_str());
@@ -2436,13 +2541,10 @@ fn refusal_and_adaptation_literals_match_core() {
             entry: "fixture".to_owned(),
             status: agents_hub::AdaptationStatus::Ready,
             reason: *reason,
-            support: agents_hub::CapabilitySupportSet::all(
-                agents_hub::CapabilitySupport::Unobserved,
-            ),
             supported_profiles: Vec::new(),
-            pure_reasoning_support: agents_hub::PureReasoningSupport::all(
-                agents_hub::CapabilitySupport::Unobserved,
-            ),
+            profile_bindings: Vec::new(),
+            catalog_available: false,
+            catalog_source: None,
         }
         .into();
         assert_eq!(view.reason, reason.as_str());
@@ -2497,7 +2599,7 @@ fn session_profile_literals_match_nshm_contract() {
     {
         use agents_hub::Driver as _;
         let driver = agents_hub::CodexDriver;
-        assert!(driver.supports_one_shot());
+        assert!(driver.one_shot_support().is_supported());
         assert!(driver.supports_model_selection());
         assert_eq!(agents_hub::SessionProfile::OneShot.as_str(), "one_shot");
     }

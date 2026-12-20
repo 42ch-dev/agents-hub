@@ -101,7 +101,7 @@ test("scripted permission modes decide and unmanaged allowAll refuses", async ()
   const discovery = await hub.discover();
   const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
   await app.fake("agents-hub", "script", ["permission"]);
-  expect(hub.capabilities(fixture).permissionPolicy).toBe(true);
+  expect(hub.capabilitiesFor(fixture, "agentic").permissionPolicy).toBe(true);
   const allow = await hub.openSession(fixture, { profile: "agentic", permissionMode: "allowAll" });
   const allowed = await allow.turn({ profile: "agentic", prompt: "run" }, () => {});
   const deny = await hub.openSession(fixture, { profile: "agentic", permissionMode: "denyAll" });
@@ -114,7 +114,7 @@ test("scripted permission modes decide and unmanaged allowAll refuses", async ()
   for (const runtime of discovery.runtimes) {
     if (runtime.entry === "fixture-scripted" || runtime.entry === "fixture-latency-process") continue;
     try {
-      if (!hub.capabilities(runtime).permissionPolicy) {
+      if (!hub.capabilitiesFor(runtime, "agentic").permissionPolicy) {
         unmanaged = runtime;
         break;
       }

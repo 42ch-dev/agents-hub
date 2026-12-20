@@ -6,8 +6,9 @@ use agents_hub::supervise::{
 };
 use agents_hub::{
     AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, CatalogSource, ClientInfo,
-    McpServer, McpTransport, ModelCatalog, ModelInfo, ProviderInfo, PureReasoningSupport, Refusal,
-    SessionProfile, StopReason, TurnOutcome,
+    DriverId, McpServer, McpTransport, ModelCatalog, ModelInfo, OneShotSupport,
+    ProfileBindingAdaptation, ProviderInfo, PureReasoningSupport, Refusal, SessionProfile,
+    StopReason, TurnOutcome,
 };
 use nsh_core::element::{JsError, JsObject, PropEnum};
 use serde_json::Value;
@@ -36,6 +37,16 @@ impl From<SessionProfile> for SessionProfileView {
     }
 }
 
+impl From<SessionProfileView> for SessionProfile {
+    fn from(profile: SessionProfileView) -> Self {
+        match profile {
+            SessionProfileView::Agentic => Self::Agentic,
+            SessionProfileView::PureReasoning => Self::PureReasoning,
+            SessionProfileView::OneShot => Self::OneShot,
+        }
+    }
+}
+
 /// PureReasoning-scoped support levels for seal and destination attestation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
 #[prop(exact)]
@@ -55,22 +66,80 @@ impl From<PureReasoningSupport> for PureReasoningSupportView {
     }
 }
 
+/// OneShot-scoped support levels for structured output and deadline bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct OneShotSupportView {
+    /// The session returns a response matching the requested JSON Schema.
+    pub output_schema: CapabilitySupport,
+    /// The session enforces the caller-supplied deadline.
+    pub deadline: CapabilitySupport,
+}
+
+impl From<OneShotSupport> for OneShotSupportView {
+    fn from(support: OneShotSupport) -> Self {
+        Self {
+            output_schema: capability_support(support.output_schema),
+            deadline: capability_support(support.deadline),
+        }
+    }
+}
+
+/// Adaptation facts for one `(binding, profile)` row; no host details.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct ProfileBindingView {
+    /// Binding identifier.
+    pub binding: String,
+    /// Execution profile owned by the binding.
+    pub profile: SessionProfileView,
+    /// Binding adaptation status literal.
+    pub status: String,
+    /// Stable machine-readable reason key.
+    pub reason: String,
+    /// Registered driver identifier, when one serves the binding transport.
+    pub driver: Option<String>,
+    /// Per-capability support levels for the binding driver.
+    pub support: CapabilitySupportView,
+    /// PureReasoning-scoped seal and attestation support levels.
+    pub pure_reasoning_support: PureReasoningSupportView,
+    /// OneShot-scoped structured output and deadline support levels.
+    pub one_shot_support: OneShotSupportView,
+}
+
+impl From<ProfileBindingAdaptation> for ProfileBindingView {
+    fn from(adaptation: ProfileBindingAdaptation) -> Self {
+        Self {
+            binding: adaptation.binding,
+            profile: adaptation.profile.into(),
+            status: adaptation.status.as_str().to_owned(),
+            reason: adaptation.reason.as_str().to_owned(),
+            driver: adaptation.driver.map(driver_name).map(str::to_owned),
+            support: adaptation.support.into(),
+            pure_reasoning_support: adaptation.pure_reasoning_support.into(),
+            one_shot_support: adaptation.one_shot_support.into(),
+        }
+    }
+}
+
 /// Adaptation facts for one manifest entry; no host details.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
 pub struct AdaptationView {
     /// Manifest entry identifier.
     pub entry: String,
-    /// Adaptation status literal.
+    /// Aggregated host adaptation status literal.
     pub status: String,
     /// Stable machine-readable reason key.
     pub reason: String,
-    /// Per-capability support levels for the transport driver.
-    pub support: CapabilitySupportView,
-    /// Session profiles the transport driver declares.
+    /// Deduplicated driver-admitted binding profiles.
     pub supported_profiles: Vec<SessionProfileView>,
-    /// PureReasoning-scoped seal and attestation support levels.
-    pub pure_reasoning_support: PureReasoningSupportView,
+    /// Per-binding, per-profile adaptation rows in manifest order.
+    pub profile_bindings: Vec<ProfileBindingView>,
+    /// Whether the host catalog binding resolves to a registered catalog driver.
+    pub catalog_available: bool,
+    /// Catalog recipe vocabulary when available; `None` otherwise.
+    pub catalog_source: Option<String>,
 }
 
 impl From<Adaptation> for AdaptationView {
@@ -79,13 +148,21 @@ impl From<Adaptation> for AdaptationView {
             entry: adaptation.entry,
             status: adaptation.status.as_str().to_owned(),
             reason: adaptation.reason.as_str().to_owned(),
-            support: adaptation.support.into(),
             supported_profiles: adaptation
                 .supported_profiles
                 .into_iter()
                 .map(Into::into)
                 .collect(),
-            pure_reasoning_support: adaptation.pure_reasoning_support.into(),
+            profile_bindings: adaptation
+                .profile_bindings
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            catalog_available: adaptation.catalog_available,
+            catalog_source: adaptation
+                .catalog_source
+                .map(catalog_source_name)
+                .map(str::to_owned),
         }
     }
 }
@@ -181,6 +258,8 @@ pub struct ProbeView {
     pub runtime: RuntimeView,
     /// Driver identifier.
     pub driver: String,
+    /// Session profile probed.
+    pub profile: SessionProfileView,
     /// Declared capabilities intersected with observations.
     pub negotiated: CapabilityView,
     /// Capability support levels after handshake narrowing.
@@ -189,6 +268,8 @@ pub struct ProbeView {
     pub supported_profiles: Vec<SessionProfileView>,
     /// PureReasoning-scoped seal and attestation support levels.
     pub pure_reasoning_support: PureReasoningSupportView,
+    /// OneShot-scoped structured output and deadline support levels.
+    pub one_shot_support: OneShotSupportView,
     /// Handshake duration in milliseconds.
     pub handshake_ms: f64,
 }
@@ -657,6 +738,28 @@ pub struct CapabilitySupportView {
     pub resume: CapabilitySupport,
 }
 
+fn catalog_source_name(source: CatalogSource) -> &'static str {
+    match source {
+        CatalogSource::CodexModelList => "codex_model_list",
+        CatalogSource::OmpRpcAvailableModels => "omp_rpc_available_models",
+        CatalogSource::KimiProviderList => "kimi_provider_list",
+        CatalogSource::OpencodeModels => "opencode_models",
+        CatalogSource::DshDriverProfile => "dsh_driver_profile",
+        CatalogSource::Fixture => "fixture",
+    }
+}
+
+fn driver_name(driver: DriverId) -> &'static str {
+    match driver {
+        DriverId::Acp => "acp",
+        DriverId::Claude => "claude",
+        DriverId::Codex => "codex",
+        DriverId::Dsh => "dsh",
+        DriverId::OmpRpc => "omp_rpc",
+        DriverId::PiRpc => "pi_rpc",
+    }
+}
+
 fn capability_support(level: agents_hub::CapabilitySupport) -> CapabilitySupport {
     match level {
         agents_hub::CapabilitySupport::Supported => CapabilitySupport::Supported,
@@ -769,21 +872,13 @@ impl ProviderView {
 
 impl From<ModelCatalog> for ModelCatalogView {
     fn from(catalog: ModelCatalog) -> Self {
-        let source = match catalog.source {
-            CatalogSource::CodexModelList => "codex_model_list",
-            CatalogSource::OmpRpcAvailableModels => "omp_rpc_available_models",
-            CatalogSource::KimiProviderList => "kimi_provider_list",
-            CatalogSource::OpencodeModels => "opencode_models",
-            CatalogSource::DshDriverProfile => "dsh_driver_profile",
-            CatalogSource::Fixture => "fixture",
-        };
         Self {
             providers: catalog
                 .providers
                 .into_iter()
                 .filter_map(ProviderView::safe_from)
                 .collect(),
-            source: source.to_owned(),
+            source: catalog_source_name(catalog.source).to_owned(),
             customizable: catalog.customizable,
             readonly_reason: catalog.readonly_reason,
         }

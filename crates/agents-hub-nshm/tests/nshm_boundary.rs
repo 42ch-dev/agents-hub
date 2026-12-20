@@ -76,9 +76,12 @@ fn declarations_are_opaque_and_forbid_host_control() {
         "static parseRuntime(token: string): RuntimeView | null",
         "static parseRefusal(error: unknown): RefusalView | null",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
-        "capabilitySupport(runtime: RuntimeView): CapabilitySupportView",
+        "capabilitiesFor(runtime: RuntimeView, profile: SessionProfileView): CapabilityView",
+        "capabilitySupportFor(runtime: RuntimeView, profile: SessionProfileView): CapabilitySupportView",
         "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
-        "pureReasoningSupport(runtime: RuntimeView): PureReasoningSupportView",
+        "pureReasoningSupportFor(runtime: RuntimeView, profile: SessionProfileView): PureReasoningSupportView",
+        "oneShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): OneShotSupportView",
+        "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
     ] {
         assert!(
             set.declarations.contains(signature),
@@ -127,12 +130,17 @@ async fn probe_reports_the_verified_registry_entry_id() {
         .into_iter()
         .find(|runtime| runtime.entry == "fixture-scripted")
         .expect("scripted runtime");
-    let probed = AgentsHub::probe(instance.clone(), fixture.clone())
-        .await
-        .expect("probe");
+    let probed = AgentsHub::probe_for(
+        instance.clone(),
+        fixture.clone(),
+        SessionProfileView::Agentic,
+    )
+    .await
+    .expect("probe");
     assert_eq!(probed.runtime.handle, fixture.handle);
     assert_eq!(probed.runtime.entry, "fixture-scripted");
     assert_eq!(probed.driver, "acp");
+    assert_eq!(probed.profile, SessionProfileView::Agentic);
     assert_eq!(probed.support.streaming, CapabilitySupport::Supported);
     assert_eq!(probed.support.cancel, CapabilitySupport::Supported);
     assert_eq!(
@@ -159,15 +167,34 @@ async fn probe_reports_the_verified_registry_entry_id() {
         probed.pure_reasoning_support.destination_attestation,
         CapabilitySupport::Supported
     );
+    assert_eq!(
+        probed.one_shot_support.output_schema,
+        CapabilitySupport::ProtocolUnsupported
+    );
+    assert_eq!(
+        probed.one_shot_support.deadline,
+        CapabilitySupport::ProtocolUnsupported
+    );
     let profiles =
         AgentsHub::supported_profiles(instance.clone(), fixture.clone()).expect("profiles");
     assert_eq!(profiles, probed.supported_profiles);
-    let pure_reasoning_support =
-        AgentsHub::pure_reasoning_support(instance.clone(), fixture.clone())
-            .expect("pure reasoning support");
+    let pure_reasoning_support = AgentsHub::pure_reasoning_support_for(
+        instance.clone(),
+        fixture.clone(),
+        SessionProfileView::PureReasoning,
+    )
+    .expect("pure reasoning support");
     assert_eq!(pure_reasoning_support, probed.pure_reasoning_support);
+    let one_shot_support = AgentsHub::one_shot_support_for(
+        instance.clone(),
+        fixture.clone(),
+        SessionProfileView::Agentic,
+    )
+    .expect("one shot support");
+    assert_eq!(one_shot_support, probed.one_shot_support);
     let support =
-        AgentsHub::capability_support(instance.clone(), fixture).expect("capability support");
+        AgentsHub::capability_support_for(instance.clone(), fixture, SessionProfileView::Agentic)
+            .expect("capability support");
     assert_eq!(support, probed.support);
     AgentsHub::close(instance).await.expect("close hub");
 }
@@ -210,14 +237,38 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
             SessionProfileView::PureReasoning
         ]
     );
-    assert_eq!(
-        scripted.pure_reasoning_support.zero_tool_seal,
-        CapabilitySupport::Supported
-    );
-    assert_eq!(
-        scripted.pure_reasoning_support.destination_attestation,
-        CapabilitySupport::Supported
-    );
+    assert_eq!(scripted.profile_bindings.len(), 2);
+    for (row, expected_profile) in scripted.profile_bindings.iter().zip([
+        SessionProfileView::Agentic,
+        SessionProfileView::PureReasoning,
+    ]) {
+        assert_eq!(row.binding, "fixture");
+        assert_eq!(row.profile, expected_profile);
+        assert_eq!(
+            (row.status.as_str(), row.reason.as_str()),
+            ("ready", "none")
+        );
+        assert_eq!(row.driver.as_deref(), Some("acp"));
+        assert_eq!(row.support.streaming, CapabilitySupport::Supported);
+        assert_eq!(
+            row.pure_reasoning_support.zero_tool_seal,
+            CapabilitySupport::Supported
+        );
+        assert_eq!(
+            row.pure_reasoning_support.destination_attestation,
+            CapabilitySupport::Supported
+        );
+        assert_eq!(
+            row.one_shot_support.output_schema,
+            CapabilitySupport::ProtocolUnsupported
+        );
+        assert_eq!(
+            row.one_shot_support.deadline,
+            CapabilitySupport::ProtocolUnsupported
+        );
+    }
+    assert!(scripted.catalog_available);
+    assert_eq!(scripted.catalog_source.as_deref(), Some("fixture"));
     let expected: Vec<(String, String)> = manifest
         .probe_commands()
         .into_iter()
@@ -287,14 +338,27 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
 #[test]
 fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
     use agents_hub::discovery::Discovered;
-    use agents_hub::{AgentsHub as CoreAgentsHub, Transport};
+    use agents_hub::{AgentsHub as CoreAgentsHub, SessionProfile, Transport};
 
     let hub = CoreAgentsHub::new();
     let transport = Transport::Rpc {
         protocol: "unregistered-nshm-boundary".to_owned(),
         args: Vec::new(),
     };
-    let adaptation = agents_hub::classify("no-driver", &transport, &Discovered::NotInstalled, &hub);
+    let entry = agents_hub::manifest::Entry {
+        id: "no-driver".to_owned(),
+        display_name: None,
+        command: None,
+        aliases: Vec::new(),
+        bindings: vec![agents_hub::ProfileBinding {
+            id: "agentic-binding".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport,
+        }],
+        catalog: None,
+        probe: None,
+    };
+    let adaptation = agents_hub::classify(&entry, &Discovered::NotInstalled, &hub);
     let json = to_json(&agents_hub_nshm::AdaptationView::from(adaptation));
     assert_eq!(
         json,
@@ -302,18 +366,31 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
             "entry": "no-driver",
             "status": "unadapted",
             "reason": "driver_not_registered",
-            "support": {
-                "streaming": "unobserved",
-                "cancel": "unobserved",
-                "permissionPolicy": "unobserved",
-                "mcpInjection": "unobserved",
-                "resume": "unobserved",
-            },
             "supportedProfiles": [],
-            "pureReasoningSupport": {
-                "zeroToolSeal": "unobserved",
-                "destinationAttestation": "unobserved",
-            },
+            "profileBindings": [{
+                "binding": "agentic-binding",
+                "profile": "agentic",
+                "status": "unadapted",
+                "reason": "driver_not_registered",
+                "driver": null,
+                "support": {
+                    "streaming": "unobserved",
+                    "cancel": "unobserved",
+                    "permissionPolicy": "unobserved",
+                    "mcpInjection": "unobserved",
+                    "resume": "unobserved",
+                },
+                "pureReasoningSupport": {
+                    "zeroToolSeal": "unobserved",
+                    "destinationAttestation": "unobserved",
+                },
+                "oneShotSupport": {
+                    "outputSchema": "unobserved",
+                    "deadline": "unobserved",
+                },
+            }],
+            "catalogAvailable": false,
+            "catalogSource": null,
         })
     );
 }
@@ -706,8 +783,12 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
     );
     #[cfg(feature = "acp")]
     {
-        let capabilities =
-            AgentsHub::capabilities(instance.clone(), view.clone()).expect("capabilities");
+        let capabilities = AgentsHub::capabilities_for(
+            instance.clone(),
+            view.clone(),
+            SessionProfileView::Agentic,
+        )
+        .expect("capabilities");
         assert!(capabilities.streaming);
     }
     AgentsHub::close(instance).await.expect("close hub");
@@ -1065,16 +1146,18 @@ async fn register_acp_agent_fixture_round_trip() {
         .expect("identical registration");
     assert_eq!(repeated, view);
     let capabilities =
-        AgentsHub::capabilities(instance.clone(), view.clone()).expect("capabilities");
+        AgentsHub::capabilities_for(instance.clone(), view.clone(), SessionProfileView::Agentic)
+            .expect("capabilities");
     assert!(capabilities.streaming);
     assert!(capabilities.cancel);
     assert!(capabilities.permission_policy);
-    let probed = AgentsHub::probe(instance.clone(), view.clone())
+    let probed = AgentsHub::probe_for(instance.clone(), view.clone(), SessionProfileView::Agentic)
         .await
         .expect("probe fixture");
     assert_eq!(probed.runtime.handle, view.handle);
     assert_eq!(probed.runtime.entry, "nshm-acp-roundtrip");
     assert_eq!(probed.driver, "acp");
+    assert_eq!(probed.profile, SessionProfileView::Agentic);
     assert!(probed.negotiated.streaming);
     let session = AgentsHub::open_session(
         instance.clone(),
@@ -1126,19 +1209,38 @@ async fn register_acp_agent_keeps_unknown_runtime_refusals_stable() {
         handle: "rt_00000000000000000000000000000000".to_owned(),
         entry: "custom-acp-nshm".to_owned(),
     };
-    let error = AgentsHub::probe(instance.clone(), unknown.clone())
-        .await
-        .expect_err("unknown runtime probe");
+    let error = AgentsHub::probe_for(
+        instance.clone(),
+        unknown.clone(),
+        SessionProfileView::Agentic,
+    )
+    .await
+    .expect_err("unknown runtime probe");
     assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
     assert_eq!(error.message(), "unknown runtime handle");
-    let error = AgentsHub::capabilities(instance.clone(), unknown.clone())
-        .expect_err("unknown runtime capabilities");
+    let error = AgentsHub::capabilities_for(
+        instance.clone(),
+        unknown.clone(),
+        SessionProfileView::Agentic,
+    )
+    .expect_err("unknown runtime capabilities");
     assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
     let error = AgentsHub::supported_profiles(instance.clone(), unknown.clone())
         .expect_err("unknown runtime profiles");
     assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
-    let error = AgentsHub::pure_reasoning_support(instance.clone(), unknown.clone())
-        .expect_err("unknown runtime pure reasoning support");
+    let error = AgentsHub::pure_reasoning_support_for(
+        instance.clone(),
+        unknown.clone(),
+        SessionProfileView::Agentic,
+    )
+    .expect_err("unknown runtime pure reasoning support");
+    assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
+    let error = AgentsHub::one_shot_support_for(
+        instance.clone(),
+        unknown.clone(),
+        SessionProfileView::Agentic,
+    )
+    .expect_err("unknown runtime one shot support");
     assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
     let error = AgentsHub::list_models(instance.clone(), unknown)
         .await
@@ -1796,6 +1898,7 @@ fn probe_view_serializes_support_levels_without_host_details() {
             entry: "fixture-scripted".to_owned(),
         },
         driver: "acp".to_owned(),
+        profile: SessionProfileView::PureReasoning,
         negotiated: negotiated.into(),
         support: CapabilitySupportView::from(support),
         supported_profiles: vec![
@@ -1806,11 +1909,16 @@ fn probe_view_serializes_support_levels_without_host_details() {
             agents_hub::CapabilitySupport::Supported,
         )
         .into(),
+        one_shot_support: agents_hub::OneShotSupport::all(
+            agents_hub::CapabilitySupport::ProtocolUnsupported,
+        )
+        .into(),
         handshake_ms: 12.5,
     };
     let json = to_json(&view);
     assert_eq!(json["runtime"]["entry"], "fixture-scripted");
     assert_eq!(json["driver"], "acp");
+    assert_eq!(json["profile"], "pure_reasoning");
     assert_eq!(json["negotiated"]["permissionPolicy"], true);
     assert_eq!(
         json["negotiated"],
@@ -1841,6 +1949,13 @@ fn probe_view_serializes_support_levels_without_host_details() {
         serde_json::json!({
             "zeroToolSeal": "supported",
             "destinationAttestation": "supported",
+        })
+    );
+    assert_eq!(
+        json["oneShotSupport"],
+        serde_json::json!({
+            "outputSchema": "protocol_unsupported",
+            "deadline": "protocol_unsupported",
         })
     );
     assert_eq!(json["handshakeMs"], 12.5);

@@ -11,7 +11,7 @@ use agents_hub::supervise::{
     SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, CapabilitySupport, Driver, DriverId, FrameSink, ProbeReport,
+    Capabilities, CapabilitySupport, Driver, DriverId, FrameSink, ProbeReport, ProfileBinding,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
     VerifiedRuntime,
@@ -58,15 +58,18 @@ impl Driver for LatencyDriver {
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         registry.revalidate(runtime)?;
         Ok(ProbeReport {
             runtime: runtime.clone(),
             driver: self.id(),
+            profile,
             negotiated: self.declared(),
             support: self.support(),
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
+            one_shot_support: self.one_shot_support(),
             handshake: Duration::ZERO,
         })
     }
@@ -325,9 +328,13 @@ pub(crate) fn optional_fixture(executable: &Path) -> Option<VerifiedRuntime> {
     ));
     VerifiedRuntime::verify(
         "fixture-latency-process".to_owned(),
-        LatencyDriver.transport(),
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: LatencyDriver.transport(),
+        }],
+        None,
         &sibling,
-        Vec::new(),
     )
     .ok()
 }
@@ -358,9 +365,13 @@ mod tests {
         assert!(optional_fixture(&executable).is_none());
         let error = VerifiedRuntime::verify(
             "fixture-latency-process".to_owned(),
-            LatencyDriver.transport(),
+            vec![ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: LatencyDriver.transport(),
+            }],
+            None,
             &helper,
-            Vec::new(),
         )
         .expect_err("rejected helper");
         assert_eq!(error.code, Refusal::UntrustedFile);
