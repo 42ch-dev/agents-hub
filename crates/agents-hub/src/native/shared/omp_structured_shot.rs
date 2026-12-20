@@ -2,7 +2,7 @@
 //!
 //! Each turn owns a private schema/HOME guard and one supervised NDJSON process.
 //! Raw host records never become turn frames; only the final valid `yield`
-//! payload is emitted after a successful exit.
+//! payload is emitted after a successful exit and clean reclaim.
 
 use std::ffi::OsString;
 use std::fs;
@@ -400,10 +400,7 @@ fn reclaim_reason_for(error: &Refused) -> ReclaimReason {
     }
 }
 
-fn with_reclaim_verdict(
-    result: Result<TurnOutcome, Refused>,
-    proof: &ReclaimProof,
-) -> Result<TurnOutcome, Refused> {
+fn with_reclaim_verdict<T>(result: Result<T, Refused>, proof: &ReclaimProof) -> Result<T, Refused> {
     match ensure_reclaimed(proof) {
         Ok(()) => result,
         Err(reclaim) => Err(Refused {
@@ -420,18 +417,10 @@ fn outcome_for_exit(
     code: Option<i32>,
     yielded: Option<Value>,
     agent_end: bool,
-    sink: &dyn FrameSink,
-) -> Result<TurnOutcome, Refused> {
+) -> Result<String, Refused> {
     match (code, yielded, agent_end) {
-        (Some(0), Some(yielded), true) => {
-            let delta = serde_json::to_string(&yielded)
-                .map_err(|_| protocol_error("omp headless yield cannot be encoded"))?;
-            sink.push(TurnFrame::Text { delta })?;
-            Ok(TurnOutcome {
-                stop: StopReason::EndTurn,
-                usage: None,
-            })
-        }
+        (Some(0), Some(yielded), true) => serde_json::to_string(&yielded)
+            .map_err(|_| protocol_error("omp headless yield cannot be encoded")),
         (Some(0) | Some(4), _, _) => Err(protocol_error(
             "omp headless exited without a structured yield",
         )),
@@ -650,6 +639,10 @@ impl Driver for OmpStructuredShotDriver {
             reclaim: ReclaimShared::new(),
             #[cfg(test)]
             spawn_barrier: None,
+            #[cfg(test)]
+            execute_barrier: None,
+            #[cfg(test)]
+            reclaim_proof_override: None,
         }))
     }
 }
@@ -685,6 +678,14 @@ struct SpawnBarrier {
     pgid: Mutex<Option<u32>>,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct ExecuteBarrier {
+    finished: Notify,
+    release: Notify,
+    cancel_started: Notify,
+}
+
 /// A live session that spawns one isolated process per StructuredShot turn.
 pub struct OmpStructuredShotSession {
     handle: SessionHandle,
@@ -701,6 +702,10 @@ pub struct OmpStructuredShotSession {
     reclaim: Arc<ReclaimShared>,
     #[cfg(test)]
     spawn_barrier: Option<Arc<SpawnBarrier>>,
+    #[cfg(test)]
+    execute_barrier: Option<Arc<ExecuteBarrier>>,
+    #[cfg(test)]
+    reclaim_proof_override: Option<ReclaimProof>,
 }
 
 impl OmpStructuredShotSession {
@@ -767,8 +772,7 @@ impl OmpStructuredShotSession {
         stdio: TreeStdio,
         prompt: &str,
         deadline: Option<Instant>,
-        sink: &dyn FrameSink,
-    ) -> Result<TurnOutcome, Refused> {
+    ) -> Result<String, Refused> {
         let TreeStdio { mut stdin, stdout } = stdio;
         write_prompt(
             &mut stdin,
@@ -787,7 +791,7 @@ impl OmpStructuredShotSession {
         )
         .await?;
         let code = self.wait_for_exit(deadline).await?;
-        outcome_for_exit(code, yielded, agent_end, sink)
+        outcome_for_exit(code, yielded, agent_end)
     }
 
     async fn run_turn(
@@ -825,7 +829,12 @@ impl OmpStructuredShotSession {
             }
             stdio
         };
-        let result = self.execute(stdio, &task.prompt, deadline, sink).await;
+        let result = self.execute(stdio, &task.prompt, deadline).await;
+        #[cfg(test)]
+        if let Some(barrier) = &self.execute_barrier {
+            barrier.finished.notify_one();
+            barrier.release.notified().await;
+        }
         let result = if self.cancel_requested.load(Ordering::Acquire) {
             Err(Refusal::Cancelled.into())
         } else {
@@ -841,7 +850,31 @@ impl OmpStructuredShotSession {
             AbortObservation::NotRequested
         };
         let proof = self.reclaim(reason, abort).await;
-        with_reclaim_verdict(result, &proof)
+        #[cfg(test)]
+        let proof = self.reclaim_proof_override.clone().unwrap_or(proof);
+        let result = with_reclaim_verdict(result, &proof);
+        let cancelled = self.cancel_requested.load(Ordering::Acquire);
+        let delta = match result {
+            Ok(delta) if !cancelled => delta,
+            Ok(_) => {
+                return Ok(TurnOutcome {
+                    stop: StopReason::Cancelled,
+                    usage: None,
+                });
+            }
+            Err(error) if cancelled && error.code == Refusal::Cancelled => {
+                return Ok(TurnOutcome {
+                    stop: StopReason::Cancelled,
+                    usage: None,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        sink.push(TurnFrame::Text { delta })?;
+        Ok(TurnOutcome {
+            stop: StopReason::EndTurn,
+            usage: None,
+        })
     }
 }
 
@@ -916,6 +949,10 @@ impl Session for OmpStructuredShotSession {
         if let Some(barrier) = &self.spawn_barrier {
             barrier.cancel_started.notify_one();
         }
+        #[cfg(test)]
+        if let Some(barrier) = &self.execute_barrier {
+            barrier.cancel_started.notify_one();
+        }
         self.cancel_notify.notify_one();
         let proof = self
             .reclaim(ReclaimReason::Cancelled, AbortObservation::Requested)
@@ -967,6 +1004,10 @@ cat >/dev/null
 while [ ! -f release ]; do sleep 0.01; done
 printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
 "#;
+    const YIELD_SCRIPT: &str = r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
+"#;
     const HANG_SCRIPT: &str = r#"#!/bin/sh
 sleep 60 &
 child=$!
@@ -993,6 +1034,25 @@ exec sleep 60
         fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
             self.0.lock().expect("recorder lock").push(frame);
             Ok(())
+        }
+    }
+
+    struct ReclaimCheckingRecorder {
+        frames: Recorder,
+        reclaim: Arc<ReclaimShared>,
+    }
+
+    impl FrameSink for ReclaimCheckingRecorder {
+        fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+            let proof = self
+                .reclaim
+                .proof()
+                .expect("final frame emitted before reclaim proof");
+            assert!(
+                ensure_reclaimed(&proof).is_ok(),
+                "final frame emitted before clean reclaim: {proof:?}"
+            );
+            self.frames.push(frame)
         }
     }
 
@@ -1171,6 +1231,8 @@ exec sleep 60
             process: AsyncMutex::new(None),
             reclaim: ReclaimShared::new(),
             spawn_barrier: barrier,
+            execute_barrier: None,
+            reclaim_proof_override: None,
         }
     }
 
@@ -1366,6 +1428,108 @@ exec sleep 60
             .expect("close settle budget")
             .expect("close session");
         assert_clean_proof(&proof);
+    }
+
+    #[tokio::test]
+    async fn success_frame_waits_for_clean_reclaim() {
+        let root = tempfile::tempdir().expect("fixture root");
+        write_executable(root.path(), YIELD_SCRIPT);
+        let session = Arc::new(test_session(root.path(), None));
+        let recorder = ReclaimCheckingRecorder {
+            frames: Recorder::default(),
+            reclaim: Arc::clone(&session.reclaim),
+        };
+
+        let outcome = session
+            .turn(request(None), &recorder)
+            .await
+            .expect("successful StructuredShot turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        let frames = recorder.frames.frames();
+        assert_eq!(frames.len(), 1, "success emitted {frames:?}");
+        let TurnFrame::Text { delta } = &frames[0] else {
+            panic!("success did not emit Text: {frames:?}");
+        };
+        let emitted: Value = serde_json::from_str(delta).expect("yielded JSON text frame");
+        assert_eq!(emitted, serde_json::json!({"answer": 42}));
+        let proof = session.close().await.expect("close successful session");
+        assert_clean_proof(&proof);
+    }
+
+    #[tokio::test]
+    async fn failed_reclaim_after_valid_yield_emits_no_frame() {
+        let root = tempfile::tempdir().expect("fixture root");
+        write_executable(root.path(), YIELD_SCRIPT);
+        let mut session = test_session(root.path(), None);
+        session.reclaim_proof_override = Some(ReclaimProof {
+            pgid: Some(123),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::Gone,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "deterministic reclaim failure".to_owned(),
+            },
+        });
+        let recorder = Recorder::default();
+
+        let error = session
+            .turn(request(None), &recorder)
+            .await
+            .expect_err("failed reclaim must refuse the yielded turn");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        assert!(
+            recorder.frames().is_empty(),
+            "failed reclaim emitted frames: {:?}",
+            recorder.frames()
+        );
+        let proof = session.close().await.expect("close failed-reclaim session");
+        assert_clean_proof(&proof);
+    }
+
+    #[tokio::test]
+    async fn cancel_after_yield_before_reclaim_emits_no_frame() {
+        let root = tempfile::tempdir().expect("fixture root");
+        write_executable(root.path(), YIELD_SCRIPT);
+        let barrier = Arc::new(ExecuteBarrier::default());
+        let mut session = test_session(root.path(), None);
+        session.execute_barrier = Some(Arc::clone(&barrier));
+        let session = Arc::new(session);
+        let recorder = Arc::new(Recorder::default());
+        let turn_session = Arc::clone(&session);
+        let turn_recorder = Arc::clone(&recorder);
+        let turn = tokio::spawn(async move {
+            turn_session
+                .turn(request(None), turn_recorder.as_ref())
+                .await
+        });
+        tokio::time::timeout(WAIT_BUDGET, barrier.finished.notified())
+            .await
+            .expect("post-execute barrier settle budget");
+
+        let cancel_session = Arc::clone(&session);
+        let cancel = tokio::spawn(async move { cancel_session.cancel().await });
+        tokio::time::timeout(WAIT_BUDGET, barrier.cancel_started.notified())
+            .await
+            .expect("cancel startup settle budget");
+        barrier.release.notify_one();
+        let (cancel_result, turn_result) =
+            tokio::time::timeout(WAIT_BUDGET, async { tokio::join!(cancel, turn) })
+                .await
+                .expect("post-yield cancel/turn settle budget");
+        cancel_result.expect("cancel join").expect("cancel session");
+        let outcome = turn_result
+            .expect("turn join")
+            .expect("cancelled turn outcome");
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+        assert!(
+            recorder.frames().is_empty(),
+            "post-yield cancel emitted frames: {:?}",
+            recorder.frames()
+        );
+        let proof = session.close().await.expect("close cancelled session");
+        assert_clean_proof(&proof);
+        assert!(group_members(proof.pgid.expect("cancelled pgid")).is_empty());
     }
 
     #[tokio::test(start_paused = true)]
