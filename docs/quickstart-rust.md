@@ -6,7 +6,7 @@ installed harnesses, inspect capability support levels, probe, open a session an
 ## Add the dependency
 
 Use the current workspace version (MSRV `1.97`, Rust edition `2024`). Enable the
-specific drivers you need, or `all-drivers` for all six:
+specific drivers you need, or `all-drivers` for all seven:
 
 ```toml
 [dependencies]
@@ -30,8 +30,9 @@ agents-hub = { git = "https://github.com/42ch-dev/agents-hub", tag = "v0.1.0-alp
 | `codex` | Native Codex app-server driver. |
 | `dsh` | Native DeepSeek Harness SDK driver. |
 | `omp-rpc` | `omp --mode rpc` PureReasoning driver. |
+| `omp-structured-shot` | Isolated `omp --mode json` StructuredShot driver over `headless`. |
 | `pi-rpc` | Pi JSONL RPC driver. |
-| `all-drivers` | Enables all six drivers above. |
+| `all-drivers` | Enables all seven drivers above. |
 
 Opening a session for a runtime whose driver feature is not enabled returns
 `UNSUPPORTED`.
@@ -99,15 +100,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let support = hub.capability_support_for(handle, profile)?;
                 println!("{name}: streaming={:?}", support.streaming);
                 let pure_reasoning = hub.pure_reasoning_support_for(handle, profile)?;
-                let one_shot = hub.one_shot_support_for(handle, profile)?;
+                let structured_shot = hub.structured_shot_support_for(handle, profile)?;
                 println!(
                     "{name}: profiles {profiles:?}, pure_reasoning \
-                     zero_tool_seal={} destination_attestation={}, one_shot \
-                     output_schema={} deadline={}",
+                     zero_tool_seal={} destination_attestation={}, structured_shot \
+                     output_schema={}",
                     pure_reasoning.zero_tool_seal.as_str(),
                     pure_reasoning.destination_attestation.as_str(),
-                    one_shot.output_schema.as_str(),
-                    one_shot.deadline.as_str()
+                    structured_shot.output_schema.as_str()
                 );
                 match hub.probe_for(handle, profile).await {
                     Ok(probe) => println!(
@@ -172,30 +172,32 @@ Notes:
   on verified bindings whose registered driver admits them, in `SessionProfile::ALL`
   order.
 - `PureReasoningSupport { zero_tool_seal, destination_attestation }` and
-  `OneShotSupport { output_schema, deadline }` hold the two profile-scoped support
-  levels (serde snake_case), each with `all(level)` and `is_supported()` (true only
-  when both levels are `Supported`). `Driver::pure_reasoning_support()` and
-  `Driver::one_shot_support()` default to all `ProtocolUnsupported`; `omp-rpc`
-  overrides PureReasoning levels to `Supported`, and `codex` overrides OneShot
-  levels to `Supported`. `Session` also exposes `pure_reasoning_support()` for the
-  prelude gate.
+  `StructuredShotSupport { output_schema }` hold the profile-scoped support levels
+  (serde snake_case), each with `all(level)` and `is_supported()`.
+  `Driver::pure_reasoning_support()` and `Driver::structured_shot_support()` default
+  to all `ProtocolUnsupported`; `omp-rpc` overrides PureReasoning levels to
+  `Supported`, and `codex` plus `omp-structured-shot` override StructuredShot
+  output-schema support to `Supported`. `Session` also exposes
+  `pure_reasoning_support()` for the prelude gate.
 - `Driver::supported_profiles() -> Vec<SessionProfile>` returns the admitted
-  profiles in `SessionProfile::ALL` order (`Agentic`, `PureReasoning`, `OneShot`)
-  and defaults to deriving them from `declared()`, `pure_reasoning_support()` and
-  `one_shot_support()`. `AgentsHub::capabilities_for`,
-  `capability_support_for`, `pure_reasoning_support_for`, `one_shot_support_for`
-  and `probe_for` take the profile and return `UNKNOWN_RUNTIME` or `UNSUPPORTED`
-  from the binding and driver lookup. Built-in overrides: `acp`, `claude`, `dsh`
-  and `pi-rpc` return `[Agentic]`, `codex` returns `[Agentic, OneShot]`, and
-  `omp-rpc` returns `[PureReasoning]`.
+  profiles in `SessionProfile::ALL` order (`Agentic`, `PureReasoning`,
+  `StructuredShot`) and defaults to deriving them from `declared()`,
+  `pure_reasoning_support()` and `structured_shot_support()`.
+  `AgentsHub::capabilities_for`, `capability_support_for`,
+  `pure_reasoning_support_for`, `structured_shot_support_for` and `probe_for` take
+  the profile and return `UNKNOWN_RUNTIME` or `UNSUPPORTED` from the binding and
+  driver lookup. Built-in overrides: `acp`, `claude`, `dsh` and `pi-rpc` return
+  `[Agentic]`, `codex` returns `[Agentic, StructuredShot]`, `omp-rpc` returns
+  `[PureReasoning]`, and `omp-structured-shot` returns `[StructuredShot]`.
 - `Driver::support()` defaults to projecting `declared()`, so a third-party
   `Driver` implementation using existing trait methods keeps compiling without
-  overriding it. Trait defaults now include `one_shot_support()` (all
+  overriding it. Trait defaults now include `structured_shot_support()` (all
   `ProtocolUnsupported`) and `supports_catalog(source)` (false), while `probe`
-  takes the requested profile and the OneShot gate is `one_shot_support()`. The v2
-  `ProbeReport` literal requires `runtime`, `driver`, `profile`, `negotiated`,
-  `support`, `supported_profiles`, `pure_reasoning_support`, `one_shot_support`
-  and `handshake`; copy profile-scoped metadata from the driver and set
+  takes the requested profile and the StructuredShot gate is
+  `structured_shot_support()`. The v2 `ProbeReport` literal requires `runtime`,
+  `driver`, `profile`, `negotiated`, `support`, `supported_profiles`,
+  `pure_reasoning_support`, `structured_shot_support` and `handshake`; copy
+  profile-scoped metadata from the driver and set
   `profile` to the profile the probe was called for.
 - `ProbeReport.support` and each `ProfileBindingAdaptation.support` row carry the
   same five core levels; `Adaptation` has `profile_bindings` rows plus host-level
@@ -230,17 +232,23 @@ Notes:
 For `pure_reasoning`, use `SessionProfile::PureReasoning` with a runtime whose
 verified binding owns `pure_reasoning` and whose driver is `omp-rpc`, and a
 `TurnRequest::PureReasoning(PureReasoning::new(destination, prompt, schema)?)`.
-For `one_shot`, use `SessionProfile::OneShot` with a `codex` runtime binding owning
-`one_shot` and `TurnRequest::OneShot`. Admission resolves the verified binding
-owning the requested profile, the driver for that binding transport by
-`same_transport`, and then checks that the driver's `supported_profiles()` contains
-the profile before any spawn. `PureReasoning::required_capabilities()` returns only
-the core `streaming` requirement; profile selection queries `supported_profiles()`
-(whose PureReasoning derivation also requires
-`pure_reasoning_support().is_supported()` and whose OneShot derivation requires
-`one_shot_support().is_supported()`). `AgentsHub::list_models(&handle)` resolves
-only the verified host catalog binding, independently of the active profile. The
-seal steps and refusal semantics of `Attestation::check_prelude` stay intact. See
+For `structured_shot`, use `SessionProfile::StructuredShot` with a `codex` or
+`omp-structured-shot` runtime binding owning `structured_shot` and
+`TurnRequest::StructuredShot(StructuredShotTask { prompt, output_schema, deadline })`.
+The task deadline is optional: `None` uses the session timeout when present and
+otherwise runs without a deadline. Admission resolves the verified binding owning
+the requested profile, the driver for that binding transport by `same_transport`,
+and then checks that the driver's `supported_profiles()` contains the profile before
+any spawn. `PureReasoning::required_capabilities()` returns only the core
+`streaming` requirement; profile selection queries `supported_profiles()` (whose
+PureReasoning derivation also requires `pure_reasoning_support().is_supported()`
+and whose StructuredShot derivation requires
+`structured_shot_support().is_supported()`). `AgentsHub::list_models(&handle)`
+resolves only the verified host catalog binding, independently of the active
+profile. The seal steps and refusal semantics of `Attestation::check_prelude` stay
+intact. `omp-structured-shot` is `Supported` for schema-constrained output from
+deterministic fixture evidence; live authenticated `omp` yield and
+authentication-environment behavior remain unverified. See
 [concepts and security](concepts-and-security.md) for the admission rules and seal
 checks.
 

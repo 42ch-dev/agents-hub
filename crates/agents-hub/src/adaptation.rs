@@ -212,7 +212,7 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
                 driver: driver_id,
                 support,
                 pure_reasoning_support,
-                structured_shot_support: structured_shot_support,
+                structured_shot_support,
             });
         }
     }

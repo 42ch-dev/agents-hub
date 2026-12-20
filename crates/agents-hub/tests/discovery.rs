@@ -512,7 +512,10 @@ fn builtin_manifest_has_no_null_transports() {
             assert!(
                 matches!(
                     binding.transport,
-                    Transport::Acp { .. } | Transport::NativeSdk { .. } | Transport::Rpc { .. }
+                    Transport::Acp { .. }
+                        | Transport::NativeSdk { .. }
+                        | Transport::Rpc { .. }
+                        | Transport::Headless { .. }
                 ),
                 "{}",
                 entry.id

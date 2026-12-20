@@ -450,12 +450,13 @@ async fn structured_shot_without_a_deadline_completes_without_a_session_timeout(
     );
     assert_eq!(state.started.load(Ordering::SeqCst), 1);
     assert_eq!(state.cancelled.load(Ordering::SeqCst), 0);
-    let requests = state.requests.lock().expect("turn request lock");
-    match requests.as_slice() {
-        [TurnRequest::StructuredShot(task)] => assert_eq!(task.deadline, None),
-        other => panic!("unexpected structured shot requests: {other:?}"),
+    {
+        let requests = state.requests.lock().expect("turn request lock");
+        match requests.as_slice() {
+            [TurnRequest::StructuredShot(task)] => assert_eq!(task.deadline, None),
+            other => panic!("unexpected structured shot requests: {other:?}"),
+        }
     }
-    drop(requests);
     session
         .close()
         .await

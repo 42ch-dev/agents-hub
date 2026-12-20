@@ -14,16 +14,16 @@ roles, platform support, the desktop workbench, and the workspace crate layout.
 | MSRV (rust-version) | `1.97` |
 | Rust edition | `2024` |
 | agents-hub default features | `none` |
-| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `all-drivers` |
-| agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `fixture` |
+| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
+| agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `fixture` |
 | nsh-core | `0.10.1` |
 
 ## Rust and Native Shell hosts
 
 | Host | Crate | Surface |
 |---|---|---|
-| Rust | `agents-hub` | Kernel contracts, manifest and discovery runtime, executable trust and opaque runtime handles, supervision and reclaim proofs, host traits, and feature-gated drivers (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `all-drivers`). |
-| Native Shell | `agents-hub-nshm` | Opaque Native Shell 0.10 module exposing only `AgentsHub` and `Session`. It forwards driver features explicitly (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`) and adds the test-only `fixture` feature; there is no `all-drivers` feature. |
+| Rust | `agents-hub` | Kernel contracts, manifest and discovery runtime, executable trust and opaque runtime handles, supervision and reclaim proofs, host traits, and feature-gated drivers (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers`). |
+| Native Shell | `agents-hub-nshm` | Opaque Native Shell 0.10 module exposing only `AgentsHub` and `Session`. It forwards driver features explicitly (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`) and adds the test-only `fixture` feature; there is no `all-drivers` feature. |
 
 Choose the Rust crate `agents-hub` for Rust services, CLIs and applications that embed
 the kernel in-process. Choose `agents-hub-nshm` for Native Shell 0.10 apps that need the
@@ -48,7 +48,7 @@ probing are not fixed in this documentation pass.
 [`apps/workbench`](../apps/workbench/README.md) is the Native Shell 0.10 desktop
 acceptance app `dev.42ch.agents-hub.workbench` (manifest name `agents-hub-workbench`).
 It discovers runtimes, inspects capabilities, probes runtimes, and runs Agentic,
-PureReasoning and OneShot sessions with streaming frames, refusal cards and reclaim
+PureReasoning and StructuredShot sessions with streaming frames, refusal cards and reclaim
 proofs.
 
 Key paths:

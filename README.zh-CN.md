@@ -13,7 +13,7 @@
 
 - 基于清单的登录 shell 发现，带可执行文件信任校验与不透明运行时句柄。
 - 在打开任何会话前给出诚实的驱动能力声明与握手探测。
-- 三种会话 profile：`agentic`、`pure_reasoning` 与 `one_shot`。
+- 三种会话 profile：`agentic`、`pure_reasoning` 与 `structured_shot`。
 - 顺序流式帧（`text`、`thought`、`tool_call`、`tool_call_update`、`status`）、协作
   式取消，以及带 `ReclaimProof` 的受监督进程树回收。
 - 封闭的 `PermissionMode`（默认 `DenyAll`，`AllowAll` 受驱动 `permission_policy`
@@ -45,23 +45,25 @@ Native Shell 0.10 应用使用 `agents-hub-nshm`。两者封装同一内核。
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|
 | `default = []` | 是（不含内置驱动） | 是（不含内置驱动） |
-| `acp`、`claude`、`codex`、`dsh`、`omp-rpc`、`pi-rpc` | 有 | 转发给 `agents-hub` |
-| `all-drivers` | 有（全部六个驱动） | 无 |
+| `acp`、`claude`、`codex`、`dsh`、`omp-rpc`、`omp-structured-shot`、`pi-rpc` | 有 | 转发给 `agents-hub` |
+| `all-drivers` | 有（全部七个驱动） | 无 |
 | `fixture` | 无 | 有（仅测试用的脚本化 fixture） |
 | Native Shell 0.10（`nsh-core`） | 无 | 有 |
 
 ## 支持的 harness
 
-内置清单声明了 **26 个 harness**：21 个 `acp`、3 个 `native_sdk`（`claude`、`codex`、
-`dsh`）和 2 个 `rpc`（`omp-rpc`、`pi-rpc`）。完整清单表、驱动能力矩阵、验证层级
-与自定义 ACP 注册见
+内置清单声明了 **26 个 harness**、**28 个执行 profile binding**：22 个 `acp`、3 个
+`native_sdk`（`claude`、`codex`、`dsh`）、2 个 `rpc`（`omp-rpc`、`pi-rpc`）和 1 个
+`headless`（`omp-structured-shot`）。完整清单表、驱动能力矩阵、验证层级与自定义 ACP
+注册见
 [docs/supported-harnesses.md](docs/supported-harnesses.md)。
 
 验证严格分层：26 个条目都是**清单声明（manifest-declared）**；确定性 fixture 测试
 属于 **fixture-verified**；**real-binary verification** 仅在已安装二进制的宿主机上
 通过一致性矩阵运行。缺失或 `unsupported` 结果从不计为通过，CI 不运行真实 harness
 二进制，`claude` 的真实一致性当前报告 `unsupported`，`pig` 仅用于探测（不是内置
-harness）。
+harness）。`omp-structured-shot` 的受限 JSON 输出能力基于确定性 fixture 证据标记为
+**Supported**；真实认证状态下 `omp` 的 `yield` 与认证环境行为仍未验证。
 
 ## 操作系统、shell 与 CI
 
@@ -88,7 +90,7 @@ harness）。
 
 [`apps/workbench`](apps/workbench/README.md) 是 Native Shell 0.10 桌面应用
 `dev.42ch.agents-hub.workbench`，用于交互式发现、能力查看、探测以及
-Agentic/PureReasoning/OneShot 会话。在 `apps/workbench` 下运行 `nsh check`、
+Agentic/PureReasoning/StructuredShot 会话。在 `apps/workbench` 下运行 `nsh check`、
 `nsh test --release` 和 `nsh dev`。其零成本 Loopback/Mock 模式使用仅绑定
 `127.0.0.1` 的 `apps/workbench/scripts/loopback-server.ts` 助手。
 

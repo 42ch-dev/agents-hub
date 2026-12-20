@@ -212,7 +212,7 @@ const CAPABILITY_FIELDS = [
   'resume',
 ];
 const PURE_REASONING_FIELDS = ['zero_tool_seal', 'destination_attestation'];
-const ONE_SHOT_FIELDS = ['output_schema', 'deadline'];
+const STRUCTURED_SHOT_FIELDS = ['output_schema'];
 const CATALOG_SOURCE_LITERALS = {
   CodexModelList: 'codex_model_list',
   OmpRpcAvailableModels: 'omp_rpc_available_models',
@@ -222,14 +222,14 @@ const CATALOG_SOURCE_LITERALS = {
   Fixture: 'fixture',
 };
 
-const MATRIX_FEATURES = ['acp', 'claude', 'codex', 'dsh', 'omp-rpc', 'pi-rpc'];
+const MATRIX_FEATURES = ['acp', 'claude', 'codex', 'dsh', 'omp-rpc', 'omp-structured-shot', 'pi-rpc'];
 const MATRIX_HEADERS = [
   'Feature',
   'Transport',
   ...CAPABILITY_FIELDS,
   'agentic',
   'pure_reasoning',
-  'one_shot',
+  'structured_shot',
   'listModels',
   'model_selection',
 ];
@@ -267,6 +267,13 @@ const DRIVER_SPECS = [
     feature: 'omp-rpc',
     driver: 'OmpRpcDriver',
     file: 'crates/agents-hub/src/native/shared/omp_rpc.rs',
+    declared: 'declared_capabilities',
+    manifestEntry: 'omp',
+  },
+  {
+    feature: 'omp-structured-shot',
+    driver: 'OmpStructuredShotDriver',
+    file: 'crates/agents-hub/src/native/shared/omp_structured_shot.rs',
     declared: 'declared_capabilities',
     manifestEntry: 'omp',
   },
@@ -466,10 +473,10 @@ function parseSupportedProfiles(impl, label) {
   const vec = /^vec!\s*\[([^\]]*)\]$/.exec(body);
   if (!vec) return { error: `${label}: unrecognized supported_profiles override` };
   const items = vec[1].trim() === '' ? [] : vec[1].split(',').map((item) => item.trim());
-  const order = ['Agentic', 'PureReasoning', 'OneShot'];
+  const order = ['Agentic', 'PureReasoning', 'StructuredShot'];
   const profiles = [];
   for (const item of items) {
-    const match = /^SessionProfile::(Agentic|PureReasoning|OneShot)$/.exec(item);
+    const match = /^SessionProfile::(Agentic|PureReasoning|StructuredShot)$/.exec(item);
     if (!match) {
       return { error: `${label}: unrecognized supported_profiles entry ${JSON.stringify(item)}` };
     }
@@ -513,6 +520,14 @@ function parsePureReasoningLiteral(body, label) {
 function parsePureReasoningSupport(impl, source, label) {
   const code = stripRustComments(impl.block);
   const declarations = code.match(/\bfn\s+pure_reasoning_support\s*\(/g) || [];
+  if (declarations.length === 0) {
+    return {
+      levels: {
+        zero_tool_seal: 'protocol_unsupported',
+        destination_attestation: 'protocol_unsupported',
+      },
+    };
+  }
   if (declarations.length !== 1) {
     return {
       error: `${label}: expected one pure_reasoning_support override, found ${declarations.length}`,
@@ -544,66 +559,60 @@ function isPureReasoningSupported(levels) {
   return levels.zero_tool_seal === 'supported' && levels.destination_attestation === 'supported';
 }
 
-function parseOneShotLiteral(body, label) {
+function parseStructuredShotLiteral(body, label) {
   const normalized = stripRustComments(body).replace(/\s+/g, ' ').trim();
   const all =
-    /^OneShotSupport::all\(\s*CapabilitySupport::(Supported|NotImplemented|ProtocolUnsupported|Unobserved)\s*\)$/.exec(
+    /^StructuredShotSupport::all\(\s*CapabilitySupport::(Supported|NotImplemented|ProtocolUnsupported|Unobserved)\s*\)$/.exec(
       normalized,
     );
   if (all) {
-    const level = SUPPORT_LEVEL_LITERALS[all[1]];
-    return { levels: { output_schema: level, deadline: level } };
+    return { levels: { output_schema: SUPPORT_LEVEL_LITERALS[all[1]] } };
   }
   const literal =
-    /^OneShotSupport\s*\{\s*output_schema\s*:\s*CapabilitySupport::(Supported|NotImplemented|ProtocolUnsupported|Unobserved)\s*,\s*deadline\s*:\s*CapabilitySupport::(Supported|NotImplemented|ProtocolUnsupported|Unobserved)\s*,?\s*\}$/.exec(
+    /^StructuredShotSupport\s*\{\s*output_schema\s*:\s*CapabilitySupport::(Supported|NotImplemented|ProtocolUnsupported|Unobserved)\s*,?\s*\}$/.exec(
       normalized,
     );
   if (literal) {
-    return {
-      levels: {
-        output_schema: SUPPORT_LEVEL_LITERALS[literal[1]],
-        deadline: SUPPORT_LEVEL_LITERALS[literal[2]],
-      },
-    };
+    return { levels: { output_schema: SUPPORT_LEVEL_LITERALS[literal[1]] } };
   }
-  return { error: `${label}: unrecognized one_shot_support levels` };
+  return { error: `${label}: unrecognized structured_shot_support levels` };
 }
 
-function parseOneShotSupport(impl, source, label) {
+function parseStructuredShotSupport(impl, source, label) {
   const code = stripRustComments(impl.block);
-  const declarations = code.match(/\bfn\s+one_shot_support\s*\(/g) || [];
+  const declarations = code.match(/\bfn\s+structured_shot_support\s*\(/g) || [];
   if (declarations.length === 0) {
-    return { levels: { output_schema: 'protocol_unsupported', deadline: 'protocol_unsupported' } };
+    return { levels: { output_schema: 'protocol_unsupported' } };
   }
   if (declarations.length !== 1) {
     return {
-      error: `${label}: expected at most one one_shot_support override, found ${declarations.length}`,
+      error: `${label}: expected at most one structured_shot_support override, found ${declarations.length}`,
     };
   }
   const block = extractBlock(
     code,
-    /fn\s+one_shot_support\s*\(\s*&self\s*\)\s*->\s*OneShotSupport\s*\{/,
-    `${label}: one_shot_support`,
+    /fn\s+structured_shot_support\s*\(\s*&self\s*\)\s*->\s*StructuredShotSupport\s*\{/,
+    `${label}: structured_shot_support`,
   );
   if (block.error) return { error: block.error };
   const body = stripRustComments(block.block.slice(1, -1)).replace(/\s+/g, ' ').trim();
-  if (/^one_shot_support\s*\(\s*\)$/.test(body)) {
+  if (/^structured_shot_support\s*\(\s*\)$/.test(body)) {
     const helper = extractBlock(
       stripRustComments(source),
-      /fn\s+one_shot_support\s*\(\s*\)\s*->\s*OneShotSupport\s*\{/,
-      `${label}: one_shot_support helper`,
+      /fn\s+structured_shot_support\s*\(\s*\)\s*->\s*StructuredShotSupport\s*\{/,
+      `${label}: structured_shot_support helper`,
     );
     if (helper.error) return { error: helper.error };
-    return parseOneShotLiteral(
+    return parseStructuredShotLiteral(
       helper.block.slice(1, -1),
-      `${label}: one_shot_support helper`,
+      `${label}: structured_shot_support helper`,
     );
   }
-  return parseOneShotLiteral(body, `${label}: one_shot_support`);
+  return parseStructuredShotLiteral(body, `${label}: structured_shot_support`);
 }
 
-function isOneShotSupported(levels) {
-  return levels.output_schema === 'supported' && levels.deadline === 'supported';
+function isStructuredShotSupported(levels) {
+  return levels.output_schema === 'supported';
 }
 
 function parseSupportsCatalog(impl, label) {
@@ -684,7 +693,7 @@ function parseSupports(block, name, label) {
 
 const CONTRACTS_SOURCE = 'crates/agents-hub/src/contracts.rs';
 const HUB_SOURCE = 'crates/agents-hub/src/hub.rs';
-const PROFILE_CONTRACTS = ['AgenticSession', 'PureReasoning', 'OneShotTask'];
+const PROFILE_CONTRACTS = ['AgenticSession', 'PureReasoning', 'StructuredShotTask'];
 
 function parseContractRequiredCapabilities(source, contract) {
   const impl = extractBlock(source, new RegExp(`impl\\s+${contract}\\s*\\{`), `impl ${contract}`);
@@ -743,7 +752,7 @@ function findTopLevelRule(code, pattern, label, name) {
 function parseAdmissionRules(source) {
   const code = stripRustComments(source);
   const banned =
-    /\bDriverId::|\brequired_capabilities\b|\bsupports_one_shot\b|\bmatch\s+options\.profile\b/;
+    /\bDriverId::|\brequired_capabilities\b|\bsupports_[a-z_]+\b|\bmatch\s+options\.profile\b/;
   const profileDriver = extractBlock(
     code,
     /fn\s+profile_driver\b[^{]*\{/,
@@ -864,6 +873,7 @@ const EXPECTED_TRANSPORT_KIND = {
   codex: 'native_sdk',
   dsh: 'native_sdk',
   'omp-rpc': 'rpc',
+  'omp-structured-shot': 'headless',
   'pi-rpc': 'rpc',
 };
 
@@ -898,6 +908,9 @@ function driverFeatureForTransport(transport) {
   if (info.kind === 'rpc') {
     if (info.detail === 'omp-rpc') return 'omp-rpc';
     if (info.detail === 'pi-rpc') return 'pi-rpc';
+  }
+  if (info.kind === 'headless' && info.detail === 'omp-headless') {
+    return 'omp-structured-shot';
   }
   return null;
 }
@@ -972,20 +985,20 @@ function checkCapabilityMatrix(root) {
       `PureReasoning row count ${pureParsed.rows.length} differs from expected ${DRIVER_SPECS.length}`,
     );
   }
-  const oneShotParsed = parseTable(doc, '### OneShot profile support');
-  if (oneShotParsed.error) return [oneShotParsed.error];
-  const oneShotHeaders = ['Feature', ...ONE_SHOT_FIELDS];
+  const structuredShotParsed = parseTable(doc, '### StructuredShot profile support');
+  if (structuredShotParsed.error) return [structuredShotParsed.error];
+  const structuredShotHeaders = ['Feature', ...STRUCTURED_SHOT_FIELDS];
   if (
-    oneShotParsed.headers.length !== oneShotHeaders.length ||
-    oneShotParsed.headers.some((header, index) => header !== oneShotHeaders[index])
+    structuredShotParsed.headers.length !== structuredShotHeaders.length ||
+    structuredShotParsed.headers.some((header, index) => header !== structuredShotHeaders[index])
   ) {
     return [
-      `OneShot header mismatch: expected ${JSON.stringify(oneShotHeaders)}, got ${JSON.stringify(oneShotParsed.headers)}`,
+      `StructuredShot header mismatch: expected ${JSON.stringify(structuredShotHeaders)}, got ${JSON.stringify(structuredShotParsed.headers)}`,
     ];
   }
-  if (oneShotParsed.rows.length !== DRIVER_SPECS.length) {
+  if (structuredShotParsed.rows.length !== DRIVER_SPECS.length) {
     errors.push(
-      `OneShot row count ${oneShotParsed.rows.length} differs from expected ${DRIVER_SPECS.length}`,
+      `StructuredShot row count ${structuredShotParsed.rows.length} differs from expected ${DRIVER_SPECS.length}`,
     );
   }
   const catalogSupportByFeature = new Map();
@@ -1059,16 +1072,16 @@ function checkCapabilityMatrix(root) {
     }
     const profiles = parsedProfiles.profiles;
     const pureLevels = parsedPure.levels;
-    const parsedOneShot = parseOneShotSupport(
+    const parsedStructuredShot = parseStructuredShotSupport(
       impl,
       source,
       `${spec.feature}: ${spec.file}`,
     );
-    if (parsedOneShot.error) {
-      errors.push(parsedOneShot.error);
+    if (parsedStructuredShot.error) {
+      errors.push(parsedStructuredShot.error);
       continue;
     }
-    const oneShotLevels = parsedOneShot.levels;
+    const structuredShotLevels = parsedStructuredShot.levels;
     const catalogSupport = parseSupportsCatalog(impl, `${spec.feature}: ${spec.file}`);
     if (catalogSupport.error) {
       errors.push(catalogSupport.error);
@@ -1111,11 +1124,11 @@ function checkCapabilityMatrix(root) {
         );
       }
       if (
-        profile === 'OneShot' &&
-        (!covers(caps, requiredCapabilities.OneShotTask) || !isOneShotSupported(oneShotLevels))
+        profile === 'StructuredShot' &&
+        (!covers(caps, requiredCapabilities.StructuredShotTask) || !isStructuredShotSupported(structuredShotLevels))
       ) {
         profileErrors.push(
-          `${spec.feature} supported_profiles includes OneShot but declared()/one_shot_support() do not satisfy it`,
+          `${spec.feature} supported_profiles includes StructuredShot but declared()/structured_shot_support() do not satisfy it`,
         );
       }
     }
@@ -1128,7 +1141,7 @@ function checkCapabilityMatrix(root) {
       Transport: `\`${transportKind}\``,
       agentic: yesNo(profiles.includes('Agentic')),
       pure_reasoning: yesNo(profiles.includes('PureReasoning')),
-      one_shot: yesNo(profiles.includes('OneShot')),
+      structured_shot: yesNo(profiles.includes('StructuredShot')),
       listModels: yesNo(listModels),
       model_selection: yesNo(modelSelection),
     };
@@ -1159,25 +1172,25 @@ function checkCapabilityMatrix(root) {
       }
     }
 
-    const oneShotRow = oneShotParsed.rows[index];
-    if (!oneShotRow) {
-      errors.push(`${spec.feature}: missing OneShot profile support row`);
-    } else if (oneShotRow.length !== oneShotHeaders.length) {
+    const structuredShotRow = structuredShotParsed.rows[index];
+    if (!structuredShotRow) {
+      errors.push(`${spec.feature}: missing StructuredShot profile support row`);
+    } else if (structuredShotRow.length !== structuredShotHeaders.length) {
       errors.push(
-        `${spec.feature}: OneShot row has ${oneShotRow.length} cells, expected ${oneShotHeaders.length}`,
+        `${spec.feature}: StructuredShot row has ${structuredShotRow.length} cells, expected ${structuredShotHeaders.length}`,
       );
     } else {
-      if (oneShotRow[0] !== `\`${spec.feature}\``) {
+      if (structuredShotRow[0] !== `\`${spec.feature}\``) {
         errors.push(
-          `OneShot row ${index + 1} feature: expected ${JSON.stringify(`\`${spec.feature}\``)}, got ${JSON.stringify(oneShotRow[0])}`,
+          `StructuredShot row ${index + 1} feature: expected ${JSON.stringify(`\`${spec.feature}\``)}, got ${JSON.stringify(structuredShotRow[0])}`,
         );
       }
-      for (let column = 1; column < oneShotHeaders.length; column += 1) {
-        const header = oneShotHeaders[column];
-        const want = oneShotLevels[header];
-        if (oneShotRow[column] !== want) {
+      for (let column = 1; column < structuredShotHeaders.length; column += 1) {
+        const header = structuredShotHeaders[column];
+        const want = structuredShotLevels[header];
+        if (structuredShotRow[column] !== want) {
           errors.push(
-            `${spec.feature} OneShot ${header}: expected ${JSON.stringify(want)}, got ${JSON.stringify(oneShotRow[column])}`,
+            `${spec.feature} StructuredShot ${header}: expected ${JSON.stringify(want)}, got ${JSON.stringify(structuredShotRow[column])}`,
           );
         }
       }

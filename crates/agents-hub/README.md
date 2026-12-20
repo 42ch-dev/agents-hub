@@ -21,20 +21,25 @@ or enable `all-drivers`:
 | `codex` | Native Codex app-server driver. |
 | `dsh` | Native DeepSeek Harness SDK driver. |
 | `omp-rpc` | `omp --mode rpc` PureReasoning driver. |
+| `omp-structured-shot` | Isolated `omp --mode json` StructuredShot driver over the `headless` transport. |
 | `pi-rpc` | Pi JSONL RPC driver. |
-| `all-drivers` | Enables `acp`, `claude`, `codex`, `dsh`, `omp-rpc` and `pi-rpc`. |
+| `all-drivers` | Enables `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot` and `pi-rpc`. |
 
 Only `agents-hub` has `all-drivers`. The `agents-hub-nshm` crate forwards each driver
 feature explicitly and has no `all-drivers` feature.
 
 The crate embeds `harnesses.json` (schema version 2), which declares 26 built-in
-hosts with ordered profile bindings and optional host-level read-only catalog
-bindings: 22 hosts include an `acp` binding, 3 use `native_sdk` (`claude`, `codex`,
-`dsh`), and 2 use `rpc` (`omp`, `pi`). Discovery verifies one executable per host
-and issues one runtime handle; `omp` exposes both `agentic` (ACP) and
-`pure_reasoning` (`omp-rpc`) from one handle. Opening a session for a profile whose
-binding transport has no enabled driver, or that the driver does not admit, returns
-`UNSUPPORTED`.
+hosts with 28 ordered profile bindings and optional host-level read-only catalog
+bindings: 22 bindings use `acp`, 3 use `native_sdk` (`claude`, `codex`, `dsh`), 2 use
+`rpc` (`omp`, `pi`), and 1 uses `headless` (`omp-structured-shot`). Discovery verifies
+one executable per host and issues one runtime handle; `omp` exposes `agentic` (ACP),
+`pure_reasoning` (`omp-rpc`) and `structured_shot` (isolated headless) from one handle.
+Opening a session for a profile whose binding transport has no enabled driver, or that
+the driver does not admit, returns `UNSUPPORTED`.
+
+`omp-structured-shot` declares StructuredShot `output_schema` support as `Supported`.
+That classification is backed by deterministic fixtures, not a live authenticated turn;
+live `omp` yield and authentication-environment behavior remain unverified.
 
 ## Minimal usage
 

@@ -322,7 +322,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
         .find(|entry| entry.id == "omp")
         .expect("omp manifest entry")
         .clone();
-    assert_eq!(omp.bindings.len(), 2);
+    assert_eq!(omp.bindings.len(), 3);
     let hub = AgentsHub::with_drivers(
         vec![Arc::new(StubDriver {
             transport: Transport::Rpc {
@@ -345,7 +345,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
         adaptation.supported_profiles,
         vec![SessionProfile::PureReasoning]
     );
-    assert_eq!(adaptation.profile_bindings.len(), 2);
+    assert_eq!(adaptation.profile_bindings.len(), 3);
     let unobserved = CapabilitySupportSet::all(CapabilitySupport::Unobserved);
     assert_eq!(
         adaptation.profile_bindings[0],
@@ -373,6 +373,19 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
             structured_shot_support: StructuredShotSupport::all(
                 CapabilitySupport::ProtocolUnsupported
             ),
+        }
+    );
+    assert_eq!(
+        adaptation.profile_bindings[2],
+        ProfileBindingAdaptation {
+            binding: "structured_shot".to_owned(),
+            profile: SessionProfile::StructuredShot,
+            status: AdaptationStatus::Unadapted,
+            reason: AdaptationReason::DriverNotRegistered,
+            driver: None,
+            support: unobserved,
+            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Unobserved),
+            structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Unobserved),
         }
     );
     assert!(adaptation.catalog_available);

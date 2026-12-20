@@ -435,19 +435,18 @@ impl Drop for HangTeardown {
         if !self.armed {
             return;
         }
-        if let Ok(contents) = fs::read_to_string(self.caller.join("fixture-pids")) {
-            if let Some(pgid) = contents
+        if let Ok(contents) = fs::read_to_string(self.caller.join("fixture-pids"))
+            && let Some(pgid) = contents
                 .split_whitespace()
                 .next()
                 .and_then(|value| value.parse::<u32>().ok())
-            {
-                if pgid > 1 && pgid != std::process::id() {
-                    let _ = Command::new("/bin/kill")
-                        .arg("-KILL")
-                        .arg(format!("-{pgid}"))
-                        .status();
-                }
-            }
+            && pgid > 1
+            && pgid != std::process::id()
+        {
+            let _ = Command::new("/bin/kill")
+                .arg("-KILL")
+                .arg(format!("-{pgid}"))
+                .status();
         }
 
         // Drop cannot await on the test runtime, so close on a separately bounded runtime.

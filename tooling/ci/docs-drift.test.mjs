@@ -40,6 +40,7 @@ const FIXTURE_FILES = [
   'crates/agents-hub/src/native/shared/codex.rs',
   'crates/agents-hub/src/native/shared/dsh.rs',
   'crates/agents-hub/src/native/shared/omp_rpc.rs',
+  'crates/agents-hub/src/native/shared/omp_structured_shot.rs',
   'crates/agents-hub/src/native/shared/pi_rpc.rs',
   'crates/agents-hub-nshm/Cargo.toml',
   'crates/agents-hub-nshm/README.md',
@@ -268,11 +269,11 @@ test('A2 fails when contracts.rs required capabilities drift or cannot be parsed
         ),
     },
     {
-      name: 'OneShotTask required capability is non-literal',
+      name: 'StructuredShotTask required capability is non-literal',
       transform: (text) => {
-        const marker = 'impl OneShotTask {';
+        const marker = 'impl StructuredShotTask {';
         const index = text.indexOf(marker);
-        if (index === -1) throw new Error('missing OneShotTask impl');
+        if (index === -1) throw new Error('missing StructuredShotTask impl');
         return (
           text.slice(0, index) +
           text.slice(index).replace('streaming: true,', 'streaming: enabled(),')
@@ -350,7 +351,7 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
       transform: (text) =>
         text.replace(
           'if options.profile == SessionProfile::Agentic\n            && options.permission_mode == PermissionMode::AllowAll',
-          'if options.profile == SessionProfile::OneShot\n            && options.permission_mode == PermissionMode::AllowAll',
+          'if options.profile == SessionProfile::StructuredShot\n            && options.permission_mode == PermissionMode::AllowAll',
         ),
     },
     {
@@ -358,7 +359,7 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
       transform: (text) =>
         text.replace(
           'if options.model.is_some() && !driver.supports_model_selection()',
-          'if options.model.is_some() && !driver.supports_one_shot()',
+          'if options.model.is_some() && !driver.supports_structured_shot()',
         ),
     },
     {
@@ -413,17 +414,17 @@ test('A2 fails when hub.rs admission rules drift or cannot be parsed', async (t)
   );
 });
 
-test('A2 fails on present but unrecognized one_shot_support or supports_* overrides', async (t) => {
+test('A2 fails on present but unrecognized structured_shot_support or supports_* overrides', async (t) => {
   const cases = [
     {
-      name: 'non-literal one_shot_support override',
+      name: 'non-literal structured_shot_support override',
       file: 'crates/agents-hub/src/native/shared/codex.rs',
       transform: (text) =>
         text.replace(
-          'fn one_shot_support(&self) -> OneShotSupport {\n        OneShotSupport::all(CapabilitySupport::Supported)\n    }',
-          'fn one_shot_support(&self) -> OneShotSupport {\n        OneShotSupport::default()\n    }',
+          'fn structured_shot_support(&self) -> StructuredShotSupport {\n        StructuredShotSupport::all(CapabilitySupport::Supported)\n    }',
+          'fn structured_shot_support(&self) -> StructuredShotSupport {\n        StructuredShotSupport::default()\n    }',
         ),
-      pattern: /unrecognized one_shot_support/,
+      pattern: /unrecognized structured_shot_support/,
     },
     {
       name: 'non-literal supports_model_selection override',
@@ -446,14 +447,14 @@ test('A2 fails on present but unrecognized one_shot_support or supports_* overri
       pattern: /unrecognized supports_catalog/,
     },
     {
-      name: 'malformed one_shot_support override on a driver with the default',
+      name: 'malformed structured_shot_support override on claude',
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
         text.replace(
-          '    fn pure_reasoning_support(&self) -> PureReasoningSupport {\n        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)\n    }\n',
-          '    fn pure_reasoning_support(&self) -> PureReasoningSupport {\n        PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)\n    }\n\n    fn one_shot_support(&self) -> OneShotSupport {\n        self.declared().streaming\n    }\n',
+          '    fn structured_shot_support(&self) -> StructuredShotSupport {\n        StructuredShotSupport::all(CapabilitySupport::NotImplemented)\n    }',
+          '    fn structured_shot_support(&self) -> StructuredShotSupport {\n        self.declared().streaming\n    }',
         ),
-      pattern: /unrecognized one_shot_support/,
+      pattern: /unrecognized structured_shot_support/,
     },
   ];
   await Promise.all(
@@ -539,7 +540,66 @@ test('A2 fails when a manifest binding transport drifts from its driver', (t) =>
   assert.match(result.stdout, /pi-rpc: cannot derive transport from harnesses\.json/);
 });
 
-test('A2 fails when profile metadata, OneShot or PureReasoning tables drift', async (t) => {
+test('A2 fails when the omp headless binding or StructuredShot support drifts', async (t) => {
+  const cases = [
+    {
+      name: 'omp structured_shot binding loses headless transport',
+      file: 'crates/agents-hub/harnesses.json',
+      transform: (text) => {
+        const manifest = JSON.parse(text);
+        const omp = manifest.entries.find((entry) => entry.id === 'omp');
+        omp.bindings.find((binding) => binding.id === 'structured_shot').transport = {
+          rpc: { protocol: 'omp-rpc' },
+        };
+        return `${JSON.stringify(manifest, null, 2)}\n`;
+      },
+      pattern: /omp-structured-shot: cannot derive transport/,
+    },
+    {
+      name: 'omp StructuredShot matrix transport drifts',
+      file: 'docs/supported-harnesses.md',
+      transform: (text) =>
+        text.replace(
+          '| `omp-structured-shot` | `headless` |',
+          '| `omp-structured-shot` | `rpc` |',
+        ),
+      pattern: /omp-structured-shot Transport/,
+    },
+    {
+      name: 'omp StructuredShot support override drifts',
+      file: 'crates/agents-hub/src/native/shared/omp_structured_shot.rs',
+      transform: (text) =>
+        text.replace(
+          'StructuredShotSupport::all(CapabilitySupport::Supported)',
+          'StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)',
+        ),
+      pattern: /omp-structured-shot supported_profiles includes StructuredShot/,
+    },
+    {
+      name: 'StructuredShot table regains a deadline support column',
+      file: 'docs/supported-harnesses.md',
+      transform: (text) =>
+        text.replace(
+          '| Feature | output_schema |\n|---|---|\n',
+          '| Feature | output_schema | deadline |\n|---|---|---|\n',
+        ),
+      pattern: /StructuredShot header mismatch/,
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, file, transform, pattern }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        mutate(root, file, transform);
+        const result = runDrift(root);
+        assertFailsOn(result, 'A2');
+        assert.match(result.stdout, pattern);
+      });
+    }),
+  );
+});
+
+test('A2 fails when profile metadata, StructuredShot or PureReasoning tables drift', async (t) => {
   const cases = [
     {
       name: 'matrix profile column drift',
@@ -564,17 +624,17 @@ test('A2 fails when profile metadata, OneShot or PureReasoning tables drift', as
       file: 'crates/agents-hub/src/native/shared/codex.rs',
       transform: (text) =>
         text.replace(
-          'vec![SessionProfile::Agentic, SessionProfile::OneShot]',
+          'vec![SessionProfile::Agentic, SessionProfile::StructuredShot]',
           'vec![SessionProfile::Agentic]',
         ),
     },
     {
-      name: 'OneShot profile support table cell drift',
+      name: 'StructuredShot profile support table cell drift',
       file: 'docs/supported-harnesses.md',
       transform: (text) =>
         text.replace(
-          '| `codex` | supported | supported |\n',
-          '| `codex` | supported | protocol_unsupported |\n',
+          '| `codex` | supported |\n',
+          '| `codex` | protocol_unsupported |\n',
         ),
     },
     {
@@ -587,21 +647,21 @@ test('A2 fails when profile metadata, OneShot or PureReasoning tables drift', as
         ),
     },
     {
-      name: 'supported_profiles includes unsupported OneShot',
+      name: 'supported_profiles includes unsupported StructuredShot',
       file: 'crates/agents-hub/src/native/shared/claude.rs',
       transform: (text) =>
         text.replace(
           'vec![SessionProfile::Agentic]',
-          'vec![SessionProfile::Agentic, SessionProfile::OneShot]',
+          'vec![SessionProfile::Agentic, SessionProfile::StructuredShot]',
         ),
     },
     {
-      name: 'one_shot_support override drift',
+      name: 'structured_shot_support override drift',
       file: 'crates/agents-hub/src/native/shared/codex.rs',
       transform: (text) =>
         text.replace(
-          'OneShotSupport::all(CapabilitySupport::Supported)',
-          'OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)',
+          'StructuredShotSupport::all(CapabilitySupport::Supported)',
+          'StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)',
         ),
     },
     {
