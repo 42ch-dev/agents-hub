@@ -251,16 +251,17 @@ async fn write_prompt(
     };
     tokio::pin!(write);
     tokio::pin!(delay);
-    tokio::select! {
-        biased;
-        _ = cancel_notify.notified() => {
-            if cancel_requested.load(Ordering::Acquire) {
-                return Err(Refusal::Cancelled.into());
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel_notify.notified() => {
+                if cancel_requested.load(Ordering::Acquire) {
+                    return Err(Refusal::Cancelled.into());
+                }
             }
-            write.await
+            _ = &mut delay => return Err(Refusal::Timeout.into()),
+            result = &mut write => return result,
         }
-        _ = &mut delay => Err(Refusal::Timeout.into()),
-        result = &mut write => result,
     }
 }
 
@@ -1396,13 +1397,9 @@ exec sleep 60
             tokio::time::advance(Duration::from_millis(750)).await;
             tokio::task::yield_now().await;
         }
-        assert!(
-            turn.is_finished(),
-            "direct deadline did not bound the blocked prompt write"
-        );
         let error = tokio::time::timeout(WAIT_BUDGET, turn)
             .await
-            .expect("blocked-write settle budget")
+            .expect("direct deadline did not bound the blocked prompt write")
             .expect("blocked-write turn join")
             .expect_err("blocked write must time out");
         assert_eq!(error.code, Refusal::Timeout);
@@ -1413,6 +1410,83 @@ exec sleep 60
             .expect("close timed-out blocked-write session");
         assert_clean_proof(&proof);
         assert!(group_members(proof.pgid.expect("blocked-write pgid")).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_cancel_permit_does_not_bypass_reused_session_deadline() {
+        let root = tempfile::tempdir().expect("fixture root");
+        write_executable(root.path(), NON_READING_SCRIPT);
+        let barrier = Arc::new(SpawnBarrier::default());
+        barrier.release.notify_one();
+        let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
+        let recorder = Arc::new(Recorder::default());
+
+        let process = session.process.lock().await;
+        let turn_session = Arc::clone(&session);
+        let turn_recorder = Arc::clone(&recorder);
+        let cancelled_turn = tokio::spawn(async move {
+            turn_session
+                .turn(request(None), turn_recorder.as_ref())
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(session.active.load(Ordering::Acquire));
+
+        let cancel_session = Arc::clone(&session);
+        let cancel = tokio::spawn(async move { cancel_session.cancel().await });
+        tokio::task::yield_now().await;
+        assert!(session.cancel_requested.load(Ordering::Acquire));
+        drop(process);
+        let outcome = tokio::time::timeout(WAIT_BUDGET, cancelled_turn)
+            .await
+            .expect("cancelled-turn settle budget")
+            .expect("cancelled-turn join")
+            .expect("cancelled-turn outcome");
+        assert_eq!(outcome.stop, StopReason::Cancelled);
+        tokio::time::timeout(WAIT_BUDGET, cancel)
+            .await
+            .expect("cancel settle budget")
+            .expect("cancel join")
+            .expect("cancel session");
+
+        let turn_session = Arc::clone(&session);
+        let turn_recorder = Arc::clone(&recorder);
+        let turn = tokio::spawn(async move {
+            turn_session
+                .turn(
+                    request_with_prompt("x".repeat(1024 * 1024), Some(Duration::from_millis(500))),
+                    turn_recorder.as_ref(),
+                )
+                .await
+        });
+        tokio::time::timeout(WAIT_BUDGET, barrier.published.notified())
+            .await
+            .expect("reused-session publication settle budget");
+        let pgid = *barrier
+            .pgid
+            .lock()
+            .expect("spawn pgid lock")
+            .as_ref()
+            .expect("reused-session tree pgid");
+        let _teardown = ProcessTeardown {
+            pgid,
+            barrier: Arc::clone(&barrier),
+            armed: true,
+        };
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_millis(750)).await;
+            tokio::task::yield_now().await;
+        }
+        let error = tokio::time::timeout(WAIT_BUDGET, turn)
+            .await
+            .expect("stale permit bypassed the reused session deadline")
+            .expect("reused-session join")
+            .expect_err("reused blocked write must time out");
+        assert_eq!(error.code, Refusal::Timeout);
+        assert!(recorder.frames().is_empty());
+        let proof = session.close().await.expect("close reused-session fixture");
+        assert_clean_proof(&proof);
+        assert!(group_members(proof.pgid.expect("reused-session pgid")).is_empty());
     }
 
     #[tokio::test]
