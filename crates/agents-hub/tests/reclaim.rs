@@ -611,23 +611,33 @@ async fn tree_guard_drop_kills_unreclaimed_group() {
 
 #[tokio::test]
 async fn question_mark_early_return_kills_unreclaimed_group() {
-    async fn spawn_failing_tree(dir: &TempDir, script: &Path) -> (u32, Result<(), Refused>) {
+    async fn spawn_failing_tree(
+        dir: &TempDir,
+        script: &Path,
+        observed_pgid: std::sync::Arc<std::sync::Mutex<Option<u32>>>,
+    ) -> Result<(), Refused> {
         let spawned = spawn_script(dir, script).await;
         let id = spawned.id();
+        *observed_pgid.lock().expect("observed pgid") = Some(id.pgid);
         let (_tree, _stdio) = spawned.into_parts();
         wait_ready(dir).await;
-        let result = (|| {
-            let failed: Result<(), Refused> = Err(Refusal::Unsupported.into());
-            failed?;
-            Ok(())
-        })();
-        (id.pgid, result)
+        let failed: Result<(), Refused> = Err(Refusal::Unsupported.into());
+        failed?;
+        Ok(())
     }
 
     let dir = tempfile::tempdir().unwrap();
     let script = stage(&dir, "early-return.sh", TERM_IGNORING_LEADER);
-    let (pgid, result) = spawn_failing_tree(&dir, &script).await;
-    assert!(result.is_err());
+    let observed_pgid = std::sync::Arc::new(std::sync::Mutex::new(None));
+    assert!(
+        spawn_failing_tree(&dir, &script, observed_pgid.clone())
+            .await
+            .is_err()
+    );
+    let pgid = observed_pgid
+        .lock()
+        .expect("observed pgid")
+        .expect("spawned pgid");
     wait_for_group_gone(pgid).await;
 }
 

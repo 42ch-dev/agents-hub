@@ -206,7 +206,7 @@ console:
   streaming: "正在流式输出…"
   cancel: "取消"
   frameCount: "%{count} 帧"
-  eventsLabel: "流式事件（每帧调用 hub.ack）"
+  eventsLabel: "流式事件（无需逐帧确认）"
   noFrames: "暂无帧。"
   stopReason: "stop.reason: %{reason}"
   stopReasonCode: "stop.reason: %{reason} · code: %{code}"

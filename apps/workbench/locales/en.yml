@@ -206,7 +206,7 @@ console:
   streaming: "Streaming…"
   cancel: "Cancel"
   frameCount: "%{count} frame(s)"
-  eventsLabel: "Streaming events (hub.ack on each frame)"
+  eventsLabel: "Streaming events (no per-frame acknowledgement)"
   noFrames: "No frames yet."
   stopReason: "stop.reason: %{reason}"
   stopReasonCode: "stop.reason: %{reason} · code: %{code}"

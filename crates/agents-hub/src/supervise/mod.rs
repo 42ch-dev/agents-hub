@@ -379,7 +379,7 @@ impl ProcessTree {
 
 impl Drop for ProcessTree {
     fn drop(&mut self) {
-        if !self.reclaimed {
+        if !self.reclaimed && !self.leader_reaped {
             reclaim::kill_now(self.id);
         }
     }

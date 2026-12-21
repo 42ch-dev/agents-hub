@@ -1544,10 +1544,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("SessionHandle", "Rust-only opaque session handle"),
     ("TurnHandle", "Rust-only opaque turn handle"),
     (
-        "HostAuthStatus",
-        "NSHM host-auth status projected from kernel probe and adaptation observations",
-    ),
-    (
         "RefusalProbe",
         "Rust argument probe for the NSHM unknown refusal parser",
     ),

@@ -300,10 +300,10 @@ type FakeHubOptions = {
   support?: CapabilitySupportView;
   pureSupport?: PureReasoningSupportView;
   structuredShotSupport?: StructuredShotSupportView;
-  capabilitiesFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilityView;
-  supportFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
-  pureSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
-  structuredShotSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => StructuredShotSupportView;
+  inspectCapabilities?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilityView;
+  inspectSupport?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
+  inspectPureReasoningSupport?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
+  inspectStructuredShotSupport?: (runtime: RuntimeView, profile: SessionProfileView) => StructuredShotSupportView;
   catalog?: ModelCatalogView;
   discover?: () => Promise<DiscoveryView>;
   listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
@@ -322,12 +322,12 @@ function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): Agents
       return {
         ...binding,
         capabilities:
-          options.capabilitiesFor?.(runtime, profile) ?? options.capabilities ?? binding.capabilities,
-        support: options.supportFor?.(runtime, profile) ?? options.support ?? binding.support,
+          options.inspectCapabilities?.(runtime, profile) ?? options.capabilities ?? binding.capabilities,
+        support: options.inspectSupport?.(runtime, profile) ?? options.support ?? binding.support,
         pureReasoningSupport:
-          options.pureSupportFor?.(runtime, profile) ?? options.pureSupport ?? binding.pureReasoningSupport,
+          options.inspectPureReasoningSupport?.(runtime, profile) ?? options.pureSupport ?? binding.pureReasoningSupport,
         structuredShotSupport:
-          options.structuredShotSupportFor?.(runtime, profile) ??
+          options.inspectStructuredShotSupport?.(runtime, profile) ??
           options.structuredShotSupport ??
           binding.structuredShotSupport,
       };
@@ -1364,11 +1364,19 @@ test("stale probe completions cannot repopulate inspection selection", async () 
       discoverCalls += 1;
       return discovery;
     },
-    capabilitiesFor: () => capabilities,
-    capabilitySupportFor: () => READY_SUPPORT,
-    supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
-    pureReasoningSupportFor: () => READY_PURE_SUPPORT,
-    structuredShotSupportFor: () => UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+    inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) => {
+      const binding = discovery.adaptations
+        .find((item) => item.entry === runtime.entry)
+        ?.profileBindings.find((item) => item.profile === profile);
+      if (!binding) throw new Error(`profile binding unavailable: ${runtime.entry}/${profile}`);
+      return {
+        ...binding,
+        capabilities,
+        support: READY_SUPPORT,
+        pureReasoningSupport: READY_PURE_SUPPORT,
+        structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+      };
+    },
     listModels: async () => ({
       providers: [],
       source: "fixture",
@@ -3918,7 +3926,7 @@ test("catalogAvailable false skips listModels spawn and allowAll follows Console
   };
   const store = createStore(async () =>
     fakeHub(discovery, {
-      capabilitiesFor: (_runtime, profile) => ({
+      inspectCapabilities: (_runtime, profile) => ({
         ...READY_CAPABILITIES,
         permissionPolicy: profile === "agentic",
       }),
@@ -3962,7 +3970,7 @@ test("catalogAvailable false skips listModels spawn and allowAll follows Console
   store.dispose();
 });
 
-test("structured_shot selection consumes structuredShotSupportFor and renders only outputSchema", async () => {
+test("structured_shot selection consumes inspectStructuredShotSupport and renders only outputSchema", async () => {
   const codexSupportCalls: string[] = [];
   const discovery: DiscoveryView = {
     runtimes: [CODEX_RUNTIME],
@@ -3974,7 +3982,7 @@ test("structured_shot selection consumes structuredShotSupportFor and renders on
   };
   const store = createStore(async () =>
     fakeHub(discovery, {
-      structuredShotSupportFor: (_runtime, profile) => {
+      inspectStructuredShotSupport: (_runtime, profile) => {
         codexSupportCalls.push(profile);
         return READY_STRUCTURED_SHOT_SUPPORT;
       },
