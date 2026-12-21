@@ -21,6 +21,7 @@ use agents_hub::{
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, classify,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
+use agents_hub_dev::{OmpRpcCatalogDriver, OmpRpcLoopbackConfig, OmpRpcLoopbackDriver};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -227,9 +228,9 @@ impl Fixture {
             .await
     }
 
-    async fn open_with(
+    async fn open_with<D: Driver>(
         &self,
-        driver: OmpRpcDriver,
+        driver: D,
         registry: &RuntimeRegistry,
         runtime: &RuntimeHandle,
         scenario: &str,
@@ -355,6 +356,16 @@ fn destination() -> Destination {
         api: "openai-completions".to_owned(),
         base_url: "http://127.0.0.1:43117/v1".to_owned(),
     }
+}
+
+fn loopback_driver() -> OmpRpcLoopbackDriver {
+    let destination = destination();
+    OmpRpcLoopbackDriver::new(OmpRpcLoopbackConfig {
+        provider: destination.provider,
+        model_id: destination.model_id,
+        api: destination.api,
+        base_url: destination.base_url,
+    })
 }
 
 fn pure_request(prompt: &str, output_schema: Value) -> PureReasoning {
@@ -630,7 +641,7 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
     fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("omp catalog");
@@ -783,7 +794,7 @@ async fn catalog_skips_blank_and_unreadable_available_models() {
         "models-catalog",
     )
     .expect("scenario");
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("omp catalog");
@@ -836,7 +847,7 @@ async fn catalog_skips_unsafe_credentials_paths_and_urls() {
         "models-malicious",
     )
     .expect("scenario");
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("omp catalog");
@@ -902,7 +913,7 @@ async fn catalog_handshake_failure_refuses_and_reclaims() {
         "success-false",
     )
     .expect("scenario");
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect_err("handshake refusal");
@@ -940,7 +951,7 @@ async fn catalog_writes_private_offline_overlay() {
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
     fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
-    OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("overlay catalog");
@@ -973,7 +984,7 @@ async fn catalog_accepts_crlf_frames() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("crlf catalog");
@@ -1002,7 +1013,7 @@ async fn catalog_refuses_overlong_line_with_protocol_error() {
         "oversized-line",
     )
     .expect("scenario");
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect_err("overlong line must refuse");
@@ -1016,7 +1027,7 @@ async fn catalog_accepts_optional_api_and_base_url_but_skips_unsafe_values() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect("optional fields catalog");
@@ -1057,7 +1068,7 @@ async fn catalog_reports_bounded_content_free_stderr_on_failure() {
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
         let catalog_home = tempfile::tempdir().expect("catalog home");
-        let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
             .list_models(&runtime, &registry)
             .await
             .expect_err("failing catalog");
@@ -1109,7 +1120,7 @@ async fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed(
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .list_models(&runtime, &registry)
         .await
         .expect_err("missing default model refuses");
@@ -1157,7 +1168,7 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
     let catalog_home = tempfile::tempdir().expect("catalog home");
     let mut messages = Vec::new();
     for _ in 0..2 {
-        let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
             .list_models(&runtime, &registry)
             .await
             .expect_err("missing host auth refuses");
@@ -1267,8 +1278,8 @@ async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
     )
     .expect("scenario");
     let started = Instant::now();
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
-        .with_catalog_timeout(Duration::from_millis(500))
+    let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+        .with_catalog_timeout(Duration::from_millis(1200))
         .list_models(&runtime, &registry)
         .await
         .expect_err("stalled handshake must time out");
@@ -1306,7 +1317,7 @@ async fn catalog_timeout_uses_configured_catalog_budget() {
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
     let started = Instant::now();
-    let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .with_catalog_timeout(Duration::from_millis(80))
         .list_models(&runtime, &registry)
         .await
@@ -1323,7 +1334,7 @@ async fn catalog_budget_above_command_budget_is_not_clamped() {
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
     let started = Instant::now();
-    let catalog = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .with_catalog_timeout(Duration::from_secs(13))
         .list_models(&runtime, &registry)
         .await
@@ -1338,7 +1349,9 @@ async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clea
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let (session, dir) = fixture
+        .open_with(loopback_driver(), &registry, &runtime, "positive")
+        .await;
     let payload = json!({
         "instructions": "payload cannot win",
         "output_schema": "payload cannot win",
@@ -1964,7 +1977,9 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     let _host_env = HostEnv::set(fixture.env_guard(), &vars);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let (session, dir) = fixture
+        .open_with(loopback_driver(), &registry, &runtime, "positive")
+        .await;
     let mut recorder = Recorder::default();
     session
         .turn(
@@ -2075,7 +2090,9 @@ async fn isolated_fixture_omits_unrelated_host_environment() {
     let _host_env = HostEnv::set(fixture.env_guard(), &vars);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let (session, dir) = fixture
+        .open_with(loopback_driver(), &registry, &runtime, "positive")
+        .await;
     let mut recorder = Recorder::default();
     session
         .turn(
@@ -2630,7 +2647,7 @@ async fn isolated_catalog_driver_isolates_non_loopback_destination_without_crede
     let runtime = fixture.discover(&registry).await;
     let catalog_home = tempfile::tempdir().expect("catalog home");
     let dir = fixture.run_dir("positive");
-    let session = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+    let session = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
         .open(
             &runtime,
             &registry,

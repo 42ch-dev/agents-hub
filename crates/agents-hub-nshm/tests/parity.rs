@@ -1600,18 +1600,11 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("dsh_monotonic_ns", "feature-gated DSH monotonic clock"),
     ("ClaudeDriver", "feature-gated Claude driver"),
     ("ClaudeSession", "feature-gated Claude session"),
-    ("CodexCatalogDriver", "feature-gated Codex catalog driver"),
     ("CodexDriver", "feature-gated Codex driver"),
     ("CodexSession", "feature-gated Codex session"),
-    ("DshApi", "feature-gated DSH API type"),
     ("DshDriver", "feature-gated DSH driver"),
-    ("DshModelConfig", "feature-gated DSH model config"),
     ("DshSession", "feature-gated DSH session"),
     ("DshTimeouts", "feature-gated DSH timeouts"),
-    (
-        "OmpRpcCatalogDriver",
-        "feature-gated omp RPC catalog driver",
-    ),
     ("OmpRpcDriver", "feature-gated omp RPC driver"),
     ("OmpRpcSession", "feature-gated omp RPC session"),
     ("OmpRpcTimeouts", "feature-gated omp RPC timeouts"),
@@ -2152,9 +2145,7 @@ fn rust_names_exist() {
     #[cfg(feature = "dsh")]
     {
         let _ = agents_hub::dsh_monotonic_ns;
-        let _ = TypeId::of::<agents_hub::DshApi>();
         let _ = TypeId::of::<agents_hub::DshDriver>();
-        let _ = TypeId::of::<agents_hub::DshModelConfig>();
         let _ = TypeId::of::<agents_hub::DshSession>();
         let _ = TypeId::of::<agents_hub::DshTimeouts>();
     }
@@ -2165,13 +2156,11 @@ fn rust_names_exist() {
     }
     #[cfg(feature = "codex")]
     {
-        let _ = TypeId::of::<agents_hub::CodexCatalogDriver>();
         let _ = TypeId::of::<agents_hub::CodexDriver>();
         let _ = TypeId::of::<agents_hub::CodexSession>();
     }
     #[cfg(feature = "omp-rpc")]
     {
-        let _ = TypeId::of::<agents_hub::OmpRpcCatalogDriver>();
         let _ = TypeId::of::<agents_hub::OmpRpcDriver>();
         let _ = TypeId::of::<agents_hub::OmpRpcSession>();
         let _ = TypeId::of::<agents_hub::OmpRpcTimeouts>();

@@ -18,4 +18,5 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 
 [dev-dependencies]
+agents-hub-dev = { path = "../agents-hub-dev" }
 tempfile.workspace = true

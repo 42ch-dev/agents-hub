@@ -17,7 +17,8 @@ use agents_hub::{
     RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile, StopReason, Transport,
     TurnFrame, TurnRequest,
 };
-use agents_hub::{DshApi, DshDriver, DshModelConfig, DshTimeouts};
+use agents_hub::{DshDriver, DshTimeouts};
+use agents_hub_dev::{DshApi, DshLoopbackDriver, DshModelConfig};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -184,12 +185,12 @@ impl Fixture {
         (session, dir)
     }
 
-    async fn open_with(
+    async fn open_with<D: Driver>(
         &self,
         registry: &RuntimeRegistry,
         runtime: &RuntimeHandle,
         scenario: &str,
-        driver: DshDriver,
+        driver: D,
     ) -> (Box<dyn Session>, PathBuf) {
         let dir = self.run_dir(scenario);
         let session = driver
@@ -351,8 +352,8 @@ fn temp_attempt_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn loopback_driver(base_url: &str) -> DshDriver {
-    DshDriver::with_model_config(DshModelConfig {
+fn loopback_driver(base_url: &str) -> DshLoopbackDriver {
+    DshLoopbackDriver::with_model_config(DshModelConfig {
         provider: "loopback".to_owned(),
         model: "loopback-model".to_owned(),
         api: DshApi::OpenAiCompletions,
@@ -363,7 +364,7 @@ fn loopback_driver(base_url: &str) -> DshDriver {
 
 #[tokio::test]
 async fn invalid_loopback_configuration_is_rejected_by_the_constructor() {
-    let error = DshDriver::with_model_config(DshModelConfig {
+    let error = DshLoopbackDriver::with_model_config(DshModelConfig {
         provider: "loopback".to_owned(),
         model: "loopback-model".to_owned(),
         api: DshApi::OpenAiCompletions,

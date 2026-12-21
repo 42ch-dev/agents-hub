@@ -21,5 +21,6 @@ required-features = ["real-binaries"]
 
 [dev-dependencies]
 agents-hub = { path = "../agents-hub", default-features = false, features = ["acp", "dsh", "omp-rpc"] }
+agents-hub-dev = { path = "../agents-hub-dev" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

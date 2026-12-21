@@ -225,12 +225,10 @@ impl Driver for CodexDriver {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
-        let reclaim_file = fixture_reclaim_file(None);
         let (mut client, tree) = spawn_app_client(
             runtime,
             registry,
             &std::env::temp_dir(),
-            None,
             Some(profile),
         )
         .await?;
@@ -261,7 +259,6 @@ impl Driver for CodexDriver {
                         budget: RECLAIM_BUDGET,
                     })
                     .await;
-                write_reclaim_witness(reclaim_file.as_deref(), b"reclaimed");
                 drop(client);
                 ensure_reclaimed(proof)?;
                 let support = support_levels().narrowed(&Capabilities {
@@ -284,17 +281,14 @@ impl Driver for CodexDriver {
                 })
             }
             Ok(Err(error)) => {
-                Err(
-                    reclaim_handshake_failure(tree, error, reclaim_file.as_deref(), || {
-                        drop(client);
-                    })
-                    .await,
-                )
+                Err(reclaim_handshake_failure(tree, error, || {
+                    drop(client);
+                })
+                .await)
             }
             Err(_) => Err(reclaim_handshake_failure(
                 tree,
                 Refusal::Timeout.into(),
-                reclaim_file.as_deref(),
                 || drop(client),
             )
             .await),
@@ -306,7 +300,7 @@ impl Driver for CodexDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        list_codex_models(runtime, registry, None).await
+        list_codex_models(runtime, registry).await
     }
 
     async fn open(
@@ -360,13 +354,6 @@ pub struct Connected {
     mode: PermissionMode,
 }
 
-// Fixture hooks are limited to test/debug builds; release builds compile them out
-// so the published crate never exposes a fixture Cargo feature.
-#[cfg(any(test, debug_assertions))]
-type AppClient = TestClient;
-#[cfg(not(any(test, debug_assertions)))]
-type AppClient = AsyncClient;
-
 fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     if matches!(
         transport,
@@ -385,9 +372,8 @@ async fn spawn_app_client(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     cwd: &Path,
-    catalog_home: Option<&Path>,
     profile: Option<SessionProfile>,
-) -> Result<(AppClient, TreeGuard), Refused> {
+) -> Result<(AsyncClient, TreeGuard), Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
     let transport = match profile {
@@ -410,33 +396,16 @@ async fn spawn_app_client(
         .working_directory(cwd)
         .extra_args(transport.args().iter().cloned());
     let command = builder.build_command().map_err(sdk_error)?;
-    let spawned = if let Some(home) = catalog_home {
-        let mut env = vec![("HOME".to_owned(), home.as_os_str().to_owned())];
-        if let Some(path) = std::env::var_os("PATH") {
-            env.push(("PATH".to_owned(), path));
-        }
-        Supervisor::new()
-            .spawn_command_isolated(command, &env)
-            .await?
-    } else {
-        Supervisor::new().spawn_command(command).await?
-    };
+    let spawned = Supervisor::new().spawn_command(command).await?;
 
     let (child, tree) = spawned.hand_over();
-    let reclaim_file = fixture_reclaim_file(catalog_home);
     let client = match AsyncClient::new(child) {
         Ok(client) => client,
         Err(error) => {
-            return Err(reclaim_handshake_failure(
-                tree,
-                sdk_error(error),
-                reclaim_file.as_deref(),
-                || {},
-            )
-            .await);
+            return Err(reclaim_handshake_failure(tree, sdk_error(error), || {}).await);
         }
     };
-    Ok((wrap_client(client, reclaim_file), tree))
+    Ok((client, tree))
 }
 
 /// Spawns and initializes a verified Codex app-server through the supervisor.
@@ -454,8 +423,7 @@ pub(crate) async fn spawn_connected(
     mcp_config: Option<serde_json::Value>,
     profile: SessionProfile,
 ) -> Result<Connected, Refused> {
-    let reclaim_file = fixture_reclaim_file(None);
-    let (mut client, tree) = spawn_app_client(runtime, registry, cwd, None, Some(profile)).await?;
+    let (mut client, tree) = spawn_app_client(runtime, registry, cwd, Some(profile)).await?;
 
     let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
         tokio::time::timeout(
@@ -545,21 +513,17 @@ pub(crate) async fn spawn_connected(
     .await;
     match result {
         Ok(Ok(thread_id)) => Ok(Connected {
-            client: client.into_inner(),
+            client,
             thread_id,
             tree,
             mode,
         }),
         Ok(Err(error)) => {
-            Err(
-                reclaim_handshake_failure(tree, error, reclaim_file.as_deref(), || drop(client))
-                    .await,
-            )
+            Err(reclaim_handshake_failure(tree, error, || drop(client)).await)
         }
         Err(_) => Err(reclaim_handshake_failure(
             tree,
             Refusal::Timeout.into(),
-            reclaim_file.as_deref(),
             || drop(client),
         )
         .await),
@@ -569,12 +533,9 @@ pub(crate) async fn spawn_connected(
 async fn list_codex_models(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
-    catalog_home: Option<&Path>,
 ) -> Result<ModelCatalog, Refused> {
     let cwd = CatalogCwd::new()?;
-    let reclaim_file = fixture_reclaim_file(catalog_home);
-    let (mut client, tree) =
-        spawn_app_client(runtime, registry, cwd.path(), catalog_home, None).await?;
+    let (mut client, tree) = spawn_app_client(runtime, registry, cwd.path(), None).await?;
     let deadline = Instant::now() + DEFAULT_CATALOG_BUDGET;
     let result = tokio::time::timeout(DEFAULT_CATALOG_BUDGET, async {
         tokio::time::timeout(
@@ -651,16 +612,12 @@ async fn list_codex_models(
     let models = match result {
         Ok(Ok(models)) => models,
         Ok(Err(error)) => {
-            return Err(
-                reclaim_handshake_failure(tree, error, reclaim_file.as_deref(), || drop(client))
-                    .await,
-            );
+            return Err(reclaim_handshake_failure(tree, error, || drop(client)).await);
         }
         Err(_) => {
             return Err(reclaim_handshake_failure(
                 tree,
                 Refusal::Timeout.into(),
-                reclaim_file.as_deref(),
                 || drop(client),
             )
             .await);
@@ -673,7 +630,6 @@ async fn list_codex_models(
             budget: RECLAIM_BUDGET,
         })
         .await;
-    write_reclaim_witness(reclaim_file.as_deref(), b"reclaimed");
     drop(client);
     ensure_reclaimed(proof)?;
     Ok(ModelCatalog::readonly(
@@ -686,196 +642,9 @@ async fn list_codex_models(
     ))
 }
 
-#[derive(Debug, Clone)]
-pub struct CodexCatalogDriver {
-    catalog_home: std::path::PathBuf,
-}
-
-impl CodexDriver {
-    /// Creates a test driver whose catalog read uses `home` instead of the inherited `HOME`.
-    #[must_use]
-    pub fn with_catalog_home(home: impl Into<std::path::PathBuf>) -> CodexCatalogDriver {
-        CodexCatalogDriver {
-            catalog_home: home.into(),
-        }
-    }
-}
-
-#[async_trait]
-impl Driver for CodexCatalogDriver {
-    fn id(&self) -> DriverId {
-        CodexDriver.id()
-    }
-
-    fn transport(&self) -> Transport {
-        CodexDriver.transport()
-    }
-
-    fn declared(&self) -> Capabilities {
-        CodexDriver.declared()
-    }
-
-    fn support(&self) -> CapabilitySupportSet {
-        CodexDriver.support()
-    }
-
-    fn supported_profiles(&self) -> Vec<SessionProfile> {
-        CodexDriver.supported_profiles()
-    }
-
-    fn pure_reasoning_support(&self) -> PureReasoningSupport {
-        CodexDriver.pure_reasoning_support()
-    }
-
-    fn structured_shot_support(&self) -> StructuredShotSupport {
-        CodexDriver.structured_shot_support()
-    }
-
-    fn supports_catalog(&self, source: CatalogSource) -> bool {
-        CodexDriver.supports_catalog(source)
-    }
-
-    fn supports_model_selection(&self) -> bool {
-        CodexDriver.supports_model_selection()
-    }
-
-    async fn probe(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-        profile: SessionProfile,
-    ) -> Result<ProbeReport, Refused> {
-        CodexDriver.probe(runtime, registry, profile).await
-    }
-
-    async fn list_models(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-    ) -> Result<ModelCatalog, Refused> {
-        list_codex_models(runtime, registry, Some(&self.catalog_home)).await
-    }
-
-    async fn open(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-        options: SessionOptions,
-    ) -> Result<Box<dyn Session>, Refused> {
-        CodexDriver.open(runtime, registry, options).await
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-struct TestClient {
-    inner: Option<AsyncClient>,
-    reclaimed: Option<std::path::PathBuf>,
-}
-
-// TestClient mirrors AsyncClient's SDK error type.
-#[allow(clippy::result_large_err)]
-#[cfg(any(test, debug_assertions))]
-impl TestClient {
-    async fn initialize(&mut self, params: &InitializeParams) -> Result<(), codex_codes::Error> {
-        self.inner
-            .as_mut()
-            .expect("live client")
-            .initialize(params)
-            .await
-            .map(|_| ())
-    }
-
-    async fn thread_start(
-        &mut self,
-        params: &ThreadStartParams,
-    ) -> Result<codex_codes::ThreadStartResponse, codex_codes::Error> {
-        self.inner
-            .as_mut()
-            .expect("live client")
-            .thread_start(params)
-            .await
-    }
-
-    async fn thread_resume(
-        &mut self,
-        params: &ThreadResumeParams,
-    ) -> Result<codex_codes::ThreadResumeResponse, codex_codes::Error> {
-        self.inner
-            .as_mut()
-            .expect("live client")
-            .thread_resume(params)
-            .await
-    }
-
-    async fn request<P: serde::Serialize, R: serde::de::DeserializeOwned>(
-        &mut self,
-        method: &str,
-        params: &P,
-    ) -> Result<R, codex_codes::Error> {
-        self.inner
-            .as_mut()
-            .expect("live client")
-            .request(method, params)
-            .await
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-impl Drop for TestClient {
-    fn drop(&mut self) {
-        use std::os::unix::fs::MetadataExt;
-        if let Some(path) = &self.reclaimed {
-            let reclaimed = std::fs::metadata(path).is_ok_and(|metadata| metadata.size() > 0);
-            let witness = path.with_extension("drop");
-            let _ = std::fs::write(
-                witness,
-                if reclaimed {
-                    b"after-reclaim".as_slice()
-                } else {
-                    b"before-reclaim".as_slice()
-                },
-            );
-        }
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-fn wrap_client(client: AsyncClient, reclaimed: Option<std::path::PathBuf>) -> AppClient {
-    TestClient {
-        inner: Some(client),
-        reclaimed,
-    }
-}
-
-#[cfg(not(any(test, debug_assertions)))]
-fn wrap_client(client: AsyncClient, _reclaimed: Option<std::path::PathBuf>) -> AppClient {
-    client
-}
-
-#[cfg(any(test, debug_assertions))]
-fn fixture_reclaim_file(catalog_home: Option<&Path>) -> Option<std::path::PathBuf> {
-    catalog_home.map(|home| home.join("fixture-reclaimed"))
-}
-
-#[cfg(not(any(test, debug_assertions)))]
-fn fixture_reclaim_file(_catalog_home: Option<&Path>) -> Option<std::path::PathBuf> {
-    None
-}
-
-#[cfg(any(test, debug_assertions))]
-fn write_reclaim_witness(path: Option<&Path>, content: &[u8]) {
-    if let Some(path) = path {
-        let _ = std::fs::write(path, content);
-    }
-}
-
-#[cfg(not(any(test, debug_assertions)))]
-fn write_reclaim_witness(_path: Option<&Path>, _content: &[u8]) {}
-
 async fn reclaim_handshake_failure(
     tree: TreeGuard,
     cause: Refused,
-    reclaim_file: Option<&Path>,
     before_drop: impl FnOnce(),
 ) -> Refused {
     let proof = tree
@@ -885,7 +654,6 @@ async fn reclaim_handshake_failure(
             budget: RECLAIM_BUDGET,
         })
         .await;
-    write_reclaim_witness(reclaim_file, b"reclaimed");
     before_drop();
     classify_reclaim(proof, cause)
 }
@@ -897,23 +665,6 @@ fn classify_reclaim(proof: ReclaimProof, cause: Refused) -> Refused {
             source: Some(Box::new(cause)),
             ..reclaim
         },
-    }
-}
-
-trait IntoInner {
-    fn into_inner(self) -> AsyncClient;
-}
-
-impl IntoInner for AsyncClient {
-    fn into_inner(self) -> AsyncClient {
-        self
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-impl IntoInner for TestClient {
-    fn into_inner(mut self) -> AsyncClient {
-        self.inner.take().expect("live client")
     }
 }
 

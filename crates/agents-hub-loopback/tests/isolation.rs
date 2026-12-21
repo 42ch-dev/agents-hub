@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use agents_hub::{DshApi, DshDriver, DshModelConfig};
+use agents_hub_dev::{DshApi, DshLoopbackDriver, DshModelConfig};
 use tempfile::TempDir;
 use tokio::process::Command;
 
@@ -181,7 +181,7 @@ fn loopback_only_configuration_rejects_non_loopback_provider_endpoints() {
         "http://user@127.0.0.1:1/v1",
         "http://127.0.0.1:1/v1?query=1",
     ] {
-        let error = DshDriver::with_model_config(DshModelConfig {
+        let error = DshLoopbackDriver::with_model_config(DshModelConfig {
             provider: "loopback".to_owned(),
             model: "loopback-model".to_owned(),
             api: DshApi::OpenAiCompletions,

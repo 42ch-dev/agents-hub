@@ -1,0 +1,15 @@
+[package]
+name = "agents-hub-dev"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Non-published loopback and fixture development drivers for agents-hub"
+
+[dependencies]
+agents-hub = { path = "../agents-hub", default-features = false, features = ["all-drivers"] }
+async-trait.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true

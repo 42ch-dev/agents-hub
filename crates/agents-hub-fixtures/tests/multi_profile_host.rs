@@ -12,10 +12,10 @@ use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{Cleanup, Supervisor, TreeExit};
 use agents_hub::{
     AcpDriver, AgentsHub, CapabilitySupport, CatalogSource, Driver, DriverId, FrameSink, ModelInfo,
-    OmpRpcCatalogDriver, OmpRpcDriver, PermissionMode, ProviderInfo, PureReasoningSupport, Refusal,
-    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame,
-    TurnRequest,
+    PermissionMode, ProviderInfo, PureReasoningSupport, Refusal, SessionOptions, SessionProfile,
+    StopReason, StructuredShotSupport, Transport, TurnFrame, TurnRequest,
 };
+use agents_hub_dev::OmpRpcCatalogDriver;
 use tempfile::TempDir;
 
 fn current_uid() -> u32 {
@@ -73,7 +73,7 @@ impl FixtureHost {
         fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
 
         let acp_driver = AcpDriver::new();
-        let rpc_driver = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf());
+        let rpc_driver = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf());
         let hub = AgentsHub::with_drivers(
             vec![Arc::new(acp_driver), Arc::new(rpc_driver.clone())],
             &cwd,

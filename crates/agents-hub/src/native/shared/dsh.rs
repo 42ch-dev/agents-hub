@@ -3,9 +3,7 @@
 //! The SDK supplies protocol types and line framing only. The kernel owns the
 //! child, environment, deadlines, and process-group reclaim proof.
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,10 +15,9 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, ModelCatalog, ModelInfo, ModelSelection, ProbeReport, ProviderInfo,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, VerifiedRuntime, readonly_reason,
+    DriverId, FrameSink, ModelCatalog, ModelSelection, ProbeReport, PureReasoningSupport, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use deepseek_harness_sdk::{
@@ -189,117 +186,6 @@ impl Default for Timeouts {
     }
 }
 
-/// Supported provider protocols for a loopback-only DSH profile.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DshApi {
-    OpenAiCompletions,
-    OpenAiResponses,
-    AnthropicMessages,
-}
-
-impl DshApi {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::OpenAiCompletions => "openai-completions",
-            Self::OpenAiResponses => "openai-responses",
-            Self::AnthropicMessages => "anthropic-messages",
-        }
-    }
-}
-
-/// Explicit provider selection for a credential-free, loopback-only DSH profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DshModelConfig {
-    pub provider: String,
-    pub model: String,
-    pub api: DshApi,
-    pub base_url: String,
-}
-
-#[derive(Debug, Clone)]
-enum ModelConfig {
-    Official,
-    Loopback(Arc<DshModelConfig>),
-}
-
-fn validate_loopback_config(config: &DshModelConfig) -> Result<(), Refused> {
-    if config.provider.trim().is_empty() || config.model.trim().is_empty() {
-        return Err(refused(
-            Refusal::InvalidInput,
-            "DSH provider and model must be nonempty",
-        ));
-    }
-    if config.provider != config.provider.trim() || config.model != config.model.trim() {
-        return Err(refused(
-            Refusal::InvalidInput,
-            "DSH provider and model must not have surrounding whitespace",
-        ));
-    }
-    let invalid_url = || {
-        refused(
-            Refusal::InvalidInput,
-            "DSH base URL must be an absolute HTTP(S) loopback URL with an explicit port and no userinfo, query, fragment or unsupported path",
-        )
-    };
-    if config
-        .base_url
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
-    {
-        return Err(invalid_url());
-    }
-    let Some((scheme, rest)) = config.base_url.split_once("://") else {
-        return Err(invalid_url());
-    };
-    if !matches!(scheme, "http" | "https") {
-        return Err(invalid_url());
-    }
-    let (authority, path) = rest
-        .split_once('/')
-        .map_or((rest, ""), |(authority, path)| (authority, path));
-    if !matches!(path, "" | "v1") {
-        return Err(invalid_url());
-    }
-    let port_text = if let Some(rest) = authority.strip_prefix('[') {
-        let Some((host, suffix)) = rest.split_once(']') else {
-            return Err(invalid_url());
-        };
-        if host != "::1" {
-            return Err(invalid_url());
-        }
-        let Some(port) = suffix.strip_prefix(':') else {
-            return Err(invalid_url());
-        };
-        port
-    } else {
-        let Some((host, port)) = authority.rsplit_once(':') else {
-            return Err(invalid_url());
-        };
-        if !host.eq_ignore_ascii_case("127.0.0.1") && !host.eq_ignore_ascii_case("localhost") {
-            return Err(invalid_url());
-        }
-        port
-    };
-    let Ok(port) = port_text.parse::<u16>() else {
-        return Err(invalid_url());
-    };
-    if port == 0 {
-        return Err(invalid_url());
-    }
-    Ok(())
-}
-
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
-}
-
 fn create_run_dir() -> Result<PathBuf, Refused> {
     use std::os::unix::fs::DirBuilderExt;
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -319,76 +205,10 @@ fn create_run_dir() -> Result<PathBuf, Refused> {
     ))
 }
 
-fn write_loopback_profile(attempt_dir: &Path, config: &DshModelConfig) -> Result<(), Refused> {
-    let profile_dir = attempt_dir.join("profiles/sdk");
-    create_private_dir(&profile_dir).map_err(|_| {
-        refused(
-            Refusal::InvalidInput,
-            "cannot create private DSH SDK profile directory",
-        )
-    })?;
-    let mut models = BTreeMap::new();
-    models.insert(
-        config.model.clone(),
-        json!({"contextWindow": 8192, "maxTokens": 256}),
-    );
-    let patch = json!([
-        {
-            "id": "llm",
-            "config": {
-                "allowLoopbackHttp": true,
-                "providers": {
-                    &config.provider: {
-                        "api": config.api.as_str(),
-                        "baseURL": &config.base_url,
-                        "models": models,
-                    }
-                }
-            }
-        },
-        {
-            "id": "agent-default-model",
-            "config": {"provider": &config.provider, "model": &config.model}
-        }
-    ]);
-    // JSON is a YAML subset, so user-controlled values remain quoted data.
-    let contents =
-        serde_json::to_vec_pretty(&patch).map_err(|error| sdk_error(DshError::Json(error)))?;
-    let path = profile_dir.join("cordis.patch.yml");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&path).map_err(|_| {
-        refused(
-            Refusal::InvalidInput,
-            "cannot create private DSH SDK profile",
-        )
-    })?;
-    let write_result = file
-        .write_all(&contents)
-        .and_then(|()| file.flush())
-        .map_err(|_| {
-            refused(
-                Refusal::InvalidInput,
-                "cannot write private DSH SDK profile",
-            )
-        });
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&path);
-    }
-    write_result?;
-    Ok(())
-}
-
 /// Driver for the supervised DeepSeek Harness SDK protocol.
 #[derive(Debug, Clone)]
 pub struct DshDriver {
     timeouts: Timeouts,
-    model_config: ModelConfig,
 }
 
 impl Default for DshDriver {
@@ -403,21 +223,7 @@ impl DshDriver {
     pub fn new() -> Self {
         Self {
             timeouts: Timeouts::default(),
-            model_config: ModelConfig::Official,
         }
-    }
-
-    /// Creates a driver with one validated credential-free loopback provider.
-    ///
-    /// # Errors
-    /// Returns [`Refusal::InvalidInput`] before any process is spawned when the
-    /// provider, model, API, or loopback base URL is invalid.
-    pub fn with_model_config(config: DshModelConfig) -> Result<Self, Refused> {
-        validate_loopback_config(&config)?;
-        Ok(Self {
-            timeouts: Timeouts::default(),
-            model_config: ModelConfig::Loopback(Arc::new(config)),
-        })
     }
 
     /// Creates a driver with explicit deadline budgets.
@@ -427,7 +233,6 @@ impl DshDriver {
             timeouts: Timeouts {
                 request: timeouts.request,
             },
-            model_config: ModelConfig::Official,
         }
     }
 }
@@ -873,30 +678,24 @@ async fn dump_dsh_default_model_with_budget(
 
 async fn resolve_model(
     verified: &VerifiedRuntime,
-    model_config: &ModelConfig,
     selection: Option<&ModelSelection>,
 ) -> Result<(String, String), Refused> {
-    match model_config {
-        ModelConfig::Loopback(config) => Ok((config.provider.clone(), config.model.clone())),
-        ModelConfig::Official => {
-            let caller_provider = selection
-                .and_then(|s| s.provider.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let caller_model = selection
-                .map(|s| s.model_id.trim())
-                .filter(|s| !s.is_empty());
-            if let (Some(provider), Some(model)) = (caller_provider, caller_model) {
-                return Ok((provider.to_owned(), model.to_owned()));
-            }
-            let (dumped_provider, dumped_model) = dump_dsh_default_model(verified).await?;
-            let provider = caller_provider
-                .map(str::to_owned)
-                .unwrap_or(dumped_provider);
-            let model = caller_model.map(str::to_owned).unwrap_or(dumped_model);
-            Ok((provider, model))
-        }
+    let caller_provider = selection
+        .and_then(|s| s.provider.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let caller_model = selection
+        .map(|s| s.model_id.trim())
+        .filter(|s| !s.is_empty());
+    if let (Some(provider), Some(model)) = (caller_provider, caller_model) {
+        return Ok((provider.to_owned(), model.to_owned()));
     }
+    let (dumped_provider, dumped_model) = dump_dsh_default_model(verified).await?;
+    let provider = caller_provider
+        .map(str::to_owned)
+        .unwrap_or(dumped_provider);
+    let model = caller_model.map(str::to_owned).unwrap_or(dumped_model);
+    Ok((provider, model))
 }
 
 struct Client {
@@ -1163,26 +962,13 @@ fn initialize_params(cwd: &Path, provider: &str, model: &str) -> InitializeParam
     }
 }
 
-fn build_spawn_env(
-    model_config: &ModelConfig,
-    attempt_dir: &Path,
-    attempt_id: &str,
-) -> Vec<(String, OsString)> {
+fn build_spawn_env(attempt_dir: &Path, attempt_id: &str) -> Vec<(String, OsString)> {
     let mut env = Vec::new();
     env.push((
         "DSH_ATTEMPT_DIR".to_owned(),
         attempt_dir.as_os_str().to_owned(),
     ));
     env.push(("DSH_ATTEMPT_ID".to_owned(), OsString::from(attempt_id)));
-    if matches!(model_config, ModelConfig::Loopback(_)) {
-        env.push((
-            "PATH".to_owned(),
-            std::env::var_os("PATH")
-                .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin")),
-        ));
-        env.push(("DSH_HOME".to_owned(), attempt_dir.as_os_str().to_owned()));
-        env.push(("HOME".to_owned(), attempt_dir.as_os_str().to_owned()));
-    }
     env
 }
 
@@ -1192,18 +978,12 @@ async fn spawn_connected(
     attempt_id: &str,
     session_id: impl Into<String>,
     timeouts: ClientTimeouts,
-    model_config: &ModelConfig,
     resolved: (&str, &str),
 ) -> Result<Connected, Refused> {
     let (resolved_provider, resolved_model) = resolved;
     let attempt_dir = AttemptDir::new()?;
-    if let ModelConfig::Loopback(config) = model_config
-        && let Err(error) = write_loopback_profile(attempt_dir.path(), config)
-    {
-        return Err(error);
-    }
     let args = [OsString::from("--profile"), OsString::from("sdk")];
-    let env = build_spawn_env(model_config, attempt_dir.path(), attempt_id);
+    let env = build_spawn_env(attempt_dir.path(), attempt_id);
     let spec = SpawnSpec {
         program: verified.canonical.as_path(),
         args: &args,
@@ -1214,11 +994,7 @@ async fn spawn_connected(
         stderr: StdioMode::Piped,
     };
     let supervisor = Supervisor::new();
-    let (spawned, stderr) = if matches!(model_config, ModelConfig::Loopback(_)) {
-        supervisor.spawn_isolated_with_stderr(spec).await
-    } else {
-        supervisor.spawn_with_stderr(spec).await
-    }
+    let (spawned, stderr) = supervisor.spawn_with_stderr(spec).await
     .map_err(|error| Refused {
         code: error.code,
         message: "DSH runtime failed to start".to_owned(),
@@ -1308,9 +1084,8 @@ impl Driver for DshDriver {
         true
     }
 
-    fn supports_catalog(&self, source: CatalogSource) -> bool {
-        matches!(source, CatalogSource::DshDriverProfile)
-            && matches!(self.model_config, ModelConfig::Loopback(_))
+    fn supports_catalog(&self, _source: CatalogSource) -> bool {
+        false
     }
 
     async fn list_models(
@@ -1318,21 +1093,7 @@ impl Driver for DshDriver {
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        let ModelConfig::Loopback(config) = &self.model_config else {
-            return Err(Refusal::Unsupported.into());
-        };
-        Ok(ModelCatalog::readonly(
-            CatalogSource::DshDriverProfile,
-            vec![ProviderInfo {
-                id: config.provider.clone(),
-                models: vec![ModelInfo {
-                    model_id: config.model.clone(),
-                    api: Some(config.api.as_str().to_owned()),
-                    base_url: Some(config.base_url.clone()),
-                }],
-            }],
-            readonly_reason::DRIVER_PINNED_DESTINATION,
-        ))
+        Err(Refusal::Unsupported.into())
     }
 
     async fn probe(
@@ -1350,15 +1111,13 @@ impl Driver for DshDriver {
         validate_transport(&binding.transport)?;
         let cwd = std::env::temp_dir();
         let attempt_id = SessionHandle::mint();
-        let (resolved_provider, resolved_model) =
-            resolve_model(&verified, &self.model_config, None).await?;
+        let (resolved_provider, resolved_model) = resolve_model(&verified, None).await?;
         let connected = spawn_connected(
             &verified,
             &cwd,
             attempt_id.as_str(),
             SESSION_ID,
             client_timeouts(self.timeouts),
-            &self.model_config,
             (&resolved_provider, &resolved_model),
         )
         .await?;
@@ -1447,14 +1206,13 @@ impl DshDriver {
         }
         let handle = SessionHandle::mint();
         let (resolved_provider, resolved_model) =
-            resolve_model(&verified, &self.model_config, options.model.as_ref()).await?;
+            resolve_model(&verified, options.model.as_ref()).await?;
         let connected = spawn_connected(
             &verified,
             &cwd,
             handle.as_str(),
             SESSION_ID,
             client_timeouts(self.timeouts),
-            &self.model_config,
             (&resolved_provider, &resolved_model),
         )
         .await?;
@@ -1866,15 +1624,6 @@ impl Session for DshSession {
 mod tests {
     use super::*;
 
-    fn loopback_config(base_url: &str) -> DshModelConfig {
-        DshModelConfig {
-            provider: "loopback".to_owned(),
-            model: "loopback-model".to_owned(),
-            api: DshApi::OpenAiCompletions,
-            base_url: base_url.to_owned(),
-        }
-    }
-
     fn verified_script(dir: &Path, name: &str, body: &str) -> VerifiedRuntime {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2023,7 +1772,7 @@ other:
             provider: Some("custom-provider".to_owned()),
             model_id: "custom-model".to_owned(),
         };
-        let resolved = resolve_model(&verified, &ModelConfig::Official, Some(&selection))
+        let resolved = resolve_model(&verified, Some(&selection))
             .await
             .expect("explicit pair skips dump-config");
         assert_eq!(
@@ -2049,7 +1798,7 @@ EOF
 "#,
         );
 
-        let default_resolved = resolve_model(&verified, &ModelConfig::Official, None)
+        let default_resolved = resolve_model(&verified, None)
             .await
             .expect("dump-config fallback");
         assert_eq!(
@@ -2061,7 +1810,7 @@ EOF
             provider: None,
             model_id: "override-model".to_owned(),
         };
-        let merged = resolve_model(&verified, &ModelConfig::Official, Some(&model_only))
+        let merged = resolve_model(&verified, Some(&model_only))
             .await
             .expect("merge caller model with dumped provider");
         assert_eq!(
@@ -2085,7 +1834,7 @@ EOF
             ("dsh-bad-utf8", "#!/bin/sh\nprintf '\\377\\376'\n"),
         ] {
             let verified = verified_script(dir.path(), name, body);
-            let error = resolve_model(&verified, &ModelConfig::Official, None)
+            let error = resolve_model(&verified, None)
                 .await
                 .expect_err("dump-config error must refuse");
             assert_eq!(error.code, Refusal::ProbeFailed, "{name}");
@@ -2102,244 +1851,26 @@ EOF
         assert!(error.message.contains("timed out"));
     }
 
-    #[tokio::test]
-    async fn loopback_spawn_env_is_minimal_and_isolates_caller_environment() {
-        const CANARY: &str = "DSH_LOOPBACK_HOST_CANARY";
-        let saved = std::env::var_os(CANARY);
-        // SAFETY: only this test mutates this process-local canary.
-        unsafe {
-            std::env::set_var(CANARY, "host-secret-canary");
-        }
+    #[test]
+    fn spawn_env_contains_only_attempt_variables() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let official_env = build_spawn_env(&ModelConfig::Official, dir.path(), "attempt-1");
-        let mut official_keys: Vec<&str> = official_env.iter().map(|(key, _)| key.as_str()).collect();
-        official_keys.sort_unstable();
-        assert_eq!(official_keys, ["DSH_ATTEMPT_DIR", "DSH_ATTEMPT_ID"]);
-
-        let loopback = ModelConfig::Loopback(Arc::new(loopback_config("http://127.0.0.1:8080/v1")));
-        let loopback_env = build_spawn_env(&loopback, dir.path(), "attempt-2");
-        let mut loopback_keys: Vec<&str> = loopback_env.iter().map(|(key, _)| key.as_str()).collect();
-        loopback_keys.sort_unstable();
-        assert_eq!(
-            loopback_keys,
-            ["DSH_ATTEMPT_DIR", "DSH_ATTEMPT_ID", "DSH_HOME", "HOME", "PATH"]
-        );
-
-        let output = dir.path().join("child-env.txt");
-        let args = [
-            OsString::from("-c"),
-            OsString::from("/usr/bin/env > \"$1\""),
-            OsString::from("sh"),
-            OsString::from(&output),
-        ];
-        let (spawned, stderr) = Supervisor::new()
-            .spawn_isolated_with_stderr(SpawnSpec {
-                program: Path::new("/bin/sh"),
-                args: &args,
-                cwd: dir.path(),
-                env: &loopback_env,
-                stdin: StdioMode::Null,
-                stdout: StdioMode::Null,
-                stderr: StdioMode::Piped,
-            })
-            .await
-            .expect("spawn isolated loopback fixture");
-        drop(stderr);
-        let (mut child, guard) = spawned.hand_over();
-        let status = child.wait().await.expect("wait for loopback fixture");
-        let proof = guard
-            .reclaim(ReclaimRequest {
-                reason: ReclaimReason::Shutdown,
-                abort: AbortObservation::NotRequested,
-                budget: ReclaimBudget::default(),
-            })
-            .await;
-        // SAFETY: only this test mutates this process-local canary.
-        unsafe {
-            match saved {
-                Some(value) => std::env::set_var(CANARY, value),
-                None => std::env::remove_var(CANARY),
-            }
-        }
-        assert!(status.success(), "loopback fixture failed: {status}");
-        assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
-        let child_env = std::fs::read_to_string(output).expect("read loopback child env");
-        assert!(child_env.contains("PATH="));
-        assert!(child_env.contains(&format!("HOME={}", dir.path().display())));
-        assert!(child_env.contains(&format!("DSH_HOME={}", dir.path().display())));
-        assert!(child_env.contains("DSH_ATTEMPT_DIR="));
-        assert!(child_env.contains("DSH_ATTEMPT_ID=attempt-2"));
-        assert!(!child_env.contains(CANARY));
-        assert!(!child_env.contains("host-secret-canary"));
-    }
-
-    #[test]
-    fn loopback_initialization_uses_the_selected_provider_and_model() {
-        let config = loopback_config("http://127.0.0.1:8080/v1");
-        let driver = DshDriver::with_model_config(config.clone()).expect("valid loopback config");
-        let ModelConfig::Loopback(shared) = &driver.model_config else {
-            panic!("loopback configuration selected");
-        };
-        assert_eq!(shared.provider, config.provider);
-        let params = initialize_params(Path::new("/tmp/run"), &shared.provider, &shared.model);
-        assert_eq!(params.provider, config.provider);
-        assert_eq!(params.model, config.model);
-        assert_eq!(driver.clone().declared(), declared_capabilities());
-    }
-
-    #[test]
-    fn catalog_support_requires_the_active_loopback_config() {
-        for driver in [DshDriver::new(), DshDriver::default()] {
-            assert!(!driver.supports_catalog(CatalogSource::DshDriverProfile));
-        }
-        let driver = DshDriver::with_model_config(loopback_config("http://127.0.0.1:8080/v1"))
-            .expect("valid loopback config");
-        assert!(driver.supports_catalog(CatalogSource::DshDriverProfile));
-        assert!(!driver.supports_catalog(CatalogSource::CodexModelList));
+        let env = build_spawn_env(dir.path(), "attempt-1");
+        let mut keys: Vec<&str> = env.iter().map(|(key, _)| key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["DSH_ATTEMPT_DIR", "DSH_ATTEMPT_ID"]);
     }
 
     #[tokio::test]
-    async fn list_models_reads_only_the_driver_loopback_profile() {
-        let config = loopback_config("http://127.0.0.1:8080/v1");
-        let driver = DshDriver::with_model_config(config.clone()).expect("valid loopback config");
-        let catalog = driver
+    async fn list_models_refuses_without_a_loopback_profile() {
+        let driver = DshDriver::new();
+        assert!(!driver.supports_catalog(CatalogSource::DshDriverProfile));
+        let error = driver
             .list_models(&RuntimeHandle::mint(), &RuntimeRegistry::new())
             .await
-            .expect("loopback catalog");
-        assert_eq!(
-            catalog,
-            ModelCatalog::readonly(
-                CatalogSource::DshDriverProfile,
-                vec![ProviderInfo {
-                    id: config.provider.clone(),
-                    models: vec![ModelInfo {
-                        model_id: config.model.clone(),
-                        api: Some("openai-completions".to_owned()),
-                        base_url: Some(config.base_url.clone()),
-                    }],
-                }],
-                readonly_reason::DRIVER_PINNED_DESTINATION,
-            )
-        );
-        assert!(!catalog.customizable);
-        assert_eq!(
-            catalog.readonly_reason.as_deref(),
-            Some("driver_pinned_destination")
-        );
+            .expect_err("production dsh has no catalog source");
+        assert_eq!(error.code, Refusal::Unsupported);
     }
 
-    #[tokio::test]
-    async fn list_models_refuses_official_profile_without_a_catalog() {
-        for driver in [DshDriver::new(), DshDriver::default()] {
-            let error = driver
-                .list_models(&RuntimeHandle::mint(), &RuntimeRegistry::new())
-                .await
-                .expect_err("official profile has no headless catalog");
-            assert_eq!(error.code, Refusal::Unsupported);
-        }
-    }
-
-    #[test]
-    fn loopback_validation_rejects_invalid_or_non_loopback_inputs() {
-        for base_url in [
-            "",
-            "example.com",
-            "ftp://127.0.0.1:8080/v1",
-            "http://example.com:8080/v1",
-            "http://127.0.0.1/v1",
-            "http://127.0.0.1:0/v1",
-            "http://127.0.0.1:65536/v1",
-            "http://user@127.0.0.1:8080/v1",
-            "http://127.0.0.1:8080/v1?key=x",
-            "http://127.0.0.1:8080/v1#x",
-            "http://127.0.0.1:8080/v2",
-            "http://[::1]/v1",
-            "http://localhost:8080/v1/",
-            " http://localhost:8080/v1",
-        ] {
-            assert_eq!(
-                DshDriver::with_model_config(loopback_config(base_url))
-                    .err()
-                    .map(|error| error.code),
-                Some(Refusal::InvalidInput),
-                "{base_url:?}"
-            );
-        }
-        for base_url in [
-            "https://localhost:443",
-            "http://[::1]:8080/v1",
-            "http://127.0.0.1:8080",
-        ] {
-            DshDriver::with_model_config(loopback_config(base_url)).expect("valid loopback config");
-        }
-        for (provider, model) in [
-            ("", "model"),
-            ("provider", " "),
-            (" provider", "model"),
-            ("provider", "model "),
-        ] {
-            let mut config = loopback_config("http://localhost:8080/v1");
-            config.provider = provider.to_owned();
-            config.model = model.to_owned();
-            assert_eq!(
-                DshDriver::with_model_config(config)
-                    .err()
-                    .map(|error| error.code),
-                Some(Refusal::InvalidInput)
-            );
-        }
-    }
-
-    #[test]
-    fn private_profile_contains_only_the_selected_provider_and_no_credentials() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let mut config = loopback_config("http://127.0.0.1:8080/v1");
-        config.provider = "loopback:\"quoted\"".to_owned();
-        config.api = DshApi::AnthropicMessages;
-        write_loopback_profile(dir.path(), &config).expect("write profile");
-        let path = dir.path().join("profiles/sdk/cordis.patch.yml");
-        let text = std::fs::read_to_string(&path).expect("read profile");
-        let patch: Value = serde_json::from_str(&text).expect("profile is valid YAML/JSON");
-        assert_eq!(patch.as_array().expect("patch list").len(), 2);
-        let providers = patch[0]["config"]["providers"]
-            .as_object()
-            .expect("providers");
-        assert_eq!(providers.len(), 1);
-        let provider = &providers[&config.provider];
-        assert_eq!(provider["api"], "anthropic-messages");
-        assert_eq!(provider["baseURL"], config.base_url);
-        assert!(provider["models"].get(&config.model).is_some());
-        assert_eq!(
-            patch[1]["config"],
-            json!({"provider": config.provider, "model": config.model})
-        );
-        let lower = text.to_ascii_lowercase();
-        for forbidden in ["apikey", "apikeyenv", "credential", "fallback", "deepseek"] {
-            assert!(!lower.contains(forbidden), "profile contains {forbidden}");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(path)
-                    .expect("profile metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-            for directory in [dir.path().join("profiles"), dir.path().join("profiles/sdk")] {
-                assert_eq!(
-                    std::fs::metadata(directory)
-                        .expect("profile directory metadata")
-                        .permissions()
-                        .mode()
-                        & 0o777,
-                    0o700
-                );
-            }
-        }
-    }
     #[cfg(all(unix, test))]
     #[tokio::test]
     async fn close_retains_failed_proof_for_retry() {

@@ -28,6 +28,7 @@ use agents_hub::{
     Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession};
+use agents_hub_dev::{OmpRpcLoopbackConfig, OmpRpcLoopbackDriver};
 use agents_hub_loopback::LoopbackServer;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -456,16 +457,6 @@ async fn run_case(
         )
         .expect("verified omp wrapper"),
     );
-    let driver = OmpRpcDriver::new();
-    let cwd = private_dir(&case_root.join("work")).expect("case cwd");
-    let session = driver
-        .open(
-            &runtime,
-            &registry,
-            SessionOptions::new(cwd.clone()).with_profile(SessionProfile::PureReasoning),
-        )
-        .await
-        .expect("open omp session");
     let base_url = if case == "model-unreadable" {
         "http://127.0.0.1:99999/v1".to_owned()
     } else {
@@ -477,6 +468,21 @@ async fn run_case(
         api: "openai-completions".to_owned(),
         base_url,
     };
+    let driver = OmpRpcLoopbackDriver::new(OmpRpcLoopbackConfig {
+        provider: destination.provider.clone(),
+        model_id: destination.model_id.clone(),
+        api: destination.api.clone(),
+        base_url: destination.base_url.clone(),
+    });
+    let cwd = private_dir(&case_root.join("work")).expect("case cwd");
+    let session = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(cwd.clone()).with_profile(SessionProfile::PureReasoning),
+        )
+        .await
+        .expect("open omp session");
     let pure = PureReasoning::new(
         destination,
         r#"{"ok":true}"#.to_owned(),
@@ -559,7 +565,18 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
         )
         .expect("verified omp wrapper"),
     );
-    let driver = OmpRpcDriver::new();
+    let destination = Destination {
+        provider: "loopback".to_owned(),
+        model_id: "loopback-model".to_owned(),
+        api: "openai-completions".to_owned(),
+        base_url: server.base_url(),
+    };
+    let driver = OmpRpcLoopbackDriver::new(OmpRpcLoopbackConfig {
+        provider: destination.provider.clone(),
+        model_id: destination.model_id.clone(),
+        api: destination.api.clone(),
+        base_url: destination.base_url.clone(),
+    });
     let cwd = private_dir(&positive_root.join("work")).expect("positive cwd");
     let session = driver
         .open(
@@ -569,12 +586,6 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
         )
         .await
         .expect("open omp session");
-    let destination = Destination {
-        provider: "loopback".to_owned(),
-        model_id: "loopback-model".to_owned(),
-        api: "openai-completions".to_owned(),
-        base_url: server.base_url(),
-    };
     let pure = PureReasoning::new(
         destination,
         r#"{"ok":true,"at":"@safe"}"#.to_owned(),

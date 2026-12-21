@@ -24,7 +24,7 @@ use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
     Driver, DriverId, FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
     TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
@@ -121,71 +121,6 @@ impl RpcWriteObservation {
     pub fn prompts(&self) -> u64 {
         self.prompts.load(Ordering::SeqCst)
     }
-}
-
-fn is_loopback_base_url(url: &str) -> bool {
-    if url.is_empty()
-        || url.trim() != url
-        || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return false;
-    }
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return false;
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let valid_port = |port: &str| {
-        !port.is_empty()
-            && port.bytes().all(|byte| byte.is_ascii_digit())
-            && port.parse::<u16>().is_ok_and(|port| port > 0)
-    };
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((host, suffix)) = bracketed.split_once(']') else {
-            return false;
-        };
-        if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(valid_port) {
-            return false;
-        }
-        return host.parse::<std::net::Ipv6Addr>().is_ok_and(|addr| {
-            addr.is_loopback()
-                || addr.is_unspecified()
-                || addr
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
-        });
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (authority, None),
-    };
-    if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
-        return false;
-    }
-    if let Some(port) = port
-        && !valid_port(port)
-    {
-        return false;
-    }
-    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
-        return v4.is_loopback() || v4.is_unspecified();
-    }
-    host.strip_suffix('.')
-        .unwrap_or(host)
-        .eq_ignore_ascii_case("localhost")
-}
-
-fn isolated_fixture_env(home: &Path) -> Vec<(String, OsString)> {
-    let mut env = vec![("HOME".to_owned(), home.as_os_str().to_owned())];
-    if let Some(path) = std::env::var_os("PATH") {
-        env.push(("PATH".to_owned(), path));
-    }
-    env
 }
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
@@ -299,13 +234,6 @@ pub struct OmpRpcDriver {
     timeouts: Timeouts,
 }
 
-/// Test-only driver wrapper whose catalog read uses a private HOME.
-#[derive(Debug, Clone)]
-pub struct OmpRpcCatalogDriver {
-    timeouts: Timeouts,
-    catalog_home: PathBuf,
-}
-
 impl Default for OmpRpcDriver {
     fn default() -> Self {
         Self::new()
@@ -313,12 +241,11 @@ impl Default for OmpRpcDriver {
 }
 
 impl OmpRpcDriver {
-    fn open_with_isolation(
+    fn open_session(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
-        isolate_home: bool,
     ) -> Result<Box<dyn Session>, Refused> {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
@@ -357,7 +284,6 @@ impl OmpRpcDriver {
             writes: Arc::new(RpcWriteObservation::default()),
             runtime: runtime.clone(),
             registry: registry.clone(),
-            isolate_home,
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_complete: AsyncMutex::new(None),
@@ -392,29 +318,6 @@ impl OmpRpcDriver {
         self
     }
 
-    /// Creates a test driver whose catalog read uses `home` instead of the ambient `HOME`.
-    #[must_use]
-    pub fn with_catalog_home(home: impl Into<PathBuf>) -> OmpRpcCatalogDriver {
-        OmpRpcCatalogDriver {
-            timeouts: Timeouts::default(),
-            catalog_home: home.into(),
-        }
-    }
-}
-
-impl OmpRpcCatalogDriver {
-    /// Overrides the catalog read budget without changing command/ready/result bounds.
-    #[must_use]
-    pub fn with_catalog_timeout(mut self, catalog: Duration) -> Self {
-        self.timeouts.catalog = catalog;
-        self
-    }
-
-    fn base(&self) -> OmpRpcDriver {
-        OmpRpcDriver {
-            timeouts: self.timeouts,
-        }
-    }
 }
 
 fn write_private_overlay(path: &Path) -> Result<(), Refused> {
@@ -560,7 +463,6 @@ async fn read_catalog(
     runtime: &RuntimeHandle,
     registry: &RuntimeRegistry,
     timeouts: Timeouts,
-    catalog_home: Option<&Path>,
     require_catalog_binding: bool,
 ) -> Result<ModelCatalog, Refused> {
     let verified = registry.resolve(runtime)?;
@@ -614,28 +516,17 @@ async fn read_catalog(
         "--offline",
     ];
     let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
-    let mut env = Vec::new();
-    if let Some(home) = catalog_home {
-        env.push(("HOME".to_owned(), home.as_os_str().to_owned()));
-        if let Some(path) = std::env::var_os("PATH") {
-            env.push(("PATH".to_owned(), path));
-        }
-    }
     let spec = SpawnSpec {
         program: verified.canonical.as_path(),
         args: &args,
         cwd: cwd.path(),
-        env: &env,
+        env: &[],
         stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: StdioMode::Piped,
     };
     let supervisor = Supervisor::new();
-    let (spawned, stderr) = if catalog_home.is_some() {
-        supervisor.spawn_isolated_with_stderr(spec).await
-    } else {
-        supervisor.spawn_with_stderr(spec).await
-    }
+    let (spawned, stderr) = supervisor.spawn_with_stderr(spec).await
     .map_err(|error| Refused {
         code: Refusal::SpawnFailed,
         message: "omp RPC catalog process failed to start".to_owned(),
@@ -803,7 +694,7 @@ impl Driver for OmpRpcDriver {
             ));
         }
         let started = Instant::now();
-        read_catalog(runtime, registry, self.timeouts, None, false).await?;
+        read_catalog(runtime, registry, self.timeouts, false).await?;
         let support = self.support();
         Ok(ProbeReport {
             runtime: runtime.clone(),
@@ -824,7 +715,7 @@ impl Driver for OmpRpcDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        read_catalog(runtime, registry, self.timeouts, None, true).await
+        read_catalog(runtime, registry, self.timeouts, true).await
     }
 
     async fn open(
@@ -834,79 +725,7 @@ impl Driver for OmpRpcDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
-        let session = self.open_with_isolation(runtime, registry, options, false)?;
-        Ok(crate::contracts::bound_session(session, timeout))
-    }
-}
-
-#[async_trait]
-impl Driver for OmpRpcCatalogDriver {
-    fn id(&self) -> DriverId {
-        self.base().id()
-    }
-
-    fn transport(&self) -> Transport {
-        self.base().transport()
-    }
-
-    fn declared(&self) -> Capabilities {
-        self.base().declared()
-    }
-
-    fn support(&self) -> CapabilitySupportSet {
-        self.base().support()
-    }
-
-    fn supported_profiles(&self) -> Vec<SessionProfile> {
-        self.base().supported_profiles()
-    }
-
-    fn pure_reasoning_support(&self) -> PureReasoningSupport {
-        self.base().pure_reasoning_support()
-    }
-
-    fn structured_shot_support(&self) -> StructuredShotSupport {
-        self.base().structured_shot_support()
-    }
-
-    fn supports_catalog(&self, source: CatalogSource) -> bool {
-        self.base().supports_catalog(source)
-    }
-
-    async fn probe(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-        profile: SessionProfile,
-    ) -> Result<ProbeReport, Refused> {
-        self.base().probe(runtime, registry, profile).await
-    }
-
-    async fn list_models(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-    ) -> Result<ModelCatalog, Refused> {
-        read_catalog(
-            runtime,
-            registry,
-            self.timeouts,
-            Some(self.catalog_home.as_path()),
-            true,
-        )
-        .await
-    }
-
-    async fn open(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-        options: SessionOptions,
-    ) -> Result<Box<dyn Session>, Refused> {
-        let timeout = crate::contracts::admit(self, &options)?;
-        let session = self
-            .base()
-            .open_with_isolation(runtime, registry, options, true)?;
+        let session = self.open_session(runtime, registry, options)?;
         Ok(crate::contracts::bound_session(session, timeout))
     }
 }
@@ -1722,34 +1541,7 @@ async fn send_prompt(
     })
 }
 
-fn render_models(consent: &Destination) -> String {
-    let quoted = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
-    [
-        "providers:".to_owned(),
-        format!("  {}:", quoted(&consent.provider)),
-        format!("    baseUrl: {}", quoted(&consent.base_url)),
-        format!("    api: {}", quoted(&consent.api)),
-        "    auth: none".to_owned(),
-        "    serverSideFallback: false".to_owned(),
-        "    models:".to_owned(),
-        format!("      - id: {}", quoted(&consent.model_id)),
-        format!("        name: {}", quoted(&consent.model_id)),
-        format!("        api: {}", quoted(&consent.api)),
-        "        reasoning: false".to_owned(),
-        "        input: [text]".to_owned(),
-        "        contextWindow: 8192".to_owned(),
-        "        maxTokens: 256".to_owned(),
-        "        cost:".to_owned(),
-        "          input: 0".to_owned(),
-        "          output: 0".to_owned(),
-        "          cacheRead: 0".to_owned(),
-        "          cacheWrite: 0".to_owned(),
-        String::new(),
-    ]
-    .join("\n")
-}
-
-fn render_overlay(consent: &Destination, isolate_home: bool) -> String {
+fn render_overlay(consent: &Destination) -> String {
     let quoted = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
     let pinned = format!("{}/{}", consent.provider, consent.model_id);
     let mut lines = vec![
@@ -1762,11 +1554,6 @@ fn render_overlay(consent: &Destination, isolate_home: bool) -> String {
         format!("  {}:", quoted(&consent.provider)),
         "    serverSideFallback: false".to_owned(),
     ];
-    if isolate_home {
-        lines.push(format!("    api: {}", quoted(&consent.api)));
-        lines.push(format!("    baseUrl: {}", quoted(&consent.base_url)));
-        lines.push(format!("    model: {}", quoted(&consent.model_id)));
-    }
     lines.extend([
         "advisor:".to_owned(),
         "  enabled: false".to_owned(),
@@ -1883,7 +1670,6 @@ pub struct OmpRpcSession {
     writes: Arc<RpcWriteObservation>,
     runtime: RuntimeHandle,
     registry: RuntimeRegistry,
-    isolate_home: bool,
     closed: AtomicBool,
     active: AtomicBool,
     cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
@@ -1917,10 +1703,7 @@ impl OmpRpcSession {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
         let run_dir = create_run_dir()?;
-        let isolate_home = self.isolate_home
-            || is_loopback_base_url(&consent.base_url)
-            || !pure_omp::readable_base_url(&consent.base_url);
-        let result = Self::create_process_in(&verified, &run_dir, consent, isolate_home).await;
+        let result = Self::create_process_in(&verified, &run_dir, consent).await;
         match result {
             Ok(mut process) => {
                 process.run_dir = Some(run_dir);
@@ -1937,7 +1720,6 @@ impl OmpRpcSession {
         verified: &VerifiedRuntime,
         cwd: &Path,
         consent: &Destination,
-        isolate_home: bool,
     ) -> Result<Process, Refused> {
         let env_file = cwd.join(".env");
         let overlay_file = cwd.join("overlay.yml");
@@ -1947,20 +1729,9 @@ impl OmpRpcSession {
                 "omp RPC run directory cannot be prepared",
             )
         })?;
-        let overlay = render_overlay(consent, isolate_home);
+        let overlay = render_overlay(consent);
         fs::write(&overlay_file, overlay)
             .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC overlay cannot be written"))?;
-        if isolate_home {
-            let models_dir = cwd.join(".omp/agent");
-            fs::create_dir_all(&models_dir).map_err(|_| {
-                refused(
-                    Refusal::SpawnFailed,
-                    "omp RPC catalog directory cannot be written",
-                )
-            })?;
-            fs::write(models_dir.join("models.yml"), render_models(consent))
-                .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC catalog cannot be written"))?;
-        }
         let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
         let pinned_model = format!("{}/{}", consent.provider, consent.model_id);
         let overlay_arg = overlay_path.to_string_lossy().into_owned();
@@ -1992,26 +1763,17 @@ impl OmpRpcSession {
             "--offline",
         ];
         let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
-        let env = if isolate_home {
-            isolated_fixture_env(cwd)
-        } else {
-            Vec::new()
-        };
         let spec = SpawnSpec {
             program: verified.canonical.as_path(),
             args: &args,
             cwd,
-            env: &env,
+            env: &[],
             stdin: StdioMode::Piped,
             stdout: StdioMode::Piped,
             stderr: StdioMode::Piped,
         };
         let supervisor = Supervisor::new();
-        let (spawned, stderr) = if isolate_home {
-            supervisor.spawn_isolated_with_stderr(spec).await
-        } else {
-            supervisor.spawn_with_stderr(spec).await
-        }
+        let (spawned, stderr) = supervisor.spawn_with_stderr(spec).await
         .map_err(|error| Refused {
             code: Refusal::SpawnFailed,
             message: "omp RPC process failed to start".to_owned(),
@@ -2311,7 +2073,6 @@ mod tests {
             writes: Arc::new(super::RpcWriteObservation::default()),
             runtime: crate::RuntimeHandle::mint(),
             registry: RuntimeRegistry::new(),
-            isolate_home: false,
             closed: AtomicBool::new(true),
             active: AtomicBool::new(false),
             cancel_complete: Mutex::new(None),
@@ -2685,7 +2446,7 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "http://127.0.0.1:43117/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, true)
+        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent)
             .await
             .expect("spawn");
         assert!(
@@ -2776,90 +2537,6 @@ mod tests {
     }
 
     #[test]
-    fn catalog_binds_the_consented_provider_and_model() {
-        let consent = crate::Destination {
-            provider: "loopback".to_owned(),
-            model_id: "synthetic-model".to_owned(),
-            api: "openai-completions".to_owned(),
-            base_url: "http://127.0.0.1:43117/v1".to_owned(),
-        };
-        let catalog = super::render_models(&consent);
-        assert!(catalog.contains("\"loopback\":"));
-        assert!(catalog.contains("baseUrl: \"http://127.0.0.1:43117/v1\""));
-        assert!(catalog.contains("api: \"openai-completions\""));
-        assert!(catalog.contains("auth: none"));
-        assert!(catalog.contains("- id: \"synthetic-model\""));
-        assert!(!catalog.contains("apiKey"));
-        assert!(!catalog.contains("https://"));
-    }
-
-    #[test]
-    fn is_loopback_base_url_checks_strict_host_and_port() {
-        for url in [
-            "http://127.0.0.1/v1",
-            "http://127.0.0.1:43117/v1",
-            "http://127.0.0.2/v1",
-            "http://0.0.0.0/v1",
-            "https://127.0.0.1:8443/v1?x=1",
-            "http://localhost/v1",
-            "http://localhost./v1",
-            "http://localhost:8080/v1",
-            "HTTPS://LOCALHOST:443/v1",
-            "http://LocalHost/v1",
-            "http://[::1]/v1",
-            "http://[::1]:8080/v1",
-            "http://[0:0:0:0:0:0:0:1]/v1",
-            "http://[::ffff:127.0.0.1]/v1",
-            "http://[::]/v1",
-            "https://[::1]:443/v1#frag",
-            "http://127.0.0.1",
-            "http://localhost",
-            "http://[::1]",
-        ] {
-            assert!(
-                super::is_loopback_base_url(url),
-                "expected loopback for {url:?}"
-            );
-        }
-        for url in [
-            "",
-            "http://",
-            "https://",
-            "127.0.0.1:8080",
-            "localhost:8080/v1",
-            "ftp://127.0.0.1/v1",
-            "file://localhost/etc/passwd",
-            "http://127.0.0.1.evil.example/v1",
-            "http://notlocalhost/v1",
-            "http://localhost../v1",
-            "http://localhost.evil.example/v1",
-            "https://api.stepfun.com/v1",
-            "http://user@127.0.0.1/v1",
-            "http://127.0.0.1@evil.example/v1",
-            "http://user:pass@localhost:8080/v1",
-            "http://[::1]:0/v1",
-            "http://[::1]:65536/v1",
-            "http://[::1]:+80/v1",
-            "http://[::1]:abc/v1",
-            "http://[::1/v1",
-            "http://::1/v1",
-            "http://[::2]/v1",
-            "http://127.0.0.1:0/v1",
-            "http://127.0.0.1:65536/v1",
-            "http://127.0.0.1:+80/v1",
-            "http://127.0.0.1:abc/v1",
-            "https://[:::]",
-            " http://127.0.0.1/v1",
-            "http://127.0.0.1/v1\n",
-        ] {
-            assert!(
-                !super::is_loopback_base_url(url),
-                "expected non-loopback for {url:?}"
-            );
-        }
-    }
-
-    #[test]
     fn host_auth_overlay_omits_synthetic_model_overrides() {
         let consent = crate::Destination {
             provider: "stepfun-cn".to_owned(),
@@ -2867,7 +2544,7 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "https://api.stepfun.com/v1".to_owned(),
         };
-        let host_overlay = super::render_overlay(&consent, false);
+        let host_overlay = super::render_overlay(&consent);
         assert!(host_overlay.contains("enabledModels:\n  - \"stepfun-cn/step-3.5-flash\""));
         assert!(host_overlay.contains("retry:\n  modelFallback: false\n  fallbackOn: any"));
         assert!(host_overlay.contains("\"stepfun-cn\":\n    serverSideFallback: false"));
@@ -2883,11 +2560,6 @@ mod tests {
         assert!(!host_overlay.contains("\n    model:"));
         assert!(!host_overlay.contains("auth: none"));
         assert!(!host_overlay.contains("maxTokens: 256"));
-
-        let loopback_overlay = super::render_overlay(&consent, true);
-        assert!(loopback_overlay.contains("api: \"openai-completions\""));
-        assert!(loopback_overlay.contains("baseUrl: \"https://api.stepfun.com/v1\""));
-        assert!(loopback_overlay.contains("model: \"step-3.5-flash\""));
     }
 
     #[cfg(all(unix, test))]
@@ -2915,7 +2587,7 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "https://api.stepfun.com/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, false)
+        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent)
             .await
             .expect("spawn");
         assert_eq!(

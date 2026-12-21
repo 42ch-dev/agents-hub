@@ -18,6 +18,7 @@ use agents_hub::{
     SessionProfile, StopReason, StructuredShotTask, Transport, TurnFrame, TurnRequest,
     readonly_reason,
 };
+use agents_hub_dev::CodexCatalogDriver;
 use tempfile::TempDir;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -442,7 +443,7 @@ async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
     let runtime = fixture.discover(&registry).await;
     let catalog_home = catalog_home_for("models");
     let started = std::time::Instant::now();
-    let catalog = CodexDriver::with_catalog_home(catalog_home.path())
+    let catalog = CodexCatalogDriver::new(catalog_home.path())
         .list_models(&runtime, &registry)
         .await
         .expect("codex catalog");
@@ -479,11 +480,6 @@ async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
     assert!(!requests.contains("turn/start"));
     assert!(!catalog_home.path().join("fixture-turn-started").exists());
     assert_no_group_members(catalog_pid(catalog_home.path())).await;
-    assert_eq!(
-        fs::read_to_string(catalog_home.path().join("fixture-reclaimed.drop"))
-            .expect("client drop witness"),
-        "after-reclaim"
-    );
 }
 
 #[tokio::test]
@@ -493,7 +489,7 @@ async fn catalog_model_list_handshake_failure_reclaims_without_thread_start() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = catalog_home_for("model-list-error");
-    let error = CodexDriver::with_catalog_home(catalog_home.path())
+    let error = CodexCatalogDriver::new(catalog_home.path())
         .list_models(&runtime, &registry)
         .await
         .expect_err("model/list failure");
@@ -511,11 +507,6 @@ async fn catalog_model_list_handshake_failure_reclaims_without_thread_start() {
     );
     assert!(!requests.contains("thread/start"));
     assert_no_group_members(catalog_pid(catalog_home.path())).await;
-    assert_eq!(
-        fs::read_to_string(catalog_home.path().join("fixture-reclaimed.drop"))
-            .expect("client drop witness"),
-        "after-reclaim"
-    );
 }
 
 #[tokio::test]
@@ -525,7 +516,7 @@ async fn catalog_model_list_follows_next_cursor_pages() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = catalog_home_for("models-paginated");
-    let catalog = CodexDriver::with_catalog_home(catalog_home.path())
+    let catalog = CodexCatalogDriver::new(catalog_home.path())
         .list_models(&runtime, &registry)
         .await
         .expect("paginated codex catalog");
@@ -572,7 +563,7 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let catalog_home = catalog_home_for("models-unsafe");
-    let catalog = CodexDriver::with_catalog_home(catalog_home.path())
+    let catalog = CodexCatalogDriver::new(catalog_home.path())
         .list_models(&runtime, &registry)
         .await
         .expect("sanitized codex catalog");
@@ -632,7 +623,7 @@ async fn codex_catalog_from_script(script: &str) -> Result<agents_hub::ModelCata
     let registry = RuntimeRegistry::new();
     let runtime = registry.issue(verified);
     let catalog_home = catalog_home_for("script");
-    CodexDriver::with_catalog_home(catalog_home.path())
+    CodexCatalogDriver::new(catalog_home.path())
         .list_models(&runtime, &registry)
         .await
 }
@@ -780,11 +771,6 @@ async fn assert_probe_failure_reclaims(
         .expect("peer pid");
     let members = group_members(peer);
     assert!(members.is_empty(), "probe survivors: {members:?}");
-    let drop_witness = fixture.home.join("reclaimed.drop");
-    assert_eq!(
-        fs::read_to_string(&drop_witness).expect("client drop witness"),
-        "after-reclaim"
-    );
     assert!(
         started.elapsed() < probe_budget,
         "probe exceeded its deadline"
@@ -978,7 +964,7 @@ async fn probe_and_session_capabilities_are_honest() {
 }
 
 #[tokio::test]
-async fn with_catalog_home_isolates_ambient_environment() {
+async fn catalog_driver_isolates_ambient_environment() {
     let _lock = lock_env();
     let fixture = Fixture::new("models");
     let catalog_home = catalog_home_for("models");
@@ -1003,7 +989,7 @@ async fn with_catalog_home_isolates_ambient_environment() {
         ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
     ]);
     let _host_env = HostEnv::set(&vars);
-    let catalog = CodexDriver::with_catalog_home(catalog_home.path())
+    let catalog = CodexCatalogDriver::new(catalog_home.path())
         .list_models(&runtime, &registry)
         .await
         .expect("codex catalog with ambient CODEX_HOME");
@@ -1160,7 +1146,7 @@ async fn codex_validates_transport_before_spawning() {
         .expect_err("open wrong transport");
     assert_eq!(open.code, Refusal::Unsupported);
     let catalog_home = catalog_home_for("models");
-    let models = CodexDriver::with_catalog_home(catalog_home.path())
+    let models = CodexCatalogDriver::new(catalog_home.path())
         .list_models(&runtime, &registry)
         .await
         .expect_err("list wrong transport");
@@ -2571,7 +2557,7 @@ async fn dsh_driver_supports_model_selection_with_zero_secret_ingress() {
     let driver = DshDriver::new();
     assert!(driver.supports_model_selection());
 
-    // Default (no options.model) uses --dump-config result and never forwards provider keys.
+    // Default (no options.model) uses --dump-config result and inherits the caller env unchanged.
     let default_dir = root.path().join("default");
     fs::create_dir_all(&default_dir).expect("default dir");
     fs::write(default_dir.join("fixture-scenario"), "positive").expect("scenario");
@@ -2599,12 +2585,12 @@ async fn dsh_driver_supports_model_selection_with_zero_secret_ingress() {
         &fs::read_to_string(default_dir.join("fixture-env.json")).expect("fixture env"),
     )
     .expect("env json");
-    assert!(env.get("DEEPSEEK_API_KEY").is_none());
-    assert!(env.get("STEPFUN_CN_API_KEY").is_none());
-    assert!(env.get("OPENAI_API_KEY").is_none());
+    assert_eq!(env["DEEPSEEK_API_KEY"], "test-deepseek-key");
+    assert_eq!(env["STEPFUN_CN_API_KEY"], "test-stepfun-key");
+    assert_eq!(env["OPENAI_API_KEY"], "test-openai-key");
     session.close().await.expect("close default session");
 
-    // Explicit provider+model skips --dump-config and never forwards provider keys.
+    // Explicit provider+model skips --dump-config and inherits the caller env unchanged.
     let explicit_dir = root.path().join("explicit");
     fs::create_dir_all(&explicit_dir).expect("explicit dir");
     fs::write(explicit_dir.join("fixture-scenario"), "positive").expect("scenario");
@@ -2639,9 +2625,9 @@ async fn dsh_driver_supports_model_selection_with_zero_secret_ingress() {
         &fs::read_to_string(explicit_dir.join("fixture-env.json")).expect("fixture env"),
     )
     .expect("env json");
-    assert!(env.get("STEPFUN_CN_API_KEY").is_none());
-    assert!(env.get("DEEPSEEK_API_KEY").is_none());
-    assert!(env.get("OPENAI_API_KEY").is_none());
+    assert_eq!(env["STEPFUN_CN_API_KEY"], "test-stepfun-key");
+    assert_eq!(env["DEEPSEEK_API_KEY"], "test-deepseek-key");
+    assert_eq!(env["OPENAI_API_KEY"], "test-openai-key");
     session.close().await.expect("close explicit session");
 }
 

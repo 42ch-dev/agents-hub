@@ -4,9 +4,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
 use agents_hub::{
-    AcpDriver, CatalogBinding, CatalogSource, Driver, DshApi, DshDriver, DshModelConfig,
-    ModelCatalog, ModelInfo, ProfileBinding, ProviderInfo, Refusal, RuntimeRegistry, Sdk,
-    SessionProfile, Transport, VerifiedRuntime, readonly_reason,
+    AcpDriver, CatalogBinding, CatalogSource, Driver, DshDriver, ProfileBinding, Refusal,
+    RuntimeRegistry, Sdk, SessionProfile, Transport, VerifiedRuntime,
 };
 
 fn write_executable(path: &std::path::Path, script: &str) {
@@ -72,7 +71,7 @@ async fn list_models_refuses_unsupported_without_spawning_or_sending_rpcs() {
 }
 
 #[tokio::test]
-async fn dsh_official_catalog_refuses_without_spawning_and_loopback_catalog_remains() {
+async fn dsh_catalog_refuses_without_spawning() {
     let root = tempfile::tempdir().expect("temp root");
     let marker = root.path().join("spawned");
     let wrapper = root.path().join("dsh-spawn-recorder");
@@ -108,31 +107,5 @@ async fn dsh_official_catalog_refuses_without_spawning_and_loopback_catalog_rema
         !marker.exists(),
         "dsh official list_models must not spawn dsh --dump-config"
     );
-
-    let config = DshModelConfig {
-        provider: "loopback".to_owned(),
-        model: "loopback-model".to_owned(),
-        api: DshApi::OpenAiCompletions,
-        base_url: "http://127.0.0.1:8080/v1".to_owned(),
-    };
-    let driver = DshDriver::with_model_config(config.clone()).expect("loopback config");
-    let catalog = driver
-        .list_models(&runtime, &registry)
-        .await
-        .expect("loopback catalog");
-    assert_eq!(
-        catalog,
-        ModelCatalog::readonly(
-            CatalogSource::DshDriverProfile,
-            vec![ProviderInfo {
-                id: config.provider.clone(),
-                models: vec![ModelInfo {
-                    model_id: config.model.clone(),
-                    api: Some("openai-completions".to_owned()),
-                    base_url: Some(config.base_url.clone()),
-                }],
-            }],
-            readonly_reason::DRIVER_PINNED_DESTINATION,
-        )
-    );
+    assert!(!DshDriver::new().supports_catalog(CatalogSource::DshDriverProfile));
 }

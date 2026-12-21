@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agents_hub::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
-use agents_hub::{DshApi, DshDriver, DshModelConfig};
+use agents_hub_dev::{DshApi, DshLoopbackDriver, DshModelConfig};
 use agents_hub::{
     Driver, FrameSink, PermissionMode, ProfileBinding, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
     Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
@@ -327,7 +327,7 @@ async fn runtime_open(
     let home = PrivateHome::new(label)?;
     let dir = home.0.path().join("run");
     fs::create_dir_all(&dir)?;
-    let driver = DshDriver::with_model_config(DshModelConfig {
+    let driver = DshLoopbackDriver::with_model_config(DshModelConfig {
         provider: "loopback".to_owned(),
         model: "loopback-model".to_owned(),
         api: DshApi::OpenAiCompletions,

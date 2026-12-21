@@ -1,0 +1,129 @@
+use std::any::Any;
+use std::fs;
+use std::path::Path;
+
+use agents_hub::supervise::ReclaimProof;
+use agents_hub::{
+    Attestation, Capabilities, CatalogBinding, FrameSink, ProfileBinding, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, TurnOutcome,
+    TurnRequest, VerifiedRuntime,
+};
+use async_trait::async_trait;
+use tempfile::TempDir;
+
+pub(crate) fn refused(message: &str) -> Refused {
+    Refused {
+        code: Refusal::SpawnFailed,
+        message: message.to_owned(),
+        source: None,
+    }
+}
+
+pub(crate) fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+pub(crate) fn write_wrapper(dir: &Path, body: &str) -> Result<std::path::PathBuf, Refused> {
+    let path = dir.join("program");
+    fs::write(&path, body).map_err(|_| refused("dev wrapper script cannot be written"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .map_err(|_| refused("dev wrapper script cannot be made executable"))?;
+    }
+    Ok(path)
+}
+
+pub(crate) fn wrapper_registry(
+    original: &VerifiedRuntime,
+    program: &Path,
+) -> Result<(RuntimeRegistry, RuntimeHandle), Refused> {
+    let bindings = original
+        .bindings
+        .iter()
+        .map(|binding| ProfileBinding {
+            id: binding.id.clone(),
+            profiles: binding.profiles.clone(),
+            transport: binding.transport.clone(),
+        })
+        .collect();
+    let catalog = original.catalog.as_ref().map(|catalog| CatalogBinding {
+        binding: catalog.binding.clone(),
+        source: catalog.source,
+    });
+    let verified =
+        VerifiedRuntime::verify(original.entry_id.clone(), bindings, catalog, program)?;
+    let registry = RuntimeRegistry::new();
+    let handle = registry.issue(verified);
+    Ok((registry, handle))
+}
+
+type TurnHook = Box<dyn Fn(&TurnRequest) -> Result<(), Refused> + Send + Sync>;
+
+/// Keeps the generated wrapper script alive for the lifetime of the session.
+pub(crate) struct GuardedSession {
+    inner: Box<dyn Session>,
+    _guard: TempDir,
+    hook: Option<TurnHook>,
+}
+
+impl GuardedSession {
+    pub(crate) fn new(inner: Box<dyn Session>, guard: TempDir) -> Self {
+        Self {
+            inner,
+            _guard: guard,
+            hook: None,
+        }
+    }
+
+    pub(crate) fn with_turn_hook(
+        mut self,
+        hook: impl Fn(&TurnRequest) -> Result<(), Refused> + Send + Sync + 'static,
+    ) -> Self {
+        self.hook = Some(Box::new(hook));
+        self
+    }
+}
+
+#[async_trait]
+impl Session for GuardedSession {
+    fn as_any(&self) -> &dyn Any {
+        self.inner.as_any()
+    }
+
+    fn id(&self) -> SessionHandle {
+        self.inner.id()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn pure_reasoning_support(&self) -> PureReasoningSupport {
+        self.inner.pure_reasoning_support()
+    }
+
+    async fn attest(&self) -> Result<Attestation, Refused> {
+        self.inner.attest().await
+    }
+
+    async fn turn(
+        &self,
+        request: TurnRequest,
+        sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
+        if let Some(hook) = &self.hook {
+            hook(&request)?;
+        }
+        self.inner.turn(request, sink).await
+    }
+
+    async fn cancel(&self) -> Result<(), Refused> {
+        self.inner.cancel().await
+    }
+
+    async fn close(&self) -> Result<ReclaimProof, Refused> {
+        self.inner.close().await
+    }
+}

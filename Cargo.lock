@@ -84,11 +84,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "agents-hub-dev"
+version = "0.1.0-alpha.0"
+dependencies = [
+ "agents-hub",
+ "async-trait",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "agents-hub-fixtures"
 version = "0.1.0-alpha.0"
 dependencies = [
  "agent-client-protocol",
  "agents-hub",
+ "agents-hub-dev",
  "codex-codes",
  "serde",
  "serde_json",
@@ -102,6 +113,7 @@ name = "agents-hub-loopback"
 version = "0.1.0-alpha.0"
 dependencies = [
  "agents-hub",
+ "agents-hub-dev",
  "serde_json",
  "tempfile",
  "tokio",

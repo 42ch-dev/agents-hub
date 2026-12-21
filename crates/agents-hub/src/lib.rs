@@ -82,11 +82,11 @@ pub use native::dsh_monotonic_ns;
 #[cfg(feature = "claude")]
 pub use native::{ClaudeDriver, ClaudeSession};
 #[cfg(feature = "codex")]
-pub use native::{CodexCatalogDriver, CodexDriver, CodexSession};
+pub use native::{CodexDriver, CodexSession};
 #[cfg(feature = "dsh")]
-pub use native::{DshApi, DshDriver, DshModelConfig, DshSession, DshTimeouts};
+pub use native::{DshDriver, DshSession, DshTimeouts};
 #[cfg(feature = "omp-rpc")]
-pub use native::{OmpRpcCatalogDriver, OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
+pub use native::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 #[cfg(feature = "omp-structured-shot")]
 pub use native::{OmpStructuredShotDriver, OmpStructuredShotSession};
 #[cfg(feature = "pi-rpc")]
