@@ -508,7 +508,7 @@ async fn next_line(
     }
 }
 
-fn unwrap_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value, Refused> {
+fn parse_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value, Refused> {
     let details = frame
         .get("result")
         .and_then(|result| result.get("details"))
@@ -516,24 +516,23 @@ fn unwrap_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value,
     let object = details
         .as_object()
         .ok_or_else(|| protocol_error("omp headless yield result.details is not an object"))?;
-    // Only unwrap the exact `omp` yield envelope shapes so caller-supplied
-    // schemas with a top-level `status` field pass through verbatim.
-    match (object.len(), object.get("status").and_then(Value::as_str)) {
-        (2, Some("success")) => match object.get("data") {
-            Some(data) => Ok(data.clone()),
-            None => Ok(details.clone()),
-        },
-        (1, Some("success")) => Err(protocol_error(
-            "omp headless yield envelope is missing data",
-        )),
-        (2, Some(_)) if object.contains_key("error") => Err(protocol_error(
+    if object.get("status").and_then(Value::as_str) != Some("success") {
+        return Err(protocol_error(
             "omp headless yield reported non-success status",
-        )),
-        (1, Some(_)) => Err(protocol_error(
-            "omp headless yield reported non-success status",
-        )),
-        _ => Ok(details.clone()),
+        ));
     }
+    let is_section = object.get("type").and_then(Value::as_array).is_some_and(|labels| {
+        !labels.is_empty() && labels.iter().all(Value::is_string)
+    });
+    if is_section {
+        return Err(protocol_error(
+            "omp headless yield returned a non-terminal section",
+        ));
+    }
+    object
+        .get("data")
+        .cloned()
+        .ok_or_else(|| protocol_error("omp headless yield envelope is missing data"))
 }
 
 async fn read_transcript(
@@ -575,10 +574,13 @@ async fn read_transcript(
                 agent_end = false;
             }
             Some("tool_execution_end")
-                if frame.get("toolName").and_then(Value::as_str) == Some("yield")
-                    && frame.get("isError").and_then(Value::as_bool) == Some(false) =>
+                if frame.get("toolName").and_then(Value::as_str) == Some("yield") =>
             {
-                yielded = Some(unwrap_yield_details(frame));
+                yielded = Some(if frame.get("isError").and_then(Value::as_bool) == Some(false) {
+                    parse_yield_details(frame)
+                } else {
+                    Err(protocol_error("omp headless yield tool failed"))
+                });
             }
             Some("agent_end") => agent_end = true,
             _ => {}
@@ -1234,11 +1236,11 @@ mod tests {
     const SUCCESS_SCRIPT: &str = r#"#!/bin/sh
 cat >/dev/null
 while [ ! -f release ]; do sleep 0.01; done
-printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"agent_end"}'
 "#;
-    const YIELD_SCRIPT: &str = r#"#!/bin/sh
+const YIELD_SCRIPT: &str = r#"#!/bin/sh
 cat >/dev/null
-printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"agent_end"}'
 "#;
     const HANG_SCRIPT: &str = r#"#!/bin/sh
 sleep 60 &
@@ -1250,7 +1252,7 @@ wait
     const NON_READING_SCRIPT: &str = r#"#!/bin/sh
 exec sleep 60
 "#;
-    const YIELD_LINE: &str = r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}"#;
+    const YIELD_LINE: &str = r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}"#;
     const AGENT_END_LINE: &str = r#"{"type":"agent_end"}"#;
 
     #[derive(Default)]
@@ -1893,58 +1895,93 @@ exec sleep 60
     async fn malformed_final_yield_does_not_reuse_an_earlier_payload() {
         let script = protocol_script(
             r#"cat >/dev/null
-printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"tool_execution_end","toolName":"yield","isError":false}' '{"type":"agent_end"}'"#,
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"tool_execution_end","toolName":"yield","isError":false}' '{"type":"agent_end"}'"#,
         );
         let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
         assert_protocol_failure(&result, &frames, "malformed final yield");
     }
 
     #[tokio::test]
-    async fn yield_envelope_unwraps_success_rejects_error_and_allows_direct_object() {
+    async fn explicit_outer_yield_status_controls_passthrough_and_refusal() {
         let cases = [
             (
-                "success envelope",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true}}}}"#,
-                Some(serde_json::json!({"ok": true})),
+                "approved payload is caller data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"status":"approved"}}}}"#,
+                Some(serde_json::json!({"status": "approved"})),
             ),
             (
-                "direct object fallback",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"ok":true}}}"#,
-                Some(serde_json::json!({"ok": true})),
+                "nested success payload is caller data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"status":"success","data":1}}}}"#,
+                Some(serde_json::json!({"status": "success", "data": 1})),
             ),
             (
-                "direct object with non-envelope status",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"completed","value":1}}}"#,
-                Some(serde_json::json!({"status": "completed", "value": 1})),
-            ),
-            (
-                "direct object with status success and schema sibling",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","answer":42}}}"#,
-                Some(serde_json::json!({"status": "success", "answer": 42})),
-            ),
-            (
-                "direct object with status success data and extra sibling",
+                "success with extra siblings",
                 r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true},"extra":true}}}"#,
-                Some(serde_json::json!({"status": "success", "data": {"ok": true}, "extra": true})),
+                Some(serde_json::json!({"ok": true})),
             ),
             (
-                "direct object with status error and schema siblings",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"error","code":500,"detail":"x"}}}"#,
-                Some(serde_json::json!({"status": "error", "code": 500, "detail": "x"})),
+                "terminal type with data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","type":"result","data":{"ok":true}}}}"#,
+                Some(serde_json::json!({"ok": true})),
             ),
             (
-                "error envelope",
+                "null is present data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":null}}}"#,
+                Some(Value::Null),
+            ),
+            (
+                "success missing data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success"}}}"#,
+                None,
+            ),
+            (
+                "section with data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","type":["section"],"data":{"ok":true}}}}"#,
+                None,
+            ),
+            (
+                "section without data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","type":["section"]}}}"#,
+                None,
+            ),
+            (
+                "aborted with data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"aborted","data":{"ok":true}}}}"#,
+                None,
+            ),
+            (
+                "non-success status",
                 r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"error","error":"boom"}}}"#,
                 None,
             ),
             (
-                "success envelope missing data",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success"}}}"#,
+                "missing status",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"data":{"ok":true}}}}"#,
+                None,
+            ),
+            (
+                "malformed status",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":7,"data":{"ok":true}}}}"#,
                 None,
             ),
             (
                 "non-object details",
                 r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":"raw"}}"#,
+                None,
+            ),
+            (
+                "missing details",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{}}"#,
+                None,
+            ),
+            (
+                "error yield cannot reuse an earlier payload",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":true,"result":{"details":{"status":"success","data":{"stale":true}}}}"#,
+                None,
+            ),
+            (
+                "missing isError is malformed",
+                r#"{"type":"tool_execution_end","toolName":"yield","result":{"details":{"status":"success","data":{"ok":true}}}}"#,
                 None,
             ),
         ];
@@ -1973,7 +2010,7 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let retry_transcript = concat!(
             r#"{"type":"agent_start"}"#,
             "\n",
-            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"error","error":"transient"}}}"#,
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"aborted","error":"transient"}}}"#,
             "\n",
             r#"{"type":"agent_end"}"#,
             "\n",
@@ -1999,7 +2036,7 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let stale_transcript = concat!(
             r#"{"type":"agent_start"}"#,
             "\n",
-            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"ok":true}}}"#,
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true}}}}"#,
             "\n",
             r#"{"type":"agent_end"}"#,
             "\n",

@@ -683,7 +683,10 @@ async fn success_emits_only_the_last_yield_and_cleans_private_files() {
             frame["toolName"].as_str() == Some("yield") && frame["isError"] == Value::Bool(false)
         })
         .expect("final yield frame");
-    assert_eq!(last_yield["result"]["details"], yielded());
+    assert_eq!(
+        last_yield["result"]["details"],
+        json!({"status": "success", "data": yielded()})
+    );
     assert_eq!(
         transcript.last().and_then(|frame| frame["type"].as_str()),
         Some("agent_end")
@@ -697,7 +700,16 @@ async fn success_emits_only_the_last_yield_and_cleans_private_files() {
 async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
     let fixture = Fixture::new();
 
-    for scenario in ["envelope-success", "multi-agent-end"] {
+    for (scenario, expected) in [
+        ("envelope-success", yielded()),
+        ("multi-agent-end", yielded()),
+        ("envelope-approved", json!({"status": "approved"})),
+        (
+            "envelope-nested-success",
+            json!({"status": "success", "data": 1}),
+        ),
+        ("envelope-extra-sibling", yielded()),
+    ] {
         let caller = fixture.caller(scenario);
         let session = fixture.open(&caller, None).await;
         let recorder = Recorder::default();
@@ -715,7 +727,7 @@ async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
         };
         assert_eq!(
             serde_json::from_str::<Value>(delta).expect("yield JSON"),
-            yielded(),
+            expected,
             "{scenario}"
         );
         let observation = assert_schema_observation(&caller, PROMPT, &schema);
@@ -723,14 +735,14 @@ async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
         assert_private_cleanup(&observation);
     }
 
-    let caller = fixture.caller("envelope-error");
+    let caller = fixture.caller("envelope-aborted");
     let session = fixture.open(&caller, None).await;
     let recorder = Recorder::default();
     let schema = output_schema();
     let error = session
         .turn(request(PROMPT, schema.clone(), None), &recorder)
         .await
-        .expect_err("error envelope must fail closed");
+        .expect_err("aborted envelope must fail closed");
     let proof = session.close().await.expect("close session");
     assert_eq!(error.code, Refusal::ProtocolError);
     assert!(recorder.frames().is_empty());
@@ -1088,7 +1100,7 @@ async fn cancel_reclaims_the_hung_fixture_process_tree() {
 async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
     let fixture = Fixture::new();
     let caller = fixture.caller("hang");
-    let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, None).await);
+    let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, Some(TURN_DEADLINE)).await);
     let mut teardown = HangTeardown::new(Arc::clone(&session), caller.clone());
     let recorder = Arc::new(Recorder::default());
     let turn_session = Arc::clone(&session);
@@ -1096,7 +1108,7 @@ async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
-                request(PROMPT, output_schema(), Some(TURN_DEADLINE)),
+                request(PROMPT, output_schema(), None),
                 turn_recorder.as_ref(),
             )
             .await

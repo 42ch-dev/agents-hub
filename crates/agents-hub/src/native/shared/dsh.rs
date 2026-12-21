@@ -1005,54 +1005,6 @@ impl Client {
         .map_err(|_| refused(Refusal::Timeout, "DSH request deadline elapsed"))?
     }
 
-    async fn begin_turn(&mut self) -> Result<(), Refused> {
-        const DRAIN_IDLE: Duration = Duration::from_millis(5);
-        const DRAIN_BUDGET: Duration = Duration::from_millis(50);
-        self.notifications.clear();
-        // Trailing notifications from a completed turn can still be in flight.
-        // Drain notifications until the stream is briefly quiet before opening
-        // the next turn so stale frames cannot be attributed to the new prompt.
-        let deadline = Instant::now() + DRAIN_BUDGET;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            let Ok(incoming) =
-                tokio::time::timeout(remaining.min(DRAIN_IDLE), self.incoming.recv()).await
-            else {
-                break;
-            };
-            match incoming {
-                Some(Incoming::Frame(frame)) => {
-                    if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-                        return Err(protocol_error("invalid JSON-RPC version"));
-                    }
-                    match serde_json::from_value::<IncomingFrame>(frame)
-                        .map_err(|_| protocol_error("invalid JSON-RPC frame shape"))?
-                    {
-                        IncomingFrame::Notification(_) => continue,
-                        IncomingFrame::Response(_) => {
-                            return Err(protocol_error("unexpected DSH response id"));
-                        }
-                        IncomingFrame::Request(_) => {
-                            return Err(protocol_error("unexpected client request"));
-                        }
-                    }
-                }
-                Some(Incoming::Closed) | None => {
-                    return Err(protocol_error("DSH transport closed"));
-                }
-                Some(Incoming::Failed(error)) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
-    fn end_turn(&mut self) {
-        self.notifications.clear();
-    }
-
     async fn await_response(
         &mut self,
         id: JsonRpcId,
@@ -1521,14 +1473,19 @@ impl DshDriver {
     }
 }
 
-fn map_event(event: &Value, sink: &dyn FrameSink) -> Result<Option<TurnOutcome>, Refused> {
-    let Some(kind) = event.get("type").and_then(Value::as_str) else {
-        return Err(protocol_error("session event type is missing or invalid"));
-    };
+fn validate_event_shape(event: &Value) -> Result<&str, Refused> {
+    let kind = event
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| protocol_error("session event type is missing or invalid"))?;
     if !event.get("data").is_some_and(Value::is_object) {
         return Err(protocol_error("session event data is missing or invalid"));
     }
-    match kind {
+    Ok(kind)
+}
+
+fn map_event(event: &Value, sink: &dyn FrameSink) -> Result<Option<TurnOutcome>, Refused> {
+    match validate_event_shape(event)? {
         "assistant/message" => {
             let content = event
                 .pointer("/data/message/content")
@@ -1615,18 +1572,21 @@ fn map_event(event: &Value, sink: &dyn FrameSink) -> Result<Option<TurnOutcome>,
     Ok(None)
 }
 
-async fn run_turn(
-    client: &mut Client,
-    prompt: &str,
-    sink: &dyn FrameSink,
-) -> Result<TurnOutcome, Refused> {
-    client.begin_turn().await?;
-    let result = run_turn_events(client, prompt, sink).await;
-    client.end_turn();
-    result
+fn is_inbox_receipt(event: &Value, message_id: &str) -> bool {
+    if event.get("type").and_then(Value::as_str) != Some("agent/inbox/spliced") {
+        return false;
+    }
+    event
+        .pointer("/data/inserted")
+        .and_then(Value::as_array)
+        .is_some_and(|inserted| {
+            inserted
+                .iter()
+                .any(|item| item.get("id").and_then(Value::as_str) == Some(message_id))
+        })
 }
 
-async fn run_turn_events(
+async fn run_turn(
     client: &mut Client,
     prompt: &str,
     sink: &dyn FrameSink,
@@ -1650,7 +1610,7 @@ async fn run_turn_events(
     if receipt.message_id.is_empty() {
         return Err(protocol_error("session prompt message id is empty"));
     }
-    let mut current_turn_evidence = false;
+    let mut receipt_seen = false;
     loop {
         let Some(notification) = client.next_event().await? else {
             return Err(protocol_error(
@@ -1666,9 +1626,13 @@ async fn run_turn_events(
                 if event.session_id != session_id {
                     continue;
                 }
-                // Session-wide status carries no prompt ownership; only an event
-                // observed after this prompt was sent can corroborate its idle.
-                current_turn_evidence = true;
+                validate_event_shape(&event.event)?;
+                if !receipt_seen {
+                    if is_inbox_receipt(&event.event, &receipt.message_id) {
+                        receipt_seen = true;
+                    }
+                    continue;
+                }
                 if let Some(outcome) = map_event(&event.event, sink)? {
                     return Ok(outcome);
                 }
@@ -1678,10 +1642,7 @@ async fn run_turn_events(
                     .session_status()
                     .ok_or_else(|| protocol_error("invalid session status method"))?
                     .map_err(|_| protocol_error("session status shape is invalid"))?;
-                if status.session_id == session_id
-                    && status.status == "idle"
-                    && current_turn_evidence
-                {
+                if status.session_id == session_id && status.status == "idle" && receipt_seen {
                     return Ok(TurnOutcome {
                         stop: StopReason::EndTurn,
                         usage: None,

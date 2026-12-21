@@ -1030,7 +1030,7 @@ async fn stalled_read_can_be_cancelled_and_reclaims_tree() {
 }
 
 #[tokio::test]
-async fn repeated_turns_succeed_without_receipts_even_with_short_admission_budget() {
+async fn repeated_turns_succeed_without_runtime_receipt_files_even_with_short_admission_budget() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -1337,7 +1337,7 @@ async fn cancel_between_turns_is_invalid_input() {
 }
 
 #[tokio::test]
-async fn early_notifications_are_delivered_in_order_after_receipt() {
+async fn early_events_before_matching_receipt_are_ignored() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -1357,7 +1357,7 @@ async fn early_notifications_are_delivered_in_order_after_receipt() {
     assert_eq!(
         recorder.frames(),
         vec![TurnFrame::Text {
-            delta: "early".to_owned()
+            delta: "after-receipt".to_owned()
         }]
     );
     assert_eq!(prompt_lines(&dir).len(), 1);
@@ -1388,6 +1388,43 @@ async fn mismatched_response_ids_are_protocol_errors() {
         assert_eq!(error.code, Refusal::ProtocolError, "scenario {scenario}");
         assert_clean_proof(&session.close().await.expect("close"));
     }
+}
+
+#[tokio::test]
+async fn mismatched_receipt_cannot_complete_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("wrong-receipt");
+    let session = DshDriver::default()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                permission_mode: PermissionMode::DenyAll,
+                timeout: Some(Duration::from_millis(250)),
+                ..SessionOptions::new(dir.clone())
+            },
+        )
+        .await
+        .expect("open bounded session");
+    let recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "wrong receipt".into(),
+            },
+            &recorder,
+        )
+        .await
+        .expect_err("a prior-turn receipt must not complete this prompt");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(recorder.frames().is_empty());
+    assert_eq!(prompt_lines(&dir).len(), 1);
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    assert_no_group_members(fixture_pids(&dir)[0]).await;
 }
 
 #[tokio::test]
@@ -1451,7 +1488,7 @@ async fn delayed_prior_turn_idle_cannot_complete_the_next_prompt() {
 }
 
 #[tokio::test]
-async fn successive_early_events_do_not_inherit_previous_trailing_events() {
+async fn successive_turns_do_not_inherit_pre_receipt_events() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -1472,9 +1509,9 @@ async fn successive_early_events_do_not_inherit_previous_trailing_events() {
         assert_eq!(
             recorder.frames(),
             vec![TurnFrame::Text {
-                delta: "early".to_owned()
+                delta: "after-receipt".to_owned()
             }],
-            "turn {turn_index} consumed another turn's trailing events"
+            "turn {turn_index} consumed another turn's pre-receipt events"
         );
     }
     assert_eq!(prompt_lines(&dir).len(), 2);

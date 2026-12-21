@@ -63,9 +63,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `[StructuredShot]` for omp StructuredShot. `supports_model_selection()` is
   `true` for `codex`, `omp-structured-shot`, `dsh` and `claude`, and `false` for
   `acp`, `omp-rpc` and `pi-rpc` (ACP `configOptions` selection for `opencode` and
-  `kimi` is deferred beyond the initial release). `omp-structured-shot` uses
-  `Transport::Headless { protocol: "omp-headless", args }`, declares streaming and
-  cancel, and reports `StructuredShotSupport.output_schema = Supported`. `acp`
+  `kimi` is deferred beyond the initial release). `omp-structured-shot` is
+  **Experimental** and uses `Transport::Headless { protocol: "omp-headless", args }`,
+  declares streaming and cancel, and reports
+  `StructuredShotSupport.output_schema = Supported`. `acp`
   uses `SESSION_BUDGET` of `30s` and `HANDSHAKE_BUDGET` of `45s`. `dsh` resolves
   its default model dynamically via `dsh --profile sdk --dump-config` (no
   hardcoded model identifier) and maps resolution failure to sanitized
@@ -109,15 +110,24 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `PI_CONFIG_DIR`) is preserved via `non_secret_env()`, and only the single
   matching `<PROVIDER>_API_KEY` is forwarded when `options.model.provider` is
   known (never unrelated credentials and never in isolated tests). Bounded
-  NDJSON parsing supports multi-`agent_end` retry
-  recovery, accepts only the last non-error `tool_execution_end` record whose
-  `toolName` is `yield` before `agent_end`, unwraps `result.details` envelopes,
-  and emits the result as exactly one final `TurnFrame::Text`. Stderr is
-  sanitized before any error reporting. Exit `0` succeeds only with a valid yield
-  and `agent_end`; exit `2` maps to `INVALID_INPUT`; exits `1`, `3` and `4` map
-  to `PROTOCOL_ERROR`; missing or unexpected status is `PROTOCOL_ERROR`.
+  NDJSON parsing supports multi-`agent_end` retry recovery and considers only
+  `tool_execution_end` records whose `toolName` is `yield` and `isError` is
+  `false`. `result.details` must be an object with outer
+  `status: "success"` and terminal `data`; the driver returns that data verbatim
+  without reclassifying an inner `status`. Extra outer siblings do not change
+  the result. Missing data, non-terminal section yields, `aborted`, malformed or
+  missing status, `isError: true`, and exit `4` without a valid yield are
+  sanitized `PROTOCOL_ERROR` refusals. The successful payload is emitted as
+  exactly one final `TurnFrame::Text`. Stderr is sanitized before any error
+  reporting. Exit `0` succeeds only with a valid yield and `agent_end`; exit `2`
+  maps to `INVALID_INPUT`; exits `1`, `3` and `4` map to `PROTOCOL_ERROR`.
   `--max-time` is not used. Raw host records, stderr, paths, argv, environment,
   PIDs and session headers never enter frames, DTOs or refusals.
+- **DSH turn correlation.** The driver captures the `messageId` returned by
+  `session/prompt` and ignores notifications until a `session.event` of type
+  `agent/inbox/spliced` carries that id in `data.inserted[].id`. Only after the
+  matching durable receipt does it accept the turn's events or root `idle` as
+  completion. There is no quiet-window drain or session-wide evidence heuristic.
 - **Support honesty.** `Capabilities` and `CapabilitySupportSet` carry exactly
   `streaming`, `cancel`, `permission_policy`, `mcp_injection` and `resume` in
   `Capabilities::NAMES` order. `CapabilitySupport` is closed to `Supported`,
@@ -147,11 +157,13 @@ fixture test plans and raw measurement logs live with the code or local evidence
   cover the omp binding, private `TurnGuard` schema/overlay handling, final-yield
   framing, exit mapping, cancellation, deadline reclaim and auth-environment
   isolation.
-- **Verification boundary.** `omp-structured-shot` is documented as `Supported`
-  for schema-constrained output from deterministic fixture evidence. Real-machine
-  live verification passed for `omp` (`list_models`, host-auth `pure_reasoning`,
-  bare unwrapped `structured_shot`, and `agentic` ACP within the `30s` session
-  budget) and `dsh` (`agentic` `Official` via `--dump-config`), with clean
+- **Verification boundary.** `omp-structured-shot` is **Experimental**;
+  `StructuredShotSupport.output_schema` remains `Supported` because the driver
+  implements schema-constrained output. The explicit outer-status yield contract
+  is proven by deterministic fixtures and still requires the separately
+  authorized live run. Real-machine live verification passed for `omp`
+  (`list_models`, host-auth `pure_reasoning`, and `agentic` ACP within the `30s`
+  session budget) and `dsh` (`agentic` `Official` via `--dump-config`), with clean
   `ReclaimProof`s. `codex` `list_models` passed (turns stalled past `60s` on this
   host after `thread/start` and `turn/start` succeeded); `opencode` `list_models`
   passed (`opencode acp` requires provider auth env vars not forwarded by

@@ -172,7 +172,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     "type": "tool_execution_end",
                     "toolName": "yield",
                     "isError": true,
-                    "result": {"details": {"ignored": "error-yield"}},
+                    "result": {"details": {"status": "aborted"}},
                 }),
             )?;
             emit(
@@ -181,7 +181,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     "type": "tool_execution_end",
                     "toolName": "yield",
                     "isError": false,
-                    "result": {"details": {"ignored": "decoy-yield"}},
+                    "result": {"details": {"status": "success", "data": {"ignored": "decoy-yield"}}},
                 }),
             )?;
             emit(
@@ -190,7 +190,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     "type": "tool_execution_end",
                     "toolName": "yield",
                     "isError": false,
-                    "result": {"details": yielded()},
+                    "result": {"details": {"status": "success", "data": yielded()}},
                 }),
             )?;
             emit(
@@ -217,7 +217,17 @@ fn run() -> Result<i32, Box<dyn Error>> {
             )?;
             finish(&cwd, 0)
         }
-        "envelope-error" => {
+        "envelope-approved" | "envelope-nested-success" | "envelope-extra-sibling" => {
+            let payload = match scenario.as_str() {
+                "envelope-approved" => json!({"status": "approved"}),
+                "envelope-nested-success" => json!({"status": "success", "data": 1}),
+                "envelope-extra-sibling" => yielded(),
+                _ => unreachable!(),
+            };
+            let mut details = json!({"status": "success", "data": payload});
+            if scenario == "envelope-extra-sibling" {
+                details["extra"] = json!(true);
+            }
             emit_raw(&mut transcript, &cwd, &args, &home)?;
             emit(&mut transcript, &json!({"type": "agent_start"}))?;
             emit(
@@ -226,7 +236,25 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     "type": "tool_execution_end",
                     "toolName": "yield",
                     "isError": false,
-                    "result": {"details": {"status": "error", "error": "boom"}},
+                    "result": {"details": details},
+                }),
+            )?;
+            emit(
+                &mut transcript,
+                &json!({"type": "agent_end", "messages": []}),
+            )?;
+            finish(&cwd, 0)
+        }
+        "envelope-aborted" => {
+            emit_raw(&mut transcript, &cwd, &args, &home)?;
+            emit(&mut transcript, &json!({"type": "agent_start"}))?;
+            emit(
+                &mut transcript,
+                &json!({
+                    "type": "tool_execution_end",
+                    "toolName": "yield",
+                    "isError": false,
+                    "result": {"details": {"status": "aborted", "error": "boom"}},
                 }),
             )?;
             emit(
@@ -274,7 +302,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
                     "type": "tool_execution_end",
                     "toolName": "yield",
                     "isError": true,
-                    "result": {"details": {"ignored": "error-yield"}},
+                    "result": {"details": {"status": "aborted"}},
                 }),
             )?;
             emit(

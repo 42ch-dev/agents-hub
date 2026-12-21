@@ -58,10 +58,12 @@ the catalog timeout and drains stderr into a bounded buffer.
 
 **3. `omp-structured-shot` host-auth and envelope hardening.** Enable `--model`
 selection (`supports_model_selection() == true`), apply a no-fallback config
-overlay, support multi-`agent_end` retry recovery, unwrap `result.details`
-envelopes, and sanitize stderr on failures. Forward the single matching provider
-API key only on real host-authenticated runs with a known provider (never in
-isolated tests).
+overlay, support multi-`agent_end` retry recovery, and sanitize stderr on
+failures. The proposed `2026-12-21-release-010-root-cause-kernel.md` ADR
+supersedes envelope guessing: discriminate on outer `result.details.status`,
+return terminal `data` verbatim only for `success`, and refuse malformed,
+aborted, section, missing-data or error yields. `omp-structured-shot` is
+**Experimental**; `output_schema` remains `Supported`.
 
 **4. Dynamic `dsh` defaults and `claude` model selection.** Resolve `dsh`'s
 default model dynamically via `dsh --profile sdk --dump-config` with no hardcoded

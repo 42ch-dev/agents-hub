@@ -13,7 +13,7 @@ Version `0.1.0-alpha.0` · Rust edition 2024 · MSRV 1.97 · Apache-2.0.
 | Feature | Description |
 |---|---|
 | `default = []` | No built-in drivers. |
-| `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc` | Forward the matching driver feature to `agents-hub`. |
+| `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc` | Forward the matching driver feature to `agents-hub`; `omp-structured-shot` is Experimental. |
 | `fixture` | Test-only scripted fixture drivers for `nsh test`; not a production harness driver. |
 
 There is **no `all-drivers` feature** in this crate; enable driver features explicitly.
@@ -75,11 +75,15 @@ on fixture `latency` sessions) and requires `supports_model_selection()` (`codex
 inside the kernel for real host-authenticated child processes (`dsh` `Official`,
 `omp-rpc` host-auth, and `omp-structured-shot`) when the provider is known — never in
 loopback or isolated tests, and never exposed across the NSHM boundary, logs, argv,
-or refusals. The `omp` `structured_shot` binding selects the `omp-structured-shot`
-driver over `Transport::Headless`. Its `outputSchema` level is `supported`.
+or refusals. The `omp` `structured_shot` binding selects the **Experimental**
+`omp-structured-shot` driver over `Transport::Headless`. Its `outputSchema` level
+is `supported`; the label does not add a support level. Only outer
+`result.details.status: "success"` with terminal `data` completes a turn, and
+that data crosses the boundary verbatim. The yield contract is fixture-proven;
+earlier live evidence predates this explicit contract and does not verify it.
 Real-machine live verification passed for `omp` (`list_models`, host-auth
-`pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP within the
-`30s` session budget) and `dsh` (`agentic` `Official` via `--dump-config`).
+`pure_reasoning`, and `agentic` ACP within the `30s` session budget) and `dsh`
+(`agentic` `Official` via `--dump-config`).
 `codex` `list_models` passed (`CodexDriver` treats the synthetic `"codex"`
 catalog bucket as the runtime's default `model_provider`, omitting
 `model_provider` on `thread/start` and `thread/resume` so

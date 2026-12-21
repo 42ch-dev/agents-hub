@@ -27,7 +27,7 @@ case " $* " in
 esac
 env > "$0.turn-env"
 cat >/dev/null
-printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"answer":42}}}' '{"type":"agent_end"}'
+printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"agent_end"}'
 "#;
 const ENV_CHILD_TEST: &str = "probe_and_turn_environment_child";
 const HOST_HOME: &str = "/host/home-canary";

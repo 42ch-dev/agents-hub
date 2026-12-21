@@ -21,7 +21,7 @@ or enable `all-drivers`:
 | `codex` | Native Codex app-server driver. |
 | `dsh` | Native DeepSeek Harness SDK driver. |
 | `omp-rpc` | `omp --mode rpc` PureReasoning driver. |
-| `omp-structured-shot` | Isolated `omp --mode json` StructuredShot driver over the `headless` transport. |
+| `omp-structured-shot` | **Experimental.** Isolated `omp --mode json` StructuredShot driver over the `headless` transport. |
 | `pi-rpc` | Pi JSONL RPC driver. |
 | `all-drivers` | Enables `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot` and `pi-rpc`. |
 
@@ -37,13 +37,16 @@ one executable per host and issues one runtime handle; `omp` exposes `agentic` (
 Opening a session for a profile whose binding transport has no enabled driver, or that
 the driver does not admit, returns `UNSUPPORTED`.
 
-`omp-structured-shot` declares StructuredShot `output_schema` support as `Supported`
-and supports `model_selection` (`--model`, no-fallback overlay, multi-`agent_end`
-retry recovery, `result.details` envelope unwrap, and sanitized stderr).
-Real-machine live verification passed for `omp` (`list_models`, host-auth
-`pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP within the
-`30s` session budget) and `dsh` (`agentic` `Official` via `--dump-config`), with
-clean `ReclaimProof`s. `codex` `list_models` passed (`CodexDriver` treats the
+`omp-structured-shot` is **Experimental**. It declares StructuredShot
+`output_schema` support as `Supported` and supports `model_selection` (`--model`,
+no-fallback overlay, multi-`agent_end` retry recovery, explicit outer
+`result.details.status` handling, and sanitized stderr). Only an outer
+`status: "success"` with terminal `data` completes a turn, and that data is
+returned verbatim. The yield contract is fixture-proven; earlier live evidence
+predates this explicit contract and does not verify it. Real-machine live
+verification passed for `omp` (`list_models`, host-auth `pure_reasoning`, and
+`agentic` ACP within the `30s` session budget) and `dsh` (`agentic` `Official` via
+`--dump-config`), with clean `ReclaimProof`s. `codex` `list_models` passed (`CodexDriver` treats the
 synthetic `"codex"` catalog bucket as the runtime's default `model_provider`,
 omitting `model_provider` on `thread/start` and `thread/resume` so
 `list_models` → `open_session` round-trips cleanly while explicit non-`"codex"`

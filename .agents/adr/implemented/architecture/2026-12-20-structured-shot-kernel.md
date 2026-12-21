@@ -6,6 +6,12 @@ Date: 2026-12-20
 
 Supersedes: the OneShot naming and support-deadline portions of `2026-12-19-profile-scoped-capabilities.md` and `2026-12-20-multi-profile-host-bindings.md`; the OneShot naming and deadline-as-profile-gate portions of `2026-12-18-closed-permission-mode-and-symmetric-sessions.md`; and the OneShot parser/support vocabulary portions of `2026-12-18-public-docs-ssot-drift-guard.md`. Their historical bodies remain unchanged.
 
+`omp-structured-shot` is **Experimental**. The proposed
+`2026-12-21-release-010-root-cause-kernel.md` ADR supersedes the earlier
+envelope handling: only outer `result.details.status: "success"` with terminal
+`data` completes a turn, and that data is returned verbatim. The Experimental
+label is documentation, not a new `StructuredShotSupport` level.
+
 ## Problem
 
 The structured-execution profile was named `OneShot`, and its support metadata

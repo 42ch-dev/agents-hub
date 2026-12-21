@@ -812,22 +812,13 @@ function parseAdmissionRules(source) {
       'profile_driver binding lookup',
       /let driver = self\.profile_driver\(runtime, options\.profile\)\?;/,
     ],
-    ['driver.declared() binding', /let declared = driver\.declared\(\);/],
     [
-      'Agentic AllowAll permission policy rule',
-      /if options\.profile == SessionProfile::Agentic && options\.permission_mode == PermissionMode::AllowAll && !declared\.permission_policy \{ return Err\(Refusal::Unsupported\.into\(\)\); \}/,
-    ],
-    [
-      'model/supports_model_selection rule',
-      /if options\.model\.is_some\(\) && !driver\.supports_model_selection\(\) \{ return Err\(Refusal::Unsupported\.into\(\)\); \}/,
-    ],
-    [
-      'session option validation',
-      /crate::contracts::validate_session_options\(&\*driver, &options\)\?;/,
+      'shared admission validation',
+      /crate::contracts::validate_admission\(&\*driver, &options\)\?;/,
     ],
     [
       'driver.open call',
-      /let session = driver\.open\(runtime, &self\.registry, options\)\.await\?;/,
+      /let session = driver\.open_raw\(runtime, &self\.registry, options\)\.await\.map_err\(/,
     ],
   ];
   const positions = {};
@@ -839,19 +830,15 @@ function parseAdmissionRules(source) {
     remainder = remainder.replace(new RegExp(pattern.source, 'g'), ' ');
   }
   const order = [
-    ['profile_driver binding lookup', 'driver.declared() binding'],
-    ['profile_driver binding lookup', 'Agentic AllowAll permission policy rule'],
-    ['driver.declared() binding', 'Agentic AllowAll permission policy rule'],
-    ['Agentic AllowAll permission policy rule', 'model/supports_model_selection rule'],
-    ['model/supports_model_selection rule', 'session option validation'],
-    ['session option validation', 'driver.open call'],
+    ['profile_driver binding lookup', 'shared admission validation'],
+    ['shared admission validation', 'driver.open call'],
   ];
   for (const [before, after] of order) {
     if (positions[before] >= positions[after]) {
       return { error: `open_session: ${before} must run before ${after}` };
     }
   }
-  const openCalls = [...openCode.matchAll(/\bdriver\.open\s*\(/g)];
+  const openCalls = [...openCode.matchAll(/\bdriver\.open_raw\s*\(/g)];
   if (openCalls.length !== 1) {
     return { error: 'open_session: expected one driver.open call' };
   }
