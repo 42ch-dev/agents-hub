@@ -1624,7 +1624,9 @@ async fn invalid_bracketed_host_is_prelude_model_unreadable_and_writes_no_prompt
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
+    let (session, dir) = fixture
+        .open(&registry, &runtime, "model-invalid-bracketed-host")
+        .await;
     let mut destination = destination();
     destination.base_url = "https://[:::]".to_owned();
     let pure = PureReasoning::new(
@@ -2335,4 +2337,313 @@ async fn fixture_early_exit_before_ready_returns_original_refusal_and_clean_clos
     let closed = session.close().await.expect("close after failed launch");
     assert_eq!(closed, proof);
     assert_eq!(session.close().await.expect("idempotent close"), proof);
+}
+
+#[tokio::test]
+async fn host_auth_preserves_ambient_home_forwards_only_matching_key_and_omits_models_yml() {
+    let script = r#"#!/bin/sh
+out="$HOME"
+cp -p overlay.yml "$out/captured-overlay.yml" 2>/dev/null || true
+cp -p .env "$out/captured-env-file" 2>/dev/null || true
+if [ -e .omp/agent/models.yml ]; then printf 'yes' > "$out/captured-models-exists"; else printf 'no' > "$out/captured-models-exists"; fi
+env > "$out/captured-env.txt"
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+  case "$line" in
+    *'"negotiate_protocol"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+    *'"set_fast_mode"'*|*'"set_auto_compaction"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"enabled":false}}\n' "$id" ;;
+    *'"clear_context"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+    *'"get_state"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"systemPrompt":[],"dumpTools":[],"messageCount":0,"model":{"provider":"stepfun-cn","id":"step-3.5-flash","api":"openai-completions","baseUrl":"https://api.stepfun.com/v1"}}}\n' "$id" ;;
+    *'"get_available_models"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"models":[{"provider":"stepfun-cn","id":"step-3.5-flash","api":"openai-completions","baseUrl":"https://api.stepfun.com/v1"}]}}\n' "$id" ;;
+    *'"prompt"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"agentInvoked":true}}\n' "$id"
+      printf '{"type":"message_end","message":{"role":"assistant","provider":"stepfun-cn","model":"step-3.5-flash"}}\n'
+      printf '{"type":"prompt_result","id":"%s","status":"completed","sessionSettled":true}\n' "$id" ;;
+    *'"get_last_assistant_text"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"text":"host-auth-ok"}}\n' "$id" ;;
+  esac
+done
+"#;
+    let fixture = Fixture::with_launcher(script);
+    let ambient_home = tempfile::tempdir().expect("ambient home");
+    let _host_env = HostEnv::set(
+        fixture.env_guard(),
+        &[
+            (
+                "HOME",
+                ambient_home.path().to_str().expect("utf8 ambient home"),
+            ),
+            ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-agent"),
+            ("OMP_PROFILE", "work"),
+            ("PI_CONFIG_DIR", "/tmp/agents-hub-pi-config"),
+            ("PI_CODING_AGENT_DIR", "/tmp/agents-hub-pi-coding"),
+            ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+            ("STEPFUN_CN_API_KEY", "stepfun-canary-key"),
+            ("OPENAI_API_KEY", "openai-unrelated-canary"),
+            ("ANTHROPIC_API_KEY", "anthropic-unrelated-canary"),
+            ("SOME_SECRET", "unrelated-secret-canary"),
+        ],
+    );
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "positive").await;
+    let dest = Destination {
+        provider: "stepfun-cn".to_owned(),
+        model_id: "step-3.5-flash".to_owned(),
+        api: "openai-completions".to_owned(),
+        base_url: "https://api.stepfun.com/v1".to_owned(),
+    };
+    let request = PureReasoning::new(dest, r#"{"hello":"world"}"#.to_owned(), json!({}))
+        .expect("pure reasoning request");
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(TurnRequest::PureReasoning(request), &recorder)
+        .await
+        .expect("host-auth turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(
+        recorder.frames(),
+        vec![TurnFrame::Text {
+            delta: "host-auth-ok".to_owned()
+        }]
+    );
+
+    let env_text =
+        fs::read_to_string(ambient_home.path().join("captured-env.txt")).expect("captured env");
+    let env_map: HashMap<&str, &str> = env_text
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    assert_eq!(
+        env_map.get("HOME").copied(),
+        Some(ambient_home.path().to_str().expect("utf8 ambient home"))
+    );
+    assert_eq!(
+        env_map.get("OMP_AGENT_DIR").copied(),
+        Some("/tmp/agents-hub-omp-agent")
+    );
+    assert_eq!(env_map.get("OMP_PROFILE").copied(), Some("work"));
+    assert_eq!(
+        env_map.get("PI_CONFIG_DIR").copied(),
+        Some("/tmp/agents-hub-pi-config")
+    );
+    assert_eq!(
+        env_map.get("PI_CODING_AGENT_DIR").copied(),
+        Some("/tmp/agents-hub-pi-coding")
+    );
+    assert_eq!(
+        env_map.get("XDG_CONFIG_HOME").copied(),
+        Some("/tmp/agents-hub-xdg")
+    );
+    assert_eq!(
+        env_map.get("STEPFUN_CN_API_KEY").copied(),
+        Some("stepfun-canary-key")
+    );
+    for forbidden in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "SOME_SECRET"] {
+        assert!(
+            !env_map.contains_key(forbidden),
+            "unrelated env var leaked in host-auth mode: {forbidden}"
+        );
+    }
+
+    assert_eq!(
+        fs::read_to_string(ambient_home.path().join("captured-models-exists"))
+            .expect("models flag"),
+        "no",
+        "host-auth path must not write .omp/agent/models.yml"
+    );
+    assert_eq!(
+        fs::read_to_string(ambient_home.path().join("captured-env-file")).expect("env file"),
+        "NULL_PROMPT=true\n"
+    );
+    let overlay =
+        fs::read_to_string(ambient_home.path().join("captured-overlay.yml")).expect("overlay");
+    assert!(overlay.contains("\"stepfun-cn/step-3.5-flash\""));
+    assert!(overlay.contains("modelFallback: false"));
+    assert!(overlay.contains("serverSideFallback: false"));
+    assert!(overlay.contains("offline: true"));
+    assert!(!overlay.contains("api:"));
+    assert!(!overlay.contains("baseUrl:"));
+    assert!(!overlay.contains("\n    model:"));
+    assert!(!overlay.contains("auth: none"));
+    assert!(!overlay.contains("maxTokens: 256"));
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn isolated_catalog_driver_isolates_non_loopback_destination_without_credentials() {
+    let fixture = Fixture::new();
+    let _host_env = HostEnv::set(
+        fixture.env_guard(),
+        &[
+            ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+            ("STEPFUN_CN_API_KEY", "stepfun-canary-key"),
+        ],
+    );
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let dir = fixture.run_dir("positive");
+    let session = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                profile: SessionProfile::PureReasoning,
+                permission_mode: PermissionMode::DenyAll,
+                ..SessionOptions::new(dir.clone())
+            },
+        )
+        .await
+        .expect("isolated open");
+    let dest = Destination {
+        provider: "stepfun-cn".to_owned(),
+        model_id: "step-3.5-flash".to_owned(),
+        api: "openai-completions".to_owned(),
+        base_url: "https://api.stepfun.com/v1".to_owned(),
+    };
+    let request = PureReasoning::new(dest, r#"{"hello":"world"}"#.to_owned(), json!({}))
+        .expect("pure reasoning request");
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(TurnRequest::PureReasoning(request), &recorder)
+        .await
+        .expect("isolated turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+
+    let run_dir = private_run_dir(&dir);
+    assert!(run_dir.join(".omp/agent/models.yml").exists());
+    let env: Value = serde_json::from_str(
+        &fs::read_to_string(run_dir.join("fixture-env.json")).expect("fixture env"),
+    )
+    .expect("env json");
+    let env_object = env.as_object().expect("env object");
+    assert_eq!(
+        fs::canonicalize(
+            env_object
+                .get("HOME")
+                .and_then(Value::as_str)
+                .expect("HOME env")
+        )
+        .expect("canonical child home"),
+        fs::canonicalize(&run_dir).expect("canonical run dir")
+    );
+    assert!(!env_object.contains_key("OMP_AGENT_DIR"));
+    assert!(!env_object.contains_key("STEPFUN_CN_API_KEY"));
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn prelude_get_available_models_uses_catalog_timeout_above_command_budget() {
+    let script = r#"#!/bin/sh
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+  case "$line" in
+    *'"negotiate_protocol"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+    *'"set_fast_mode"'*|*'"set_auto_compaction"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"enabled":false}}\n' "$id" ;;
+    *'"clear_context"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+    *'"get_state"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"systemPrompt":[],"dumpTools":[],"messageCount":0,"model":{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}}}\n' "$id" ;;
+    *'"get_available_models"'*)
+      /bin/sleep 0.6
+      printf '{"type":"response","id":"%s","success":true,"data":{"models":[{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}]}}\n' "$id" ;;
+    *'"prompt"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"agentInvoked":true}}\n' "$id"
+      printf '{"type":"message_end","message":{"role":"assistant","provider":"loopback","model":"synthetic-model"}}\n'
+      printf '{"type":"prompt_result","id":"%s","status":"completed","sessionSettled":true}\n' "$id" ;;
+    *'"get_last_assistant_text"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"text":"slow-models-ok"}}\n' "$id" ;;
+  esac
+done
+"#;
+    let fixture = Fixture::with_launcher(script);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
+        command: Duration::from_millis(300),
+        ready: Duration::from_secs(2),
+        result: Duration::from_secs(2),
+    })
+    .with_catalog_timeout(Duration::from_secs(3));
+    let (session, _dir) = fixture
+        .open_with(driver, &registry, &runtime, "positive")
+        .await;
+    let recorder = Recorder::default();
+    let started = Instant::now();
+    let outcome = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &recorder,
+        )
+        .await
+        .expect("slow get_available_models must use catalog timeout");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert!(started.elapsed() >= Duration::from_millis(600));
+    assert_eq!(
+        recorder.frames(),
+        vec![TurnFrame::Text {
+            delta: "slow-models-ok".to_owned()
+        }]
+    );
+    assert_clean_proof(&session.close().await.expect("close"));
+}
+
+#[tokio::test]
+async fn close_reclaims_hanging_stderr_chatter_within_bounded_reclaim_budget() {
+    let script = r#"#!/bin/sh
+printf 'Waiting for login refresh (125s)...\n' >&2
+printf '%s\n' '{"type":"ready","supportedProtocolVersions":[2]}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+  case "$line" in
+    *'"negotiate_protocol"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+    *'"set_fast_mode"'*|*'"set_auto_compaction"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"enabled":false}}\n' "$id" ;;
+    *'"clear_context"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{}}\n' "$id" ;;
+    *'"get_state"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"systemPrompt":[],"dumpTools":[],"messageCount":0,"model":{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}}}\n' "$id" ;;
+    *'"get_available_models"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"models":[{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}]}}\n' "$id" ;;
+    *'"prompt"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"agentInvoked":true}}\n' "$id"
+      printf '{"type":"message_end","message":{"role":"assistant","provider":"loopback","model":"synthetic-model"}}\n'
+      printf '{"type":"prompt_result","id":"%s","status":"completed","sessionSettled":true}\n' "$id" ;;
+    *'"get_last_assistant_text"'*)
+      printf '{"type":"response","id":"%s","success":true,"data":{"text":"ok"}}\n' "$id" ;;
+  esac
+done
+/bin/sleep 125
+"#;
+    let fixture = Fixture::with_launcher(script);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let (session, _dir) = fixture.open(&registry, &runtime, "positive").await;
+    let recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &recorder,
+        )
+        .await
+        .expect("turn");
+    let started = Instant::now();
+    let proof = session.close().await.expect("bounded close");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "close blocked too long: {:?}",
+        started.elapsed()
+    );
+    assert_clean_proof(&proof);
 }
