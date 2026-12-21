@@ -119,7 +119,12 @@ impl Supervisor {
 
     /// Spawns a detached tree that inherits the caller environment and returns
     /// its piped stderr for bounded diagnostics.
-    #[cfg(any(feature = "dsh", feature = "omp-rpc", feature = "omp-structured-shot", test))]
+    #[cfg(any(
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        test
+    ))]
     pub async fn spawn_with_stderr(
         &self,
         spec: spawn::SpawnSpec<'_>,
@@ -127,7 +132,12 @@ impl Supervisor {
         self.spawn_with_stderr_inner(spec, false).await
     }
 
-    #[cfg(any(feature = "dsh", feature = "omp-rpc", feature = "omp-structured-shot", test))]
+    #[cfg(any(
+        feature = "dsh",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        test
+    ))]
     async fn spawn_with_stderr_inner(
         &self,
         spec: spawn::SpawnSpec<'_>,

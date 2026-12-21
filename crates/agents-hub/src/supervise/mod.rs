@@ -39,7 +39,13 @@ pub(crate) use spawn::{SpawnSpec, StdioMode};
 pub(crate) use tree::TreeGuard;
 #[cfg(any(feature = "acp", feature = "omp-structured-shot"))]
 pub(crate) use tree::TreeStdio;
-#[cfg(any(feature = "acp", feature = "dsh", feature = "omp-rpc", feature = "omp-structured-shot", feature = "pi-rpc"))]
+#[cfg(any(
+    feature = "acp",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc"
+))]
 pub(crate) use tree::ProcessTree;
 #[cfg(any(feature = "omp-structured-shot", test))]
 pub(crate) use tree::SpawnedTree;
