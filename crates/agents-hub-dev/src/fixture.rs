@@ -356,26 +356,26 @@ impl Session for ScriptedSession {
         request: TurnRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        let plan = STATE
-            .plan
-            .lock()
-            .expect("script plan")
-            .clone()
-            .ok_or(Refusal::Internal)?;
+        let plan = STATE.plan.lock().expect("script plan").clone();
         if let TurnRequest::StructuredShot(_) = &request {
             STATE.prompt_count.fetch_add(1, Ordering::SeqCst);
-            if matches!(&plan, Plan::Hang) {
-                self.cancel.notified().await;
-                return Ok(TurnOutcome {
-                    stop: StopReason::Cancelled,
-                    usage: None,
-                });
+            match plan {
+                None => return Err(Refusal::Unsupported.into()),
+                Some(Plan::Hang) => {
+                    self.cancel.notified().await;
+                    return Ok(TurnOutcome {
+                        stop: StopReason::Cancelled,
+                        usage: None,
+                    });
+                }
+                Some(_) => {}
             }
             return Ok(TurnOutcome {
                 stop: StopReason::EndTurn,
                 usage: None,
             });
         }
+        let plan = plan.ok_or(Refusal::Unsupported)?;
         if matches!(plan, Plan::StructuredEvents) {
             for frame in [
                 TurnFrame::Thought {

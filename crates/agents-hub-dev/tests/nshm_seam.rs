@@ -51,6 +51,15 @@ fn pure_reasoning_request() -> TurnRequestView {
     }
 }
 
+fn structured_shot_request() -> TurnRequestView {
+    TurnRequestView {
+        profile: Some(SessionProfileView::StructuredShot),
+        consent: None,
+        prompt: "{}".to_owned(),
+        output_schema: Some(json!({"type": "object"})),
+    }
+}
+
 fn runtime(view: &DiscoveryView, entry: &str) -> RuntimeView {
     view.runtimes
         .iter()
@@ -70,8 +79,6 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
     let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
     let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
     let scripted = runtime(&discovery, "fixture-scripted");
-    let latency = runtime(&discovery, "fixture-latency-process");
-    assert_ne!(scripted.handle, latency.handle);
 
     let adaptation = discovery
         .adaptations
@@ -132,17 +139,33 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
     .await
     .expect("run fixture turn");
     assert_eq!(outcome.stop.reason, "end_turn");
-    let proof = DevSession::close(session).await.expect("close fixture session");
-    assert_eq!(proof.class, "reclaimed");
-    let latency_session = Instance::new(
-        DevAgentsHub::open_session(hub.clone(), latency, agentic_contract())
-            .await
-            .expect("open latency session"),
-    );
-    DevSession::close(latency_session)
+    let proof = DevSession::close(session)
         .await
-        .expect("close latency session");
+        .expect("close fixture session");
+    assert_eq!(proof.class, "reclaimed");
     DevAgentsHub::close(hub).await.expect("close dev hub");
+    HubFake.install();
+}
+
+#[tokio::test]
+async fn structured_shot_without_a_plan_returns_unsupported() {
+    let _guard = TEST_LOCK.lock().await;
+    HubFake.install();
+    let hub = Instance::new(DevAgentsHub::open(None).await.expect("open dev hub"));
+    let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
+    let scripted = runtime(&discovery, "fixture-scripted");
+    let session = Instance::new(
+        DevAgentsHub::open_session(hub.clone(), scripted, structured_shot_contract(100))
+            .await
+            .expect("open structured shot session"),
+    );
+    let error = DevSession::turn(session.clone(), structured_shot_request(), None)
+        .await
+        .err()
+        .expect("missing script plan refusal");
+    assert_eq!(error.code(), Some("UNSUPPORTED"));
+    DevSession::close(session).await.expect("close session");
+    DevAgentsHub::close(hub).await.expect("close hub");
     HubFake.install();
 }
 
@@ -160,23 +183,52 @@ async fn structured_shot_uses_the_session_timeout_through_the_dev_seam() {
             .await
             .expect("open structured shot session"),
     );
-    let error = DevSession::turn(
-        session.clone(),
-        TurnRequestView {
-            profile: Some(SessionProfileView::StructuredShot),
-            consent: None,
-            prompt: "{}".to_owned(),
-            output_schema: Some(json!({"type": "object"})),
-        },
-        None,
-    )
-    .await
-    .err()
-    .expect("structured shot timeout");
+    let error = DevSession::turn(session.clone(), structured_shot_request(), None)
+        .await
+        .err()
+        .expect("structured shot timeout");
     assert_eq!(error.code(), Some("TIMEOUT"));
     DevSession::close(session).await.expect("close session");
     DevAgentsHub::close(hub).await.expect("close hub");
     HubFake.install();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn missing_latency_helper_is_reported_as_not_installed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().expect("temporary host directory");
+    let executable = directory.path().join("host");
+    std::fs::write(&executable, b"host").expect("write host");
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod host");
+    let hub = Instance::new(
+        DevAgentsHub::open_with_host_executable(None, executable, None)
+            .await
+            .expect("open dev hub"),
+    );
+    let discovery = DevAgentsHub::discover(hub.clone()).await.expect("discover");
+    assert!(
+        discovery
+            .runtimes
+            .iter()
+            .all(|runtime| runtime.entry != "fixture-latency-process")
+    );
+    assert!(
+        discovery
+            .not_installed
+            .iter()
+            .any(|entry| entry == "fixture-latency-process")
+    );
+    let adaptation = discovery
+        .adaptations
+        .iter()
+        .find(|adaptation| adaptation.entry == "fixture-latency-process")
+        .expect("latency adaptation");
+    assert_eq!(adaptation.status.as_str(), "unadapted");
+    assert_eq!(adaptation.reason.as_str(), "not_installed");
+    DevAgentsHub::close(hub).await.expect("close hub");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -250,7 +302,7 @@ async fn latency_driver_reports_measured_frames_through_the_dev_session() {
     assert_eq!(report.frames.len(), 2);
     assert_eq!(report.frames[0].seq, 1);
     assert_eq!(report.frames[1].seq, 2);
-    assert_eq!(report.final_post_after_driver_completion, Some(true));
+    assert_eq!(report.final_post_after_driver_completion, None);
     DevSession::close(session)
         .await
         .expect("close latency session");

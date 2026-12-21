@@ -369,11 +369,17 @@ fn verify_fixture(fixture: &Path) -> Result<VerifiedRuntime, Refused> {
     .map_err(|_| Refusal::UntrustedFile.into())
 }
 
+pub(crate) fn fixture_path(executable: &Path) -> Option<PathBuf> {
+    executable.parent().map(|parent| {
+        parent.join(format!(
+            "nshm-latency-fixture{}",
+            std::env::consts::EXE_SUFFIX
+        ))
+    })
+}
+
 pub(crate) fn optional_fixture(executable: &Path) -> Option<VerifiedRuntime> {
-    let sibling = executable.parent()?.join(format!(
-        "nshm-latency-fixture{}",
-        std::env::consts::EXE_SUFFIX
-    ));
+    let sibling = fixture_path(executable)?;
     verify_fixture(&sibling).ok()
 }
 
