@@ -394,6 +394,9 @@ async fn spawn_app_client(
         }
     };
     validate_transport(transport)?;
+    // AppServerBuilder owns final argv construction (`app-server --listen
+    // stdio://`); validate sealed collisions and pass only binding extras
+    // through the SDK's extra_args passthrough.
     let composed = compose_launch_args(
         SEALED_ARGS,
         SEALED_OPTIONS,

@@ -1158,7 +1158,7 @@ async fn codex_validates_transport_before_spawning() {
 async fn claude_binding_extras_and_sealed_collisions_are_refused_before_spawn() {
     let _lock = lock_env();
     let root = tempfile::tempdir().expect("temp root");
-    let exe = copy_fixture_bin(root.path(), "claude", env!("CARGO_BIN_EXE_claude-fixture"));
+    let fixture_exe = copy_fixture_bin(root.path(), "claude-fixture", env!("CARGO_BIN_EXE_claude-fixture"));
     let registry = RuntimeRegistry::new();
     let bindings = |args: Vec<String>| {
         vec![ProfileBinding {
@@ -1174,24 +1174,43 @@ async fn claude_binding_extras_and_sealed_collisions_are_refused_before_spawn() 
         (vec!["--extra".to_owned()], Refusal::Unsupported),
         (vec!["--model=sonnet".to_owned()], Refusal::InvalidInput),
     ] {
+        let marker = root.path().join(format!("claude-spawned-{}", expected.as_str()));
+        let wrapper = root.path().join(format!("claude-wrapper-{}", expected.as_str()));
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nprintf spawned > '{}'\nexec '{}' \"$@\"\n",
+                marker.display(),
+                fixture_exe.display()
+            ),
+        )
+        .expect("claude wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
         let verified = agents_hub::VerifiedRuntime::verify(
             "claude".to_owned(),
             bindings(args),
             None,
-            &exe,
+            &wrapper,
         )
         .expect("verified claude fixture");
         let handle = registry.issue(verified);
         let run_dir = root.path().join(format!("run-{}", expected.as_str()));
         fs::create_dir_all(&run_dir).expect("run dir");
-        fs::write(run_dir.join("fixture-scenario"), "positive").expect("scenario");
-        let error = ClaudeDriver
-            .open(&handle, &registry, SessionOptions::new(&run_dir))
-            .await
-            .map(|_| ())
-            .expect_err("claude extras must be refused or invalid");
-        assert_eq!(error.code, expected);
-        assert!(!run_dir.join("fixture-args.json").exists());
+        for result in [
+            ClaudeDriver
+                .probe(&handle, &registry, SessionProfile::Agentic)
+                .await
+                .map(|_| ()),
+            ClaudeDriver
+                .open(&handle, &registry, SessionOptions::new(&run_dir))
+                .await
+                .map(|_| ()),
+        ] {
+            let error = result.expect_err("claude extras must be refused or invalid");
+            assert_eq!(error.code, expected);
+        }
+        assert!(!marker.exists(), "claude probe/open spawned a child");
     }
 }
 
@@ -1212,11 +1231,25 @@ async fn codex_binding_extras_append_after_sealed_args_and_collisions_refuse() {
             },
         }]
     };
+    let argv_record = fixture.home.join("codex-argv.txt");
+    use std::os::unix::fs::PermissionsExt;
+    let argv_wrapper = fixture.home.join("bin/codex-argv-wrapper");
+    fs::write(
+        &argv_wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec '{}' \"$@\"\n",
+            argv_record.display(),
+            executable.display()
+        ),
+    )
+    .expect("argv wrapper");
+    fs::set_permissions(&argv_wrapper, fs::Permissions::from_mode(0o755))
+        .expect("argv wrapper mode");
     let verified = agents_hub::VerifiedRuntime::verify(
         "codex".to_owned(),
         bindings(vec!["--extra".to_owned(), "value".to_owned()]),
         None,
-        &executable,
+        &argv_wrapper,
     )
     .expect("verified codex extras");
     let runtime = registry.issue(verified);
@@ -1229,12 +1262,30 @@ async fn codex_binding_extras_append_after_sealed_args_and_collisions_refuse() {
         .await
         .expect("open codex with extras");
     session.close().await.expect("close");
+    let argv = fs::read_to_string(&argv_record).expect("codex child argv");
+    assert!(
+        argv.ends_with("app-server\n--listen\nstdio://\n--extra\nvalue\n"),
+        "unexpected codex child argv: {argv:?}"
+    );
 
+    let collision_marker = fixture.home.join("codex-collision-spawned");
+    let collision_wrapper = fixture.home.join("bin/codex-collision-wrapper");
+    fs::write(
+        &collision_wrapper,
+        format!(
+            "#!/bin/sh\nprintf spawned > '{}'\nexec '{}' \"$@\"\n",
+            collision_marker.display(),
+            executable.display()
+        ),
+    )
+    .expect("collision wrapper");
+    fs::set_permissions(&collision_wrapper, fs::Permissions::from_mode(0o755))
+        .expect("collision wrapper mode");
     let collision = agents_hub::VerifiedRuntime::verify(
         "codex".to_owned(),
         bindings(vec!["--listen=stdio://".to_owned()]),
         None,
-        &executable,
+        &collision_wrapper,
     )
     .expect("verified codex collision");
     let collision_runtime = registry.issue(collision);
@@ -1248,6 +1299,10 @@ async fn codex_binding_extras_append_after_sealed_args_and_collisions_refuse() {
         .map(|_| ())
         .expect_err("sealed option collision must refuse");
     assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(
+        !collision_marker.exists(),
+        "codex collision spawned a child"
+    );
 }
 
 #[tokio::test]

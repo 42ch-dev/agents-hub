@@ -651,7 +651,9 @@ pub(crate) fn validate_binding_extras(
     Ok(())
 }
 
-/// Composes one launch command as sealed arguments followed by binding extras.
+/// Composes direct-launch arguments as sealed arguments followed by binding
+/// extras. SDK-owned drivers use the same validation and pass only extras to
+/// their SDK's argv builder where one exists.
 pub(crate) fn compose_launch_args(
     sealed_args: &[&str],
     sealed_options: &[&str],

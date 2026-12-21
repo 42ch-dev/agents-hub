@@ -714,6 +714,68 @@ async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
 }
 
 #[tokio::test]
+async fn probe_appends_binding_extras_after_sealed_args() {
+    let fixture = Fixture::new();
+    let manifest = Discovery::builtin_manifest().expect("built-in manifest");
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp manifest entry")
+        .clone();
+    let executable = fixture._root.path().join("bin/omp");
+    let probe_record = fixture._root.path().join("probe-argv.txt");
+    let probe_wrapper = fixture._root.path().join("bin/omp-probe-wrapper");
+    fs::write(
+        &probe_wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+            probe_record.display()
+        ),
+    )
+    .expect("probe wrapper");
+    fs::set_permissions(&probe_wrapper, fs::Permissions::from_mode(0o755))
+        .expect("probe wrapper mode");
+    let mut bindings = entry.bindings.clone();
+    bindings[2].transport = Transport::Headless {
+        protocol: "omp-headless".to_owned(),
+        args: vec!["--extra".to_owned(), "value".to_owned()],
+    };
+    let verified = VerifiedRuntime::verify(
+        entry.id.clone(),
+        bindings,
+        entry.catalog.clone(),
+        &probe_wrapper,
+    )
+    .expect("verified runtime with extras");
+    let runtime = fixture.hub.registry().issue(verified);
+    OmpStructuredShotDriver::new()
+        .probe(&runtime, fixture.hub.registry(), SessionProfile::StructuredShot)
+        .await
+        .expect("probe with extras");
+    let _ = executable;
+    let expected_prefix = HEADLESS_ARGS
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect::<Vec<_>>();
+    let args: Vec<String> = fs::read_to_string(&probe_record)
+        .expect("probe argv")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(&args[..HEADLESS_ARGS.len()], expected_prefix.as_slice());
+    assert_eq!(
+        &args[HEADLESS_ARGS.len()..],
+        &[
+            "--extra".to_owned(),
+            "value".to_owned(),
+            "--version".to_owned()
+        ],
+        "probe extras must be appended before the trailing --version"
+    );
+}
+
+#[tokio::test]
 async fn success_emits_only_the_last_yield_and_cleans_private_files() {
     let fixture = Fixture::new();
     let caller = fixture.caller("success");

@@ -1421,6 +1421,95 @@ async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
 }
 
 #[tokio::test]
+async fn catalog_and_probe_append_binding_extras_to_sealed_argv() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let verified = registry.resolve(&runtime).expect("verified fixture");
+    let executable = verified.canonical.clone();
+    let bindings = vec![ProfileBinding {
+        id: "pure_reasoning".to_owned(),
+        profiles: vec![SessionProfile::PureReasoning],
+        transport: Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: vec!["--extra".to_owned(), "value".to_owned()],
+        },
+    }];
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "omp".to_owned(),
+        bindings,
+        Some(agents_hub::CatalogBinding {
+            binding: "pure_reasoning".to_owned(),
+            source: CatalogSource::OmpRpcAvailableModels,
+        }),
+        &executable,
+    )
+    .expect("verified omp with extras");
+    let runtime = registry.issue(verified);
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    fs::write(catalog_home.path().join("fixture-scenario"), "positive").expect("scenario");
+    let catalog = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("catalog with extras");
+    assert_eq!(catalog.providers[0].models[0].model_id, "synthetic-model");
+    let catalog_args: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(catalog_home.path().join("fixture-args.json")).expect("args"),
+    )
+    .expect("args json");
+    assert_eq!(
+        &catalog_args[catalog_args.len() - 2..],
+        &["--extra".to_owned(), "value".to_owned()],
+        "catalog extras must be appended after sealed args"
+    );
+
+    let probe_record = fixture.home.join("omp-probe-argv.txt");
+    let probe_wrapper = fixture.home.join("bin/omp-probe-wrapper");
+    fs::write(
+        &probe_wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec '{}' \"$@\"\n",
+            probe_record.display(),
+            executable.display()
+        ),
+    )
+    .expect("probe wrapper");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&probe_wrapper, fs::Permissions::from_mode(0o755))
+        .expect("probe wrapper mode");
+    let probe_verified = agents_hub::VerifiedRuntime::verify(
+        "omp".to_owned(),
+        vec![ProfileBinding {
+            id: "pure_reasoning".to_owned(),
+            profiles: vec![SessionProfile::PureReasoning],
+            transport: Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: vec!["--extra".to_owned(), "value".to_owned()],
+            },
+        }],
+        None,
+        &probe_wrapper,
+    )
+    .expect("verified omp probe wrapper");
+    let probe_runtime = registry.issue(probe_verified);
+    let report = OmpRpcDriver::new()
+        .probe(&probe_runtime, &registry, SessionProfile::PureReasoning)
+        .await
+        .expect("probe with extras");
+    assert_eq!(report.profile, SessionProfile::PureReasoning);
+    let probe_args: Vec<String> = fs::read_to_string(&probe_record)
+        .expect("probe argv")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        &probe_args[probe_args.len() - 2..],
+        &["--extra".to_owned(), "value".to_owned()],
+        "probe extras must be appended after sealed args"
+    );
+}
+
+#[tokio::test]
 async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clean() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();

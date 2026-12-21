@@ -273,15 +273,16 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `NativeSdk` or `protocol` for `Rpc` and `Headless`; launch `args` are
   configuration and never identity. First registered match wins, a miss returns
   `Refusal::Unsupported`, and transport identity does not come from launch
-  arguments. Launch arguments are composed once as `sealed_args ++
-  binding_extra_args` through one shared helper. Sealed flags are driver-owned
-  and binding extras are opaque data, never parsed as URL or mode policy;
-  `INVALID_INPUT` rejects any binding arg naming a sealed option in `--flag
-  value` or `--flag=value` form. `codex` appends extras through its SDK
-  passthrough; native SDK drivers without passthrough (`claude`, `dsh`) refuse
-  non-empty extras with `UNSUPPORTED`; ACP has no sealed flags and passes all
-  binding args as data. Sealed args keep their order and never come from a
-  flattened manifest field.
+  arguments. Direct-launch drivers compose `sealed_args ++ binding_extra_args`
+  through one shared helper; SDK-owned drivers (`claude`, `codex`) delegate final
+  argv construction to their SDK and use the helper for sealed-option collision
+  validation, with `codex` passing only extras through the SDK's `extra_args`
+  passthrough. Sealed flags are driver-owned and binding extras are opaque data,
+  never parsed as URL or mode policy; `INVALID_INPUT` rejects any binding arg
+  naming a sealed option in `--flag value` or `--flag=value` form. Native SDK
+  drivers without passthrough (`claude`, `dsh`) refuse non-empty extras with
+  `UNSUPPORTED`; ACP has no sealed flags and passes all binding args as data.
+  Sealed args keep their order and never come from a flattened manifest field.
 - **Catalog honesty.** A model catalog is read only through a headless protocol
   or driver-owned configuration selected by the verified host catalog binding
   and `CatalogSource`, with zero prompts and no configured-file writes;

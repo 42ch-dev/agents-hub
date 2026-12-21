@@ -585,11 +585,8 @@ async fn dump_dsh_default_model_with_budget(
             "DSH default model discovery cannot create temporary directory",
         )
     })?;
-    let args = [
-        OsString::from("--profile"),
-        OsString::from("sdk"),
-        OsString::from("--dump-config"),
-    ];
+    let mut args: Vec<OsString> = SEALED_ARGS.iter().map(OsString::from).collect();
+    args.push(OsString::from("--dump-config"));
     let (spawned, stderr) = Supervisor::new()
         .spawn_with_stderr(SpawnSpec {
             program: verified.canonical.as_path(),

@@ -481,11 +481,24 @@ async fn native_sdk_dsh_refuses_extras_and_sealed_collisions_before_spawn() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
-    let executable = fixture.home.join("bin/dsh");
+    let fixture_exe = fixture.home.join("bin/dsh");
     for (args, expected) in [
         (vec!["--extra".to_owned()], Refusal::Unsupported),
         (vec!["--profile=sdk".to_owned()], Refusal::InvalidInput),
     ] {
+        let marker = fixture.home.join(format!("dsh-spawned-{}", expected.as_str()));
+        let wrapper = fixture.home.join("bin").join(format!("dsh-wrapper-{}", expected.as_str()));
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nprintf spawned > '{}'\nexec '{}' \"$@\"\n",
+                marker.display(),
+                fixture_exe.display()
+            ),
+        )
+        .expect("dsh wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
         let verified = agents_hub::VerifiedRuntime::verify(
             "dsh".to_owned(),
             vec![agents_hub::ProfileBinding {
@@ -497,19 +510,72 @@ async fn native_sdk_dsh_refuses_extras_and_sealed_collisions_before_spawn() {
                 },
             }],
             None,
-            &executable,
+            &wrapper,
         )
         .expect("verified dsh");
         let runtime = registry.issue(verified);
         let dir = fixture.run_dir("positive");
-        let error = DshDriver::default()
-            .open(&runtime, &registry, SessionOptions::new(dir.clone()))
-            .await
-            .map(|_| ())
-            .expect_err("extras must be refused or invalid");
-        assert_eq!(error.code, expected);
+        for result in [
+            DshDriver::default()
+                .probe(&runtime, &registry, SessionProfile::Agentic)
+                .await
+                .map(|_| ()),
+            DshDriver::default()
+                .open(&runtime, &registry, SessionOptions::new(dir.clone()))
+                .await
+                .map(|_| ()),
+        ] {
+            let error = result.expect_err("extras must be refused or invalid");
+            assert_eq!(error.code, expected);
+        }
+        assert!(!marker.exists(), "dsh probe/open spawned a child");
         assert!(!dir.join("fixture-args.json").exists());
     }
+}
+
+#[tokio::test]
+async fn dump_config_argv_uses_driver_sealed_args() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let root = tempfile::tempdir().expect("dump config root");
+    let record = root.path().join("dump-args.txt");
+    let wrapper = root.path().join("dsh-dump-wrapper");
+    let real = fixture.home.join("bin/dsh");
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nif [ \"$1\" = \"--profile\" ] && [ \"$2\" = \"sdk\" ] && [ \"$3\" = \"--dump-config\" ]; then\n  printf '%s\\n' '- id: agent-default-model' '  config:' '    provider: deepseek-official' '    model: deepseek-flash'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+            record.display(),
+            real.display()
+        ),
+    )
+    .expect("dump wrapper");
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "dsh".to_owned(),
+        vec![agents_hub::ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+        }],
+        None,
+        &wrapper,
+    )
+    .expect("verified dump wrapper");
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(verified);
+    let dir = fixture.run_dir("positive");
+    let session = DshDriver::default()
+        .open(&runtime, &registry, SessionOptions::new(dir.clone()))
+        .await
+        .expect("open dsh with sealed dump-config argv");
+    let args = fs::read_to_string(&record).expect("dump argv");
+    assert_eq!(args, "--profile\nsdk\n--dump-config\n");
+    let _ = session;
 }
 
 #[tokio::test]

@@ -252,6 +252,10 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     }
 }
 
+// ClaudeCliBuilder owns final argv construction (including its fixed
+// --print/--verbose/stream-json flags); this driver validates binding extras
+// against the sealed options and refuses non-empty extras because the SDK has
+// no argument passthrough.
 fn validate_binding_args(transport: &Transport) -> Result<(), Refused> {
     compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, transport.args(), ExtraArgPolicy::Refuse)
         .map(|_| ())
