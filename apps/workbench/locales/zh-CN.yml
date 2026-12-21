@@ -14,7 +14,7 @@ theme:
 profile:
   all: "全部"
   agentic: "智能体"
-  one_shot: "单次任务"
+  structured_shot: "结构化 Schema 单轮"
   pure_reasoning: "纯推理"
 discovery:
   title: "发现"
@@ -68,7 +68,7 @@ policy:
   noteAllowAll: "allowAll 接受驱动路由的所有权限请求，并要求运行时具备 permissionPolicy 能力。"
   noteDenyAll: "denyAll 拒绝驱动路由的所有权限请求。"
   selectRuntime: "选择一个运行时以查看适配状态。"
-  zeroCostGuard: "零成本模式仅运行 fixture-scripted agentic 或 pure_reasoning 演示，以及使用 127.0.0.1/localhost 回环目的地的本地 omp pure_reasoning。如需 one_shot 或真实 agentic 会话，请切换到真实（默认）模式。"
+  zeroCostGuard: "零成本模式仅运行 fixture-scripted agentic 或 pure_reasoning 演示，以及使用 127.0.0.1/localhost 回环目的地的本地 omp pure_reasoning。如需 structured_shot 或真实 agentic 会话，请切换到真实（默认）模式。"
 catalog:
   title: "提供方与模型"
   statusReady: "就绪"

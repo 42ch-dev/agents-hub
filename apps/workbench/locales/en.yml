@@ -14,7 +14,7 @@ theme:
 profile:
   all: "All"
   agentic: "Agentic"
-  one_shot: "One-Shot"
+  structured_shot: "Structured Schema Shot"
   pure_reasoning: "Pure Reasoning"
 discovery:
   title: "Discovery"
@@ -68,7 +68,7 @@ policy:
   noteAllowAll: "allowAll accepts every permission request the driver routes and requires the runtime's permissionPolicy capability."
   noteDenyAll: "denyAll rejects every permission request the driver routes."
   selectRuntime: "Select a runtime to inspect adaptation status."
-  zeroCostGuard: "Zero-cost mode only runs fixture-scripted agentic or pure_reasoning demos and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for one_shot or real agentic sessions."
+  zeroCostGuard: "Zero-cost mode only runs fixture-scripted agentic or pure_reasoning demos and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for structured_shot or real agentic sessions."
 catalog:
   title: "Provider & Models"
   statusReady: "Ready"
