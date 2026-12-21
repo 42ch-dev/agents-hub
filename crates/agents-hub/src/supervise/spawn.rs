@@ -13,8 +13,8 @@ pub enum StdioMode {
     Null,
 }
 
-/// The complete description of a child tree spawn. `env` is an allowlist; the host
-/// environment is cleared before the allowlisted entries are applied.
+/// The complete description of a child tree spawn. `env` entries override the
+/// inherited caller environment unless an isolated spawn variant is used.
 pub struct SpawnSpec<'a> {
     /// Absolute, already verified executable path.
     pub program: &'a Path,
@@ -22,7 +22,7 @@ pub struct SpawnSpec<'a> {
     pub args: &'a [OsString],
     /// Working directory for the child.
     pub cwd: &'a Path,
-    /// The only environment entries the child sees.
+    /// Environment entries applied on top of the inherited caller environment.
     pub env: &'a [(String, OsString)],
     /// Standard input wiring.
     pub stdin: StdioMode,

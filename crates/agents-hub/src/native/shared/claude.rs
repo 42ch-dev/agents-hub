@@ -1,7 +1,7 @@
 //! Supervised Claude Code driver using `claude-codes` CLI protocol types.
 //!
 //! The command is built by `ClaudeCliBuilder::build_command`, spawned by the
-//! kernel supervisor with a cleared environment, and handed to `AsyncClient`.
+//! kernel supervisor with the inherited caller environment, and handed to `AsyncClient`.
 //! Capabilities stay limited to what the fixture proves: streaming and
 //! interrupt cancellation.
 
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, Supervisor, TreeExit, TreeGuard, apply_non_secret_env,
+    ReclaimRequest, Supervisor, TreeExit, TreeGuard,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
@@ -263,10 +263,7 @@ async fn spawn_connected(
         None => builder,
     };
     let mut command = builder.build_command().map_err(sdk_error)?;
-    // Keep the child isolated from the caller's credentials while retaining
-    // only the non-secret allowlist; stderr is discarded because the SDK
-    // stores a piped stderr without ever draining it.
-    apply_non_secret_env(&mut command);
+    // The SDK stores piped stderr without draining it.
     command.stderr(Stdio::null());
 
     let spawned = Supervisor::new()

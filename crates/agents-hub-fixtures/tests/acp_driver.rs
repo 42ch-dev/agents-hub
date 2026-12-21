@@ -15,7 +15,7 @@ use agents_hub::supervise::{
     Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub::{
-    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, CatalogBinding, ClientInfo, Driver,
+    AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver,
     DriverId, FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
@@ -96,44 +96,8 @@ const SECRET_ENV: [(&str, &str); 6] = [
     ("TEST_TOKEN", "sentinel-test-token"),
     ("SOME_SECRET", "sentinel-some-secret"),
     ("GOOGLE_API_KEY", "sentinel-google-key"),
-    ("AGENTS_HUB_ENV_ALLOWLIST_TEST_SECRET", "must-not-leak"),
+    ("AGENTS_HUB_CALLER_SECRET_CANARY", "caller-secret-canary"),
 ];
-
-fn fixture_env_keys() -> Vec<String> {
-    vec![
-        "FIXTURE_PLAN".to_owned(),
-        "FIXTURE_PID_FILE".to_owned(),
-        "FIXTURE_REQUESTS_FILE".to_owned(),
-    ]
-}
-
-fn enable_fixture_env(registry: &RuntimeRegistry, handle: &RuntimeHandle) -> RuntimeHandle {
-    let verified = registry
-        .resolve(handle)
-        .expect("discovered fixture runtime");
-    let bindings = verified
-        .bindings
-        .iter()
-        .map(|binding| ProfileBinding {
-            id: binding.id.clone(),
-            profiles: binding.profiles.clone(),
-            transport: binding.transport.clone(),
-        })
-        .collect();
-    let catalog = verified.catalog.as_ref().map(|catalog| CatalogBinding {
-        binding: catalog.binding.clone(),
-        source: catalog.source,
-    });
-    let verified = VerifiedRuntime::verify(
-        verified.entry_id.clone(),
-        bindings,
-        catalog,
-        &verified.canonical,
-    )
-    .expect("re-verify fixture runtime")
-    .with_launch(None, fixture_env_keys());
-    registry.issue(verified)
-}
 
 unsafe extern "C" {
     fn geteuid() -> u32;
@@ -213,7 +177,7 @@ impl Harness {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("fixture not discovered: {:?}", report.candidates));
-        let runtime = enable_fixture_env(&registry, &discovered);
+        let runtime = discovered;
         Self {
             _root: root,
             _guard: guard,
@@ -1510,8 +1474,7 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
         transport: Transport::Acp { args: Vec::new() },
     }];
     let verified = VerifiedRuntime::verify("acp-fixture".to_owned(), bindings, None, &fixture)
-        .expect("verify fixture")
-        .with_launch(None, fixture_env_keys());
+        .expect("verify fixture");
     let hub = AgentsHub::new().with_cwd(&harness.cwd);
     let handle = hub.registry().issue(verified);
 
@@ -1667,7 +1630,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
 }
 
 #[tokio::test]
-async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
+async fn spawn_env_inherits_caller_environment_unchanged() {
     let _guard = fixture_lock();
     let root = tempfile::tempdir().expect("temp root");
     let env_out = root.path().join("child-env.txt");
@@ -1706,8 +1669,7 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     }];
     let verified =
         agents_hub::VerifiedRuntime::verify("env-check".to_owned(), bindings, None, &wrapper)
-            .expect("verify env wrapper")
-            .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
+            .expect("verify env wrapper");
     let runtime = registry.issue(verified);
     AcpDriver::new()
         .probe(&runtime, &registry, SessionProfile::Agentic)
@@ -1760,13 +1722,10 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
     }
     assert_eq!(child.get("FIXTURE_PLAN").copied(), Some("echo 1 1"));
     for (name, value) in SECRET_ENV {
-        assert!(
-            !child.contains_key(name),
-            "secret env variable was forwarded: {name}"
-        );
-        assert!(
-            !env_text.contains(value),
-            "secret env value leaked to child: {name}"
+        assert_eq!(
+            child.get(name).copied(),
+            Some(value),
+            "caller env {name} was not inherited"
         );
     }
     assert_eq!(
@@ -1788,68 +1747,7 @@ async fn spawn_env_exposes_safe_allowlist_and_hides_unrelated_keys() {
 }
 
 #[tokio::test]
-async fn credential_shaped_env_key_is_refused_at_spawn_boundary() {
-    let _guard = fixture_lock();
-    let root = tempfile::tempdir().expect("temp root");
-    let env_out = root.path().join("child-env.txt");
-    let fixture_path = PathBuf::from(env!("CARGO_BIN_EXE_acp-peer-fixture"));
-    let wrapper = root.path().join("env-wrapper");
-    fs::write(&wrapper, "#!/bin/sh\n/usr/bin/env > \"$1\"\nexec \"$2\"\n").expect("wrapper script");
-    set_mode(&wrapper, 0o755);
-    let _host_env = HostEnv::set(&[
-        ("OPENAI_API_KEY", "sentinel-openai-key"),
-        ("GITHUB_PAT", "sentinel-github-pat"),
-        ("AGENTS_HUB_GITHUB_PAT", "sentinel-agents-hub-github-pat"),
-        ("FIXTURE_GITHUB_PAT", "sentinel-fixture-github-pat"),
-        (
-            "HTTPS_PROXY",
-            "http://user:sentinel-proxy-pass@proxy.example:8080",
-        ),
-        ("CUSTOM_MODE", "sentinel-custom-mode"),
-    ]);
-    let registry = RuntimeRegistry::new();
-    let transport = Transport::Acp {
-        args: vec![
-            env_out.to_string_lossy().into_owned(),
-            fixture_path.to_string_lossy().into_owned(),
-        ],
-    };
-    for key in [
-        "OPENAI_API_KEY",
-        "GITHUB_PAT",
-        "AGENTS_HUB_GITHUB_PAT",
-        "FIXTURE_GITHUB_PAT",
-        "HTTPS_PROXY",
-        "CUSTOM_MODE",
-    ] {
-        let bindings = vec![ProfileBinding {
-            id: "acp".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: transport.clone(),
-        }];
-        let verified = agents_hub::VerifiedRuntime::verify(
-            "credential-env".to_owned(),
-            bindings,
-            None,
-            &wrapper,
-        )
-        .expect("verify env wrapper")
-        .with_launch(None, vec![key.to_owned()]);
-        let runtime = registry.issue(verified);
-        let refusal = AcpDriver::new()
-            .probe(&runtime, &registry, SessionProfile::Agentic)
-            .await
-            .expect_err("disallowed env key must be refused");
-        assert_eq!(refusal.code, Refusal::InvalidInput, "key {key}");
-    }
-    assert!(
-        !env_out.exists(),
-        "refused spawn must not execute the wrapper"
-    );
-}
-
-#[tokio::test]
-async fn authenticated_proxy_values_are_refused_for_acp_spawn() {
+async fn authenticated_proxy_values_are_inherited_for_acp_spawn() {
     let _guard = fixture_lock();
     let root = tempfile::tempdir().expect("temp root");
     let env_out = root.path().join("child-env.txt");
@@ -1900,8 +1798,7 @@ async fn authenticated_proxy_values_are_refused_for_acp_spawn() {
     }];
     let verified =
         agents_hub::VerifiedRuntime::verify("proxy-env".to_owned(), bindings, None, &wrapper)
-            .expect("verify env wrapper")
-            .with_launch(None, vec!["FIXTURE_PLAN".to_owned()]);
+            .expect("verify env wrapper");
     let runtime = registry.issue(verified);
     AcpDriver::new()
         .probe(&runtime, &registry, SessionProfile::Agentic)
@@ -1912,16 +1809,13 @@ async fn authenticated_proxy_values_are_refused_for_acp_spawn() {
         .lines()
         .filter_map(|line| line.split_once('='))
         .collect();
-    for (name, _) in &unsafe_proxies[..8] {
-        assert!(
-            !child.contains_key(name),
-            "authenticated proxy variable leaked: {name}"
+    for (name, value) in &unsafe_proxies[..8] {
+        assert_eq!(
+            child.get(name).copied(),
+            Some(*value),
+            "caller proxy {name} was not inherited"
         );
     }
-    assert!(
-        !env_text.contains("sentinel-proxy-pass"),
-        "authenticated proxy value leaked"
-    );
     assert_eq!(child.get("FIXTURE_PLAN").copied(), Some("echo 1 1"));
 }
 
@@ -1954,7 +1848,6 @@ async fn register_acp_fixture_round_trip_leaves_no_orphans() {
             name: "fixture-client".to_owned(),
             version: "1.2.3".to_owned(),
         }),
-        env_keys: Vec::new(),
     };
     let handle = hub
         .register_acp_agent(spec.clone(), &probe_env)
@@ -2036,13 +1929,10 @@ async fn register_acp_fixture_delivers_client_info_to_the_handshake() {
     }];
     let verified = VerifiedRuntime::verify("acp-client-info".to_owned(), bindings, None, &fixture)
         .expect("verify fixture")
-        .with_launch(
-            Some(ClientInfo {
-                name: "fixture-client".to_owned(),
-                version: "2.5.1".to_owned(),
-            }),
-            fixture_env_keys(),
-        );
+        .with_launch(Some(ClientInfo {
+            name: "fixture-client".to_owned(),
+            version: "2.5.1".to_owned(),
+        }));
     let hub = AgentsHub::new().with_cwd(root.path());
     let handle = hub.registry().issue(verified);
     let result = hub.probe_for(&handle, SessionProfile::Agentic).await;
@@ -2098,7 +1988,6 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
         program: "acp-peer-fixture".to_owned(),
         argv: Vec::new(),
         client_info: None,
-        env_keys: Vec::new(),
     };
     let mut cases = Vec::new();
     let mut push = |label: &'static str, mutate: fn(&mut AcpAgentSpec)| {
@@ -2110,18 +1999,6 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
     push("alias spelling", |spec| spec.id = "claude-code".to_owned());
     push("path-shaped program", |spec| {
         spec.program = "bin/acp-peer-fixture".to_owned();
-    });
-    push("bad env key", |spec| {
-        spec.env_keys = vec!["GITHUB_PAT".to_owned()];
-    });
-    push("prefixed personal token env key", |spec| {
-        spec.env_keys = vec!["AGENTS_HUB_GITHUB_PAT".to_owned()];
-    });
-    push("fixture prefixed personal token env key", |spec| {
-        spec.env_keys = vec!["FIXTURE_GITHUB_PAT".to_owned()];
-    });
-    push("reserved fixture env key", |spec| {
-        spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
     });
     for (label, spec) in cases {
         let error = hub

@@ -209,8 +209,6 @@ pub struct AcpAgentSpecView {
     pub argv: Vec<String>,
     /// Optional client identity for the handshake.
     pub client_info: Option<ClientInfoView>,
-    /// Environment variable names forwarded from the host; values stay in the kernel.
-    pub env_keys: Vec<String>,
 }
 
 impl From<ClientInfoView> for ClientInfo {
@@ -229,7 +227,6 @@ impl From<AcpAgentSpecView> for AcpAgentSpec {
             program: spec.program,
             argv: spec.argv,
             client_info: spec.client_info.map(Into::into),
-            env_keys: spec.env_keys,
         }
     }
 }

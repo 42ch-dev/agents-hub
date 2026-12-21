@@ -139,8 +139,6 @@ pub struct VerifiedRuntime {
     pub file_id: FileId,
     /// Optional ACP client identity applied at the initialize handshake.
     pub client_info: Option<ClientInfo>,
-    /// Host environment variable names forwarded to the child process.
-    pub env_keys: Vec<String>,
     /// Verified execution-profile bindings in manifest order.
     pub bindings: Vec<VerifiedBinding>,
     /// Verified host-level read-only catalog binding, when declared.
@@ -295,7 +293,6 @@ impl VerifiedRuntime {
             canonical,
             file_id,
             client_info: None,
-            env_keys: Vec::new(),
             bindings,
             catalog,
         })
@@ -315,11 +312,10 @@ impl VerifiedRuntime {
         self.catalog.as_ref()
     }
 
-    /// Attaches launch-only settings before the runtime is issued.
+    /// Attaches launch-only client identity before the runtime is issued.
     #[must_use]
-    pub fn with_launch(mut self, client_info: Option<ClientInfo>, env_keys: Vec<String>) -> Self {
+    pub fn with_launch(mut self, client_info: Option<ClientInfo>) -> Self {
         self.client_info = client_info;
-        self.env_keys = env_keys;
         self
     }
 }
@@ -721,8 +717,6 @@ mod tests {
         )
         .expect_err("duplicate profiles fail");
         assert_eq!(error.code, Refusal::InvalidInput);
-        let launched = verified.with_launch(None, vec!["EXAMPLE_KEY".to_owned()]);
-        assert_eq!(launched.env_keys, vec!["EXAMPLE_KEY".to_owned()]);
     }
 
     #[test]

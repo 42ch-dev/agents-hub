@@ -16,7 +16,6 @@ use crate::catalog::{
     CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_base_url, safe_catalog_model_id,
     safe_catalog_name,
 };
-use crate::supervise::env::non_secret_env;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
@@ -181,22 +180,12 @@ fn is_loopback_base_url(url: &str) -> bool {
         .eq_ignore_ascii_case("localhost")
 }
 
-fn strip_isolated_home_env(env: &mut Vec<(String, OsString)>) {
-    env.retain(|(name, _)| {
-        !matches!(
-            name.as_str(),
-            "HOME"
-                | "OMP_AGENT_DIR"
-                | "OMP_PROFILE"
-                | "PI_CONFIG_DIR"
-                | "PI_CODING_AGENT_DIR"
-                | "XDG_CONFIG_HOME"
-                | "XDG_CACHE_HOME"
-                | "XDG_DATA_HOME"
-                | "XDG_STATE_HOME"
-                | "XDG_RUNTIME_DIR"
-        )
-    });
+fn isolated_fixture_env(home: &Path) -> Vec<(String, OsString)> {
+    let mut env = vec![("HOME".to_owned(), home.as_os_str().to_owned())];
+    if let Some(path) = std::env::var_os("PATH") {
+        env.push(("PATH".to_owned(), path));
+    }
+    env
 }
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
@@ -610,27 +599,33 @@ async fn read_catalog(
         "--offline",
     ];
     let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
-    let mut env = crate::supervise::env::non_secret_env();
+    let mut env = Vec::new();
     if let Some(home) = catalog_home {
-        env.retain(|(key, _)| key != "HOME" && key != "OMP_AGENT_DIR");
         env.push(("HOME".to_owned(), home.as_os_str().to_owned()));
+        if let Some(path) = std::env::var_os("PATH") {
+            env.push(("PATH".to_owned(), path));
+        }
     }
-    let (spawned, stderr) = Supervisor::new()
-        .spawn_with_stderr(SpawnSpec {
-            program: verified.canonical.as_path(),
-            args: &args,
-            cwd: cwd.path(),
-            env: &env,
-            stdin: StdioMode::Piped,
-            stdout: StdioMode::Piped,
-            stderr: StdioMode::Piped,
-        })
-        .await
-        .map_err(|error| Refused {
-            code: Refusal::SpawnFailed,
-            message: "omp RPC catalog process failed to start".to_owned(),
-            source: Some(Box::new(error)),
-        })?;
+    let spec = SpawnSpec {
+        program: verified.canonical.as_path(),
+        args: &args,
+        cwd: cwd.path(),
+        env: &env,
+        stdin: StdioMode::Piped,
+        stdout: StdioMode::Piped,
+        stderr: StdioMode::Piped,
+    };
+    let supervisor = Supervisor::new();
+    let (spawned, stderr) = if catalog_home.is_some() {
+        supervisor.spawn_isolated_with_stderr(spec).await
+    } else {
+        supervisor.spawn_with_stderr(spec).await
+    }
+    .map_err(|error| Refused {
+        code: Refusal::SpawnFailed,
+        message: "omp RPC catalog process failed to start".to_owned(),
+        source: Some(Box::new(error)),
+    })?;
     let (tree, stdio) = spawned.into_parts();
     let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
     let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
@@ -1960,29 +1955,31 @@ impl OmpRpcSession {
             "--offline",
         ];
         let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
-
-        let mut env = non_secret_env();
-        if isolate_home {
-            strip_isolated_home_env(&mut env);
-            env.push(("HOME".to_owned(), cwd.as_os_str().to_owned()));
+        let env = if isolate_home {
+            isolated_fixture_env(cwd)
+        } else {
+            Vec::new()
+        };
+        let spec = SpawnSpec {
+            program: verified.canonical.as_path(),
+            args: &args,
+            cwd,
+            env: &env,
+            stdin: StdioMode::Piped,
+            stdout: StdioMode::Piped,
+            stderr: StdioMode::Piped,
+        };
+        let supervisor = Supervisor::new();
+        let (spawned, stderr) = if isolate_home {
+            supervisor.spawn_isolated_with_stderr(spec).await
+        } else {
+            supervisor.spawn_with_stderr(spec).await
         }
-
-        let (spawned, stderr) = Supervisor::new()
-            .spawn_with_stderr(SpawnSpec {
-                program: verified.canonical.as_path(),
-                args: &args,
-                cwd,
-                env: &env,
-                stdin: StdioMode::Piped,
-                stdout: StdioMode::Piped,
-                stderr: StdioMode::Piped,
-            })
-            .await
-            .map_err(|error| Refused {
-                code: Refusal::SpawnFailed,
-                message: "omp RPC process failed to start".to_owned(),
-                source: Some(Box::new(error)),
-            })?;
+        .map_err(|error| Refused {
+            code: Refusal::SpawnFailed,
+            message: "omp RPC process failed to start".to_owned(),
+            source: Some(Box::new(error)),
+        })?;
         let (tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
         let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
@@ -2701,7 +2698,7 @@ mod tests {
         assert_eq!(error.code, Refusal::HostAuthUnavailable);
         assert_eq!(
             error.message,
-            "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration"
+            "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
         );
         let error = super::append_catalog_stderr(error, &auth);
         assert!(!error.message.contains("stderr:"));
@@ -2757,54 +2754,6 @@ mod tests {
         assert!(catalog.contains("- id: \"synthetic-model\""));
         assert!(!catalog.contains("apiKey"));
         assert!(!catalog.contains("https://"));
-    }
-
-    #[test]
-    fn strip_isolated_home_env_removes_all_host_config_and_profile_vars() {
-        use std::ffi::OsString;
-        let mut env = vec![
-            ("PATH".to_owned(), OsString::from("/usr/bin")),
-            ("HOME".to_owned(), OsString::from("/host/home")),
-            ("OMP_AGENT_DIR".to_owned(), OsString::from("/host/omp")),
-            ("OMP_PROFILE".to_owned(), OsString::from("work")),
-            ("PI_CONFIG_DIR".to_owned(), OsString::from("/host/pi")),
-            (
-                "PI_CODING_AGENT_DIR".to_owned(),
-                OsString::from("/host/pi-coding"),
-            ),
-            (
-                "XDG_CONFIG_HOME".to_owned(),
-                OsString::from("/host/xdg/config"),
-            ),
-            (
-                "XDG_CACHE_HOME".to_owned(),
-                OsString::from("/host/xdg/cache"),
-            ),
-            ("XDG_DATA_HOME".to_owned(), OsString::from("/host/xdg/data")),
-            (
-                "XDG_STATE_HOME".to_owned(),
-                OsString::from("/host/xdg/state"),
-            ),
-            (
-                "XDG_RUNTIME_DIR".to_owned(),
-                OsString::from("/host/xdg/run"),
-            ),
-            (
-                "HTTPS_PROXY".to_owned(),
-                OsString::from("http://127.0.0.1:9"),
-            ),
-        ];
-        super::strip_isolated_home_env(&mut env);
-        assert_eq!(
-            env,
-            vec![
-                ("PATH".to_owned(), OsString::from("/usr/bin")),
-                (
-                    "HTTPS_PROXY".to_owned(),
-                    OsString::from("http://127.0.0.1:9")
-                ),
-            ]
-        );
     }
 
     #[test]
@@ -2978,13 +2927,12 @@ mod tests {
                 "i=0; while [ $i -lt 512 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' >&2; i=$((i+1)); done",
             ),
         ];
-        let env = super::non_secret_env();
         let (spawned, stderr) = super::Supervisor::new()
-            .spawn_with_stderr(super::SpawnSpec {
+            .spawn_isolated_with_stderr(super::SpawnSpec {
                 program: verified.canonical.as_path(),
                 args: &args,
                 cwd: &run_dir,
-                env: &env,
+                env: &[],
                 stdin: super::StdioMode::Piped,
                 stdout: super::StdioMode::Piped,
                 stderr: super::StdioMode::Piped,

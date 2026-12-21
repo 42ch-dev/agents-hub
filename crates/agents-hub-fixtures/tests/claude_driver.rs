@@ -96,39 +96,6 @@ impl Drop for HostEnv {
     }
 }
 
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "TMPDIR",
-    "TMP",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "HOME",
-    "USER",
-    "SHELL",
-    "TERM",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "OMP_AGENT_DIR",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "DSH_HOME",
-    "PI_CODING_AGENT_DIR",
-];
-
 struct Fixture {
     _root: TempDir,
     home: PathBuf,
@@ -422,6 +389,7 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
         ("TEST_TOKEN", "sentinel-test-token"),
         ("SOME_SECRET", "sentinel-some-secret"),
         ("GOOGLE_API_KEY", "sentinel-google-key"),
+        ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
         ("HTTP_PROXY", "http://127.0.0.1:9"),
         ("http_proxy", "http://127.0.0.1:9"),
@@ -499,34 +467,21 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
     let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
     let env: Value = serde_json::from_str(&env_text).expect("env json");
     let env = env.as_object().expect("env object");
-    for key in env.keys() {
-        assert!(
-            ENV_ALLOWLIST.contains(&key.as_str()),
-            "child environment key is not allowlisted: {key}"
-        );
-    }
-    for key_name in [
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "TEST_TOKEN",
-        "SOME_SECRET",
-        "GOOGLE_API_KEY",
+    assert_eq!(
+        env.get("AGENTS_HUB_ENV_INHERIT_CANARY").and_then(Value::as_str),
+        Some("arbitrary-caller-value")
+    );
+    for (key, value) in [
+        ("OPENAI_API_KEY", "sentinel-openai-key"),
+        ("ANTHROPIC_API_KEY", "sentinel-anthropic-key"),
+        ("TEST_TOKEN", "sentinel-test-token"),
+        ("SOME_SECRET", "sentinel-some-secret"),
+        ("GOOGLE_API_KEY", "sentinel-google-key"),
     ] {
-        assert!(
-            !env.contains_key(key_name),
-            "restricted child environment key was forwarded"
-        );
-    }
-    for marker in [
-        "sentinel-openai-key",
-        "sentinel-anthropic-key",
-        "sentinel-test-token",
-        "sentinel-some-secret",
-        "sentinel-google-key",
-    ] {
-        assert!(
-            !env_text.contains(marker),
-            "restricted child environment value was forwarded"
+        assert_eq!(
+            env.get(key).and_then(Value::as_str),
+            Some(value),
+            "caller env {key} was not inherited"
         );
     }
     assert_eq!(
@@ -564,7 +519,7 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
 }
 
 #[tokio::test]
-async fn authenticated_proxy_values_are_refused_for_spawn_command() {
+async fn authenticated_proxy_values_are_inherited_for_spawn_command() {
     let _lock = lock_env();
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -621,15 +576,12 @@ async fn authenticated_proxy_values_are_refused_for_spawn_command() {
         "NO_PROXY",
         "no_proxy",
     ] {
-        assert!(
-            !env.contains_key(key),
-            "authenticated proxy variable leaked: {key}"
+        assert_eq!(
+            env.get(key).and_then(Value::as_str),
+            std::env::var(key).ok().as_deref(),
+            "caller proxy {key} was not inherited"
         );
     }
-    assert!(
-        !env_text.contains("sentinel-proxy-pass"),
-        "authenticated proxy value leaked"
-    );
     session.close().await.expect("close");
 }
 

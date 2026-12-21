@@ -36,14 +36,13 @@ fn reclaim_request(reason: ReclaimReason) -> ReclaimRequest {
 
 async fn run_cli(runtime: &VerifiedRuntime, args: &[&str]) -> Result<Vec<u8>, Refused> {
     let cwd = CatalogCwd::new()?;
-    let env = crate::supervise::env::non_secret_env();
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let spawned = Supervisor::new()
         .spawn(SpawnSpec {
             program: runtime.canonical.as_path(),
             args: &os_args,
             cwd: cwd.path(),
-            env: &env,
+            env: &[],
             stdin: StdioMode::Null,
             stdout: StdioMode::Piped,
             stderr: StdioMode::Null,

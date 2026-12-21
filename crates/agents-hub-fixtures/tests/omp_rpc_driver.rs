@@ -24,39 +24,6 @@ use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "TMPDIR",
-    "TMP",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "HOME",
-    "USER",
-    "SHELL",
-    "TERM",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "OMP_AGENT_DIR",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "DSH_HOME",
-    "PI_CODING_AGENT_DIR",
-];
-
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_env() -> MutexGuard<'static, ()> {
@@ -112,25 +79,6 @@ const SECRET_ENV: [(&str, &str); 9] = [
     ("GOOGLE_API_KEY", "canary-secret-value"),
     ("OMP_TEST_SECRET", "canary-secret-value"),
 ];
-
-fn credential_shaped(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    [
-        "API_KEY",
-        "ACCESS_KEY",
-        "KEY_ID",
-        "PRIVATE_KEY",
-        "SIGNING",
-        "TOKEN",
-        "SECRET",
-        "CREDENTIAL",
-        "PASSWORD",
-        "PASSWD",
-        "AUTH",
-    ]
-    .iter()
-    .any(|marker| upper.contains(marker))
-}
 
 struct Fixture {
     _root: TempDir,
@@ -738,12 +686,6 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
     )
     .expect("env json");
     let env_object = env.as_object().expect("env object");
-    for key in env_object.keys() {
-        assert!(
-            ENV_ALLOWLIST.contains(&key.as_str()),
-            "unexpected env key: {key}"
-        );
-    }
     assert_eq!(
         env_object.get("HOME").and_then(Value::as_str),
         catalog_home.path().to_str()
@@ -751,14 +693,6 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
     assert!(
         !env_object.contains_key("OMP_AGENT_DIR"),
         "isolated catalog HOME must omit ambient OMP_AGENT_DIR"
-    );
-    assert_eq!(
-        env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
-        Some("/tmp/agents-hub-xdg")
-    );
-    assert_eq!(
-        env_object.get("HTTPS_PROXY").and_then(Value::as_str),
-        Some("http://127.0.0.1:9")
     );
 
     let pids: Vec<u32> = fs::read_to_string(catalog_home.path().join("fixture-pids"))
@@ -800,6 +734,7 @@ async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
             ("HTTPS_PROXY", "http://127.0.0.1:9"),
             ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
             ("OPENAI_API_KEY", "sk-proj-canary-secret"),
+            ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
         ],
     );
     let catalog = OmpRpcDriver::new()
@@ -812,12 +747,6 @@ async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
     )
     .expect("env json");
     let env_object = env.as_object().expect("env object");
-    for key in env_object.keys() {
-        assert!(
-            ENV_ALLOWLIST.contains(&key.as_str()),
-            "unexpected env key: {key}"
-        );
-    }
     for (key, expected) in [
         ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
@@ -834,7 +763,14 @@ async fn catalog_ambient_mode_forwards_omp_agent_dir_xdg_and_proxies() {
         env_object.get("HOME").and_then(Value::as_str),
         Some(ambient_home.path().to_str().expect("utf8 ambient home"))
     );
-    assert!(!env_object.contains_key("OPENAI_API_KEY"));
+    assert_eq!(
+        env_object.get("OPENAI_API_KEY").and_then(Value::as_str),
+        Some("sk-proj-canary-secret")
+    );
+    assert_eq!(
+        env_object.get("AGENTS_HUB_ENV_INHERIT_CANARY").and_then(Value::as_str),
+        Some("arbitrary-caller-value")
+    );
 }
 
 #[tokio::test]
@@ -1218,7 +1154,7 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
     let fixture = Fixture::with_launcher(script);
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let expected = "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration";
+    let expected = "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment";
     let catalog_home = tempfile::tempdir().expect("catalog home");
     let mut messages = Vec::new();
     for _ in 0..2 {
@@ -2055,10 +1991,6 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
             "credential value leaked: {name}"
         );
     }
-    let allowed: HashSet<&str> = ENV_ALLOWLIST.iter().copied().collect();
-    for key in env_object.keys() {
-        assert!(allowed.contains(key.as_str()), "unexpected env key: {key}");
-    }
     for stripped in [
         "OMP_AGENT_DIR",
         "OMP_PROFILE",
@@ -2075,7 +2007,7 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
             "isolated loopback spawn forwarded host config/profile variable: {stripped}"
         );
     }
-    for proxy in [
+    for omitted in [
         "HTTP_PROXY",
         "http_proxy",
         "HTTPS_PROXY",
@@ -2084,17 +2016,13 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
         "all_proxy",
         "NO_PROXY",
         "no_proxy",
+        "SSL_CERT_FILE",
     ] {
-        assert_eq!(
-            env_object.get(proxy).and_then(Value::as_str),
-            Some("http://127.0.0.1:9"),
-            "ordinary proxy value was not forwarded: {proxy}"
+        assert!(
+            !env_object.contains_key(omitted),
+            "isolated loopback spawn inherited unrelated variable: {omitted}"
         );
     }
-    assert_eq!(
-        env_object.get("SSL_CERT_FILE").and_then(Value::as_str),
-        Some("/tmp/agents-hub-cert.pem")
-    );
     assert_eq!(
         fs::canonicalize(
             env_object
@@ -2114,7 +2042,7 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
 }
 
 #[tokio::test]
-async fn authenticated_proxy_values_are_refused_for_spawn_path() {
+async fn isolated_fixture_omits_unrelated_host_environment() {
     let fixture = Fixture::new();
     let mut vars = vec![
         (
@@ -2174,11 +2102,10 @@ async fn authenticated_proxy_values_are_refused_for_spawn_path() {
     ] {
         assert!(
             !env_object.contains_key(key),
-            "isolated child inherited forbidden variable: {key}"
+            "isolated fixture inherited unrelated variable: {key}"
         );
     }
     assert!(!env_text.contains("sentinel-proxy-pass"));
-    assert!(!env_text.contains("/tmp/agents-hub-ambient-omp-agent"));
     let run_dir = private_run_dir(&dir);
     assert_eq!(
         fs::canonicalize(
@@ -2548,7 +2475,7 @@ async fn fixture_early_exit_before_ready_returns_original_refusal_and_clean_clos
 }
 
 #[tokio::test]
-async fn host_auth_preserves_ambient_home_forwards_zero_provider_keys_and_omits_models_yml() {
+async fn host_auth_preserves_ambient_home_inherits_caller_env_and_omits_models_yml() {
     let script = r#"#!/bin/sh
 out="$HOME"
 cp -p overlay.yml "$out/captured-overlay.yml" 2>/dev/null || true
@@ -2651,23 +2578,18 @@ done
         env_map.get("XDG_CONFIG_HOME").copied(),
         Some("/tmp/agents-hub-xdg")
     );
-    for forbidden in [
-        "STEPFUN_CN_API_KEY",
-        "DEEPSEEK_API_KEY",
-        "MINIMAX_API_KEY",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "SOME_SECRET",
+    for (key, value) in [
+        ("STEPFUN_CN_API_KEY", "stepfun-canary-key"),
+        ("DEEPSEEK_API_KEY", "deepseek-unrelated-canary"),
+        ("MINIMAX_API_KEY", "minimax-unrelated-canary"),
+        ("OPENAI_API_KEY", "openai-unrelated-canary"),
+        ("ANTHROPIC_API_KEY", "anthropic-unrelated-canary"),
+        ("SOME_SECRET", "unrelated-secret-canary"),
     ] {
-        assert!(
-            !env_map.contains_key(forbidden),
-            "credential env var leaked in host-auth mode: {forbidden}"
-        );
-    }
-    for key in env_map.keys() {
-        assert!(
-            !credential_shaped(key),
-            "credential-shaped child env key in host-auth mode: {key}"
+        assert_eq!(
+            env_map.get(key).copied(),
+            Some(value),
+            "caller env {key} was not inherited"
         );
     }
 

@@ -21,41 +21,6 @@ use agents_hub::{DshApi, DshDriver, DshModelConfig, DshTimeouts};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "TMPDIR",
-    "TMP",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "HOME",
-    "USER",
-    "SHELL",
-    "TERM",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "OMP_AGENT_DIR",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "DSH_HOME",
-    "PI_CODING_AGENT_DIR",
-    "OMP_PROFILE",
-    "PI_CONFIG_DIR",
-];
-
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_env() -> MutexGuard<'static, ()> {
@@ -593,7 +558,7 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("launcher mode");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
-    let expected = "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration";
+    let expected = "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration or the caller environment";
     let mut messages = Vec::new();
     for _ in 0..2 {
         let error = DshDriver::default()
@@ -670,10 +635,11 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
 }
 
 #[tokio::test]
-async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
+async fn positive_turn_streams_mapped_frames_with_inherited_caller_env() {
     let _lock = lock_env();
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
+        ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
         ("DEEPSEEK_API_KEY", "sentinel-deepseek-key"),
         ("MINIMAX_API_KEY", "sentinel-minimax-key"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
@@ -712,61 +678,28 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     assert_eq!(prompt_lines(&dir).len(), 1);
     let env = fixture_env(&dir).await;
     let env_object = env.as_object().expect("env object");
-    for key in env_object.keys() {
-        if key.starts_with("__CF_") {
-            continue;
-        }
-        assert!(
-            ENV_ALLOWLIST.contains(&key.as_str())
-                || matches!(key.as_str(), "DSH_ATTEMPT_DIR" | "DSH_ATTEMPT_ID"),
-            "unexpected env key: {key}"
-        );
-        let upper = key.to_ascii_uppercase();
-        assert!(
-            ![
-                "API_KEY",
-                "ACCESS_KEY",
-                "KEY_ID",
-                "PRIVATE_KEY",
-                "SIGNING",
-                "TOKEN",
-                "SECRET",
-                "CREDENTIAL",
-                "PASSWORD",
-                "PASSWD",
-                "AUTH"
-            ]
-            .iter()
-            .any(|marker| upper.contains(marker)),
-            "credential-shaped child env key: {key}"
-        );
-    }
-    for name in ENV_ALLOWLIST {
-        assert_eq!(
-            env.get(name).and_then(Value::as_str),
-            std::env::var(name).ok().as_deref(),
-            "allowlisted env mismatch: {name}"
-        );
-    }
+    assert_eq!(
+        env_object.get("AGENTS_HUB_ENV_INHERIT_CANARY").and_then(Value::as_str),
+        Some("arbitrary-caller-value")
+    );
     assert!(env_object.contains_key("DSH_ATTEMPT_DIR"));
     assert!(env_object.contains_key("DSH_ATTEMPT_ID"));
     assert!(!env_object.contains_key("DSH_LAUNCH_MONO_NS"));
-    for decoy in ["DEEPSEEK_API_KEY", "MINIMAX_API_KEY"] {
-        assert!(
-            !env_object.contains_key(decoy),
-            "Official mode must not forward provider key: {decoy}"
+    for (name, value) in SECRET_ENV {
+        assert_eq!(
+            env_object.get(name).and_then(Value::as_str),
+            Some(value),
+            "caller env {name} was not inherited"
         );
     }
-    for (name, value) in SECRET_ENV {
-        assert!(
-            !env_object.contains_key(name),
-            "secret env variable leaked to child: {name}"
-        );
-        assert!(
-            !env_object
-                .values()
-                .any(|entry| entry.as_str() == Some(value)),
-            "secret env value leaked to child: {name}"
+    for (name, value) in [
+        ("DEEPSEEK_API_KEY", "sentinel-deepseek-key"),
+        ("MINIMAX_API_KEY", "sentinel-minimax-key"),
+    ] {
+        assert_eq!(
+            env_object.get(name).and_then(Value::as_str),
+            Some(value),
+            "caller env {name} was not inherited"
         );
     }
     assert_eq!(
@@ -793,7 +726,7 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
 }
 
 #[tokio::test]
-async fn authenticated_proxy_values_are_refused_for_dsh_spawn() {
+async fn authenticated_proxy_values_are_inherited_for_dsh_spawn() {
     let _lock = lock_env();
     let unsafe_proxies = [
         (
@@ -841,16 +774,13 @@ async fn authenticated_proxy_values_are_refused_for_dsh_spawn() {
     let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
     let env: Value = serde_json::from_str(&env_text).expect("env json");
     let env_object = env.as_object().expect("env object");
-    for (name, _) in unsafe_proxies {
-        assert!(
-            !env_object.contains_key(name),
-            "authenticated proxy variable leaked: {name}"
+    for (name, value) in unsafe_proxies {
+        assert_eq!(
+            env_object.get(name).and_then(Value::as_str),
+            Some(value),
+            "caller proxy {name} was not inherited"
         );
     }
-    assert!(
-        !env_text.contains("sentinel-proxy-pass"),
-        "authenticated proxy value leaked"
-    );
     session.close().await.expect("close");
 }
 

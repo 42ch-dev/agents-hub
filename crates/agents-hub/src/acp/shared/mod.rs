@@ -39,7 +39,6 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::acp::agentic::permission_response;
 use crate::acp_agent::ClientInfo;
-use crate::supervise::env::{acp_spawn_env_key_allowed, credential_shaped_env_key, non_secret_env};
 
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
@@ -609,32 +608,11 @@ async fn spawn_acp(
     let program = verified.canonical.clone();
     let client_info = verified.client_info.clone();
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let mut env = non_secret_env();
-    for key in &verified.env_keys {
-        if credential_shaped_env_key(key) {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "ACP runtime env_keys must not name credential-shaped variables",
-            ));
-        }
-        if !acp_spawn_env_key_allowed(key) {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "ACP runtime env_keys must name only explicitly approved non-secret extension variables",
-            ));
-        }
-        if env.iter().any(|(name, _)| name == key) {
-            continue;
-        }
-        if let Some(value) = std::env::var_os(key) {
-            env.push((key.clone(), value));
-        }
-    }
     let spec = SpawnSpec {
         program: &program,
         args: &os_args,
         cwd,
-        env: &env,
+        env: &[],
         stdin: StdioMode::Piped,
         stdout: StdioMode::Piped,
         stderr: StdioMode::Null,

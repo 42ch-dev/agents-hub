@@ -134,11 +134,7 @@ impl Harness {
                 catalog,
                 &verified.canonical,
             )
-            .expect("re-verify fixture runtime")
-            .with_launch(
-                None,
-                vec!["FIXTURE_PLAN".to_owned(), "FIXTURE_PID_FILE".to_owned()],
-            ),
+            .expect("re-verify fixture runtime"),
         );
         Self {
             _root: root,

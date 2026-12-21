@@ -143,7 +143,7 @@ impl Session for LatencySession {
         let verified = current_fixture()?;
         let supervisor = Supervisor::new();
         let spawned = supervisor
-            .spawn(SpawnSpec {
+            .spawn_isolated(SpawnSpec {
                 program: &verified.canonical,
                 args: &[
                     OsString::from(frames.to_string()),

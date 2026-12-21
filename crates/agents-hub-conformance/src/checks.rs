@@ -771,6 +771,7 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
     Ok(vec![
         format!("driver={}", driver_name(report.driver)),
         format!("handshake_ms={}", started.elapsed().as_millis()),
+        format!("host_auth={}", report.host_auth.as_str()),
         format!("negotiated={}", capabilities_summary(&report.negotiated)),
         format!("declared={}", capabilities_summary(&declared)),
         format!("prompt_writes={prompts}"),
@@ -1292,7 +1293,7 @@ async fn force_kill_cycles(
             std::ffi::OsString::from(ready_arg),
         ];
         let spawned = match Supervisor::new()
-            .spawn(SpawnSpec {
+            .spawn_isolated(SpawnSpec {
                 program: Path::new("/bin/sh"),
                 args: &args,
                 cwd: temp.path(),

@@ -67,7 +67,10 @@ async fn spawn_script(dir: &TempDir, script: &Path) -> SpawnedTree {
         stdout: StdioMode::Piped,
         stderr: StdioMode::Null,
     };
-    Supervisor::new().spawn(spec).await.expect("spawn script")
+    Supervisor::new()
+        .spawn_isolated(spec)
+        .await
+        .expect("spawn script")
 }
 
 #[tokio::test]
@@ -492,7 +495,7 @@ fn sandbox_probe_child() {
         let args = [OsString::from("30")];
         let no_env: [(String, OsString); 0] = [];
         let spawned = Supervisor::new()
-            .spawn(SpawnSpec {
+            .spawn_isolated(SpawnSpec {
                 program: Path::new("/bin/sleep"),
                 args: &args,
                 cwd: dir.path(),

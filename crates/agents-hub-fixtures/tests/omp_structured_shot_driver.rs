@@ -767,7 +767,7 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
     assert_eq!(error.code, Refusal::HostAuthUnavailable);
     assert_eq!(
         error.message,
-        "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration"
+        "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
     );
     assert!(!error.message.contains("stderr:"));
     for forbidden in [
@@ -828,7 +828,7 @@ async fn host_auth_cache_tracks_successful_turn() {
 }
 
 #[tokio::test]
-async fn preserves_host_auth_and_forwards_zero_provider_keys() {
+async fn preserves_host_auth_and_inherits_caller_env() {
     if std::env::var_os("OMP_SHOT_ENV_CHILD").is_none() {
         let temp = tempfile::tempdir().expect("env temp root");
         let home = temp.path().join("home");
@@ -842,7 +842,7 @@ async fn preserves_host_auth_and_forwards_zero_provider_keys() {
         let status = Command::new(std::env::current_exe().expect("current test exe"))
             .args([
                 "--exact",
-                "preserves_host_auth_and_forwards_zero_provider_keys",
+                "preserves_host_auth_and_inherits_caller_env",
                 "--nocapture",
             ])
             .env("OMP_SHOT_ENV_CHILD", "1")
@@ -856,6 +856,7 @@ async fn preserves_host_auth_and_forwards_zero_provider_keys() {
             .env("DEEPSEEK_API_KEY", "deepseek-test-canary")
             .env("MINIMAX_API_KEY", "minimax-test-canary")
             .env("OPENAI_API_KEY", "openai-unrelated-canary")
+            .env("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value")
             .status()
             .expect("spawn env isolation child test");
         assert!(status.success(), "env child test failed: {status}");
@@ -911,36 +912,17 @@ async fn preserves_host_auth_and_forwards_zero_provider_keys() {
             "host auth env {key} must be preserved"
         );
     }
-    for forbidden in [
+    for key in [
         "STEPFUN_CN_API_KEY",
         "DEEPSEEK_API_KEY",
         "MINIMAX_API_KEY",
         "OPENAI_API_KEY",
+        "AGENTS_HUB_ENV_INHERIT_CANARY",
     ] {
-        assert!(
-            !env.contains_key(forbidden),
-            "provider API key must not be forwarded: {forbidden}"
-        );
-    }
-    for key in env.keys() {
-        let upper = key.to_ascii_uppercase();
-        assert!(
-            ![
-                "API_KEY",
-                "ACCESS_KEY",
-                "KEY_ID",
-                "PRIVATE_KEY",
-                "SIGNING",
-                "TOKEN",
-                "SECRET",
-                "CREDENTIAL",
-                "PASSWORD",
-                "PASSWD",
-                "AUTH"
-            ]
-            .iter()
-            .any(|marker| upper.contains(marker)),
-            "credential-shaped child env key: {key}"
+        assert_eq!(
+            env.get(key).map(String::as_str),
+            std::env::var(key).ok().as_deref(),
+            "caller env {key} was not inherited"
         );
     }
     assert_clean_proof(&proof);

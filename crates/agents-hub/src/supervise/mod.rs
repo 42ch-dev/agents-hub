@@ -4,15 +4,13 @@ pub(crate) mod env;
 mod reclaim;
 mod spawn;
 
-#[cfg(any(feature = "claude", feature = "codex"))]
-pub(crate) use env::apply_non_secret_env;
-
 pub use reclaim::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,
     ReclaimReason, ReclaimRequest, Survivor, TreeExit,
 };
 pub use spawn::{CREATE_NO_WINDOW, SpawnSpec, StdioMode, detached_command};
 
+use std::ffi::OsString;
 use std::process::ExitStatus;
 
 use tokio::process::{Child, ChildStdin, ChildStdout};
@@ -85,9 +83,20 @@ impl Supervisor {
         Self()
     }
 
-    /// Spawns a detached tree. `SPAWN_FAILED` when the program cannot be started.
-    /// stderr is drained and discarded: it may carry credential material.
+    /// Spawns a detached tree that inherits the caller environment.
+    /// `SPAWN_FAILED` when the program cannot be started. stderr is drained and
+    /// discarded: it may carry credential material.
     pub async fn spawn(&self, spec: SpawnSpec<'_>) -> Result<SpawnedTree, Refused> {
+        Self::spawn_inner(spec, false).await
+    }
+
+    /// Spawns a detached fixture tree with only `SpawnSpec::env` visible.
+    /// stderr is drained and discarded: it may carry credential material.
+    pub async fn spawn_isolated(&self, spec: SpawnSpec<'_>) -> Result<SpawnedTree, Refused> {
+        Self::spawn_inner(spec, true).await
+    }
+
+    async fn spawn_inner(spec: SpawnSpec<'_>, isolated: bool) -> Result<SpawnedTree, Refused> {
         #[cfg(not(any(unix, windows)))]
         {
             let _ = spec;
@@ -97,7 +106,7 @@ impl Supervisor {
         {
             use tokio::io::AsyncReadExt;
 
-            let (mut child, id) = Self::spawn_child(spec)?;
+            let (mut child, id) = Self::spawn_child(spec, isolated)?;
             if let Some(mut stderr) = child.stderr.take() {
                 tokio::spawn(async move {
                     let mut buffer = [0u8; 4096];
@@ -113,10 +122,27 @@ impl Supervisor {
         }
     }
 
-    /// Spawns a detached tree and returns its piped stderr for bounded diagnostics.
+    /// Spawns a detached tree that inherits the caller environment and returns
+    /// its piped stderr for bounded diagnostics.
     pub async fn spawn_with_stderr(
         &self,
         spec: SpawnSpec<'_>,
+    ) -> Result<(SpawnedTree, tokio::process::ChildStderr), Refused> {
+        self.spawn_with_stderr_inner(spec, false).await
+    }
+
+    /// Spawns an isolated fixture tree and returns its piped stderr.
+    pub async fn spawn_isolated_with_stderr(
+        &self,
+        spec: SpawnSpec<'_>,
+    ) -> Result<(SpawnedTree, tokio::process::ChildStderr), Refused> {
+        self.spawn_with_stderr_inner(spec, true).await
+    }
+
+    async fn spawn_with_stderr_inner(
+        &self,
+        spec: SpawnSpec<'_>,
+        isolated: bool,
     ) -> Result<(SpawnedTree, tokio::process::ChildStderr), Refused> {
         #[cfg(not(any(unix, windows)))]
         {
@@ -132,7 +158,7 @@ impl Supervisor {
                     source: None,
                 });
             }
-            let (mut child, id) = Self::spawn_child(spec)?;
+            let (mut child, id) = Self::spawn_child(spec, isolated)?;
             let stderr = child.stderr.take().ok_or_else(|| Refused {
                 code: Refusal::SpawnFailed,
                 message: "spawned process has no stderr pipe".to_owned(),
@@ -143,7 +169,7 @@ impl Supervisor {
     }
 
     #[cfg(any(unix, windows))]
-    fn spawn_child(spec: SpawnSpec<'_>) -> Result<(Child, TreeId), Refused> {
+    fn spawn_child(spec: SpawnSpec<'_>, isolated: bool) -> Result<(Child, TreeId), Refused> {
         fn stdio(mode: StdioMode) -> std::process::Stdio {
             match mode {
                 StdioMode::Piped => std::process::Stdio::piped(),
@@ -154,7 +180,9 @@ impl Supervisor {
         let mut command = spawn::detached_command(spec.program);
         command.args(spec.args);
         command.current_dir(spec.cwd);
-        command.env_clear();
+        if isolated {
+            command.env_clear();
+        }
         for (key, value) in spec.env {
             command.env(key, value);
         }
@@ -194,6 +222,19 @@ impl Supervisor {
             leader: child,
             id: TreeId { pid, pgid: pid },
         })
+    }
+
+    /// Spawns an SDK command with only the supplied fixture environment.
+    pub async fn spawn_command_isolated(
+        &self,
+        mut command: tokio::process::Command,
+        env: &[(String, OsString)],
+    ) -> Result<SpawnedTree, Refused> {
+        command.env_clear();
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        self.spawn_command(command).await
     }
 }
 
@@ -337,7 +378,8 @@ impl TreeGuard {
 mod tests {
     use std::fs;
     use std::path::Path;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -432,6 +474,176 @@ mod tests {
             },
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn spawn_inherits_caller_env_and_isolated_spawn_does_not() {
+        const CALLER_KEY: &str = "AGENTS_HUB_SUPERVISE_ENV_INHERIT_TEST";
+        let saved = std::env::var_os(CALLER_KEY);
+        // SAFETY: only this test mutates this process-local canary.
+        unsafe {
+            std::env::set_var(CALLER_KEY, "caller-secret-canary");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path();
+        let script = "printf '%s' \"$AGENTS_HUB_SUPERVISE_ENV_INHERIT_TEST\" > \"$1\"; /usr/bin/env > \"$2\"";
+        let run = |isolated: bool, name: String| async move {
+            let value_path = dir_path.join(format!("{name}.value"));
+            let env_path = dir_path.join(format!("{name}.env"));
+            let args = vec![
+                OsString::from("-c"),
+                OsString::from(script),
+                OsString::from("sh"),
+                OsString::from(&value_path),
+                OsString::from(&env_path),
+            ];
+            let explicit = if isolated {
+                vec![
+                    (CALLER_KEY.to_owned(), OsString::from("explicit-value")),
+                    ("PATH".to_owned(), OsString::from("/usr/bin:/bin")),
+                ]
+            } else {
+                Vec::new()
+            };
+            let spec = SpawnSpec {
+                program: Path::new("/bin/sh"),
+                args: &args,
+                cwd: dir_path,
+                env: &explicit,
+                stdin: StdioMode::Null,
+                stdout: StdioMode::Null,
+                stderr: StdioMode::Null,
+            };
+            let spawned = if isolated {
+                Supervisor::new().spawn_isolated(spec).await.unwrap()
+            } else {
+                Supervisor::new().spawn(spec).await.unwrap()
+            };
+            let (mut child, guard) = spawned.hand_over();
+            let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+                .await
+                .expect("fixture child stalled")
+                .expect("fixture child wait");
+            assert!(status.success(), "fixture child failed: {status}");
+            let proof = guard
+                .reclaim(ReclaimRequest {
+                    reason: ReclaimReason::Shutdown,
+                    abort: AbortObservation::NotRequested,
+                    budget: ReclaimBudget::default(),
+                })
+                .await;
+            assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
+            (value_path, env_path)
+        };
+
+        let (inherited_value, inherited_env) = run(false, "inherited".to_owned()).await;
+        let (isolated_value, isolated_env) = run(true, "isolated".to_owned()).await;
+        // SAFETY: only this test mutates this process-local canary.
+        unsafe {
+            match saved {
+                Some(value) => std::env::set_var(CALLER_KEY, value),
+                None => std::env::remove_var(CALLER_KEY),
+            }
+        }
+
+        assert_eq!(fs::read_to_string(inherited_value).unwrap(), "caller-secret-canary");
+        assert_eq!(fs::read_to_string(isolated_value).unwrap(), "explicit-value");
+        let inherited = fs::read_to_string(inherited_env).unwrap();
+        let isolated = fs::read_to_string(isolated_env).unwrap();
+        assert!(inherited.contains("AGENTS_HUB_SUPERVISE_ENV_INHERIT_TEST=caller-secret-canary"));
+        assert!(!isolated.contains("caller-secret-canary"));
+        assert!(isolated.contains("AGENTS_HUB_SUPERVISE_ENV_INHERIT_TEST=explicit-value"));
+    }
+
+    #[tokio::test]
+    async fn spawn_with_stderr_inherits_caller_env() {
+        const CALLER_KEY: &str = "AGENTS_HUB_SUPERVISE_STDERR_ENV_TEST";
+        let saved = std::env::var_os(CALLER_KEY);
+        // SAFETY: only this test mutates this process-local canary.
+        unsafe {
+            std::env::set_var(CALLER_KEY, "stderr-caller-canary");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let spawned = Supervisor::new()
+            .spawn_with_stderr(SpawnSpec {
+                program: Path::new("/bin/sh"),
+                args: &[
+                    "-c".into(),
+                    "printf %s \"$AGENTS_HUB_SUPERVISE_STDERR_ENV_TEST\"".into(),
+                ],
+                cwd: dir.path(),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Piped,
+            })
+            .await
+            .unwrap();
+        let (spawned, stderr) = spawned;
+        drop(stderr);
+        let (tree, mut stdio) = spawned.into_parts();
+        let mut output = String::new();
+        stdio.stdout.read_to_string(&mut output).await.unwrap();
+        // SAFETY: only this test mutates this process-local canary.
+        unsafe {
+            match saved {
+                Some(value) => std::env::set_var(CALLER_KEY, value),
+                None => std::env::remove_var(CALLER_KEY),
+            }
+        }
+        assert_eq!(output, "stderr-caller-canary");
+        let proof = tree
+            .reclaim(ReclaimRequest {
+                reason: ReclaimReason::Shutdown,
+                abort: AbortObservation::NotRequested,
+                budget: ReclaimBudget::default(),
+            })
+            .await;
+        assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
+    }
+
+    #[tokio::test]
+    async fn spawn_drains_stderr_without_stalling_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "i=0; while [ $i -lt 8192 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' >&2; i=$((i+1)); done; read line; exit 0";
+        let spawned = Supervisor::new()
+            .spawn(SpawnSpec {
+                program: Path::new("/bin/sh"),
+                args: &["-c".into(), script.into()],
+                cwd: dir.path(),
+                env: &[],
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Piped,
+            })
+            .await
+            .unwrap();
+        let (mut tree, mut stdio) = spawned.into_parts();
+        stdio.stdin.write_all(b"continue\n").await.unwrap();
+        drop(stdio.stdin);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let LeaderState::Exited(status) = tree.leader() {
+                assert!(status.success(), "child failed: {status}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "undrained stderr stalled the child"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let proof = tree
+            .reclaim(ReclaimRequest {
+                reason: ReclaimReason::Shutdown,
+                abort: AbortObservation::NotRequested,
+                budget: ReclaimBudget::default(),
+            })
+            .await;
+        assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
     }
 
     #[tokio::test]

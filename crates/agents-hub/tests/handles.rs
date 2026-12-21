@@ -53,7 +53,6 @@ fn verify_accepts_a_trusted_shebang_chain() {
         .expect("trusted shebang chain verifies");
     assert_eq!(verified.entry_id, "custom");
     assert!(verified.client_info.is_none());
-    assert!(verified.env_keys.is_empty());
     assert_eq!(verified.bindings.len(), 1);
     assert_eq!(verified.bindings[0].id, "agentic");
     assert_eq!(verified.bindings[0].transport, rpc());
@@ -122,7 +121,7 @@ fn revalidate_rejects_a_tampered_shebang_interpreter() {
 }
 
 #[test]
-fn with_launch_attaches_client_info_and_env_keys() {
+fn with_launch_attaches_client_info() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let program = shebang_chain(directory.path(), 0o755);
     let info = ClientInfo {
@@ -131,9 +130,8 @@ fn with_launch_attaches_client_info_and_env_keys() {
     };
     let verified = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
         .expect("trusted shebang chain verifies")
-        .with_launch(Some(info.clone()), vec!["CUSTOM_TOKEN".to_owned()]);
+        .with_launch(Some(info.clone()));
     assert_eq!(verified.client_info, Some(info));
-    assert_eq!(verified.env_keys, vec!["CUSTOM_TOKEN".to_owned()]);
 }
 
 #[test]

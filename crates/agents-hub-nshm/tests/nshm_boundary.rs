@@ -723,7 +723,6 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
             name: "nshm-client-marker".to_owned(),
             version: "9.9.9".to_owned(),
         }),
-        env_keys: vec!["AGENTS_HUB_TEST_FORWARD".to_owned()],
     };
     let view = AgentsHub::register_acp_agent(instance.clone(), spec.clone())
         .await
@@ -753,7 +752,6 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
         "arg-value-marker",
         "nshm-client-marker",
         "9.9.9",
-        "AGENTS_HUB_TEST_FORWARD",
         root.path().to_string_lossy().as_ref(),
     ] {
         assert!(
@@ -808,7 +806,6 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
             name: "client-marker".to_owned(),
             version: "1.0".to_owned(),
         }),
-        env_keys: vec!["AGENTS_HUB_TEST_FORWARD".to_owned()],
     };
     let mut cases = Vec::new();
     let mut push = |label: &'static str, mutate: fn(&mut AcpAgentSpecView)| {
@@ -879,38 +876,6 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
             version: "1\u{7}".to_owned(),
         });
     });
-    push("lowercase env key", |spec| {
-        spec.env_keys = vec!["custom_token".to_owned()];
-    });
-    push("digit env key", |spec| {
-        spec.env_keys = vec!["1TOKEN".to_owned()];
-    });
-    push("hyphen env key", |spec| {
-        spec.env_keys = vec!["CUSTOM-TOKEN".to_owned()];
-    });
-    push("empty env key", |spec| spec.env_keys = vec![String::new()]);
-    push("long env key", |spec| spec.env_keys = vec!["A".repeat(129)]);
-    push("duplicate env key", |spec| {
-        spec.env_keys = vec!["CUSTOM_TOKEN".to_owned(), "CUSTOM_TOKEN".to_owned()];
-    });
-    push("PATH env key", |spec| {
-        spec.env_keys = vec!["PATH".to_owned()]
-    });
-    push("HOME env key", |spec| {
-        spec.env_keys = vec!["HOME".to_owned()]
-    });
-    push("XDG env key", |spec| {
-        spec.env_keys = vec!["XDG_CONFIG_HOME".to_owned()];
-    });
-    push("fixture env key", |spec| {
-        spec.env_keys = vec!["FIXTURE_PLAN".to_owned()];
-    });
-    push("ld env key", |spec| {
-        spec.env_keys = vec!["LD_PRELOAD".to_owned()];
-    });
-    push("dyld env key", |spec| {
-        spec.env_keys = vec!["DYLD_INSERT_LIBRARIES".to_owned()];
-    });
     let invalid_id_cases = [
         "empty id",
         "long id",
@@ -970,7 +935,6 @@ async fn register_acp_agent_refuses_missing_and_failed_probes() {
             name: "client-marker".to_owned(),
             version: "1.0".to_owned(),
         }),
-        env_keys: vec!["AGENTS_HUB_TEST_FORWARD".to_owned()],
     };
     let error = AgentsHub::register_acp_agent(
         instance.clone(),
@@ -1030,7 +994,6 @@ async fn register_acp_agent_refuses_an_untrusted_program_without_host_details() 
         program: "untrusted-nshm-program".to_owned(),
         argv: vec!["--untrusted-argv-marker".to_owned()],
         client_info: None,
-        env_keys: Vec::new(),
     };
     let result = AgentsHub::register_acp_agent(instance.clone(), spec).await;
     // SAFETY: restore the process environment under the same lock.
@@ -1097,7 +1060,6 @@ async fn register_acp_agent_fixture_round_trip() {
             name: "nshm-client-marker".to_owned(),
             version: "1.0.0".to_owned(),
         }),
-        env_keys: Vec::new(),
     };
     let registered = AgentsHub::register_acp_agent(instance.clone(), spec.clone()).await;
     // SAFETY: restore the process environment under the same lock.

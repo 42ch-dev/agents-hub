@@ -3,9 +3,7 @@
 use crate::contracts::{McpServer, McpTransport};
 use crate::manifest::Manifest;
 use crate::refusal::{Refusal, Refused};
-use crate::supervise::env::{
-    acp_registration_env_key_allowed, credential_shaped_env_key, reserved_env_key,
-};
+use crate::supervise::env::{credential_shaped_env_key, reserved_env_key};
 
 const MAX_RESUME_BYTES: usize = 512;
 const MAX_MCP_SERVERS: usize = 16;
@@ -34,8 +32,6 @@ pub struct AcpAgentSpec {
     pub argv: Vec<String>,
     /// Optional ACP client identity for the handshake.
     pub client_info: Option<ClientInfo>,
-    /// Host environment variable names forwarded to the agent process.
-    pub env_keys: Vec<String>,
 }
 
 pub(crate) fn refusal(code: Refusal, id: &str, rule: &str) -> Refused {
@@ -141,38 +137,6 @@ pub(crate) fn validate_acp_agent_spec(
             return Err(invalid_input(
                 &spec.id,
                 "client_info version must be non-empty, at most 128 bytes, and free of control characters",
-            ));
-        }
-    }
-    for (index, key) in spec.env_keys.iter().enumerate() {
-        if !valid_env_key(key) {
-            return Err(invalid_input(
-                &spec.id,
-                "env_keys entries must match [A-Z_][A-Z0-9_]* and be at most 128 bytes",
-            ));
-        }
-        if spec.env_keys[..index].contains(key) {
-            return Err(invalid_input(
-                &spec.id,
-                "env_keys must not contain duplicate names",
-            ));
-        }
-        if credential_shaped_env_key(key) {
-            return Err(invalid_input(
-                &spec.id,
-                "env_keys are not permitted; use approved extension names",
-            ));
-        }
-        if reserved_env_key(key) {
-            return Err(invalid_input(
-                &spec.id,
-                "env_keys must not name loader, fixture, or base host variables",
-            ));
-        }
-        if !acp_registration_env_key_allowed(key) {
-            return Err(invalid_input(
-                &spec.id,
-                "env_keys must name only explicitly approved non-secret extension variables outside reserved namespaces",
             ));
         }
     }

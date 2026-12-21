@@ -216,7 +216,6 @@ impl FixtureEnv {
             std::env::set_var("FIXTURE_PLAN_FILE", fixture.home.join("turn-started"));
             std::env::set_var("FIXTURE_PID_FILE", fixture.home.join("pids"));
             std::env::set_var("FIXTURE_REQUESTS_FILE", fixture.home.join("requests"));
-            std::env::set_var("FIXTURE_RECLAIM_FILE", fixture.home.join("reclaimed"));
         }
         Self
     }
@@ -229,7 +228,6 @@ impl Drop for FixtureEnv {
             "FIXTURE_PLAN_FILE",
             "FIXTURE_PID_FILE",
             "FIXTURE_REQUESTS_FILE",
-            "FIXTURE_RECLAIM_FILE",
         ] {
             unsafe {
                 std::env::remove_var(name);
@@ -332,19 +330,6 @@ fn read_env_capture(path: &Path) -> std::collections::HashMap<String, String> {
                 .map(|(key, value)| (key.to_owned(), value.to_owned()))
         })
         .collect()
-}
-
-fn assert_no_secrets(env: &std::collections::HashMap<String, String>) {
-    for (name, value) in SECRET_ENV {
-        assert!(
-            !env.contains_key(name),
-            "secret env variable leaked to child: {name}"
-        );
-        assert!(
-            !env.values().any(|candidate| candidate == value),
-            "secret env value leaked to child: {name}"
-        );
-    }
 }
 
 #[derive(Default)]
@@ -996,7 +981,7 @@ async fn probe_and_session_capabilities_are_honest() {
 }
 
 #[tokio::test]
-async fn with_catalog_home_ignores_ambient_codex_home_and_secrets() {
+async fn with_catalog_home_isolates_ambient_environment() {
     let _lock = lock_env();
     let fixture = Fixture::new("models");
     let catalog_home = catalog_home_for("models");
@@ -1018,6 +1003,7 @@ async fn with_catalog_home_ignores_ambient_codex_home_and_secrets() {
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
         ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+        ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
     ]);
     let _host_env = HostEnv::set(&vars);
     let catalog = CodexDriver::with_catalog_home(catalog_home.path())
@@ -1035,23 +1021,21 @@ async fn with_catalog_home_ignores_ambient_codex_home_and_secrets() {
         !env.contains_key("CODEX_HOME"),
         "ambient CODEX_HOME leaked to catalog child"
     );
-    assert_no_secrets(&env);
-    assert_eq!(
-        env.get("HTTPS_PROXY").map(String::as_str),
-        Some("http://127.0.0.1:9")
-    );
-    assert_eq!(
-        env.get("XDG_CONFIG_HOME").map(String::as_str),
-        Some("/tmp/agents-hub-xdg")
-    );
-    assert_eq!(
-        env.get("SSL_CERT_FILE").map(String::as_str),
-        Some("/tmp/agents-hub-cert.pem")
-    );
+    for (name, value) in SECRET_ENV {
+        assert!(!env.contains_key(name), "isolated catalog inherited {name}");
+        assert!(
+            !env.values().any(|candidate| candidate == value),
+            "isolated catalog inherited value for {name}"
+        );
+    }
+    assert!(!env.contains_key("AGENTS_HUB_ENV_INHERIT_CANARY"));
+    assert!(!env.contains_key("HTTPS_PROXY"));
+    assert!(!env.contains_key("XDG_CONFIG_HOME"));
+    assert!(!env.contains_key("SSL_CERT_FILE"));
 }
 
 #[tokio::test]
-async fn open_isolates_secrets_and_forwards_allowlist() {
+async fn open_inherits_caller_environment() {
     let _lock = lock_env();
     let fixture = Fixture::new("echo 1 1");
     let capture = fixture.home.join("open-env.txt");
@@ -1072,6 +1056,7 @@ async fn open_isolates_secrets_and_forwards_allowlist() {
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
         ("SSL_CERT_FILE", "/tmp/agents-hub-cert.pem"),
+        ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
     ]);
     let _host_env = HostEnv::set(&vars);
     let session = CodexDriver
@@ -1098,7 +1083,17 @@ async fn open_isolates_secrets_and_forwards_allowlist() {
     assert_eq!(outcome.stop, StopReason::EndTurn);
     session.close().await.expect("close");
     let env = read_env_capture(&capture);
-    assert_no_secrets(&env);
+    assert_eq!(
+        env.get("AGENTS_HUB_ENV_INHERIT_CANARY").map(String::as_str),
+        Some("arbitrary-caller-value")
+    );
+    for (name, value) in SECRET_ENV {
+        assert_eq!(
+            env.get(name).map(String::as_str),
+            Some(value),
+            "caller env {name} was not inherited"
+        );
+    }
     assert_eq!(
         env.get("HTTPS_PROXY").map(String::as_str),
         Some("http://127.0.0.1:9")

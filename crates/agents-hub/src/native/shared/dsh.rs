@@ -782,13 +782,12 @@ async fn dump_dsh_default_model_with_budget(
         OsString::from("sdk"),
         OsString::from("--dump-config"),
     ];
-    let env = crate::supervise::env::non_secret_env();
     let (spawned, stderr) = Supervisor::new()
         .spawn_with_stderr(SpawnSpec {
             program: verified.canonical.as_path(),
             args: &args,
             cwd: attempt_dir.path(),
-            env: &env,
+            env: &[],
             stdin: StdioMode::Piped,
             stdout: StdioMode::Piped,
             stderr: StdioMode::Piped,
@@ -1169,7 +1168,7 @@ fn build_spawn_env(
     attempt_dir: &Path,
     attempt_id: &str,
 ) -> Vec<(String, OsString)> {
-    let mut env = crate::supervise::env::non_secret_env();
+    let mut env = Vec::new();
     env.push((
         "DSH_ATTEMPT_DIR".to_owned(),
         attempt_dir.as_os_str().to_owned(),
@@ -1911,7 +1910,7 @@ mod tests {
         assert_eq!(error.code, Refusal::HostAuthUnavailable);
         assert_eq!(
             error.message,
-            "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration"
+            "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration or the caller environment"
         );
         for forbidden in ["secret", "/private/path", "API_KEY", "Unauthorized"] {
             assert!(!error.message.contains(forbidden));

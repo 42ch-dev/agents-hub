@@ -226,7 +226,7 @@ impl AgentsHub {
                     )
                 })?;
                 self.registry
-                    .issue(verified.with_launch(spec.client_info.clone(), spec.env_keys.clone()))
+                    .issue(verified.with_launch(spec.client_info.clone()))
             }
             Some(Discovered::NotInstalled) => {
                 return Err(refusal(
@@ -508,6 +508,35 @@ struct AuthRecorder {
     driver: DriverId,
 }
 
+impl AuthRecorder {
+    fn record_failure(&self, error: &Refused) {
+        if error.code == Refusal::HostAuthUnavailable {
+            self.host_auth
+                .lock()
+                .expect("host auth registry poisoned")
+                .insert(
+                    (self.runtime.clone(), self.binding.clone()),
+                    CapabilitySupport::ProtocolUnsupported,
+                );
+        }
+    }
+
+    fn record_success(&self) {
+        if matches!(
+            self.driver,
+            DriverId::OmpRpc | DriverId::OmpStructuredShot | DriverId::PiRpc
+        ) {
+            self.host_auth
+                .lock()
+                .expect("host auth registry poisoned")
+                .insert(
+                    (self.runtime.clone(), self.binding.clone()),
+                    CapabilitySupport::Supported,
+                );
+        }
+    }
+}
+
 pub(crate) struct BoundedSession {
     inner: Box<dyn Session>,
     timeout: Option<Duration>,
@@ -542,30 +571,14 @@ impl BoundedSession {
     }
 
     fn record_auth_failure(&self, error: &Refused) {
-        if let Some(auth) = &self.auth
-            && error.code == Refusal::HostAuthUnavailable
-        {
-            auth.host_auth
-                .lock()
-                .expect("host auth registry poisoned")
-                .insert(
-                    (auth.runtime.clone(), auth.binding.clone()),
-                    CapabilitySupport::ProtocolUnsupported,
-                );
+        if let Some(auth) = &self.auth {
+            auth.record_failure(error);
         }
     }
 
     fn record_auth_success(&self) {
-        if let Some(auth) = &self.auth
-            && matches!(auth.driver, DriverId::OmpRpc | DriverId::OmpStructuredShot)
-        {
-            auth.host_auth
-                .lock()
-                .expect("host auth registry poisoned")
-                .insert(
-                    (auth.runtime.clone(), auth.binding.clone()),
-                    CapabilitySupport::Supported,
-                );
+        if let Some(auth) = &self.auth {
+            auth.record_success();
         }
     }
 
@@ -985,6 +998,26 @@ mod tests {
                 .expect_err("missing binding")
                 .code,
             Refusal::Unsupported
+        );
+    }
+
+    #[test]
+    fn pi_turn_success_records_host_auth() {
+        let host_auth = Arc::new(Mutex::new(HashMap::new()));
+        let runtime = RuntimeHandle::mint();
+        let recorder = AuthRecorder {
+            host_auth: Arc::clone(&host_auth),
+            runtime: runtime.clone(),
+            binding: "agentic".to_owned(),
+            driver: DriverId::PiRpc,
+        };
+        recorder.record_success();
+        assert_eq!(
+            host_auth
+                .lock()
+                .expect("host auth registry")
+                .get(&(runtime, "agentic".to_owned())),
+            Some(&CapabilitySupport::Supported)
         );
     }
 

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_model_id};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
-    TreeGuard, apply_non_secret_env,
+    TreeGuard,
 };
 #[cfg(feature = "codex")]
 use crate::{
@@ -405,18 +405,18 @@ async fn spawn_app_client(
         .command(verified.canonical.clone())
         .working_directory(cwd)
         .extra_args(transport.args().iter().cloned());
-    let mut command = builder.build_command().map_err(sdk_error)?;
-    apply_non_secret_env(&mut command);
-    #[cfg(any(test, debug_assertions))]
-    if catalog_home.is_none() {
-        apply_fixture_environment(&mut command);
-    }
-    if let Some(home) = catalog_home {
-        command.env("HOME", home);
-        command.env_remove("CODEX_HOME");
-    }
-
-    let spawned = Supervisor::new().spawn_command(command).await?;
+    let command = builder.build_command().map_err(sdk_error)?;
+    let spawned = if let Some(home) = catalog_home {
+        let mut env = vec![("HOME".to_owned(), home.as_os_str().to_owned())];
+        if let Some(path) = std::env::var_os("PATH") {
+            env.push(("PATH".to_owned(), path));
+        }
+        Supervisor::new()
+            .spawn_command_isolated(command, &env)
+            .await?
+    } else {
+        Supervisor::new().spawn_command(command).await?
+    };
 
     let (child, tree) = spawned.hand_over();
     let reclaim_file = fixture_reclaim_file(catalog_home);
@@ -850,9 +850,7 @@ fn wrap_client(client: AsyncClient, _reclaimed: Option<std::path::PathBuf>) -> A
 
 #[cfg(any(test, debug_assertions))]
 fn fixture_reclaim_file(catalog_home: Option<&Path>) -> Option<std::path::PathBuf> {
-    catalog_home
-        .map(|home| home.join("fixture-reclaimed"))
-        .or_else(|| std::env::var_os("FIXTURE_RECLAIM_FILE").map(std::path::PathBuf::from))
+    catalog_home.map(|home| home.join("fixture-reclaimed"))
 }
 
 #[cfg(not(any(test, debug_assertions)))]
@@ -912,20 +910,6 @@ impl IntoInner for AsyncClient {
 impl IntoInner for TestClient {
     fn into_inner(mut self) -> AsyncClient {
         self.inner.take().expect("live client")
-    }
-}
-
-#[cfg(any(test, debug_assertions))]
-fn apply_fixture_environment(command: &mut tokio::process::Command) {
-    for name in [
-        "FIXTURE_PLAN",
-        "FIXTURE_PLAN_FILE",
-        "FIXTURE_PID_FILE",
-        "FIXTURE_REQUESTS_FILE",
-    ] {
-        if let Ok(value) = std::env::var(name) {
-            command.env(name, value);
-        }
     }
 }
 

@@ -752,7 +752,7 @@ async fn initialize_advertisement(
     let wrapper = sandbox_wrapper(home, &format!("{peer}-initialize"), program)?;
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let spawned = Supervisor::new()
-        .spawn(SpawnSpec {
+        .spawn_isolated(SpawnSpec {
             program: &wrapper,
             args: &os_args,
             cwd: &home.root,

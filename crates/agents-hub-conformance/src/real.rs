@@ -365,6 +365,9 @@ async fn run_tier1_with_env(
                 error.code.as_str()
             };
             let mut evidence = vec![format!("failure={}", error.code.as_str())];
+            if error.code == Refusal::HostAuthUnavailable {
+                evidence.push("host_auth=protocol_unsupported".to_owned());
+            }
             if error.code == Refusal::ConsentMissing {
                 evidence.push("process_launched=false".to_owned());
             } else if matches!(
@@ -405,6 +408,7 @@ async fn run_tier1_with_env(
         vec![
             format!("driver={:?}", probe.driver),
             format!("handshake_ms={}", probe.handshake.as_millis()),
+            format!("host_auth={}", probe.host_auth.as_str()),
         ],
     );
 
@@ -428,6 +432,10 @@ async fn run_tier1_with_env(
             // clean and unclean expired cleanup in the driver.
             let mut evidence = vec![format!("failure={}", error.code.as_str())];
             let status = match error.code {
+                Refusal::HostAuthUnavailable => {
+                    evidence.push("host_auth=protocol_unsupported".to_owned());
+                    RealStatus::VendorAuthLocked
+                }
                 Refusal::ProtocolError | Refusal::Unsupported => RealStatus::Unsupported,
                 Refusal::Timeout => {
                     evidence.push("reclaim=unverified".to_owned());
@@ -537,6 +545,7 @@ fn explicit_no_credential_auth_refusal(message: &str) -> bool {
 // ordinary probe failures stay Unverified with their original code preserved.
 fn classify_probe_refusal(code: Refusal, auth_refusal: bool) -> RealStatus {
     match code {
+        Refusal::HostAuthUnavailable => RealStatus::VendorAuthLocked,
         Refusal::ProbeFailed | Refusal::CapabilityUnproven if auth_refusal => {
             RealStatus::VendorAuthLocked
         }
@@ -2372,6 +2381,10 @@ mod tests {
     #[test]
     fn vendor_auth_classification_combines_driver_contract_and_auth_evidence() {
         assert_eq!(
+            classify_probe_refusal(Refusal::HostAuthUnavailable, false),
+            RealStatus::VendorAuthLocked
+        );
+        assert_eq!(
             classify_probe_refusal(Refusal::ProbeFailed, false),
             RealStatus::Unverified
         );
@@ -2486,7 +2499,10 @@ mod tests {
             stdout: StdioMode::Piped,
             stderr: StdioMode::Null,
         };
-        let spawned = Supervisor::new().spawn(spec).await.expect("spawn fixture");
+        let spawned = Supervisor::new()
+            .spawn_isolated(spec)
+            .await
+            .expect("spawn fixture");
         let (tree, stdio) = spawned.into_parts();
         drop(stdio);
         observe_and_reclaim_tree(tree, timeout, budget).await

@@ -21,39 +21,6 @@ use agents_hub::{PiRpcDriver, PiRpcTimeouts};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-const ENV_ALLOWLIST: &[&str] = &[
-    "PATH",
-    "TMPDIR",
-    "TMP",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "HOME",
-    "USER",
-    "SHELL",
-    "TERM",
-    "XDG_CONFIG_HOME",
-    "XDG_CACHE_HOME",
-    "XDG_DATA_HOME",
-    "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "OMP_AGENT_DIR",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "DSH_HOME",
-    "PI_CODING_AGENT_DIR",
-];
-
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_env() -> MutexGuard<'static, ()> {
@@ -562,6 +529,7 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
     let _env = lock_env();
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
+        ("AGENTS_HUB_ENV_INHERIT_CANARY", "arbitrary-caller-value"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
         ("HTTP_PROXY", "http://127.0.0.1:9"),
         ("http_proxy", "http://127.0.0.1:9"),
@@ -612,27 +580,15 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
     );
     assert_eq!(prompt_messages(&dir), vec!["Hello @file.txt".to_owned()]);
     let env = read_env(&dir);
-    for key in env.keys() {
-        assert!(
-            ENV_ALLOWLIST.contains(&key.as_str()),
-            "unexpected environment variable forwarded: {key}"
-        );
-    }
-    for name in ENV_ALLOWLIST {
-        assert_eq!(
-            env.get(*name),
-            std::env::var(name).ok().as_ref(),
-            "allowlisted env mismatch: {name}"
-        );
-    }
+    assert_eq!(
+        env.get("AGENTS_HUB_ENV_INHERIT_CANARY").map(String::as_str),
+        Some("arbitrary-caller-value")
+    );
     for (name, value) in SECRET_ENV {
-        assert!(
-            !env.contains_key(name),
-            "secret env variable forwarded: {name}"
-        );
-        assert!(
-            !env.values().any(|candidate| candidate == value),
-            "secret env value leaked: {name}"
+        assert_eq!(
+            env.get(name).map(String::as_str),
+            Some(value),
+            "caller env {name} was not inherited"
         );
     }
     assert_eq!(
@@ -658,7 +614,7 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
 }
 
 #[tokio::test]
-async fn authenticated_proxy_values_are_refused_for_pi_spawn() {
+async fn authenticated_proxy_values_are_inherited_for_pi_spawn() {
     let _env = lock_env();
     let unsafe_proxies = [
         (
@@ -704,17 +660,13 @@ async fn authenticated_proxy_values_are_refused_for_pi_spawn() {
         .await
         .expect("positive turn");
     let env = read_env(&dir);
-    for (name, _) in unsafe_proxies {
-        assert!(
-            !env.contains_key(name),
-            "authenticated proxy variable leaked: {name}"
+    for (name, value) in unsafe_proxies {
+        assert_eq!(
+            env.get(name).map(String::as_str),
+            Some(value),
+            "caller proxy {name} was not inherited"
         );
     }
-    assert!(
-        !env.values()
-            .any(|value| value.contains("sentinel-proxy-pass")),
-        "authenticated proxy value leaked"
-    );
     assert_clean_proof(&session.close().await.expect("close"));
 }
 

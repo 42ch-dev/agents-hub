@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::supervise::env::{non_secret_env, valid_provider_slug};
+use crate::supervise::env::valid_provider_slug;
 use crate::refusal::host_auth_unavailable;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
@@ -288,10 +288,6 @@ impl Drop for TurnGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
-}
-
-fn turn_environment() -> Vec<(String, OsString)> {
-    non_secret_env()
 }
 
 #[derive(Default)]
@@ -782,9 +778,8 @@ impl Driver for OmpStructuredShotDriver {
             .map(OsString::from)
             .collect();
         args.push(OsString::from("--version"));
-        let env = turn_environment();
         let (spawned, stderr) =
-            spawn_process(&verified.canonical, &args, &guard.path, &env).await?;
+            spawn_process(&verified.canonical, &args, &guard.path, &[]).await?;
         let (mut tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
         let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
@@ -1025,7 +1020,6 @@ impl OmpStructuredShotSession {
     ) -> Result<TurnOutcome, Refused> {
         let overlay = render_overlay(self.model.as_ref())?;
         let guard = TurnGuard::new(Some(&task.output_schema), Some(&overlay))?;
-        let env = turn_environment();
         let mut args: Vec<OsString> = self.args.iter().map(OsString::from).collect();
         args.push(OsString::from("--config"));
         args.push(OsString::from(guard.overlay_path()));
@@ -1044,7 +1038,7 @@ impl OmpStructuredShotSession {
                 return Err(Refusal::Cancelled.into());
             }
             self.reclaim.reset();
-            let (spawned, stderr) = spawn_process(&self.program, &args, &self.cwd, &env).await?;
+            let (spawned, stderr) = spawn_process(&self.program, &args, &self.cwd, &[]).await?;
             let (tree, stdio) = spawned.into_parts();
             let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
             let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
@@ -2221,7 +2215,7 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         assert_eq!(error.code, Refusal::HostAuthUnavailable);
         assert_eq!(
             error.message,
-            "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration"
+            "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
         );
         for forbidden in ["secret", "/private/path", "API_KEY", "Unauthorized", "stderr:"] {
             assert!(!error.message.contains(forbidden));

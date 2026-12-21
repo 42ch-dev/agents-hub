@@ -1,9 +1,9 @@
 //! Supervised Pi-compatible JSONL RPC driver.
 //!
 //! Spawns `pi --mode rpc --no-session` (or its PiG-compatible sibling) under the
-//! kernel supervisor with a strict LF-delimited JSONL transport, an env allowlist,
-//! bounded handshake, `agent_settled` turn completion, `abort` cancellation, and
-//! stdin-EOF shutdown followed by process-tree reclaim.
+//! kernel supervisor with a strict LF-delimited JSONL transport, inherited caller
+//! environment, bounded handshake, `agent_settled` turn completion, `abort`
+//! cancellation, and stdin-EOF shutdown followed by process-tree reclaim.
 
 use std::ffi::OsString;
 use std::fs;
@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use crate::supervise::env::non_secret_env;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
@@ -32,6 +31,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::native::lifecycle::ensure_reclaimed;
+use crate::refusal::host_auth_unavailable;
 
 const PROTOCOL: &str = "pi-rpc";
 const RPC_ARGS: &[&str] = &["--mode", "rpc", "--no-session"];
@@ -57,6 +57,38 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
 
 fn protocol_error(message: impl Into<String>) -> Refused {
     refused(Refusal::ProtocolError, message)
+}
+
+fn is_host_auth_error(frame: &Map<String, Value>) -> bool {
+    [frame.get("error"), frame.get("message")]
+        .into_iter()
+        .flatten()
+        .filter_map(|value| {
+            value
+                .as_str()
+                .or_else(|| value.get("message").and_then(Value::as_str))
+        })
+        .any(|text| {
+            let lower = text.to_ascii_lowercase();
+            [
+                "no api key found for the selected model",
+                "no api key",
+                "/login",
+                "not logged in",
+                "login required",
+                "authentication required",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        })
+}
+
+fn pi_error(frame: &Map<String, Value>, fallback: &str) -> Refused {
+    if is_host_auth_error(frame) {
+        host_auth_unavailable(DriverId::PiRpc)
+    } else {
+        protocol_error(fallback)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -413,13 +445,12 @@ async fn spawn_process(
     cwd: &Path,
 ) -> Result<(ChildStdin, Process), Refused> {
     let args: Vec<OsString> = launch_args.iter().map(OsString::from).collect();
-    let env = non_secret_env();
     let spawned = match Supervisor::new()
         .spawn(SpawnSpec {
             program: verified.canonical.as_path(),
             args: &args,
             cwd,
-            env: &env,
+            env: &[],
             stdin: StdioMode::Piped,
             stdout: StdioMode::Piped,
             stderr: StdioMode::Piped,
@@ -532,6 +563,9 @@ async fn request(
         let Some(kind) = frame.get("type").and_then(Value::as_str) else {
             return Err(protocol_error("pi RPC record type is missing or invalid"));
         };
+        if kind == "error" {
+            return Err(pi_error(&frame, "pi RPC returned an error"));
+        }
         if kind != "response" {
             continue;
         }
@@ -542,7 +576,7 @@ async fn request(
             return Err(protocol_error("pi RPC response command does not match"));
         }
         if frame.get("success").and_then(Value::as_bool) != Some(true) {
-            return Err(protocol_error("pi RPC command was not successful"));
+            return Err(pi_error(&frame, "pi RPC command was not successful"));
         }
         return Ok(frame.get("data").cloned().unwrap_or(Value::Null));
     }
@@ -571,13 +605,14 @@ async fn send_prompt(
             return Err(protocol_error("pi RPC record type is missing or invalid"));
         };
         match kind {
+            "error" => return Err(pi_error(&frame, "pi RPC returned an error")),
             "response" => match frame.get("command").and_then(Value::as_str) {
                 Some("prompt") => {
                     if frame.get("id").and_then(Value::as_str) != Some(id) {
                         return Err(protocol_error("pi RPC prompt response id does not match"));
                     }
                     if frame.get("success").and_then(Value::as_bool) != Some(true) {
-                        return Err(protocol_error("pi RPC prompt was rejected"));
+                        return Err(pi_error(&frame, "pi RPC prompt was rejected"));
                     }
                     if accepted {
                         return Err(protocol_error("pi RPC duplicate prompt response"));
@@ -1059,4 +1094,115 @@ mod tests {
             .expect_err("pi-rpc has no catalog command");
         assert_eq!(error.code, Refusal::Unsupported);
     }
+
+    #[test]
+    fn error_frames_classify_auth_without_copying_host_detail() {
+        let auth = serde_json::json!({
+            "type": "error",
+            "message": "No API key found for the selected model; run /login"
+        });
+        let error = pi_error(auth.as_object().expect("object"), "pi RPC returned an error");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert!(!error.message.contains("No API key"));
+        assert!(!error.message.contains("selected model"));
+
+        let generic = serde_json::json!({
+            "type": "error",
+            "message": "sentinel-host-detail"
+        });
+        let error = pi_error(generic.as_object().expect("object"), "pi RPC returned an error");
+        assert_eq!(error.code, Refusal::ProtocolError);
+        assert_eq!(error.message, "pi RPC returned an error");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auth_refusal_is_sanitized_and_stderr_does_not_stall() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct NullSink;
+        impl FrameSink for NullSink {
+            fn push(&self, _frame: TurnFrame) -> Result<(), Refused> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("pi fixture dir");
+        let program = dir.path().join("pi");
+        std::fs::write(
+            &program,
+            r#"#!/bin/sh
+i=0; while [ $i -lt 8192 ]; do printf 'stderr-canary..............................' >&2; i=$((i+1)); done
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"isStreaming":false}}\n' "$id"
+      ;;
+    *'"type":"prompt"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":"([^"]+)".*/\1/')
+      printf '{"type":"response","id":"%s","command":"prompt","success":false,"error":"No API key found for the selected model; run /login"}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("write pi fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("pi fixture mode");
+        let verified = VerifiedRuntime::verify(
+            "pi".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: PiRpcDriver::new().transport(),
+            }],
+            None,
+            &program,
+        )
+        .expect("verify pi fixture");
+        let registry = RuntimeRegistry::new();
+        let runtime = registry.issue(verified);
+        let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
+            handshake: Duration::from_secs(5),
+            command: Duration::from_secs(5),
+        });
+        let probe = driver
+            .probe(&runtime, &registry, SessionProfile::Agentic)
+            .await
+            .expect("probe must drain stderr and handshake");
+        assert_eq!(probe.host_auth, CapabilitySupport::Unobserved);
+        let session = driver
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions::new(dir.path()).with_profile(SessionProfile::Agentic),
+            )
+            .await
+            .expect("open pi fixture");
+        let error = session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "hello".to_owned(),
+                },
+                &NullSink,
+            )
+            .await
+            .expect_err("missing Pi auth must refuse");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable, "{error:?}");
+        assert_eq!(
+            error.message,
+            "Pi host authentication is unavailable; run pi /login or configure credentials in Pi's own host configuration or the caller environment"
+        );
+        assert!(!error.message.contains("stderr-canary"));
+        assert!(!error.message.contains("No API key"));
+        assert_clean_proof(&session.close().await.expect("close refused session"));
+    }
+}
+
+#[cfg(test)]
+fn assert_clean_proof(proof: &ReclaimProof) {
+    assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
 }

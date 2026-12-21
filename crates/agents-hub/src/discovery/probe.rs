@@ -207,7 +207,7 @@ async fn run_batch(
         ("LANG".to_owned(), OsString::from("en_US.UTF-8")),
     ];
     let tree = match supervisor
-        .spawn(crate::supervise::SpawnSpec {
+        .spawn_isolated(crate::supervise::SpawnSpec {
             program,
             args: &args,
             cwd: &env.home,

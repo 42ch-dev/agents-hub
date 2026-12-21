@@ -1392,7 +1392,6 @@ const PAIRS: &[Pair] = &[
                 client_info,
                 "clientInfo?: ClientInfoView | null"
             ),
-            field!(agents_hub::AcpAgentSpec, env_keys, "envKeys: (string)[]"),
         ],
     ),
     Pair::dto(
@@ -2416,7 +2415,6 @@ fn rust_projection_sources_are_anchored() {
         let _: &String = &spec.program;
         let _: &Vec<String> = &spec.argv;
         let _: &Option<agents_hub::ClientInfo> = &spec.client_info;
-        let _: &Vec<String> = &spec.env_keys;
     };
     let _ = |info: &agents_hub::ClientInfo| {
         let _: &String = &info.name;
@@ -2427,7 +2425,6 @@ fn rust_projection_sources_are_anchored() {
         let _: &String = &view.program;
         let _: &Vec<String> = &view.argv;
         let _: &Option<agents_hub_nshm::ClientInfoView> = &view.client_info;
-        let _: &Vec<String> = &view.env_keys;
     };
     let _ = |view: &agents_hub_nshm::ClientInfoView| {
         let _: &String = &view.name;

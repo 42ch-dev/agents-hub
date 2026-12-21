@@ -163,20 +163,24 @@ impl Refusal {
 #[cfg(any(
     feature = "dsh",
     feature = "omp-rpc",
-    feature = "omp-structured-shot"
+    feature = "omp-structured-shot",
+    feature = "pi-rpc"
 ))]
 pub(crate) fn host_auth_unavailable(host: super::DriverId) -> Refused {
     let message = match host {
         super::DriverId::Dsh => {
-            "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration"
+            "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration or the caller environment"
         }
         super::DriverId::OmpRpc => {
-            "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration"
+            "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
         }
         super::DriverId::OmpStructuredShot => {
-            "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration"
+            "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
         }
-        _ => "host authentication is unavailable; log in with the host or configure its own credentials",
+        super::DriverId::PiRpc => {
+            "Pi host authentication is unavailable; run pi /login or configure credentials in Pi's own host configuration or the caller environment"
+        }
+        _ => "host authentication is unavailable; log in with the host or configure its own credentials or the caller environment",
     };
     Refused {
         code: Refusal::HostAuthUnavailable,

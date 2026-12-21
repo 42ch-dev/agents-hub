@@ -105,22 +105,16 @@ fn assert_catalog_cwd(lines: &[String]) {
     );
 }
 
-fn assert_no_sentinel_env(lines: &[String]) {
+fn assert_sentinel_env_inherited(lines: &[String]) {
     for (key, value) in SENTINEL_ENV {
         assert!(
-            !lines
-                .iter()
-                .any(|line| line.starts_with(&format!("{key}="))),
-            "sentinel env var {key} forwarded"
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains(value)),
-            "sentinel secret value for {key} forwarded"
+            lines.iter().any(|line| line == &format!("{key}={value}")),
+            "caller env var {key} was not inherited"
         );
     }
     assert!(
         lines.iter().any(|line| line.starts_with("PATH=")),
-        "allowlisted PATH must be forwarded when present"
+        "caller PATH must be forwarded when present"
     );
 }
 
@@ -288,7 +282,7 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
     let lines = record_lines(&record);
     assert_eq!(recorded_args(&lines), vec!["provider", "list", "--json"]);
     assert_catalog_cwd(&lines);
-    assert_no_sentinel_env(&lines);
+    assert_sentinel_env_inherited(&lines);
 }
 
 #[tokio::test]
@@ -412,7 +406,7 @@ async fn opencode_adapter_parses_and_sanitizes_lines_without_secrets() {
     let lines = record_lines(&record);
     assert_eq!(recorded_args(&lines), vec!["models"]);
     assert_catalog_cwd(&lines);
-    assert_no_sentinel_env(&lines);
+    assert_sentinel_env_inherited(&lines);
 }
 
 #[tokio::test]
