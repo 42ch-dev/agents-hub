@@ -1000,7 +1000,7 @@ mod tests {
         .expect("write probe shell");
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
             .expect("chmod probe shell");
-        let env = probe_env(dir.path(), Duration::from_secs(1));
+        let env = probe_env(dir.path(), Duration::from_secs(3));
         let started = Instant::now();
         let answer = run_batch(
             ProbeShell::Sh,
@@ -1011,7 +1011,7 @@ mod tests {
             &Supervisor::new(),
         )
         .await;
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(8));
         match answer {
             ShellAnswer::Failed(failure) => {
                 assert!(

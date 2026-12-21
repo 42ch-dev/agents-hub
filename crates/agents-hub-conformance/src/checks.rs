@@ -1897,7 +1897,7 @@ fn fixture_destination() -> Destination {
         provider: "fixture-provider".to_owned(),
         model_id: "fixture-model".to_owned(),
         api: "fixture-api".to_owned(),
-        base_url: "https://fixture.invalid/v1".to_owned(),
+        base_url: "http://127.0.0.1:9/v1".to_owned(),
     }
 }
 
