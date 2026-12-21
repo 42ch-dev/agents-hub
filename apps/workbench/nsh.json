@@ -81,13 +81,7 @@
       "path": "../../crates/agents-hub-nshm",
       "version": "0.1.0-alpha.0",
       "features": [
-        "acp",
-        "claude",
-        "codex",
-        "dsh",
-        "omp-rpc",
-        "omp-structured-shot",
-        "pi-rpc",
+        "all-drivers",
         "fixture"
       ]
     }

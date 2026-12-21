@@ -183,13 +183,64 @@ fn same_transport_matches_variant_and_identity_ignoring_args() {
 }
 
 #[test]
-fn driver_lookup_miss_returns_unsupported() {
+fn driver_lookup_miss_returns_unsupported_and_names_feature() {
     let hub = AgentsHub::with_drivers(Vec::new(), std::env::temp_dir());
-    let error = hub
-        .driver(&Transport::Acp { args: Vec::new() })
-        .err()
-        .expect("no registered driver");
-    assert_eq!(error.code, Refusal::Unsupported);
+    for (transport, feature) in [
+        (Transport::Acp { args: Vec::new() }, "acp"),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            "claude",
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            "codex",
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            "dsh",
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            "omp-rpc",
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            "pi-rpc",
+        ),
+        (
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+            "omp-structured-shot",
+        ),
+    ] {
+        let error = hub
+            .driver(&transport)
+            .err()
+            .expect("no registered driver");
+        assert_eq!(error.code, Refusal::Unsupported, "{transport:?}");
+        assert!(
+            error.message.contains(feature),
+            "missing-driver refusal for {transport:?} did not name `{feature}`: {}",
+            error.message
+        );
+    }
 }
 
 #[test]
@@ -326,6 +377,54 @@ fn pi_manifest_transport_is_unsupported_without_pi_rpc_feature() {
         Err(error) => error,
     };
     assert_eq!(error.code, Refusal::Unsupported);
+    assert!(
+        error.message.contains("pi-rpc"),
+        "missing-driver refusal must name `pi-rpc`: {}",
+        error.message
+    );
+}
+
+#[test]
+fn default_features_register_all_builtin_drivers() {
+    let hub = AgentsHub::new();
+    let transports = [
+        Transport::Acp { args: Vec::new() },
+        Transport::NativeSdk {
+            sdk: Sdk::Claude,
+            args: Vec::new(),
+        },
+        Transport::NativeSdk {
+            sdk: Sdk::Codex,
+            args: Vec::new(),
+        },
+        Transport::NativeSdk {
+            sdk: Sdk::Dsh,
+            args: Vec::new(),
+        },
+        Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        },
+        Transport::Rpc {
+            protocol: "pi-rpc".to_owned(),
+            args: Vec::new(),
+        },
+        Transport::Headless {
+            protocol: "omp-headless".to_owned(),
+            args: Vec::new(),
+        },
+    ];
+    if cfg!(feature = "all-drivers") {
+        for transport in transports {
+            assert!(hub.driver(&transport).is_ok(), "{transport:?}");
+        }
+    } else {
+        let error = hub
+            .driver(&Transport::Acp { args: Vec::new() })
+            .err()
+            .expect("slim build has no acp driver");
+        assert!(error.message.contains("`acp`"), "{}", error.message);
+    }
 }
 
 #[cfg(not(any(

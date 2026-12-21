@@ -10,7 +10,7 @@ nsh check
 nsh test --release
 ```
 
-The app pins `agents-hub-nshm` by path with the `acp`, `codex`, `fixture` and `omp-rpc` features.
+The app pins `agents-hub-nshm` by path with the `all-drivers` and `fixture` features.
 
 ## Contract
 

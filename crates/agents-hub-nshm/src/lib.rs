@@ -6,8 +6,8 @@
 //! paths, environment, process ids and credentials) stay in the kernel.
 //!
 //! Driver features are forwarded explicitly (`acp`, `claude`, `codex`, `dsh`,
-//! `omp-rpc`, `omp-structured-shot`, `pi-rpc`). There is no `all-drivers` feature
-//! in this crate; `fixture` is a test-only feature that adds scripted fixture drivers.
+//! `omp-rpc`, `omp-structured-shot`, `pi-rpc`) or all at once via `all-drivers`;
+//! `fixture` is a test-only feature that adds scripted fixture drivers.
 //!
 //! # Example
 //!
@@ -3325,6 +3325,11 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.code(), Some("UNSUPPORTED"));
+        assert!(
+            error.message().contains("Cargo feature"),
+            "missing-driver refusal must name the Cargo feature: {}",
+            error.message()
+        );
         for runtime in [unknown, no_driver] {
             let error =
                 match AgentsHub::open_session(instance.clone(), runtime, contract(missing.clone()))

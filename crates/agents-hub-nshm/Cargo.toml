@@ -21,6 +21,7 @@ dsh = ["agents-hub/dsh"]
 omp-rpc = ["agents-hub/omp-rpc"]
 omp-structured-shot = ["agents-hub/omp-structured-shot"]
 pi-rpc = ["agents-hub/pi-rpc"]
+all-drivers = ["acp", "claude", "codex", "dsh", "omp-rpc", "omp-structured-shot", "pi-rpc"]
 fixture = []
 
 [dependencies]

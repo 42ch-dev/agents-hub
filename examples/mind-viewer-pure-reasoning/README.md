@@ -10,7 +10,7 @@ nsh check
 nsh test --release
 ```
 
-The app pins `agents-hub-nshm` by path with the `acp`, `codex`, `fixture` and `omp-rpc` features. Its only filesystem grant is its own data directory; NSHM owns session state and driver launches.
+The app pins `agents-hub-nshm` by path with the `all-drivers` and `fixture` features. Its only filesystem grant is its own data directory; NSHM owns session state and driver launches.
 
 ## Contract
 

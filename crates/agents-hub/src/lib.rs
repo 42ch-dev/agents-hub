@@ -3,11 +3,11 @@
 //! `agents-hub` discovers headless agent harnesses from a declarative manifest,
 //! verifies runtime executables, issues opaque runtime handles, runs bounded
 //! sessions with ordered streaming frames, and proves process-tree reclaim on close.
-//! Drivers are feature-gated and disabled by default (`default = []`): `acp`,
-//! `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, or
-//! `all-drivers` for all seven. The built-in manifest declares 26 harness
-//! entries; opening a session requires both the matching driver feature and an
-//! installed, trusted executable.
+//! Drivers are feature-gated and enabled by default through `all-drivers`: `acp`,
+//! `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`. Use
+//! `default-features = false` for the slim kernel-only build. The built-in manifest
+//! declares 26 harness entries; opening a session requires both the matching
+//! driver feature and an installed, trusted executable.
 //!
 //! # Example
 //!

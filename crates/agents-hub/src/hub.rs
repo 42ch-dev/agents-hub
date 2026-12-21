@@ -13,7 +13,7 @@ use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
-    ModelCatalog, ProbeReport, PureReasoningSupport, Session, SessionHandle, SessionOptions,
+    ModelCatalog, ProbeReport, PureReasoningSupport, Sdk, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
 };
 
@@ -107,7 +107,8 @@ impl AgentsHub {
     /// Resolves the first driver matching the transport identity; a miss is `UNSUPPORTED`.
     ///
     /// # Errors
-    /// Returns `UNSUPPORTED` when no registered driver serves the transport.
+    /// Returns `UNSUPPORTED` when no registered driver serves the transport; the
+    /// message names the Cargo feature that supplies one.
     pub fn driver(&self, transport: &Transport) -> Result<Arc<dyn Driver>, Refused> {
         self.drivers
             .lock()
@@ -115,7 +116,7 @@ impl AgentsHub {
             .iter()
             .find(|(candidate, _)| same_transport(candidate, transport))
             .map(|(_, driver)| driver.clone())
-            .ok_or_else(|| Refusal::Unsupported.into())
+            .ok_or_else(|| missing_driver(transport))
     }
 
     /// Resolves a token that was issued by this hub's runtime registry.
@@ -703,6 +704,43 @@ impl Session for BoundedSession {
 
     async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
         self.inner.close().await
+    }
+}
+
+/// Maps a transport with no registered driver to an actionable `UNSUPPORTED` refusal.
+fn missing_driver(transport: &Transport) -> Refused {
+    let feature = match transport {
+        Transport::Acp { .. } => Some("acp"),
+        Transport::NativeSdk {
+            sdk: Sdk::Claude, ..
+        } => Some("claude"),
+        Transport::NativeSdk {
+            sdk: Sdk::Codex, ..
+        } => Some("codex"),
+        Transport::NativeSdk {
+            sdk: Sdk::Dsh, ..
+        } => Some("dsh"),
+        Transport::Rpc { protocol, .. } if protocol == "omp-rpc" => Some("omp-rpc"),
+        Transport::Rpc { protocol, .. } if protocol == "pi-rpc" => Some("pi-rpc"),
+        Transport::Headless { protocol, .. } if protocol == "omp-headless" => {
+            Some("omp-structured-shot")
+        }
+        Transport::NativeSdk { .. } | Transport::Rpc { .. } | Transport::Headless { .. } => None,
+    };
+    let message = feature.map_or_else(
+        || {
+            "no driver registered for transport; enable the Cargo feature for this transport or register_driver".to_owned()
+        },
+        |feature| {
+            format!(
+                "no driver registered for transport; enable the Cargo feature `{feature}` or register_driver"
+            )
+        },
+    );
+    Refused {
+        code: Refusal::Unsupported,
+        message,
+        source: None,
     }
 }
 

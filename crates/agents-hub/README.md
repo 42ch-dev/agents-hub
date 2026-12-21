@@ -6,16 +6,17 @@ feature-gated headless drivers, bounded sessions with ordered streaming frames,
 cooperative cancellation, and verified process-tree reclaim. It has no PTY or TUI
 layer and does not manage provider credentials.
 
-Version `0.1.0-alpha.0` · Rust edition 2024 · MSRV 1.97 · Apache-2.0.
+Version `0.1.0-alpha.0` · Rust edition 2024 · MSRV 1.89 · Apache-2.0.
 
 ## Features
 
-`default = []` enables no built-in drivers. Enable the drivers you need individually
-or enable `all-drivers`:
+`default = ["all-drivers"]` enables every built-in driver out of the box. Use
+`default-features = false` for the slim kernel-only build, or enable the drivers you
+need individually:
 
 | Feature | Description |
 |---|---|
-| `default = []` | Kernel only: contracts, discovery, handles, supervision and host traits. |
+| `default = ["all-drivers"]` | Every built-in driver: `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot` and `pi-rpc`. |
 | `acp` | Agent Client Protocol over stdio driver. |
 | `claude` | Native Claude Code SDK driver. |
 | `codex` | Native Codex app-server driver. |
@@ -25,8 +26,8 @@ or enable `all-drivers`:
 | `pi-rpc` | Pi JSONL RPC driver. |
 | `all-drivers` | Enables `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot` and `pi-rpc`. |
 
-Only `agents-hub` has `all-drivers`. The `agents-hub-nshm` crate forwards each driver
-feature explicitly and has no `all-drivers` feature.
+`agents-hub-nshm` exposes the same `all-drivers` feature, forwarding each driver
+feature to `agents-hub`.
 
 The crate embeds `harnesses.json` (schema version 2), which declares 26 built-in
 hosts with 28 ordered profile bindings and optional host-level read-only catalog
@@ -87,11 +88,13 @@ let options = SessionOptions::new(hub.cwd());
 assert_eq!(options.permission_mode, PermissionMode::DenyAll);
 ```
 
-Discovery and manifest inspection work with default features; capability, profile,
-probe and catalog queries resolve through host bindings and registered drivers.
-Enable the matching driver feature (or `all-drivers`) before querying or opening a
-session for a binding transport. See the Rust quickstart for the full discover to
-open/probe/turn/close flow.
+Discovery and manifest inspection work in both full and slim builds; capability,
+profile, probe and catalog queries resolve through host bindings and registered
+drivers. Default features enable all drivers (`all-drivers`); a
+`default-features = false` build must enable the matching driver feature before
+querying or opening a session for a binding transport. A missing driver refuses
+`UNSUPPORTED` and names the Cargo feature to enable. See the Rust quickstart for the
+full discover to open/probe/turn/close flow.
 
 ## Documentation
 

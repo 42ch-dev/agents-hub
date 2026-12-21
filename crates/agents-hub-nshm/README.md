@@ -12,12 +12,13 @@ Version `0.1.0-alpha.0` · Rust edition 2024 · MSRV 1.97 · Apache-2.0.
 
 | Feature | Description |
 |---|---|
-| `default = []` | No built-in drivers. |
+| `default = []` | No built-in drivers; slim build. |
 | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc` | Forward the matching driver feature to `agents-hub`; `omp-structured-shot` is Experimental. |
+| `all-drivers` | Enable every driver feature above. |
 | `fixture` | Test-only scripted fixture drivers for `nsh test`; not a production harness driver. |
 
-There is **no `all-drivers` feature** in this crate; enable driver features explicitly.
-`agents-hub` is the only crate with `all-drivers`.
+`default = []` keeps this crate's slim default; enable `all-drivers` or explicit
+driver features in `nsh.json`, matching `agents-hub`.
 
 ## Minimal usage
 
