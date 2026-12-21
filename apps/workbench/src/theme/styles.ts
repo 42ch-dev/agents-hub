@@ -82,6 +82,9 @@ export const styles = {
   get attentionRow(): ViewStyle {
     return { gap: 4, paddingVertical: 4 };
   },
+  get profileSelector(): ViewStyle {
+    return { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" };
+  },
   get row(): ViewStyle {
     return { flexDirection: "row", alignItems: "center", gap: 8 };
   },

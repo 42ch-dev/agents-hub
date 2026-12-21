@@ -11,7 +11,7 @@ export function ProfileSelector(props: {
   onChange: (next: ProfileFilter) => void;
 }) {
   return (
-    <View testID="profile-selector" style={styles.row}>
+    <View testID="profile-selector" style={styles.profileSelector}>
       <Each of={PROFILE_FILTERS} key={(filter) => filter}>
         {(filter) => (
           <ToggleButton
