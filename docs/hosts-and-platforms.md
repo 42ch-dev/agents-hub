@@ -78,8 +78,9 @@ host (fixture-verified only).
 The app's zero-cost Loopback/Mock mode uses the standalone helper
 `apps/workbench/scripts/loopback-server.ts`, which binds `127.0.0.1` only and
 speaks deterministic OpenAI/Anthropic frames. The app grants only `${dataDir}`
-filesystem writes plus the optional `AGENTS_HUB_LOOPBACK_BASE_URL` and
-`AGENTS_HUB_LOOPBACK_MODEL` environment variables. The app manifest enables
+filesystem writes plus the optional `AGENTS_HUB_LOOPBACK_BASE_URL`,
+`AGENTS_HUB_LOOPBACK_MODEL`, and dev-only `AGENTS_HUB_LOOPBACK_PROGRAM`
+environment variables. The app manifest enables
 `agents-hub-nshm` features `acp`, `claude`, `codex`, `dsh`, `omp-rpc`,
 `omp-structured-shot`, `pi-rpc` and `all-drivers`.
 

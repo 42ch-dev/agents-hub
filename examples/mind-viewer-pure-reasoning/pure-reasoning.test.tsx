@@ -16,9 +16,11 @@ type DiscoverySnapshot = {
 };
 
 function ompRuntimeOrExplicitSkip(discovery: DiscoverySnapshot, label: string) {
-  const entry = process.env.AGENTS_HUB_LOOPBACK_BASE_URL && process.env.AGENTS_HUB_LOOPBACK_MODEL
-    ? "omp-loopback"
-    : "omp";
+  const loopback = process.env.AGENTS_HUB_LOOPBACK_BASE_URL && process.env.AGENTS_HUB_LOOPBACK_MODEL;
+  if (loopback && !process.env.AGENTS_HUB_LOOPBACK_PROGRAM) {
+    throw new Error("AGENTS_HUB_LOOPBACK_PROGRAM is required for the dev loopback runtime");
+  }
+  const entry = loopback ? "omp-loopback" : "omp";
   const runtime = discovery.runtimes.find((candidate) => candidate.entry === entry);
   if (runtime) return runtime;
   const failureClasses = [
@@ -141,6 +143,9 @@ test("installed omp RPC runs loopback positive turn and full refusal matrix", as
     return;
   }
   try {
+    const probed = await hub.probeFor(runtime, "pure_reasoning");
+    expect(probed.runtime.entry).toBe("omp-loopback");
+    expect(probed.runtime.handle).toBe(runtime.handle);
     const positive = await openPureReasoning(hub, runtime, "/tmp");
     const frames: FrameView[] = [];
     const outcome = await turnPureReasoning(positive.session, '{"ok":true}', (frame) => {

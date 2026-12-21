@@ -29,7 +29,7 @@ bun scripts/loopback-server.ts
 
 In the workbench, choose **Loopback / Mock (zero-cost)**, select the real `omp` runtime, choose `pure_reasoning`, and keep the pre-filled consent (`provider=loopback`, `modelId=synthetic-model`, `api=openai-completions`, `baseUrl=http://127.0.0.1:43117/v1`). The Provider & Models catalog may show the runtime's configured models, but loopback prefill stays active unless you explicitly choose another entry. No credentials or external network calls are used.
 
-The app grants only `${dataDir}` filesystem writes and the optional `AGENTS_HUB_LOOPBACK_BASE_URL` and `AGENTS_HUB_LOOPBACK_MODEL` environment variables. When those variables are set, the workbench pre-fills the loopback base URL and model from them.
+The app grants only `${dataDir}` filesystem writes and the optional `AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and `AGENTS_HUB_LOOPBACK_PROGRAM` environment variables. The first two pre-fill the loopback base URL and model. `AGENTS_HUB_LOOPBACK_PROGRAM` is dev-only: it points at the loopback wrapper executable so `DevAgentsHub` can register the non-published `omp-loopback` runtime through the existing extra-runtime path.
 
 ## Manifest
 

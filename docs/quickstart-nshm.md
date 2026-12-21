@@ -31,8 +31,9 @@ For an in-repo app, add `"path": "../../crates/agents-hub-nshm"` alongside `vers
 - `fixture` is a **test-only** feature that adds scripted fixture drivers for
   `nsh test`; it is not a production harness driver.
 - Keep manifest grants minimal. The workbench grants only `${dataDir}` filesystem
-  writes and the optional `AGENTS_HUB_LOOPBACK_BASE_URL` and
-  `AGENTS_HUB_LOOPBACK_MODEL` environment variables.
+  writes and the optional `AGENTS_HUB_LOOPBACK_BASE_URL`,
+  `AGENTS_HUB_LOOPBACK_MODEL`, and dev-only `AGENTS_HUB_LOOPBACK_PROGRAM`
+  environment variables.
 
 ## Discover, probe and run a session
 

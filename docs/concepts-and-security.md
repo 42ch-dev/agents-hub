@@ -142,6 +142,8 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
   deterministic OpenAI/Anthropic frames used by the loopback fixture. It is standalone
   and not linked into any crate. `AGENTS_HUB_LOOPBACK_BASE_URL` and
   `AGENTS_HUB_LOOPBACK_MODEL` pre-fill the loopback destination and model.
+  `AGENTS_HUB_LOOPBACK_PROGRAM` is dev-only and names the loopback wrapper
+  executable used by `DevAgentsHub` for its `omp-loopback` extra runtime.
 - `crates/agents-hub-loopback` is an internal `publish = false` test crate. It must
   never become a dependency of production `agents-hub`, native/ACP drivers or
   `agents-hub-nshm`. No credentials, external network calls or provider keys are used

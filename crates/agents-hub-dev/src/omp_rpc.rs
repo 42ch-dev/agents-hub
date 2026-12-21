@@ -37,10 +37,18 @@ fn production_bindings(original: &VerifiedRuntime) -> Vec<ProfileBinding> {
         .collect()
 }
 
-fn production_registry(
+fn loopback_wrapper(
     original: &VerifiedRuntime,
-) -> Result<(RuntimeRegistry, RuntimeHandle), Refused> {
-    wrapper_registry_with_bindings(original, &original.canonical, production_bindings(original))
+    config: &OmpRpcLoopbackConfig,
+) -> Result<(tempfile::TempDir, PathBuf, RuntimeRegistry, RuntimeHandle), Refused> {
+    let dir = tempfile::tempdir().map_err(|_| refused("omp RPC wrapper directory failed"))?;
+    let sidecar = dir.path().join("sidecar");
+    write_sidecar(&sidecar, &config.destination())?;
+    let script = loopback_script(&original.canonical, &sidecar);
+    let program = write_wrapper(dir.path(), &script)?;
+    let (wrapped, handle) =
+        wrapper_registry_with_bindings(original, &program, production_bindings(original))?;
+    Ok((dir, sidecar, wrapped, handle))
 }
 
 #[cfg(test)]
@@ -475,8 +483,10 @@ impl Driver for OmpRpcLoopbackDriver {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let original = registry.resolve(runtime)?;
-        let (production, handle) = production_registry(&original)?;
-        self.driver.probe(&handle, &production, profile).await
+        let (_dir, _sidecar, production, handle) = loopback_wrapper(&original, &self.config)?;
+        let mut report = self.driver.probe(&handle, &production, profile).await?;
+        report.runtime = runtime.clone();
+        Ok(report)
     }
 
     async fn list_models(
@@ -485,7 +495,7 @@ impl Driver for OmpRpcLoopbackDriver {
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
         let original = registry.resolve(runtime)?;
-        let (production, handle) = production_registry(&original)?;
+        let (_dir, _sidecar, production, handle) = loopback_wrapper(&original, &self.config)?;
         self.driver.list_models(&handle, &production).await
     }
 
@@ -496,13 +506,7 @@ impl Driver for OmpRpcLoopbackDriver {
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
         let original = registry.resolve(runtime)?;
-        let dir = tempfile::tempdir().map_err(|_| refused("omp RPC wrapper directory failed"))?;
-        let sidecar = dir.path().join("sidecar");
-        write_sidecar(&sidecar, &self.config.destination())?;
-        let script = loopback_script(&original.canonical, &sidecar);
-        let program = write_wrapper(dir.path(), &script)?;
-        let (wrapped, handle) =
-            wrapper_registry_with_bindings(&original, &program, production_bindings(&original))?;
+        let (dir, sidecar, wrapped, handle) = loopback_wrapper(&original, &self.config)?;
         let inner = self.driver.open(&handle, &wrapped, options).await?;
         let sidecar_for_turn = sidecar.clone();
         Ok(Box::new(
