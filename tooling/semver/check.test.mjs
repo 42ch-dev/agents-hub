@@ -316,6 +316,56 @@ test('leaves a private crate unchecked, including its versionless path dependenc
   assert.deepEqual(checkManifests(root), []);
 });
 
+test('rejects exact = SemVer pins in publishable crate dependencies', () => {
+  const cases = [
+    { label: 'direct string =1.2.3', deps: 'foo = "=1.2.3"\n', extra: '' },
+    { label: 'spaced string = 0.2.5', deps: 'foo = "= 0.2.5"\n', extra: '' },
+    {
+      label: 'inline table { version = "=5.9.0" }',
+      deps: 'foo = { version = "=5.9.0", default-features = false }\n',
+      extra: '',
+    },
+    {
+      label: 'compound req with exact clause',
+      deps: 'foo = { version = ">=1.0.0, =1.2.3" }\n',
+      extra: '',
+    },
+    {
+      label: 'build-dependencies exact pin',
+      deps: '',
+      extra: '\n[build-dependencies]\ncodegen = "=0.4.0"\n',
+    },
+    {
+      label: 'target-specific dependencies exact pin',
+      deps: '',
+      extra: `\n[target.'cfg(unix)'.dependencies]\nfoo = { version = "=1.0.0" }\n`,
+    },
+  ];
+  for (const tc of cases) {
+    const root = fixture(cleanFixture);
+    crateToml(root, 'agents-hub', { deps: tc.deps, extra: tc.extra });
+    assert.ok(
+      checkManifests(root).some((e) => e.includes('agents-hub') && e.includes('exact SemVer pin')),
+      `${tc.label} must be rejected`,
+    );
+  }
+});
+
+test('accepts caret, range, and path dependencies without exact = pins', () => {
+  const root = fixture(cleanFixture);
+  crateToml(root, 'agents-hub', {
+    deps: [
+      'a = "5.9.0"',
+      'b = "0.169"',
+      'c = ">=1.0, <2.0"',
+      'd = "^1.2.3"',
+      'e = { version = "0.2.5", optional = true }',
+      'f = { version = ">=1.0.0, <=2.0.0" }',
+    ].join('\n'),
+  });
+  assert.deepEqual(checkManifests(root), []);
+});
+
 test('main skips the API diff when the fixture dir has no v* tag', () => {
   const root = fixture(cleanFixture);
   assert.equal(main(root), 0);

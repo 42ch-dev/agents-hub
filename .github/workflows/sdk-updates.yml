@@ -5,9 +5,10 @@ name: SDK updates
 # per updated SDK after running its scoped `cargo check` / `cargo test` inside
 # this job.
 #
-# `claude-codes`, `deepseek-harness-sdk`, and `agent-client-protocol` keep exact
-# `=X.Y.Z` pins; `codex-codes` keeps its `X.Y` caret requirement for in-range
-# patch updates (`Cargo.lock` only) and bumps `X.Y` on minor/major releases.
+# All tracked SDKs use SemVer caret requirements rather than exact `=X.Y.Z`
+# pins: `claude-codes`, `deepseek-harness-sdk`, and `agent-client-protocol`
+# use `X.Y.Z`, and `codex-codes` uses `X.Y`. In-range updates advance
+# `Cargo.lock` only; out-of-range releases bump the manifest lower bound.
 #
 # Optional secret: `SDK_UPDATE_TOKEN` (fine-grained PAT or GitHub App token
 # with `contents: write`, `pull-requests: write`, and `issues: write`). When configured, opened

@@ -114,6 +114,29 @@ function inheritsWorkspace(spec) {
   return spec !== null && typeof spec === 'object' && String(spec.workspace).trim() === 'true';
 }
 
+function extractDepVersion(spec) {
+  if (spec !== null && typeof spec === 'object') {
+    return typeof spec.version === 'string' ? spec.version : null;
+  }
+  if (typeof spec !== 'string') return null;
+  const trimmed = spec.trim();
+  if (trimmed.startsWith('{')) {
+    const match = /(?:^|[\s,{])version\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(trimmed);
+    return match ? (match[1] ?? match[2]) : null;
+  }
+  return trimmed;
+}
+
+// Rejects exact `=` SemVer requirements (e.g. `=1.2.3`, `= 0.2.5`, or
+// `>=1.0, =1.2.3`) while allowing caret ranges, `>=`/`<=`/`!=`, and path-only
+// workspace entries.
+function hasExactPin(versionReq) {
+  return versionReq
+    .split(',')
+    .map((clause) => clause.trim())
+    .some((clause) => clause.startsWith('='));
+}
+
 // Every table cargo validates at package time, prefixed `target.<cfg>.` for
 // target-specific entries. dev-dependencies are excluded: cargo drops
 // versionless (and path-only) dev-deps from the packaged manifest instead of
@@ -192,6 +215,12 @@ export function checkManifests(rootDir) {
         if (resolved !== undefined && depNeedsVersion(resolved)) {
           errors.push(
             `${crate}: [${table}] \`${dep}\` uses \`path\` without \`version\`; it cannot resolve on crates.io`,
+          );
+        }
+        const versionReq = resolved !== undefined ? extractDepVersion(resolved) : null;
+        if (versionReq !== null && hasExactPin(versionReq)) {
+          errors.push(
+            `${crate}: [${table}] \`${dep}\` uses exact SemVer pin ${JSON.stringify(versionReq)}; use a caret range instead`,
           );
         }
       }

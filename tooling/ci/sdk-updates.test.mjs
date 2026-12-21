@@ -12,8 +12,10 @@ import {
   applySdkUpdate,
   checkSdkUpdates,
   compareSemver,
+  isCaretSemver,
   isMinorSemver,
   isStableSemver,
+  matchesCaret,
   matchesCaretMinor,
   readLockfileVersions,
   readManifestVersions,
@@ -40,7 +42,42 @@ test('compareSemver orders numerically across segments', () => {
   assert.throws(() => compareSemver('1.0.0-alpha.1', '1.0.0'));
 });
 
-test('rewriteManifestVersion updates inline table and preserves fields/comments/EOL', () => {
+test('isCaretSemver and matchesCaret follow Cargo SemVer rules for x.y.z, 0.y.z, and 0.0.z', () => {
+  assert.equal(isCaretSemver('1.2.3'), true);
+  assert.equal(isCaretSemver('^1.2.3'), true);
+  assert.equal(isCaretSemver('=1.2.3'), false);
+  assert.equal(isCaretSemver('~1.2.3'), false);
+  assert.equal(isCaretSemver('1.2'), false);
+  assert.equal(isCaretSemver('1.2.3-rc.1'), false);
+
+  // x.y.z (x > 0): >=x.y.z, <(x+1).0.0
+  assert.equal(matchesCaret('1.2.3', '1.2.2'), false);
+  assert.equal(matchesCaret('1.2.3', '1.2.3'), true);
+  assert.equal(matchesCaret('1.2.3', '1.2.9'), true);
+  assert.equal(matchesCaret('1.2.3', '1.9.0'), true);
+  assert.equal(matchesCaret('1.2.3', '2.0.0'), false);
+  assert.equal(matchesCaret('^1.2.3', '1.4.0'), true);
+  assert.equal(matchesCaret('^1.2.3', '2.0.0'), false);
+
+  // 0.y.z (y > 0): >=0.y.z, <0.(y+1).0
+  assert.equal(matchesCaret('0.4.5', '0.4.4'), false);
+  assert.equal(matchesCaret('0.4.5', '0.4.5'), true);
+  assert.equal(matchesCaret('0.4.5', '0.4.9'), true);
+  assert.equal(matchesCaret('0.4.5', '0.5.0'), false);
+  assert.equal(matchesCaret('0.4.5', '1.0.0'), false);
+
+  // 0.0.z: ==0.0.z
+  assert.equal(matchesCaret('0.0.3', '0.0.2'), false);
+  assert.equal(matchesCaret('0.0.3', '0.0.3'), true);
+  assert.equal(matchesCaret('0.0.3', '0.0.4'), false);
+  assert.equal(matchesCaret('0.0.3', '0.1.0'), false);
+
+  // Rejects non-caret operators
+  assert.equal(matchesCaret('=1.2.3', '1.2.3'), false);
+  assert.equal(matchesCaret('~1.2.3', '1.2.3'), false);
+});
+
+test('rewriteManifestVersion emits plain caret, preserves fields/comments/EOL, and never writes =', () => {
   const input = [
     '[package]',
     'name = "demo"',
@@ -59,10 +96,14 @@ test('rewriteManifestVersion updates inline table and preserves fields/comments/
   assert.ok(out.text.includes('claude-codes = "ignored-outside-deps"'));
   assert.ok(
     out.text.includes(
-      'claude-codes = { version = "=1.2.4", default-features = false, features = ["async-client"], optional = true } # pinned',
+      'claude-codes = { version = "1.2.4", default-features = false, features = ["async-client"], optional = true } # pinned',
     ),
   );
   assert.ok(out.text.includes('other = "1.0.0"'));
+  assert.throws(
+    () => rewriteManifestVersion(input, 'claude-codes', '1.2.4', { pinStyle: 'exact' }),
+    /Unsupported pinStyle/,
+  );
 });
 
 test('rewriteManifestVersion updates string and quoted-key deps and rejects missing/non-dep entries', () => {
@@ -76,11 +117,11 @@ test('rewriteManifestVersion updates string and quoted-key deps and rejects miss
 
   const out = rewriteManifestVersion(input, 'deepseek-harness-sdk', '1.1.0');
   assert.equal(out.count, 1);
-  assert.ok(out.text.includes('"deepseek-harness-sdk" = "=1.1.0"'));
+  assert.ok(out.text.includes('"deepseek-harness-sdk" = "1.1.0"'));
   assert.ok(out.text.includes('dsh = ["dep:deepseek-harness-sdk"]'));
 
   assert.throws(
-    () => rewriteManifestVersion(input, 'agent-client-protocol', '5.10.0'),
+    () => rewriteManifestVersion(input, 'agent-client-protocol', '4.10.0'),
     /not found/,
   );
   assert.throws(
@@ -169,7 +210,7 @@ test('caret-minor helpers and Cargo.lock parsing work for codex-codes', async ()
   }
 });
 
-test('checkSdkUpdates detects newer stable versions, skips equal/older, and catches drift across manifests', async () => {
+test('checkSdkUpdates compares caret SDKs against Cargo.lock, keeps in-range lower bounds, bumps out-of-range, and migrates/rejects legacy =', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agents-hub-sdk-test-'));
   try {
     mkdirSync(join(dir, 'crates/agents-hub'), { recursive: true });
@@ -179,10 +220,10 @@ test('checkSdkUpdates detects newer stable versions, skips equal/older, and catc
       join(dir, 'crates/agents-hub/Cargo.toml'),
       [
         '[dependencies]',
-        'claude-codes = { version = "=1.2.3", default-features = false }',
+        'claude-codes = { version = "1.2.3", default-features = false }',
         'codex-codes = { version = "0.7", default-features = false }',
-        'deepseek-harness-sdk = { version = "=1.0.0", default-features = false }',
-        'agent-client-protocol = { version = "=3.4.5", default-features = false }',
+        'deepseek-harness-sdk = { version = "0.4.5", default-features = false }',
+        'agent-client-protocol = { version = "3.4.5", default-features = false }',
         '',
       ].join('\n'),
     );
@@ -191,21 +232,38 @@ test('checkSdkUpdates detects newer stable versions, skips equal/older, and catc
       [
         '[dependencies]',
         'codex-codes = { version = "0.7", default-features = false }',
-        'agent-client-protocol = { version = "=3.4.5", features = ["stdio"] }',
+        'agent-client-protocol = { version = "3.4.5", features = ["stdio"] }',
         '',
       ].join('\n'),
     );
     writeFileSync(
       join(dir, 'Cargo.lock'),
-      '[[package]]\nname = "codex-codes"\nversion = "0.7.1"\n',
+      [
+        '[[package]]',
+        'name = "claude-codes"',
+        'version = "1.2.3"',
+        '',
+        '[[package]]',
+        'name = "codex-codes"',
+        'version = "0.7.1"',
+        '',
+        '[[package]]',
+        'name = "deepseek-harness-sdk"',
+        'version = "0.4.5"',
+        '',
+        '[[package]]',
+        'name = "agent-client-protocol"',
+        'version = "3.4.7"',
+        '',
+      ].join('\n'),
     );
 
     const mockFetch = async (url) => {
       const latestMap = {
         'claude-codes': '1.2.4',
         'codex-codes': '0.7.5',
-        'deepseek-harness-sdk': '1.0.0',
-        'agent-client-protocol': '3.4.0',
+        'deepseek-harness-sdk': '0.5.0',
+        'agent-client-protocol': '3.4.7',
       };
       const name = url.split('/').pop();
       return {
@@ -221,55 +279,96 @@ test('checkSdkUpdates detects newer stable versions, skips equal/older, and catc
     assert.equal(results.length, 4);
     assert.equal(results.find((r) => r.crate === 'claude-codes').updateAvailable, true);
     assert.equal(results.find((r) => r.crate === 'codex-codes').updateAvailable, true);
-    assert.equal(results.find((r) => r.crate === 'deepseek-harness-sdk').updateAvailable, false);
-    assert.equal(results.find((r) => r.crate === 'agent-client-protocol').updateAvailable, false);
+    assert.equal(results.find((r) => r.crate === 'deepseek-harness-sdk').updateAvailable, true);
+    const acp = results.find((r) => r.crate === 'agent-client-protocol');
+    assert.equal(acp.current, '3.4.7');
+    assert.equal(acp.updateAvailable, false);
 
-    const applied = applySdkUpdate({ root: dir, crate: 'agent-client-protocol', version: '3.5.0' });
-    assert.equal(applied.touched.length, 2);
+    // In-range caret update leaves manifest lower bound untouched (Cargo.lock only).
+    const inRange = applySdkUpdate({ root: dir, crate: 'claude-codes', version: '1.2.4' });
+    assert.equal(inRange.touched.length, 0);
     assert.match(
       readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
-      /agent-client-protocol = \{ version = "=3\.5\.0"/,
+      /claude-codes = \{ version = "1\.2\.3"/,
+    );
+
+    // Out-of-range 0.y.z minor bump updates manifest to plain caret without `=`.
+    const dshBump = applySdkUpdate({ root: dir, crate: 'deepseek-harness-sdk', version: '0.5.0' });
+    assert.equal(dshBump.touched.length, 1);
+    assert.equal(dshBump.touched[0].nextVersion, '0.5.0');
+    assert.match(
+      readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
+      /deepseek-harness-sdk = \{ version = "0\.5\.0"/,
+    );
+
+    // Out-of-range x.y.z major bump updates both manifests to plain caret without `=`.
+    const acpBump = applySdkUpdate({ root: dir, crate: 'agent-client-protocol', version: '4.0.0' });
+    assert.equal(acpBump.touched.length, 2);
+    assert.match(
+      readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
+      /agent-client-protocol = \{ version = "4\.0\.0"/,
     );
     assert.match(
       readFileSync(join(dir, 'crates/agents-hub-fixtures/Cargo.toml'), 'utf8'),
-      /agent-client-protocol = \{ version = "=3\.5\.0"/,
+      /agent-client-protocol = \{ version = "4\.0\.0"/,
     );
 
+    // Drift across manifests is rejected.
     writeFileSync(
       join(dir, 'crates/agents-hub-fixtures/Cargo.toml'),
-      '[dependencies]\nagent-client-protocol = { version = "=3.4.5" }\n',
+      '[dependencies]\nagent-client-protocol = { version = "3.4.5" }\n',
     );
     await assert.rejects(
       () => checkSdkUpdates({ root: dir, crate: 'agent-client-protocol', fetchImpl: mockFetch }),
       /Inconsistent versions/,
+    );
+
+    // Legacy `=` pin is rejected by checkSdkUpdates and migrated to plain caret by applySdkUpdate.
+    writeFileSync(
+      join(dir, 'crates/agents-hub/Cargo.toml'),
+      '[dependencies]\nclaude-codes = { version = "=1.2.3", default-features = false }\n',
+    );
+    await assert.rejects(
+      () => checkSdkUpdates({ root: dir, crate: 'claude-codes', fetchImpl: mockFetch }),
+      /not a caret X\.Y\.Z requirement/,
+    );
+    const migrated = applySdkUpdate({ root: dir, crate: 'claude-codes', version: '1.2.3' });
+    assert.equal(migrated.touched.length, 1);
+    assert.equal(migrated.touched[0].nextVersion, '1.2.3');
+    assert.match(
+      readFileSync(join(dir, 'crates/agents-hub/Cargo.toml'), 'utf8'),
+      /claude-codes = \{ version = "1\.2\.3"/,
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('TARGET_SDKS match current repository manifests consistently', () => {
+test('TARGET_SDKS match current repository manifests and Cargo.lock consistently', () => {
   const lockText = readFileSync(join(ROOT, 'Cargo.lock'), 'utf8');
   for (const target of TARGET_SDKS) {
     const versions = [];
+    const raws = [];
     for (const relPath of target.manifests) {
       const content = readFileSync(join(ROOT, relPath), 'utf8');
       const found = readManifestVersions(content, target.crate);
       assert.ok(found.length > 0, `${target.crate} missing in ${relPath}`);
       versions.push(...found.map((f) => f.version));
+      raws.push(...found.map((f) => f.raw));
     }
     assert.equal(
       new Set(versions).size,
       1,
       `${target.crate} versions differ across manifests: ${versions.join(', ')}`,
     );
+    const lockVersions = [...new Set(readLockfileVersions(lockText, target.crate))];
+    assert.equal(lockVersions.length, 1, `${target.crate} lock count unexpected: ${lockVersions.join(', ')}`);
     if (target.pinStyle === 'caret-minor') {
-      assert.ok(isMinorSemver(versions[0]), `${target.crate} pin is not X.Y: ${versions[0]}`);
-      const lockVersions = [...new Set(readLockfileVersions(lockText, target.crate))];
-      assert.equal(lockVersions.length, 1, `${target.crate} lock count unexpected: ${lockVersions.join(', ')}`);
+      assert.ok(isMinorSemver(raws[0]), `${target.crate} pin is not X.Y: ${raws[0]}`);
       assert.ok(matchesCaretMinor(versions[0], lockVersions[0]), `${target.crate} lock mismatch`);
     } else {
-      assert.ok(isStableSemver(versions[0]), `${target.crate} pin is not stable X.Y.Z: ${versions[0]}`);
+      assert.ok(raws.every((r) => isCaretSemver(r)), `${target.crate} pin is not caret X.Y.Z: ${raws.join(', ')}`);
+      assert.ok(matchesCaret(versions[0], lockVersions[0]), `${target.crate} lock mismatch`);
     }
   }
 });
