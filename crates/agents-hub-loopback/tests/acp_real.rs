@@ -555,8 +555,8 @@ async fn run_peer_child(peer: &str) {
             panic!("ACP reopen for cancel failed: {}", error.describe());
         }
     };
-    let mut recorder = Arc::new(Recorder::default());
-    let sink: Arc<dyn FrameSink> = recorder.clone();
+    let recorder = Recorder::default();
+    let mut sink = recorder.clone();
     let turn = {
         let session = session.clone();
         tokio::spawn(async move {

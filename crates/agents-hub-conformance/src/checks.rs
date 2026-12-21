@@ -501,20 +501,20 @@ struct RecordingSink {
 }
 
 impl RecordingSink {
-    fn collector() -> Arc<Self> {
-        Arc::new(Self {
+    fn collector() -> Self {
+        Self {
             frames: Arc::new(Mutex::new(Vec::new())),
             first_tx: None,
-        })
+        }
     }
 
-    fn with_signal() -> (Arc<Self>, mpsc::UnboundedReceiver<()>) {
+    fn with_signal() -> (Self, mpsc::UnboundedReceiver<()>) {
         let (first_tx, first_rx) = mpsc::unbounded_channel();
         (
-            Arc::new(Self {
+            Self {
                 frames: Arc::new(Mutex::new(Vec::new())),
                 first_tx: Some(first_tx),
-            }),
+            },
             first_rx,
         )
     }
@@ -547,7 +547,7 @@ impl FrameSink for RecordingSink {
 fn spawn_turn(
     session: Arc<dyn Session>,
     request: TurnRequest,
-    mut sink: Arc<RecordingSink>,
+    mut sink: RecordingSink,
 ) -> JoinHandle<Result<TurnOutcome, Refused>> {
     tokio::spawn(async move {
         let sink_ref: &mut dyn FrameSink = &mut sink;

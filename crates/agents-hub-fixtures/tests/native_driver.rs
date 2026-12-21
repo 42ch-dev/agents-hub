@@ -1901,8 +1901,8 @@ async fn queued_second_turn_waits_for_active_codex_turn_without_interrupting_it(
         )
         .await,
     );
-    let first_recorder = Arc::new(Recorder::default());
-    let mut first_sink = Arc::clone(&first_recorder);
+    let first_recorder = Recorder::default();
+    let mut first_sink = first_recorder.clone();
     let first_session = Arc::clone(&session);
     let first = tokio::spawn(async move {
         first_session
@@ -1915,8 +1915,8 @@ async fn queued_second_turn_waits_for_active_codex_turn_without_interrupting_it(
             .await
     });
     wait_turn_started(&fixture).await;
-    let second_recorder = Arc::new(Recorder::default());
-    let mut second_sink = Arc::clone(&second_recorder);
+    let second_recorder = Recorder::default();
+    let mut second_sink = second_recorder.clone();
     let second_session = Arc::clone(&session);
     let second = tokio::spawn(async move {
         second_session
@@ -1970,8 +1970,8 @@ async fn invalid_session_timeouts_refuse_in_hub_and_direct_codex_session() {
             )
             .await,
         );
-        let first_recorder = Arc::new(Recorder::default());
-        let mut first_sink = Arc::clone(&first_recorder);
+        let first_recorder = Recorder::default();
+        let mut first_sink = first_recorder.clone();
         let first_session = Arc::clone(&session);
         let first = tokio::spawn(async move {
             first_session

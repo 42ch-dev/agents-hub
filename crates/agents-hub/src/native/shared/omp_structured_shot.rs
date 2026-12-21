@@ -1523,9 +1523,9 @@ exec sleep 60
             Box::new(test_session(root.path(), Some(Arc::clone(&barrier)))),
             timeout,
         ));
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
-        let mut turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = recorder.clone();
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(
@@ -1581,9 +1581,9 @@ exec sleep 60
         let barrier = Arc::new(SpawnBarrier::default());
         barrier.release.notify_one();
         let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
-        let mut turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = recorder.clone();
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(request(None), &mut turn_recorder)
@@ -1629,9 +1629,9 @@ exec sleep 60
         let barrier = Arc::new(SpawnBarrier::default());
         barrier.release.notify_one();
         let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
-        let mut turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = recorder.clone();
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(request(deadline), &mut turn_recorder)
@@ -1730,9 +1730,9 @@ exec sleep 60
         let mut session = test_session(root.path(), None);
         session.execute_barrier = Some(Arc::clone(&barrier));
         let session = Arc::new(session);
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
-        let mut turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = recorder.clone();
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(request(None), &mut turn_recorder)
@@ -1826,11 +1826,11 @@ exec sleep 60
             .as_any()
             .downcast_ref::<OmpStructuredShotSession>()
             .expect("bounded omp session inner");
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
 
         let process = raw.process.lock().await;
         let turn_session = Arc::clone(&session);
-        let mut turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = recorder.clone();
         let cancelled_turn = tokio::spawn(async move {
             turn_session
                 .turn(request(None), &mut turn_recorder)
@@ -1857,7 +1857,7 @@ exec sleep 60
             .expect("cancel session");
 
         let turn_session = Arc::clone(&session);
-        let mut turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = recorder.clone();
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(
@@ -2299,9 +2299,9 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         write_executable(root.path(), HANG_SCRIPT);
         let barrier = Arc::new(SpawnBarrier::default());
         let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
-        let recorder = Arc::new(Recorder::default());
+        let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
-        let mut turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = recorder.clone();
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(request(None), &mut turn_recorder)

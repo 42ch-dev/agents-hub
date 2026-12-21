@@ -2005,7 +2005,7 @@ async fn run_cancel_phase(
     let mut recorder = Tier2Recorder::default();
     let turn_session = Arc::clone(&session);
     let mut turn_sink = recorder.clone();
-    let mut turn_task = tokio::spawn(async move { turn_session.turn(request, &turn_sink).await });
+    let mut turn_task = tokio::spawn(async move { turn_session.turn(request, &mut turn_sink).await });
     let wait_request =
         tokio::time::timeout(Duration::from_secs(15), server.wait_for_requests(1)).await;
     let mut cancel_us = 0u128;

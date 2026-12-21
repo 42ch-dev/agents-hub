@@ -3529,8 +3529,8 @@ done
         )
         .await
         .expect("prepare consented first turn");
-        let sink = RecordingSink::default();
-        let outcome = driver_session.turn(request, &sink).await.expect("turn");
+        let mut sink = RecordingSink::default();
+        let outcome = driver_session.turn(request, &mut sink).await.expect("turn");
         assert_eq!(outcome.stop, StopReason::EndTurn);
         assert_eq!(
             sink.0.lock().expect("sink").as_slice(),
@@ -3579,9 +3579,9 @@ done
             )
             .await
             .unwrap_or_else(|error| panic!("{name}: prepare failed: {error:?}"));
-            let sink = RecordingSink::default();
+            let mut sink = RecordingSink::default();
             let error = driver_session
-                .turn(request, &sink)
+                .turn(request, &mut sink)
                 .await
                 .expect_err("refused prelude");
             assert_eq!(error.code.as_str(), expected, "case {name}");

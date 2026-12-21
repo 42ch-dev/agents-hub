@@ -434,7 +434,7 @@ async fn cancel_returns_timeout_when_turn_ignores_cancel() {
             .await
             .expect("open ignore-cancel session"),
     );
-    let mut sink = Arc::new(Collector::default());
+    let mut sink = Collector::default();
     let turn_task = tokio::spawn({
         let session = session.clone();
         let mut sink = sink.clone();
@@ -641,7 +641,7 @@ async fn deadline_then_cancel_settles_cancelled() {
             .await
             .expect("open hanging session"),
     );
-    let mut sink = Arc::new(Collector::default());
+    let mut sink = Collector::default();
     let mut turn_task = tokio::spawn({
         let session = session.clone();
         let mut sink = sink.clone();
@@ -688,7 +688,7 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
             .await
             .expect("open ignore-cancel session"),
     );
-    let mut sink = Arc::new(Collector::default());
+    let mut sink = Collector::default();
     let turn_task = tokio::spawn({
         let session = session.clone();
         let mut sink = sink.clone();
@@ -917,7 +917,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         .await
                         .expect("open cancel cycle"),
                 );
-                let mut sink = Arc::new(Collector::default());
+                let mut sink = Collector::default();
                 let task = tokio::spawn({
                     let session = session.clone();
                     let mut sink = sink.clone();
@@ -963,7 +963,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         .await
                         .expect("open kill cycle"),
                 );
-                let mut sink = Arc::new(Collector::default());
+                let mut sink = Collector::default();
                 let task = tokio::spawn({
                     let session = session.clone();
                     let mut sink = sink.clone();
@@ -1044,9 +1044,9 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
             .await
             .expect("open short ACP session"),
     );
-    let mut sink = Arc::new(Collector::default());
+    let mut sink = Collector::default();
     let turn_session = Arc::clone(&session);
-    let mut turn_sink = Arc::clone(&sink);
+    let mut turn_sink = sink.clone();
     let turn = tokio::spawn(async move {
         turn_session
             .turn(

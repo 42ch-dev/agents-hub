@@ -345,7 +345,7 @@ fn assert_clean_proof(proof: &agents_hub::supervise::ReclaimProof) {
     }
 }
 
-async fn wait_for_frames(recorder: &Arc<Recorder>, count: usize) {
+async fn wait_for_frames(recorder: &Recorder, count: usize) {
     for _ in 0..1000 {
         if recorder.frames().len() >= count {
             return;
@@ -543,7 +543,7 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let mut recorder = Arc::new(Recorder::default());
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
@@ -646,7 +646,7 @@ async fn authenticated_proxy_values_are_inherited_for_pi_spawn() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let mut recorder = Arc::new(Recorder::default());
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::Agentic {
@@ -674,7 +674,7 @@ async fn abort_cancels_active_turn_and_close_reclaims_child_group() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let mut recorder = Arc::new(Recorder::default());
+    let mut recorder = Recorder::default();
     let turn = {
         let session = session_arc.clone();
         let mut recorder = recorder.clone();
@@ -1004,7 +1004,7 @@ async fn wrong_id_abort_response_is_rejected_and_reclaimed() {
         .open(&registry, &runtime, "cancel-wrong-abort-id")
         .await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let mut recorder = Arc::new(Recorder::default());
+    let mut recorder = Recorder::default();
     let turn = {
         let session = session_arc.clone();
         let mut recorder = recorder.clone();
@@ -1048,7 +1048,7 @@ async fn late_abort_reply_survives_consecutive_cancel_turns() {
     let (session, dir) = fixture.open(&registry, &runtime, "cancel-late-reply").await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
     for (prompt, expected_delta) in [("turn-a", "cancel-ready-a"), ("turn-b", "cancel-ready-b")] {
-        let mut recorder = Arc::new(Recorder::default());
+        let mut recorder = Recorder::default();
         let turn = {
             let session = session_arc.clone();
             let mut recorder = recorder.clone();
@@ -1096,7 +1096,7 @@ async fn duplicate_abort_reply_is_rejected_and_reclaimed() {
         .open(&registry, &runtime, "cancel-duplicate-abort-reply")
         .await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let mut recorder = Arc::new(Recorder::default());
+    let mut recorder = Recorder::default();
     let turn = {
         let session = session_arc.clone();
         let mut recorder = recorder.clone();

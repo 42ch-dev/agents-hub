@@ -520,12 +520,12 @@ impl FrameSink for std::sync::Mutex<Vec<TurnFrame>> {
     }
 }
 
-impl<T> FrameSink for std::sync::Arc<T>
-where
-    T: FrameSink + Clone + Sync,
-{
+impl FrameSink for std::sync::Arc<std::sync::Mutex<Vec<TurnFrame>>> {
     fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
-        std::sync::Arc::make_mut(self).push(frame)
+        self.lock()
+            .map_err(|_| Refused::from(Refusal::Internal))?
+            .push(frame);
+        Ok(())
     }
 }
 

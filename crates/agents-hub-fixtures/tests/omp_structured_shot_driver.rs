@@ -1042,9 +1042,9 @@ async fn cancel_reclaims_the_hung_fixture_process_tree() {
     let caller = fixture.caller("hang");
     let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, None).await);
     let mut teardown = HangTeardown::new(Arc::clone(&session), caller.clone());
-    let mut recorder = Arc::new(Recorder::default());
+    let mut recorder = Recorder::default();
     let turn_session = Arc::clone(&session);
-    let mut turn_recorder = Arc::clone(&recorder);
+    let mut turn_recorder = recorder.clone();
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
@@ -1090,9 +1090,9 @@ async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
     let caller = fixture.caller("hang");
     let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, Some(TURN_DEADLINE)).await);
     let mut teardown = HangTeardown::new(Arc::clone(&session), caller.clone());
-    let mut recorder = Arc::new(Recorder::default());
+    let mut recorder = Recorder::default();
     let turn_session = Arc::clone(&session);
-    let mut turn_recorder = Arc::clone(&recorder);
+    let mut turn_recorder = recorder.clone();
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
