@@ -39,10 +39,13 @@ Opening a session for a runtime whose driver feature is not enabled returns
 
 ## Minimal flow
 
-This matches `crates/agents-hub/examples/discover_and_run.rs`: build a hub and
-`ProbeEnv`, discover runtimes, inspect capabilities, probe, open a session, and close
-with a reclaim proof. The repository example sends no prompt or credentials; the
-inline snippet below adds one streamed turn before closing.
+This matches the flow in `crates/agents-hub/examples/discover_and_run.rs`: build a
+hub and `ProbeEnv`, discover runtimes, pick a profile from `supported_profiles`,
+inspect capabilities, probe, open a session, and close with a reclaim proof. The
+repository example selects the first available profile in `Agentic`,
+`StructuredShot`, `PureReasoning` order, prints both `pure_reasoning_support_for`
+and `structured_shot_support_for`, and sends no prompt or credentials; the inline
+snippet below narrows to `Agentic` and adds one streamed turn before closing.
 
 ```rust
 use std::collections::HashMap;
@@ -221,8 +224,12 @@ Notes:
   `PermissionMode::DenyAll`, no timeout, model, resume token or MCP servers. Builder
   methods are `with_profile`, `with_resume` and `with_mcp_servers`, and the public
   struct fields are `permission_mode`, `cwd`, `timeout`, `model`, `resume` and
-  `mcp_servers`. Non-agentic profiles reject a non-default permission mode or model,
-  and reject a resume token or MCP servers, with `INVALID_INPUT`.
+  `mcp_servers`. `model` is admitted on both `Agentic` and `StructuredShot`
+  sessions (rejected with `INVALID_INPUT` on `PureReasoning`) and requires a driver
+  with `supports_model_selection()` (`codex`, `omp-structured-shot`, `dsh`, and
+  `claude`; `acp`, `omp-rpc`, and `pi-rpc` report `false` for `0.1.0`). Non-agentic
+  profiles reject a non-default permission mode, a resume token, or MCP servers
+  with `INVALID_INPUT`.
 - `session.cancel().await` requests cooperative cancellation while a turn is active.
   `session.close().await` returns a `ReclaimProof` for the supervised process tree;
   inspect it instead of assuming cleanup succeeded.
@@ -247,10 +254,14 @@ and whose StructuredShot derivation requires
 resolves only the verified host catalog binding, independently of the active
 profile. The seal steps and refusal semantics of `Attestation::check_prelude` stay
 intact. `omp-structured-shot` is `Supported` for schema-constrained output from
-deterministic fixture evidence; live authenticated `omp` yield and
-authentication-environment behavior remain unverified. See
-[concepts and security](concepts-and-security.md) for the admission rules and seal
-checks.
+deterministic fixture evidence (with `--model` selection, a no-fallback overlay,
+multi-`agent_end` retry recovery, `result.details` envelope unwrapping, and
+sanitized stderr); real-machine live verification of authenticated `omp` yield,
+model selection, and provider-scoped auth-environment behavior is pending and
+will be recorded at release verification. SDK dependencies in
+`crates/agents-hub/Cargo.toml` use SemVer caret ranges rather than exact `=` pins.
+See [concepts and security](concepts-and-security.md) for the admission rules,
+provider-scoped environment forwarding, and seal checks.
 
 ## Resume and MCP servers
 

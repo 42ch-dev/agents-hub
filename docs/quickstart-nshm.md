@@ -110,7 +110,7 @@ try {
       permissionMode: "allowAll", // requires capabilities.permissionPolicy; default is "denyAll"
       cwd: "/path/to/working-dir",
       timeoutMs: 30_000,
-      // model: { provider: "openai", modelId: "..." }, // agentic + model-selection drivers only
+      // model: { provider: "openai", modelId: "..." }, // agentic or structured_shot + model-selection drivers only
       // resume: "runtime-session-or-thread-id", // agentic + resume-supported drivers only
       // mcpServers: [
       //   {
@@ -185,8 +185,9 @@ Call shapes:
   `omp-rpc`, and `[structured_shot]` for `omp-structured-shot`. `omp-rpc` reports
   both PureReasoning levels `"supported"`; `codex` and `omp-structured-shot` report
   StructuredShot `outputSchema` `"supported"`. The `omp` StructuredShot binding uses
-  `Transport::Headless`; live authenticated yield and auth-environment behavior
-  remain unverified.
+  `Transport::Headless`; real-machine live verification of authenticated yield,
+  model selection, and provider-scoped auth-environment behavior is pending and
+  will be recorded at release verification.
 - `hub.probeFor(runtime, profile)` runs a handshake for that profile without a
   model prompt and may reject with a structured refusal. Its `ProbeView` returns
   `runtime`, `driver`, `profile`, `negotiated`, `support` after probe narrowing,
@@ -219,12 +220,15 @@ Call shapes:
   the profile, otherwise `UNSUPPORTED` is thrown before any spawn;
   `PureReasoning::required_capabilities()` returns only the core requirement and
   profile admission never compares that literal alone. On `agentic`, `allowAll`
-  requires the driver's `permissionPolicy` bool to be `true` (`acp`, `codex`) and
-  `model` requires `supports_model_selection()` (`codex` only), otherwise
-  `UNSUPPORTED` is thrown before spawn. `permissionMode` (`"denyAll"` or
-  `"allowAll"`), `model` (`{ provider?, modelId }`), `resume` and `mcpServers` are
+  requires the driver's `permissionPolicy` bool to be `true` (`acp`, `codex`).
+  `model` (`{ provider?, modelId }`) is admitted on both `agentic` and
+  `structured_shot` (rejected with `INVALID_INPUT` on `pure_reasoning` and on
+  fixture `latency` sessions) and requires `supports_model_selection()` (`codex`,
+  `omp-structured-shot`, `dsh`, and `claude`; `acp`, `omp-rpc`, and `pi-rpc` report
+  `false` for `0.1.0`), otherwise `UNSUPPORTED` is thrown before spawn.
+  `permissionMode` (`"denyAll"` or `"allowAll"`), `resume` and `mcpServers` are
   agentic-only overrides: on non-agentic profiles (`pure_reasoning`,
-  `structured_shot`) an omitted or explicit `denyAll` is accepted, while `allowAll`, `model`,
+  `structured_shot`) an omitted or explicit `denyAll` is accepted, while `allowAll`,
   `resume` and `mcpServers` return `INVALID_INPUT`. `timeoutMs` is `1` to
   `3_600_000` milliseconds.
 - `session.turn(request, onFrame)` streams sanitized `FrameView` events
