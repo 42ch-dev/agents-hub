@@ -99,7 +99,7 @@ impl Supervisor {
     async fn spawn_inner(spec: SpawnSpec<'_>, isolated: bool) -> Result<SpawnedTree, Refused> {
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = spec;
+            let _ = (spec, isolated);
             return Err(Refusal::Unsupported.into());
         }
         #[cfg(any(unix, windows))]
@@ -146,7 +146,7 @@ impl Supervisor {
     ) -> Result<(SpawnedTree, tokio::process::ChildStderr), Refused> {
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = spec;
+            let _ = (spec, isolated);
             return Err(Refusal::Unsupported.into());
         }
         #[cfg(any(unix, windows))]
@@ -428,7 +428,7 @@ mod tests {
     ) -> ReclaimProof {
         let dir = tempfile::tempdir().unwrap();
         let spawned = Supervisor::new()
-            .spawn(SpawnSpec {
+            .spawn_isolated(SpawnSpec {
                 program: Path::new("/bin/sh"),
                 args: &["-c".into(), script.into()],
                 cwd: dir.path(),
@@ -609,7 +609,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = "i=0; while [ $i -lt 8192 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' >&2; i=$((i+1)); done; read line; exit 0";
         let spawned = Supervisor::new()
-            .spawn(SpawnSpec {
+            .spawn_isolated(SpawnSpec {
                 program: Path::new("/bin/sh"),
                 args: &["-c".into(), script.into()],
                 cwd: dir.path(),
@@ -689,7 +689,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let spawned = Supervisor::new()
-            .spawn(SpawnSpec {
+            .spawn_isolated(SpawnSpec {
                 program: Path::new("/bin/sh"),
                 args: &[
                     "-c".into(),

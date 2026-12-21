@@ -614,7 +614,7 @@ async fn version_probe_in(program: &Path, home: &Path) -> VersionProbe {
         stdout: agents_hub::supervise::StdioMode::Piped,
         stderr: agents_hub::supervise::StdioMode::Null,
     };
-    let spawned = Supervisor::new().spawn(spec).await;
+    let spawned = Supervisor::new().spawn_isolated(spec).await;
     let (text, status, proof) = match spawned {
         Ok(spawned) => {
             let (mut tree, mut stdio) = spawned.into_parts();
@@ -788,7 +788,7 @@ async fn direct_probe_observed_in(
         stdout: agents_hub::supervise::StdioMode::Piped,
         stderr: agents_hub::supervise::StdioMode::Null,
     };
-    let spawned = Supervisor::new().spawn(spec).await;
+    let spawned = Supervisor::new().spawn_isolated(spec).await;
 
     let (mut tree, stdio, spawn_ms) = match spawned {
         Ok(spawned) => {

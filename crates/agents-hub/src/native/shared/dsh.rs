@@ -1175,7 +1175,11 @@ fn build_spawn_env(
     ));
     env.push(("DSH_ATTEMPT_ID".to_owned(), OsString::from(attempt_id)));
     if matches!(model_config, ModelConfig::Loopback(_)) {
-        env.retain(|(key, _)| key != "DSH_HOME" && key != "HOME");
+        env.push((
+            "PATH".to_owned(),
+            std::env::var_os("PATH")
+                .unwrap_or_else(|| OsString::from("/usr/local/bin:/usr/bin:/bin")),
+        ));
         env.push(("DSH_HOME".to_owned(), attempt_dir.as_os_str().to_owned()));
         env.push(("HOME".to_owned(), attempt_dir.as_os_str().to_owned()));
     }
@@ -1200,22 +1204,26 @@ async fn spawn_connected(
     }
     let args = [OsString::from("--profile"), OsString::from("sdk")];
     let env = build_spawn_env(model_config, attempt_dir.path(), attempt_id);
-    let (spawned, stderr) = Supervisor::new()
-        .spawn_with_stderr(SpawnSpec {
-            program: verified.canonical.as_path(),
-            args: &args,
-            cwd,
-            env: &env,
-            stdin: StdioMode::Piped,
-            stdout: StdioMode::Piped,
-            stderr: StdioMode::Piped,
-        })
-        .await
-        .map_err(|error| Refused {
-            code: error.code,
-            message: "DSH runtime failed to start".to_owned(),
-            source: Some(Box::new(error)),
-        })?;
+    let spec = SpawnSpec {
+        program: verified.canonical.as_path(),
+        args: &args,
+        cwd,
+        env: &env,
+        stdin: StdioMode::Piped,
+        stdout: StdioMode::Piped,
+        stderr: StdioMode::Piped,
+    };
+    let supervisor = Supervisor::new();
+    let (spawned, stderr) = if matches!(model_config, ModelConfig::Loopback(_)) {
+        supervisor.spawn_isolated_with_stderr(spec).await
+    } else {
+        supervisor.spawn_with_stderr(spec).await
+    }
+    .map_err(|error| Refused {
+        code: error.code,
+        message: "DSH runtime failed to start".to_owned(),
+        source: Some(Box::new(error)),
+    })?;
     let (tree, pipes) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
     let stderr_task = tokio::spawn(drain_stderr(stderr, stderr_tail));
@@ -2090,36 +2098,75 @@ EOF
         assert!(error.message.contains("timed out"));
     }
 
-    #[test]
-    fn build_spawn_env_forwards_zero_credentials_in_official_and_loopback_modes() {
+    #[tokio::test]
+    async fn loopback_spawn_env_is_minimal_and_isolates_caller_environment() {
+        const CANARY: &str = "DSH_LOOPBACK_HOST_CANARY";
+        let saved = std::env::var_os(CANARY);
+        // SAFETY: only this test mutates this process-local canary.
+        unsafe {
+            std::env::set_var(CANARY, "host-secret-canary");
+        }
         let dir = tempfile::tempdir().expect("temp dir");
         let official_env = build_spawn_env(&ModelConfig::Official, dir.path(), "attempt-1");
+        let mut official_keys: Vec<&str> = official_env.iter().map(|(key, _)| key.as_str()).collect();
+        official_keys.sort_unstable();
+        assert_eq!(official_keys, ["DSH_ATTEMPT_DIR", "DSH_ATTEMPT_ID"]);
+
         let loopback = ModelConfig::Loopback(Arc::new(loopback_config("http://127.0.0.1:8080/v1")));
         let loopback_env = build_spawn_env(&loopback, dir.path(), "attempt-2");
-        for env in [&official_env, &loopback_env] {
-            for (key, _) in env {
-                assert!(
-                    !crate::supervise::env::credential_shaped_env_key(key),
-                    "credential-shaped env key must never be forwarded: {key}"
-                );
-            }
-            for forbidden in ["DEEPSEEK_API_KEY", "OPENAI_API_KEY"] {
-                assert!(
-                    !env.iter().any(|(key, _)| key == forbidden),
-                    "provider key must not be forwarded: {forbidden}"
-                );
+        let mut loopback_keys: Vec<&str> = loopback_env.iter().map(|(key, _)| key.as_str()).collect();
+        loopback_keys.sort_unstable();
+        assert_eq!(
+            loopback_keys,
+            ["DSH_ATTEMPT_DIR", "DSH_ATTEMPT_ID", "DSH_HOME", "HOME", "PATH"]
+        );
+
+        let output = dir.path().join("child-env.txt");
+        let args = [
+            OsString::from("-c"),
+            OsString::from("/usr/bin/env > \"$1\""),
+            OsString::from("sh"),
+            OsString::from(&output),
+        ];
+        let (spawned, stderr) = Supervisor::new()
+            .spawn_isolated_with_stderr(SpawnSpec {
+                program: Path::new("/bin/sh"),
+                args: &args,
+                cwd: dir.path(),
+                env: &loopback_env,
+                stdin: StdioMode::Null,
+                stdout: StdioMode::Null,
+                stderr: StdioMode::Piped,
+            })
+            .await
+            .expect("spawn isolated loopback fixture");
+        drop(stderr);
+        let (mut child, guard) = spawned.hand_over();
+        let status = child.wait().await.expect("wait for loopback fixture");
+        let proof = guard
+            .reclaim(ReclaimRequest {
+                reason: ReclaimReason::Shutdown,
+                abort: AbortObservation::NotRequested,
+                budget: ReclaimBudget::default(),
+            })
+            .await;
+        // SAFETY: only this test mutates this process-local canary.
+        unsafe {
+            match saved {
+                Some(value) => std::env::set_var(CANARY, value),
+                None => std::env::remove_var(CANARY),
             }
         }
-        assert!(
-            loopback_env
-                .iter()
-                .any(|(k, v)| k == "HOME" && v == dir.path().as_os_str())
-        );
-        assert!(
-            loopback_env
-                .iter()
-                .any(|(k, v)| k == "DSH_HOME" && v == dir.path().as_os_str())
-        );
+        assert!(status.success(), "loopback fixture failed: {status}");
+        assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
+        let child_env = std::fs::read_to_string(output).expect("read loopback child env");
+        assert!(child_env.contains("PATH="));
+        assert!(child_env.contains(&format!("HOME={}", dir.path().display())));
+        assert!(child_env.contains(&format!("DSH_HOME={}", dir.path().display())));
+        assert!(child_env.contains("DSH_ATTEMPT_DIR="));
+        assert!(child_env.contains("DSH_ATTEMPT_ID=attempt-2"));
+        assert!(!child_env.contains(CANARY));
+        assert!(!child_env.contains("host-secret-canary"));
     }
 
     #[test]

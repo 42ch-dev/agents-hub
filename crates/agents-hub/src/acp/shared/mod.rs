@@ -1446,7 +1446,7 @@ mod tests {
             .expect("past instant");
         let args = [OsString::from("30")];
         let spawned = Supervisor::new()
-            .spawn(SpawnSpec {
+            .spawn_isolated(SpawnSpec {
                 program: Path::new("/bin/sleep"),
                 args: &args,
                 cwd: Path::new("/"),

@@ -798,7 +798,7 @@ pub(super) async fn run_tier2(request: RealConformanceRequest) -> RealConformanc
         stdout: StdioMode::Piped,
         stderr: StdioMode::Null,
     };
-    let spawned = match Supervisor::new().spawn(spec).await {
+    let spawned = match Supervisor::new().spawn_isolated(spec).await {
         Ok(spawned) => spawned,
         Err(_) => {
             push(
