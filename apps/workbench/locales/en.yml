@@ -238,4 +238,5 @@ refusal:
   RECLAIM_UNVERIFIED: "Session reclaim could not be proven."
   INVALID_INPUT: "The input is invalid."
   HANDLE_CLOSED: "The runtime handle is closed."
+  HOST_AUTH_UNAVAILABLE: "The host runtime authentication is unavailable; log in or configure credentials in the host's own configuration."
   INTERNAL: "An internal error occurred."

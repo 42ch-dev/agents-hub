@@ -266,6 +266,8 @@ export function refusalCopy(code: RefusalCode): string {
       return t("refusal.INVALID_INPUT");
     case "HANDLE_CLOSED":
       return t("refusal.HANDLE_CLOSED");
+    case "HOST_AUTH_UNAVAILABLE":
+      return t("refusal.HOST_AUTH_UNAVAILABLE");
     case "INTERNAL":
       return t("refusal.INTERNAL");
   }

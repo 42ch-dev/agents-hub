@@ -238,4 +238,5 @@ refusal:
   RECLAIM_UNVERIFIED: "无法证明会话回收完成。"
   INVALID_INPUT: "输入无效。"
   HANDLE_CLOSED: "运行时句柄已关闭。"
+  HOST_AUTH_UNAVAILABLE: "主机运行时认证不可用；请在主机自身配置中登录或配置凭据。"
   INTERNAL: "发生内部错误。"
