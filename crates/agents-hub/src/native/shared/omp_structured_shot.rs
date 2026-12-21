@@ -67,13 +67,12 @@ const STDERR_DIAGNOSTIC_CLASSES: &[(&str, &str)] = &[
     ("no models available", "no_models_available"),
     ("no api key", "auth_error"),
     ("invalid api key", "auth_error"),
+    ("missing api key", "auth_error"),
     ("not logged in", "auth_error"),
-    ("api_key", "auth_error"),
-    ("apikey", "auth_error"),
     ("login required", "auth_error"),
     ("unauthorized", "auth_error"),
-    ("authentication", "auth_error"),
-    ("401", "auth_error"),
+    ("authentication required", "auth_error"),
+    ("authentication failed", "auth_error"),
     ("forbidden", "forbidden"),
     ("403", "forbidden"),
     ("rate limit", "rate_limited"),
@@ -2200,6 +2199,21 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
 
     #[test]
     fn host_auth_failure_maps_to_stable_refusal_without_stderr_detail() {
+        for generic in [
+            "unknown field api_key",
+            "credential helper failed to start",
+            "request 401 not found",
+            "upstream error 1401",
+        ] {
+            assert_eq!(sanitize_stderr_summary(generic), None, "{generic}");
+            let mut tail = StderrTail::default();
+            tail.push(generic.as_bytes());
+            let error = append_stderr_diagnostic(
+                refused(Refusal::ProtocolError, "omp headless request failed (exit 1)"),
+                &tail,
+            );
+            assert_eq!(error.code, Refusal::ProtocolError, "{generic}");
+        }
         let mut auth = StderrTail::default();
         auth.push(b"401 Unauthorized: Bearer secret /private/path API_KEY=value\n");
         let error = append_stderr_diagnostic(

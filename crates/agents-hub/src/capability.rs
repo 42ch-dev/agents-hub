@@ -60,6 +60,8 @@ pub enum CapabilitySupport {
     /// The runtime protocol offers a surface this driver does not implement yet.
     NotImplemented,
     /// The runtime protocol cannot prove or carry the capability.
+    ///
+    /// For `host_auth`, this records an observed authentication-unavailable state.
     ProtocolUnsupported,
     /// Declared by the driver but not confirmed on this host.
     Unobserved,

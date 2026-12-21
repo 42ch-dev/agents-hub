@@ -579,6 +579,8 @@ pub struct ProbeReport {
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupport,
     /// Host authentication observed by the probe or handshake.
+    ///
+    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
     pub host_auth: CapabilitySupport,
     /// Time spent completing the handshake.
     pub handshake: Duration,

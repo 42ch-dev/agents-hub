@@ -98,6 +98,8 @@ pub struct ProfileBindingAdaptation {
     /// StructuredShot-scoped support, or all `Unobserved` when no driver is registered.
     pub structured_shot_support: StructuredShotSupport,
     /// Host authentication observed for this runtime binding.
+    ///
+    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
     pub host_auth: CapabilitySupport,
 }
 

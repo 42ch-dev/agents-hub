@@ -511,7 +511,6 @@ fn is_auth_failure_text(text: &str) -> bool {
         .map_or(text, |(index, _)| &text[..index]);
     let lower = bounded.to_ascii_lowercase();
     [
-        "authentication",
         "unauthorized",
         "not logged in",
         "login required",
@@ -519,22 +518,11 @@ fn is_auth_failure_text(text: &str) -> bool {
         "invalid api key",
         "no api key",
         "missing api key",
-        "api key",
-        "api_key",
-        "apikey",
-        "credential",
-        "401",
+        "authentication required",
+        "authentication failed",
     ]
     .iter()
-    .any(|marker| {
-        if marker.bytes().all(|byte| byte.is_ascii_digit()) {
-            lower
-                .split(|ch: char| !ch.is_ascii_alphanumeric())
-                .any(|token| token == *marker)
-        } else {
-            lower.contains(marker)
-        }
-    })
+    .any(|marker| lower.contains(marker))
 }
 
 const MISSING_DEFAULT_MODEL_MESSAGE: &str =
@@ -2691,8 +2679,24 @@ mod tests {
 
     #[test]
     fn host_auth_failure_maps_to_stable_refusal_without_stderr_detail() {
-        assert!(super::is_auth_failure_text("missing API_KEY"));
-        assert!(!super::is_auth_failure_text("upstream error 1401"));
+        assert!(super::is_auth_failure_text("missing API key"));
+        assert!(super::is_auth_failure_text("authentication required"));
+        for generic in [
+            "unknown field api_key",
+            "credential helper failed to start",
+            "request 401 not found",
+            "upstream error 1401",
+        ] {
+            assert!(!super::is_auth_failure_text(generic), "{generic}");
+            let mut tail = super::StderrTail::default();
+            tail.push(generic.as_bytes());
+            let error = super::map_catalog_error(
+                super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout"),
+                true,
+                &tail,
+            );
+            assert_eq!(error.code, Refusal::ProtocolError, "{generic}");
+        }
         let mut auth = super::StderrTail::default();
         auth.push(b"401 Unauthorized: API_KEY=secret /private/path\n");
         let error = super::map_catalog_error(

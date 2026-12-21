@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agents_hub::discovery::Discovery;
+use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::CatalogBinding;
 use agents_hub::supervise::{Cleanup, ReclaimProof, TreeExit};
 use agents_hub::{
@@ -16,7 +16,7 @@ use agents_hub::{
     FrameSink, ModelSelection, OmpStructuredShotDriver, PureReasoning, PureReasoningSupport,
     Refusal, Refused, RuntimeHandle, Session, SessionOptions, SessionProfile, StopReason,
     StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
-    same_transport,
+    classify, same_transport,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -777,6 +777,43 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
     assert_refused_redacted(&error, &caller, Some(&observation), &pids);
     assert_clean_proof(&proof);
     assert_private_cleanup(&observation);
+}
+
+#[tokio::test]
+async fn host_auth_cache_tracks_successful_turn() {
+    let fixture = Fixture::new();
+    let caller = fixture.caller("success");
+    let entry = Discovery::builtin_manifest()
+        .expect("builtin manifest")
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp entry");
+    let host_auth = || {
+        classify(
+            &entry,
+            &Discovered::Verified(fixture.runtime.clone()),
+            &fixture.hub,
+        )
+        .profile_bindings
+        .into_iter()
+        .find(|row| row.profile == SessionProfile::StructuredShot)
+        .expect("StructuredShot binding")
+        .host_auth
+    };
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let session = fixture.open(&caller, None).await;
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(request(PROMPT, output_schema(), None), &recorder)
+        .await
+        .expect("successful StructuredShot turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    assert_clean_proof(&session.close().await.expect("close StructuredShot session"));
 }
 
 #[tokio::test]

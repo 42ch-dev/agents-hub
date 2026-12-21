@@ -103,6 +103,8 @@ pub struct ProfileBindingView {
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupportView,
     /// Host authentication observed for this runtime binding.
+    ///
+    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
     pub host_auth: CapabilitySupport,
 }
 
@@ -271,6 +273,8 @@ pub struct ProbeView {
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupportView,
     /// Host authentication observed by the probe or handshake.
+    ///
+    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
     pub host_auth: CapabilitySupport,
     /// Handshake duration in milliseconds.
     pub handshake_ms: f64,

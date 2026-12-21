@@ -15,10 +15,10 @@ use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
+    AgentsHub, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
     DriverId, FrameSink, McpServer, McpTransport, ModelInfo, PermissionMode, ProviderInfo,
     PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, classify,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use serde_json::{Value, json};
@@ -1269,6 +1269,57 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
     assert_eq!(error.message, expected);
     assert!(recorder.frames().is_empty());
     assert_clean_proof(&session.close().await.expect("close refused session"));
+}
+
+#[tokio::test]
+async fn host_auth_cache_tracks_successful_turn() {
+    let fixture = Fixture::new();
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(OmpRpcDriver::new())],
+        fixture.home.clone(),
+    );
+    let runtime = fixture.discover(hub.registry()).await;
+    let entry = Discovery::builtin_manifest()
+        .expect("builtin manifest")
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp entry");
+    let host_auth = || {
+        classify(&entry, &Discovered::Verified(runtime.clone()), &hub)
+            .profile_bindings
+            .into_iter()
+            .find(|row| row.profile == SessionProfile::PureReasoning)
+            .expect("PureReasoning binding")
+            .host_auth
+    };
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let caller = fixture.run_dir("positive");
+    let session = hub
+        .open_session(
+            &runtime,
+            SessionOptions {
+                profile: SessionProfile::PureReasoning,
+                permission_mode: PermissionMode::DenyAll,
+                ..SessionOptions::new(caller)
+            },
+        )
+        .await
+        .expect("open RPC session");
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &recorder,
+        )
+        .await
+        .expect("successful RPC turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    assert_clean_proof(&session.close().await.expect("close RPC session"));
 }
 
 #[tokio::test]

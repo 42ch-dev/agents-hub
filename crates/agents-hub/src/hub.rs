@@ -12,9 +12,10 @@ use crate::manifest::{Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, FrameSink, ModelCatalog,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
+    ModelCatalog,
     PermissionMode, ProbeReport, PureReasoningSupport, Session, SessionHandle, SessionOptions,
-    SessionProfile, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
+    SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
 };
 
 pub(crate) const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);
@@ -388,6 +389,8 @@ impl AgentsHub {
 
     /// Returns the host authentication observed for the binding owning `profile`.
     ///
+    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
+    ///
     /// # Errors
     /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without
     /// a binding owning the profile or a driver admitting it.
@@ -503,6 +506,7 @@ impl AgentsHub {
         let mut options = options;
         options.cwd = cwd;
         let profile = options.profile;
+        let driver_id = driver.id();
         let session = driver.open(runtime, &self.registry, options).await.map_err(|error| {
             self.record_open_auth_failure(runtime, profile, &error);
             error
@@ -521,6 +525,7 @@ impl AgentsHub {
             host_auth: Arc::clone(&self.host_auth),
             runtime: runtime.clone(),
             binding,
+            driver: driver_id,
         }))
     }
 }
@@ -532,6 +537,7 @@ struct BoundedSession {
     host_auth: HostAuthStates,
     runtime: RuntimeHandle,
     binding: String,
+    driver: DriverId,
 }
 
 impl BoundedSession {
@@ -544,6 +550,28 @@ impl BoundedSession {
                     (self.runtime.clone(), self.binding.clone()),
                     CapabilitySupport::ProtocolUnsupported,
                 );
+        }
+    }
+
+    fn record_auth_success(&self) {
+        if matches!(self.driver, DriverId::OmpRpc | DriverId::OmpStructuredShot) {
+            self.host_auth
+                .lock()
+                .expect("host auth registry poisoned")
+                .insert(
+                    (self.runtime.clone(), self.binding.clone()),
+                    CapabilitySupport::Supported,
+                );
+        }
+    }
+
+    fn record_auth_outcome(&self, result: &Result<TurnOutcome, Refused>) {
+        match result {
+            Ok(outcome) if matches!(outcome.stop, StopReason::EndTurn) => {
+                self.record_auth_success();
+            }
+            Ok(_) => {}
+            Err(error) => self.record_auth_failure(error),
         }
     }
 }
@@ -568,8 +596,9 @@ impl Session for BoundedSession {
 
     async fn attest(&self) -> Result<Attestation, Refused> {
         let result = self.inner.attest().await;
-        if let Err(error) = &result {
-            self.record_auth_failure(error);
+        match &result {
+            Ok(_) => self.record_auth_success(),
+            Err(error) => self.record_auth_failure(error),
         }
         result
     }
@@ -610,9 +639,7 @@ impl Session for BoundedSession {
         };
         let Some(deadline) = deadline else {
             let result = self.inner.turn(request, sink).await;
-            if let Err(error) = &result {
-                self.record_auth_failure(error);
-            }
+            self.record_auth_outcome(&result);
             return result;
         };
         if tokio::time::Instant::now() >= deadline {
@@ -623,9 +650,7 @@ impl Session for BoundedSession {
         tokio::select! {
             biased;
             result = &mut turn => {
-                if let Err(error) = &result {
-                    self.record_auth_failure(error);
-                }
+                self.record_auth_outcome(&result);
                 result
             }
             () = tokio::time::sleep_until(deadline) => {

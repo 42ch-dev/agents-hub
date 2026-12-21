@@ -115,30 +115,18 @@ fn is_auth_failure(text: &str) -> bool {
         .map_or(text, |(index, _)| &text[..index]);
     let lower = bounded.to_ascii_lowercase();
     [
-        "authentication",
         "unauthorized",
         "not logged in",
         "login required",
         "invalid api key",
         "no api key",
         "missing api key",
-        "api_key",
-        "apikey",
-        "login required",
+        "authentication required",
+        "authentication failed",
         "/login",
-        "credential",
-        "401",
     ]
     .iter()
-    .any(|marker| {
-        if marker.bytes().all(|byte| byte.is_ascii_digit()) {
-            lower
-                .split(|ch: char| !ch.is_ascii_alphanumeric())
-                .any(|token| token == *marker)
-        } else {
-            lower.contains(marker)
-        }
-    })
+    .any(|marker| lower.contains(marker))
 }
 
 fn sdk_error(error: DshError) -> Refused {
@@ -1972,9 +1960,22 @@ mod tests {
     fn host_auth_failure_classification_is_explicit_and_sanitized() {
         assert!(is_auth_failure("401 Unauthorized: API_KEY=secret /private/path"));
         assert!(is_auth_failure("not logged in"));
-        assert!(is_auth_failure("missing API_KEY"));
-        assert!(!is_auth_failure("DSH protocol request failed"));
-        assert!(!is_auth_failure("upstream error 1401"));
+        assert!(is_auth_failure("missing API key"));
+        assert!(is_auth_failure("authentication required"));
+        for generic in [
+            "unknown field api_key",
+            "credential helper failed to start",
+            "request 401 not found",
+            "upstream error 1401",
+        ] {
+            assert!(!is_auth_failure(generic), "{generic}");
+            let error = sdk_error(DshError::JsonRpc {
+                code: None,
+                message: generic.to_owned(),
+                data: None,
+            });
+            assert_eq!(error.code, Refusal::ProtocolError, "{generic}");
+        }
         let error = host_auth_unavailable(DriverId::Dsh);
         assert_eq!(error.code, Refusal::HostAuthUnavailable);
         assert_eq!(
