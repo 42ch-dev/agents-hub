@@ -751,7 +751,7 @@ describe("bump-version", () => {
     assert.equal(readFileSync(badPath, "utf8"), "{ not json");
   });
 
-  it("syncs all versioned docs so docs-drift passes on 0.1.0, patch, and prerelease moves", () => {
+  it("syncs all versioned docs so docs-drift passes on stable, patch, and prerelease moves", () => {
     const sourceRoot = join(SCRIPT_DIR, "../..");
     const root = mkdtempSync(join(tmpdir(), "agents-hub-release-docs-"));
     tempDirs.push(root);
@@ -762,35 +762,21 @@ describe("bump-version", () => {
       mkdirSync(dirname(dest), { recursive: true });
       cpSync(join(sourceRoot, relPath), dest);
     }
-    // Pin the fixture to 0.1.0-alpha.0 so the test stays valid after live version bumps.
-    const fixtureStart = "0.1.0-alpha.0";
-    const seedPath = join(root, "Cargo.toml");
-    const liveVersion = readFileSync(seedPath, "utf8").match(
+    initRepo(root);
+
+    const liveVersion = readFileSync(join(root, "Cargo.toml"), "utf8").match(
       /\[workspace\.package\]\nversion = "([^"]+)"/,
     )?.[1];
     assert.ok(liveVersion, "fixture Cargo.toml must declare [workspace.package] version");
-    if (liveVersion !== fixtureStart) {
-      const escaped = liveVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const versionRe = new RegExp(escaped, "g");
-      for (const relPath of [
-        "Cargo.toml",
-        "Cargo.lock",
-        ...DOC_VERSION_FILES,
-        "apps/workbench/nsh.json",
-        "examples/mstar-factory-desktop/nsh.json",
-        "examples/mstar-factory-desktop/nsh.lock",
-        "examples/mind-viewer-pure-reasoning/nsh.json",
-        "examples/mind-viewer-pure-reasoning/nsh.lock",
-        "fixtures/agents-hub-consumer/nsh.json",
-        "fixtures/agents-hub-consumer/nsh.lock",
-      ]) {
-        const absPath = join(root, relPath);
-        if (existsSync(absPath)) {
-          writeFileSync(absPath, readFileSync(absPath, "utf8").replace(versionRe, fixtureStart));
-        }
-      }
-    }
-    initRepo(root);
+    const core = liveVersion.replace(/-.*$/, "");
+    const [major, minor, patchNum] = core.split(".").map(Number);
+    const nextPatch = (n) => `${major}.${minor}.${n}`;
+    // Works from both prerelease (e.g. 0.1.0-alpha.0 -> 0.1.0 -> 0.1.1 -> 0.1.1-alpha.1)
+    // and stable workspaces (e.g. 0.1.0 -> 0.1.1 -> 0.1.2 -> 0.1.2-alpha.1).
+    const firstStable = liveVersion.includes("-") ? core : nextPatch(patchNum + 1);
+    const secondStable = nextPatch(Number(firstStable.split(".")[2]) + 1);
+    const nextPre = `${secondStable}-alpha.1`;
+    const esc = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
     const docsDrift = (targetRoot) =>
       spawnSync(
@@ -799,66 +785,77 @@ describe("bump-version", () => {
         { encoding: "utf8" },
       );
 
-    // 0.1.0-alpha.0 -> 0.1.0 (prerelease to stable)
-    const promoted = bumpVersion(root, "0.1.0");
-    assert.equal(promoted.version, "0.1.0");
+    const assertDocMarkers = (version, prerelease) => {
+      const readmeKind = prerelease ? "pre-release" : "release";
+      const zhKind = prerelease ? "预发布" : "发布";
+      assert.match(
+        readFileSync(join(root, "README.md"), "utf8"),
+        new RegExp(`^Current version: \`${esc(version)}\` \\(GitHub ${readmeKind} / tag \`v${esc(version)}\`\\)\\.$`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "README.zh-CN.md"), "utf8"),
+        new RegExp(`^当前版本：\`${esc(version)}\`（GitHub ${zhKind} / 标签 \`v${esc(version)}\`）。`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "docs/hosts-and-platforms.md"), "utf8"),
+        new RegExp(`^\\| Workspace version \\| \`${esc(version)}\` \\|$`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "docs/quickstart-rust.md"), "utf8"),
+        new RegExp(`^agents-hub = \\{ version = "${esc(version)}", features = \\["all-drivers"\\] \\}$`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "docs/quickstart-rust.md"), "utf8"),
+        new RegExp(`tag = "v${esc(version)}"`),
+      );
+      assert.match(
+        readFileSync(join(root, "docs/quickstart-nshm.md"), "utf8"),
+        new RegExp(`"version": "${esc(version)}"`),
+      );
+      assert.match(
+        readFileSync(join(root, "crates/agents-hub/README.md"), "utf8"),
+        new RegExp(`^Version \`${esc(version)}\` · Rust edition`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "crates/agents-hub-nshm/README.md"), "utf8"),
+        new RegExp(`^Version \`${esc(version)}\` · Rust edition`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "crates/agents-hub-nshm/README.md"), "utf8"),
+        new RegExp(`"version": "${esc(version)}"`),
+      );
+    };
+
+    // Prerelease -> stable (or stable -> next patch when live workspace is already stable)
+    const promoted = bumpVersion(root, firstStable);
+    assert.equal(promoted.version, firstStable);
     const promotedDrift = docsDrift(root);
     assert.equal(promotedDrift.status, 0, promotedDrift.stdout + promotedDrift.stderr);
-    for (const relPath of DOC_VERSION_FILES) {
-      const content = readFileSync(join(root, relPath), "utf8");
-      assert.doesNotMatch(content, /0\.1\.0-alpha\.0/, `${relPath} still contains old version`);
-      assert.match(content, /0\.1\.0/, `${relPath} missing bumped version`);
+    assertDocMarkers(firstStable, false);
+    if (liveVersion.includes("-")) {
+      const oldRe = new RegExp(esc(liveVersion));
+      for (const relPath of DOC_VERSION_FILES) {
+        assert.doesNotMatch(
+          readFileSync(join(root, relPath), "utf8"),
+          oldRe,
+          `${relPath} still contains old version ${liveVersion}`,
+        );
+      }
     }
-    assert.match(readFileSync(join(root, "README.md"), "utf8"), /\(GitHub release \/ tag `v0\.1\.0`\)/);
-    assert.match(readFileSync(join(root, "README.zh-CN.md"), "utf8"), /（GitHub 发布 \/ 标签 `v0\.1\.0`）/);
 
-    // 0.1.0 -> 0.1.1 (stable to patch)
-    const patched = bumpVersion(root, "0.1.1");
-    assert.equal(patched.version, "0.1.1");
+    // Stable -> patch
+    const patched = bumpVersion(root, secondStable);
+    assert.equal(patched.version, secondStable);
     const patchedDrift = docsDrift(root);
     assert.equal(patchedDrift.status, 0, patchedDrift.stdout + patchedDrift.stderr);
-    assert.match(
-      readFileSync(join(root, "docs/hosts-and-platforms.md"), "utf8"),
-      /^\| Workspace version \| `0\.1\.1` \|$/m,
-    );
-    assert.match(
-      readFileSync(join(root, "docs/quickstart-rust.md"), "utf8"),
-      /^agents-hub = \{ version = "0\.1\.1", features = \["all-drivers"\] \}$/m,
-    );
-    assert.match(
-      readFileSync(join(root, "docs/quickstart-rust.md"), "utf8"),
-      /tag = "v0\.1\.1"/,
-    );
-    assert.match(
-      readFileSync(join(root, "docs/quickstart-nshm.md"), "utf8"),
-      /"version": "0\.1\.1"/,
-    );
-    assert.match(
-      readFileSync(join(root, "crates/agents-hub/README.md"), "utf8"),
-      /^Version `0\.1\.1` · Rust edition/m,
-    );
-    assert.match(
-      readFileSync(join(root, "crates/agents-hub-nshm/README.md"), "utf8"),
-      /^Version `0\.1\.1` · Rust edition/m,
-    );
-    assert.match(
-      readFileSync(join(root, "crates/agents-hub-nshm/README.md"), "utf8"),
-      /"version": "0\.1\.1"/,
-    );
+    assertDocMarkers(secondStable, false);
 
-    // 0.1.1 -> 0.1.1-alpha.1 (stable to prerelease)
-    const pre = bumpVersion(root, "0.1.1-alpha.1", { prerelease: true });
-    assert.equal(pre.version, "0.1.1-alpha.1");
+    // Stable -> prerelease
+    const pre = bumpVersion(root, nextPre, { prerelease: true });
+    assert.equal(pre.version, nextPre);
     const preDrift = docsDrift(root);
     assert.equal(preDrift.status, 0, preDrift.stdout + preDrift.stderr);
-    assert.match(
-      readFileSync(join(root, "README.md"), "utf8"),
-      /^Current version: `0\.1\.1-alpha\.1` \(GitHub pre-release \/ tag `v0\.1\.1-alpha\.1`\)\.$/m,
-    );
-    assert.match(
-      readFileSync(join(root, "README.zh-CN.md"), "utf8"),
-      /^当前版本：`0\.1\.1-alpha\.1`（GitHub 预发布 \/ 标签 `v0\.1\.1-alpha\.1`）。/m,
-    );
+    assertDocMarkers(nextPre, true);
   });
 
   it("fails closed when an existing versioned doc file is missing its marker", () => {
