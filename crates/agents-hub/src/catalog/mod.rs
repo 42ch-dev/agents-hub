@@ -3,10 +3,14 @@
 #[cfg(feature = "acp")]
 pub(crate) mod cli;
 
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 use std::path::{Path, PathBuf};
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(feature = "codex", feature = "omp-rpc"))]
 use std::time::Duration;
 
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 use crate::{Refusal, Refused};
 
 /// Maximum byte length of a catalog provider/name-like value.
@@ -16,6 +20,7 @@ pub const MAX_CATALOG_MODEL_BYTES: usize = 256;
 /// Maximum byte length of a catalog base URL.
 pub const MAX_CATALOG_URL_BYTES: usize = 2048;
 /// Default bound for one headless catalog read.
+#[cfg(any(feature = "codex", feature = "omp-rpc"))]
 pub const DEFAULT_CATALOG_BUDGET: Duration = Duration::from_secs(60);
 
 const MAX_CATALOG_UNBROKEN_ALNUM: usize = 48;
@@ -428,11 +433,11 @@ pub(crate) fn sanitize_catalog(mut catalog: crate::ModelCatalog) -> crate::Model
                 && model
                     .api
                     .as_deref()
-                    .is_none_or(|api| safe_catalog_name(api))
+                    .is_none_or(safe_catalog_name)
                 && model
                     .base_url
                     .as_deref()
-                    .is_none_or(|url| safe_catalog_base_url(url))
+                    .is_none_or(safe_catalog_base_url)
         });
         !provider.models.is_empty()
     });
@@ -440,8 +445,10 @@ pub(crate) fn sanitize_catalog(mut catalog: crate::ModelCatalog) -> crate::Model
 }
 
 /// A fresh private working directory for one headless catalog call.
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 pub(crate) struct CatalogCwd(PathBuf);
 
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 impl CatalogCwd {
     pub(crate) fn new() -> Result<Self, Refused> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -473,6 +480,7 @@ impl CatalogCwd {
     }
 }
 
+#[cfg(any(feature = "acp", feature = "codex", feature = "omp-rpc", test))]
 impl Drop for CatalogCwd {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

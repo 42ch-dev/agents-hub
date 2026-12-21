@@ -171,7 +171,6 @@ impl DshLoopbackDriver {
     }
 
     /// Creates a driver with explicit request budgets.
-    #[must_use]
     pub fn with_timeouts(
         config: DshModelConfig,
         timeouts: agents_hub::DshTimeouts,

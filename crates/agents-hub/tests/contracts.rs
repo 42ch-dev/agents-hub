@@ -553,7 +553,7 @@ fn destination_builds_from_model_info_and_frame_sinks_accept_conveniences() {
     ().push(frame.clone()).expect("unit sink");
     let mut collected: Vec<TurnFrame> = Vec::new();
     FrameSink::push(&mut collected, frame.clone()).expect("vec sink");
-    assert_eq!(collected, [frame.clone()]);
+    assert_eq!(collected.as_slice(), std::slice::from_ref(&frame));
     let mut captured: Vec<TurnFrame> = Vec::new();
     let mut sink = |frame: TurnFrame| -> Result<(), Refused> {
         captured.push(frame);

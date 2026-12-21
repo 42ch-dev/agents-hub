@@ -510,9 +510,8 @@ impl AgentsHub {
         let session = driver
             .open(runtime, &self.registry, options)
             .await
-            .map_err(|error| {
-                self.record_open_auth_failure(runtime, profile, &error);
-                error
+            .inspect_err(|error| {
+                self.record_open_auth_failure(runtime, profile, error);
             })?;
         let binding = self
             .registry

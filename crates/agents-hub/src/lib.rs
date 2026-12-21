@@ -22,6 +22,8 @@
 //! assert_eq!(options.permission_mode, PermissionMode::DenyAll);
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 extern crate self as agents_hub;
 
 mod acp_agent;
@@ -89,16 +91,23 @@ mod acp;
 mod native;
 
 #[cfg(feature = "acp")]
+#[cfg_attr(docsrs, doc(cfg(feature = "acp")))]
 pub use acp::{AcpDriver, AcpSession};
 #[cfg(feature = "claude")]
+#[cfg_attr(docsrs, doc(cfg(feature = "claude")))]
 pub use native::{ClaudeDriver, ClaudeSession};
 #[cfg(feature = "codex")]
+#[cfg_attr(docsrs, doc(cfg(feature = "codex")))]
 pub use native::{CodexDriver, CodexSession};
 #[cfg(feature = "dsh")]
+#[cfg_attr(docsrs, doc(cfg(feature = "dsh")))]
 pub use native::{DshDriver, DshSession, DshTimeouts};
 #[cfg(feature = "omp-rpc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "omp-rpc")))]
 pub use native::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 #[cfg(feature = "omp-structured-shot")]
+#[cfg_attr(docsrs, doc(cfg(feature = "omp-structured-shot")))]
 pub use native::{OmpStructuredShotDriver, OmpStructuredShotSession};
 #[cfg(feature = "pi-rpc")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pi-rpc")))]
 pub use native::{PiRpcDriver, PiRpcSession, PiRpcTimeouts};

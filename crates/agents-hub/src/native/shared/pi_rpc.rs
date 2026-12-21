@@ -1124,6 +1124,12 @@ impl Session for PiRpcSession {
 }
 
 #[cfg(test)]
+fn assert_clean_proof(proof: &ReclaimProof) {
+    assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1242,8 +1248,3 @@ done
     }
 }
 
-#[cfg(test)]
-fn assert_clean_proof(proof: &ReclaimProof) {
-    assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
-    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
-}

@@ -935,13 +935,13 @@ fn initialize_params(cwd: &Path, provider: &str, model: &str) -> InitializeParam
 }
 
 fn build_spawn_env(attempt_dir: &Path, attempt_id: &str) -> Vec<(String, OsString)> {
-    let mut env = Vec::new();
-    env.push((
-        "DSH_ATTEMPT_DIR".to_owned(),
-        attempt_dir.as_os_str().to_owned(),
-    ));
-    env.push(("DSH_ATTEMPT_ID".to_owned(), OsString::from(attempt_id)));
-    env
+    vec![
+        (
+            "DSH_ATTEMPT_DIR".to_owned(),
+            attempt_dir.as_os_str().to_owned(),
+        ),
+        ("DSH_ATTEMPT_ID".to_owned(), OsString::from(attempt_id)),
+    ]
 }
 
 async fn spawn_connected(

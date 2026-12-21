@@ -131,7 +131,7 @@ impl Session {
         if this.is_disposed() {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
-        let (session, profile) = this.with(|value| (value.session.clone(), value.profile.clone()));
+        let (session, profile) = this.with(|value| (value.session.clone(), value.profile));
         let request = Self::prepare_turn(&session, profile, request).await?;
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let mut sink = JsFrameSink {
@@ -195,7 +195,7 @@ impl Session {
         let driver = session.clone();
         let operation = tokio::spawn(async move { driver.cancel().await });
         *slot = Some(CancelState { handle: operation });
-        let outcome = match tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(5),
             &mut slot.as_mut().expect("cancel operation").handle,
         )
@@ -213,8 +213,7 @@ impl Session {
                 Some(Err(error)) => Err(refusal_to_js_error(error)),
                 Some(Ok(())) | None => Err(refusal_to_js_error(Refused::from(Refusal::Timeout))),
             },
-        };
-        outcome
+        }
     }
 
     /// Reclaims the session and returns the driver's real proof.

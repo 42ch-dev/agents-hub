@@ -20,6 +20,8 @@
 //! assert!(AgentsHub::parse_runtime("not-a-token".to_owned()).is_none());
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(test)]
@@ -2546,7 +2548,7 @@ mod omp_nshm_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    use agents_hub::VerifiedRuntime;
+    use agents_hub::{StopReason, VerifiedRuntime};
 
     const MODEL: &str = r#"{"provider":"loopback","id":"synthetic-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}"#;
     const OTHER_MODEL: &str = r#"{"provider":"loopback","id":"other-model","api":"openai-completions","baseUrl":"http://127.0.0.1:43117/v1"}"#;

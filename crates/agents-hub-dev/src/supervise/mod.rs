@@ -3,6 +3,10 @@
 //! The unpublished test harnesses share the exact kernel source rather than
 //! keeping a second reclaim implementation. Proof values remain kernel types.
 
+// The shared kernel sources use the kernel crate's feature cfgs, which are not
+// declared on this unpublished development crate.
+#![allow(unexpected_cfgs)]
+
 pub use agents_hub::{
     AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,
     TreeExit,

@@ -555,7 +555,7 @@ where
 
 impl FrameSink for std::sync::Mutex<Vec<TurnFrame>> {
     fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
-        self.lock()
+        self.get_mut()
             .map_err(|_| Refused::from(Refusal::Internal))?
             .push(frame);
         Ok(())
@@ -656,15 +656,43 @@ impl Transport {
 }
 
 /// Policy for binding-supplied extra launch arguments.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExtraArgPolicy {
     /// Append extras unchanged after driver-owned sealed arguments.
+    #[cfg(any(
+        feature = "acp",
+        feature = "codex",
+        feature = "omp-rpc",
+        feature = "omp-structured-shot",
+        feature = "pi-rpc",
+        test
+    ))]
     Append,
     /// Refuse any non-empty extras because the driver has no passthrough.
     Refuse,
 }
 
 /// Validates binding extras against a driver's sealed options and policy.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
 pub(crate) fn validate_binding_extras(
     sealed_options: &[&str],
     extra_args: &[String],
@@ -697,6 +725,16 @@ pub(crate) fn validate_binding_extras(
 /// Composes direct-launch arguments as sealed arguments followed by binding
 /// extras. SDK-owned drivers use the same validation and pass only extras to
 /// their SDK's argv builder where one exists.
+#[cfg(any(
+    feature = "acp",
+    feature = "claude",
+    feature = "codex",
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "omp-structured-shot",
+    feature = "pi-rpc",
+    test
+))]
 pub(crate) fn compose_launch_args(
     sealed_args: &[&str],
     sealed_options: &[&str],
@@ -1105,7 +1143,7 @@ pub trait Driver: Send + Sync {
     /// Opens a session for a verified runtime after shared admission.
     ///
     /// Implementations must validate the options before spawning and apply
-    /// the session timeout through [`admit`] and [`bound_session`].
+    /// the session timeout through the shared admission and timeout wrapper.
     ///
     /// # Errors
     ///

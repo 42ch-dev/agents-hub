@@ -80,6 +80,7 @@ impl Supervisor {
     /// Spawns a detached tree that inherits the caller environment.
     /// `SPAWN_FAILED` when the program cannot be started. stderr is drained and
     /// discarded: it may carry credential material.
+    #[cfg(any(feature = "acp", feature = "pi-rpc", test))]
     pub async fn spawn(&self, spec: spawn::SpawnSpec<'_>) -> Result<SpawnedTree, Refused> {
         Self::spawn_inner(spec, false).await
     }
@@ -118,6 +119,7 @@ impl Supervisor {
 
     /// Spawns a detached tree that inherits the caller environment and returns
     /// its piped stderr for bounded diagnostics.
+    #[cfg(any(feature = "dsh", feature = "omp-rpc", feature = "omp-structured-shot", test))]
     pub async fn spawn_with_stderr(
         &self,
         spec: spawn::SpawnSpec<'_>,
@@ -125,6 +127,7 @@ impl Supervisor {
         self.spawn_with_stderr_inner(spec, false).await
     }
 
+    #[cfg(any(feature = "dsh", feature = "omp-rpc", feature = "omp-structured-shot", test))]
     async fn spawn_with_stderr_inner(
         &self,
         spec: spawn::SpawnSpec<'_>,
@@ -191,6 +194,7 @@ impl Supervisor {
     /// Spawns an SDK-configured command without replacing its stdio wiring.
     ///
     /// The caller keeps the pipes through `hand_over`; no stderr drain is installed.
+    #[cfg(any(feature = "claude", feature = "codex"))]
     pub async fn spawn_command(
         &self,
         command: tokio::process::Command,
@@ -239,6 +243,7 @@ impl SpawnedTree {
     }
 
     /// Hands the leader to an SDK while the supervisor keeps the tree identity.
+    #[cfg(any(feature = "acp", feature = "claude", feature = "codex", test))]
     pub fn hand_over(self) -> (Child, TreeGuard) {
         (
             self.leader,
@@ -367,6 +372,7 @@ impl TreeGuard {
     }
 
     /// Reclaims the whole process group while the SDK owns the leader handle.
+    #[cfg(any(feature = "acp", feature = "claude", feature = "codex", test))]
     pub async fn reclaim(mut self, request: ReclaimRequest) -> ReclaimProof {
         let proof = reclaim::run(self.id, None, false, false, request).await;
         self.reclaimed = true;

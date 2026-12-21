@@ -12,6 +12,10 @@ categories = ["development-tools", "api-bindings"]
 keywords = ["nshm", "agents", "native-shell", "harness"]
 include = ["src/**", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [features]
 default = []
 acp = ["agents-hub/acp"]

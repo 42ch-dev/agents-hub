@@ -1188,7 +1188,7 @@ struct MatrixFixture {
     opened: Arc<AtomicUsize>,
     cancelled: Arc<AtomicUsize>,
     cancel_entered: Arc<tokio::sync::Notify>,
-    started: Arc<AtomicUsize>,
+    _started: Arc<AtomicUsize>,
     _release: Arc<tokio::sync::Notify>,
     last: Arc<Mutex<Option<OpenedOptions>>>,
 }
@@ -1313,7 +1313,7 @@ fn build_matrix_fixture(
         opened,
         cancelled,
         cancel_entered,
-        started,
+        _started: started,
         _release: release,
         last,
     }

@@ -14,6 +14,7 @@ pub(crate) fn ensure_reclaimed(proof: impl Borrow<ReclaimProof>) -> Result<(), R
     }
 }
 
+#[cfg(any(feature = "acp", feature = "codex"))]
 pub(crate) fn classify_reclaim(proof: ReclaimProof, cause: Refused) -> Refused {
     match ensure_reclaimed(&proof) {
         Ok(()) => cause,

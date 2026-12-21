@@ -12,6 +12,10 @@ keywords = ["agents", "harness", "acp", "cli", "tokio"]
 categories = ["concurrency", "development-tools"]
 include = ["src/**", "harnesses.json", "examples/**", "LICENSE", "NOTICE", "Cargo.toml", "README.md"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
