@@ -545,7 +545,7 @@ async fn dump_config_argv_uses_driver_sealed_args() {
     fs::write(
         &wrapper,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nif [ \"$1\" = \"--profile\" ] && [ \"$2\" = \"sdk\" ] && [ \"$3\" = \"--dump-config\" ]; then\n  printf '%s\\n' '- id: agent-default-model' '  config:' '    provider: deepseek-official' '    model: deepseek-flash'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--profile\" ] && [ \"$2\" = \"sdk\" ] && [ \"$3\" = \"--dump-config\" ]; then\n  printf '%s\\n' \"$@\" > '{}'\n  printf '%s\\n' '- id: agent-default-model' '  config:' '    provider: deepseek-official' '    model: deepseek-flash'\n  exit 0\nfi\nexec '{}' \"$@\"\n",
             record.display(),
             real.display()
         ),
