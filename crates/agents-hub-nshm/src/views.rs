@@ -285,7 +285,7 @@ pub struct DestinationView {
     pub base_url: String,
 }
 
-/// Model and optional provider override for an agentic session.
+/// Model and optional provider override for an agentic or structured-shot session.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
 pub struct ModelSelectionView {
@@ -406,7 +406,7 @@ pub struct ContractView {
     pub cwd: Option<String>,
     /// One-turn wall-clock bound in milliseconds.
     pub timeout_ms: Option<u64>,
-    /// Optional model override for an agentic session.
+    /// Optional model override for an agentic or structured-shot session.
     pub model: Option<ModelSelectionView>,
     /// Optional token identifying a prior session to resume.
     pub resume: Option<String>,

@@ -6,8 +6,8 @@
 //! paths, environment, process ids and credentials) stay in the kernel.
 //!
 //! Driver features are forwarded explicitly (`acp`, `claude`, `codex`, `dsh`,
-//! `omp-rpc`, `pi-rpc`). There is no `all-drivers` feature in this crate; `fixture`
-//! is a test-only feature that adds scripted fixture drivers.
+//! `omp-rpc`, `omp-structured-shot`, `pi-rpc`). There is no `all-drivers` feature
+//! in this crate; `fixture` is a test-only feature that adds scripted fixture drivers.
 //!
 //! # Example
 //!
@@ -567,9 +567,13 @@ impl AgentsHub {
             .unwrap_or_default();
         if (profile != agents_hub::SessionProfile::Agentic || is_latency)
             && (permission_mode != agents_hub::PermissionMode::DenyAll
-                || contract.model.is_some()
                 || resume.is_some()
                 || !mcp_servers.is_empty())
+        {
+            return Err(invalid());
+        }
+        if (profile == agents_hub::SessionProfile::PureReasoning || is_latency)
+            && contract.model.is_some()
         {
             return Err(invalid());
         }

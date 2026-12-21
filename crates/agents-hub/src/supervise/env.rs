@@ -30,10 +30,12 @@ pub(crate) const ENV_ALLOWLIST: &[&str] = &[
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "OMP_AGENT_DIR",
+    "OMP_PROFILE",
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
     "DSH_HOME",
     "PI_CODING_AGENT_DIR",
+    "PI_CONFIG_DIR",
 ];
 
 /// Returns whether `name` is a proxy variable whose value can embed URL userinfo.
@@ -132,7 +134,77 @@ pub(crate) fn non_secret_env() -> Vec<(String, OsString)> {
         .collect()
 }
 
+/// Maps a validated provider slug to its API key environment variable name.
+///
+/// Only non-empty ASCII `[a-zA-Z0-9_-]+` slugs up to 64 bytes containing at
+/// least one ASCII alphanumeric character are accepted. The explicit
+/// `deepseek-official` alias maps to `DEEPSEEK_API_KEY`; other slugs map hyphens
+/// to underscores, uppercase ASCII, and append `_API_KEY`.
+pub(crate) fn provider_api_key_env_name(provider: &str) -> Option<String> {
+    if provider.is_empty()
+        || provider.len() > 64
+        || !provider.bytes().any(|byte| byte.is_ascii_alphanumeric())
+        || !provider
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return None;
+    }
+    if provider.eq_ignore_ascii_case("deepseek-official") {
+        return Some("DEEPSEEK_API_KEY".to_owned());
+    }
+    let mut name = String::with_capacity(provider.len() + "_API_KEY".len());
+    for byte in provider.bytes() {
+        let mapped = if byte == b'-' {
+            b'_'
+        } else {
+            byte.to_ascii_uppercase()
+        };
+        name.push(mapped as char);
+    }
+    name.push_str("_API_KEY");
+    Some(name)
+}
+
+/// Appends the matching provider API key from the host environment when present and non-empty.
+///
+/// Never appends unrelated keys, duplicates existing entries, or modifies `ENV_ALLOWLIST`.
+pub(crate) fn append_provider_api_key_env(env: &mut Vec<(String, OsString)>, provider: &str) {
+    append_provider_api_key_env_with(env, provider, |key| std::env::var_os(key));
+}
+
+pub(crate) fn append_provider_api_key_env_with(
+    env: &mut Vec<(String, OsString)>,
+    provider: &str,
+    mut lookup: impl FnMut(&str) -> Option<OsString>,
+) {
+    let Some(key) = provider_api_key_env_name(provider) else {
+        return;
+    };
+    if env.iter().any(|(name, _)| name == &key) {
+        return;
+    }
+    if let Some(value) = lookup(&key)
+        && !value.is_empty()
+    {
+        env.push((key, value));
+        return;
+    }
+    if provider.eq_ignore_ascii_case("minimax-code-cn") {
+        let fallback = "MINIMAX_API_KEY";
+        if env.iter().any(|(name, _)| name == fallback) {
+            return;
+        }
+        if let Some(value) = lookup(fallback)
+            && !value.is_empty()
+        {
+            env.push((fallback.to_owned(), value));
+        }
+    }
+}
+
 /// Clears the child environment and applies only the non-secret allowlist.
+#[cfg(any(feature = "claude", feature = "codex"))]
 pub(crate) fn apply_non_secret_env(command: &mut tokio::process::Command) {
     command.env_clear();
     for (key, value) in non_secret_env() {
@@ -159,7 +231,9 @@ mod tests {
 
     #[test]
     fn allowlist_pins_proxy_spellings_and_never_credentials() {
-        assert_eq!(ENV_ALLOWLIST.len(), 30);
+        assert_eq!(ENV_ALLOWLIST.len(), 32);
+        assert!(ENV_ALLOWLIST.contains(&"OMP_PROFILE"));
+        assert!(ENV_ALLOWLIST.contains(&"PI_CONFIG_DIR"));
         for proxy in PROXY_SPELLINGS {
             assert!(ENV_ALLOWLIST.contains(&proxy), "missing {proxy}");
             assert!(super::proxy_key(proxy), "not treated as proxy: {proxy}");
@@ -170,6 +244,197 @@ mod tests {
                 "credential-shaped key: {key}"
             );
         }
+    }
+
+    #[test]
+    fn provider_api_key_env_name_validates_slugs_and_maps_aliases() {
+        assert_eq!(
+            super::provider_api_key_env_name("stepfun-cn").as_deref(),
+            Some("STEPFUN_CN_API_KEY")
+        );
+        assert_eq!(
+            super::provider_api_key_env_name("deepseek-official").as_deref(),
+            Some("DEEPSEEK_API_KEY")
+        );
+        assert_eq!(
+            super::provider_api_key_env_name("DeepSeek-Official").as_deref(),
+            Some("DEEPSEEK_API_KEY")
+        );
+        assert_eq!(
+            super::provider_api_key_env_name("openai").as_deref(),
+            Some("OPENAI_API_KEY")
+        );
+        assert_eq!(
+            super::provider_api_key_env_name("minimax-code-cn").as_deref(),
+            Some("MINIMAX_CODE_CN_API_KEY")
+        );
+        assert_eq!(
+            super::provider_api_key_env_name("custom_provider-1").as_deref(),
+            Some("CUSTOM_PROVIDER_1_API_KEY")
+        );
+        let overlong = "a".repeat(65);
+        for invalid in [
+            "",
+            "-",
+            "_",
+            "---",
+            overlong.as_str(),
+            "a/b",
+            "a b",
+            "foo=bar",
+            "a.b",
+            "bad\nkey",
+            "bad\0key",
+            "../openai",
+        ] {
+            assert_eq!(
+                super::provider_api_key_env_name(invalid),
+                None,
+                "invalid slug accepted: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_provider_api_key_env_forwards_only_matching_non_empty_key() {
+        use std::collections::HashMap;
+        use std::ffi::OsString;
+
+        let make_lookup = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, OsString> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        let mut env = Vec::new();
+        super::append_provider_api_key_env_with(
+            &mut env,
+            "stepfun-cn",
+            make_lookup(&[
+                ("OPENAI_API_KEY", "openai-val"),
+                ("STEPFUN_CN_API_KEY", "stepfun-val"),
+            ]),
+        );
+        assert_eq!(
+            env,
+            vec![(
+                "STEPFUN_CN_API_KEY".to_owned(),
+                OsString::from("stepfun-val")
+            )]
+        );
+
+        // Duplicate entry is ignored.
+        super::append_provider_api_key_env_with(
+            &mut env,
+            "stepfun-cn",
+            make_lookup(&[("STEPFUN_CN_API_KEY", "other-val")]),
+        );
+        assert_eq!(
+            env,
+            vec![(
+                "STEPFUN_CN_API_KEY".to_owned(),
+                OsString::from("stepfun-val")
+            )]
+        );
+
+        // deepseek-official alias forwards DEEPSEEK_API_KEY only.
+        let mut env = Vec::new();
+        super::append_provider_api_key_env_with(
+            &mut env,
+            "deepseek-official",
+            make_lookup(&[
+                ("DEEPSEEK_API_KEY", "ds-val"),
+                ("OPENAI_API_KEY", "openai-val"),
+            ]),
+        );
+        assert_eq!(
+            env,
+            vec![("DEEPSEEK_API_KEY".to_owned(), OsString::from("ds-val"))]
+        );
+
+        // Empty primary value is skipped.
+        let mut env = Vec::new();
+        super::append_provider_api_key_env_with(
+            &mut env,
+            "openai",
+            make_lookup(&[("OPENAI_API_KEY", "")]),
+        );
+        assert!(env.is_empty());
+
+        // minimax-code-cn prefers MINIMAX_CODE_CN_API_KEY when non-empty.
+        let mut env = Vec::new();
+        super::append_provider_api_key_env_with(
+            &mut env,
+            "minimax-code-cn",
+            make_lookup(&[
+                ("MINIMAX_CODE_CN_API_KEY", "cn-val"),
+                ("MINIMAX_API_KEY", "global-val"),
+            ]),
+        );
+        assert_eq!(
+            env,
+            vec![(
+                "MINIMAX_CODE_CN_API_KEY".to_owned(),
+                OsString::from("cn-val")
+            )]
+        );
+
+        // minimax-code-cn falls back to MINIMAX_API_KEY when primary is unset or empty.
+        let mut env = Vec::new();
+        super::append_provider_api_key_env_with(
+            &mut env,
+            "minimax-code-cn",
+            make_lookup(&[
+                ("MINIMAX_CODE_CN_API_KEY", ""),
+                ("MINIMAX_API_KEY", "global-val"),
+                ("OPENAI_API_KEY", "openai-val"),
+            ]),
+        );
+        assert_eq!(
+            env,
+            vec![("MINIMAX_API_KEY".to_owned(), OsString::from("global-val"))]
+        );
+
+        // minimax-code-cn does not fall back if primary is already present in env.
+        let mut env = vec![(
+            "MINIMAX_CODE_CN_API_KEY".to_owned(),
+            OsString::from("existing"),
+        )];
+        super::append_provider_api_key_env_with(
+            &mut env,
+            "minimax-code-cn",
+            make_lookup(&[("MINIMAX_API_KEY", "global-val")]),
+        );
+        assert_eq!(
+            env,
+            vec![(
+                "MINIMAX_CODE_CN_API_KEY".to_owned(),
+                OsString::from("existing")
+            )]
+        );
+
+        // minimax-code-cn does not duplicate MINIMAX_API_KEY if already present in env.
+        let mut env = vec![("MINIMAX_API_KEY".to_owned(), OsString::from("existing"))];
+        super::append_provider_api_key_env_with(
+            &mut env,
+            "minimax-code-cn",
+            make_lookup(&[("MINIMAX_API_KEY", "other")]),
+        );
+        assert_eq!(
+            env,
+            vec![("MINIMAX_API_KEY".to_owned(), OsString::from("existing"))]
+        );
+
+        // Invalid slug forwards nothing.
+        let mut env = Vec::new();
+        super::append_provider_api_key_env_with(
+            &mut env,
+            "openai/bad",
+            make_lookup(&[("OPENAI_API_KEY", "openai-val")]),
+        );
+        assert!(env.is_empty());
     }
 
     #[test]

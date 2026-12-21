@@ -1322,6 +1322,22 @@ async fn model_refuses_before_spawn_without_support() {
     assert_eq!(error.code, Refusal::Unsupported);
     assert_eq!(refused.opened.load(Ordering::SeqCst), 0);
 
+    let structured_refused = refused
+        .hub
+        .open_session(
+            &refused.handle,
+            SessionOptions {
+                profile: SessionProfile::StructuredShot,
+                model: Some(selection.clone()),
+                ..SessionOptions::new(refused.hub.cwd())
+            },
+        )
+        .await
+        .err()
+        .expect("structured-shot model override needs driver support");
+    assert_eq!(structured_refused.code, Refusal::Unsupported);
+    assert_eq!(refused.opened.load(Ordering::SeqCst), 0);
+
     let session_dir = tempfile::tempdir().expect("session cwd");
     let supported = matrix_fixture(DriverId::Codex, streaming_and_cancel(), true, true, false);
     let session = supported
@@ -1348,9 +1364,31 @@ async fn model_refuses_before_spawn_without_support() {
             std::fs::canonicalize(session_dir.path()).expect("canonical session cwd")
         );
         assert_eq!(opened.timeout, Some(Duration::from_millis(250)));
-        assert_eq!(opened.model, Some(selection));
+        assert_eq!(opened.model, Some(selection.clone()));
     }
     session.close().await.expect("close");
+
+    let structured_session = supported
+        .hub
+        .open_session(
+            &supported.handle,
+            SessionOptions {
+                profile: SessionProfile::StructuredShot,
+                model: Some(selection.clone()),
+                ..SessionOptions::new(supported.hub.cwd())
+            },
+        )
+        .await
+        .expect("supported structured-shot model override opens");
+    assert_eq!(supported.opened.load(Ordering::SeqCst), 2);
+    {
+        let last = supported.last.lock().expect("options lock");
+        let opened = last.as_ref().expect("opened options");
+        assert_eq!(opened.profile, SessionProfile::StructuredShot);
+        assert_eq!(opened.permission_mode, PermissionMode::DenyAll);
+        assert_eq!(opened.model, Some(selection));
+    }
+    structured_session.close().await.expect("close");
 }
 
 fn mcp_http(name: &str) -> McpServer {
@@ -1629,34 +1667,35 @@ async fn bad_cwd_is_invalid_input() {
 
 #[tokio::test]
 async fn misplaced_mode_model_and_duration_are_invalid_input() {
-    let pure = pure_reasoning_fixture(DriverId::OmpRpc, streaming_and_cancel());
-    let error = pure
-        .hub
-        .open_session(
-            &pure.handle,
-            SessionOptions {
-                profile: SessionProfile::PureReasoning,
-                permission_mode: PermissionMode::AllowAll,
-                ..SessionOptions::new(pure.hub.cwd())
-            },
-        )
-        .await
-        .err()
-        .expect("non-agentic allow-all must be refused");
-    assert_eq!(error.code, Refusal::InvalidInput);
-    assert_eq!(pure.opened.load(Ordering::SeqCst), 0);
-
-    let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, true, false);
     let selection = ModelSelection {
         provider: None,
         model_id: "model".to_owned(),
     };
+    let pure = pure_reasoning_fixture(DriverId::OmpRpc, streaming_and_cancel());
     for options in [
         SessionOptions {
-            profile: SessionProfile::StructuredShot,
-            model: Some(selection.clone()),
-            ..SessionOptions::new(fixture.hub.cwd())
+            profile: SessionProfile::PureReasoning,
+            permission_mode: PermissionMode::AllowAll,
+            ..SessionOptions::new(pure.hub.cwd())
         },
+        SessionOptions {
+            profile: SessionProfile::PureReasoning,
+            model: Some(selection),
+            ..SessionOptions::new(pure.hub.cwd())
+        },
+    ] {
+        let error = pure
+            .hub
+            .open_session(&pure.handle, options)
+            .await
+            .err()
+            .expect("misplaced pure-reasoning options must be refused");
+        assert_eq!(error.code, Refusal::InvalidInput);
+    }
+    assert_eq!(pure.opened.load(Ordering::SeqCst), 0);
+
+    let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, true, false);
+    for options in [
         SessionOptions {
             timeout: Some(Duration::ZERO),
             ..SessionOptions::new(fixture.hub.cwd())

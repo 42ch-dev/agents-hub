@@ -19,11 +19,11 @@ thiserror.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 getrandom = "0.3"
-agent-client-protocol = { version = "=5.9.0", default-features = false, optional = true }
+agent-client-protocol = { version = "5.9.0", default-features = false, optional = true }
 tokio-util = { version = "0.7", features = ["compat"], optional = true }
-claude-codes = { version = "=2.1.353", default-features = false, features = ["async-client"], optional = true }
+claude-codes = { version = "2.1.353", default-features = false, features = ["async-client"], optional = true }
 codex-codes = { version = "0.169", default-features = false, features = ["async-client"], optional = true }
-deepseek-harness-sdk = { version = "=0.2.5", default-features = false, optional = true }
+deepseek-harness-sdk = { version = "0.2.5", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

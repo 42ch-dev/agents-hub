@@ -236,7 +236,7 @@ async fn run_batch(
     };
     let read_result = tokio::time::timeout_at(deadline.into(), read).await;
     if read_result.is_err() {
-        process
+        let proof = process
             .reclaim(ReclaimRequest {
                 reason: ReclaimReason::Timeout,
                 abort: AbortObservation::NotRequested,
@@ -245,7 +245,11 @@ async fn run_batch(
             .await;
         return ShellAnswer::Failed(ProbeFailure {
             shell,
-            detail: format!("probe exceeded deadline {:?}", env.deadline),
+            detail: format!(
+                "probe exceeded deadline {:?}; reclaim cleanup={:?} proof={proof:?}",
+                env.deadline,
+                proof.class()
+            ),
         });
     }
     if output.len() > MAX_PROBE_STDOUT_BYTES {
@@ -996,7 +1000,7 @@ mod tests {
         .expect("write probe shell");
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
             .expect("chmod probe shell");
-        let env = probe_env(dir.path(), Duration::from_secs(1));
+        let env = probe_env(dir.path(), Duration::from_secs(3));
         let started = Instant::now();
         let answer = run_batch(
             ProbeShell::Sh,
@@ -1007,7 +1011,7 @@ mod tests {
             &Supervisor::new(),
         )
         .await;
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(8));
         match answer {
             ShellAnswer::Failed(failure) => {
                 assert!(

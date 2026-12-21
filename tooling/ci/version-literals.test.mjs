@@ -22,10 +22,10 @@ function makeFixtureRepo() {
     join(dir, 'crates/agents-hub/Cargo.toml'),
     [
       '[dependencies]',
-      'claude-codes = { version = "=8.1.2", optional = true }',
+      'claude-codes = { version = "8.1.2", optional = true }',
       'codex-codes = { version = "4.5", optional = true }',
-      'deepseek-harness-sdk = { version = "=6.7.8", optional = true }',
-      'agent-client-protocol = { version = "=9.0.1", optional = true }',
+      'deepseek-harness-sdk = { version = "6.7.8", optional = true }',
+      'agent-client-protocol = { version = "9.0.1", optional = true }',
       '',
     ].join('\n'),
   );
@@ -34,7 +34,7 @@ function makeFixtureRepo() {
     [
       '[dependencies]',
       'codex-codes = { version = "4.5" }',
-      'agent-client-protocol = { version = "=9.0.1" }',
+      'agent-client-protocol = { version = "9.0.1" }',
       '',
     ].join('\n'),
   );
@@ -44,7 +44,16 @@ function makeFixtureRepo() {
   );
   writeFileSync(
     join(dir, 'Cargo.lock'),
-    '[[package]]\nname = "codex-codes"\nversion = "4.5.6"\n',
+    [
+      '[[package]]',
+      'name = "codex-codes"',
+      'version = "4.5.6"',
+      '',
+      '[[package]]',
+      'name = "agent-client-protocol"',
+      'version = "9.0.4"',
+      '',
+    ].join('\n'),
   );
   writeFileSync(
     join(dir, '.github/workflows/ci.yml'),
@@ -71,29 +80,29 @@ test('V1 catches numeric serverInfo.version in DSH fixture', () => {
   }
 });
 
-test('V2 catches hardcoded live SDK string (exact, caret-minor, lock) and nsh-core tuple/comparison in Rust', () => {
+test('V2 catches hardcoded live SDK string (caret, caret-minor, lock) and nsh-core tuple/comparison in Rust', () => {
   const dir = makeFixtureRepo();
   try {
     writeFileSync(
       join(dir, 'crates/agents-hub/src/sample.rs'),
-      'let sdk = "8.1.2";\nlet minor = "4.5";\nlet lock = "4.5.6";\nlet ok = installed >= (3, 2, 1);\nlet msg = "requires >= 3.2.1";\n',
+      'let sdk = "8.1.2";\nlet acp_lock = "9.0.4";\nlet minor = "4.5";\nlet lock = "4.5.6";\nlet ok = installed >= (3, 2, 1);\nlet msg = "requires >= 3.2.1";\n',
     );
     const violations = checkVersionLiterals(dir);
-    assert.equal(violations.filter((v) => v.startsWith('V2:')).length, 5);
+    assert.equal(violations.filter((v) => v.startsWith('V2:')).length, 6);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test('V3 catches live SDK (exact, caret-minor, lock) and nsh-core literals inside tooling/ci', () => {
+test('V3 catches live SDK (caret, caret-minor, lock) and nsh-core literals inside tooling/ci', () => {
   const dir = makeFixtureRepo();
   try {
     writeFileSync(
       join(dir, 'tooling/ci/sample.test.mjs'),
-      "const a = '=6.7.8';\nconst m = '4.5';\nconst l = '4.5.6';\nconst b = text.replace('nsh-core = \"3.2.1\"', 'nsh-core = \"9.9\"');\n",
+      "const a = '6.7.8';\nconst acp = '9.0.4';\nconst m = '4.5';\nconst l = '4.5.6';\nconst b = text.replace('nsh-core = \"3.2.1\"', 'nsh-core = \"9.9\"');\n",
     );
     const violations = checkVersionLiterals(dir);
-    assert.equal(violations.filter((v) => v.startsWith('V3:')).length, 4);
+    assert.equal(violations.filter((v) => v.startsWith('V3:')).length, 5);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

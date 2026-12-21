@@ -257,7 +257,11 @@ fn main() {
         return;
     }
     if args.windows(2).any(|pair| pair == ["--profile", "sdk"]) {
-        fixture_server::run(&["dsh".to_owned()]);
+        if args.iter().any(|arg| arg == "--dump-config") {
+            fixture_server::run(&["dsh".to_owned(), "--dump-config".to_owned()]);
+        } else {
+            fixture_server::run(&["dsh".to_owned()]);
+        }
         return;
     }
     if args.windows(2).any(|pair| pair == ["--mode", "rpc"]) {

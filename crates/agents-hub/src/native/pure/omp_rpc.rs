@@ -14,7 +14,7 @@ fn string_field<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     obj.get(key).and_then(Value::as_str)
 }
 
-fn readable_base_url(value: &str) -> bool {
+pub(crate) fn readable_base_url(value: &str) -> bool {
     if value.trim() != value || value.chars().any(char::is_whitespace) {
         return false;
     }

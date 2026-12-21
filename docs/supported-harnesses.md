@@ -71,18 +71,39 @@ catalog binding. A verified handle is not a capability or conformance claim.
   `structured_shot` binding over `headless` (`omp-headless`), with host catalog
   `omp_rpc_available_models` on the `pure_reasoning` binding. Discovery verifies the
   `omp` executable once and issues one runtime handle serving all three bindings.
-- The `omp-structured-shot` driver admits only `structured_shot`. Each turn spawns
-  one fresh `omp --mode json` process with strict schema output, a private schema
-  file and an isolated `HOME`; host `HOME`/XDG/`OMP_AGENT_DIR` state is removed and
-  `PI_CODING_AGENT_DIR` is not forwarded. Only the last valid non-error `yield`
-  before `agent_end` becomes a frame. Exit `0` succeeds only with that yield and
-  `agent_end`; exit `2` maps to `INVALID_INPUT`, exits `1`/`3`/`4` map to
-  `PROTOCOL_ERROR`, and missing or unexpected status is `PROTOCOL_ERROR`.
+- The `omp-structured-shot` driver admits only `structured_shot` and supports
+  `model_selection`. Each turn spawns one fresh `omp --mode json` process with
+  strict schema output, a private `0700` `TurnGuard` directory (holding only the
+  `0600` `schema.json`, `0600` `overlay.yml`, and the probe temp `cwd`), a
+  no-fallback config overlay, optional `--model` selection, multi-`agent_end` retry
+  recovery, and `result.details` envelope unwrapping. Ambient host config env
+  (`HOME`, `XDG_*`, `OMP_AGENT_DIR`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE`,
+  `PI_CONFIG_DIR`) is preserved via `non_secret_env()`, and only the single
+  matching `<PROVIDER>_API_KEY` from the host environment is forwarded when
+  `options.model.provider` is known (never unrelated credentials, never in
+  loopback or isolated test runs, and never exposed in NSHM, logs, argv or
+  refusals). Only the last valid non-error `yield`
+  before `agent_end` becomes a frame, and stderr is sanitized before any error
+  reporting. Exit `0` succeeds only with that yield and `agent_end`; exit `2` maps
+  to `INVALID_INPUT`, exits `1`/`3`/`4` map to `PROTOCOL_ERROR`, and missing or
+  unexpected status is `PROTOCOL_ERROR`.
 - StructuredShot support is `Supported` for `output_schema` on both `codex` and
-  `omp-structured-shot`. The omp classification rests on deterministic fixture
-  evidence and the prior Stage 0 evidence; live authenticated `omp` yield and
-  authentication-environment behavior remain **unverified**. No real-binary
-  conformance tier is enabled for `Transport::Headless`.
+  `omp-structured-shot`. Real-machine live verification against installed binaries
+  passed for `omp` (`pure_reasoning` host-auth, `structured_shot` bare unwrapped
+  JSON, `agentic` ACP within the `30s` session budget, and `list_models`) and for
+  `dsh` (`agentic` `Official` via `--profile sdk --dump-config`). `codex`
+  `list_models` passed; `CodexDriver` treats the synthetic `"codex"` catalog
+  bucket as the runtime's default `model_provider` (omitting `model_provider` on
+  `thread/start` and `thread/resume` so `list_models` → `open_session` round-trips
+  cleanly while explicit non-`"codex"` providers remain strictly forwarded and
+  attested), and `codex` turn completion timed out past `60s` on this host
+  after `thread/start` and `turn/start` succeeded (reclaimed cleanly). `opencode`
+  `list_models` passed while `opencode acp` requires provider auth env vars not
+  forwarded by `AcpDriver` (`supports_model_selection()` is `false` for `0.1.0`).
+  `kimi` `list_models` passed while upstream `kimi 2.7.2` ACP returned `end_turn`
+  with zero message chunks even outside `agents-hub`. `claude` and `pi` are
+  absent on this host and remain fixture-verified only. No real-binary conformance
+  tier is enabled for `Transport::Headless`.
 - `omp --mode acp` completes a promptless ACP v1 `initialize` handshake with
   `loadSession` and HTTP/SSE MCP capabilities, but ACP v1 has no stable model
   listing and exposes no model catalog; ACP `session/new` returns only `mode` and
@@ -93,11 +114,14 @@ catalog binding. A verified handle is not a capability or conformance claim.
   and does not use `--no-session` to avoid session files. `--session-dir` only
   relocates the JSONL file; logs and databases remain under `<HOME>/.omp`.
 - The `omp` host catalog uses the `omp-rpc` binding's `get_available_models`
-  recipe with ambient `HOME` (a usable default model/configuration is required);
-  the catalog spawn passes an offline `--config` overlay and does not write
-  `models.yml` or send prompts. PureReasoning remains unchanged: `--no-session
-  --no-tools`, the prelude seal and destination attestation, and the zero
-  prompt-write refusal path.
+  recipe with ambient `HOME` (a usable default model/configuration is required),
+  a catalog timeout, and bounded drained stderr; the catalog spawn passes an
+  offline `--config` overlay and does not write `models.yml` or send prompts.
+  PureReasoning supports both host-auth and loopback modes on `omp-rpc`: the
+  8-step prelude seal and zero prompt-write refusal path remain intact, host-auth
+  uses real host model metadata and forwards only the single matching provider API
+  key when the provider is known, and synthetic `models.yml` generation is
+  restricted to loopback and isolated test paths.
 - When `omp --mode rpc` exits before emitting `ready` with no default model, the
   bounded stderr tail contains `No default model selected`; `OmpRpcDriver::list_models`
   maps that pre-ready failure to a sanitized `PROBE_FAILED`
@@ -191,11 +215,11 @@ sanitized model list is empty are omitted.
 | Feature | Transport | streaming | cancel | permission_policy | mcp_injection | resume | agentic | pure_reasoning | structured_shot | listModels | model_selection |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | `acp` | `acp` | yes | yes | yes | yes | yes | yes | no | no | yes | no |
-| `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | no |
+| `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | yes |
 | `codex` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
-| `dsh` | `native_sdk` | yes | yes | no | no | no | yes | no | no | yes (loopback profile only) | no |
+| `dsh` | `native_sdk` | yes | yes | no | no | no | yes | no | no | yes (loopback profile only) | yes |
 | `omp-rpc` | `rpc` | yes | yes | no | no | no | no | yes | no | yes | no |
-| `omp-structured-shot` | `headless` | yes | yes | no | no | no | no | no | yes | no | no |
+| `omp-structured-shot` | `headless` | yes | yes | no | no | no | no | no | yes | no | yes |
 | `pi-rpc` | `rpc` | yes | yes | no | no | no | yes | no | no | no | no |
 
 ### Driver capability support levels
@@ -317,12 +341,13 @@ Column meaning and derivation:
   `StructuredShotTask::required_capabilities()` together with
   `structured_shot_support().is_supported()`.
 - `AllowAll` on an `agentic` session requires the driver's `declared()`
-  `permission_policy` bool to be `true` (`acp` and `codex`); `model` requires
-  `supports_model_selection()` (`codex` only). `structured_shot` and
-  `model_selection` follow `Driver::supported_profiles()` and
-  `supports_model_selection()`; only `codex` returns `true` for
-  `supports_model_selection()`, while `codex` and `omp-structured-shot` include
-  `structured_shot`.
+  `permission_policy` bool to be `true` (`acp` and `codex`); `model` is admitted
+  on both `agentic` and `structured_shot` sessions (rejected with `INVALID_INPUT`
+  on `pure_reasoning`) and requires `supports_model_selection()` (`codex`,
+  `omp-structured-shot`, `dsh`, and `claude`). `acp`, `omp-rpc`, and `pi-rpc`
+  report `supports_model_selection()` as `false` for `0.1.0` (ACP
+  `configOptions`-based selection for `opencode` and `kimi` is future work).
+  `structured_shot` includes `codex` and `omp-structured-shot`.
 - `listModels` is `yes` when the driver overrides `list_models` and
   `supports_catalog` accepts at least one `CatalogSource`; a host catalog read
   resolves only the verified host catalog binding, and a driver returning false
@@ -358,7 +383,8 @@ Column meaning and derivation:
   messages. A driver admits `resume` or MCP only when its level is `supported`;
   non-agentic profiles return `INVALID_INPUT`, unsupported drivers return
   `UNSUPPORTED` before any spawn.
-- `acp` `resume`/`mcp_injection` are `supported`. The probe narrows only `resume`
+- `acp` `resume`/`mcp_injection` are `supported`, and ACP uses a `30s`
+  `SESSION_BUDGET` and `45s` `HANDSHAKE_BUDGET`. The probe narrows only `resume`
   from the peer's `loadSession` advertisement: advertised → `supported`,
   unadvertised/false → `protocol_unsupported` (not `unobserved`). `mcp_injection`
   stays `supported` from the ACP v1 mandatory stdio baseline; `mcpCapabilities`
@@ -390,7 +416,11 @@ Column meaning and derivation:
   `protocol_unsupported`: the SDK JSON-RPC protocol has no MCP injection field.
   The installed SDK profile mounts an MCP manager configurable through a
   profile/home patch, but the driver authors no profile patches and refuses
-  non-empty MCP servers with `UNSUPPORTED`.
+  non-empty MCP servers with `UNSUPPORTED`. DSH resolves its default model
+  dynamically via `dsh --profile sdk --dump-config` (no hardcoded model id),
+  returns sanitized `PROBE_FAILED` on resolution failure, supports
+  `model_selection`, and forwards the single matching `<PROVIDER>_API_KEY` only
+  under `ModelConfig::Official` (never in loopback mode).
 - For `omp-rpc`, `mcp_injection` and `resume` are `not_implemented` by the sealed
   PureReasoning driver profile (`--no-session --no-tools`, hub rejects agentic),
   not an omp CLI limit; the omp CLI exposes resume/session flags for its own
@@ -428,15 +458,23 @@ Column meaning and derivation:
   `crates/agents-hub-fixtures/tests/` exercise wire behavior for ACP, Claude, Codex,
   DSH, `omp-rpc`, `omp-structured-shot` and `pi-rpc`, including handshakes,
   streaming frames, cancellation, resume/MCP wire mapping and refusals, reclaim
-  proofs, PureReasoning prelude seals, isolated omp schema/HOME handling,
+  proofs, PureReasoning prelude seals, private omp `TurnGuard` schema/overlay handling,
   final-yield framing, exit mapping and deadline reclaim, and a two-profile host
   wrapper proving one runtime handle serving ACP `agentic`, `omp-rpc`
   `pure_reasoning` and a host read-only catalog. The omp `structured_shot` route
   is exercised separately by `omp_structured_shot_driver.rs`. Fixture tests use
   no real harness binaries, credentials or network and never count as
   real-binary verification; claude resume/MCP is fixture-only because the real
-  binary is absent on this host. Live authenticated omp yield and auth-environment
-  behavior remain unverified.
+  binary is absent on this host. Real-machine live verification passed for `omp`
+  (`list_models`, host-auth `pure_reasoning`, bare unwrapped `structured_shot`,
+  and `agentic` ACP within the `30s` session budget) and `dsh` (`agentic`
+  `Official` via `--dump-config`), with clean `ReclaimProof`s. `codex`
+  `list_models` passed (turns stalled past `60s` on this host after
+  `thread/start` and `turn/start` succeeded); `opencode` `list_models` passed
+  (`opencode acp` requires provider auth env vars not forwarded by `AcpDriver`
+  for `0.1.0`); `kimi` `list_models` passed (upstream `kimi 2.7.2` ACP returned
+  `end_turn` with zero message chunks); `claude` and `pi` are absent on this host
+  (fixture-verified only).
 - **Real-binary-verified:** per-host runs use `scripts/real-binary-matrix.sh` in `host`,
   `container` (requires `nix develop`) or `dry-run` mode, driven by pinned rows in
   `scripts/real-binary-matrix.json` and the `agents-hub-conformance` runner with a

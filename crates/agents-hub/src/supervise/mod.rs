@@ -4,6 +4,7 @@ pub(crate) mod env;
 mod reclaim;
 mod spawn;
 
+#[cfg(any(feature = "claude", feature = "codex"))]
 pub(crate) use env::apply_non_secret_env;
 
 pub use reclaim::{

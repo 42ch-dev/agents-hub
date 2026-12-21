@@ -37,9 +37,37 @@ one executable per host and issues one runtime handle; `omp` exposes `agentic` (
 Opening a session for a profile whose binding transport has no enabled driver, or that
 the driver does not admit, returns `UNSUPPORTED`.
 
-`omp-structured-shot` declares StructuredShot `output_schema` support as `Supported`.
-That classification is backed by deterministic fixtures, not a live authenticated turn;
-live `omp` yield and authentication-environment behavior remain unverified.
+`omp-structured-shot` declares StructuredShot `output_schema` support as `Supported`
+and supports `model_selection` (`--model`, no-fallback overlay, multi-`agent_end`
+retry recovery, `result.details` envelope unwrap, and sanitized stderr).
+Real-machine live verification passed for `omp` (`list_models`, host-auth
+`pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP within the
+`30s` session budget) and `dsh` (`agentic` `Official` via `--dump-config`), with
+clean `ReclaimProof`s. `codex` `list_models` passed (`CodexDriver` treats the
+synthetic `"codex"` catalog bucket as the runtime's default `model_provider`,
+omitting `model_provider` on `thread/start` and `thread/resume` so
+`list_models` → `open_session` round-trips cleanly while explicit non-`"codex"`
+providers remain strictly forwarded and attested), while `codex` turns stalled
+past `60s` on this host after `thread/start` and `turn/start` succeeded. `opencode` `list_models` passed (`opencode acp`
+requires provider auth env vars not forwarded by `AcpDriver` for `0.1.0`),
+`kimi` `list_models` passed (upstream `kimi 2.7.2` ACP returned `end_turn` with
+zero message chunks), and `claude`/`pi` are absent on this host (fixture-verified
+only).
+
+`SessionOptions.model` is admitted on both `Agentic` and `StructuredShot` sessions
+(rejected with `INVALID_INPUT` on `PureReasoning`) and requires
+`supports_model_selection()` (`codex`, `omp-structured-shot`, `dsh`, and `claude`;
+`acp`, `omp-rpc`, and `pi-rpc` report `false` for `0.1.0`). Non-secret environment
+forwarding includes `OMP_PROFILE` and `PI_CONFIG_DIR`; a single matching
+`<PROVIDER>_API_KEY` is forwarded only to real host-authenticated child processes in
+`dsh` (`Official`), `omp-rpc` host-auth, and `omp-structured-shot` when the provider
+is known (never in loopback or isolated test runs). `dsh` resolves its default model
+dynamically via `dsh --profile sdk --dump-config` with sanitized `PROBE_FAILED` on
+failure; `omp-rpc` keeps the 8-step prelude seal across host-auth and loopback modes,
+restricts synthetic `models.yml` to loopback/isolated paths, and applies a catalog
+timeout with bounded drained stderr; `acp` uses `30s` session and `45s` handshake
+budgets. SDK dependencies in `Cargo.toml` use SemVer caret ranges rather than exact
+`=` pins.
 
 ## Minimal usage
 

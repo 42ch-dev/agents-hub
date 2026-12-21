@@ -12,6 +12,28 @@ use serde_json::{Value, json};
 const SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--dump-config") {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(
+            br#"- id: llm
+  name: '@deepseek-ai/dsh-llm'
+  config: {}
+- id: agent-default-model
+  name: '@deepseek-ai/dsh-agent-default-model'
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+- id: trailing-plugin
+  name: '@deepseek-ai/dsh-other'
+  config:
+    provider: wrong-provider
+    model: wrong-model
+"#,
+        );
+        let _ = out.flush();
+        return;
+    }
     let cwd = std::env::current_dir().expect("fixture cwd");
     let Ok(scenario_text) = fs::read_to_string(cwd.join("fixture-scenario")) else {
         probe_loop();
@@ -20,7 +42,6 @@ fn main() {
     let scenario = scenario_text.trim().to_owned();
     let _attempt_dir = std::env::var("DSH_ATTEMPT_DIR").expect("attempt directory");
     let _attempt_id = std::env::var("DSH_ATTEMPT_ID").expect("attempt id");
-    let args: Vec<String> = std::env::args().collect();
     write_json(&cwd.join("fixture-args.json"), &json!(args));
     let mut env = serde_json::Map::new();
     for (key, value) in std::env::vars_os() {
@@ -83,6 +104,10 @@ fn main() {
         }
         match method {
             "initialize" => {
+                write_json(
+                    &cwd.join("fixture-init.json"),
+                    request.get("params").unwrap_or(&Value::Null),
+                );
                 if scenario == "sentinel-error" {
                     send_line(
                         &mut out,

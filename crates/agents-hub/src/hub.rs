@@ -401,10 +401,12 @@ impl AgentsHub {
         let driver = self.profile_driver(runtime, options.profile)?;
         if options.profile != SessionProfile::Agentic
             && (options.permission_mode != PermissionMode::DenyAll
-                || options.model.is_some()
                 || options.resume.is_some()
                 || !options.mcp_servers.is_empty())
         {
+            return Err(Refusal::InvalidInput.into());
+        }
+        if options.profile == SessionProfile::PureReasoning && options.model.is_some() {
             return Err(Refusal::InvalidInput.into());
         }
         if options

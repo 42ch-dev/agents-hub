@@ -125,6 +125,16 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
     }
 }
 
+/// Omits the synthetic `"codex"` catalog bucket so `thread/start` and
+/// `thread/resume` use the host's configured `model_provider` instead of
+/// failing with `Model provider 'codex' not found`.
+fn effective_model_selection(selection: &ModelSelection) -> ModelSelection {
+    ModelSelection {
+        provider: selection.provider.clone().filter(|p| p != "codex"),
+        model_id: selection.model_id.clone(),
+    }
+}
+
 fn checked_thread(
     stage: &str,
     thread_id: String,
@@ -470,6 +480,9 @@ pub(crate) async fn spawn_connected(
         .map_err(|_| Refused::from(Refusal::Timeout))?
         .map_err(sdk_error)?;
 
+        let effective_model = model.map(effective_model_selection);
+        let effective_model = effective_model.as_ref();
+
         // A timed-out start or resume may already have created/loaded a thread, so
         // never retry either call.
         let thread_id = if let Some(token) = resume {
@@ -479,8 +492,9 @@ pub(crate) async fn spawn_connected(
                     thread_id: token.to_owned(),
                     cwd: Some(cwd.to_string_lossy().into_owned()),
                     approval_policy: Some(codex_codes::AskForApproval::OnRequest),
-                    model: model.map(|selection| selection.model_id.clone()),
-                    model_provider: model.and_then(|selection| selection.provider.clone()),
+                    model: effective_model.map(|selection| selection.model_id.clone()),
+                    model_provider: effective_model
+                        .and_then(|selection| selection.provider.clone()),
                     config: mcp_config,
                     ..Default::default()
                 }),
@@ -493,7 +507,7 @@ pub(crate) async fn spawn_connected(
                 resumed.thread.id,
                 &resumed.model,
                 &resumed.model_provider,
-                model,
+                effective_model,
                 Some(token),
             )?
         } else {
@@ -502,8 +516,9 @@ pub(crate) async fn spawn_connected(
                 client.thread_start(&ThreadStartParams {
                     cwd: Some(cwd.to_string_lossy().into_owned()),
                     approval_policy: Some(codex_codes::AskForApproval::OnRequest),
-                    model: model.map(|selection| selection.model_id.clone()),
-                    model_provider: model.and_then(|selection| selection.provider.clone()),
+                    model: effective_model.map(|selection| selection.model_id.clone()),
+                    model_provider: effective_model
+                        .and_then(|selection| selection.provider.clone()),
                     config: mcp_config,
                     ..Default::default()
                 }),
@@ -516,7 +531,7 @@ pub(crate) async fn spawn_connected(
                 started.thread.id,
                 &started.model,
                 &started.model_provider,
-                model,
+                effective_model,
                 None,
             )?
         };
@@ -1437,5 +1452,46 @@ mod tests {
         let error = classify_reclaim(survivor, refusal(Refusal::Timeout));
         assert_eq!(error.code, Refusal::DescendantsAlive);
         assert!(error.source.is_some());
+    }
+
+    #[test]
+    fn effective_model_selection_omits_synthetic_codex_provider() {
+        let synthetic = effective_model_selection(&ModelSelection {
+            provider: Some("codex".to_owned()),
+            model_id: "gpt-5".to_owned(),
+        });
+        assert_eq!(synthetic.provider, None);
+        assert_eq!(synthetic.model_id, "gpt-5");
+        assert!(
+            checked_thread(
+                "thread/start",
+                "thread-1".to_owned(),
+                "gpt-5",
+                "openai",
+                Some(&synthetic),
+                None,
+            )
+            .is_ok()
+        );
+
+        let explicit = effective_model_selection(&ModelSelection {
+            provider: Some("requested-provider".to_owned()),
+            model_id: "gpt-5".to_owned(),
+        });
+        assert_eq!(explicit.provider.as_deref(), Some("requested-provider"));
+        assert_eq!(explicit.model_id, "gpt-5");
+        assert_eq!(
+            checked_thread(
+                "thread/start",
+                "thread-1".to_owned(),
+                "gpt-5",
+                "other-provider",
+                Some(&explicit),
+                None,
+            )
+            .expect_err("explicit provider mismatch must fail")
+            .code,
+            Refusal::CapabilityUnproven
+        );
     }
 }

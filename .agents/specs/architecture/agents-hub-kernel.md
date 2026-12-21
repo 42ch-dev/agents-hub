@@ -25,10 +25,18 @@ fixture test plans and raw measurement logs live with the code or local evidence
   carries `provider` and `model_id`. `SessionOptions` carries `profile`,
   `permission_mode`, `cwd`, `timeout`, `model`, `resume` and `mcp_servers`;
   `SessionOptions::new(cwd)` defaults to Agentic/DenyAll with no timeout, model,
-  resume token or MCP servers. `StructuredShotTask { prompt, output_schema,
+  resume token or MCP servers. `SessionOptions.model` (and NSHM
+  `ContractView.model`) is admitted on both `Agentic` and `StructuredShot`
+  sessions and rejected with `INVALID_INPUT` on `PureReasoning` (plus fixture
+  `latency` sessions in NSHM). `StructuredShotTask { prompt, output_schema,
   deadline: Option<Duration> }` is carried by `TurnRequest::StructuredShot`.
   `StructuredShotSupport { output_schema }` is the only StructuredShot-scoped
   support shape; `all(level)` sets that field and `is_supported()` checks only it.
+- **Dependency ranges.** Publishable crates (`crates/agents-hub/Cargo.toml`) and
+  internal fixtures (`crates/agents-hub-fixtures/Cargo.toml`) declare external SDK
+  dependencies with SemVer caret ranges rather than exact `=` pins; CI enforces
+  that policy via `tooling/semver/check.mjs` and `tooling/ci/sdk-updates.mjs`.
+  Manifest files remain the sole source for range and toolchain values.
 - **Manifest and discovery.** The embedded `harnesses.json` uses schema version 2:
   `Manifest { version: 2, entries: Vec<Entry> }`, ordered
   `bindings: Vec<ProfileBinding>`, optional host-level `catalog`, and
@@ -52,9 +60,38 @@ fixture test plans and raw measurement logs live with the code or local evidence
   enables all seven and the default feature set is core-only. Built-in profile
   overrides are `[Agentic]` for ACP, Claude, DSH and PiRPC; `[Agentic,
   StructuredShot]` for Codex; `[PureReasoning]` for omp RPC; and
-  `[StructuredShot]` for omp StructuredShot. `omp-structured-shot` uses
+  `[StructuredShot]` for omp StructuredShot. `supports_model_selection()` is
+  `true` for `codex`, `omp-structured-shot`, `dsh` and `claude`, and `false` for
+  `acp`, `omp-rpc` and `pi-rpc` (ACP `configOptions` selection for `opencode` and
+  `kimi` is deferred beyond the initial release). `omp-structured-shot` uses
   `Transport::Headless { protocol: "omp-headless", args }`, declares streaming and
-  cancel, and reports `StructuredShotSupport.output_schema = Supported`.
+  cancel, and reports `StructuredShotSupport.output_schema = Supported`. `acp`
+  uses `SESSION_BUDGET` of `30s` and `HANDSHAKE_BUDGET` of `45s`. `dsh` resolves
+  its default model dynamically via `dsh --profile sdk --dump-config` (no
+  hardcoded model identifier) and maps resolution failure to sanitized
+  `PROBE_FAILED`.
+- **Provider-scoped environment forwarding.** The shared non-secret
+  `ENV_ALLOWLIST` in `crates/agents-hub/src/supervise/env.rs` contains 32 entries
+  (including `OMP_PROFILE` and `PI_CONFIG_DIR`). Separately from `ENV_ALLOWLIST`,
+  `provider_api_key_env_name` validates ASCII `[a-zA-Z0-9_-]+` provider slugs
+  (`deepseek-official` maps to `DEEPSEEK_API_KEY`; other slugs replace `-` with
+  `_`, uppercase ASCII, and append `_API_KEY`), and `append_provider_api_key_env`
+  appends only the single matching non-empty host key (with fallback from
+  `minimax-code-cn` to `MINIMAX_API_KEY` when `MINIMAX_CODE_CN_API_KEY` is unset
+  or empty and not already present). Provider-scoped API keys are forwarded only
+  to real host-authenticated child processes in `dsh` (`ModelConfig::Official`),
+  `omp-rpc` host-auth, and `omp-structured-shot` when the provider is known —
+  never in loopback mode, never in isolated tests, and never exposed in NSHM,
+  logs, argv or refusals.
+- **omp RPC host-auth and loopback coexistence.** `omp-rpc` keeps the 8-step
+  prelude seal intact across both modes. Host-auth uses real host model metadata
+  and forwards only the single matching provider API key when the provider is
+  known; synthetic `models.yml` generation is restricted to loopback and isolated
+  test paths. `get_available_models` uses the catalog timeout and bounded drained
+  stderr.
+- **Discovery probe timeout reclaim.** When a login-shell probe batch exceeds
+  `ProbeEnv.deadline`, `run_batch` captures the `ReclaimProof` from process
+  reclaim and records its cleanup/proof class in `ProbeFailure.detail`.
 - **StructuredShot deadline.** A task deadline is optional. Rust accepts any
   nonzero `Duration` up to one hour, including sub-millisecond values; NSHM
   `TurnRequestView.deadlineMs` accepts `1..=3_600_000` milliseconds. A supplied
@@ -63,18 +100,24 @@ fixture test plans and raw measurement logs live with the code or local evidence
   runs without a deadline. Expiry cancels and reclaims the driver turn before
   returning `TIMEOUT`. Deadline enforcement is not a `StructuredShotSupport`
   level.
-- **omp StructuredShot isolation.** Each turn creates a private `0700` guard
-  directory containing a `0600` schema file and an isolated `0700` `HOME`, spawns
-  one fresh `omp --mode json` process, writes the prompt only to stdin, and closes
-  stdin. Host `HOME`, XDG and `OMP_AGENT_DIR` state is removed, and
-  `PI_CODING_AGENT_DIR` is not forwarded. Bounded NDJSON parsing accepts only the
-  last non-error `tool_execution_end` record whose `toolName` is `yield` before
-  `agent_end`, and emits it as exactly one final `TurnFrame::Text`. Exit `0`
-  succeeds only with a valid yield and `agent_end`; exit `2` maps to
-  `INVALID_INPUT`; exits `1`, `3` and `4` map to `PROTOCOL_ERROR`; missing or
-  unexpected status is `PROTOCOL_ERROR`. `--max-time` is not used. Raw host
-  records, stderr, paths, argv, environment, PIDs and session headers never enter
-  frames, DTOs or refusals.
+- **omp StructuredShot isolation.** Each turn creates a private `0700`
+  `TurnGuard` directory holding only the `0600` `schema.json`, `0600`
+  `overlay.yml`, and the probe temp `cwd`, spawns one fresh `omp --mode json`
+  process with a no-fallback config overlay and optional `--model` selection,
+  writes the prompt only to stdin, and closes stdin. Ambient host config env
+  (`HOME`, `XDG_*`, `OMP_AGENT_DIR`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE`,
+  `PI_CONFIG_DIR`) is preserved via `non_secret_env()`, and only the single
+  matching `<PROVIDER>_API_KEY` is forwarded when `options.model.provider` is
+  known (never unrelated credentials and never in isolated tests). Bounded
+  NDJSON parsing supports multi-`agent_end` retry
+  recovery, accepts only the last non-error `tool_execution_end` record whose
+  `toolName` is `yield` before `agent_end`, unwraps `result.details` envelopes,
+  and emits the result as exactly one final `TurnFrame::Text`. Stderr is
+  sanitized before any error reporting. Exit `0` succeeds only with a valid yield
+  and `agent_end`; exit `2` maps to `INVALID_INPUT`; exits `1`, `3` and `4` map
+  to `PROTOCOL_ERROR`; missing or unexpected status is `PROTOCOL_ERROR`.
+  `--max-time` is not used. Raw host records, stderr, paths, argv, environment,
+  PIDs and session headers never enter frames, DTOs or refusals.
 - **Support honesty.** `Capabilities` and `CapabilitySupportSet` carry exactly
   `streaming`, `cancel`, `permission_policy`, `mcp_injection` and `resume` in
   `Capabilities::NAMES` order. `CapabilitySupport` is closed to `Supported`,
@@ -101,13 +144,21 @@ fixture test plans and raw measurement logs live with the code or local evidence
   structured report. Its probe check asserts `ProbeReport.profile` and
   `ProbeReport.structured_shot_support` consistency. Real-binary conformance for
   `Transport::Headless` is explicitly `Unsupported`; deterministic fixture tests
-  cover the omp binding, private schema/HOME handling, final-yield framing, exit
-  mapping, cancellation, deadline reclaim and auth-environment isolation.
+  cover the omp binding, private `TurnGuard` schema/overlay handling, final-yield
+  framing, exit mapping, cancellation, deadline reclaim and auth-environment
+  isolation.
 - **Verification boundary.** `omp-structured-shot` is documented as `Supported`
-  for schema-constrained output from deterministic fixture evidence and prior
-  Stage 0 evidence. Live authenticated `omp` yield and authentication-environment
-  behavior remain unverified; no live provider, network or credential call is part
-  of this contract's evidence.
+  for schema-constrained output from deterministic fixture evidence. Real-machine
+  live verification passed for `omp` (`list_models`, host-auth `pure_reasoning`,
+  bare unwrapped `structured_shot`, and `agentic` ACP within the `30s` session
+  budget) and `dsh` (`agentic` `Official` via `--dump-config`), with clean
+  `ReclaimProof`s. `codex` `list_models` passed (turns stalled past `60s` on this
+  host after `thread/start` and `turn/start` succeeded); `opencode` `list_models`
+  passed (`opencode acp` requires provider auth env vars not forwarded by
+  `AcpDriver` for `0.1.0`); `kimi` `list_models` passed (upstream `kimi 2.7.2`
+  ACP returned `end_turn` with zero message chunks); `claude` and `pi` are
+  absent on this host (fixture-verified only). Fixture evidence makes no live
+  provider, network or credential claim.
 
 ## Invariants
 
@@ -169,12 +220,28 @@ fixture test plans and raw measurement logs live with the code or local evidence
   destination matching the consumer's consent. Any mismatch refuses before the
   prompt is written with a stable refusal code and zero prompt writes.
 - **StructuredShot isolation.** The omp headless driver owns one process and one
-  private schema/HOME guard per turn, emits only the final valid yield, maps exit
+  private `TurnGuard` directory per turn (`0600` `schema.json`, `0600`
+  `overlay.yml`, and temp `cwd`), emits only the final valid yield, maps exit
   status deterministically, and proves reclaim on success, refusal, cancellation,
   timeout and close.
-- **Optional deadline.** A StructuredShot deadline is per turn, never a
-  support-level capability. Absence is valid and does not introduce an implicit
-  timeout.
+- **Cross-mode model selection.** `SessionOptions.model` and NSHM
+  `ContractView.model` are admitted on both `Agentic` and `StructuredShot`
+  sessions, rejected with `INVALID_INPUT` on `PureReasoning` (and fixture
+  `latency` sessions in NSHM), and gated by `Driver::supports_model_selection()`
+  before any spawn (`UNSUPPORTED` when `false`).
+- **Provider-scoped secret boundary.** `ENV_ALLOWLIST` never carries credential-
+  shaped keys. Single-provider `<PROVIDER>_API_KEY` forwarding passes through
+  `provider_api_key_env_name` and `append_provider_api_key_env` only for real
+  host-authenticated child processes (`dsh` `ModelConfig::Official`, `omp-rpc`
+  host-auth, and `omp-structured-shot` with a known provider). Loopback and
+  isolated test paths never receive provider API keys, and key values never enter
+  NSHM DTOs, logs, argv or refusal messages.
+- **No hardcoded runtime model ids.** `dsh` derives its default model from
+  `dsh --profile sdk --dump-config` at runtime rather than a hardcoded model
+  literal; resolution failures return sanitized `PROBE_FAILED`.
+- **SemVer caret dependency policy.** External SDK dependencies in publishable
+  and fixture Cargo manifests use SemVer caret ranges (no exact `=` pins),
+  verified by CI tooling.
 - **Supervision and reclaim.** Closing stdin is not reclaim proof. Cancel and
   close always run the reclaim ladder, and failed or unverified proof is retained
   rather than discarded.
@@ -257,7 +324,12 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `src/events.rs`, `src/latency.rs`, `src/fixture_process.rs`, and `tests/`
 - `crates/agents-hub-conformance/src/` and `tests/conformance.rs`
 - `crates/agents-hub-loopback/src/` and `tests/`
-- Decision record: `.agents/adr/implemented/architecture/2026-12-20-structured-shot-kernel.md`
+- **Optional deadline.** A StructuredShot deadline is per turn, never a
+  support-level capability. Absence is valid and does not introduce an implicit
+  timeout.
+- **Decision records.**
+  - `.agents/adr/implemented/architecture/2026-12-20-structured-shot-kernel.md`
+  - `.agents/adr/implemented/architecture/2026-12-21-host-auth-model-selection-and-caret-ranges.md`
 
 ## Change obligations
 
@@ -270,7 +342,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   conformance handling, public docs and this page. A `Supported` level requires
   named evidence and an explicit disclosure when live authenticated behavior is
   unverified.
-- Changing `Transport::Headless`, omp argv, schema/HOME isolation, NDJSON bounds,
+- Changing `Transport::Headless`, omp argv, `TurnGuard` schema/overlay isolation, NDJSON bounds,
   final-yield selection, exit mapping or reclaim behavior updates the driver,
   fixture and regression tests, conformance handling, public docs, the ADR and
   this page together.

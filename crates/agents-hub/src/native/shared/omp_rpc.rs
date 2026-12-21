@@ -124,6 +124,81 @@ impl RpcWriteObservation {
     }
 }
 
+fn is_loopback_base_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.trim() != url
+        || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let valid_port = |port: &str| {
+        !port.is_empty()
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port > 0)
+    };
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(valid_port) {
+            return false;
+        }
+        return host.parse::<std::net::Ipv6Addr>().is_ok_and(|addr| {
+            addr.is_loopback()
+                || addr.is_unspecified()
+                || addr
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        });
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
+        return false;
+    }
+    if let Some(port) = port
+        && !valid_port(port)
+    {
+        return false;
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback() || v4.is_unspecified();
+    }
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case("localhost")
+}
+
+fn strip_isolated_home_env(env: &mut Vec<(String, OsString)>) {
+    env.retain(|(name, _)| {
+        !matches!(
+            name.as_str(),
+            "HOME"
+                | "OMP_AGENT_DIR"
+                | "OMP_PROFILE"
+                | "PI_CONFIG_DIR"
+                | "PI_CODING_AGENT_DIR"
+                | "XDG_CONFIG_HOME"
+                | "XDG_CACHE_HOME"
+                | "XDG_DATA_HOME"
+                | "XDG_STATE_HOME"
+                | "XDG_RUNTIME_DIR"
+        )
+    });
+}
+
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
         code,
@@ -254,6 +329,63 @@ impl Default for OmpRpcDriver {
 }
 
 impl OmpRpcDriver {
+    fn open_with_isolation(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+        isolate_home: bool,
+    ) -> Result<Box<dyn Session>, Refused> {
+        crate::contracts::validate_session_options(self, &options)?;
+        let verified = registry.resolve(runtime)?;
+        registry.revalidate(runtime)?;
+        if options.profile != SessionProfile::PureReasoning {
+            return Err(refused(
+                Refusal::Unsupported,
+                "omp RPC supports only PureReasoning sessions",
+            ));
+        }
+        let binding = verified
+            .binding_for_profile(options.profile)
+            .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no binding for profile"))?;
+        if !matches!(&binding.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
+        {
+            return Err(refused(
+                Refusal::Unsupported,
+                "runtime transport is not omp RPC",
+            ));
+        }
+        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+            refused(
+                Refusal::InvalidInput,
+                "omp RPC working directory is missing",
+            )
+        })?;
+        if !cwd.is_dir() {
+            return Err(refused(
+                Refusal::InvalidInput,
+                "omp RPC working directory is not a directory",
+            ));
+        }
+        Ok(Box::new(OmpRpcSession {
+            handle: SessionHandle::mint(),
+            capabilities: declared_capabilities(),
+            timeouts: self.timeouts,
+            writes: Arc::new(RpcWriteObservation::default()),
+            runtime: runtime.clone(),
+            registry: registry.clone(),
+            isolate_home,
+            closed: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            cancel_complete: AsyncMutex::new(None),
+            cancel_requested: AtomicBool::new(false),
+            cancel_notify: Arc::new(Notify::new()),
+            turning: AsyncMutex::new(()),
+            process: AsyncMutex::new(None),
+            close_proof: AsyncMutex::new(None),
+        }))
+    }
+
     /// Creates a driver with the finite kernel deadlines.
     #[must_use]
     pub fn new() -> Self {
@@ -475,7 +607,7 @@ async fn read_catalog(
         })?;
     let (tree, stdio) = spawned.into_parts();
     let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
-    let mut stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
+    let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
     let (sender, frames) = mpsc::channel(64);
     let reader = tokio::spawn(read_frames(stdio.stdout, sender));
     /* Catalog read never sends an assistant message; identity observation is inert. */
@@ -491,6 +623,7 @@ async fn read_catalog(
         tree: Some(tree),
         frames,
         reader,
+        stderr_task: Some(stderr_task),
         next_id: 0,
         ready: false,
         inbox_failure: None,
@@ -530,7 +663,9 @@ async fn read_catalog(
     .unwrap_or_else(|_| Err(Refused::from(Refusal::Timeout)));
     match result {
         Ok(providers) => {
-            stderr_task.abort();
+            if let Some(task) = process.stderr_task.take() {
+                task.abort();
+            }
             let proof = reclaim_process(
                 process,
                 ReclaimReason::Shutdown,
@@ -550,12 +685,6 @@ async fn read_catalog(
                 AbortObservation::NotRequested,
             )
             .await;
-            if tokio::time::timeout(Duration::from_millis(100), &mut stderr_task)
-                .await
-                .is_err()
-            {
-                stderr_task.abort();
-            }
             let reclaim = ensure_reclaimed(proof);
             let state = stderr_state
                 .lock()
@@ -651,53 +780,7 @@ impl Driver for OmpRpcDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
-        let verified = registry.resolve(runtime)?;
-        registry.revalidate(runtime)?;
-        if options.profile != SessionProfile::PureReasoning {
-            return Err(refused(
-                Refusal::Unsupported,
-                "omp RPC supports only PureReasoning sessions",
-            ));
-        }
-        let binding = verified
-            .binding_for_profile(options.profile)
-            .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no binding for profile"))?;
-        if !matches!(&binding.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
-        {
-            return Err(refused(
-                Refusal::Unsupported,
-                "runtime transport is not omp RPC",
-            ));
-        }
-        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
-            refused(
-                Refusal::InvalidInput,
-                "omp RPC working directory is missing",
-            )
-        })?;
-        if !cwd.is_dir() {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "omp RPC working directory is not a directory",
-            ));
-        }
-        Ok(Box::new(OmpRpcSession {
-            handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
-            timeouts: self.timeouts,
-            writes: Arc::new(RpcWriteObservation::default()),
-            runtime: runtime.clone(),
-            registry: registry.clone(),
-            closed: AtomicBool::new(false),
-            active: AtomicBool::new(false),
-            cancel_complete: AsyncMutex::new(None),
-            cancel_requested: AtomicBool::new(false),
-            cancel_notify: Arc::new(Notify::new()),
-            turning: AsyncMutex::new(()),
-            process: AsyncMutex::new(None),
-            close_proof: AsyncMutex::new(None),
-        }))
+        self.open_with_isolation(runtime, registry, options, false)
     }
 }
 
@@ -764,7 +847,8 @@ impl Driver for OmpRpcCatalogDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        self.base().open(runtime, registry, options).await
+        self.base()
+            .open_with_isolation(runtime, registry, options, true)
     }
 }
 
@@ -1084,6 +1168,7 @@ struct Process {
     tree: Option<ProcessTree>,
     frames: mpsc::Receiver<FrameEvent>,
     reader: JoinHandle<()>,
+    stderr_task: Option<JoinHandle<()>>,
     next_id: u64,
     ready: bool,
     inbox_failure: Option<Refusal>,
@@ -1094,6 +1179,9 @@ struct Process {
 impl Drop for Process {
     fn drop(&mut self) {
         self.reader.abort();
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
         if let Some(run_dir) = self.run_dir.take() {
             let _ = fs::remove_dir_all(run_dir);
         }
@@ -1428,7 +1516,7 @@ async fn run_prelude(
         "models",
         "get_available_models",
         Map::new(),
-        timeouts.command,
+        timeouts.catalog,
         cancel_requested,
         cancel_notify,
         consent,
@@ -1568,10 +1656,10 @@ fn render_models(consent: &Destination) -> String {
     .join("\n")
 }
 
-fn render_overlay(consent: &Destination) -> String {
+fn render_overlay(consent: &Destination, isolate_home: bool) -> String {
     let quoted = |value: &str| serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned());
     let pinned = format!("{}/{}", consent.provider, consent.model_id);
-    [
+    let mut lines = vec![
         "enabledModels:".to_owned(),
         format!("  - {}", quoted(&pinned)),
         "retry:".to_owned(),
@@ -1580,9 +1668,13 @@ fn render_overlay(consent: &Destination) -> String {
         "providers:".to_owned(),
         format!("  {}:", quoted(&consent.provider)),
         "    serverSideFallback: false".to_owned(),
-        format!("    api: {}", quoted(&consent.api)),
-        format!("    baseUrl: {}", quoted(&consent.base_url)),
-        format!("    model: {}", quoted(&consent.model_id)),
+    ];
+    if isolate_home {
+        lines.push(format!("    api: {}", quoted(&consent.api)));
+        lines.push(format!("    baseUrl: {}", quoted(&consent.base_url)));
+        lines.push(format!("    model: {}", quoted(&consent.model_id)));
+    }
+    lines.extend([
         "advisor:".to_owned(),
         "  enabled: false".to_owned(),
         "magicKeywords:".to_owned(),
@@ -1596,8 +1688,8 @@ fn render_overlay(consent: &Destination) -> String {
         "telemetry:".to_owned(),
         "  otlpExportEnabled: false".to_owned(),
         String::new(),
-    ]
-    .join("\n")
+    ]);
+    lines.join("\n")
 }
 
 fn ensure_reclaimed(proof: ReclaimProof) -> Result<(), Refused> {
@@ -1635,6 +1727,13 @@ async fn reclaim_process(
             },
         },
     };
+    if let Some(mut stderr_task) = process.stderr_task.take()
+        && tokio::time::timeout(Duration::from_millis(100), &mut stderr_task)
+            .await
+            .is_err()
+    {
+        stderr_task.abort();
+    }
     if let Some(run_dir) = process.run_dir.take() {
         let _ = fs::remove_dir_all(run_dir);
     }
@@ -1691,6 +1790,7 @@ pub struct OmpRpcSession {
     writes: Arc<RpcWriteObservation>,
     runtime: RuntimeHandle,
     registry: RuntimeRegistry,
+    isolate_home: bool,
     closed: AtomicBool,
     active: AtomicBool,
     cancel_complete: AsyncMutex<Option<std::result::Result<(), Refusal>>>,
@@ -1724,7 +1824,10 @@ impl OmpRpcSession {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
         let run_dir = create_run_dir()?;
-        let result = Self::create_process_in(&verified, &run_dir, consent).await;
+        let isolate_home = self.isolate_home
+            || is_loopback_base_url(&consent.base_url)
+            || !pure_omp::readable_base_url(&consent.base_url);
+        let result = Self::create_process_in(&verified, &run_dir, consent, isolate_home).await;
         match result {
             Ok(mut process) => {
                 process.run_dir = Some(run_dir);
@@ -1741,6 +1844,7 @@ impl OmpRpcSession {
         verified: &VerifiedRuntime,
         cwd: &Path,
         consent: &Destination,
+        isolate_home: bool,
     ) -> Result<Process, Refused> {
         let env_file = cwd.join(".env");
         let overlay_file = cwd.join("overlay.yml");
@@ -1750,18 +1854,20 @@ impl OmpRpcSession {
                 "omp RPC run directory cannot be prepared",
             )
         })?;
-        let overlay = render_overlay(consent);
+        let overlay = render_overlay(consent, isolate_home);
         fs::write(&overlay_file, overlay)
             .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC overlay cannot be written"))?;
-        let models_dir = cwd.join(".omp/agent");
-        fs::create_dir_all(&models_dir).map_err(|_| {
-            refused(
-                Refusal::SpawnFailed,
-                "omp RPC catalog directory cannot be written",
-            )
-        })?;
-        fs::write(models_dir.join("models.yml"), render_models(consent))
-            .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC catalog cannot be written"))?;
+        if isolate_home {
+            let models_dir = cwd.join(".omp/agent");
+            fs::create_dir_all(&models_dir).map_err(|_| {
+                refused(
+                    Refusal::SpawnFailed,
+                    "omp RPC catalog directory cannot be written",
+                )
+            })?;
+            fs::write(models_dir.join("models.yml"), render_models(consent))
+                .map_err(|_| refused(Refusal::SpawnFailed, "omp RPC catalog cannot be written"))?;
+        }
         let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
         let pinned_model = format!("{}/{}", consent.provider, consent.model_id);
         let overlay_arg = overlay_path.to_string_lossy().into_owned();
@@ -1795,11 +1901,15 @@ impl OmpRpcSession {
         let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
 
         let mut env = non_secret_env();
-        env.retain(|(name, _)| name != "OMP_AGENT_DIR");
-        env.push(("HOME".to_owned(), cwd.as_os_str().to_owned()));
+        if isolate_home {
+            strip_isolated_home_env(&mut env);
+            env.push(("HOME".to_owned(), cwd.as_os_str().to_owned()));
+        } else {
+            crate::supervise::env::append_provider_api_key_env(&mut env, &consent.provider);
+        }
 
-        let spawned = Supervisor::new()
-            .spawn(SpawnSpec {
+        let (spawned, stderr) = Supervisor::new()
+            .spawn_with_stderr(SpawnSpec {
                 program: verified.canonical.as_path(),
                 args: &args,
                 cwd,
@@ -1815,6 +1925,8 @@ impl OmpRpcSession {
                 source: Some(Box::new(error)),
             })?;
         let (tree, stdio) = spawned.into_parts();
+        let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
+        let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
         let (sender, frames) = mpsc::channel(64);
         let reader = tokio::spawn(read_frames(stdio.stdout, sender));
         Ok(Process {
@@ -1823,6 +1935,7 @@ impl OmpRpcSession {
             tree: Some(tree),
             frames,
             reader,
+            stderr_task: Some(stderr_task),
             next_id: 0,
             ready: false,
             inbox_failure: None,
@@ -2104,6 +2217,7 @@ mod tests {
             writes: Arc::new(super::RpcWriteObservation::default()),
             runtime: crate::RuntimeHandle::mint(),
             registry: RuntimeRegistry::new(),
+            isolate_home: false,
             closed: AtomicBool::new(true),
             active: AtomicBool::new(false),
             cancel_complete: Mutex::new(None),
@@ -2477,7 +2591,7 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "http://127.0.0.1:43117/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent)
+        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, true)
             .await
             .expect("spawn");
         assert!(
@@ -2544,6 +2658,287 @@ mod tests {
         assert!(catalog.contains("- id: \"synthetic-model\""));
         assert!(!catalog.contains("apiKey"));
         assert!(!catalog.contains("https://"));
+    }
+
+    #[test]
+    fn strip_isolated_home_env_removes_all_host_config_and_profile_vars() {
+        use std::ffi::OsString;
+        let mut env = vec![
+            ("PATH".to_owned(), OsString::from("/usr/bin")),
+            ("HOME".to_owned(), OsString::from("/host/home")),
+            ("OMP_AGENT_DIR".to_owned(), OsString::from("/host/omp")),
+            ("OMP_PROFILE".to_owned(), OsString::from("work")),
+            ("PI_CONFIG_DIR".to_owned(), OsString::from("/host/pi")),
+            (
+                "PI_CODING_AGENT_DIR".to_owned(),
+                OsString::from("/host/pi-coding"),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                OsString::from("/host/xdg/config"),
+            ),
+            (
+                "XDG_CACHE_HOME".to_owned(),
+                OsString::from("/host/xdg/cache"),
+            ),
+            ("XDG_DATA_HOME".to_owned(), OsString::from("/host/xdg/data")),
+            (
+                "XDG_STATE_HOME".to_owned(),
+                OsString::from("/host/xdg/state"),
+            ),
+            (
+                "XDG_RUNTIME_DIR".to_owned(),
+                OsString::from("/host/xdg/run"),
+            ),
+            (
+                "HTTPS_PROXY".to_owned(),
+                OsString::from("http://127.0.0.1:9"),
+            ),
+        ];
+        super::strip_isolated_home_env(&mut env);
+        assert_eq!(
+            env,
+            vec![
+                ("PATH".to_owned(), OsString::from("/usr/bin")),
+                (
+                    "HTTPS_PROXY".to_owned(),
+                    OsString::from("http://127.0.0.1:9")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn is_loopback_base_url_checks_strict_host_and_port() {
+        for url in [
+            "http://127.0.0.1/v1",
+            "http://127.0.0.1:43117/v1",
+            "http://127.0.0.2/v1",
+            "http://0.0.0.0/v1",
+            "https://127.0.0.1:8443/v1?x=1",
+            "http://localhost/v1",
+            "http://localhost./v1",
+            "http://localhost:8080/v1",
+            "HTTPS://LOCALHOST:443/v1",
+            "http://LocalHost/v1",
+            "http://[::1]/v1",
+            "http://[::1]:8080/v1",
+            "http://[0:0:0:0:0:0:0:1]/v1",
+            "http://[::ffff:127.0.0.1]/v1",
+            "http://[::]/v1",
+            "https://[::1]:443/v1#frag",
+            "http://127.0.0.1",
+            "http://localhost",
+            "http://[::1]",
+        ] {
+            assert!(
+                super::is_loopback_base_url(url),
+                "expected loopback for {url:?}"
+            );
+        }
+        for url in [
+            "",
+            "http://",
+            "https://",
+            "127.0.0.1:8080",
+            "localhost:8080/v1",
+            "ftp://127.0.0.1/v1",
+            "file://localhost/etc/passwd",
+            "http://127.0.0.1.evil.example/v1",
+            "http://notlocalhost/v1",
+            "http://localhost../v1",
+            "http://localhost.evil.example/v1",
+            "https://api.stepfun.com/v1",
+            "http://user@127.0.0.1/v1",
+            "http://127.0.0.1@evil.example/v1",
+            "http://user:pass@localhost:8080/v1",
+            "http://[::1]:0/v1",
+            "http://[::1]:65536/v1",
+            "http://[::1]:+80/v1",
+            "http://[::1]:abc/v1",
+            "http://[::1/v1",
+            "http://::1/v1",
+            "http://[::2]/v1",
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:65536/v1",
+            "http://127.0.0.1:+80/v1",
+            "http://127.0.0.1:abc/v1",
+            "https://[:::]",
+            " http://127.0.0.1/v1",
+            "http://127.0.0.1/v1\n",
+        ] {
+            assert!(
+                !super::is_loopback_base_url(url),
+                "expected non-loopback for {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_auth_overlay_omits_synthetic_model_overrides() {
+        let consent = crate::Destination {
+            provider: "stepfun-cn".to_owned(),
+            model_id: "step-3.5-flash".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "https://api.stepfun.com/v1".to_owned(),
+        };
+        let host_overlay = super::render_overlay(&consent, false);
+        assert!(host_overlay.contains("enabledModels:\n  - \"stepfun-cn/step-3.5-flash\""));
+        assert!(host_overlay.contains("retry:\n  modelFallback: false\n  fallbackOn: any"));
+        assert!(host_overlay.contains("\"stepfun-cn\":\n    serverSideFallback: false"));
+        assert!(host_overlay.contains("advisor:\n  enabled: false"));
+        assert!(host_overlay.contains("magicKeywords:\n  enabled: false"));
+        assert!(
+            host_overlay.contains("models:\n  offline: true\n  noJudge: true\n  noSpotlight: true")
+        );
+        assert!(host_overlay.contains("update:\n  auto: false"));
+        assert!(host_overlay.contains("telemetry:\n  otlpExportEnabled: false"));
+        assert!(!host_overlay.contains("api:"));
+        assert!(!host_overlay.contains("baseUrl:"));
+        assert!(!host_overlay.contains("\n    model:"));
+        assert!(!host_overlay.contains("auth: none"));
+        assert!(!host_overlay.contains("maxTokens: 256"));
+
+        let loopback_overlay = super::render_overlay(&consent, true);
+        assert!(loopback_overlay.contains("api: \"openai-completions\""));
+        assert!(loopback_overlay.contains("baseUrl: \"https://api.stepfun.com/v1\""));
+        assert!(loopback_overlay.contains("model: \"step-3.5-flash\""));
+    }
+
+    #[cfg(all(unix, test))]
+    #[tokio::test]
+    async fn host_auth_spawn_skips_synthetic_models_yml_and_drains_stderr() {
+        let run_dir = super::create_run_dir().expect("run dir");
+        let transport = crate::Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        };
+        let verified = crate::VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![crate::SessionProfile::PureReasoning],
+                transport,
+            }],
+            None,
+            std::path::Path::new("/bin/sh"),
+        )
+        .expect("verified sh");
+        let consent = crate::Destination {
+            provider: "stepfun-cn".to_owned(),
+            model_id: "step-3.5-flash".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "https://api.stepfun.com/v1".to_owned(),
+        };
+        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, false)
+            .await
+            .expect("spawn");
+        assert_eq!(
+            std::fs::read_to_string(run_dir.join(".env")).expect(".env"),
+            "NULL_PROMPT=true\n"
+        );
+        let overlay = std::fs::read_to_string(run_dir.join("overlay.yml")).expect("overlay");
+        assert!(overlay.contains("serverSideFallback: false"));
+        assert!(!overlay.contains("baseUrl:"));
+        assert!(
+            !run_dir.join(".omp/agent/models.yml").exists(),
+            "host-auth path must not write synthetic models.yml"
+        );
+        let _proof = super::reclaim_process(
+            process,
+            super::ReclaimReason::Shutdown,
+            super::AbortObservation::NotRequested,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[cfg(all(unix, test))]
+    #[tokio::test]
+    async fn stderr_tail_drains_large_output_without_blocking_or_unbounded_buffer() {
+        let run_dir = super::create_run_dir().expect("run dir");
+        let transport = crate::Transport::Rpc {
+            protocol: "omp-rpc".to_owned(),
+            args: Vec::new(),
+        };
+        let verified = crate::VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![crate::SessionProfile::PureReasoning],
+                transport,
+            }],
+            None,
+            std::path::Path::new("/bin/sh"),
+        )
+        .expect("verified sh");
+        // Write > 128 KiB to stderr (exceeds default pipe buffers) via a short command.
+        let args = vec![
+            std::ffi::OsString::from("-c"),
+            std::ffi::OsString::from(
+                "i=0; while [ $i -lt 512 ]; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' >&2; i=$((i+1)); done",
+            ),
+        ];
+        let env = super::non_secret_env();
+        let (spawned, stderr) = super::Supervisor::new()
+            .spawn_with_stderr(super::SpawnSpec {
+                program: verified.canonical.as_path(),
+                args: &args,
+                cwd: &run_dir,
+                env: &env,
+                stdin: super::StdioMode::Piped,
+                stdout: super::StdioMode::Piped,
+                stderr: super::StdioMode::Piped,
+            })
+            .await
+            .expect("spawn");
+        let (tree, stdio) = spawned.into_parts();
+        let stderr_state = Arc::new(std::sync::Mutex::new(super::StderrTail::default()));
+        let stderr_task = tokio::spawn(super::drain_stderr(stderr, Arc::clone(&stderr_state)));
+        let (sender, frames) = tokio::sync::mpsc::channel(4);
+        let reader = tokio::spawn(super::read_frames(stdio.stdout, sender));
+        let process = super::Process {
+            run_dir: Some(run_dir),
+            stdin: Some(stdio.stdin),
+            tree: Some(tree),
+            frames,
+            reader,
+            stderr_task: Some(stderr_task),
+            next_id: 0,
+            ready: false,
+            inbox_failure: None,
+            matched_assistant: false,
+            consent: crate::Destination {
+                provider: "loopback".to_owned(),
+                model_id: "m".to_owned(),
+                api: "openai-completions".to_owned(),
+                base_url: "http://127.0.0.1:1/v1".to_owned(),
+            },
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if stderr_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .bytes
+                >= 512 * 256
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let proof = super::reclaim_process(
+            process,
+            super::ReclaimReason::Shutdown,
+            super::AbortObservation::NotRequested,
+        )
+        .await;
+        let _ = super::ensure_reclaimed(proof);
+        let tail = stderr_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(tail.bytes, 512 * 256);
+        assert_eq!(tail.tail.len(), super::MAX_STDERR_TAIL_BYTES);
     }
 
     #[test]
