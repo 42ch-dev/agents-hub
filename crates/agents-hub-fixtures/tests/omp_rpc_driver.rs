@@ -629,7 +629,7 @@ done
 }
 
 #[tokio::test]
-async fn catalog_lists_available_models_without_prompt_or_models_file() {
+async fn catalog_lists_available_models_with_inherited_caller_env_and_without_prompt_or_models_file() {
     let fixture = Fixture::new();
     let _host_env = HostEnv::set(
         fixture.env_guard(),
@@ -702,10 +702,17 @@ async fn catalog_lists_available_models_without_prompt_or_models_file() {
         env_object.get("HOME").and_then(Value::as_str),
         catalog_home.path().to_str()
     );
-    assert!(
-        !env_object.contains_key("OMP_AGENT_DIR"),
-        "isolated catalog HOME must omit ambient OMP_AGENT_DIR"
-    );
+    for (key, value) in [
+        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+        ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("HTTPS_PROXY", "http://127.0.0.1:9"),
+    ] {
+        assert_eq!(
+            env_object.get(key).and_then(Value::as_str),
+            Some(value),
+            "catalog child did not inherit caller env {key}"
+        );
+    }
 
     let pids: Vec<u32> = fs::read_to_string(catalog_home.path().join("fixture-pids"))
         .expect("fixture pids")
@@ -2102,7 +2109,7 @@ async fn attest_after_positive_turn_reads_prelude_without_writing_a_prompt() {
 }
 
 #[tokio::test]
-async fn fixture_environment_excludes_credentials_and_overlay_contains_only_consent() {
+async fn fixture_inherits_caller_env_and_overlay_contains_only_consent() {
     let fixture = Fixture::new();
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
@@ -2144,48 +2151,11 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     )
     .expect("env json");
     let env_object = env.as_object().expect("env object");
-    for (name, value) in SECRET_ENV {
-        assert!(
-            !env_object.contains_key(name),
-            "credential variable was forwarded: {name}"
-        );
-        assert!(
-            !env_object
-                .values()
-                .any(|entry| entry.as_str() == Some(value)),
-            "credential value leaked: {name}"
-        );
-    }
-    for stripped in [
-        "OMP_AGENT_DIR",
-        "OMP_PROFILE",
-        "PI_CONFIG_DIR",
-        "PI_CODING_AGENT_DIR",
-        "XDG_CONFIG_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_DATA_HOME",
-        "XDG_STATE_HOME",
-        "XDG_RUNTIME_DIR",
-    ] {
-        assert!(
-            !env_object.contains_key(stripped),
-            "isolated loopback spawn forwarded host config/profile variable: {stripped}"
-        );
-    }
-    for omitted in [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-        "SSL_CERT_FILE",
-    ] {
-        assert!(
-            !env_object.contains_key(omitted),
-            "isolated loopback spawn inherited unrelated variable: {omitted}"
+    for (name, value) in &vars {
+        assert_eq!(
+            env_object.get(*name).and_then(Value::as_str),
+            Some(*value),
+            "loopback child did not inherit caller env {name}"
         );
     }
     assert_eq!(
@@ -2198,16 +2168,30 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
         .expect("canonical child home"),
         fs::canonicalize(private_run_dir(&dir)).expect("canonical run dir")
     );
-    let args = fs::read_to_string(private_run_dir(&dir).join("fixture-args.json")).expect("args");
-    assert!(!args.contains("canary-secret-value"));
-    let overlay = fs::read_to_string(private_run_dir(&dir).join("overlay.yml")).expect("overlay");
-    assert!(!overlay.contains("canary-secret-value"));
+    let run_dir = private_run_dir(&dir);
+    let args = fs::read_to_string(run_dir.join("fixture-args.json")).expect("args");
+    let overlay = fs::read_to_string(run_dir.join("overlay.yml")).expect("overlay");
+    let prompts = fs::read_to_string(run_dir.join("fixture-prompts.log")).unwrap_or_default();
+    for expected in [
+        "\"loopback/synthetic-model\"",
+        "\"loopback\"",
+        "\"openai-completions\"",
+        "\"http://127.0.0.1:43117/v1\"",
+        "\"synthetic-model\"",
+    ] {
+        assert!(overlay.contains(expected), "overlay omitted consent field {expected}");
+    }
+    for (name, value) in &vars {
+        assert!(!args.contains(value), "argv recorded caller env {name}");
+        assert!(!overlay.contains(value), "overlay recorded caller env {name}");
+        assert!(!prompts.contains(value), "prompt log recorded caller env {name}");
+    }
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
 }
 
 #[tokio::test]
-async fn isolated_fixture_omits_unrelated_host_environment() {
+async fn fixture_inherits_unrelated_host_environment() {
     let fixture = Fixture::new();
     let mut vars = vec![
         (
@@ -2256,24 +2240,22 @@ async fn isolated_fixture_omits_unrelated_host_environment() {
         fs::read_to_string(private_run_dir(&dir).join("fixture-env.json")).expect("fixture env");
     let env: Value = serde_json::from_str(&env_text).expect("env json");
     let env_object = env.as_object().expect("env object");
-    for key in [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-        "NO_PROXY",
-        "no_proxy",
-        "OMP_AGENT_DIR",
-    ] {
-        assert!(
-            !env_object.contains_key(key),
-            "isolated fixture inherited unrelated variable: {key}"
+    for (key, value) in &vars {
+        assert_eq!(
+            env_object.get(*key).and_then(Value::as_str),
+            Some(*value),
+            "fixture did not inherit unrelated caller env {key}"
         );
     }
-    assert!(!env_text.contains("sentinel-proxy-pass"));
     let run_dir = private_run_dir(&dir);
+    let args = fs::read_to_string(run_dir.join("fixture-args.json")).expect("args");
+    let overlay = fs::read_to_string(run_dir.join("overlay.yml")).expect("overlay");
+    let prompts = fs::read_to_string(run_dir.join("fixture-prompts.log")).unwrap_or_default();
+    for (key, value) in &vars {
+        assert!(!args.contains(value), "argv recorded caller env {key}");
+        assert!(!overlay.contains(value), "overlay recorded caller env {key}");
+        assert!(!prompts.contains(value), "prompt log recorded caller env {key}");
+    }
     assert_eq!(
         fs::canonicalize(
             env_object
@@ -2784,7 +2766,7 @@ done
 }
 
 #[tokio::test]
-async fn catalog_driver_isolates_all_session_destination_without_credentials() {
+async fn catalog_driver_inherits_caller_env_and_keeps_private_consent_home() {
     let fixture = Fixture::new();
     let _host_env = HostEnv::set(
         fixture.env_guard(),
@@ -2841,8 +2823,20 @@ async fn catalog_driver_isolates_all_session_destination_without_credentials() {
         .expect("canonical child home"),
         fs::canonicalize(&run_dir).expect("canonical run dir")
     );
-    assert!(!env_object.contains_key("OMP_AGENT_DIR"));
-    assert!(!env_object.contains_key("STEPFUN_CN_API_KEY"));
+    for (key, value) in [
+        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-ambient"),
+        ("STEPFUN_CN_API_KEY", "stepfun-canary-key"),
+    ] {
+        assert_eq!(
+            env_object.get(key).and_then(Value::as_str),
+            Some(value),
+            "catalog child did not inherit caller env {key}"
+        );
+    }
+    let args = fs::read_to_string(run_dir.join("fixture-args.json")).expect("args");
+    let overlay = fs::read_to_string(run_dir.join("overlay.yml")).expect("overlay");
+    assert!(!args.contains("stepfun-canary-key"));
+    assert!(!overlay.contains("stepfun-canary-key"));
     assert_clean_proof(&session.close().await.expect("close"));
 }
 

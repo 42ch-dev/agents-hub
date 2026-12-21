@@ -276,6 +276,18 @@ async fn wait_for_file(path: &Path) {
     panic!("fixture never wrote {path:?}");
 }
 
+async fn wait_for_json_file(path: &Path) -> Value {
+    for _ in 0..1000 {
+        if let Ok(text) = fs::read_to_string(path)
+            && let Ok(value) = serde_json::from_str(&text)
+        {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture never wrote complete JSON to {path:?}");
+}
+
 async fn assert_no_group_members(pgid: u32) {
     for _ in 0..500 {
         if group_members(pgid).is_empty() {
@@ -979,9 +991,8 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
         )
         .await
         .expect("open resumed claude session with MCP config");
-    wait_for_file(&dir.join("fixture-args.json")).await;
-    let args_text = fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args");
-    let args: Value = serde_json::from_str(&args_text).expect("args json");
+    let args = wait_for_json_file(&dir.join("fixture-args.json")).await;
+    let args_text = args.to_string();
     let args = args.as_array().expect("args array");
     let text_args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
     let resume_at = text_args
@@ -1031,11 +1042,7 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
             0o700
         );
     }
-    wait_for_file(&dir.join("fixture-mcp-config.json")).await;
-    let config: Value = serde_json::from_str(
-        &fs::read_to_string(dir.join("fixture-mcp-config.json")).expect("fixture mcp config"),
-    )
-    .expect("fixture mcp config JSON");
+    let config = wait_for_json_file(&dir.join("fixture-mcp-config.json")).await;
     assert_eq!(
         config,
         json!({
@@ -1057,9 +1064,7 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
             }
         })
     );
-    wait_for_file(&dir.join("fixture-env.json")).await;
-    let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
-    let env: Value = serde_json::from_str(&env_text).expect("fixture env JSON");
+    let env = wait_for_json_file(&dir.join("fixture-env.json")).await;
     let env = env.as_object().expect("fixture env object");
     assert_eq!(
         env.get("MCP_FIXTURE_VALUE").and_then(Value::as_str),
@@ -1122,11 +1127,7 @@ async fn mcp_config_is_removed_on_early_error_and_turn_error() {
         )
         .await
         .expect("open malformed claude session");
-    wait_for_file(&dir.join("fixture-args.json")).await;
-    let args: Value = serde_json::from_str(
-        &fs::read_to_string(dir.join("fixture-args.json")).expect("fixture args"),
-    )
-    .expect("args json");
+    let args = wait_for_json_file(&dir.join("fixture-args.json")).await;
     let args = args.as_array().expect("args array");
     let text_args: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
     let config_at = text_args
