@@ -1,14 +1,10 @@
 //! Opaque runtime, capability, discovery and refusal views for Native Shell.
 
-use agents_hub::catalog::{safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name};
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
-};
 use agents_hub::{
-    AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, CatalogSource, ClientInfo,
-    DriverId, McpServer, McpTransport, ModelCatalog, ModelInfo, ProfileBindingAdaptation,
-    ProviderInfo, PureReasoningSupport, Refusal, SessionProfile, StopReason, StructuredShotSupport,
-    TurnOutcome,
+    AbortObservation, AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, Cleanup,
+    ClientInfo, DriverId, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelInfo,
+    ProfileBindingAdaptation, ProviderInfo, PureReasoningSupport, ReclaimClass, ReclaimProof,
+    ReclaimReason, Refusal, SessionProfile, StopReason, StructuredShotSupport, TreeExit, TurnOutcome,
 };
 use nsh_core::element::{Arg, JsError, JsIn, JsObject, PropEnum, PropError, TsTypes};
 use serde_json::Value;
@@ -167,8 +163,7 @@ impl From<Adaptation> for AdaptationView {
             catalog_available: adaptation.catalog_available,
             catalog_source: adaptation
                 .catalog_source
-                .map(catalog_source_name)
-                .map(str::to_owned),
+                .map(|source| source.as_str().to_owned()),
         }
     }
 }
@@ -217,21 +212,15 @@ pub struct AcpAgentSpecView {
 
 impl From<ClientInfoView> for ClientInfo {
     fn from(info: ClientInfoView) -> Self {
-        Self {
-            name: info.name,
-            version: info.version,
-        }
+        Self::new(info.name, info.version)
     }
 }
 
 impl From<AcpAgentSpecView> for AcpAgentSpec {
     fn from(spec: AcpAgentSpecView) -> Self {
-        Self {
-            id: spec.id,
-            program: spec.program,
-            argv: spec.argv,
-            client_info: spec.client_info.map(Into::into),
-        }
+        Self::new(spec.id, spec.program)
+            .with_argv(spec.argv)
+            .with_client_info(spec.client_info.map(Into::into))
     }
 }
 
@@ -305,10 +294,7 @@ pub struct ModelSelectionView {
 
 impl From<ModelSelectionView> for agents_hub::ModelSelection {
     fn from(selection: ModelSelectionView) -> Self {
-        Self {
-            provider: selection.provider,
-            model_id: selection.model_id,
-        }
+        Self::new(selection.model_id).with_provider(selection.provider)
     }
 }
 
@@ -368,10 +354,7 @@ impl From<McpServerView> for McpServer {
                 url: server.url.unwrap_or_default(),
             },
         };
-        Self {
-            name: server.name,
-            transport,
-        }
+        Self::new(server.name, transport)
     }
 }
 
@@ -447,8 +430,6 @@ pub struct TurnRequestView {
 pub struct StopView {
     /// Stop reason variant name.
     pub reason: String,
-    /// Refusal code when the turn stopped on a refusal.
-    pub code: Option<RefusalCode>,
 }
 
 /// Reported token usage for one completed turn.
@@ -473,16 +454,14 @@ pub struct TurnOutcomeView {
 
 impl From<TurnOutcome> for TurnOutcomeView {
     fn from(outcome: TurnOutcome) -> Self {
-        let (reason, code) = match outcome.stop {
-            StopReason::EndTurn => ("end_turn", None),
-            StopReason::MaxTurns => ("max_turns", None),
-            StopReason::Cancelled => ("cancelled", None),
-            StopReason::Refused(refusal) => ("refused", RefusalCode::from_refusal(refusal)),
+        let reason = match outcome.stop {
+            StopReason::EndTurn => "end_turn",
+            StopReason::MaxTurns => "max_turns",
+            StopReason::Cancelled => "cancelled",
         };
         Self {
             stop: StopView {
                 reason: reason.to_owned(),
-                code,
             },
             usage: outcome.usage.map(|usage| UsageView {
                 input_tokens: usage.input_tokens,
@@ -517,34 +496,39 @@ pub struct ReclaimProofView {
 impl From<ReclaimProof> for ReclaimProofView {
     fn from(proof: ReclaimProof) -> Self {
         let class = match proof.class() {
-            agents_hub::supervise::ReclaimClass::Reclaimed => "reclaimed",
-            agents_hub::supervise::ReclaimClass::Cancelled => "cancelled",
-            agents_hub::supervise::ReclaimClass::Timeout => "timeout",
-            agents_hub::supervise::ReclaimClass::DescendantsAlive => "descendants_alive",
-            agents_hub::supervise::ReclaimClass::Unverified => "unverified",
+            ReclaimClass::Reclaimed => "reclaimed",
+            ReclaimClass::Cancelled => "cancelled",
+            ReclaimClass::Timeout => "timeout",
+            ReclaimClass::DescendantsAlive => "descendants_alive",
+            ReclaimClass::Unverified => "unverified",
+            _ => "unknown",
         };
         let (tree_exit, survivors) = match &proof.tree_exit {
             TreeExit::Gone => ("gone", 0),
             TreeExit::ZombiesOnly => ("zombies_only", 0),
             TreeExit::Alive { survivors } => ("alive", survivors.len()),
             TreeExit::Unverified => ("unverified", 0),
+            _ => ("unknown", 0),
         };
         let (cleanup, escalated_to_kill) = match proof.cleanup {
             Cleanup::Done { escalated_to_kill } => ("done", escalated_to_kill),
             Cleanup::Failed { .. } => ("failed", false),
             Cleanup::Skipped => ("skipped", false),
+            _ => ("unknown", false),
         };
         Self {
             reason: match proof.reason {
                 ReclaimReason::Shutdown => "shutdown",
                 ReclaimReason::Cancelled => "cancelled",
                 ReclaimReason::Timeout => "timeout",
+                _ => "unknown",
             }
             .to_owned(),
             leader_exit: match proof.leader_exit {
                 LeaderExit::NotObserved => "not_observed",
                 LeaderExit::Exited => "exited",
                 LeaderExit::Gone => "gone",
+                _ => "unknown",
             }
             .to_owned(),
             tree_exit: tree_exit.to_owned(),
@@ -553,6 +537,7 @@ impl From<ReclaimProof> for ReclaimProofView {
                 AbortObservation::NotRequested => "not_requested",
                 AbortObservation::Requested => "requested",
                 AbortObservation::Observed => "observed",
+                _ => "unknown",
             }
             .to_owned(),
             cleanup: cleanup.to_owned(),
@@ -792,17 +777,6 @@ pub struct CapabilitySupportView {
     pub resume: CapabilitySupport,
 }
 
-fn catalog_source_name(source: CatalogSource) -> &'static str {
-    match source {
-        CatalogSource::CodexModelList => "codex_model_list",
-        CatalogSource::OmpRpcAvailableModels => "omp_rpc_available_models",
-        CatalogSource::KimiProviderList => "kimi_provider_list",
-        CatalogSource::OpencodeModels => "opencode_models",
-        CatalogSource::DshDriverProfile => "dsh_driver_profile",
-        CatalogSource::Fixture => "unknown",
-    }
-}
-
 fn driver_name(driver: DriverId) -> &'static str {
     match driver {
         DriverId::Acp => "acp",
@@ -812,6 +786,7 @@ fn driver_name(driver: DriverId) -> &'static str {
         DriverId::OmpRpc => "omp_rpc",
         DriverId::OmpStructuredShot => "omp_structured_shot",
         DriverId::PiRpc => "pi_rpc",
+        _ => "unknown",
     }
 }
 
@@ -883,57 +858,31 @@ pub struct ModelCatalogView {
     pub readonly_reason: Option<String>,
 }
 
-impl ModelView {
-    fn safe_from(model: ModelInfo) -> Option<Self> {
-        if !safe_catalog_model_id(&model.model_id)
-            || model
-                .api
-                .as_deref()
-                .is_some_and(|api| !safe_catalog_name(api))
-            || model
-                .base_url
-                .as_deref()
-                .is_some_and(|url| !safe_catalog_base_url(url))
-        {
-            return None;
-        }
-        Some(Self {
+impl From<ModelInfo> for ModelView {
+    fn from(model: ModelInfo) -> Self {
+        Self {
             model_id: model.model_id,
             api: model.api,
             base_url: model.base_url,
-        })
+        }
     }
 }
 
-impl ProviderView {
-    fn safe_from(provider: ProviderInfo) -> Option<Self> {
-        if !safe_catalog_name(&provider.id) {
-            return None;
-        }
-        let models: Vec<ModelView> = provider
-            .models
-            .into_iter()
-            .filter_map(ModelView::safe_from)
-            .collect();
-        if models.is_empty() {
-            return None;
-        }
-        Some(Self {
+impl From<ProviderInfo> for ProviderView {
+    fn from(provider: ProviderInfo) -> Self {
+        Self {
             id: provider.id,
-            models,
-        })
+            models: provider.models.into_iter().map(Into::into).collect(),
+        }
     }
 }
 
 impl From<ModelCatalog> for ModelCatalogView {
     fn from(catalog: ModelCatalog) -> Self {
+        let catalog = catalog.sanitized();
         Self {
-            providers: catalog
-                .providers
-                .into_iter()
-                .filter_map(ProviderView::safe_from)
-                .collect(),
-            source: catalog_source_name(catalog.source).to_owned(),
+            providers: catalog.providers.into_iter().map(Into::into).collect(),
+            source: catalog.source.as_str().to_owned(),
             customizable: catalog.customizable,
             readonly_reason: catalog.readonly_reason,
         }

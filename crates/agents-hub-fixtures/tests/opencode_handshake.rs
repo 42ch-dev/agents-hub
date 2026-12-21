@@ -18,7 +18,7 @@ use agent_client_protocol::{Agent, ByteStreams, Client, on_receive_notification}
 use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{AbortObservation, ReclaimRequest, Supervisor};
+use agents_hub_dev::supervise::{AbortObservation, ReclaimRequest, Supervisor};
 use agents_hub::{
     CatalogBinding, Driver, PermissionMode, ProfileBinding, Refusal, RuntimeHandle,
     RuntimeRegistry, SessionOptions, SessionProfile, VerifiedRuntime,
@@ -98,7 +98,7 @@ impl Harness {
             deadline: Duration::from_secs(5),
             env: HashMap::new(),
         };
-        let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+        let report = Discovery::run(&manifest, &env, &registry).await;
         let discovered = report
             .candidates
             .iter()
@@ -561,7 +561,7 @@ async fn discover_diagnosis_target(
     let manifest = Manifest::parse(&format!(
         r#"{{"version":2,"entries":[{{"id":"{tool}","command":"{tool}","bindings":[{{"id":"acp","profiles":["agentic"],"transport":{{"acp":{{"args":[{args_json}]}}}}}}]}}]}}"#
     )).expect("diagnosis manifest");
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&manifest, &env, &registry).await;
     let verdict = report
         .candidates
         .into_iter()
@@ -571,6 +571,7 @@ async fn discover_diagnosis_target(
         Some(Discovered::NotInstalled) | None => Err(DiagnosisFailure::NotInstalled),
         Some(Discovered::UntrustedFile(_)) => Err(DiagnosisFailure::UntrustedFile),
         Some(Discovered::ProbeFailed(_)) => Err(DiagnosisFailure::ProbeFailed),
+        Some(_) => Err(DiagnosisFailure::ProbeFailed),
     }
 }
 
@@ -578,13 +579,13 @@ async fn discover_diagnosis_target(
 struct VersionProbe {
     text: String,
     status: Option<std::process::ExitStatus>,
-    proof: Option<agents_hub::supervise::ReclaimProof>,
+    proof: Option<agents_hub_dev::supervise::ReclaimProof>,
     elapsed: Duration,
 }
 
 impl VersionProbe {
     fn reclaimed(&self) -> bool {
-        use agents_hub::supervise::TreeExit;
+        use agents_hub_dev::supervise::TreeExit;
         self.proof
             .as_ref()
             .is_some_and(|proof| matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly))
@@ -601,14 +602,14 @@ async fn version_probe_in(program: &Path, home: &Path) -> VersionProbe {
     let env = private_probe_env(home);
     let cwd = std::env::temp_dir();
     let args = [std::ffi::OsString::from("--version")];
-    let spec = agents_hub::supervise::SpawnSpec {
+    let spec = agents_hub_dev::supervise::SpawnSpec {
         program,
         args: &args,
         cwd: &cwd,
         env: &env,
-        stdin: agents_hub::supervise::StdioMode::Piped,
-        stdout: agents_hub::supervise::StdioMode::Piped,
-        stderr: agents_hub::supervise::StdioMode::Null,
+        stdin: agents_hub_dev::supervise::StdioMode::Piped,
+        stdout: agents_hub_dev::supervise::StdioMode::Piped,
+        stderr: agents_hub_dev::supervise::StdioMode::Null,
     };
     let spawned = Supervisor::new().spawn_isolated(spec).await;
     let (text, status, proof) = match spawned {
@@ -631,7 +632,7 @@ async fn version_probe_in(program: &Path, home: &Path) -> VersionProbe {
             let version = match output {
                 Ok(text) => text,
                 Err(_) => {
-                    if let agents_hub::supervise::LeaderState::Exited(status) = tree.leader() {
+                    if let agents_hub_dev::supervise::LeaderState::Exited(status) = tree.leader() {
                         if !status.success() {
                             "PROBE_FAILED".to_owned()
                         } else {
@@ -644,7 +645,7 @@ async fn version_probe_in(program: &Path, home: &Path) -> VersionProbe {
             };
             let status = tokio::time::timeout(Duration::from_millis(200), async {
                 loop {
-                    if let agents_hub::supervise::LeaderState::Exited(status) = tree.leader() {
+                    if let agents_hub_dev::supervise::LeaderState::Exited(status) = tree.leader() {
                         return status;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -659,9 +660,9 @@ async fn version_probe_in(program: &Path, home: &Path) -> VersionProbe {
             };
             let proof = tree
                 .reclaim(ReclaimRequest {
-                    reason: agents_hub::supervise::ReclaimReason::Shutdown,
+                    reason: agents_hub_dev::supervise::ReclaimReason::Shutdown,
                     abort: AbortObservation::NotRequested,
-                    budget: agents_hub::supervise::ReclaimBudget::default(),
+                    budget: agents_hub_dev::supervise::ReclaimBudget::default(),
                 })
                 .await;
             (text, status, Some(proof))
@@ -775,14 +776,14 @@ async fn direct_probe_observed_in(
         observed_eof: Mutex::new(false),
     });
     let env = private_probe_env(home);
-    let spec = agents_hub::supervise::SpawnSpec {
+    let spec = agents_hub_dev::supervise::SpawnSpec {
         program,
         args,
         cwd: &cwd,
         env: &env,
-        stdin: agents_hub::supervise::StdioMode::Piped,
-        stdout: agents_hub::supervise::StdioMode::Piped,
-        stderr: agents_hub::supervise::StdioMode::Null,
+        stdin: agents_hub_dev::supervise::StdioMode::Piped,
+        stdout: agents_hub_dev::supervise::StdioMode::Piped,
+        stderr: agents_hub_dev::supervise::StdioMode::Null,
     };
     let spawned = Supervisor::new().spawn_isolated(spec).await;
 
@@ -918,7 +919,7 @@ async fn direct_probe_observed_in(
         )
     } else if startup_timed_out {
         "TIMEOUT:startup".to_owned()
-    } else if let agents_hub::supervise::LeaderState::Exited(status) = tree.leader() {
+    } else if let agents_hub_dev::supervise::LeaderState::Exited(status) = tree.leader() {
         if !status.success() {
             "PROBE_FAILED:nonzero-exit".to_owned()
         } else if observed_eof || result.classification.is_empty() {
@@ -943,9 +944,9 @@ async fn direct_probe_observed_in(
     let remaining = total_deadline.saturating_duration_since(Instant::now());
     let proof = tree
         .reclaim(ReclaimRequest {
-            reason: agents_hub::supervise::ReclaimReason::Shutdown,
+            reason: agents_hub_dev::supervise::ReclaimReason::Shutdown,
             abort: AbortObservation::NotRequested,
-            budget: agents_hub::supervise::ReclaimBudget {
+            budget: agents_hub_dev::supervise::ReclaimBudget {
                 term_grace: remaining.saturating_sub(Duration::from_millis(100)),
                 kill_grace: remaining.min(Duration::from_millis(100)),
                 poll: Duration::from_millis(20),
@@ -953,7 +954,7 @@ async fn direct_probe_observed_in(
         })
         .await;
 
-    use agents_hub::supervise::{Cleanup, TreeExit};
+    use agents_hub_dev::supervise::{Cleanup, TreeExit};
     let reclaim_failed = !matches!(proof.cleanup, Cleanup::Done { .. })
         || !matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly);
     let shutdown_overran = Instant::now() >= total_deadline;
@@ -1008,11 +1009,11 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
             }
             let classification = match close {
                 Ok(proof)
-                    if matches!(proof.cleanup, agents_hub::supervise::Cleanup::Done { .. })
+                    if matches!(proof.cleanup, agents_hub_dev::supervise::Cleanup::Done { .. })
                         && matches!(
                             proof.tree_exit,
-                            agents_hub::supervise::TreeExit::Gone
-                                | agents_hub::supervise::TreeExit::ZombiesOnly
+                            agents_hub_dev::supervise::TreeExit::Gone
+                                | agents_hub_dev::supervise::TreeExit::ZombiesOnly
                         ) =>
                 {
                     "OK".to_owned()
@@ -1087,7 +1088,7 @@ async fn diagnosis_rejects_untrusted_candidate() {
         env: HashMap::new(),
     };
     let registry = RuntimeRegistry::new();
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&manifest, &env, &registry).await;
     assert!(matches!(
         report.candidates[0].1,
         Discovered::UntrustedFile(_)
@@ -1129,7 +1130,7 @@ async fn diagnosis_classifies_failed_and_absent_discovery_without_launch() {
         env: HashMap::new(),
     };
     let registry = RuntimeRegistry::new();
-    let report = Discovery::run(&failing, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&failing, &env, &registry).await;
     assert_eq!(report.candidates.len(), 1, "{report:#?}");
     assert_eq!(report.candidates[0].0, "failing-discovery\0");
     assert!(
@@ -1145,7 +1146,7 @@ async fn diagnosis_classifies_failed_and_absent_discovery_without_launch() {
         r#"{"version":2,"entries":[{"id":"absent-discovery","command":"absent-discovery","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
     )
     .expect("manifest");
-    let report = Discovery::run(&absent, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&absent, &env, &registry).await;
     assert_eq!(report.candidates.len(), 1, "{report:#?}");
     assert_eq!(report.candidates[0].0, "absent-discovery");
     assert!(

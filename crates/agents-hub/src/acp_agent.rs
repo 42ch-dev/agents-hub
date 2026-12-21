@@ -21,6 +21,31 @@ pub struct ClientInfo {
     pub version: String,
 }
 
+impl ClientInfo {
+    /// Creates an ACP client identity.
+    #[must_use]
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+        }
+    }
+
+    /// Replaces the client implementation name.
+    #[must_use]
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Replaces the client implementation version.
+    #[must_use]
+    pub fn with_version(mut self, version: impl Into<String>) -> Self {
+        self.version = version.into();
+        self
+    }
+}
+
 /// A custom ACP agent subprocess registration request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpAgentSpec {
@@ -32,6 +57,33 @@ pub struct AcpAgentSpec {
     pub argv: Vec<String>,
     /// Optional ACP client identity for the handshake.
     pub client_info: Option<ClientInfo>,
+}
+
+impl AcpAgentSpec {
+    /// Creates a custom ACP agent registration.
+    #[must_use]
+    pub fn new(id: impl Into<String>, program: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            program: program.into(),
+            argv: Vec::new(),
+            client_info: None,
+        }
+    }
+
+    /// Replaces the argument vector.
+    #[must_use]
+    pub fn with_argv(mut self, argv: Vec<String>) -> Self {
+        self.argv = argv;
+        self
+    }
+
+    /// Replaces the optional client identity.
+    #[must_use]
+    pub fn with_client_info(mut self, client_info: Option<ClientInfo>) -> Self {
+        self.client_info = client_info;
+        self
+    }
 }
 
 pub(crate) fn refusal(code: Refusal, id: &str, rule: &str) -> Refused {

@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agents_hub::{
-    AgenticSession, Attestation, Capabilities, CatalogSource, Destination, DriverId, FrameSink,
+    Attestation, Capabilities, CatalogSource, Destination, DriverId, FrameSink,
     McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
     ProfileBinding, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Sdk, SessionBounds, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
+    Sdk, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
     StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnHandle, readonly_reason,
     validate_mcp_server,
 };
@@ -566,51 +566,6 @@ fn destination_builds_from_model_info_and_frame_sinks_accept_conveniences() {
 }
 
 #[test]
-fn agentic_session_requires_streaming_and_cancel_only() {
-    let session = AgenticSession::new(Vec::new()).expect("empty MCP list");
-    assert_eq!(
-        *session.bounds(),
-        SessionBounds {
-            max_turns: 16,
-            idle: Duration::from_secs(300),
-            working_set: 8
-        }
-    );
-    assert!(session.mcp_servers().is_empty());
-    assert_eq!(
-        AgenticSession::required_capabilities(),
-        Capabilities {
-            streaming: true,
-            cancel: true,
-            ..Capabilities::default()
-        }
-    );
-    let server = McpServer {
-        name: "fixture".into(),
-        transport: McpTransport::Stdio {
-            command: "fixture".into(),
-            args: vec![],
-            env_keys: vec![],
-        },
-    };
-    let session = AgenticSession::new(vec![server.clone()]).expect("stores MCP servers");
-    assert_eq!(session.mcp_servers(), std::slice::from_ref(&server));
-}
-
-#[test]
-fn agentic_session_bounds_are_configurable() {
-    let bounds = SessionBounds {
-        max_turns: 3,
-        idle: Duration::from_secs(15),
-        working_set: 2,
-    };
-    let session = AgenticSession::new(Vec::new())
-        .expect("empty MCP list")
-        .with_bounds(bounds);
-    assert_eq!(*session.bounds(), bounds);
-}
-
-#[test]
 #[cfg(unix)]
 fn verified_runtime_constructor_registers_through_public_ingress() {
     use std::fs;
@@ -739,10 +694,6 @@ fn model_catalog_constructors_keep_the_customizable_invariant() {
         readonly_reason::DRIVER_PINNED_DESTINATION,
         "driver_pinned_destination"
     );
-    assert_eq!(
-        readonly_reason::FIXTURE_MANAGED_DESTINATION,
-        "fixture_managed_destination"
-    );
 }
 
 #[test]
@@ -750,8 +701,6 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
     let catalogs = [
         CatalogSource::CodexModelList,
         CatalogSource::OmpRpcAvailableModels,
-        CatalogSource::DshDriverProfile,
-        CatalogSource::Fixture,
         CatalogSource::KimiProviderList,
         CatalogSource::OpencodeModels,
     ];
@@ -765,8 +714,6 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
         [
             "codex_model_list",
             "omp_rpc_available_models",
-            "dsh_driver_profile",
-            "fixture",
             "kimi_provider_list",
             "opencode_models"
         ]
@@ -888,7 +835,7 @@ fn structured_shot_and_wire_contracts_keep_their_shapes() {
         json!("pi_rpc")
     );
     assert_eq!(Sdk::Dsh, serde_json::from_value(json!("dsh")).expect("sdk"));
-    for sdk in [Sdk::Claude, Sdk::Codex, Sdk::Dsh, Sdk::OmpRpc] {
+    for sdk in [Sdk::Claude, Sdk::Codex, Sdk::Dsh] {
         let transport = Transport::NativeSdk {
             sdk,
             args: Vec::new(),

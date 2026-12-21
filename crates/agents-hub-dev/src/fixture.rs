@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agents_hub::{
-    Attestation, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
-    FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal,
+    AbortObservation, Attestation, Capabilities, CapabilitySupport, Cleanup, Destination, Driver,
+    DriverId, FrameSink, ProbeReport, PureReasoningSupport, Refusal,
     Refused, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
     StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
@@ -153,6 +153,29 @@ fn summarize(samples: &[f64]) -> Value {
 /// Scripted driver used only by development and test builds.
 pub struct ScriptedDriver;
 
+impl ScriptedDriver {
+    pub(crate) fn catalog_view() -> Result<agents_hub_nshm::ModelCatalogView, Refused> {
+        let customizable = match STATE.plan.lock().expect("script plan").clone() {
+            Some(Plan::CatalogUnsupported) => return Err(Refusal::Unsupported.into()),
+            Some(Plan::Catalog { customizable }) => customizable,
+            _ => false,
+        };
+        Ok(agents_hub_nshm::ModelCatalogView {
+            providers: vec![agents_hub_nshm::ProviderView {
+                id: "fixture".to_owned(),
+                models: vec![agents_hub_nshm::ModelView {
+                    model_id: "fixture-model".to_owned(),
+                    api: Some("fixture".to_owned()),
+                    base_url: Some("https://fixture.invalid".to_owned()),
+                }],
+            }],
+            source: "fixture".to_owned(),
+            customizable,
+            readonly_reason: (!customizable).then(|| "fixture_managed_destination".to_owned()),
+        })
+    }
+}
+
 #[async_trait]
 impl Driver for ScriptedDriver {
     fn id(&self) -> DriverId {
@@ -191,10 +214,6 @@ impl Driver for ScriptedDriver {
         StructuredShotSupport::all(CapabilitySupport::Supported)
     }
 
-    fn supports_catalog(&self, source: CatalogSource) -> bool {
-        matches!(source, CatalogSource::Fixture)
-    }
-
     async fn probe(
         &self,
         runtime: &agents_hub::RuntimeHandle,
@@ -213,38 +232,6 @@ impl Driver for ScriptedDriver {
             host_auth: agents_hub::CapabilitySupport::Unobserved,
             handshake: Duration::ZERO,
         })
-    }
-
-    async fn list_models(
-        &self,
-        _runtime: &agents_hub::RuntimeHandle,
-        _registry: &RuntimeRegistry,
-    ) -> Result<ModelCatalog, Refused> {
-        let customizable = match STATE.plan.lock().expect("script plan").clone() {
-            Some(Plan::CatalogUnsupported) => return Err(Refusal::Unsupported.into()),
-            Some(Plan::Catalog { customizable }) => customizable,
-            _ => false,
-        };
-        let providers = vec![ProviderInfo {
-            id: "fixture".to_owned(),
-            models: vec![ModelInfo {
-                model_id: "fixture-model".to_owned(),
-                api: Some("fixture".to_owned()),
-                base_url: Some("https://fixture.invalid".to_owned()),
-            }],
-        }];
-        if customizable {
-            Ok(ModelCatalog::customizable(
-                CatalogSource::Fixture,
-                providers,
-            ))
-        } else {
-            Ok(ModelCatalog::readonly(
-                CatalogSource::Fixture,
-                providers,
-                agents_hub::readonly_reason::FIXTURE_MANAGED_DESTINATION,
-            ))
-        }
     }
 
     async fn open(
@@ -482,14 +469,14 @@ impl Session for ScriptedSession {
         Ok(())
     }
 
-    async fn close(&self) -> Result<agents_hub::supervise::ReclaimProof, Refused> {
-        Ok(agents_hub::supervise::ReclaimProof {
+    async fn close(&self) -> Result<agents_hub::ReclaimProof, Refused> {
+        Ok(agents_hub::ReclaimProof {
             pgid: None,
-            reason: agents_hub::supervise::ReclaimReason::Shutdown,
-            leader_exit: agents_hub::supervise::LeaderExit::Gone,
-            tree_exit: agents_hub::supervise::TreeExit::Gone,
-            abort: agents_hub::supervise::AbortObservation::NotRequested,
-            cleanup: agents_hub::supervise::Cleanup::Skipped,
+            reason: agents_hub::ReclaimReason::Shutdown,
+            leader_exit: agents_hub::LeaderExit::Gone,
+            tree_exit: agents_hub::TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Skipped,
         })
     }
 }
@@ -499,7 +486,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    use agents_hub::{CatalogBinding, ProfileBinding, RuntimeHandle, TurnFrame};
+    use agents_hub::{ProfileBinding, RuntimeHandle, TurnFrame};
 
     static TEST_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
 
@@ -513,10 +500,7 @@ mod tests {
         }
     }
 
-    fn verified_runtime(
-        hub: &agents_hub::AgentsHub,
-        with_catalog: bool,
-    ) -> (RuntimeHandle, tempfile::TempDir) {
+    fn verified_runtime(hub: &agents_hub::AgentsHub) -> (RuntimeHandle, tempfile::TempDir) {
         let directory = tempfile::tempdir().expect("temporary directory");
         let program = directory.path().join("scripted-runtime");
         std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write runtime");
@@ -527,10 +511,7 @@ mod tests {
             profiles: ScriptedDriver.supported_profiles(),
             transport: ScriptedDriver.transport(),
         }];
-        let catalog = with_catalog.then(|| CatalogBinding {
-            binding: "scripted".to_owned(),
-            source: CatalogSource::Fixture,
-        });
+        let catalog = None;
         let verified = agents_hub::VerifiedRuntime::verify(
             "scripted-dev".to_owned(),
             bindings,
@@ -553,7 +534,7 @@ mod tests {
             vec![Arc::new(ScriptedDriver)],
             std::env::temp_dir(),
         );
-        let (runtime, directory) = verified_runtime(&hub, false);
+        let (runtime, directory) = verified_runtime(&hub);
         let session = hub
             .open_session(&runtime, SessionOptions::new(directory.path()))
             .await
@@ -606,7 +587,7 @@ mod tests {
             vec![Arc::new(ScriptedDriver)],
             std::env::temp_dir(),
         );
-        let (runtime, directory) = verified_runtime(&hub, false);
+        let (runtime, directory) = verified_runtime(&hub);
         let server = |name: &str| agents_hub::McpServer {
             name: name.to_owned(),
             transport: agents_hub::McpTransport::Http {
@@ -670,29 +651,23 @@ mod tests {
             vec![Arc::new(ScriptedDriver)],
             std::env::temp_dir(),
         );
-        let (runtime, _directory) = verified_runtime(&hub, true);
+        let (_runtime, _directory) = verified_runtime(&hub);
 
-        let catalog = hub.list_models(&runtime).await.expect("default catalog");
-        assert_eq!(catalog.source, CatalogSource::Fixture);
+        let catalog = ScriptedDriver::catalog_view().expect("default catalog");
+        assert_eq!(catalog.source, "fixture");
         assert!(!catalog.customizable);
 
         HubFake
             .call("script", &[json!("catalog customizable")])
             .expect("customizable plan");
-        let catalog = hub
-            .list_models(&runtime)
-            .await
-            .expect("customizable catalog");
+        let catalog = ScriptedDriver::catalog_view().expect("customizable catalog");
         assert!(catalog.customizable);
 
         HubFake
             .call("script", &[json!("catalog unsupported")])
             .expect("unsupported plan");
         assert_eq!(
-            hub.list_models(&runtime)
-                .await
-                .expect_err("unsupported catalog")
-                .code,
+            ScriptedDriver::catalog_view().expect_err("unsupported catalog").code,
             Refusal::Unsupported
         );
         HubFake.install();

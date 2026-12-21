@@ -13,11 +13,9 @@ use std::time::{Duration, Instant};
 use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::Supervisor;
-use agents_hub::supervise::{Cleanup, TreeExit};
 use agents_hub::{
-    Driver, PermissionMode, ProfileBinding, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
-    SessionProfile,
+    Cleanup, Driver, PermissionMode, ProfileBinding, Refusal, Refused, RuntimeRegistry,
+    SessionOptions, SessionProfile, TreeExit,
 };
 use tempfile::TempDir;
 
@@ -91,8 +89,8 @@ fn proof_qualifier(tool: &str) -> &'static str {
     }
 }
 
-fn close_outcome(close: Result<agents_hub::supervise::ReclaimProof, Refused>) -> Outcome {
-    use agents_hub::supervise::{Cleanup, TreeExit};
+fn close_outcome(close: Result<agents_hub::ReclaimProof, Refused>) -> Outcome {
+    use agents_hub::{Cleanup, TreeExit};
     match close {
         Ok(proof)
             if matches!(proof.cleanup, Cleanup::Done { .. })
@@ -210,7 +208,7 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
     let _env = ProbeEnvGuard::set(home);
     let probe = async {
         let discovery_started = Instant::now();
-        let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+        let report = Discovery::run(&manifest, &env, &registry).await;
         let discovery_ms = discovery_started.elapsed().as_millis();
         let verdict = report
             .candidates
@@ -286,6 +284,13 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
                 );
                 Outcome::ProbeFailed(detail)
             }
+            Some(_) => {
+                let detail = "discovery reported an unknown verdict".to_owned();
+                println!(
+                    "HANDSHAKE tool={tool} command={command} args={args:?} lookup={lookup_text} discovery_ms={discovery_ms} result=PROBE_FAILED detail={detail}"
+                );
+                Outcome::ProbeFailed(detail)
+            }
             None => {
                 let detail = "discovery reported no candidate record".to_owned();
                 println!(
@@ -332,12 +337,12 @@ async fn absent_binary_is_not_installed_and_recorded() {
 
 #[test]
 fn non_reclaimed_proof_returns_failure() {
-    let proof = agents_hub::supervise::ReclaimProof {
+    let proof = agents_hub::ReclaimProof {
         pgid: Some(42),
-        reason: agents_hub::supervise::ReclaimReason::Shutdown,
-        leader_exit: agents_hub::supervise::LeaderExit::NotObserved,
+        reason: agents_hub::ReclaimReason::Shutdown,
+        leader_exit: agents_hub::LeaderExit::NotObserved,
         tree_exit: TreeExit::Alive { survivors: vec![] },
-        abort: agents_hub::supervise::AbortObservation::NotRequested,
+        abort: agents_hub::AbortObservation::NotRequested,
         cleanup: Cleanup::Done {
             escalated_to_kill: true,
         },

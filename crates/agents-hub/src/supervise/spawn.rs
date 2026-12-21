@@ -6,6 +6,7 @@ use std::process::Command;
 
 /// How a child's standard streams are wired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StdioMode {
     /// Create a pipe the parent owns.
     Piped,
@@ -33,6 +34,7 @@ pub struct SpawnSpec<'a> {
 }
 
 /// Windows creation flag that keeps a child from opening a console window.
+#[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Builds a command isolated from the caller's terminal and process group.

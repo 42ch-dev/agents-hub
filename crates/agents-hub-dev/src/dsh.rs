@@ -1,6 +1,6 @@
 use agents_hub::{
-    Capabilities, CapabilitySupportSet, CatalogSource, Driver, DriverId, ModelCatalog,
-    ModelSelection, ProbeReport, PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry,
+    Capabilities, CapabilitySupportSet, Driver, DriverId, ModelSelection, ProbeReport,
+    PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry,
     Session, SessionOptions, SessionProfile, StructuredShotSupport, Transport,
 };
 use async_trait::async_trait;
@@ -218,27 +218,8 @@ impl Driver for DshLoopbackDriver {
         true
     }
 
-    fn supports_catalog(&self, source: CatalogSource) -> bool {
-        matches!(source, CatalogSource::DshDriverProfile)
-    }
-
-    async fn list_models(
-        &self,
-        _runtime: &RuntimeHandle,
-        _registry: &RuntimeRegistry,
-    ) -> Result<ModelCatalog, Refused> {
-        Ok(ModelCatalog::readonly(
-            CatalogSource::DshDriverProfile,
-            vec![agents_hub::ProviderInfo {
-                id: self.config.provider.clone(),
-                models: vec![agents_hub::ModelInfo {
-                    model_id: self.config.model.clone(),
-                    api: Some(self.config.api.as_str().to_owned()),
-                    base_url: Some(self.config.base_url.clone()),
-                }],
-            }],
-            agents_hub::readonly_reason::DRIVER_PINNED_DESTINATION,
-        ))
+    fn supports_model_provider(&self) -> bool {
+        true
     }
 
     async fn probe(

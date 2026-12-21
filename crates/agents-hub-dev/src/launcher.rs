@@ -2,7 +2,7 @@ use std::any::Any;
 use std::fs;
 use std::path::Path;
 
-use agents_hub::supervise::ReclaimProof;
+use agents_hub::ReclaimProof;
 use agents_hub::{
     Attestation, Capabilities, CatalogBinding, FrameSink, ProfileBinding, PureReasoningSupport,
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, TurnOutcome,

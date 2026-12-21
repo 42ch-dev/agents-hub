@@ -133,34 +133,6 @@ const SAFE_STDERR_CODES: &[&str] = &[
 const RPC_PROTOCOL: &str = "omp-rpc";
 const OFFLINE_OVERLAY: &str = r#"{"models": {"offline": true, "noJudge": true, "noSpotlight": true}, "update": {"auto": false}, "telemetry": {"otlpExportEnabled": false}}"#;
 
-/// Counts completed RPC writes and the prompt subset at the transport boundary.
-#[derive(Debug, Default)]
-pub struct RpcWriteObservation {
-    writes: AtomicU64,
-    prompts: AtomicU64,
-}
-
-impl RpcWriteObservation {
-    fn record(&self, prompt: bool) {
-        self.writes.fetch_add(1, Ordering::SeqCst);
-        if prompt {
-            self.prompts.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Returns the number of flushed RPC lines written to the child.
-    #[must_use]
-    pub fn writes(&self) -> u64 {
-        self.writes.load(Ordering::SeqCst)
-    }
-
-    /// Returns the number of prompt lines among the flushed RPC writes.
-    #[must_use]
-    pub fn prompts(&self) -> u64 {
-        self.prompts.load(Ordering::SeqCst)
-    }
-}
-
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
         code,
@@ -256,6 +228,28 @@ pub struct OmpRpcTimeouts {
     pub ready: Duration,
 }
 
+impl OmpRpcTimeouts {
+    /// Creates explicit protocol-step budgets.
+    #[must_use]
+    pub fn new(command: Duration, ready: Duration) -> Self {
+        Self { command, ready }
+    }
+
+    /// Replaces the command response budget.
+    #[must_use]
+    pub fn with_command(mut self, command: Duration) -> Self {
+        self.command = command;
+        self
+    }
+
+    /// Replaces the ready-frame budget.
+    #[must_use]
+    pub fn with_ready(mut self, ready: Duration) -> Self {
+        self.ready = ready;
+        self
+    }
+}
+
 impl From<OmpRpcTimeouts> for Timeouts {
     fn from(timeouts: OmpRpcTimeouts) -> Self {
         Self {
@@ -268,6 +262,7 @@ impl From<OmpRpcTimeouts> for Timeouts {
 
 /// Driver for the supervised `omp --mode rpc` PureReasoning adapter.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct OmpRpcDriver {
     timeouts: Timeouts,
 }
@@ -325,7 +320,6 @@ impl OmpRpcDriver {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
             timeouts: self.timeouts,
-            writes: Arc::new(RpcWriteObservation::default()),
             runtime: runtime.clone(),
             registry: registry.clone(),
             closed: AtomicBool::new(false),
@@ -575,7 +569,6 @@ async fn read_catalog(
     let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
     let (sender, frames) = mpsc::channel(64);
     let reader = tokio::spawn(read_frames(stdio.stdout, sender));
-    /* Catalog read never sends an assistant message; identity observation is inert. */
     let consent = Destination {
         provider: String::new(),
         model_id: String::new(),
@@ -598,7 +591,6 @@ async fn read_catalog(
     };
     let cancel_requested = AtomicBool::new(false);
     let cancel_notify = Notify::new();
-    let observation = RpcWriteObservation::default();
     let pre_ready = AtomicBool::new(true);
     let result = tokio::time::timeout(timeouts.catalog, async {
         handshake(
@@ -607,7 +599,6 @@ async fn read_catalog(
             &cancel_requested,
             &cancel_notify,
             &consent,
-            &observation,
         )
         .await?;
         pre_ready.store(false, Ordering::Release);
@@ -620,7 +611,6 @@ async fn read_catalog(
             &cancel_requested,
             &cancel_notify,
             &consent,
-            &observation,
         )
         .await?;
         parse_available_models(&data)
@@ -1246,7 +1236,6 @@ async fn write_line(
     deadline: Instant,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
-    observation: &RpcWriteObservation,
 ) -> Result<(), Refused> {
     let Some(stdin) = stdin.as_mut() else {
         return Err(protocol_error("omp RPC stdin is closed"));
@@ -1289,7 +1278,6 @@ async fn write_line(
         _ = &mut sleep => return Err(Refused::from(Refusal::Timeout)),
         result = stdin.flush() => result.map_err(|_| protocol_error("omp RPC write failed"))?,
     }
-    observation.record(line.contains("\"type\":\"prompt\""));
     Ok(())
 }
 
@@ -1303,7 +1291,6 @@ async fn request(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
-    observation: &RpcWriteObservation,
 ) -> Result<Value, Refused> {
     let id = process.next_id(prefix);
     let mut fields = Map::new();
@@ -1321,7 +1308,6 @@ async fn request(
         deadline,
         cancel_requested,
         cancel_notify,
-        observation,
     )
     .await?;
     let frame = process
@@ -1358,7 +1344,6 @@ async fn handshake(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
-    observation: &RpcWriteObservation,
 ) -> Result<(), Refused> {
     let ready_deadline = Instant::now() + timeouts.ready;
     let frame = process
@@ -1388,7 +1373,6 @@ async fn handshake(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     Ok(())
@@ -1410,7 +1394,6 @@ async fn run_prelude(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
-    observation: &RpcWriteObservation,
 ) -> Result<Attestation, Refused> {
     let mut fast = Map::new();
     fast.insert("enabled".to_owned(), Value::Bool(false));
@@ -1423,7 +1406,6 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     reject_enabled(&response)?;
@@ -1438,7 +1420,6 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     reject_enabled(&response)?;
@@ -1451,7 +1432,6 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     let state = request(
@@ -1463,7 +1443,6 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     let models = request(
@@ -1475,7 +1454,6 @@ async fn run_prelude(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     pure_omp::check_prelude(&state, &models, consent)
@@ -1490,7 +1468,6 @@ async fn send_prompt(
     cancel_notify: &Notify,
     consent: &Destination,
     sink: &mut dyn FrameSink,
-    observation: &RpcWriteObservation,
 ) -> Result<TurnOutcome, Refused> {
     process.matched_assistant = false;
     let wire_id = process.next_id("wire");
@@ -1510,7 +1487,6 @@ async fn send_prompt(
         deadline,
         cancel_requested,
         cancel_notify,
-        observation,
     )
     .await?;
     let response = process
@@ -1563,7 +1539,6 @@ async fn send_prompt(
         cancel_requested,
         cancel_notify,
         consent,
-        observation,
     )
     .await?;
     let text = text_data
@@ -1701,11 +1676,11 @@ fn create_run_dir() -> Result<PathBuf, Refused> {
 }
 
 /// A live supervised `omp --mode rpc` session.
+#[non_exhaustive]
 pub struct OmpRpcSession {
     handle: SessionHandle,
     capabilities: Capabilities,
     timeouts: Timeouts,
-    writes: Arc<RpcWriteObservation>,
     runtime: RuntimeHandle,
     registry: RuntimeRegistry,
     closed: AtomicBool,
@@ -1730,12 +1705,6 @@ impl OmpRpcSession {
     /// Returns the last reclaim proof once the process tree was reclaimed.
     pub async fn reclaim_proof(&self) -> Option<ReclaimProof> {
         self.close_proof.lock().await.clone()
-    }
-
-    /// Returns a read-only view of completed RPC writes for fixture observations.
-    #[must_use]
-    pub fn rpc_writes(&self) -> Arc<RpcWriteObservation> {
-        self.writes.clone()
     }
 
     async fn create_process(&self, consent: &Destination) -> Result<Process, Refused> {
@@ -1842,7 +1811,6 @@ impl OmpRpcSession {
         &self,
         pure: PureReasoning,
         sink: &mut dyn FrameSink,
-        observation: &RpcWriteObservation,
     ) -> Result<TurnOutcome, Refused> {
         let message = pure_omp::encode_prompt(&pure)?;
         let mut guard = self.process.lock().await;
@@ -1858,7 +1826,6 @@ impl OmpRpcSession {
                 &self.cancel_requested,
                 &self.cancel_notify,
                 &pure.destination,
-                observation,
             )
             .await?;
             process.ready = true;
@@ -1869,7 +1836,6 @@ impl OmpRpcSession {
             &self.cancel_requested,
             &self.cancel_notify,
             &pure.destination,
-            &self.writes,
         )
         .await?;
         send_prompt(
@@ -1880,7 +1846,6 @@ impl OmpRpcSession {
             &self.cancel_notify,
             &pure.destination,
             sink,
-            &self.writes,
         )
         .await
     }
@@ -1926,7 +1891,6 @@ impl Session for OmpRpcSession {
             &self.cancel_requested,
             &self.cancel_notify,
             &consent,
-            &self.writes,
         )
         .await;
         drop(guard);
@@ -1971,7 +1935,7 @@ impl Session for OmpRpcSession {
         self.cancel_requested.store(false, Ordering::Release);
         *self.cancel_complete.lock().await = None;
         self.active.store(true, Ordering::Release);
-        let result = self.run_turn(pure, sink, &self.writes).await;
+        let result = self.run_turn(pure, sink).await;
         let error = match result {
             Ok(outcome) => {
                 *self.cancel_complete.lock().await = Some(Ok(()));
@@ -2108,7 +2072,6 @@ mod tests {
             handle: SessionHandle::mint(),
             capabilities: super::declared_capabilities(),
             timeouts: super::Timeouts::default(),
-            writes: Arc::new(super::RpcWriteObservation::default()),
             runtime: crate::RuntimeHandle::mint(),
             registry: RuntimeRegistry::new(),
             closed: AtomicBool::new(true),

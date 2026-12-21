@@ -516,8 +516,6 @@ mod tests {
                 CatalogSource::OmpRpcAvailableModels,
                 CatalogSource::KimiProviderList,
                 CatalogSource::OpencodeModels,
-                CatalogSource::DshDriverProfile,
-                CatalogSource::Fixture,
             ] {
                 assert_eq!(
                     driver.supports_catalog(source),

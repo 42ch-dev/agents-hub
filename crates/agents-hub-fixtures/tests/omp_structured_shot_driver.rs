@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::CatalogBinding;
-use agents_hub::supervise::{Cleanup, ReclaimProof, TreeExit};
+use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
     FrameSink, ModelSelection, OmpStructuredShotDriver, PureReasoning, PureReasoningSupport,

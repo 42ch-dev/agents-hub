@@ -105,7 +105,7 @@ fn external_crates_construct_public_inputs_manifests_and_drivers() {
     };
     let catalog = CatalogBinding {
         binding: "acp".to_owned(),
-        source: CatalogSource::Fixture,
+        source: CatalogSource::CodexModelList,
     };
     let entry = Entry {
         id: spec.id.clone(),

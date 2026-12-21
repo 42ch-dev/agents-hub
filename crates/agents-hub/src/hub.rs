@@ -10,7 +10,6 @@ use crate::discovery::{Discovered, Discovery, DiscoveryReport, ProbeEnv};
 use crate::handles::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
 use crate::manifest::{Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
-use crate::supervise::Supervisor;
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
     ModelCatalog, ProbeReport, PureReasoningSupport, Sdk, Session, SessionHandle, SessionOptions,
@@ -149,7 +148,7 @@ impl AgentsHub {
     /// Returns `INTERNAL` when the built-in manifest is invalid.
     pub async fn discover(&self, env: &ProbeEnv) -> Result<DiscoveryReport, Refused> {
         let manifest = self.manifest()?;
-        Ok(Discovery::run(&manifest, env, &Supervisor::new(), &self.registry).await)
+        Ok(Discovery::run(&manifest, env, &self.registry).await)
     }
 
     /// Runs discovery with the current process `ProbeEnv::current()`.
@@ -222,7 +221,7 @@ impl AgentsHub {
                 }],
             };
             let staging = RuntimeRegistry::new();
-            let report = Discovery::run(&manifest, env, &Supervisor::new(), &staging).await;
+            let report = Discovery::run(&manifest, env, &staging).await;
             let verdict = report
                 .candidates
                 .into_iter()
@@ -754,7 +753,7 @@ fn missing_driver(transport: &Transport) -> Refused {
         Transport::Headless { protocol, .. } if protocol == "omp-headless" => {
             Some("omp-structured-shot")
         }
-        Transport::NativeSdk { .. } | Transport::Rpc { .. } | Transport::Headless { .. } => None,
+        Transport::Rpc { .. } | Transport::Headless { .. } => None,
     };
     let message = feature.map_or_else(
         || {

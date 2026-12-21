@@ -218,8 +218,6 @@ const CATALOG_SOURCE_LITERALS = {
   OmpRpcAvailableModels: 'omp_rpc_available_models',
   KimiProviderList: 'kimi_provider_list',
   OpencodeModels: 'opencode_models',
-  DshDriverProfile: 'dsh_driver_profile',
-  Fixture: 'fixture',
 };
 
 const MATRIX_FEATURES = ['acp', 'claude', 'codex', 'dsh', 'omp-rpc', 'omp-structured-shot', 'pi-rpc'];
@@ -631,6 +629,7 @@ function parseSupportsCatalog(impl, label) {
   );
   if (block.error) return { error: block.error };
   const body = stripRustComments(block.block.slice(1, -1)).replace(/\s+/g, ' ').trim();
+  if (body === 'let _ = source; false') return { sources: [] };
   const sourcesPattern = /CatalogSource::[A-Za-z]+(?:\s*\|\s*CatalogSource::[A-Za-z]+)*/;
   const list = sourcesPattern.exec(body);
   if (
@@ -693,7 +692,7 @@ function parseSupports(block, name, label) {
 
 const CONTRACTS_SOURCE = 'crates/agents-hub/src/contracts.rs';
 const HUB_SOURCE = 'crates/agents-hub/src/hub.rs';
-const PROFILE_CONTRACTS = ['AgenticSession', 'PureReasoning', 'StructuredShotTask'];
+const PROFILE_CONTRACTS = ['PureReasoning', 'StructuredShotTask'];
 
 function parseContractRequiredCapabilities(source, contract) {
   const impl = extractBlock(source, new RegExp(`impl\\s+${contract}\\s*\\{`), `impl ${contract}`);
@@ -1097,9 +1096,9 @@ function checkCapabilityMatrix(root) {
       CAPABILITY_FIELDS.every((field) => !required[field] || declaredCaps[field]);
     const profileErrors = [];
     for (const profile of profiles) {
-      if (profile === 'Agentic' && !covers(caps, requiredCapabilities.AgenticSession)) {
+      if (profile === 'Agentic' && !(caps.streaming && caps.cancel)) {
         profileErrors.push(
-          `${spec.feature} supported_profiles includes Agentic but declared() does not cover AgenticSession::required_capabilities()`,
+          `${spec.feature} supported_profiles includes Agentic but declared() does not cover streaming and cancel`,
         );
       }
       if (

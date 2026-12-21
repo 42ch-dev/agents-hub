@@ -561,15 +561,14 @@ fn process_output(
                     output_tokens: u64::from(reported.output_tokens),
                 });
             }
-            let stop = if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
-                StopReason::EndTurn
+            if !result.is_error && matches!(result.subtype, ResultSubtype::Success) {
+                Ok(Some(TurnOutcome {
+                    stop: StopReason::EndTurn,
+                    usage: *usage,
+                }))
             } else {
-                StopReason::Refused(Refusal::ProtocolError)
-            };
-            Ok(Some(TurnOutcome {
-                stop,
-                usage: *usage,
-            }))
+                Err(Refusal::ProtocolError.into())
+            }
         }
         ClaudeOutput::Error(_) => Err(Refusal::ProtocolError.into()),
         _ => Ok(None),
@@ -707,6 +706,7 @@ pub(crate) fn sdk_error(error: ClaudeError) -> Refused {
 }
 
 /// A resident supervised Claude CLI session.
+#[non_exhaustive]
 pub struct ClaudeSession {
     client: AsyncMutex<AsyncClient>,
     tree: AsyncMutex<Option<TreeGuard>>,

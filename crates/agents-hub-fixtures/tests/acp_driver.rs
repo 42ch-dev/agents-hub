@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{
-    Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
+use agents_hub_dev::supervise::{
+    Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit,
 };
 use agents_hub::{
     AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver,
@@ -164,7 +164,7 @@ impl Harness {
             deadline: Duration::from_secs(5),
             env: std::collections::HashMap::new(),
         };
-        let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+        let report = Discovery::run(&manifest, &env, &registry).await;
         let discovered = report
             .candidates
             .iter()

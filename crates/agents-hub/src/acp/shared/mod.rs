@@ -502,12 +502,12 @@ fn map_mcp_servers(
     Ok(mapped)
 }
 
-fn map_stop(reason: AcpStopReason) -> StopReason {
+fn map_stop(reason: AcpStopReason) -> Result<StopReason, Refused> {
     match reason {
-        AcpStopReason::EndTurn => StopReason::EndTurn,
-        AcpStopReason::MaxTurnRequests => StopReason::MaxTurns,
-        AcpStopReason::Cancelled => StopReason::Cancelled,
-        _ => StopReason::Refused(Refusal::Unsupported),
+        AcpStopReason::EndTurn => Ok(StopReason::EndTurn),
+        AcpStopReason::MaxTurnRequests => Ok(StopReason::MaxTurns),
+        AcpStopReason::Cancelled => Ok(StopReason::Cancelled),
+        _ => Err(Refusal::Unsupported.into()),
     }
 }
 
@@ -1057,6 +1057,7 @@ impl Driver for AcpDriver {
 }
 
 /// A live ACP session with an explicit reclaim handle.
+#[non_exhaustive]
 pub struct AcpSession {
     id: SessionHandle,
     negotiated: Capabilities,
@@ -1163,11 +1164,10 @@ impl Session for AcpSession {
                 ))
                 .block_task()
                 .await
-                .map(|response| TurnOutcome {
-                    stop: map_stop(response.stop_reason),
-                    usage: None,
-                })
-                .map_err(map_acp_error);
+                .map_err(map_acp_error)
+                .and_then(|response| {
+                    map_stop(response.stop_reason).map(|stop| TurnOutcome { stop, usage: None })
+                });
             {
                 let mut slot = shared.turn.lock().expect("turn slot lock");
                 if slot.as_ref().is_some_and(|(id, _)| *id == turn_id) {

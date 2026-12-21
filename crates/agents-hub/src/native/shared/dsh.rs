@@ -53,49 +53,6 @@ const SESSION_ID: &str = "00000000-0000-0000-0000-000000000001";
 const SERVER_IDENTITY: &str = "deepseek-harness-sdk-runtime";
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 
-#[cfg(all(
-    unix,
-    target_pointer_width = "64",
-    any(target_os = "macos", target_os = "linux")
-))]
-pub fn monotonic_ns() -> i128 {
-    #[repr(C)]
-    struct Timespec {
-        tv_sec: i64,
-        tv_nsec: i64,
-    }
-    #[cfg(target_os = "macos")]
-    const CLOCK_MONOTONIC: i32 = 6;
-    #[cfg(target_os = "linux")]
-    const CLOCK_MONOTONIC: i32 = 1;
-    unsafe extern "C" {
-        fn clock_gettime(clock_id: i32, tp: *mut Timespec) -> i32;
-    }
-    let mut timespec = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `timespec` is a valid writable host timespec for the duration of the call.
-    let status = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut timespec) };
-    if status == 0 {
-        i128::from(timespec.tv_sec) * 1_000_000_000 + i128::from(timespec.tv_nsec)
-    } else {
-        0
-    }
-}
-
-#[cfg(not(all(
-    unix,
-    target_pointer_width = "64",
-    any(target_os = "macos", target_os = "linux")
-)))]
-pub fn monotonic_ns() -> i128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos() as i128)
-        .unwrap_or(0)
-}
-
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
         code,
@@ -176,6 +133,21 @@ pub struct DshTimeouts {
     pub request: Duration,
 }
 
+impl DshTimeouts {
+    /// Creates explicit protocol-step budgets.
+    #[must_use]
+    pub fn new(request: Duration) -> Self {
+        Self { request }
+    }
+
+    /// Replaces the SDK request budget.
+    #[must_use]
+    pub fn with_request(mut self, request: Duration) -> Self {
+        self.request = request;
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Timeouts {
     request: Duration,
@@ -210,6 +182,7 @@ fn create_run_dir() -> Result<PathBuf, Refused> {
 
 /// Driver for the supervised DeepSeek Harness SDK protocol.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DshDriver {
     timeouts: Timeouts,
 }
@@ -1085,7 +1058,12 @@ impl Driver for DshDriver {
         true
     }
 
-    fn supports_catalog(&self, _source: CatalogSource) -> bool {
+    fn supports_model_provider(&self) -> bool {
+        true
+    }
+
+    fn supports_catalog(&self, source: CatalogSource) -> bool {
+        let _ = source;
         false
     }
 
@@ -1353,7 +1331,7 @@ fn map_event(event: &Value, sink: &mut dyn FrameSink) -> Result<Option<TurnOutco
             let stop = match reason {
                 "completed" => StopReason::EndTurn,
                 "cancelled" => StopReason::Cancelled,
-                _ => StopReason::Refused(Refusal::ProtocolError),
+                _ => return Err(Refusal::ProtocolError.into()),
             };
             return Ok(Some(TurnOutcome { stop, usage: None }));
         }
@@ -1445,6 +1423,7 @@ async fn run_turn(
 }
 
 /// A resident supervised DeepSeek Harness session.
+#[non_exhaustive]
 pub struct DshSession {
     client: AsyncMutex<Client>,
     tree: AsyncMutex<Option<ProcessTree>>,
@@ -1884,7 +1863,7 @@ EOF
     #[tokio::test]
     async fn list_models_refuses_without_a_loopback_profile() {
         let driver = DshDriver::new();
-        assert!(!driver.supports_catalog(CatalogSource::DshDriverProfile));
+        assert!(!driver.supports_catalog(CatalogSource::CodexModelList));
         let error = driver
             .list_models(&RuntimeHandle::mint(), &RuntimeRegistry::new())
             .await

@@ -439,6 +439,27 @@ macro_rules! variant_field {
 }
 
 macro_rules! variants_field {
+    ($ty:ty, $owner:ident, $a:ident, $b:ident, $c:ident, $nshm:literal) => {
+        FieldPair {
+            rust: concat!(stringify!($a), "/", stringify!($b), "/", stringify!($c)),
+            nshm: $nshm,
+            derived: {
+                fn probe(_value: &$ty) {
+                    type Ty = $ty;
+                    let _ = (Ty::$a, Ty::$b, Ty::$c);
+                }
+                fn derived() -> &'static str {
+                    let _: fn(&$ty) = probe;
+                    assert!(
+                        std::any::type_name::<$ty>().ends_with(concat!("::", stringify!($owner))),
+                        "Rust owner label does not name the anchored type"
+                    );
+                    concat!(stringify!($a), "/", stringify!($b), "/", stringify!($c))
+                }
+                derived
+            },
+        }
+    };
     ($ty:ty, $owner:ident, $a:ident, $b:ident, $c:ident, $d:ident, $nshm:literal) => {
         FieldPair {
             rust: concat!(
@@ -471,33 +492,6 @@ macro_rules! variants_field {
                         "/",
                         stringify!($d)
                     )
-                }
-                derived
-            },
-        }
-    };
-}
-
-macro_rules! payload_type_field {
-    ($ty:ty, $variant:ident, $binding:ident, $payload:ty, $payload_name:ident, $nshm:literal) => {
-        FieldPair {
-            rust: stringify!($payload_name),
-            nshm: $nshm,
-            derived: {
-                fn probe(value: &$ty) {
-                    type Ty = $ty;
-                    if let Ty::$variant($binding) = value {
-                        let _: &$payload = $binding;
-                    }
-                }
-                fn derived() -> &'static str {
-                    let _: fn(&$ty) = probe;
-                    assert!(
-                        std::any::type_name::<$payload>()
-                            .ends_with(concat!("::", stringify!($payload_name))),
-                        "Rust payload label does not name the anchored type"
-                    );
-                    stringify!($payload_name)
                 }
                 derived
             },
@@ -1276,16 +1270,7 @@ const PAIRS: &[Pair] = &[
                 EndTurn,
                 MaxTurns,
                 Cancelled,
-                Refused,
                 "reason: string"
-            ),
-            payload_type_field!(
-                agents_hub::StopReason,
-                Refused,
-                refusal,
-                agents_hub::Refusal,
-                Refusal,
-                "code?: RefusalCode | null"
             ),
         ],
     ),
@@ -1310,43 +1295,43 @@ const PAIRS: &[Pair] = &[
         "ReclaimProofView",
         &[
             field!(
-                agents_hub::supervise::ReclaimProof,
+                agents_hub::ReclaimProof,
                 reason,
                 "reason: string"
             ),
             field!(
-                agents_hub::supervise::ReclaimProof,
+                agents_hub::ReclaimProof,
                 leader_exit,
                 "leaderExit: string"
             ),
             field!(
-                agents_hub::supervise::ReclaimProof,
+                agents_hub::ReclaimProof,
                 tree_exit,
                 "treeExit: string"
             ),
             nested_field!(
-                agents_hub::supervise::ReclaimProof,
+                agents_hub::ReclaimProof,
                 tree_exit,
-                agents_hub::supervise::TreeExit,
+                agents_hub::TreeExit,
                 Alive,
                 survivors,
                 "survivors: number"
             ),
-            field!(agents_hub::supervise::ReclaimProof, abort, "abort: string"),
+            field!(agents_hub::ReclaimProof, abort, "abort: string"),
             field!(
-                agents_hub::supervise::ReclaimProof,
+                agents_hub::ReclaimProof,
                 cleanup,
                 "cleanup: string"
             ),
             nested_field!(
-                agents_hub::supervise::ReclaimProof,
+                agents_hub::ReclaimProof,
                 cleanup,
-                agents_hub::supervise::Cleanup,
+                agents_hub::Cleanup,
                 Done,
                 escalated_to_kill,
                 "escalatedToKill: boolean"
             ),
-            method_plain_field!(agents_hub::supervise::ReclaimProof, class, "class: string"),
+            method_plain_field!(agents_hub::ReclaimProof, class, "class: string"),
         ],
     ),
     Pair::string_union("PermissionMode", "PermissionMode", PERMISSION_MODE_MEMBERS),
@@ -1540,9 +1525,17 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust core session trait; NSHM Session class only maps its exposed methods",
     ),
     ("FrameSink", "Rust-only frame delivery trait"),
-    ("Supervisor", "Rust-only process supervision facade"),
     ("ReclaimClass", "Rust-only reclaim proof classification"),
+    ("Survivor", "Rust-only reclaim survivor evidence"),
     ("TreeExit", "Rust-only process tree exit observation"),
+    ("BatchProbe", "Rust-only discovery batch evidence"),
+    ("Discovery", "Rust-only discovery runtime"),
+    ("DiscoveryReport", "Rust-only discovery report"),
+    ("PathEnrichment", "Rust-only PATH enrichment"),
+    ("ProbeEnv", "Rust-only discovery environment"),
+    ("ProbeFailure", "Rust-only discovery failure detail"),
+    ("ProbeShell", "Rust-only opt-in discovery shell dialect"),
+    ("ShellAnswer", "Rust-only discovery batch answer"),
     ("Cleanup", "Rust-only cleanup observation"),
     ("AbortObservation", "Rust-only abort observation"),
     ("LeaderExit", "Rust-only leader exit observation"),
@@ -1559,7 +1552,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "validate_mcp_server",
         "Rust-only MCP server validation helper; NSHM delegates to hub admission",
     ),
-    ("SessionBounds", "Rust-only session resource bounds"),
     ("Attestation", "Rust-only prelude attestation evidence"),
     ("SessionSeal", "Rust-only sealed session state"),
     ("PureReasoning", "Rust-only sealed reasoning turn contract"),
@@ -1589,11 +1581,9 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ),
     ("Sdk", "Rust-only native SDK identifier"),
     ("DriverId", "Rust-only driver identifier"),
-    ("AgenticSession", "Rust-only resident session contract"),
     ("Transport", "Rust-only driver transport recipe"),
     ("AcpDriver", "feature-gated ACP driver"),
     ("AcpSession", "feature-gated ACP session"),
-    ("dsh_monotonic_ns", "feature-gated DSH monotonic clock"),
     ("ClaudeDriver", "feature-gated Claude driver"),
     ("ClaudeSession", "feature-gated Claude session"),
     ("CodexDriver", "feature-gated Codex driver"),
@@ -1611,10 +1601,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
     (
         "OmpStructuredShotSession",
         "feature-gated omp headless StructuredShot session",
-    ),
-    (
-        "RpcWriteObservation",
-        "feature-gated omp RPC write observation counters",
     ),
     ("PiRpcDriver", "feature-gated pi RPC driver"),
     ("PiRpcSession", "feature-gated pi RPC session"),
@@ -2022,7 +2008,6 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::Capabilities>();
     let _ = TypeId::of::<agents_hub::CapabilitySupportSet>();
     let _ = TypeId::of::<agents_hub::PureReasoningSupport>();
-    let _ = TypeId::of::<agents_hub::AgenticSession>();
     let _ = TypeId::of::<agents_hub::Attestation>();
     let _ = TypeId::of::<agents_hub::CatalogSource>();
     let _ = TypeId::of::<agents_hub::Destination>();
@@ -2039,7 +2024,6 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::ProviderInfo>();
     let _ = TypeId::of::<agents_hub::PureReasoning>();
     let _ = TypeId::of::<agents_hub::Sdk>();
-    let _ = TypeId::of::<agents_hub::SessionBounds>();
     let _ = TypeId::of::<agents_hub::SessionOptions>();
     let _ = TypeId::of::<agents_hub::SessionSeal>();
     let _ = TypeId::of::<agents_hub::StopReason>();
@@ -2058,14 +2042,13 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::Refusal>();
     let _ = TypeId::of::<agents_hub::Refused>();
     let _ = TypeId::of::<agents_hub::manifest::Entry>();
-    let _ = TypeId::of::<agents_hub::supervise::ReclaimProof>();
-    let _ = TypeId::of::<agents_hub::supervise::Supervisor>();
-    let _ = TypeId::of::<agents_hub::supervise::ReclaimClass>();
-    let _ = TypeId::of::<agents_hub::supervise::TreeExit>();
-    let _ = TypeId::of::<agents_hub::supervise::Cleanup>();
-    let _ = TypeId::of::<agents_hub::supervise::AbortObservation>();
-    let _ = TypeId::of::<agents_hub::supervise::LeaderExit>();
-    let _ = TypeId::of::<agents_hub::supervise::ReclaimReason>();
+    let _ = TypeId::of::<agents_hub::ReclaimProof>();
+    let _ = TypeId::of::<agents_hub::ReclaimClass>();
+    let _ = TypeId::of::<agents_hub::TreeExit>();
+    let _ = TypeId::of::<agents_hub::Cleanup>();
+    let _ = TypeId::of::<agents_hub::AbortObservation>();
+    let _ = TypeId::of::<agents_hub::LeaderExit>();
+    let _ = TypeId::of::<agents_hub::ReclaimReason>();
     let _ = std::any::type_name::<dyn agents_hub::Driver>();
     let _ = std::any::type_name::<dyn agents_hub::Session>();
     let _ = std::any::type_name::<dyn agents_hub::FrameSink>();
@@ -2124,7 +2107,6 @@ fn rust_names_exist() {
     }
     #[cfg(feature = "dsh")]
     {
-        let _ = agents_hub::dsh_monotonic_ns;
         let _ = TypeId::of::<agents_hub::DshDriver>();
         let _ = TypeId::of::<agents_hub::DshSession>();
         let _ = TypeId::of::<agents_hub::DshTimeouts>();
@@ -2168,6 +2150,7 @@ fn turn_frame_variant_name(frame: &agents_hub::TurnFrame) -> &'static str {
         agents_hub::TurnFrame::ToolCall { .. } => "ToolCall",
         agents_hub::TurnFrame::ToolCallUpdate { .. } => "ToolCallUpdate",
         agents_hub::TurnFrame::Status { .. } => "Status",
+        _ => "Unknown",
     }
 }
 
@@ -2226,8 +2209,8 @@ fn rust_projection_sources_are_anchored() {
         | agents_hub::CatalogSource::OmpRpcAvailableModels
         | agents_hub::CatalogSource::KimiProviderList
         | agents_hub::CatalogSource::OpencodeModels
-        | agents_hub::CatalogSource::DshDriverProfile
-        | agents_hub::CatalogSource::Fixture => {}
+        => {}
+        _ => {}
     };
     let _ = |provider: &agents_hub::ProviderInfo| {
         let _: &String = &provider.id;
@@ -2247,6 +2230,7 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::discovery::Discovered::NotInstalled
         | agents_hub::discovery::Discovered::ProbeFailed(_)
         | agents_hub::discovery::Discovered::UntrustedFile(_) => {}
+        _ => {}
     };
 
     // Adaptation -> AdaptationView
@@ -2309,6 +2293,7 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::TurnFrame::Status { message } => {
             let _: String = message;
         }
+        _ => {}
     };
     let table_variants: BTreeSet<&str> = PAIRS
         .iter()
@@ -2344,37 +2329,36 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::StopReason::EndTurn
         | agents_hub::StopReason::MaxTurns
         | agents_hub::StopReason::Cancelled => {}
-        agents_hub::StopReason::Refused(refusal) => {
-            let _: agents_hub::Refusal = refusal;
-        }
     };
     let _ = |outcome: &agents_hub::TurnOutcome| {
         let _: agents_hub::StopReason = outcome.stop;
     };
 
     // ReclaimProof -> ReclaimProofView
-    let _ = |proof: &agents_hub::supervise::ReclaimProof| {
-        let _: agents_hub::supervise::ReclaimReason = proof.reason;
-        let _: agents_hub::supervise::LeaderExit = proof.leader_exit;
-        let _: agents_hub::supervise::TreeExit = proof.tree_exit;
-        let _: agents_hub::supervise::AbortObservation = proof.abort;
-        let _: agents_hub::supervise::Cleanup = proof.cleanup;
-        let _: agents_hub::supervise::ReclaimClass = proof.class();
+    let _ = |proof: &agents_hub::ReclaimProof| {
+        let _: agents_hub::ReclaimReason = proof.reason;
+        let _: agents_hub::LeaderExit = proof.leader_exit;
+        let _: agents_hub::TreeExit = proof.tree_exit;
+        let _: agents_hub::AbortObservation = proof.abort;
+        let _: agents_hub::Cleanup = proof.cleanup;
+        let _: agents_hub::ReclaimClass = proof.class();
     };
-    let _ = |tree: agents_hub::supervise::TreeExit| match tree {
-        agents_hub::supervise::TreeExit::Alive { survivors } => {
-            let _: Vec<agents_hub::supervise::Survivor> = survivors;
+    let _ = |tree: agents_hub::TreeExit| match tree {
+        agents_hub::TreeExit::Alive { survivors } => {
+            let _: Vec<agents_hub::Survivor> = survivors;
         }
-        agents_hub::supervise::TreeExit::Gone
-        | agents_hub::supervise::TreeExit::ZombiesOnly
-        | agents_hub::supervise::TreeExit::Unverified => {}
+        agents_hub::TreeExit::Gone
+        | agents_hub::TreeExit::ZombiesOnly
+        |         agents_hub::TreeExit::Unverified => {}
+        _ => {}
     };
-    let _ = |cleanup: agents_hub::supervise::Cleanup| match cleanup {
-        agents_hub::supervise::Cleanup::Done { escalated_to_kill } => {
+    let _ = |cleanup: agents_hub::Cleanup| match cleanup {
+        agents_hub::Cleanup::Done { escalated_to_kill } => {
             let _: bool = escalated_to_kill;
         }
-        agents_hub::supervise::Cleanup::Failed { .. } | agents_hub::supervise::Cleanup::Skipped => {
+        agents_hub::Cleanup::Failed { .. } | agents_hub::Cleanup::Skipped => {
         }
+        _ => {}
     };
 
     // ModelSelection -> ModelSelectionView
@@ -2472,6 +2456,7 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::McpTransport::Http { url } | agents_hub::McpTransport::Sse { url } => {
             let _: &String = url;
         }
+        _ => {}
     };
     let _ = |view: &agents_hub_nshm::McpServerView| {
         let _: &String = &view.name;

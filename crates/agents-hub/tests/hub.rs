@@ -4,15 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::discovery::ProbeEnv;
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
-};
 use agents_hub::{
-    AgentsHub, Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogBinding,
-    CatalogSource, Driver, DriverId, FrameSink, McpServer, McpTransport, ModelCatalog,
-    ModelSelection, PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, Refusal,
+    AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet,
+    CatalogBinding, Cleanup,
+    CatalogSource, Driver, DriverId, FrameSink, LeaderExit, McpServer, McpTransport, ModelCatalog,
+    ModelSelection, PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, ReclaimProof,
+    ReclaimReason, Refusal,
     Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
+    SessionProfile, StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome, TurnRequest,
     VerifiedRuntime, same_transport,
 };
 
@@ -1062,6 +1061,10 @@ impl Driver for MatrixDriver {
     }
 
     fn supports_model_selection(&self) -> bool {
+        self.model_selection
+    }
+
+    fn supports_model_provider(&self) -> bool {
         self.model_selection
     }
 

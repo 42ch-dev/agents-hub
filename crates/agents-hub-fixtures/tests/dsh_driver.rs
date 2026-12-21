@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{Cleanup, ReclaimProof, ReclaimReason, Supervisor, TreeExit};
+use agents_hub_dev::supervise::{Cleanup, ReclaimProof, ReclaimReason, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink, McpServer,
     McpTransport, PermissionMode, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
@@ -140,7 +140,7 @@ impl Fixture {
         let manifest = Manifest::parse(
             r#"{"version":2,"entries":[{"id":"dsh","command":"dsh","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"dsh"}}}]}]}"#,
         ).expect("manifest");
-        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        let report = Discovery::run(&manifest, &self.env(), registry).await;
         report
             .candidates
             .into_iter()

@@ -12,12 +12,12 @@ use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{
+use agents_hub_dev::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub::{
-    AgenticSession, Attestation, Capabilities, CapabilitySupport, Destination, Driver, DriverId,
+    Attestation, Capabilities, CapabilitySupport, Destination, Driver, DriverId,
     FrameSink, McpServer, McpTransport, PermissionMode, ProbeReport, ProfileBinding, PureReasoning,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
     SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
@@ -139,6 +139,7 @@ fn driver_name(driver: DriverId) -> &'static str {
         DriverId::OmpRpc => "omp_rpc",
         DriverId::OmpStructuredShot => "omp_structured_shot",
         DriverId::PiRpc => "pi_rpc",
+        _ => "unknown",
     }
 }
 
@@ -633,7 +634,7 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
         env: HashMap::new(),
     };
     let registry = RuntimeRegistry::new();
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&manifest, &env, &registry).await;
     let clean_batches = report
         .answers
         .iter()
@@ -1470,11 +1471,13 @@ fn proof_summary(proof: &ReclaimProof) -> String {
         TreeExit::ZombiesOnly => "zombies_only".to_owned(),
         TreeExit::Alive { survivors } => format!("alive_survivors={}", survivors.len()),
         TreeExit::Unverified => "unverified".to_owned(),
+        _ => "unknown".to_owned(),
     };
     let leader = match proof.leader_exit {
         LeaderExit::NotObserved => "not_observed",
         LeaderExit::Exited => "exited",
         LeaderExit::Gone => "gone",
+        _ => "unknown",
     };
     let cleanup = match &proof.cleanup {
         Cleanup::Done { escalated_to_kill } => {
@@ -1486,6 +1489,7 @@ fn proof_summary(proof: &ReclaimProof) -> String {
         }
         Cleanup::Failed { .. } => "failed",
         Cleanup::Skipped => "skipped",
+        _ => "unknown",
     };
     format!(
         "leader_exit={leader},tree_exit={tree},cleanup={cleanup},class={}",
@@ -1500,6 +1504,7 @@ fn reclaim_class_name(class: ReclaimClass) -> &'static str {
         ReclaimClass::Timeout => "timeout",
         ReclaimClass::DescendantsAlive => "descendants_alive",
         ReclaimClass::Unverified => "unverified",
+        _ => "unknown",
     }
 }
 
@@ -1976,12 +1981,6 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
             url: "https://fixture.invalid/mcp".to_owned(),
         },
     };
-    let servers = vec![stdio.clone(), http.clone()];
-    let session = AgenticSession::new(servers.clone()).map_err(|error| error.code)?;
-    if session.mcp_servers() != servers.as_slice() {
-        return Err(Refusal::ProtocolError);
-    }
-
     let temp = tempfile::tempdir().map_err(|_| Refusal::Internal)?;
     let verified = VerifiedRuntime::verify(
         "conformance-admission".to_owned(),
@@ -2003,7 +2002,7 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
             "selected_driver_mcp_injection={}",
             suite.driver.declared().mcp_injection
         ),
-        "agentic_session_mcp_servers=stored".to_owned(),
+        "mcp_admission=session_options".to_owned(),
     ];
     for (label, server) in [("stdio", stdio.clone()), ("http", http.clone())] {
         let options = SessionOptions::new(temp.path()).with_mcp_servers(vec![server]);

@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, TreeExit,
+use agents_hub::{
+    AbortObservation, Cleanup, DriverId, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason,
+    Refusal, TreeExit,
 };
-use agents_hub::{DriverId, Refusal};
 use serde::{Deserialize, Serialize};
 
 mod checks;
@@ -318,11 +318,13 @@ impl ReclaimProofReport {
             TreeExit::ZombiesOnly => (TreeExitReport::ZombiesOnly, 0),
             TreeExit::Alive { survivors } => (TreeExitReport::Alive, survivors.len()),
             TreeExit::Unverified => (TreeExitReport::Unverified, 0),
+            _ => (TreeExitReport::Unverified, 0),
         };
         let (cleanup, escalated_to_kill) = match &proof.cleanup {
             Cleanup::Done { escalated_to_kill } => (CleanupReport::Done, Some(*escalated_to_kill)),
             Cleanup::Failed { .. } => (CleanupReport::Failed, None),
             Cleanup::Skipped => (CleanupReport::Skipped, None),
+            _ => (CleanupReport::Failed, None),
         };
         Self {
             reason: proof.reason,

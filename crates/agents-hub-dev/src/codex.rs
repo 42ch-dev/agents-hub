@@ -67,6 +67,10 @@ impl Driver for CodexCatalogDriver {
         agents_hub::CodexDriver.supports_model_selection()
     }
 
+    fn supports_model_provider(&self) -> bool {
+        agents_hub::CodexDriver.supports_model_provider()
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,

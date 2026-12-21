@@ -3,7 +3,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 use agents_hub::DriverId;
-use agents_hub::supervise::ReclaimClass;
+use agents_hub::ReclaimClass;
 use agents_hub_conformance::{
     CheckName, CheckStatus, CleanupReport, ConformanceConfig, FixtureKind, TreeExitReport, run,
 };

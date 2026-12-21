@@ -202,7 +202,7 @@ fn catalog_userinfo_like(value: &str) -> bool {
 
 /// Returns whether `value` is a safe catalog provider name or API label.
 #[must_use]
-pub fn safe_catalog_name(value: &str) -> bool {
+pub(crate) fn safe_catalog_name(value: &str) -> bool {
     if value.is_empty()
         || value.len() > MAX_CATALOG_NAME_BYTES
         || value.trim() != value
@@ -226,7 +226,7 @@ pub fn safe_catalog_name(value: &str) -> bool {
 
 /// Returns whether `value` is a safe catalog model identifier.
 #[must_use]
-pub fn safe_catalog_model_id(value: &str) -> bool {
+pub(crate) fn safe_catalog_model_id(value: &str) -> bool {
     if value.is_empty()
         || value.len() > MAX_CATALOG_MODEL_BYTES
         || value.trim() != value
@@ -256,7 +256,7 @@ pub fn safe_catalog_model_id(value: &str) -> bool {
 
 /// Returns whether `authority` is a safe host with optional port.
 #[must_use]
-pub fn safe_catalog_authority(authority: &str) -> bool {
+pub(crate) fn safe_catalog_authority(authority: &str) -> bool {
     if authority.is_empty() || catalog_strict_long_unbroken_alnum(authority) {
         return false;
     }
@@ -296,7 +296,7 @@ pub fn safe_catalog_authority(authority: &str) -> bool {
 
 /// Returns whether `value` is a safe `http`/`https` catalog base URL.
 #[must_use]
-pub fn safe_catalog_base_url(value: &str) -> bool {
+pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
     if value.is_empty()
         || value.len() > MAX_CATALOG_URL_BYTES
         || value.trim() != value
@@ -415,6 +415,28 @@ fn catalog_sensitive_query_key(key: &str) -> bool {
             | "credential"
             | "credentials"
     ) || catalog_credential_word(key)
+}
+
+/// Filters a catalog through the kernel's credential and host-detail boundary.
+pub(crate) fn sanitize_catalog(mut catalog: crate::ModelCatalog) -> crate::ModelCatalog {
+    catalog.providers.retain_mut(|provider| {
+        if !safe_catalog_name(&provider.id) {
+            return false;
+        }
+        provider.models.retain(|model| {
+            safe_catalog_model_id(&model.model_id)
+                && model
+                    .api
+                    .as_deref()
+                    .is_none_or(|api| safe_catalog_name(api))
+                && model
+                    .base_url
+                    .as_deref()
+                    .is_none_or(|url| safe_catalog_base_url(url))
+        });
+        !provider.models.is_empty()
+    });
+    catalog
 }
 
 /// A fresh private working directory for one headless catalog call.

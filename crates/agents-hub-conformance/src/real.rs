@@ -13,9 +13,9 @@ use std::io::{Seek, SeekFrom, Write as _};
 use std::sync::{Arc, Mutex};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
-use agents_hub::supervise::Supervisor;
+use agents_hub_dev::supervise::Supervisor;
 #[cfg(feature = "tier2")]
-use agents_hub::supervise::{
+use agents_hub_dev::supervise::{
     AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, SpawnSpec, StdioMode,
 };
@@ -253,7 +253,7 @@ async fn run_tier1_with_env(
         Transport::NativeSdk { sdk, .. } => match sdk {
             agents_hub::Sdk::Codex => active_codex().ok_or(Refusal::Unsupported)?,
             agents_hub::Sdk::Dsh => active_dsh().ok_or(Refusal::Unsupported)?,
-            agents_hub::Sdk::Claude | agents_hub::Sdk::OmpRpc => {
+            agents_hub::Sdk::Claude => {
                 return Err(Refusal::Unsupported);
             }
         },
@@ -269,7 +269,7 @@ async fn run_tier1_with_env(
     };
 
     let registry = agents_hub::RuntimeRegistry::new();
-    let discovery = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let discovery = Discovery::run(&manifest, &env, &registry).await;
     if !discovery
         .answers
         .iter()
@@ -990,7 +990,7 @@ async fn run_tier2_child(
         env: HashMap::new(),
     };
     let registry = RuntimeRegistry::new();
-    let discovery = Discovery::run(&manifest, &probe_env, &Supervisor::new(), &registry).await;
+    let discovery = Discovery::run(&manifest, &probe_env, &registry).await;
     if !discovery
         .answers
         .iter()
@@ -2511,17 +2511,17 @@ mod tests {
         assert!(outcome.exit_success);
         assert_eq!(
             outcome.proof.leader_exit,
-            agents_hub::supervise::LeaderExit::Exited
+            agents_hub_dev::supervise::LeaderExit::Exited
         );
         assert_eq!(outcome.proof.reason, ReclaimReason::Shutdown);
         assert_eq!(outcome.proof.abort, AbortObservation::NotRequested);
         assert!(matches!(
             outcome.proof.cleanup,
-            agents_hub::supervise::Cleanup::Done { .. }
+            agents_hub_dev::supervise::Cleanup::Done { .. }
         ));
         assert!(matches!(
             outcome.proof.tree_exit,
-            agents_hub::supervise::TreeExit::Gone | agents_hub::supervise::TreeExit::ZombiesOnly
+            agents_hub_dev::supervise::TreeExit::Gone | agents_hub_dev::supervise::TreeExit::ZombiesOnly
         ));
     }
 
@@ -2542,15 +2542,15 @@ mod tests {
         assert_eq!(outcome.proof.abort, AbortObservation::NotRequested);
         assert_eq!(
             outcome.proof.leader_exit,
-            agents_hub::supervise::LeaderExit::Exited
+            agents_hub_dev::supervise::LeaderExit::Exited
         );
         assert!(matches!(
             outcome.proof.cleanup,
-            agents_hub::supervise::Cleanup::Done { .. }
+            agents_hub_dev::supervise::Cleanup::Done { .. }
         ));
         assert_eq!(
             outcome.proof.tree_exit,
-            agents_hub::supervise::TreeExit::Gone
+            agents_hub_dev::supervise::TreeExit::Gone
         );
     }
 

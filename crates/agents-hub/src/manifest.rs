@@ -80,6 +80,7 @@ pub struct Probe {
 /// A shell dialect supported by batch discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ProbeShell {
     /// POSIX shell syntax.
     Posix,
@@ -100,6 +101,7 @@ pub struct Overrides {
 
 /// A manifest validation or override failure.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ManifestError {
     /// A normalized command or alias belongs to multiple entries.
     #[error("alias `{0}` belongs to more than one entry")]
@@ -482,10 +484,7 @@ mod tests {
                 source: CatalogSource::CodexModelList,
             })
         );
-        assert_eq!(
-            entry("dsh").catalog.as_ref().map(|catalog| catalog.source),
-            Some(CatalogSource::DshDriverProfile)
-        );
+        assert!(entry("dsh").catalog.is_none());
         assert_eq!(
             entry("kimi").catalog.as_ref().map(|catalog| catalog.source),
             Some(CatalogSource::KimiProviderList)
@@ -596,7 +595,7 @@ mod tests {
                 bindings: vec![replacement_binding.clone()],
                 catalog: Some(CatalogBinding {
                     binding: "other".to_owned(),
-                    source: CatalogSource::Fixture,
+                    source: CatalogSource::CodexModelList,
                 }),
                 probe: Some(Probe {
                     shells: vec![ProbeShell::Sh],
@@ -609,7 +608,7 @@ mod tests {
         assert_eq!(layered.bindings, vec![replacement_binding]);
         assert_eq!(
             layered.catalog.as_ref().map(|catalog| catalog.source),
-            Some(CatalogSource::Fixture)
+            Some(CatalogSource::CodexModelList)
         );
         assert_eq!(layered.probe.expect("probe").shells, vec![ProbeShell::Sh]);
 
@@ -658,7 +657,7 @@ mod tests {
         assert_eq!(resolved.entries[0].catalog, builtin.entries[0].catalog);
 
         let catalog_only = Manifest::parse_overrides(
-            r#"{"version":2,"entries":[{"id":"host","catalog":{"binding":"agentic","source":"fixture"}}]}"#,
+            r#"{"version":2,"entries":[{"id":"host","catalog":{"binding":"agentic","source":"codex_model_list"}}]}"#,
         )
         .expect("parse catalog-only override");
         assert!(catalog_only.entries[0].bindings.is_empty());
@@ -675,7 +674,7 @@ mod tests {
             resolved.entries[0].catalog,
             Some(CatalogBinding {
                 binding: "agentic".to_owned(),
-                source: CatalogSource::Fixture,
+                source: CatalogSource::CodexModelList,
             })
         );
 
@@ -714,7 +713,7 @@ mod tests {
         }
 
         let unknown_catalog = Manifest::parse_overrides(
-            r#"{"version":2,"entries":[{"id":"standalone","bindings":[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}}],"catalog":{"binding":"missing","source":"fixture"}}]}"#,
+            r#"{"version":2,"entries":[{"id":"standalone","bindings":[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}}],"catalog":{"binding":"missing","source":"codex_model_list"}}]}"#,
         )
         .expect("catalog binding check deferred");
         let error = resolve(

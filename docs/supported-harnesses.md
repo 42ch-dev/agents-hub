@@ -41,7 +41,7 @@ catalog binding. A verified handle is not a capability or conformance claim.
 |---|---|---|---|---|
 | `claude` | `claude` | `claude-code` | `agentic`: `agentic` → `native_sdk` (`claude`) | — |
 | `codex` | `codex` | — | `agentic`: `agentic`, `structured_shot` → `native_sdk` (`codex`) | `agentic` → `codex_model_list` |
-| `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`) | `agentic` → `dsh_driver_profile` |
+| `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`) | — |
 | `omp` | `omp` | `oh-my-pi` | `acp`: `agentic` → `acp` args `--mode acp`; `pure_reasoning`: `pure_reasoning` → `rpc` (`omp-rpc`); `structured_shot`: `structured_shot` → `headless` (`omp-headless`) | `pure_reasoning` → `omp_rpc_available_models` |
 | `hermes` | `hermes` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `devin` | `devin` | — | `agentic`: `agentic` → `acp` args `acp` | — |
@@ -198,12 +198,10 @@ selects one binding on the same host and one source literal:
 | `omp_rpc_available_models` | `omp --mode rpc` `get_available_models` | `omp-rpc` | Customizable; ambient `HOME`; offline `--config` overlay; no configured-file write or prompt. |
 | `kimi_provider_list` | `kimi provider list --json` | `acp` | Read-only ACP host catalog recipe selected by `CatalogSource`. |
 | `opencode_models` | `opencode models` | `acp` | Read-only ACP host catalog recipe selected by `CatalogSource`. |
-| `dsh_driver_profile` | Driver-injected loopback profile | `dsh` | Only when loopback model config is active; official profile returns `UNSUPPORTED`; read-only. |
-| `fixture` | Scripted fixture catalog | fixture | Test-only; supports `catalog customizable` and `catalog unsupported` plans. |
 
 `Driver::supports_catalog(source)` is the driver-side declaration of accepted
 recipes (`acp`: `kimi_provider_list` and `opencode_models`; `codex`:
-`codex_model_list`; `dsh`: `dsh_driver_profile` only with loopback config;
+`codex_model_list`; `dsh`: no production catalog source;
 `omp-rpc`: `omp_rpc_available_models`; `claude` and `pi-rpc`: none). ACP catalog
 selection is by `CatalogSource`, not by manifest entry id or `DriverId`.
 `Adaptation.catalog_available` / `catalog_source` and the NSHM
@@ -219,7 +217,7 @@ sanitized model list is empty are omitted.
 | `acp` | `acp` | yes | yes | yes | yes | yes | yes | no | no | yes | no |
 | `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | yes |
 | `codex` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
-| `dsh` | `native_sdk` | yes | yes | no | no | no | yes | no | no | yes (loopback profile only) | yes |
+| `dsh` | `native_sdk` | yes | yes | no | no | no | yes | no | no | no | yes |
 | `omp-rpc` | `rpc` | yes | yes | no | no | no | no | yes | no | yes | no |
 | `omp-structured-shot` | `headless` | yes | yes | no | no | no | no | no | yes | no | yes |
 | `pi-rpc` | `rpc` | yes | yes | no | no | no | yes | no | no | no | no |

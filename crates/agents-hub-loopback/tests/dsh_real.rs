@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agents_hub::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
+use agents_hub_dev::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
 use agents_hub_dev::{DshApi, DshLoopbackDriver, DshModelConfig};
 use agents_hub::{
     Driver, FrameSink, PermissionMode, ProfileBinding, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
@@ -308,7 +308,7 @@ fn attempt_directory(_dir: &Path) -> PathBuf {
     attempts.into_iter().next().expect("attempt directory")
 }
 
-fn assert_clean_proof(proof: &agents_hub::supervise::ReclaimProof) {
+fn assert_clean_proof(proof: &agents_hub_dev::supervise::ReclaimProof) {
     assert!(
         matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
         "tree not reclaimed: {proof:?}"

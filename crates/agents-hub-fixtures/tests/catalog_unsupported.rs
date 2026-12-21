@@ -92,7 +92,7 @@ async fn dsh_catalog_refuses_without_spawning() {
     }];
     let catalog = Some(CatalogBinding {
         binding: "agentic".to_owned(),
-        source: CatalogSource::DshDriverProfile,
+        source: CatalogSource::CodexModelList,
     });
     let verified = VerifiedRuntime::verify("dsh".to_owned(), bindings, catalog, &wrapper)
         .expect("verify wrapper");
@@ -107,5 +107,5 @@ async fn dsh_catalog_refuses_without_spawning() {
         !marker.exists(),
         "dsh official list_models must not spawn dsh --dump-config"
     );
-    assert!(!DshDriver::new().supports_catalog(CatalogSource::DshDriverProfile));
+    assert!(!DshDriver::new().supports_catalog(CatalogSource::CodexModelList));
 }

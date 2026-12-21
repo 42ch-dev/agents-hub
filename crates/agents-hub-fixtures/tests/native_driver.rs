@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::Supervisor;
 use agents_hub::{
     AcpDriver, AgentsHub, Capabilities, CapabilitySupport, CatalogBinding, CatalogSource,
     ClaudeDriver, CodexDriver, Driver, DriverId, DshDriver, FrameSink, McpServer, McpTransport,
@@ -120,7 +119,7 @@ impl Fixture {
 
     async fn discover(&self, registry: &RuntimeRegistry) -> agents_hub::RuntimeHandle {
         let manifest = Manifest::parse(r#"{"version":2,"entries":[{"id":"codex","command":"codex","bindings":[{"id":"agentic","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"codex"}}}],"catalog":{"binding":"agentic","source":"codex_model_list"}}]}"#).expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        let report = Discovery::run(&manifest, &self.env(), registry).await;
         report
             .candidates
             .into_iter()
@@ -2014,11 +2013,11 @@ async fn explicit_cancel_overlapping_timeout_settles_both_and_reclaims() {
     assert_eq!(proof.pgid, Some(pgid));
     assert!(matches!(
         proof.tree_exit,
-        agents_hub::supervise::TreeExit::Gone | agents_hub::supervise::TreeExit::ZombiesOnly
+        agents_hub_dev::supervise::TreeExit::Gone | agents_hub_dev::supervise::TreeExit::ZombiesOnly
     ));
     assert!(matches!(
         proof.cleanup,
-        agents_hub::supervise::Cleanup::Done { .. }
+        agents_hub_dev::supervise::Cleanup::Done { .. }
     ));
     assert_no_group_members(pgid).await;
 }

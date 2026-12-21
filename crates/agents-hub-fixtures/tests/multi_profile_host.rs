@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{Cleanup, Supervisor, TreeExit};
+use agents_hub_dev::supervise::{Cleanup, TreeExit};
 use agents_hub::{
     AcpDriver, AgentsHub, CapabilitySupport, CatalogSource, Driver, DriverId, FrameSink, ModelInfo,
     PermissionMode, ProviderInfo, PureReasoningSupport, Refusal, SessionOptions, SessionProfile,
@@ -90,7 +90,7 @@ impl FixtureHost {
             deadline: Duration::from_secs(5),
             env: HashMap::new(),
         };
-        let report = Discovery::run(&manifest, &env, &Supervisor::new(), hub.registry()).await;
+        let report = Discovery::run(&manifest, &env, hub.registry()).await;
         assert_eq!(
             report.candidates.len(),
             2,

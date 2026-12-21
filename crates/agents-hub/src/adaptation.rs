@@ -15,6 +15,7 @@ use crate::{
 /// How far a manifest entry can be adapted on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AdaptationStatus {
     /// The driver serves the entry.
     Ready,
@@ -42,6 +43,7 @@ impl AdaptationStatus {
 /// Why a manifest entry has its adaptation status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AdaptationReason {
     /// No restriction applies.
     None,

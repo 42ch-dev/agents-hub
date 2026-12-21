@@ -13,6 +13,19 @@ pub struct PathEnrichment {
 }
 
 impl PathEnrichment {
+    /// Creates an explicit directory list.
+    #[must_use]
+    pub fn new(dirs: Vec<PathBuf>) -> Self {
+        Self { dirs }
+    }
+
+    /// Replaces the directory list.
+    #[must_use]
+    pub fn with_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.dirs = dirs;
+        self
+    }
+
     /// Detects existing login-equivalent directories without executing a shell.
     #[must_use]
     pub fn detect(home: &Path, env: &HashMap<String, String>) -> Self {

@@ -6,14 +6,13 @@ use std::time::Duration;
 
 use agents_hub::discovery::Discovered;
 use agents_hub::manifest::Entry;
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
-};
 use agents_hub::{
-    AgentsHub, Attestation, Capabilities, CapabilitySupport, Driver, DriverId, FrameSink,
-    ProbeReport, ProfileBinding, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport, Cleanup, Driver,
+    DriverId, FrameSink,
+    LeaderExit, ProbeReport, ProfileBinding, ReclaimProof, ReclaimReason, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session,
     SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
-    StructuredShotTask, Transport, TurnOutcome, TurnRequest, VerifiedRuntime, classify,
+    StructuredShotTask, Transport, TreeExit, TurnOutcome, TurnRequest, VerifiedRuntime, classify,
 };
 use serde_json::json;
 use tokio::sync::Notify;

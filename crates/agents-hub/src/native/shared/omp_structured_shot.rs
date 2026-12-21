@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
-use crate::supervise::env::valid_provider_slug;
 use crate::refusal::host_auth_unavailable;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
@@ -171,6 +170,14 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 fn validate_model_selection(model: &ModelSelection) -> Result<(), Refused> {
+    if let Some(provider) = &model.provider
+        && !crate::catalog::safe_catalog_name(provider)
+    {
+        return Err(refused(
+            Refusal::InvalidInput,
+            "omp headless model provider is invalid",
+        ));
+    }
     if model.model_id.is_empty()
         || model.model_id.starts_with('-')
         || model
@@ -181,14 +188,6 @@ fn validate_model_selection(model: &ModelSelection) -> Result<(), Refused> {
         return Err(refused(
             Refusal::InvalidInput,
             "omp headless model_id is invalid",
-        ));
-    }
-    if let Some(provider) = &model.provider
-        && !valid_provider_slug(provider)
-    {
-        return Err(refused(
-            Refusal::InvalidInput,
-            "omp headless model provider is invalid",
         ));
     }
     Ok(())
@@ -771,6 +770,10 @@ impl Driver for OmpStructuredShotDriver {
         true
     }
 
+    fn supports_model_provider(&self) -> bool {
+        true
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -949,6 +952,7 @@ struct ExecuteBarrier {
 }
 
 /// A live session that spawns one isolated process per StructuredShot turn.
+#[non_exhaustive]
 pub struct OmpStructuredShotSession {
     handle: SessionHandle,
     capabilities: Capabilities,

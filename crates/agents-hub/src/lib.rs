@@ -12,8 +12,7 @@
 //! # Example
 //!
 //! ```
-//! use agents_hub::discovery::Discovery;
-//! use agents_hub::{AgentsHub, PermissionMode, SessionOptions};
+//! use agents_hub::{AgentsHub, Discovery, PermissionMode, SessionOptions};
 //!
 //! let manifest = Discovery::builtin_manifest().expect("built-in manifest parses");
 //! assert!(!manifest.entries.is_empty());
@@ -23,17 +22,20 @@
 //! assert_eq!(options.permission_mode, PermissionMode::DenyAll);
 //! ```
 
+extern crate self as agents_hub;
+
 mod acp_agent;
 mod adaptation;
 mod capability;
-pub mod catalog;
+pub(crate) mod catalog;
 mod contracts;
-pub mod discovery;
+#[path = "discovery/mod.rs"]
+mod discovery_impl;
 mod handles;
 mod hub;
 pub mod manifest;
 mod refusal;
-pub mod supervise;
+pub(crate) mod supervise;
 
 pub use acp_agent::{AcpAgentSpec, ClientInfo, validate_mcp_server};
 pub use adaptation::{
@@ -45,12 +47,22 @@ pub use capability::{
     StructuredShotSupport,
 };
 pub use contracts::{
-    AgenticSession, Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink,
-    open_bounded,
-    McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
-    ProviderInfo, PureReasoning, Sdk, Session, SessionBounds, SessionOptions, SessionProfile,
-    SessionSeal, StopReason, StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    Usage, readonly_reason,
+    Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink, open_bounded, McpServer,
+    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport, ProviderInfo,
+    PureReasoning, Sdk, Session, SessionOptions, SessionProfile, SessionSeal, StopReason,
+    StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
+};
+/// Documented discovery contract; implementation details stay crate-private.
+pub mod discovery {
+    pub use crate::discovery_impl::{
+        BatchProbe, Discovered, Discovery, DiscoveryReport, PathEnrichment, ProbeEnv, ProbeFailure,
+        ProbeShell, ShellAnswer,
+    };
+}
+
+pub use discovery::{
+    BatchProbe, Discovered, Discovery, DiscoveryReport, PathEnrichment, ProbeEnv, ProbeFailure,
+    ProbeShell, ShellAnswer,
 };
 pub use handles::{
     FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedBinding,
@@ -59,6 +71,10 @@ pub use handles::{
 pub use hub::{AgentsHub, canonical_cwd, same_transport};
 pub use manifest::{CatalogBinding, ProfileBinding};
 pub use refusal::{Refusal, Refused};
+pub use supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,
+    TreeExit,
+};
 
 #[cfg(feature = "acp")]
 mod acp;
@@ -74,11 +90,6 @@ mod native;
 
 #[cfg(feature = "acp")]
 pub use acp::{AcpDriver, AcpSession};
-#[cfg(feature = "omp-rpc")]
-pub use native::drivers::omp_rpc::RpcWriteObservation;
-#[cfg(feature = "dsh")]
-#[doc(hidden)]
-pub use native::dsh_monotonic_ns;
 #[cfg(feature = "claude")]
 pub use native::{ClaudeDriver, ClaudeSession};
 #[cfg(feature = "codex")]

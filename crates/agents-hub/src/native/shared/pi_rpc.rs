@@ -117,6 +117,28 @@ pub struct PiRpcTimeouts {
     pub command: Duration,
 }
 
+impl PiRpcTimeouts {
+    /// Creates explicit protocol-step budgets.
+    #[must_use]
+    pub fn new(handshake: Duration, command: Duration) -> Self {
+        Self { handshake, command }
+    }
+
+    /// Replaces the handshake budget.
+    #[must_use]
+    pub fn with_handshake(mut self, handshake: Duration) -> Self {
+        self.handshake = handshake;
+        self
+    }
+
+    /// Replaces the command budget.
+    #[must_use]
+    pub fn with_command(mut self, command: Duration) -> Self {
+        self.command = command;
+        self
+    }
+}
+
 impl From<PiRpcTimeouts> for Timeouts {
     fn from(timeouts: PiRpcTimeouts) -> Self {
         Self {
@@ -128,6 +150,7 @@ impl From<PiRpcTimeouts> for Timeouts {
 
 /// Driver for the supervised Pi/PiG JSONL RPC adapter.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct PiRpcDriver {
     timeouts: Timeouts,
 }
@@ -829,6 +852,7 @@ impl CloseShared {
 }
 
 /// A live supervised Pi/PiG JSONL RPC session.
+#[non_exhaustive]
 pub struct PiRpcSession {
     handle: SessionHandle,
     capabilities: Capabilities,

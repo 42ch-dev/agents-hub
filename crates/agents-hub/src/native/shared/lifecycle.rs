@@ -10,3 +10,13 @@ pub(crate) fn ensure_reclaimed(proof: &ReclaimProof) -> Result<(), Refused> {
         _ => Err(Refusal::ReclaimUnverified.into()),
     }
 }
+
+pub(crate) fn classify_reclaim(proof: ReclaimProof, cause: Refused) -> Refused {
+    match ensure_reclaimed(&proof) {
+        Ok(()) => cause,
+        Err(reclaim) => Refused {
+            source: Some(Box::new(cause)),
+            ..reclaim
+        },
+    }
+}

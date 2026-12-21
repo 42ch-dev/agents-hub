@@ -18,18 +18,19 @@ fixture test plans and raw measurement logs live with the code or local evidence
   conformance suite), and `crates/agents-hub-loopback` (internal loopback test
   harness). Consumer fixtures and prototypes live under `fixtures/` and
   `examples/`.
-- **Core contracts.** `PermissionMode` is closed to `DenyAll` (default) and
-  `AllowAll`. `SessionProfile` is closed to `Agentic`, `PureReasoning` and
+- **Core contracts.** `PermissionMode` is closed to `DenyAll` (default),
+  `AllowAll` and `Default`. `SessionProfile` is closed to `Agentic`, `PureReasoning` and
   `StructuredShot`, with `SessionProfile::ALL` in that order and stable snake_case
   literals `agentic`, `pure_reasoning` and `structured_shot`. `ModelSelection`
-  carries `provider` and `model_id`. `SessionOptions` carries `profile`,
+  carries an optional exact catalog `provider` id and `model_id`; `None` uses the
+  runtime default. `SessionOptions` carries `profile`,
   `permission_mode`, `cwd`, `timeout`, `model`, `resume` and `mcp_servers`;
   `SessionOptions::new(cwd)` defaults to Agentic/DenyAll with no timeout, model,
   resume token or MCP servers. `SessionOptions.model` (and NSHM
   `ContractView.model`) is admitted on both `Agentic` and `StructuredShot`
   sessions and rejected with `INVALID_INPUT` on `PureReasoning` (plus fixture
-  `latency` sessions in NSHM). `StructuredShotTask { prompt, output_schema,
-  deadline: Option<Duration> }` is carried by `TurnRequest::StructuredShot`.
+  `latency` sessions in NSHM). `StructuredShotTask { prompt, output_schema }`
+  is carried by `TurnRequest::StructuredShot`.
   `StructuredShotSupport { output_schema }` is the only StructuredShot-scoped
   support shape; `all(level)` sets that field and `is_supported()` checks only it.
 - **Dependency ranges.** Publishable crates (`crates/agents-hub/Cargo.toml`) and
@@ -204,8 +205,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   opens share one guard before any spawn: resume/MCP on non-agentic profiles
   return `INVALID_INPUT`, and resume/MCP return `UNSUPPORTED` unless the driver's
   `support().resume` / `support().mcp_injection` is `Supported`;
-  `AgenticSession::new` stores requested servers and delegates refusal to
-  admission. Refusal messages and source chains never retain raw peer or SDK
+  requested servers live only in `SessionOptions.mcp_servers`; there is no second
+  session contract. Refusal messages and source chains never retain raw peer or SDK
   error values that could echo tokens or MCP config. MCP specs and NSHM views
   carry key names only: values are read from the hub process environment at spawn
   for those keys, missing keys are skipped, and values never enter NSHM, errors
@@ -242,7 +243,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `ContractView.model` are admitted on both `Agentic` and `StructuredShot`
   sessions, rejected with `INVALID_INPUT` on `PureReasoning` (and fixture
   `latency` sessions in NSHM), and gated by `Driver::supports_model_selection()`
-  before any spawn (`UNSUPPORTED` when `false`).
+  before any spawn (`UNSUPPORTED` when `false`). `provider: Some(_)` additionally
+  requires `Driver::supports_model_provider()` and an exact safe catalog provider
+  id; incapable drivers refuse instead of ignoring it, and no synthetic provider
+  alias is stripped.
 - **Provider-scoped secret boundary.** `ENV_ALLOWLIST` never carries credential-
   shaped keys. Single-provider `<PROVIDER>_API_KEY` forwarding passes through
   `provider_api_key_env_name` and `append_provider_api_key_env` only for real
@@ -289,12 +293,14 @@ fixture test plans and raw measurement logs live with the code or local evidence
   production codex/omp reads use the ambient user `HOME` with a temporary working
   directory, omp-rpc catalog spawns pass only the offline `--config` overlay,
   tests isolate `HOME` per child, and a driver without a matching catalog
-  binding/recipe returns `UNSUPPORTED` without spawning. `omp --mode acp` has no
+  binding/recipe returns `UNSUPPORTED` without spawning. Production `dsh` has no
+  catalog source and returns `UNSUPPORTED`. `omp --mode acp` has no
   ACP model listing; `omp` catalogs use the `omp-rpc`
   `omp_rpc_available_models` recipe. Catalog values carry no credentials, headers
   or host paths and are filtered for unsafe provider, model, API and URL strings
-  before entering NSHM; a provider whose sanitized model list is empty is omitted
-  from the catalog view.
+  before entering NSHM through the single documented `ModelCatalog::sanitized`
+  boundary; a provider whose sanitized model list is empty is omitted from the
+  catalog view. The four `safe_catalog_*` helpers are crate-private.
 - **Adaptation status honesty.** `AdaptationView` rows are one per manifest entry
   in manifest order, followed by fixture rows when the `fixture` feature is
   enabled, each with `profileBindings` rows in `(binding, profile)` manifest
@@ -329,8 +335,24 @@ fixture test plans and raw measurement logs live with the code or local evidence
   remain `ProbeFailed` / `untrusted_file`, and probe refusals remain `Refused`.
 - **Finite bounds and stable refusals.** Handshakes and session operations carry
   finite deadlines, and protocol or transport failures map to stable `Refusal`
-  codes; raw SDK messages and stderr stay local and never enter NSHM DTOs.
-  Refusal code spellings are stable programmatic contracts.
+  codes; raw SDK messages and stderr stay local and never enter NSHM DTOs. A failed
+  turn is always `Err(Refused)`; `StopReason` has only `EndTurn`, `MaxTurns` and
+  `Cancelled`, and NSHM never projects `stop: "refused"`. Refusal code spellings are
+  stable programmatic contracts.
+
+## Public surface
+
+- Evolving public enums and opaque driver/session/registry structs are
+  `#[non_exhaustive]`; closed wire vocabularies and plain-data request/manifest
+  structs stay externally constructible.
+- `supervise` and `catalog` implementation modules are crate-private. The root
+  exports only reclaim proof facts from supervision; discovery exposes a documented
+  facade over its crate-private implementation.
+- `SessionBounds`, `AgenticSession`, `Sdk::OmpRpc`, `RpcWriteObservation`,
+  `dsh_monotonic_ns`, `DshTimeouts.admission`, custom ACP `env_keys`, and the
+  `CatalogSource::{Fixture, DshDriverProfile}` variants do not exist.
+- Every catalog CLI exit path evaluates its `ReclaimProof`; a failed proof takes
+  precedence while retaining the primary refusal as its cause.
 
 ## Where it lives
 
@@ -342,7 +364,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `crates/agents-hub/harnesses.json`
 - `crates/agents-hub-fixtures/src/bin/` and `tests/`
 - `crates/agents-hub-nshm/src/lib.rs`, `src/views.rs`, `src/session.rs`,
-  `src/events.rs`, `src/latency.rs`, `src/fixture_process.rs`, and `tests/`
+  `src/events.rs`, and `tests/`; development-only fixture and latency drivers live
+  in the non-published `crates/agents-hub-dev/` crate.
 - `crates/agents-hub-conformance/src/` and `tests/conformance.rs`
 - `crates/agents-hub-loopback/src/` and `tests/`
 - **Optional deadline.** A StructuredShot deadline is per turn, never a

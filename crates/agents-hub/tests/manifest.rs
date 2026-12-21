@@ -627,7 +627,6 @@ fn builtin_manifest_v2_pins_catalogs_and_omp_routes() {
         ("codex", "agentic", CatalogSource::CodexModelList),
         ("kimi", "agentic", CatalogSource::KimiProviderList),
         ("opencode", "agentic", CatalogSource::OpencodeModels),
-        ("dsh", "agentic", CatalogSource::DshDriverProfile),
     ] {
         assert_eq!(
             entry(id).catalog,
@@ -706,7 +705,7 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
     };
     let override_catalog = CatalogBinding {
         binding: "override".to_owned(),
-        source: CatalogSource::Fixture,
+        source: CatalogSource::CodexModelList,
     };
     let override_ = Entry {
         id: builtin.id.clone(),
@@ -914,7 +913,7 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
     assert_eq!(omp.catalog, omp_builtin.catalog);
 
     let catalog_only = Manifest::parse_overrides(
-        r#"{"version": 2, "entries": [{"id": "omp", "catalog": {"binding": "pure_reasoning", "source": "fixture"}}]}"#,
+        r#"{"version": 2, "entries": [{"id": "omp", "catalog": {"binding": "pure_reasoning", "source": "codex_model_list"}}]}"#,
     )
     .expect("catalog-only override parses");
     assert!(catalog_only.entries[0].bindings.is_empty());
@@ -932,7 +931,7 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
         omp.catalog,
         Some(CatalogBinding {
             binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::Fixture,
+            source: CatalogSource::CodexModelList,
         })
     );
 
@@ -980,7 +979,7 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
     assert!(matches!(empty_bindings, ManifestError::EmptyBindings(id) if id == "host"));
 
     let unknown_catalog = Manifest::parse(
-        r#"{"version": 2, "entries": [{"id": "host", "command": "host", "bindings": [{"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": []}}}], "catalog": {"binding": "missing", "source": "fixture"}}]}"#,
+        r#"{"version": 2, "entries": [{"id": "host", "command": "host", "bindings": [{"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": []}}}], "catalog": {"binding": "missing", "source": "codex_model_list"}}]}"#,
     )
     .expect_err("full parse rejects unknown catalog binding");
     assert!(matches!(unknown_catalog, ManifestError::UnknownCatalogBinding(id) if id == "missing"));

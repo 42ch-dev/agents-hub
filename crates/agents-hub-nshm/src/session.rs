@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::{
-    Destination, FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession,
+    FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession,
     StructuredShotTask, TurnFrame, TurnRequest,
 };
 use nsh_core::element::{Callback, Instance, JsError, class};
@@ -80,12 +80,12 @@ impl Session {
                     .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::ConsentMissing)))?;
                 TurnRequest::PureReasoning(
                     PureReasoning::new(
-                        Destination {
-                            provider: consent.provider,
-                            model_id: consent.model_id,
-                            api: consent.api,
-                            base_url: consent.base_url,
-                        },
+                        agents_hub::Destination::new(
+                            consent.provider,
+                            consent.model_id,
+                            consent.api,
+                            consent.base_url,
+                        ),
                         request.prompt,
                         request.output_schema.unwrap_or(Value::Null),
                     )
@@ -97,10 +97,10 @@ impl Session {
                     return Err(invalid());
                 }
                 let output_schema = request.output_schema.ok_or_else(invalid)?;
-                TurnRequest::StructuredShot(StructuredShotTask {
-                    prompt: request.prompt,
-                    output_schema,
-                })
+                  TurnRequest::StructuredShot(StructuredShotTask::new(
+                      request.prompt,
+                      output_schema,
+                  ))
             }
         };
         if let TurnRequest::PureReasoning(pure) = &request
@@ -333,9 +333,7 @@ impl FrameSink for JsFrameSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agents_hub::supervise::{
-        AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
-    };
+    use agents_hub::{AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit};
     use agents_hub::{
         Attestation, Capabilities, CapabilitySupport, PureReasoningSupport, SessionHandle,
         TurnOutcome,

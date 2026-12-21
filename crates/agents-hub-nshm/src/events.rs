@@ -16,6 +16,7 @@ pub(crate) const MAX_BYTES_PER_TURN: usize = 64 * 1024 * 1024;
 
 /// One ordered, allowlisted event delivered for a turn.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum FrameView {
     /// User-visible text.
     Text {
@@ -291,6 +292,7 @@ impl EventMapper {
                 };
                 FrameView::Status { seq, message }
             }
+            _ => failed(seq),
         }
     }
 }

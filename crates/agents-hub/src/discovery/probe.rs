@@ -22,6 +22,7 @@ thread_local! {
 
 /// A shell dialect with a supported batch-probe script.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProbeShell {
     /// Zsh.
     Zsh,
@@ -49,6 +50,59 @@ pub struct ProbeEnv {
 }
 
 impl ProbeEnv {
+    /// Creates an explicit discovery environment.
+    #[must_use]
+    pub fn new(
+        shell: impl Into<PathBuf>,
+        home: impl Into<PathBuf>,
+        uid: u32,
+        deadline: Duration,
+        env: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            shell: shell.into(),
+            home: home.into(),
+            uid,
+            deadline,
+            env,
+        }
+    }
+
+    /// Replaces the opt-in login shell.
+    #[must_use]
+    pub fn with_shell(mut self, shell: impl Into<PathBuf>) -> Self {
+        self.shell = shell.into();
+        self
+    }
+
+    /// Replaces the caller home directory.
+    #[must_use]
+    pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.home = home.into();
+        self
+    }
+
+    /// Replaces the current user id.
+    #[must_use]
+    pub fn with_uid(mut self, uid: u32) -> Self {
+        self.uid = uid;
+        self
+    }
+
+    /// Replaces the opt-in shell probe deadline.
+    #[must_use]
+    pub fn with_deadline(mut self, deadline: Duration) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
+    /// Replaces the caller environment overrides.
+    #[must_use]
+    pub fn with_env(mut self, env: HashMap<String, String>) -> Self {
+        self.env = env;
+        self
+    }
+
     /// Captures the current process identity, HOME, shell and discovery variables.
     #[must_use]
     pub fn current() -> Self {
@@ -70,6 +124,7 @@ impl ProbeEnv {
 
 /// One discovery batch, including an opt-in `/bin/sh` fallback.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ShellAnswer {
     /// A clean discovery batch.
     Clean(BatchProbe),

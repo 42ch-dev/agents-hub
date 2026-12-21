@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{Cleanup, ReclaimClass, Supervisor, TreeExit};
+use agents_hub_dev::supervise::{Cleanup, ReclaimClass, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
     FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
@@ -124,7 +124,7 @@ impl Fixture {
             r#"{"version":2,"entries":[{"id":"pi","command":"pi","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"rpc":{"protocol":"pi-rpc"}}}]}]}"#,
         )
         .expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        let report = Discovery::run(&manifest, &self.env(), registry).await;
         report
             .candidates
             .into_iter()
@@ -327,7 +327,7 @@ fn prompt_messages(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn assert_clean_proof(proof: &agents_hub::supervise::ReclaimProof) {
+fn assert_clean_proof(proof: &agents_hub_dev::supervise::ReclaimProof) {
     assert!(
         matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
         "tree was not reclaimed: {proof:?}"
@@ -1247,7 +1247,7 @@ async fn live_probe_tool(tool: &str) -> String {
     .expect("live pi rpc manifest");
     let registry = RuntimeRegistry::new();
     let discovery_started = std::time::Instant::now();
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &registry).await;
+    let report = Discovery::run(&manifest, &env, &registry).await;
     let discovery_ms = discovery_started.elapsed().as_millis();
     let verdict = report
         .candidates
@@ -1306,6 +1306,7 @@ async fn live_probe_tool(tool: &str) -> String {
                 ),
             }
         }
+        Some(_) => format!("discovery_ms={discovery_ms} PROBE_FAILED detail=unknown verdict"),
     }
 }
 

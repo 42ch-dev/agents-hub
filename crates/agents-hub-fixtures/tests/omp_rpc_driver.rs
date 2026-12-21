@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
+use agents_hub_dev::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit,
 };
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
@@ -189,7 +189,7 @@ impl Fixture {
             r#"{"version":2,"entries":[{"id":"omp","command":"omp","bindings":[{"id":"pure_reasoning","profiles":["pure_reasoning"],"transport":{"rpc":{"protocol":"omp-rpc"}}}],"catalog":{"binding":"pure_reasoning","source":"omp_rpc_available_models"}}]}"#,
         )
         .expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        let report = Discovery::run(&manifest, &self.env(), registry).await;
         report
             .candidates
             .into_iter()
@@ -415,7 +415,7 @@ async fn wait_for_group_member(pgid: u32, member: u32) {
     panic!("fixture child {member} never joined group {pgid}");
 }
 
-fn assert_clean_proof(proof: &agents_hub::supervise::ReclaimProof) {
+fn assert_clean_proof(proof: &agents_hub_dev::supervise::ReclaimProof) {
     assert!(
         matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly),
         "tree was not reclaimed: {proof:?}"
@@ -1537,20 +1537,6 @@ async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clea
         .expect("positive turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_eq!(outcome.usage, None);
-    let observation = session
-        .as_any()
-        .downcast_ref::<OmpRpcSession>()
-        .expect("concrete omp RPC session")
-        .rpc_writes();
-    assert_eq!(
-        observation.prompts(),
-        1,
-        "transport boundary observed the prompt write"
-    );
-    assert!(
-        observation.writes() > 1,
-        "prelude commands were observed too"
-    );
     assert!(OmpRpcDriver::new().declared().streaming);
     assert_eq!(
         recorder.frames(),
@@ -2584,7 +2570,7 @@ async fn cancel_between_turns_is_invalid_input() {
     assert_clean_proof(&session.close().await.expect("close"));
 }
 
-fn assert_early_exit_proof(proof: &agents_hub::supervise::ReclaimProof) {
+fn assert_early_exit_proof(proof: &agents_hub_dev::supervise::ReclaimProof) {
     assert_eq!(proof.reason, ReclaimReason::Shutdown);
     assert_eq!(proof.abort, AbortObservation::NotRequested);
     assert_eq!(proof.leader_exit, LeaderExit::Exited);
@@ -2639,8 +2625,7 @@ async fn fixture_early_exit_before_ready_returns_original_refusal_and_clean_clos
         .as_any()
         .downcast_ref::<OmpRpcSession>()
         .expect("concrete omp RPC session");
-    assert_eq!(rpc.rpc_writes().writes(), 0, "early exit wrote no RPC line");
-    assert_eq!(rpc.rpc_writes().prompts(), 0);
+    assert!(prompt_lines(&dir).is_empty(), "early exit wrote no prompt line");
     assert!(
         run_dirs(&dir).is_empty(),
         "failed launch must clean its run dir"

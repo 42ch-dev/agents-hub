@@ -128,16 +128,6 @@ fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
     }
 }
 
-/// Omits the synthetic `"codex"` catalog bucket so `thread/start` and
-/// `thread/resume` use the host's configured `model_provider` instead of
-/// failing with `Model provider 'codex' not found`.
-fn effective_model_selection(selection: &ModelSelection) -> ModelSelection {
-    ModelSelection {
-        provider: selection.provider.clone().filter(|p| p != "codex"),
-        model_id: selection.model_id.clone(),
-    }
-}
-
 fn checked_thread(
     stage: &str,
     thread_id: String,
@@ -218,6 +208,10 @@ impl Driver for CodexDriver {
     }
 
     fn supports_model_selection(&self) -> bool {
+        true
+    }
+
+    fn supports_model_provider(&self) -> bool {
         true
     }
 
@@ -464,8 +458,7 @@ pub(crate) async fn spawn_connected(
         .map_err(|_| Refused::from(Refusal::Timeout))?
         .map_err(sdk_error)?;
 
-        let effective_model = model.map(effective_model_selection);
-        let effective_model = effective_model.as_ref();
+        let effective_model = model;
 
         // A timed-out start or resume may already have created/loaded a thread, so
         // never retry either call.
@@ -690,6 +683,7 @@ fn ensure_reclaimed(proof: ReclaimProof) -> Result<(), Refused> {
 }
 
 /// A resident Codex thread.
+#[non_exhaustive]
 pub struct CodexSession {
     client: AsyncMutex<AsyncClient>,
     thread_id: String,
@@ -1033,7 +1027,7 @@ async fn stream_turn(
                         stop: match completed.turn.status {
                             TurnStatus::Completed => StopReason::EndTurn,
                             TurnStatus::Interrupted => StopReason::Cancelled,
-                            TurnStatus::Failed => StopReason::Refused(Refusal::ProtocolError),
+                            TurnStatus::Failed => return Err(Refusal::ProtocolError.into()),
                             TurnStatus::InProgress => return Err(Refusal::ProtocolError.into()),
                         },
                         usage,
@@ -1199,43 +1193,32 @@ mod tests {
     }
 
     #[test]
-    fn effective_model_selection_omits_synthetic_codex_provider() {
-        let synthetic = effective_model_selection(&ModelSelection {
+    fn model_provider_is_passed_through_as_an_exact_catalog_id() {
+        let selection = ModelSelection {
             provider: Some("codex".to_owned()),
             model_id: "gpt-5".to_owned(),
-        });
-        assert_eq!(synthetic.provider, None);
-        assert_eq!(synthetic.model_id, "gpt-5");
-        assert!(
-            checked_thread(
-                "thread/start",
-                "thread-1".to_owned(),
-                "gpt-5",
-                "openai",
-                Some(&synthetic),
-                None,
-            )
-            .is_ok()
-        );
-
-        let explicit = effective_model_selection(&ModelSelection {
-            provider: Some("requested-provider".to_owned()),
-            model_id: "gpt-5".to_owned(),
-        });
-        assert_eq!(explicit.provider.as_deref(), Some("requested-provider"));
-        assert_eq!(explicit.model_id, "gpt-5");
+        };
         assert_eq!(
             checked_thread(
                 "thread/start",
                 "thread-1".to_owned(),
                 "gpt-5",
-                "other-provider",
-                Some(&explicit),
+                "openai",
+                Some(&selection),
                 None,
             )
-            .expect_err("explicit provider mismatch must fail")
+            .expect_err("synthetic provider must not be special-cased")
             .code,
             Refusal::CapabilityUnproven
         );
+        assert!(checked_thread(
+            "thread/start",
+            "thread-1".to_owned(),
+            "gpt-5",
+            "codex",
+            Some(&selection),
+            None,
+        )
+        .is_ok());
     }
 }

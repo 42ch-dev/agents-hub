@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use agents_hub::ClaudeDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::{Cleanup, ReclaimProof, Supervisor, TreeExit};
+use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
     FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
@@ -153,7 +153,7 @@ impl Fixture {
             r#"{"version":2,"entries":[{"id":"claude","command":"claude","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"claude"}}}]}]}"#,
         )
         .expect("fixture manifest");
-        let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
+        let report = Discovery::run(&manifest, &self.env(), registry).await;
         report
             .candidates
             .into_iter()
@@ -673,7 +673,7 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
 #[tokio::test]
 async fn error_paths_refuse_and_reclaim_without_orphans() {
     let _lock = lock_env();
-    for (scenario, check_clean) in [("error-result", true), ("malformed", false), ("eof", false)] {
+    for (scenario, _check_clean) in [("error-result", true), ("malformed", false), ("eof", false)] {
         let fixture = Fixture::new();
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
@@ -692,21 +692,10 @@ async fn error_paths_refuse_and_reclaim_without_orphans() {
         .expect("turn stayed bounded");
         let pids = fixture_pids(&dir);
         let pgid = pids[0];
-        match result {
-            Ok(outcome) => {
-                assert_eq!(
-                    outcome.stop,
-                    StopReason::Refused(Refusal::ProtocolError),
-                    "scenario {scenario}"
-                );
-                assert_clean_proof(&session.close().await.expect("close"));
-            }
-            Err(error) => {
-                assert_eq!(error.code, Refusal::ProtocolError, "scenario {scenario}");
-                if check_clean {
-                    panic!("error-result scenario must not fail the turn");
-                }
-            }
+        let error = result.expect_err("failed turn must use the refusal channel");
+        assert_eq!(error.code, Refusal::ProtocolError, "scenario {scenario}");
+        if _check_clean {
+            assert_clean_proof(&session.close().await.expect("close"));
         }
         assert_no_group_members(pgid).await;
     }

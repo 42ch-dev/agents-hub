@@ -35,11 +35,11 @@ use agents_hub::SessionProfile;
 #[cfg(test)]
 use agents_hub::discovery::Discovery;
 use agents_hub::discovery::{Discovered, ProbeEnv};
+use agents_hub::{Adaptation, Capabilities, Driver, DriverId, Refusal, Refused, SessionOptions};
 #[cfg(test)]
-use agents_hub::supervise::{
+use agents_hub::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
-use agents_hub::{Adaptation, Capabilities, Driver, DriverId, Refusal, Refused, SessionOptions};
 #[cfg(test)]
 use agents_hub::{
     FrameSink, ProbeReport, RuntimeRegistry, Session as DriverSession, SessionHandle, Transport,
@@ -251,6 +251,7 @@ impl AgentsHub {
                 Discovered::ProbeFailed(_) => view.probe_failed.push(entry.id.clone()),
                 Discovered::NotInstalled => view.not_installed.push(entry.id.clone()),
                 Discovered::Verified(_) => {}
+                _ => view.probe_failed.push(entry.id.clone()),
             }
         }
         for extra in extra_runtimes {
@@ -480,15 +481,13 @@ impl AgentsHub {
         let session = nsh_core::element::background(async move {
             hub.open_session(
                 &runtime,
-                SessionOptions {
-                    profile,
-                    permission_mode,
-                    cwd,
-                    timeout,
-                    model,
-                    resume,
-                    mcp_servers,
-                },
+                SessionOptions::new(cwd)
+                    .with_profile(profile)
+                    .with_permission_mode(permission_mode)
+                    .with_timeout(timeout)
+                    .with_model(model)
+                    .with_resume(resume)
+                    .with_mcp_servers(mcp_servers),
             )
             .await
         })
@@ -539,6 +538,7 @@ fn driver_name(driver: DriverId) -> &'static str {
         DriverId::OmpRpc => "omp_rpc",
         DriverId::OmpStructuredShot => "omp_structured_shot",
         DriverId::PiRpc => "pi_rpc",
+        _ => "unknown",
     }
 }
 
@@ -611,7 +611,7 @@ mod tests {
             let (tree_exit, cleanup) = if self.state.survivors {
                 (
                     TreeExit::Alive {
-                        survivors: vec![agents_hub::supervise::Survivor {
+                        survivors: vec![agents_hub::Survivor {
                             pid: 4242,
                             ppid: 1,
                             comm: "stub".to_owned(),
@@ -2308,7 +2308,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn session_dispose_kills_driver_owned_process_tree() {
-        use agents_hub::supervise::{ProcessTree, SpawnSpec, StdioMode, Supervisor};
+        use agents_hub_dev::supervise::{ProcessTree, SpawnSpec, StdioMode, Supervisor};
         use std::os::unix::fs::PermissionsExt;
 
         struct DisposeDriver {

@@ -17,6 +17,7 @@ use crate::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
 
 /// The verdict for one manifest command or alias.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Discovered {
     /// A verified executable registered in the kernel.
     Verified(RuntimeHandle),
@@ -54,7 +55,6 @@ impl Discovery {
     pub async fn run(
         manifest: &Manifest,
         env: &ProbeEnv,
-        _supervisor: &Supervisor,
         registry: &RuntimeRegistry,
     ) -> DiscoveryReport {
         let started = Instant::now();
@@ -81,7 +81,6 @@ impl Discovery {
     pub async fn run_with_login_shell(
         manifest: &Manifest,
         env: &ProbeEnv,
-        supervisor: &Supervisor,
         registry: &RuntimeRegistry,
     ) -> DiscoveryReport {
         let path = match merged_path(env) {
@@ -102,7 +101,7 @@ impl Discovery {
             .into_iter()
             .map(|(_, command)| command)
             .collect();
-        let answers = probe::probe(&commands, &probe_env, supervisor).await;
+        let answers = probe::probe(&commands, &probe_env, &Supervisor::new()).await;
         report_from_answers(manifest, env, registry, answers)
     }
 }

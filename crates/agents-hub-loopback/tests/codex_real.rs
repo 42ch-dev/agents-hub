@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use agents_hub::supervise::{
+use agents_hub_dev::supervise::{
     AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
     Supervisor, TreeExit,
 };
@@ -334,7 +334,7 @@ fn assert_child_environment() {
 
 struct CodexProcess {
     child: tokio::process::Child,
-    tree: Option<agents_hub::supervise::TreeGuard>,
+    tree: Option<agents_hub_dev::supervise::TreeGuard>,
     writer: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
     next_id: u64,
@@ -838,7 +838,7 @@ struct SupervisedOutput {
 
 async fn supervise_wait(
     mut child: tokio::process::Child,
-    tree: agents_hub::supervise::TreeGuard,
+    tree: agents_hub_dev::supervise::TreeGuard,
     budget: Duration,
 ) -> (SupervisedOutput, ReclaimProof) {
     use tokio::io::{AsyncRead, AsyncReadExt};

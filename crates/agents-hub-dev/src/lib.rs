@@ -10,8 +10,7 @@ use std::sync::Arc;
 use agents_hub::discovery::Discovered;
 use agents_hub::manifest::Entry;
 use agents_hub::{
-    CatalogBinding, CatalogSource, Driver, ProfileBinding, Refusal, Refused, SessionProfile,
-    VerifiedRuntime,
+    Driver, ProfileBinding, Refusal, Refused, SessionProfile, VerifiedRuntime,
 };
 use agents_hub_nshm::{
     AcpAgentSpecView, AdaptationView, AgentsHub, ContractView, DiscoveryView, FrameView,
@@ -28,6 +27,11 @@ mod fixture_process;
 mod latency;
 mod launcher;
 mod omp_rpc;
+pub mod supervise;
+
+mod refusal {
+    pub use agents_hub::{Refusal, Refused};
+}
 
 pub use codex::CodexCatalogDriver;
 pub use dsh::{DshApi, DshLoopbackDriver, DshModelConfig};
@@ -47,10 +51,7 @@ fn scripted_entry() -> Entry {
             profiles: ScriptedDriver.supported_profiles(),
             transport: ScriptedDriver.transport(),
         }],
-        catalog: Some(CatalogBinding {
-            binding: "fixture".to_owned(),
-            source: CatalogSource::Fixture,
-        }),
+        catalog: None,
         probe: None,
     }
 }
@@ -123,13 +124,6 @@ fn build_nshm_hub(
         hub: AgentsHub::with_extra_runtimes(drivers, cwd, runtimes),
         missing_latency,
     })
-}
-
-/// Creates a Native Shell hub with verified development-only runtimes.
-pub fn scripted_nshm_hub(cwd: impl Into<PathBuf>) -> Result<AgentsHub, JsError> {
-    let executable = std::env::current_exe()
-        .map_err(|_| refusal_to_js_error(Refused::from(Refusal::UntrustedFile)))?;
-    build_nshm_hub(cwd, &executable, None).map(|dev| dev.hub)
 }
 
 /// Native Shell factory for the non-published scripted backend.
@@ -266,6 +260,9 @@ impl DevAgentsHub {
             return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
         }
         let hub = this.with(|value| value.hub.clone());
+        if runtime.entry == "fixture-scripted" {
+            return ScriptedDriver::catalog_view().map_err(refusal_to_js_error);
+        }
         AgentsHub::list_models(hub, runtime).await
     }
 

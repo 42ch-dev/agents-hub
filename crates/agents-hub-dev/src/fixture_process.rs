@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use agents_hub::supervise::{
+use crate::supervise::{
     AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
     SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
@@ -333,10 +333,10 @@ async fn reclaim(session: &LatencySession) -> ReclaimProof {
         return ReclaimProof {
             pgid: None,
             reason: ReclaimReason::Shutdown,
-            leader_exit: agents_hub::supervise::LeaderExit::NotObserved,
+            leader_exit: agents_hub::LeaderExit::NotObserved,
             tree_exit: TreeExit::Gone,
             abort: AbortObservation::NotRequested,
-            cleanup: agents_hub::supervise::Cleanup::Skipped,
+            cleanup: agents_hub::Cleanup::Skipped,
         };
     };
     tree.reclaim(ReclaimRequest {

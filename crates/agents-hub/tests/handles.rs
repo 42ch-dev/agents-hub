@@ -200,7 +200,7 @@ fn verify_rejects_invalid_routes_as_invalid_input() {
             }],
             Some(CatalogBinding {
                 binding: "missing".to_owned(),
-                source: CatalogSource::Fixture,
+                source: CatalogSource::CodexModelList,
             }),
         ),
         (

@@ -18,7 +18,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use agents_hub::supervise::{
+use agents_hub_dev::supervise::{
     AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
     Supervisor, TreeExit,
 };
@@ -978,7 +978,7 @@ struct SupervisedOutput {
 
 async fn supervise_wait(
     mut child: tokio::process::Child,
-    tree: agents_hub::supervise::TreeGuard,
+    tree: agents_hub_dev::supervise::TreeGuard,
     budget: Duration,
 ) -> (SupervisedOutput, ReclaimProof) {
     use tokio::io::{AsyncRead, AsyncReadExt};

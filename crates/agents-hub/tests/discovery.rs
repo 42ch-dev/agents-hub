@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, Discovery, PathEnrichment, ProbeEnv, ShellAnswer};
 use agents_hub::manifest::Manifest;
-use agents_hub::supervise::Supervisor;
 use agents_hub::{CatalogSource, RuntimeRegistry, SessionProfile, Transport};
 
 struct Fixture {
@@ -104,7 +103,6 @@ async fn alias_false_positive_and_missing_candidate_are_not_installed() {
     let report = Discovery::run(
         &manifest,
         &fixture.env("/bin/zsh"),
-        &Supervisor::new(),
         &RuntimeRegistry::new(),
     )
     .await;
@@ -133,7 +131,7 @@ async fn failed_probe_is_distinct_from_not_installed_and_untrusted() {
     let env = fixture.env("/bin/zsh");
 
     let missing =
-        Discovery::run(&manifest, &env, &Supervisor::new(), &RuntimeRegistry::new()).await;
+        Discovery::run(&manifest, &env, &RuntimeRegistry::new()).await;
     assert_eq!(
         answer(&missing, "ke-bucket-missing"),
         &Discovered::NotInstalled
@@ -154,7 +152,6 @@ async fn failed_probe_is_distinct_from_not_installed_and_untrusted() {
     let failed = Discovery::run(
         &failing_manifest,
         &env,
-        &Supervisor::new(),
         &RuntimeRegistry::new(),
     )
     .await;
@@ -188,7 +185,6 @@ async fn same_name_in_another_path_does_not_verify_the_requested_command() {
     let report = Discovery::run(
         &fixture.manifest(&["ke-same-name"]),
         &fixture.env("/bin/zsh"),
-        &Supervisor::new(),
         &RuntimeRegistry::new(),
     )
     .await;
@@ -213,7 +209,6 @@ async fn discovery_does_not_write_to_caller_home() {
     let report = Discovery::run(
         &fixture.manifest(&["ke-missing-after-isolation"]),
         &env,
-        &Supervisor::new(),
         &RuntimeRegistry::new(),
     )
     .await;
@@ -266,7 +261,6 @@ async fn default_discovery_never_executes_shells() {
     let report = Discovery::run(
         &fixture.manifest(&["ke-never-installed"]),
         &env,
-        &Supervisor::new(),
         &RuntimeRegistry::new(),
     )
     .await;
@@ -293,7 +287,6 @@ async fn default_discovery_uses_caller_path_override() {
     let report = Discovery::run(
         &fixture.manifest(&["ke-caller-path"]),
         &env,
-        &Supervisor::new(),
         &RuntimeRegistry::new(),
     )
     .await;
@@ -324,7 +317,6 @@ async fn non_executable_shadow_does_not_hide_a_later_path_entry() {
     let report = Discovery::run(
         &fixture.manifest(&["ke-path-shadow"]),
         &env,
-        &Supervisor::new(),
         &RuntimeRegistry::new(),
     )
     .await;
@@ -350,7 +342,6 @@ async fn verified_runtime_is_registered_and_alias_reuses_it() {
     let report = Discovery::run(
         &manifest,
         &fixture.env("/bin/zsh"),
-        &Supervisor::new(),
         &registry,
     )
     .await;
@@ -392,7 +383,6 @@ async fn one_executable_issues_one_handle_for_a_multi_binding_host() {
     let report = Discovery::run(
         &manifest,
         &fixture.env("/bin/zsh"),
-        &Supervisor::new(),
         &registry,
     )
     .await;
@@ -452,7 +442,6 @@ async fn untrusted_and_non_executable_files_are_rejected() {
             "ke-not-executable",
         ]),
         &fixture.env("/bin/zsh"),
-        &Supervisor::new(),
         &RuntimeRegistry::new(),
     )
     .await;
@@ -501,7 +490,6 @@ async fn missing_fish_records_gap_and_uses_fallback() {
     let report = Discovery::run_with_login_shell(
         &fixture.manifest(&["ke-never-installed"]),
         &fixture.env("/bin/zsh"),
-        &Supervisor::new(),
         &RuntimeRegistry::new(),
     )
     .await;
@@ -570,7 +558,7 @@ async fn discovery_finds_tools_under_env_override_directories() {
         ("NVM_DIR".to_owned(), nvm.to_string_lossy().into_owned()),
     ]);
     let manifest = fixture.manifest(&["ke-volta-tool", "ke-nvm-tool"]);
-    let report = Discovery::run(&manifest, &env, &Supervisor::new(), &RuntimeRegistry::new()).await;
+    let report = Discovery::run(&manifest, &env, &RuntimeRegistry::new()).await;
     for name in ["ke-volta-tool", "ke-nvm-tool"] {
         assert!(
             matches!(answer(&report, name), Discovered::Verified(_)),

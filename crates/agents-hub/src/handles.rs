@@ -341,6 +341,7 @@ struct RegistryState {
 /// Issues and resolves runtime handles; handles are opaque across the NSHM/JS
 /// boundary, while Rust drivers resolve verified metadata from this registry.
 #[derive(Default, Clone)]
+#[non_exhaustive]
 pub struct RuntimeRegistry(Arc<Mutex<RegistryState>>);
 
 impl RuntimeRegistry {
