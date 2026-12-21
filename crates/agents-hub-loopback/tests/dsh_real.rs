@@ -350,20 +350,31 @@ async fn runtime_open(
 
 async fn private_home_assertions(attempt: &Path) {
     let profile = attempt.join("profiles/sdk/cordis.patch.yml");
+    let mut last_error = String::new();
     let read = timeout(Duration::from_secs(5), async {
         loop {
             match fs::read_to_string(&profile) {
-                Ok(text) => return Ok(text),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(text) => {
+                    let complete = serde_json::from_str::<Value>(&text).is_ok_and(|value| {
+                        value[0]["config"]["providers"]
+                            .as_object()
+                            .is_some_and(|providers| providers.len() == 1)
+                    });
+                    if complete {
+                        return Ok(text);
+                    }
+                    last_error = "profile is incomplete".to_owned();
                 }
-                Err(error) => return Err(error),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    last_error = format!("profile is missing: {error}");
+                }
+                Err(error) => return Err(format!("profile read failed: {error}")),
             }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "profile timeout")));
-    let text = read.unwrap_or_else(|error| {
+    .await;
+    let fail = |detail: String| -> ! {
         let entries = fs::read_dir(attempt)
             .map(|entries| {
                 entries
@@ -372,11 +383,16 @@ async fn private_home_assertions(attempt: &Path) {
             })
             .unwrap_or_else(|_| Vec::new());
         panic!(
-            "read profile {}: {error}; attempt={} entries={entries:?}",
+            "read profile {}: {detail}; attempt={} entries={entries:?}",
             profile.display(),
             attempt.display()
         );
-    });
+    };
+    let text = match read {
+        Ok(Ok(text)) => text,
+        Ok(Err(error)) => fail(error),
+        Err(_) => fail(format!("profile timeout; last={last_error}")),
+    };
     let value: Value = serde_json::from_str(&text).expect("profile");
     assert_eq!(
         value[0]["config"]["providers"]
