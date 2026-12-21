@@ -51,7 +51,7 @@ It discovers runtimes, inspects capabilities, probes runtimes, and runs Agentic,
 PureReasoning, and StructuredShot sessions with streaming frames, refusal cards and
 reclaim proofs. In **Real (default)** mode it uses the host catalog destination and
 forwards the selected catalog `model` to `StructuredShot` sessions when supported by
-the binding driver (`codex`, `omp_structured_shot`, `dsh`, `claude`).
+the binding driver (`codex`, `omp_structured_shot`).
 
 Key paths:
 

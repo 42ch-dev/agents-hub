@@ -99,7 +99,7 @@ ACP）以及 `dsh`（通过 `--profile sdk --dump-config` 解析的 `agentic` `O
 [`apps/workbench`](apps/workbench/README.md) 是 Native Shell 0.10 桌面应用
 `dev.42ch.agents-hub.workbench`，用于交互式发现、能力查看、探测以及 Agentic、
 PureReasoning 和 StructuredShot 会话。在**真实（默认）**模式下，它使用主机目录目的地，
-并在绑定驱动支持模型选择（`codex`、`omp_structured_shot`、`dsh`、`claude`）时将所选目录
+并在绑定驱动支持模型选择（`codex`、`omp_structured_shot`）时将所选目录
 `model` 传递给 `StructuredShot` 会话。其零成本 Loopback/Mock 模式使用仅绑定 `127.0.0.1`
 的 `apps/workbench/scripts/loopback-server.ts` 助手。
 

@@ -755,14 +755,41 @@ describe("bump-version", () => {
     const sourceRoot = join(SCRIPT_DIR, "../..");
     const root = mkdtempSync(join(tmpdir(), "agents-hub-release-docs-"));
     tempDirs.push(root);
-    const skipNames = new Set([".git", "target", "node_modules", ".nsh", ".mstar"]);
-    cpSync(sourceRoot, root, {
-      recursive: true,
-      filter: (src) => {
-        const name = src.split(/[\\/]/).pop() ?? "";
-        return !skipNames.has(name);
-      },
-    });
+    // Copy only tracked files so local untracked artifacts never leak into the fixture.
+    const tracked = gitOutput(sourceRoot, ["ls-files", "-z"]).split("\0").filter(Boolean);
+    for (const relPath of tracked) {
+      const dest = join(root, relPath);
+      mkdirSync(dirname(dest), { recursive: true });
+      cpSync(join(sourceRoot, relPath), dest);
+    }
+    // Pin the fixture to 0.1.0-alpha.0 so the test stays valid after live version bumps.
+    const fixtureStart = "0.1.0-alpha.0";
+    const seedPath = join(root, "Cargo.toml");
+    const liveVersion = readFileSync(seedPath, "utf8").match(
+      /\[workspace\.package\]\nversion = "([^"]+)"/,
+    )?.[1];
+    assert.ok(liveVersion, "fixture Cargo.toml must declare [workspace.package] version");
+    if (liveVersion !== fixtureStart) {
+      const escaped = liveVersion.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const versionRe = new RegExp(escaped, "g");
+      for (const relPath of [
+        "Cargo.toml",
+        "Cargo.lock",
+        ...DOC_VERSION_FILES,
+        "apps/workbench/nsh.json",
+        "examples/mstar-factory-desktop/nsh.json",
+        "examples/mstar-factory-desktop/nsh.lock",
+        "examples/mind-viewer-pure-reasoning/nsh.json",
+        "examples/mind-viewer-pure-reasoning/nsh.lock",
+        "fixtures/agents-hub-consumer/nsh.json",
+        "fixtures/agents-hub-consumer/nsh.lock",
+      ]) {
+        const absPath = join(root, relPath);
+        if (existsSync(absPath)) {
+          writeFileSync(absPath, readFileSync(absPath, "utf8").replace(versionRe, fixtureStart));
+        }
+      }
+    }
     initRepo(root);
 
     const docsDrift = (targetRoot) =>

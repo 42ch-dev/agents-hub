@@ -112,7 +112,7 @@ table, platform matrix and workbench details.
 probes and Agentic, PureReasoning, and StructuredShot sessions. In **Real (default)**
 mode it uses the host catalog destination and passes the selected catalog `model` to
 `StructuredShot` sessions when supported by the binding driver (`codex`,
-`omp_structured_shot`, `dsh`, `claude`). Its zero-cost Loopback/Mock mode uses the
+`omp_structured_shot`). Its zero-cost Loopback/Mock mode uses the
 `127.0.0.1`-only helper at `apps/workbench/scripts/loopback-server.ts`.
 
 ## Documentation
