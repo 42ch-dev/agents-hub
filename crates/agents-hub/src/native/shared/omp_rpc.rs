@@ -153,7 +153,13 @@ fn is_loopback_base_url(url: &str) -> bool {
         if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(valid_port) {
             return false;
         }
-        return host == "::1";
+        return host.parse::<std::net::Ipv6Addr>().is_ok_and(|addr| {
+            addr.is_loopback()
+                || addr.is_unspecified()
+                || addr
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        });
     }
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host, Some(port)),
@@ -167,7 +173,30 @@ fn is_loopback_base_url(url: &str) -> bool {
     {
         return false;
     }
-    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback() || v4.is_unspecified();
+    }
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case("localhost")
+}
+
+fn strip_isolated_home_env(env: &mut Vec<(String, OsString)>) {
+    env.retain(|(name, _)| {
+        !matches!(
+            name.as_str(),
+            "HOME"
+                | "OMP_AGENT_DIR"
+                | "OMP_PROFILE"
+                | "PI_CONFIG_DIR"
+                | "PI_CODING_AGENT_DIR"
+                | "XDG_CONFIG_HOME"
+                | "XDG_CACHE_HOME"
+                | "XDG_DATA_HOME"
+                | "XDG_STATE_HOME"
+                | "XDG_RUNTIME_DIR"
+        )
+    });
 }
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
@@ -1873,7 +1902,7 @@ impl OmpRpcSession {
 
         let mut env = non_secret_env();
         if isolate_home {
-            env.retain(|(name, _)| name != "HOME" && name != "OMP_AGENT_DIR");
+            strip_isolated_home_env(&mut env);
             env.push(("HOME".to_owned(), cwd.as_os_str().to_owned()));
         } else {
             crate::supervise::env::append_provider_api_key_env(&mut env, &consent.provider);
@@ -2632,17 +2661,71 @@ mod tests {
     }
 
     #[test]
+    fn strip_isolated_home_env_removes_all_host_config_and_profile_vars() {
+        use std::ffi::OsString;
+        let mut env = vec![
+            ("PATH".to_owned(), OsString::from("/usr/bin")),
+            ("HOME".to_owned(), OsString::from("/host/home")),
+            ("OMP_AGENT_DIR".to_owned(), OsString::from("/host/omp")),
+            ("OMP_PROFILE".to_owned(), OsString::from("work")),
+            ("PI_CONFIG_DIR".to_owned(), OsString::from("/host/pi")),
+            (
+                "PI_CODING_AGENT_DIR".to_owned(),
+                OsString::from("/host/pi-coding"),
+            ),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                OsString::from("/host/xdg/config"),
+            ),
+            (
+                "XDG_CACHE_HOME".to_owned(),
+                OsString::from("/host/xdg/cache"),
+            ),
+            ("XDG_DATA_HOME".to_owned(), OsString::from("/host/xdg/data")),
+            (
+                "XDG_STATE_HOME".to_owned(),
+                OsString::from("/host/xdg/state"),
+            ),
+            (
+                "XDG_RUNTIME_DIR".to_owned(),
+                OsString::from("/host/xdg/run"),
+            ),
+            (
+                "HTTPS_PROXY".to_owned(),
+                OsString::from("http://127.0.0.1:9"),
+            ),
+        ];
+        super::strip_isolated_home_env(&mut env);
+        assert_eq!(
+            env,
+            vec![
+                ("PATH".to_owned(), OsString::from("/usr/bin")),
+                (
+                    "HTTPS_PROXY".to_owned(),
+                    OsString::from("http://127.0.0.1:9")
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn is_loopback_base_url_checks_strict_host_and_port() {
         for url in [
             "http://127.0.0.1/v1",
             "http://127.0.0.1:43117/v1",
+            "http://127.0.0.2/v1",
+            "http://0.0.0.0/v1",
             "https://127.0.0.1:8443/v1?x=1",
             "http://localhost/v1",
+            "http://localhost./v1",
             "http://localhost:8080/v1",
             "HTTPS://LOCALHOST:443/v1",
             "http://LocalHost/v1",
             "http://[::1]/v1",
             "http://[::1]:8080/v1",
+            "http://[0:0:0:0:0:0:0:1]/v1",
+            "http://[::ffff:127.0.0.1]/v1",
+            "http://[::]/v1",
             "https://[::1]:443/v1#frag",
             "http://127.0.0.1",
             "http://localhost",
@@ -2663,8 +2746,8 @@ mod tests {
             "file://localhost/etc/passwd",
             "http://127.0.0.1.evil.example/v1",
             "http://notlocalhost/v1",
+            "http://localhost../v1",
             "http://localhost.evil.example/v1",
-            "http://127.0.0.2/v1",
             "https://api.stepfun.com/v1",
             "http://user@127.0.0.1/v1",
             "http://127.0.0.1@evil.example/v1",
@@ -2676,7 +2759,6 @@ mod tests {
             "http://[::1/v1",
             "http://::1/v1",
             "http://[::2]/v1",
-            "http://[0:0:0:0:0:0:0:1]/v1",
             "http://127.0.0.1:0/v1",
             "http://127.0.0.1:65536/v1",
             "http://127.0.0.1:+80/v1",

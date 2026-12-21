@@ -375,7 +375,30 @@ async fn drain_stderr(mut stderr: ChildStderr, state: Arc<Mutex<StderrTail>>) {
     }
 }
 
-async fn finish_stderr(mut task: tokio::task::JoinHandle<()>) {
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn into_inner(mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn finish_stderr(task: Option<tokio::task::JoinHandle<()>>) {
+    let Some(mut task) = task else {
+        return;
+    };
     if tokio::time::timeout(STDERR_JOIN_BUDGET, &mut task)
         .await
         .is_err()
@@ -556,7 +579,15 @@ async fn read_transcript(
         let frame = value
             .as_object()
             .ok_or_else(|| protocol_error("omp headless NDJSON record is not an object"))?;
-        match frame.get("type").and_then(Value::as_str) {
+        let frame_type = frame.get("type").and_then(Value::as_str);
+        if agent_end {
+            if frame_type == Some("agent_start") {
+                yielded = None;
+                agent_end = false;
+            }
+            continue;
+        }
+        match frame_type {
             Some("agent_start") => {
                 yielded = None;
                 agent_end = false;
@@ -772,7 +803,10 @@ impl Driver for OmpStructuredShotDriver {
             spawn_process(&verified.canonical, &args, &guard.path, &env).await?;
         let (mut tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
-        let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
+        let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
+            stderr,
+            Arc::clone(&stderr_state),
+        )));
         drop(stdio);
         let result = wait_for_exit(&mut tree, Instant::now() + PROBE_BUDGET)
             .await
@@ -790,7 +824,7 @@ impl Driver for OmpStructuredShotDriver {
                 budget: RECLAIM_BUDGET,
             })
             .await;
-        finish_stderr(stderr_task).await;
+        finish_stderr(stderr_task.into_inner()).await;
         ensure_reclaimed(&proof)?;
         if let Err(error) = result {
             let tail = stderr_state
@@ -1045,7 +1079,10 @@ impl OmpStructuredShotSession {
             let (spawned, stderr) = spawn_process(&self.program, &args, &self.cwd, &env).await?;
             let (tree, stdio) = spawned.into_parts();
             let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
-            let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
+            let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
+                stderr,
+                Arc::clone(&stderr_state),
+            )));
             #[cfg(test)]
             if let Some(barrier) = &self.spawn_barrier {
                 *barrier.pgid.lock().expect("spawn pgid lock") = Some(tree.id().pgid);
@@ -1080,7 +1117,7 @@ impl OmpStructuredShotSession {
             AbortObservation::NotRequested
         };
         let proof = self.reclaim(reason, abort).await;
-        finish_stderr(stderr_task).await;
+        finish_stderr(stderr_task.into_inner()).await;
         #[cfg(test)]
         let proof = self.reclaim_proof_override.clone().unwrap_or(proof);
         let result = with_reclaim_verdict(result, &proof).map_err(|error| {
@@ -1995,6 +2032,31 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         );
         let (result, frames, _) = run_transcript_fixture(stale_transcript.as_bytes()).await;
         assert_protocol_failure(&result, &frames, "stale yield across agent_start");
+    }
+
+    #[tokio::test]
+    async fn stray_yield_after_agent_end_without_agent_start_is_ignored() {
+        let transcript = concat!(
+            r#"{"type":"agent_start"}"#,
+            "\n",
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"kept":true}}}}"#,
+            "\n",
+            r#"{"type":"agent_end"}"#,
+            "\n",
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"stray":true}}}}"#,
+            "\n",
+        );
+        let (result, frames, _) = run_transcript_fixture(transcript.as_bytes()).await;
+        let outcome = result.expect("original yield must remain valid");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        assert_eq!(frames.len(), 1);
+        let TurnFrame::Text { delta } = &frames[0] else {
+            panic!("expected Text frame, got {:?}", frames[0]);
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(delta).expect("kept JSON"),
+            serde_json::json!({"kept": true})
+        );
     }
 
     #[test]

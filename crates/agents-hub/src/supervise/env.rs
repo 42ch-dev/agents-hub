@@ -136,11 +136,14 @@ pub(crate) fn non_secret_env() -> Vec<(String, OsString)> {
 
 /// Maps a validated provider slug to its API key environment variable name.
 ///
-/// Only non-empty ASCII `[a-zA-Z0-9_-]+` slugs are accepted. The explicit
+/// Only non-empty ASCII `[a-zA-Z0-9_-]+` slugs up to 64 bytes containing at
+/// least one ASCII alphanumeric character are accepted. The explicit
 /// `deepseek-official` alias maps to `DEEPSEEK_API_KEY`; other slugs map hyphens
 /// to underscores, uppercase ASCII, and append `_API_KEY`.
 pub(crate) fn provider_api_key_env_name(provider: &str) -> Option<String> {
     if provider.is_empty()
+        || provider.len() > 64
+        || !provider.bytes().any(|byte| byte.is_ascii_alphanumeric())
         || !provider
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
@@ -170,7 +173,7 @@ pub(crate) fn append_provider_api_key_env(env: &mut Vec<(String, OsString)>, pro
     append_provider_api_key_env_with(env, provider, |key| std::env::var_os(key));
 }
 
-fn append_provider_api_key_env_with(
+pub(crate) fn append_provider_api_key_env_with(
     env: &mut Vec<(String, OsString)>,
     provider: &str,
     mut lookup: impl FnMut(&str) -> Option<OsString>,
@@ -269,8 +272,13 @@ mod tests {
             super::provider_api_key_env_name("custom_provider-1").as_deref(),
             Some("CUSTOM_PROVIDER_1_API_KEY")
         );
+        let overlong = "a".repeat(65);
         for invalid in [
             "",
+            "-",
+            "_",
+            "---",
+            overlong.as_str(),
             "a/b",
             "a b",
             "foo=bar",
