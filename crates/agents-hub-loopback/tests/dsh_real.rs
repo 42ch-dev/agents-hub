@@ -350,8 +350,34 @@ async fn runtime_open(
 
 async fn private_home_assertions(attempt: &Path) {
     let profile = attempt.join("profiles/sdk/cordis.patch.yml");
-    let value: Value =
-        serde_json::from_str(&fs::read_to_string(&profile).expect("profile")).expect("profile");
+    let read = timeout(Duration::from_secs(5), async {
+        loop {
+            match fs::read_to_string(&profile) {
+                Ok(text) => return Ok(text),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "profile timeout")));
+    let text = read.unwrap_or_else(|error| {
+        let entries = fs::read_dir(attempt)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.map(|entry| entry.path()).unwrap_or_default())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|_| Vec::new());
+        panic!(
+            "read profile {}: {error}; attempt={} entries={entries:?}",
+            profile.display(),
+            attempt.display()
+        );
+    });
+    let value: Value = serde_json::from_str(&text).expect("profile");
     assert_eq!(
         value[0]["config"]["providers"]
             .as_object()
@@ -359,9 +385,7 @@ async fn private_home_assertions(attempt: &Path) {
             .len(),
         1
     );
-    let text = fs::read_to_string(&profile)
-        .expect("profile text")
-        .to_ascii_lowercase();
+    let text = text.to_ascii_lowercase();
     for forbidden in ["apikey", "credential", "fallback", "deepseek-official"] {
         assert!(!text.contains(forbidden), "profile contains {forbidden}");
     }

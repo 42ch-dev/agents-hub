@@ -301,7 +301,7 @@ fn catalog_script(real: &Path, catalog_home: &Path, sidecar: &Path) -> String {
     let home = shell_quote(&catalog_home.to_string_lossy());
     let commands = session_commands(sidecar);
     format!(
-        "#!/bin/sh\npath=\"$PATH\"\ncwd=\"$(pwd)\"\nsession=0\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--model\" ]; then session=1; fi\ndone\nif [ \"$session\" = 1 ]; then\n{commands}  exec /usr/bin/env -i HOME=\"$cwd\" PATH=\"$path\" {real} \"$@\"\nelse\n  exec /usr/bin/env -i HOME={home} PATH=\"$path\" {real} \"$@\"\nfi\n"
+        "#!/bin/sh\ncwd=\"$(pwd)\"\nsession=0\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--model\" ]; then session=1; fi\ndone\nif [ \"$session\" = 1 ]; then\n{commands}  exec /usr/bin/env HOME=\"$cwd\" {real} \"$@\"\nelse\n  exec /usr/bin/env HOME={home} {real} \"$@\"\nfi\n"
     )
 }
 
@@ -309,7 +309,7 @@ fn loopback_script(real: &Path, sidecar: &Path) -> String {
     let real = shell_quote(&real.to_string_lossy());
     let commands = session_commands(sidecar);
     format!(
-        "#!/bin/sh\npath=\"$PATH\"\ncwd=\"$(pwd)\"\n{commands}exec /usr/bin/env -i HOME=\"$cwd\" PATH=\"$path\" {real} \"$@\"\n"
+        "#!/bin/sh\ncwd=\"$(pwd)\"\n{commands}exec /usr/bin/env HOME=\"$cwd\" {real} \"$@\"\n"
     )
 }
 

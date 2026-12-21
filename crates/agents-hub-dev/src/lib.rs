@@ -122,8 +122,22 @@ fn build_nshm_hub(
     } else {
         missing_latency = Some(latency_entry);
     }
+    let hub = AgentsHub::with_extra_runtimes(drivers, cwd, runtimes);
+    if let (Some(base_url), Some(model_id)) = (
+        std::env::var_os("AGENTS_HUB_LOOPBACK_BASE_URL"),
+        std::env::var_os("AGENTS_HUB_LOOPBACK_MODEL"),
+    ) {
+        let driver = OmpRpcLoopbackDriver::new(OmpRpcLoopbackConfig {
+            provider: "loopback".to_owned(),
+            model_id: model_id.to_string_lossy().into_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: base_url.to_string_lossy().into_owned(),
+        })
+        .map_err(refusal_to_js_error)?;
+        hub.register_driver_override(Arc::new(driver));
+    }
     Ok(DevHub {
-        hub: AgentsHub::with_extra_runtimes(drivers, cwd, runtimes),
+        hub,
         missing_latency,
         scripted_handle,
     })

@@ -110,6 +110,11 @@ impl AgentsHub {
         Self::with_extra_runtimes(drivers, cwd, Vec::new())
     }
 
+    /// Prepends a Rust driver so it overrides a built-in with the same transport.
+    pub fn register_driver_override(&self, driver: Arc<dyn Driver>) {
+        self.hub.register_driver_override(driver);
+    }
+
     /// Creates a Native Shell hub with additional drivers and verified runtimes.
     ///
     /// The supplied runtimes are issued into the hub registry and returned by

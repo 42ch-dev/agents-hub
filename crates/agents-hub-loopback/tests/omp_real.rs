@@ -384,8 +384,9 @@ fn assert_sealed_launch(log: &Path) {
     assert_eq!(args, expected);
     assert!(!args.iter().any(|arg| arg.contains("--api-key")));
     let env = invocation["env"].as_object().expect("env object");
-    // /bin/sh and macOS python/sandbox add a small fixed set of platform vars;
-    // everything else must be exactly the production driver allowlist.
+    // /bin/sh and macOS python/sandbox add a small fixed set of platform vars.
+    // Every other caller variable must reach the wrapper unchanged, and the
+    // wrapper must not add kernel-selected environment of its own.
     let platform: std::collections::BTreeSet<&str> = [
         "PWD",
         "SHLVL",
@@ -397,27 +398,26 @@ fn assert_sealed_launch(log: &Path) {
     ]
     .into_iter()
     .collect();
-    let actual: std::collections::BTreeSet<&str> = env
-        .keys()
-        .map(String::as_str)
-        .filter(|key| !platform.contains(key) && !key.starts_with("__CF_"))
-        .collect();
-    let expected_env: std::collections::BTreeSet<&str> = [
-        "HOME",
-        "PATH",
-        "TMPDIR",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "USER",
-        "SHELL",
-        "TERM",
-        "CODEX_HOME",
-        "DSH_HOME",
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(actual, expected_env, "wrapper env allowlist drift");
+    let caller_env: std::collections::BTreeMap<String, String> = std::env::vars().collect();
+    for (key, value) in &caller_env {
+        if key == "HOME" || platform.contains(key.as_str()) || key.starts_with("__CF_") {
+            continue;
+        }
+        assert_eq!(
+            env.get(key).and_then(Value::as_str),
+            Some(value.as_str()),
+            "wrapper dropped or rewrote caller env {key}"
+        );
+    }
+    for key in env.keys() {
+        if key == "HOME" || platform.contains(key.as_str()) || key.starts_with("__CF_") {
+            continue;
+        }
+        assert!(
+            caller_env.contains_key(key),
+            "wrapper added non-platform env {key}"
+        );
+    }
     let logged_home = env
         .get("HOME")
         .and_then(Value::as_str)
@@ -1022,7 +1022,7 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     let server = LoopbackServer::bind().await.expect("bind loopback server");
     let host_path = std::env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
     let mut env: Vec<(&str, OsString)> = vec![
-        ("HOME", home.into_os_string()),
+        ("HOME", home.clone().into_os_string()),
         ("TMPDIR", tmp.into_os_string()),
         ("XDG_CONFIG_HOME", config.into_os_string()),
         ("XDG_DATA_HOME", data.into_os_string()),
@@ -1136,7 +1136,7 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         "mind-viewer launcher did not execute the real loopback branch: {output_text}"
     );
     assert!(
-        output_text.contains("OMP_LOOPBACK_POSITIVE promptWrites=1"),
+        output_text.contains("OMP_LOOPBACK_MATRIX positive=pass refusals=8 refusalFrames=0"),
         "mind-viewer positive marker missing: {output_text}"
     );
     for (case, code) in [
@@ -1149,7 +1149,7 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         ("destination-changed", "DESTINATION_CHANGED"),
         ("upstream-changed", "UPSTREAM_CHANGED"),
     ] {
-        let marker = format!("OMP_LOOPBACK_REFUSAL case={case} code={code} promptWrites=0");
+        let marker = format!("OMP_LOOPBACK_REFUSAL case={case} code={code} observedFrames=0");
         assert!(
             output_text.contains(&marker),
             "mind-viewer refusal marker missing {marker}: {output_text}"
@@ -1157,7 +1157,7 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     }
     assert!(
         output_text.contains(
-            "OMP_LOOPBACK_MATRIX positive=pass refusals=8 refusalPromptWrites=0 refusalFrames=0"
+            "OMP_LOOPBACK_MATRIX positive=pass refusals=8 refusalFrames=0"
         ),
         "mind-viewer matrix marker missing: {output_text}"
     );

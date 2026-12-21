@@ -1057,6 +1057,7 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
             }
         })
     );
+    wait_for_file(&dir.join("fixture-env.json")).await;
     let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
     let env: Value = serde_json::from_str(&env_text).expect("fixture env JSON");
     let env = env.as_object().expect("fixture env object");

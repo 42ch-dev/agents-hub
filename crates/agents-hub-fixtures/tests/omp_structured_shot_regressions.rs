@@ -42,7 +42,7 @@ const PRESERVED_ENV_KEYS: &[&str] = &[
     "OMP_PROFILE",
     "PI_CONFIG_DIR",
 ];
-const STRIPPED_ENV_KEYS: &[&str] = &[
+const CALLER_ENV_KEYS: &[&str] = &[
     "OPENAI_API_KEY",
     "STEPFUN_CN_API_KEY",
     "DEEPSEEK_API_KEY",
@@ -149,31 +149,11 @@ fn assert_host_auth_environment(path: &Path) {
             "host-auth child dropped {key}: {env:?}"
         );
     }
-    for key in STRIPPED_ENV_KEYS {
-        assert!(
-            !env.contains_key(*key),
-            "host-auth child inherited unrelated secret {key}: {env:?}"
-        );
-    }
-    for key in env.keys() {
-        let upper = key.to_ascii_uppercase();
-        assert!(
-            ![
-                "API_KEY",
-                "ACCESS_KEY",
-                "KEY_ID",
-                "PRIVATE_KEY",
-                "SIGNING",
-                "TOKEN",
-                "SECRET",
-                "CREDENTIAL",
-                "PASSWORD",
-                "PASSWD",
-                "AUTH"
-            ]
-            .iter()
-            .any(|marker| upper.contains(marker)),
-            "credential-shaped child env key: {key}: {env:?}"
+    for key in CALLER_ENV_KEYS {
+        assert_eq!(
+            env.get(*key).map(String::as_str),
+            Some(format!("secret-{key}-canary").as_str()),
+            "host-auth child rewrote unrelated caller variable {key}: {env:?}"
         );
     }
     assert_eq!(
@@ -183,7 +163,7 @@ fn assert_host_auth_environment(path: &Path) {
     );
 }
 
-async fn assert_environment_preserved_without_unrelated_secrets() {
+async fn assert_environment_inherited_unchanged() {
     let fixture = Fixture::new(ENV_SCRIPT);
     let driver = OmpStructuredShotDriver::new();
     driver
@@ -208,7 +188,7 @@ async fn assert_environment_preserved_without_unrelated_secrets() {
 }
 
 #[test]
-fn probe_and_turn_preserve_host_auth_env_and_strip_unrelated_secrets() {
+fn probe_and_turn_preserve_host_auth_env_and_inherit_unrelated_caller_env() {
     let mut command = Command::new(std::env::current_exe().expect("current test executable"));
     command
         .args(["--exact", ENV_CHILD_TEST, "--nocapture"])
@@ -217,7 +197,7 @@ fn probe_and_turn_preserve_host_auth_env_and_strip_unrelated_secrets() {
     for key in PRESERVED_ENV_KEYS {
         command.env(key, format!("/host/{key}-canary"));
     }
-    for key in STRIPPED_ENV_KEYS {
+    for key in CALLER_ENV_KEYS {
         command.env(key, format!("secret-{key}-canary"));
     }
     let output = command
@@ -240,7 +220,7 @@ fn probe_and_turn_environment_child() {
         .enable_all()
         .build()
         .expect("environment child runtime")
-        .block_on(assert_environment_preserved_without_unrelated_secrets());
+        .block_on(assert_environment_inherited_unchanged());
 }
 
 #[tokio::test]
