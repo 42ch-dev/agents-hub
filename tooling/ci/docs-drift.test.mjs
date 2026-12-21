@@ -744,6 +744,107 @@ test('A3 fails when version, MSRV, features or nsh-core drift', async (t) => {
   );
 });
 
+test('A3 requires explicit MSRV rows when crate manifests diverge', (t) => {
+  const root = makeFixture(t);
+  mutate(root, 'crates/agents-hub/Cargo.toml', (text) =>
+    text.replace('rust-version.workspace = true', 'rust-version = "9.9"'),
+  );
+  const undocumented = runDrift(root);
+  assertFailsOn(undocumented, 'A3');
+  assert.match(undocumented.stdout, /per-crate MSRVs differ/);
+
+  mutate(root, 'docs/hosts-and-platforms.md', (text) =>
+    text.replace(
+      /^\| MSRV \(rust-version\) \| `([^`]+)` \|$/m,
+      (_, nshmVersion) =>
+        `| agents-hub MSRV (rust-version) | \`9.9\` |\n| agents-hub-nshm MSRV (rust-version) | \`${nshmVersion}\` |`,
+    ),
+  );
+  const documented = runDrift(root);
+  assert.equal(documented.status, 0, documented.stdout + documented.stderr);
+});
+
+test('A3 requires explicit default-feature rows when crate defaults diverge', (t) => {
+  const root = makeFixture(t);
+  mutate(root, 'crates/agents-hub-nshm/Cargo.toml', (text) =>
+    text.replace('default = []', 'default = ["acp"]'),
+  );
+  const undocumented = runDrift(root);
+  assertFailsOn(undocumented, 'A3');
+  assert.match(undocumented.stdout, /per-crate default features differ/);
+
+  mutate(root, 'docs/hosts-and-platforms.md', (text) =>
+    text.replace(
+      /^\| agents-hub default features \| (`[^`]+`) \|$/m,
+      (_, hubDefault) =>
+        `| agents-hub default features | ${hubDefault} |\n| agents-hub-nshm default features | \`acp\` |`,
+    ),
+  );
+  const documented = runDrift(root);
+  assert.equal(documented.status, 0, documented.stdout + documented.stderr);
+});
+
+test('A3 tracks the NSHM all-drivers default contract', (t) => {
+  const root = makeFixture(t);
+  mutate(root, 'crates/agents-hub-nshm/Cargo.toml', (text) =>
+    text
+      .replace('default = []', 'default = ["all-drivers"]')
+      .replace('fixture = []', 'all-drivers = ["acp"]\nfixture = []'),
+  );
+  mutate(root, 'docs/hosts-and-platforms.md', (text) =>
+    text
+      .replace(
+        /^\| agents-hub default features \| (`[^`]+`) \|$/m,
+        (_, hubDefault) =>
+          `| agents-hub default features | ${hubDefault} |\n| agents-hub-nshm default features | \`all-drivers\` |`,
+      )
+      .replace(
+        /^(\| agents-hub-nshm features \| .*), `fixture` \|$/m,
+        '$1, `all-drivers`, `fixture` |',
+      ),
+  );
+  const documented = runDrift(root);
+  assert.equal(documented.status, 0, documented.stdout + documented.stderr);
+
+  mutate(root, 'docs/hosts-and-platforms.md', (text) =>
+    text.replace(/(\| agents-hub-nshm features \|.*)`all-drivers`, /, '$1'),
+  );
+  assertFailsOn(runDrift(root), 'A3');
+});
+
+test('A2 follows manifest driver features and rejects a missing declared row', async (t) => {
+  await t.test('removed driver feature accepts the updated matrix', (subtest) => {
+    const root = makeFixture(subtest);
+    mutate(root, 'crates/agents-hub/Cargo.toml', (text) =>
+      text
+        .replace('omp-structured-shot = []\n', '')
+        .replace(', "omp-structured-shot"', ''),
+    );
+    mutate(root, 'docs/hosts-and-platforms.md', (text) =>
+      text.replace('`omp-rpc`, `omp-structured-shot`, `pi-rpc`', '`omp-rpc`, `pi-rpc`'),
+    );
+    mutate(root, 'docs/supported-harnesses.md', (text) =>
+      text
+        .split('\n')
+        .filter((line) => !line.startsWith('| `omp-structured-shot` |'))
+        .join('\n'),
+    );
+    const result = runDrift(root);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  });
+
+  await t.test('missing row for a declared driver fails closed', (subtest) => {
+    const root = makeFixture(subtest);
+    mutate(root, 'docs/supported-harnesses.md', (text) =>
+      text
+        .split('\n')
+        .filter((line) => !line.startsWith('| `pi-rpc` |'))
+        .join('\n'),
+    );
+    assertFailsOn(runDrift(root), 'A2');
+  });
+});
+
 test('A4 fails when matrix entries drift from the manifest', async (t) => {
   await t.test('missing entry', (subtest) => {
     const root = makeFixture(subtest);

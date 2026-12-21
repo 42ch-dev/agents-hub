@@ -660,9 +660,10 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
       runner: 'ubuntu-latest',
       expected: [
         rustToolchain,
-        'toolchain: 1.97.0',
-        'cargo check --locked --workspace --all-targets',
+        'toolchain: ${{ steps.msrv.outputs.toolchain }}',
+        'cargo check --locked -p "$CRATE" --all-targets',
       ],
+      absent: [/cargo check[^\n]*--workspace/, /toolchain: 1\.97/],
     },
     {
       name: 'macos',
@@ -729,6 +730,25 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
     }
   }
 
+  const msrvStart = workflow.indexOf('\n  msrv:');
+  const msrv = workflow.slice(msrvStart, workflow.indexOf('\n  macos:'));
+  assert.match(
+    msrv,
+    /^ {4}strategy:\n {6}fail-fast: false\n {6}matrix:\n {8}include:/m,
+    'msrv keeps both crate legs when one fails',
+  );
+  assert.match(
+    msrv,
+    /- crate: agents-hub\n {12}manifest: crates\/agents-hub\/Cargo\.toml/,
+  );
+  assert.match(
+    msrv,
+    /- crate: agents-hub-nshm\n {12}manifest: crates\/agents-hub-nshm\/Cargo\.toml/,
+  );
+  assert.ok(msrv.includes('MANIFEST: ${{ matrix.manifest }}'));
+  assert.ok(msrv.includes('tomllib.loads(Path(os.environ["MANIFEST"]).read_text())'));
+  assert.ok(msrv.includes('manifest["package"].get("rust-version")'));
+  assert.ok(msrv.includes('workspace["workspace"]["package"]["rust-version"]'));
   const start = workflow.indexOf('\n  nsh-consumers:');
   const nsh = workflow.slice(start, workflow.indexOf('\n  docs:'));
   const digest = nsh.indexOf('sha256sum -c -');

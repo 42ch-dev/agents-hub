@@ -634,14 +634,45 @@ jobs:
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - crate: agents-hub
+            manifest: crates/agents-hub/Cargo.toml
+          - crate: agents-hub-nshm
+            manifest: crates/agents-hub-nshm/Cargo.toml
+    env:
+      CRATE: ${{ matrix.crate }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.97.0
+      - name: Read crate MSRV
+        id: msrv
+        env:
+          MANIFEST: ${{ matrix.manifest }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          crate = os.environ["CRATE"]
+          manifest = tomllib.loads(Path(os.environ["MANIFEST"]).read_text())
+          rust_version = manifest["package"].get("rust-version")
+          if isinstance(rust_version, dict) and rust_version.get("workspace") is True:
+              workspace = tomllib.loads(Path("Cargo.toml").read_text())
+              rust_version = workspace["workspace"]["package"]["rust-version"]
+          if not isinstance(rust_version, str) or not rust_version:
+              raise SystemExit(f"{crate}: rust-version must be explicit or workspace-inherited")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"toolchain={rust_version}\n")
+          PY
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # manifest-derived
         with:
-          toolchain: 1.97.0
-      - run: cargo check --locked --workspace --all-targets
+          toolchain: ${{ steps.msrv.outputs.toolchain }}
+      - run: cargo check --locked -p "$CRATE" --all-targets
 
   macos:
     needs: docs-only
