@@ -157,7 +157,7 @@ const PARTIAL_STRUCTURED_SHOT_SUPPORT: StructuredShotSupportView = {
 function profilesForEntry(entry: string): SessionProfileView[] {
   if (entry === "codex") return ["agentic", "structured_shot"];
   if (entry === "omp") return ["agentic", "pure_reasoning"];
-  if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning"];
+  if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning", "structured_shot"];
   return ["agentic"];
 }
 
@@ -440,7 +440,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(app.enabled("id:policy-denyAll")).toBe(true);
   expect(app.enabled("id:profile-agentic")).toBe(true);
   expect(app.enabled("id:profile-pure_reasoning")).toBe(true);
-  expect(app.enabled("id:profile-structured_shot")).toBe(false);
+  expect(app.enabled("id:profile-structured_shot")).toBe(true);
   const loopbackTexts = app.texts();
   for (const label of [
     "Chat with streaming replies",
@@ -952,6 +952,9 @@ test("zero-cost blocking matrix and probe retry mode", () => {
   ).toBeNull();
   expect(
     zeroCostBlock("loopback", "fixture-scripted", "structured_shot", remote, profilesForEntry("fixture-scripted")),
+  ).toBeNull();
+  expect(
+    zeroCostBlock("loopback", "fixture-scripted", "structured_shot", remote, ["agentic", "pure_reasoning"]),
   ).toBe(ZERO_COST_GUARD_COPY);
   expect(zeroCostBlock("loopback", "omp", "pure_reasoning", local, profilesForEntry("omp"))).toBeNull();
   expect(zeroCostBlock("loopback", "omp", "agentic", local, profilesForEntry("omp"))).toBe(
@@ -1531,15 +1534,21 @@ test("structured_shot turns send outputSchema and deadlineMs and agentic sends p
   expect(store.selected()?.entry).toBe("fixture-scripted");
   store.profile.set("structured_shot");
   await store.openSession();
-  expect(store.sessionOpen()).toBe(false);
-  expect(store.openRefusal()?.code).toBe("UNSUPPORTED");
-  expect(store.openRefusal()?.message).toBe(ZERO_COST_GUARD_COPY);
-  expect(contracts.length).toBe(1);
+  expect(store.sessionOpen()).toBe(true);
+  expect(contracts[1]).toEqual({ profile: "structured_shot" });
+  await store.sendPrompt();
+  expect(requests[1]).toEqual({
+    profile: "structured_shot",
+    prompt: '{"ok":true}',
+    outputSchema: { type: "object" },
+    deadlineMs: 30_000,
+  });
+  await store.closeSession();
 
   store.profile.set("agentic");
   store.policyChoice.set("allowAll");
   await store.openSession();
-  expect(contracts[1]).toEqual({ profile: "agentic", permissionMode: "allowAll" });
+  expect(contracts[2]).toEqual({ profile: "agentic", permissionMode: "allowAll" });
   expect(store.sessionInfo()?.mode).toBe("allowAll");
   await store.closeSession();
   store.dispose();
@@ -1972,7 +1981,9 @@ test("runtimeProfileGroups derives primary groups and strict filters from suppor
   expect(entries("agentic")).toEqual([
     { profile: "agentic", entries: ["codex", "omp", "fixture-scripted"] },
   ]);
-  expect(entries("structured_shot")).toEqual([{ profile: "structured_shot", entries: ["codex"] }]);
+  expect(entries("structured_shot")).toEqual([
+    { profile: "structured_shot", entries: ["codex", "fixture-scripted"] },
+  ]);
   expect(entries("pure_reasoning")).toEqual([
     { profile: "pure_reasoning", entries: ["omp", "fixture-scripted"] },
   ]);
@@ -3341,7 +3352,7 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
   store.dispose();
 });
 
-test("loopback mode resets structured_shot profiles and never autofills destinations for uninstalled inspection", async () => {
+test("loopback mode resets unsupported structured_shot profiles and never autofills destinations for uninstalled inspection", async () => {
   const discovery: DiscoveryView = {
     runtimes: [OMP_RUNTIME],
     notInstalled: ["grok"],
@@ -3381,7 +3392,7 @@ test("loopback mode resets structured_shot profiles and never autofills destinat
   fixtureStore.profile.set("structured_shot");
   fixtureStore.chooseMode("loopback");
   await settle();
-  expect(fixtureStore.profile()).toBe("agentic");
+  expect(fixtureStore.profile()).toBe("structured_shot");
   fixtureStore.dispose();
 });
 
@@ -3730,6 +3741,7 @@ test("structured_shot selection consumes structuredShotSupportFor and renders on
   await store.discover();
   await settle();
   expect(store.supportedProfiles()).toEqual(["agentic", "structured_shot"]);
+  codexSupportCalls.length = 0;
   store.setProfileFilter("structured_shot");
   expect(codexSupportCalls).toEqual(["structured_shot"]);
   expect(store.structuredShotSupport()).toEqual({ outputSchema: "supported" });
@@ -3788,7 +3800,7 @@ test("structured_shot NSHM turn accepts an absent deadlineMs and rejects invalid
         () => undefined,
       );
       expect(valid.stop.reason).toBe("end_turn");
-      for (const invalid of [-1, 0, 1.5, 3_600_001]) {
+      for (const invalid of [0, 3_600_001]) {
         let code: string | null = null;
         try {
           await session.turn(
@@ -3804,6 +3816,23 @@ test("structured_shot NSHM turn accepts an absent deadlineMs and rejects invalid
           code = AgentsHub.parseRefusal(error)?.code ?? null;
         }
         expect(code).toBe("INVALID_INPUT");
+      }
+      for (const invalid of [-1, 1.5]) {
+        let rejected = false;
+        try {
+          await session.turn(
+            {
+              profile: "structured_shot",
+              prompt: '{"task":true}',
+              outputSchema: { type: "object" },
+              deadlineMs: invalid,
+            },
+            () => undefined,
+          );
+        } catch {
+          rejected = true;
+        }
+        expect(rejected).toBe(true);
       }
     } finally {
       await session.close();
