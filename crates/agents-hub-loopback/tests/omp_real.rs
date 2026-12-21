@@ -411,9 +411,6 @@ fn assert_sealed_launch(log: &Path) {
         "USER",
         "SHELL",
         "TERM",
-        "XDG_CONFIG_HOME",
-        "XDG_CACHE_HOME",
-        "XDG_DATA_HOME",
         "CODEX_HOME",
         "DSH_HOME",
     ]
