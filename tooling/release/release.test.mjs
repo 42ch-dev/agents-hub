@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,6 +15,7 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { DOC_VERSION_FILES, bumpVersion } from "./bump-version.mjs";
 import {
   renderRelease,
   unreleasedBody,
@@ -457,14 +459,14 @@ describe("release workflow", () => {
     assert.doesNotMatch(workflow, /^\s+group:\s*release-main\s*$/m);
   });
 
-  it("stages nsh manifests and locks in the release bump commit", () => {
+  it("stages nsh manifests, locks, and versioned docs in the release bump commit", () => {
     const workflow = readFileSync(
       join(SCRIPT_DIR, "../../.github/workflows/new-release.yml"),
       "utf8",
     );
     assert.match(
       workflow,
-      /apps\/\*\/nsh\.json apps\/\*\/nsh\.lock examples\/\*\/nsh\.json examples\/\*\/nsh\.lock \\\n\s+fixtures\/\*\/nsh\.json fixtures\/\*\/nsh\.lock/,
+      /README\.md README\.zh-CN\.md docs\/hosts-and-platforms\.md \\\n\s+docs\/quickstart-rust\.md docs\/quickstart-nshm\.md \\\n\s+crates\/agents-hub\/README\.md crates\/agents-hub-nshm\/README\.md \\\n\s+apps\/\*\/nsh\.json apps\/\*\/nsh\.lock examples\/\*\/nsh\.json examples\/\*\/nsh\.lock \\\n\s+fixtures\/\*\/nsh\.json fixtures\/\*\/nsh\.lock/,
     );
   });
 });
@@ -747,6 +749,128 @@ describe("bump-version", () => {
     assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), before.cargoLock);
     assert.equal(readFileSync(join(root, "apps/workbench/nsh.lock"), "utf8"), before.nshLock);
     assert.equal(readFileSync(badPath, "utf8"), "{ not json");
+  });
+
+  it("syncs all versioned docs so docs-drift passes on stable, patch, and prerelease moves", () => {
+    const sourceRoot = join(SCRIPT_DIR, "../..");
+    const root = mkdtempSync(join(tmpdir(), "agents-hub-release-docs-"));
+    tempDirs.push(root);
+    // Copy only tracked files so local untracked artifacts never leak into the fixture.
+    const tracked = gitOutput(sourceRoot, ["ls-files", "-z"]).split("\0").filter(Boolean);
+    for (const relPath of tracked) {
+      const dest = join(root, relPath);
+      mkdirSync(dirname(dest), { recursive: true });
+      cpSync(join(sourceRoot, relPath), dest);
+    }
+    initRepo(root);
+
+    const liveVersion = readFileSync(join(root, "Cargo.toml"), "utf8").match(
+      /\[workspace\.package\]\nversion = "([^"]+)"/,
+    )?.[1];
+    assert.ok(liveVersion, "fixture Cargo.toml must declare [workspace.package] version");
+    const core = liveVersion.replace(/-.*$/, "");
+    const [major, minor, patchNum] = core.split(".").map(Number);
+    const nextPatch = (n) => `${major}.${minor}.${n}`;
+    // Works from both prerelease (e.g. 0.1.0-alpha.0 -> 0.1.0 -> 0.1.1 -> 0.1.1-alpha.1)
+    // and stable workspaces (e.g. 0.1.0 -> 0.1.1 -> 0.1.2 -> 0.1.2-alpha.1).
+    const firstStable = liveVersion.includes("-") ? core : nextPatch(patchNum + 1);
+    const secondStable = nextPatch(Number(firstStable.split(".")[2]) + 1);
+    const nextPre = `${secondStable}-alpha.1`;
+    const esc = (v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    const docsDrift = (targetRoot) =>
+      spawnSync(
+        process.execPath,
+        [join(SCRIPT_DIR, "../ci/docs-drift.mjs"), "--root", targetRoot],
+        { encoding: "utf8" },
+      );
+
+    const assertDocMarkers = (version, prerelease) => {
+      const readmeKind = prerelease ? "pre-release" : "release";
+      const zhKind = prerelease ? "预发布" : "发布";
+      assert.match(
+        readFileSync(join(root, "README.md"), "utf8"),
+        new RegExp(`^Current version: \`${esc(version)}\` \\(GitHub ${readmeKind} / tag \`v${esc(version)}\`\\)\\.$`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "README.zh-CN.md"), "utf8"),
+        new RegExp(`^当前版本：\`${esc(version)}\`（GitHub ${zhKind} / 标签 \`v${esc(version)}\`）。`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "docs/hosts-and-platforms.md"), "utf8"),
+        new RegExp(`^\\| Workspace version \\| \`${esc(version)}\` \\|$`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "docs/quickstart-rust.md"), "utf8"),
+        new RegExp(`^agents-hub = \\{ version = "${esc(version)}", features = \\["all-drivers"\\] \\}$`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "docs/quickstart-rust.md"), "utf8"),
+        new RegExp(`tag = "v${esc(version)}"`),
+      );
+      assert.match(
+        readFileSync(join(root, "docs/quickstart-nshm.md"), "utf8"),
+        new RegExp(`"version": "${esc(version)}"`),
+      );
+      assert.match(
+        readFileSync(join(root, "crates/agents-hub/README.md"), "utf8"),
+        new RegExp(`^Version \`${esc(version)}\` · Rust edition`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "crates/agents-hub-nshm/README.md"), "utf8"),
+        new RegExp(`^Version \`${esc(version)}\` · Rust edition`, "m"),
+      );
+      assert.match(
+        readFileSync(join(root, "crates/agents-hub-nshm/README.md"), "utf8"),
+        new RegExp(`"version": "${esc(version)}"`),
+      );
+    };
+
+    // Prerelease -> stable (or stable -> next patch when live workspace is already stable)
+    const promoted = bumpVersion(root, firstStable);
+    assert.equal(promoted.version, firstStable);
+    const promotedDrift = docsDrift(root);
+    assert.equal(promotedDrift.status, 0, promotedDrift.stdout + promotedDrift.stderr);
+    assertDocMarkers(firstStable, false);
+    if (liveVersion.includes("-")) {
+      const oldRe = new RegExp(esc(liveVersion));
+      for (const relPath of DOC_VERSION_FILES) {
+        assert.doesNotMatch(
+          readFileSync(join(root, relPath), "utf8"),
+          oldRe,
+          `${relPath} still contains old version ${liveVersion}`,
+        );
+      }
+    }
+
+    // Stable -> patch
+    const patched = bumpVersion(root, secondStable);
+    assert.equal(patched.version, secondStable);
+    const patchedDrift = docsDrift(root);
+    assert.equal(patchedDrift.status, 0, patchedDrift.stdout + patchedDrift.stderr);
+    assertDocMarkers(secondStable, false);
+
+    // Stable -> prerelease
+    const pre = bumpVersion(root, nextPre, { prerelease: true });
+    assert.equal(pre.version, nextPre);
+    const preDrift = docsDrift(root);
+    assert.equal(preDrift.status, 0, preDrift.stdout + preDrift.stderr);
+    assertDocMarkers(nextPre, true);
+  });
+
+  it("fails closed when an existing versioned doc file is missing its marker", () => {
+    const root = createFixture();
+    const beforeCargo = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const beforeLock = readFileSync(join(root, "Cargo.lock"), "utf8");
+    const readmePath = join(root, "README.md");
+    writeFileSync(readmePath, "# agents-hub\n\nno version marker here\n");
+
+    const result = run(root, "bump-version.mjs", ["0.1.1"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /README\.md: missing current version line/);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), beforeCargo);
+    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), beforeLock);
+    assert.equal(readFileSync(readmePath, "utf8"), "# agents-hub\n\nno version marker here\n");
   });
 });
 

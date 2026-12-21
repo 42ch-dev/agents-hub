@@ -63,7 +63,15 @@ Native Shell 0.10 应用使用 `agents-hub-nshm`。两者封装同一内核。
 通过一致性矩阵运行。缺失或 `unsupported` 结果从不计为通过，CI 不运行真实 harness
 二进制，`claude` 的真实一致性当前报告 `unsupported`，`pig` 仅用于探测（不是内置
 harness）。`omp-structured-shot` 的受限 JSON 输出能力基于确定性 fixture 证据标记为
-**Supported**；真实认证状态下 `omp` 的 `yield` 与认证环境行为仍未验证。
+**Supported**（支持 `--model` 选择、禁用回退 overlay、多 `agent_end` 重试恢复、
+`result.details` 信封解包与 stderr 脱敏）。本机实机验证已通过 `omp`（`list_models`、
+宿主认证 `pure_reasoning`、解包后的 `structured_shot` 与 `30s` 会话预算内的 `agentic`
+ACP）以及 `dsh`（通过 `--profile sdk --dump-config` 解析的 `agentic` `Official`），
+并均获得干净的 `ReclaimProof`。`codex` `list_models` 已通过（本机 `thread/start` 与
+`turn/start` 成功后 turn 在 `60s` 后超时）；`opencode` `list_models` 已通过（`opencode acp`
+需要 `AcpDriver` 在 `0.1.0` 中未转发的 provider 认证环境变量）；`kimi` `list_models`
+已通过（上游 `kimi 2.7.2` ACP 返回 `end_turn` 但无消息块）；`claude` 与 `pi` 在本机
+未安装（仅 fixture 验证）。
 
 ## 操作系统、shell 与 CI
 
@@ -89,11 +97,11 @@ harness）。`omp-structured-shot` 的受限 JSON 输出能力基于确定性 fi
 ## 桌面 workbench
 
 [`apps/workbench`](apps/workbench/README.md) 是 Native Shell 0.10 桌面应用
-`dev.42ch.agents-hub.workbench`，用于交互式发现、能力查看、探测以及
-Agentic/PureReasoning 会话。Workbench 中的 StructuredShot 支持尚未提供。现有
-构建面向先前的结构化输出 API，在其迁移完成之前与新的 NSHM 契约不兼容。其零成本
-Loopback/Mock 模式使用仅绑定 `127.0.0.1` 的
-`apps/workbench/scripts/loopback-server.ts` 助手。
+`dev.42ch.agents-hub.workbench`，用于交互式发现、能力查看、探测以及 Agentic、
+PureReasoning 和 StructuredShot 会话。在**真实（默认）**模式下，它使用主机目录目的地，
+并在绑定驱动支持模型选择（`codex`、`omp_structured_shot`）时将所选目录
+`model` 传递给 `StructuredShot` 会话。其零成本 Loopback/Mock 模式使用仅绑定 `127.0.0.1`
+的 `apps/workbench/scripts/loopback-server.ts` 助手。
 
 ## 文档
 

@@ -35,7 +35,9 @@ The app grants only `${dataDir}` filesystem writes and the optional `AGENTS_HUB_
 
 `nsh.json` enables `agents-hub-nshm` features `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc` and `fixture`, with the minimal capabilities above, and declares `locales: ["en", "zh-CN"]`.
 
-`omp-structured-shot` forwards the headless `omp` StructuredShot driver (`omp_structured_shot`), which declares `outputSchema` as `Supported`. That support is backed by deterministic fixture and Stage 0 evidence; live authenticated `omp` `yield` and authentication-environment behavior remain unverified.
+`omp-structured-shot` forwards the headless `omp` StructuredShot driver (`omp_structured_shot`), which declares `outputSchema` as `Supported` and supports `model_selection`. That support is backed by deterministic fixture evidence (with `--model` selection, no-fallback overlay, multi-`agent_end` retry recovery, `result.details` envelope unwrapping, and sanitized stderr). Real-machine live verification passed for `omp` (`list_models`, host-auth `pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP within the `30s` session budget) and `dsh` (`agentic` `Official` via `--profile sdk --dump-config`), with clean `ReclaimProof`s; `codex` `list_models` passed (turns stalled past `60s` on this host after `thread/start` and `turn/start`); `opencode` `list_models` passed (`opencode acp` needs provider auth env vars not forwarded by `AcpDriver` for `0.1.0`); `kimi` `list_models` passed (upstream `kimi 2.7.2` ACP returned `end_turn` with zero message chunks); `claude` and `pi` are absent on this host (fixture-verified only).
+
+In **Real (default)** mode, opening a `structured_shot` session forwards the selected catalog model (`contract.model = { provider?, modelId }`) when the binding driver supports model selection (`codex`, `omp_structured_shot`) and a model ID is selected.
 
 ## Source layout
 

@@ -1578,6 +1578,164 @@ test("structured_shot turns send outputSchema and deadlineMs and agentic sends p
   store.dispose();
 });
 
+test("Real mode passes selected catalog model to structured_shot on model-selection drivers and preserves host PureReasoning consent", async () => {
+  const ompDiscovery: DiscoveryView = {
+    runtimes: [OMP_RUNTIME, CODEX_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("omp", {
+        profileBindings: [
+          makeBinding("omp", "agentic", { driver: "acp" }),
+          makeBinding("omp", "pure_reasoning", {
+            driver: "omp_rpc",
+            pureReasoningSupport: READY_PURE_SUPPORT,
+          }),
+          makeBinding("omp", "structured_shot", {
+            driver: "omp_structured_shot",
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+        catalogAvailable: true,
+        catalogSource: "omp_rpc_available_models",
+      }),
+      makeAdaptation("codex", {
+        profileBindings: [
+          makeBinding("codex", "agentic", { driver: "codex" }),
+          makeBinding("codex", "structured_shot", {
+            driver: "codex",
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+        catalogAvailable: true,
+        catalogSource: "codex_model_list",
+      }),
+    ],
+    spellings: [
+      { spelling: "omp", entry: "omp" },
+      { spelling: "codex", entry: "codex" },
+    ],
+  };
+  const contracts: unknown[] = [];
+  const requests: unknown[] = [];
+  const session = {
+    turn: async (request: unknown) => {
+      requests.push(request);
+      return { stop: { reason: "end_turn", code: null }, usage: null };
+    },
+    close: async () => RECLAIM_PROOF,
+  };
+  const hostCatalog: ModelCatalogView = {
+    providers: [
+      {
+        id: "stepfun-cn",
+        models: [
+          {
+            modelId: "step-5",
+            api: "anthropic-messages",
+            baseUrl: "https://api.stepfun.com/step_plan",
+          },
+        ],
+      },
+      {
+        id: "",
+        models: [{ modelId: "providerless-model" }],
+      },
+    ],
+    source: "omp_rpc_available_models",
+    customizable: false,
+    readonlyReason: "runtime_managed_destination",
+  };
+  const store = createStore(async () =>
+    fakeHub(ompDiscovery, {
+      catalog: hostCatalog,
+      capabilities: READY_CAPABILITIES,
+      openSession: async (_runtime, contract) => {
+        contracts.push(contract);
+        return session;
+      },
+    }),
+  );
+  await store.discover();
+  await settle();
+  expect(store.mode()).toBe("real");
+  expect(store.selected()?.entry).toBe("omp");
+
+  // Real mode structured_shot passes selected catalog { provider, modelId }.
+  store.profile.set("structured_shot");
+  await store.openSession();
+  expect(store.sessionOpen()).toBe(true);
+  expect(contracts[0]).toEqual({
+    profile: "structured_shot",
+    model: { provider: "stepfun-cn", modelId: "step-5" },
+  });
+  await store.closeSession();
+
+  // Provider-less catalog entry omits empty provider string.
+  store.selectCatalogDestination({
+    provider: "",
+    modelId: "providerless-model",
+    api: "",
+    baseUrl: "",
+  });
+  await store.openSession();
+  expect(contracts[1]).toEqual({
+    profile: "structured_shot",
+    model: { modelId: "providerless-model" },
+  });
+  await store.closeSession();
+
+  // Real mode pure_reasoning keeps the host catalog destination without loopback override.
+  store.selectCatalogDestination({
+    provider: "stepfun-cn",
+    modelId: "step-5",
+    api: "anthropic-messages",
+    baseUrl: "https://api.stepfun.com/step_plan",
+  });
+  store.profile.set("pure_reasoning");
+  await store.openSession();
+  expect(contracts[2]).toEqual({ profile: "pure_reasoning" });
+  await store.sendPrompt();
+  expect(requests[0]).toEqual({
+    profile: "pure_reasoning",
+    consent: {
+      provider: "stepfun-cn",
+      modelId: "step-5",
+      api: "anthropic-messages",
+      baseUrl: "https://api.stepfun.com/step_plan",
+    },
+    prompt: '{"ok":true}',
+    outputSchema: { type: "object" },
+  });
+  await store.closeSession();
+
+  // Switching to codex structured_shot also forwards model.
+  store.selectRuntime(CODEX_RUNTIME, "real");
+  await settle();
+  store.selectCatalogDestination({
+    provider: "codex",
+    modelId: "gpt-6.3-astra",
+    api: "",
+    baseUrl: "",
+  });
+  store.profile.set("structured_shot");
+  await store.openSession();
+  expect(contracts[3]).toEqual({
+    profile: "structured_shot",
+    model: { provider: "codex", modelId: "gpt-6.3-astra" },
+  });
+  await store.closeSession();
+
+  // Switching to loopback stays strictly isolated on pure_reasoning with loopback defaults.
+  store.chooseMode("loopback");
+  await settle();
+  expect(store.selected()?.entry).toBe("omp");
+  expect(store.profile()).toBe("pure_reasoning");
+  expect(store.effectiveConsent().provider).toBe("loopback");
+  store.dispose();
+});
+
 test("canonical sidebar aggregates aliases, suppresses verified entries and never marks non-verified buckets Ready", () => {
   const spellings = [
     { spelling: "omp", entry: "omp" },

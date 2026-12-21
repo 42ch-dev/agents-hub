@@ -37,7 +37,7 @@ discovery and driver implementations.
 |---|---|---|
 | Linux (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and Linux process-group enumeration; CI jobs run on `ubuntu-latest`. |
 | macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and macOS process-group enumeration; CI does not run macOS jobs. |
-| Windows | Not supported; does not compile today | `crates/agents-hub/src/handles.rs` calls `rustix::process::geteuid()` unconditionally (lines 238 and 325), while `rustix` is declared under `[target.'cfg(unix)'.dependencies]` only. The `#[cfg(windows)]` reclaim path in `crates/agents-hub/src/supervise/reclaim.rs` shells out to `taskkill` and reports `TreeExit::Unverified`. |
+| Windows | Not supported; does not compile today | `crates/agents-hub/src/handles.rs` calls `rustix::process::geteuid()` unconditionally (lines 289 and 391), while `rustix` is declared under `[target.'cfg(unix)'.dependencies]` only. The `#[cfg(windows)]` reclaim path in `crates/agents-hub/src/supervise/reclaim.rs` shells out to `taskkill` and reports `TreeExit::Unverified`. |
 
 Shell discovery probes the login shells `zsh`, `bash` and `fish` (with `/bin/sh` as the
 POSIX fallback). It does not probe PowerShell or `cmd`. Windows compilation and shell
@@ -47,11 +47,11 @@ probing are not fixed in this documentation pass.
 
 [`apps/workbench`](../apps/workbench/README.md) is the Native Shell 0.10 desktop
 acceptance app `dev.42ch.agents-hub.workbench` (manifest name `agents-hub-workbench`).
-It discovers runtimes, inspects capabilities, probes runtimes, and runs Agentic
-and PureReasoning sessions with streaming frames, refusal cards and reclaim
-proofs. StructuredShot support in the Workbench is not yet available. The
-existing Workbench build targets the previous structured-output API and is not
-compatible with the new NSHM contract until its migration lands.
+It discovers runtimes, inspects capabilities, probes runtimes, and runs Agentic,
+PureReasoning, and StructuredShot sessions with streaming frames, refusal cards and
+reclaim proofs. In **Real (default)** mode it uses the host catalog destination and
+forwards the selected catalog `model` to `StructuredShot` sessions when supported by
+the binding driver (`codex`, `omp_structured_shot`).
 
 Key paths:
 
@@ -61,17 +61,27 @@ Key paths:
 - `apps/workbench/src/workbench.tsx` — workbench component and session flows.
 - `apps/workbench/scripts/loopback-server.ts` — standalone loopback helper.
 
-The Workbench does not yet provide a StructuredShot workflow. Until its
-migration to the new NSHM contract lands, `nsh check`, `nsh test --release` and
-`nsh dev` are not documented here as a working StructuredShot path.
+Run `nsh check`, `nsh test --release` or `nsh dev` from `apps/workbench`.
+`omp-structured-shot` is **Supported** for `output_schema` from deterministic
+fixture evidence (with `--model` selection, no-fallback overlay, multi-`agent_end`
+retry recovery, `result.details` envelope unwrapping, and sanitized stderr);
+real-machine live verification passed for `omp` (`list_models`, host-auth
+`pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP within the
+`30s` session budget) and `dsh` (`agentic` `Official` via `--profile sdk --dump-config`),
+with clean `ReclaimProof`s. `codex` `list_models` passed (turns stalled past `60s`
+on this host after `thread/start` and `turn/start` succeeded); `opencode`
+`list_models` passed (`opencode acp` requires provider auth env vars not forwarded
+by `AcpDriver` for `0.1.0`); `kimi` `list_models` passed (upstream `kimi 2.7.2` ACP
+returned `end_turn` with zero message chunks); `claude` and `pi` are absent on this
+host (fixture-verified only).
 
 The app's zero-cost Loopback/Mock mode uses the standalone helper
 `apps/workbench/scripts/loopback-server.ts`, which binds `127.0.0.1` only and
 speaks deterministic OpenAI/Anthropic frames. The app grants only `${dataDir}`
 filesystem writes plus the optional `AGENTS_HUB_LOOPBACK_BASE_URL` and
 `AGENTS_HUB_LOOPBACK_MODEL` environment variables. The app manifest enables
-`agents-hub-nshm` features `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc` and
-`fixture`.
+`agents-hub-nshm` features `acp`, `claude`, `codex`, `dsh`, `omp-rpc`,
+`omp-structured-shot`, `pi-rpc` and `fixture`.
 
 ## Workspace crate map
 
