@@ -367,6 +367,20 @@ async fn wait_turn_started(fixture: &Fixture) {
     panic!("fixture never started a turn");
 }
 
+// A streamed frame proves the driver passed turn/start and entered the active
+// drain path; the fixture's turn-started file is written before that response.
+async fn wait_for_text(recorder: &Recorder, expected: &str) {
+    for _ in 0..500 {
+        if recorder.0.lock().unwrap().iter().any(
+            |frame| matches!(frame, TurnFrame::Text { delta } if delta == expected),
+        ) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("fixture never emitted {expected:?}");
+}
+
 async fn wait_pids(path: &Path, count: usize) -> Vec<u32> {
     for _ in 0..500 {
         if let Ok(contents) = fs::read_to_string(path) {
@@ -1428,6 +1442,7 @@ async fn silent_peer_cancel_returns_timeout() {
     let runtime = fixture.discover(&registry).await;
     let session = Arc::new(fixture.open(&registry, &runtime, None).await);
     let mut recorder = Recorder::default();
+    let observed = recorder.clone();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
@@ -1440,6 +1455,7 @@ async fn silent_peer_cancel_returns_timeout() {
             .await
     });
     wait_turn_started(&fixture).await;
+    wait_for_text(&observed, "active").await;
     let result = session.cancel().await.expect_err("silent interrupt");
     assert_eq!(result.code, Refusal::Timeout);
     let outcome = turn.await.expect("join").expect("turn result");
@@ -1531,6 +1547,7 @@ async fn double_cancel_during_drain_does_not_cancel_next_turn() {
         let runtime = fixture.discover(&registry).await;
         let session = Arc::new(fixture.open(&registry, &runtime, None).await);
         let mut first = Recorder::default();
+        let observed = first.clone();
         let turn_session = session.clone();
         let turn = tokio::spawn(async move {
             turn_session
@@ -1543,6 +1560,7 @@ async fn double_cancel_during_drain_does_not_cancel_next_turn() {
                 .await
         });
         wait_turn_started(&fixture).await;
+        wait_for_text(&observed, "active").await;
         loop {
             match session.cancel().await {
                 Ok(()) => break,

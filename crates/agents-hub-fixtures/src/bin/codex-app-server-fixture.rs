@@ -550,6 +550,17 @@ async fn run_plan(
         }
         "cancel-double" | "cancel-drain-timeout" => {
             if turn_index == 0 {
+                notify(
+                    writer,
+                    methods::AGENT_MESSAGE_DELTA,
+                    &AgentMessageDeltaNotification {
+                        delta: "active".to_owned(),
+                        item_id: "item-active".to_owned(),
+                        thread_id: thread_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    },
+                )
+                .await;
                 let _ = replies.recv().await;
                 if name == "cancel-double" {
                     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -742,6 +753,17 @@ async fn run_plan(
             complete(writer, thread_id, turn_id, TurnStatus::Completed).await;
         }
         "hang" | "hang-ignore-cancel" => {
+            notify(
+                writer,
+                methods::AGENT_MESSAGE_DELTA,
+                &AgentMessageDeltaNotification {
+                    delta: "active".to_owned(),
+                    item_id: "item-active".to_owned(),
+                    thread_id: thread_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            )
+            .await;
             let _ = replies.recv().await;
             if plan == "hang" {
                 complete(writer, thread_id, turn_id, TurnStatus::Interrupted).await;
