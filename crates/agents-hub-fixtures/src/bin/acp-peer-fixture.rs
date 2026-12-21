@@ -307,8 +307,14 @@ fn handle_prompt(
         }
         Plan::Silent => Ok(()),
         Plan::Slow { seconds } => {
+            *state.pending.lock().expect("pending lock") = Some(responder);
+            let slow_state = Arc::clone(&state);
             cx.clone().spawn(async move {
                 tokio::time::sleep(Duration::from_secs(seconds)).await;
+                let Some(responder) = slow_state.pending.lock().expect("pending lock").take()
+                else {
+                    return Ok(());
+                };
                 send_text(&cx, &session_id, echo_text(0, 11))?;
                 responder.respond(PromptResponse::new(StopReason::EndTurn))?;
                 Ok(())
@@ -536,8 +542,10 @@ async fn run() -> Result<()> {
                     Plan::Hang {
                         ignore_cancel: false
                     } | Plan::Slow { .. }
-                ) {
-                    cancel_state.pending.lock().expect("pending lock").take();
+                ) && let Some(responder) =
+                    cancel_state.pending.lock().expect("pending lock").take()
+                {
+                    let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
                 }
                 Ok(())
             },
