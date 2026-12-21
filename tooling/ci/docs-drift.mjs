@@ -817,7 +817,7 @@ function parseAdmissionRules(source) {
     ],
     [
       'driver.open call',
-      /let session = driver\.open\(runtime, &self\.registry, options\)\.await\.map_err\(/,
+      /let session = driver\.open\(runtime, &self\.registry, options\)\.await\.(?:map_err|inspect_err)\(/,
     ],
   ];
   const positions = {};
