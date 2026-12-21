@@ -61,22 +61,27 @@ The kernel deletes `provider_api_key_env_name`, `append_provider_api_key_env`,
 `append_provider_api_key_env_with`, the `deepseek-official` alias and the
 `minimax-code-cn` fallback. A production driver child — open, probe, turn and
 model listing alike — inherits the caller process environment unchanged: no
-spawn calls `env_clear()` and no `ENV_ALLOWLIST` filters a name. The kernel
-never reads, parses, maps, selects, injects, accepts (in DTOs and NSHM) or
-logs a secret value: it never reads a credential file, never selects a key and
-never accepts one from a caller. A host's authentication availability is
-evidenced only by a host-owned probe, handshake or turn outcome: the harness
-process authenticates from its own stored configuration or from the
-environment it inherited, and the kernel observes the outcome. Reported per
-runtime, an auth-dependent support level is `Unobserved` until a successful
-probe, handshake or turn and `Supported` after it; the driver's protocol-level
-declaration is unchanged. An authentication failure — neither a stored login
-nor the caller environment provides valid auth — returns one new stable code,
-`Refusal::HostAuthUnavailable` (wire `HOST_AUTH_UNAVAILABLE`), with a constant
-per-host message that names the host's own login step or the caller
-environment. The message embeds nothing from child stderr, argv, environment or
-paths; a driver may read child output to classify a failure but copies none of
-it. This reverses the provider-scoped key forwarding recorded in
+spawn calls `env_clear()` and no `ENV_ALLOWLIST` filters a name. That is
+standard OS and shell inheritance, and it is the Owner's ruling for three
+reasons: a harness behaves under `agents-hub` as it does under bash, a
+third-party adopter needs no kernel change to use a new host or variable, and
+a caller who wants isolation keeps one lever — the environment it launches
+`agents-hub` with. The kernel never reads, parses, maps, selects, injects,
+accepts (in DTOs and NSHM) or logs a secret value: it never reads a credential
+file, never selects a key and never accepts one from a caller. A host's
+authentication availability is evidenced only by a host-owned probe, handshake
+or turn outcome: the harness process authenticates from its own stored
+configuration or from the environment it inherited, and the kernel observes
+the outcome. Reported per runtime, an auth-dependent support level is
+`Unobserved` until a successful probe, handshake or turn and `Supported` after
+it; the driver's protocol-level declaration is unchanged. An authentication
+failure — neither a stored login nor the caller environment provides valid
+auth — returns one new stable code, `Refusal::HostAuthUnavailable` (wire
+`HOST_AUTH_UNAVAILABLE`), with a constant per-host message that names the
+host's own login step or the caller environment. The message embeds nothing
+from child stderr, argv, environment or paths; a driver may read child output
+to classify a failure but copies none of it. This reverses the provider-scoped
+key forwarding recorded in
 `2026-12-21-host-auth-model-selection-and-caret-ranges.md`.
 
 *Security disclosure.* `agents-hub` inherits the caller's process environment
@@ -84,8 +89,11 @@ on every driver spawn and does not isolate unrelated environment secrets from
 the spawned agentic harnesses and tools: a child sees every variable the
 caller holds, secrets included. In Native Shell apps this native child
 inheritance is not filtered by the `nsh.json` JavaScript `process.env`
-allowlist. Callers own process-environment hygiene; the crate READMEs, the
-kernel spec and the release notes state this.
+allowlist. Callers own process-environment hygiene, and a caller who wants
+isolation controls the environment it launches `agents-hub` with. The crate
+READMEs, the kernel spec, `docs/concepts-and-security.md` and the release
+notes state this; the root-document rewrite belongs to the documentation
+track (Track B), not to this kernel change.
 
 *Pi RPC.* The Pi RPC driver is bound by the same rule and must classify a
 `prompt` rejected for a missing login — the RPC `error` frame — as
@@ -94,7 +102,9 @@ kernel spec and the release notes state this.
 record that success like every other auth-dependent driver; and must drain
 the child `stderr` it pipes, keeping only what classification needs and
 copying nothing into a message. An undrained pipe can stall the child, and
-that output is where the host's login hint appears.
+that output is where the host's login hint appears. The real-binary
+conformance run reports the probe's `host_auth` and that refusal, so a
+tier-one handshake pass is never read as an authenticated host.
 
 **2. No production inference, no debug-only behavior; one non-published
 development crate.** Production drivers will contain no loopback base-URL
@@ -174,13 +184,13 @@ matches it.
 child is a production driver child and inherits the caller environment whole
 (decision 1); the list that existed to add one named variable to it is
 deleted: `AcpAgentSpec.env_keys`, `VerifiedRuntime.env_keys`, the launch-time
-env parameter, the production allowlist entry `AGENTS_HUB_TEST_FORWARD` and
-the `debug_assertions`-gated fixture allowlist. The MCP stdio `env_keys`
-contract stays: it is caller-named, never provider-inferred, and already
-rejects credential-shaped and reserved names. Also removed from published
-packages: the NSHM `fixture` feature, `nshm-latency-fixture` binary,
-`ScriptedDriver`, the magic `"latency"` profile and `rpc_writes`;
-`CatalogSource::{Fixture, DshDriverProfile}`;
+env parameter, the production allowlist entry `AGENTS_HUB_TEST_FORWARD`, the
+`debug_assertions`-gated fixture allowlist and its `FIXTURE_*` entries. The
+MCP stdio `env_keys` contract stays: it is caller-named, never
+provider-inferred, and already rejects credential-shaped and reserved names.
+Also removed from published packages: the NSHM `fixture` feature,
+`nshm-latency-fixture` binary, `ScriptedDriver`, the magic `"latency"` profile
+and `rpc_writes`; `CatalogSource::{Fixture, DshDriverProfile}`;
 `readonly_reason::FIXTURE_MANAGED_DESTINATION`; `RpcWriteObservation` and
 `RpcWriteView`; the `dsh_monotonic_ns` re-export; and `DshTimeouts.admission`.
 Fixture scenarios reach test peers through files, the working directory or the
@@ -237,8 +247,8 @@ breaking-change section names:
   previous alpha pre-release, which scrubbed every driver child to a
   non-secret allowlist (`env_clear()` plus `ENV_ALLOWLIST`), a variable the
   caller exports now reaches the child — secrets of unrelated tools included.
-  Callers own process-environment hygiene; the crate READMEs and the kernel
-  spec disclose it.
+  Callers own process-environment hygiene; the crate READMEs, the kernel spec
+  and `docs/concepts-and-security.md` disclose it.
 - `StructuredShotTask.deadline`, NSHM `TurnRequestView.deadlineMs` and the
   `1..=3_600_000` range; a direct `Driver::open` now validates and enforces
   `timeout` instead of ignoring it.
@@ -247,8 +257,8 @@ breaking-change section names:
 - `StopReason::Refused` and the NSHM `stop: "refused"` branch, replaced by the
   rejection channel; the additive code `HOST_AUTH_UNAVAILABLE`.
 - Auth-dependent support levels reported for a runtime change from a static
-  `Supported` to `Unobserved` before any handshake, in the kernel and in the
-  NSHM views with parity.
+  `Supported` to `Unobserved` before any probe, handshake or turn, in the
+  kernel and in the NSHM views with parity.
 - Provider aliases, the `minimax-code-cn` fallback and all kernel key
   forwarding. A `dsh` provider that authenticates from an environment key,
   `deepseek-official` included, and `pi` work whenever the caller's
@@ -274,11 +284,13 @@ breaking-change section names:
 - The synthetic `"codex"` provider, and silent provider ignore on `claude`.
 - `#[non_exhaustive]` on the evolving public types (external struct literals
   and exhaustive matches), and every item moved to `pub(crate)`.
-- Documentation: the crate READMEs and the kernel spec now state the
-  caller-environment inheritance and its security disclosure, including that
-  a Native Shell native child is not filtered by the `nsh.json` JavaScript
-  `process.env` allowlist, and correct the notes that call `pi` absent on
-  this host.
+- Documentation: the crate READMEs, the kernel spec and
+  `docs/concepts-and-security.md` now state the caller-environment inheritance
+  and its security disclosure, including that a Native Shell native child is
+  not filtered by the `nsh.json` JavaScript `process.env` allowlist, and the
+  kernel-owned pages correct the notes that call `pi` absent on this host.
+  The kernel change writes the READMEs and the spec; the root document is
+  rewritten by the documentation track (Track B).
 
 ## Alternatives considered
 
@@ -289,10 +301,13 @@ key but keeps the kernel deciding which environment names matter, it breaks
 every host that authenticates from a variable the caller already exports — a
 live `pi` run failed exactly this way — and each such host then needs its own
 allowlist entry, a provider mapping again. The Owner replaced it with OS
-parent-environment inheritance and accepted the disclosure cost. *Keep
-forwarding one matched key but validate it first.* Validating means reading
-it, which is the credential handling the ruling removes; a validated wrong key
-still reaches the child. *Read the host's stored credential file to predict
+parent-environment inheritance: it is what a shell already gives a caller, it
+charges a third-party adopter no kernel change for a new host or variable,
+and a caller who wants isolation controls the environment it launches the
+library with. The disclosure cost is accepted in exchange. *Keep forwarding
+one matched key but validate it first.* Validating means reading it, which is
+the credential handling the ruling removes; a validated wrong key still
+reaches the child. *Read the host's stored credential file to predict
 availability.* Credential inspection by another name, and it couples the kernel
 to every host's storage format. *Reuse `CAPABILITY_UNPROVEN` or `PROBE_FAILED`
 for the auth refusal.* Both avoid a new code, but neither tells the caller to
@@ -393,12 +408,17 @@ tests is the smaller long-term cost.
   runtime is `unobserved`. A Pi RPC `prompt` rejected for a missing login
   returns that code, never `PROTOCOL_ERROR`; a successful Pi RPC turn moves
   its `host_auth` to `Supported`; a Pi child that writes more than a pipe
-  buffer to `stderr` never stalls.
-- **Disclosure.** The crate READMEs, the kernel spec and the release notes
-  state that driver children inherit the caller environment, that unrelated
-  environment secrets are not isolated from spawned harnesses, that a Native
-  Shell native child is not filtered by the `nsh.json` JavaScript
-  `process.env` allowlist, and that callers own process-environment hygiene.
+  buffer to `stderr` never stalls; and the real-binary conformance run
+  reports the probe's `host_auth` and that refusal for a `pi` entry without
+  credentials, instead of a bare tier-one handshake pass.
+- **Disclosure.** The crate READMEs, the kernel spec,
+  `docs/concepts-and-security.md` and the release notes state that driver
+  children inherit the caller environment, that unrelated environment secrets
+  are not isolated from spawned harnesses, that a Native Shell native child
+  is not filtered by the `nsh.json` JavaScript `process.env` allowlist, and
+  that callers own process-environment hygiene. The kernel change is held to
+  the READMEs and the spec; the root document and the release notes are
+  rewritten by the documentation track (Track B).
 - **No inference.** Production drivers contain no loopback URL, isolated or
   rewritten `HOME`, synthetic `models.yml` or `debug_assertions` branch;
   `omp-structured-shot` launches with the ambient host `HOME` reaching it
@@ -456,8 +476,9 @@ unrelated key.
   harness, and every tool it runs, sees unrelated secrets the caller holds;
   in Native Shell apps the `nsh.json` JavaScript `process.env` allowlist does
   not filter what a native child inherits. Callers own process-environment
-  hygiene; the READMEs, the kernel spec and the release notes say so. This is
-  the accepted cost of keeping the kernel out of credential handling.
+  hygiene; the READMEs, the kernel spec, `docs/concepts-and-security.md` and
+  the release notes say so. This is the accepted cost of keeping the kernel
+  out of credential handling.
 - **Two auth sources can be present and disagree.** When the caller exports a
   key and the host also stores a login, the host decides which one it uses;
   the kernel observes only the outcome, so the refusal names both sources
@@ -469,9 +490,10 @@ unrelated key.
   per host, and never widens into handling a key. A piped child `stderr`
   that nobody drains can stall the child, so every driver that pipes it
   drains it.
-- **`Unobserved` before handshake can be read as unsupported.** It is a
-  per-runtime, pre-evidence state; the protocol-level declaration and
-  `supported_profiles()` are unchanged, and the views document the difference.
+- **`Unobserved` pre-evidence can be read as unsupported.** It is a
+  per-runtime state before any probe, handshake or turn; the protocol-level
+  declaration and `supported_profiles()` are unchanged, and the views document
+  the difference.
 - **DSH receipt correlation depends on the installed SDK.** If the installed
   `dsh` does not emit `agent/inbox/spliced`, every turn would time out; that is
   a blocker to escalate, not a reason to restore the heuristic.
@@ -493,7 +515,9 @@ unrelated key.
   publishing test API.
 - **Root documentation drifts until the documentation track rewrites it.** Only
   directly coupled specs and crate READMEs change here, enough to keep the
-  drift guard green.
+  drift guard green; the caller-environment disclosure owed to
+  `docs/concepts-and-security.md` and the release notes lands with that
+  rewrite (Track B), after the kernel change.
 - **Fixture evidence is not live evidence.** Nothing above claims an
   authenticated live turn; `Supported` keeps meaning "the driver implements the
   protocol", and the Experimental label says so.
