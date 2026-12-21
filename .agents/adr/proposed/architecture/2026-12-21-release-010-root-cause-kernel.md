@@ -108,13 +108,15 @@ budgets only: handshake, acknowledgement, cancel, reclaim and close. No
 
 **4. Explicit wire handling; `omp-structured-shot` is Experimental.** The omp
 headless yield is discriminated on the explicit outer `details.status` field of
-the `yield` tool result. When it is `success`, `details.data` is returned
-verbatim as the caller payload and is never re-classified: a `details.data` of
-`{"status":"approved"}` and a `details.data` of `{"status":"success","data":1}`
-both remain whole data values, unchanged — an inner `status` key is caller
-data, and `approved` is not an outer yield status. `aborted`, a missing or
-malformed outer `status`, `isError: true`, and exit `4` without a valid yield
-each become a sanitized protocol refusal. Key count is never used. `dsh` captures
+the `yield` tool result. Only a terminal `success` that carries `details.data`
+produces the payload: that `data` is returned verbatim and is never
+re-classified — a `details.data` of `{"status":"approved"}` and a
+`details.data` of `{"status":"success","data":1}` both remain whole data values,
+unchanged — an inner `status` key is caller data, and `approved` is not an
+outer yield status. An outer `success` without `data`, a non-terminal section
+yield included, is a sanitized protocol refusal and cannot complete the turn,
+as are `aborted`, a missing or malformed outer `status`, `isError: true`, and
+exit `4` without a valid yield. Key count is never used. `dsh` captures
 `SessionPromptResult.message_id`, ignores notifications until the matching
 `agent/inbox/spliced` receipt arrives with that id, and only then accepts that
 turn's events and root idle as completion; the 50 ms drain and the
@@ -338,15 +340,16 @@ tests is the smaller long-term cost.
   shorter timeout returns `TIMEOUT` with a clean `ReclaimProof`. A direct
   `Driver::open` rejects zero, accepts a value above the former one-hour cap and
   enforces it. No hardcoded one-hour literal remains.
-- **Wire.** With outer `details.status` = `success`, a `details.data` of
-  `{"status":"approved"}` and a `details.data` of
-  `{"status":"success","data":1}` are each returned verbatim as the caller
-  payload and never re-classified, as is a success with extra siblings;
-  `approved` is never read as an outer yield status. Aborted, `isError: true`,
-  malformed and exit-4 cases return a sanitized refusal. `dsh` completes no
-  turn without a matching receipt and ignores prior-turn and delayed events;
-  no quiet-window constant remains. `omp-structured-shot` is Experimental in
-  every kernel-owned surface.
+- **Wire.** Only a terminal success yield carrying `details.data` produces the
+  payload: a `details.data` of `{"status":"approved"}` and a `details.data` of
+  `{"status":"success","data":1}` are each returned verbatim and never
+  re-classified, as is a success with extra siblings; `approved` is never read
+  as an outer yield status. An outer success without `data`, a non-terminal
+  section yield included, returns a sanitized protocol refusal and completes
+  no turn; so do aborted, `isError: true`, malformed and exit-4 cases. `dsh`
+  completes no turn without a matching receipt and ignores prior-turn and
+  delayed events; no quiet-window constant remains. `omp-structured-shot` is
+  Experimental in every kernel-owned surface.
 - **Sealed arguments.** For every driver, a binding argument that redefines a
   sealed option is refused with `INVALID_INPUT`, sealed args keep their order,
   a binding extra reaches the child unchanged on every driver that accepts
