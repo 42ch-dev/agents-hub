@@ -499,6 +499,12 @@ fn state_for(scenario: &str, consent: &Consent) -> Value {
                 model_with(consent, None, None, Some("https://:443")),
             );
         }
+        "model-invalid-bracketed-host" => {
+            object.insert(
+                "model".to_owned(),
+                model_with(consent, None, None, Some("https://[:::]")),
+            );
+        }
         "destination-changed" => {
             object.insert(
                 "model".to_owned(),
