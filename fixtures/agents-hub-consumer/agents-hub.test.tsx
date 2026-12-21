@@ -1,6 +1,6 @@
 import { expect, open, test } from "nsh/test";
 import { AgentsHub } from "agents-hub";
-import type { FrameView, RuntimeView } from "agents-hub";
+import type { FrameView, RuntimeView, Session } from "agents-hub";
 
 
 const consent = {
@@ -16,6 +16,30 @@ const pureRequest = {
   prompt: '{"ok":true}',
   outputSchema: { type: "object" },
 };
+
+test("using disposes an open session", async () => {
+  const hub = await AgentsHub.open();
+  try {
+    const discovery = await hub.discover();
+    const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-scripted");
+    if (!runtime) throw new Error("fixture-scripted runtime missing");
+    let disposed: Session | null = null;
+    {
+      using session = await hub.openSession(runtime, { profile: "agentic" });
+      disposed = session;
+    }
+    let refusal: unknown = null;
+    try {
+      await disposed.close();
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal instanceof Error).toBe(true);
+    expect((refusal as Error).message).toContain("disposed");
+  } finally {
+    await hub.close();
+  }
+});
 
 test("opaque discovery and real-driver PureReasoning refusal", async () => {
   const app = await open("./App.tsx");
@@ -101,7 +125,7 @@ test("scripted permission modes decide and unmanaged allowAll refuses", async ()
   const discovery = await hub.discover();
   const fixture = discovery.runtimes.find((runtime) => runtime.entry === "fixture-scripted")!;
   await app.fake("agents-hub", "script", ["permission"]);
-  expect(hub.capabilitiesFor(fixture, "agentic").permissionPolicy).toBe(true);
+  expect(hub.inspectProfile(fixture, "agentic").capabilities.permissionPolicy).toBe(true);
   const allow = await hub.openSession(fixture, { profile: "agentic", permissionMode: "allowAll" });
   const allowed = await allow.turn({ profile: "agentic", prompt: "run" }, () => {});
   const deny = await hub.openSession(fixture, { profile: "agentic", permissionMode: "denyAll" });
@@ -114,7 +138,7 @@ test("scripted permission modes decide and unmanaged allowAll refuses", async ()
   for (const runtime of discovery.runtimes) {
     if (runtime.entry === "fixture-scripted" || runtime.entry === "fixture-latency-process") continue;
     try {
-      if (!hub.capabilitiesFor(runtime, "agentic").permissionPolicy) {
+      if (!hub.inspectProfile(runtime, "agentic").capabilities.permissionPolicy) {
         unmanaged = runtime;
         break;
       }
@@ -146,7 +170,6 @@ test("structured events preserve order, sequence and sensitive-data refusal", as
   const frames: FrameView[] = [];
   const outcome = await session.turn(pureRequest, (frame) => {
     frames.push(frame);
-    hub.ack(frame.seq);
   });
   expect(outcome.stop.reason).toBe("end_turn");
   expect(frames.map((frame) => frame.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);

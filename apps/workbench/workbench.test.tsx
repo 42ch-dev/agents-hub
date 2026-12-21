@@ -191,6 +191,9 @@ function makeBinding(
     status: "ready",
     reason: "none",
     driver: driverForBinding(entry, profile),
+    capabilities: READY_CAPABILITIES,
+    supportsModelSelection:
+      entry === "codex" || (entry === "omp" && profile === "structured_shot"),
     support: READY_SUPPORT,
     hostAuth: "unobserved",
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
@@ -228,6 +231,35 @@ function makeAdaptation(
     catalogSource,
   };
 }
+
+test("parseRefusal returns null for non-refusal unknowns", () => {
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  const throwingGetter = {
+    get code() {
+      throw new Error("code getter failed");
+    },
+    message: "detail",
+  };
+  for (const value of [
+    new Error("plain error"),
+    new TypeError("plain type error"),
+    null,
+    undefined,
+    {},
+    { code: 1, message: "wrong code type" },
+    { code: "UNKNOWN_RUNTIME" },
+    { code: "UNKNOWN_RUNTIME", message: 1 },
+    cyclic,
+    throwingGetter,
+  ]) {
+    expect(AgentsHub.parseRefusal(value)).toBeNull();
+  }
+  expect(AgentsHub.parseRefusal({ code: "UNKNOWN_RUNTIME", message: "unknown runtime" })).toEqual({
+    code: "UNKNOWN_RUNTIME",
+    message: "unknown runtime",
+  });
+});
 
 const OMP_SUPPORT: CapabilitySupportView = {
   streaming: "supported",
@@ -272,7 +304,6 @@ type FakeHubOptions = {
   supportFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
   pureSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
   structuredShotSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => StructuredShotSupportView;
-  supportedProfilesFor?: (runtime: RuntimeView) => SessionProfileView[];
   catalog?: ModelCatalogView;
   discover?: () => Promise<DiscoveryView>;
   listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
@@ -283,20 +314,24 @@ type FakeHubOptions = {
 function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
   const hub = {
     discover: options.discover ?? (async () => discovery),
-    capabilitiesFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.capabilitiesFor?.(runtime, profile) ?? options.capabilities ?? READY_CAPABILITIES,
-    capabilitySupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.supportFor?.(runtime, profile) ?? options.support ?? READY_SUPPORT,
-    supportedProfiles: (runtime: RuntimeView) =>
-      options.supportedProfilesFor?.(runtime) ??
-      discovery.adaptations.find((item) => item.entry === runtime.entry)?.supportedProfiles ??
-      profilesForEntry(runtime.entry),
-    pureReasoningSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.pureSupportFor?.(runtime, profile) ?? options.pureSupport ?? READY_PURE_SUPPORT,
-    structuredShotSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.structuredShotSupportFor?.(runtime, profile) ??
-      options.structuredShotSupport ??
-      READY_STRUCTURED_SHOT_SUPPORT,
+    inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) => {
+      const binding = discovery.adaptations
+        .find((item) => item.entry === runtime.entry)
+        ?.profileBindings.find((item) => item.profile === profile);
+      if (!binding) throw new Error(`profile binding unavailable: ${runtime.entry}/${profile}`);
+      return {
+        ...binding,
+        capabilities:
+          options.capabilitiesFor?.(runtime, profile) ?? options.capabilities ?? binding.capabilities,
+        support: options.supportFor?.(runtime, profile) ?? options.support ?? binding.support,
+        pureReasoningSupport:
+          options.pureSupportFor?.(runtime, profile) ?? options.pureSupport ?? binding.pureReasoningSupport,
+        structuredShotSupport:
+          options.structuredShotSupportFor?.(runtime, profile) ??
+          options.structuredShotSupport ??
+          binding.structuredShotSupport,
+      };
+    },
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
     probeFor:
       options.probeFor ??
@@ -308,7 +343,6 @@ function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): Agents
       (async () => {
         throw new Error("open session not scripted");
       }),
-    ack: () => undefined,
     close: async () => undefined,
   };
   return hub as unknown as AgentsHub;
@@ -3987,8 +4021,10 @@ test("structured_shot NSHM turn rejects the removed request deadlineMs", async (
     const discovery = await hub.discover();
     const runtime = discovery.runtimes.find((item) => item.entry === "fixture-scripted");
     if (!runtime) throw new Error("fixture-scripted runtime missing");
-    expect(hub.supportedProfiles(runtime)).toContain("structured_shot");
-    expect(hub.structuredShotSupportFor(runtime, "structured_shot")).toEqual({
+    expect(
+      discovery.adaptations.find((item) => item.entry === runtime.entry)?.supportedProfiles,
+    ).toContain("structured_shot");
+    expect(hub.inspectProfile(runtime, "structured_shot").structuredShotSupport).toEqual({
       outputSchema: "supported",
     });
     const session = await hub.openSession(runtime, { profile: "structured_shot" });

@@ -76,11 +76,7 @@ fn declarations_are_opaque_and_forbid_host_control() {
         "static parseRuntime(token: string): RuntimeView | null",
         "static parseRefusal(error: unknown): RefusalView | null",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
-        "capabilitiesFor(runtime: RuntimeView, profile: SessionProfileView): CapabilityView",
-        "capabilitySupportFor(runtime: RuntimeView, profile: SessionProfileView): CapabilitySupportView",
-        "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
-        "pureReasoningSupportFor(runtime: RuntimeView, profile: SessionProfileView): PureReasoningSupportView",
-        "structuredShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): StructuredShotSupportView",
+        "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
     ] {
         assert!(
@@ -173,27 +169,37 @@ async fn probe_reports_the_verified_registry_entry_id() {
         CapabilitySupport::Supported
     );
 
-    let profiles =
-        AgentsHub::supported_profiles(instance.clone(), fixture.clone()).expect("profiles");
-    assert_eq!(profiles, probed.supported_profiles);
-    let pure_reasoning_support = AgentsHub::pure_reasoning_support_for(
-        instance.clone(),
-        fixture.clone(),
-        SessionProfileView::PureReasoning,
-    )
-    .expect("pure reasoning support");
-    assert_eq!(pure_reasoning_support, probed.pure_reasoning_support);
-    let structured_shot_support = AgentsHub::structured_shot_support_for(
+    let inspection = AgentsHub::inspect_profile(
         instance.clone(),
         fixture.clone(),
         SessionProfileView::Agentic,
     )
-    .expect("one shot support");
-    assert_eq!(structured_shot_support, probed.structured_shot_support);
-    let support =
-        AgentsHub::capability_support_for(instance.clone(), fixture, SessionProfileView::Agentic)
-            .expect("capability support");
-    assert_eq!(support, probed.support);
+    .expect("profile inspection");
+    assert_eq!(inspection.capabilities, probed.negotiated);
+    assert_eq!(inspection.support, probed.support);
+    assert_eq!(inspection.host_auth, probed.host_auth);
+    assert!(!inspection.supports_model_selection);
+
+    let pure_reasoning = AgentsHub::inspect_profile(
+        instance.clone(),
+        fixture.clone(),
+        SessionProfileView::PureReasoning,
+    )
+    .expect("pure reasoning inspection");
+    assert_eq!(
+        pure_reasoning.pure_reasoning_support,
+        probed.pure_reasoning_support
+    );
+    let structured_shot = AgentsHub::inspect_profile(
+        instance.clone(),
+        fixture,
+        SessionProfileView::StructuredShot,
+    )
+    .expect("structured shot inspection");
+    assert_eq!(
+        structured_shot.structured_shot_support,
+        probed.structured_shot_support
+    );
     AgentsHub::close(instance).await.expect("close hub");
 }
 
@@ -249,6 +255,9 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
             ("ready", "none")
         );
         assert_eq!(row.driver.as_deref(), Some("acp"));
+        assert!(row.capabilities.streaming);
+        assert!(!row.supports_model_selection);
+        assert_eq!(row.host_auth, agents_hub_nshm::HostAuthStatus::Unobserved);
         assert_eq!(row.support.streaming, CapabilitySupport::Supported);
         assert_eq!(
             row.pure_reasoning_support.zero_tool_seal,
@@ -369,6 +378,14 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
                 "status": "unadapted",
                 "reason": "driver_not_registered",
                 "driver": null,
+                "capabilities": {
+                    "streaming": false,
+                    "cancel": false,
+                    "permissionPolicy": false,
+                    "mcpInjection": false,
+                    "resume": false,
+                },
+                "supportsModelSelection": false,
                 "support": {
                     "streaming": "unobserved",
                     "cancel": "unobserved",
@@ -774,12 +791,10 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
     );
     #[cfg(feature = "acp")]
     {
-        let capabilities = AgentsHub::capabilities_for(
-            instance.clone(),
-            view.clone(),
-            SessionProfileView::Agentic,
-        )
-        .expect("capabilities");
+        let capabilities =
+            AgentsHub::inspect_profile(instance.clone(), view.clone(), SessionProfileView::Agentic)
+                .expect("profile inspection")
+                .capabilities;
         assert!(capabilities.streaming);
     }
     AgentsHub::close(instance).await.expect("close hub");
@@ -1101,8 +1116,9 @@ async fn register_acp_agent_fixture_round_trip() {
         .expect("identical registration");
     assert_eq!(repeated, view);
     let capabilities =
-        AgentsHub::capabilities_for(instance.clone(), view.clone(), SessionProfileView::Agentic)
-            .expect("capabilities");
+        AgentsHub::inspect_profile(instance.clone(), view.clone(), SessionProfileView::Agentic)
+            .expect("profile inspection")
+            .capabilities;
     assert!(capabilities.streaming);
     assert!(capabilities.cancel);
     assert!(capabilities.permission_policy);
@@ -1173,29 +1189,12 @@ async fn register_acp_agent_keeps_unknown_runtime_refusals_stable() {
     .expect_err("unknown runtime probe");
     assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
     assert_eq!(error.message(), "unknown runtime handle");
-    let error = AgentsHub::capabilities_for(
+    let error = AgentsHub::inspect_profile(
         instance.clone(),
         unknown.clone(),
         SessionProfileView::Agentic,
     )
-    .expect_err("unknown runtime capabilities");
-    assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
-    let error = AgentsHub::supported_profiles(instance.clone(), unknown.clone())
-        .expect_err("unknown runtime profiles");
-    assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
-    let error = AgentsHub::pure_reasoning_support_for(
-        instance.clone(),
-        unknown.clone(),
-        SessionProfileView::Agentic,
-    )
-    .expect_err("unknown runtime pure reasoning support");
-    assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
-    let error = AgentsHub::structured_shot_support_for(
-        instance.clone(),
-        unknown.clone(),
-        SessionProfileView::Agentic,
-    )
-    .expect_err("unknown runtime one shot support");
+    .expect_err("unknown runtime inspection");
     assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
     let error = AgentsHub::list_models(instance.clone(), unknown)
         .await
@@ -1610,19 +1609,42 @@ fn runtime_tokens_are_opaque_and_shape_checked() {
 #[test]
 fn refusal_probes_require_a_known_code_and_message() {
     let view = AgentsHub::parse_refusal(agents_hub_nshm::RefusalProbe {
-        code: "UNKNOWN_RUNTIME".to_owned(),
-        message: "unknown runtime handle".to_owned(),
+        code: Some("UNKNOWN_RUNTIME".to_owned()),
+        message: Some("unknown runtime handle".to_owned()),
     })
     .expect("known refusal");
     assert_eq!(view.code, RefusalCode::UnknownRuntime);
     assert_eq!(view.message, "unknown runtime handle");
     assert!(
         AgentsHub::parse_refusal(agents_hub_nshm::RefusalProbe {
-            code: "NOT_A_CODE".to_owned(),
-            message: "detail".to_owned(),
+            code: Some("NOT_A_CODE".to_owned()),
+            message: Some("detail".to_owned()),
         })
         .is_none()
     );
+}
+
+#[test]
+fn host_auth_status_has_its_own_wire_literals() {
+    use agents_hub::CapabilitySupport;
+    use agents_hub_nshm::HostAuthStatus;
+    use nsh_core::element::PropEnum;
+
+    assert_eq!(
+        HostAuthStatus::from(CapabilitySupport::Unobserved),
+        HostAuthStatus::Unobserved
+    );
+    assert_eq!(
+        HostAuthStatus::from(CapabilitySupport::Supported),
+        HostAuthStatus::Ready
+    );
+    assert_eq!(
+        HostAuthStatus::from(CapabilitySupport::ProtocolUnsupported),
+        HostAuthStatus::Unavailable
+    );
+    assert_eq!(HostAuthStatus::Unobserved.js_name(), "unobserved");
+    assert_eq!(HostAuthStatus::Ready.js_name(), "ready");
+    assert_eq!(HostAuthStatus::Unavailable.js_name(), "unavailable");
 }
 
 #[test]
@@ -1897,7 +1919,7 @@ fn probe_view_serializes_support_levels_without_host_details() {
             agents_hub::CapabilitySupport::ProtocolUnsupported,
         )
         .into(),
-        host_auth: agents_hub_nshm::CapabilitySupport::Unobserved,
+        host_auth: agents_hub_nshm::HostAuthStatus::Unobserved,
         handshake_ms: 12.5,
     };
     let json = to_json(&view);

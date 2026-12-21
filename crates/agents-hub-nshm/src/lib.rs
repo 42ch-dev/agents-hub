@@ -19,7 +19,6 @@
 //! assert!(AgentsHub::parse_runtime("not-a-token".to_owned()).is_none());
 //! ```
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 #[cfg(any(feature = "fixture", test))]
 use std::sync::Arc;
@@ -28,7 +27,9 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 #[cfg(any(feature = "fixture", test))]
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(feature = "fixture", test))]
+use std::time::Instant;
 
 #[cfg(test)]
 use agents_hub::SessionProfile;
@@ -39,7 +40,7 @@ use agents_hub::discovery::{Discovered, ProbeEnv};
 use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
-use agents_hub::{Capabilities, DriverId, Refusal, Refused, SessionOptions, Transport};
+use agents_hub::{Adaptation, Capabilities, DriverId, Refusal, Refused, SessionOptions, Transport};
 #[cfg(feature = "fixture")]
 use agents_hub::{
     CatalogBinding, CatalogSource, Destination, ModelCatalog, ModelInfo, ProfileBinding,
@@ -79,12 +80,12 @@ pub use session::RpcWriteView;
 pub use session::Session;
 pub use views::{
     AcpAgentSpecView, AdaptationView, CapabilitySupport, CapabilitySupportView, CapabilityView,
-    ClientInfoView, ContractView, DestinationView, DiscoveryView, McpServerView, McpTransportView,
-    ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode, ProbeView,
-    ProfileBindingView, ProviderView, PureReasoningSupportView, ReclaimProofView, RefusalCode,
-    RefusalProbe, RefusalView, RuntimeView, SessionProfileView, SpellingView, StopView,
-    StructuredShotSupportView, TurnOutcomeView, TurnRequestView, parse_refusal, parse_runtime,
-    refusal_to_js_error,
+    ClientInfoView, ContractView, DestinationView, DiscoveryView, HostAuthStatus, McpServerView,
+    McpTransportView, ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode,
+    ProbeView, ProfileBindingView, ProviderView, PureReasoningSupportView, ReclaimProofView,
+    RefusalCode, RefusalProbe, RefusalView, RuntimeView, SessionProfileView, SpellingView,
+    StopView, StructuredShotSupportView, TurnOutcomeView, TurnRequestView, parse_refusal,
+    parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -102,7 +103,6 @@ fn native(registry: &mut Registry) {
 #[class]
 pub struct AgentsHub {
     hub: agents_hub::AgentsHub,
-    acked: Mutex<BTreeMap<u64, Instant>>,
 }
 
 #[class]
@@ -118,10 +118,7 @@ impl AgentsHub {
             hub.register_driver(Arc::new(fixture::ScriptedDriver));
             hub.register_driver(Arc::new(fixture_process::LatencyDriver));
         }
-        Ok(Self {
-            hub,
-            acked: Mutex::new(BTreeMap::new()),
-        })
+        Ok(Self { hub })
     }
 
     /// Returns every stable refusal code in wire order.
@@ -151,7 +148,6 @@ impl AgentsHub {
 
     /// Returns a refusal view when the error carries a stable code.
     #[must_use]
-    #[overload(fn(error: serde_json::Value) -> Option<RefusalView>)]
     pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
         crate::parse_refusal(error)
     }
@@ -212,7 +208,8 @@ impl AgentsHub {
                 .cloned()
                 .unwrap_or(Discovered::NotInstalled);
             let adaptation = agents_hub::classify(entry, &discovered, &hub);
-            view.adaptations.push(adaptation.into());
+            view.adaptations
+                .push(adaptation_view(entry, adaptation, &hub));
             if runtime_entries.contains(&entry.id) {
                 continue;
             }
@@ -275,7 +272,8 @@ impl AgentsHub {
                 probe: None,
             };
             let adaptation = agents_hub::classify(&entry, &Discovered::Verified(handle), &hub);
-            view.adaptations.push(adaptation.into());
+            view.adaptations
+                .push(adaptation_view(&entry, adaptation, &hub));
             if let Some(verified) = latency {
                 let handle = hub.registry().issue(verified);
                 let token = handle.as_str().to_owned();
@@ -297,7 +295,8 @@ impl AgentsHub {
                     probe: None,
                 };
                 let adaptation = agents_hub::classify(&entry, &Discovered::Verified(handle), &hub);
-                view.adaptations.push(adaptation.into());
+                view.adaptations
+                    .push(adaptation_view(&entry, adaptation, &hub));
             }
         }
         Ok(view)
@@ -329,15 +328,15 @@ impl AgentsHub {
         })
     }
 
-    /// Returns the declared capabilities of the driver bound to `profile`.
+    /// Returns one unified inspection row for the binding owning `profile`.
     ///
     /// # Errors
-    /// Returns a refusal for an unknown runtime or unavailable driver.
-    pub fn capabilities_for(
+    /// Returns a refusal for an unknown runtime or a profile with no verified binding.
+    pub fn inspect_profile(
         this: Instance<Self>,
         runtime: RuntimeView,
         profile: SessionProfileView,
-    ) -> Result<CapabilityView, JsError> {
+    ) -> Result<ProfileBindingView, JsError> {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
@@ -345,97 +344,33 @@ impl AgentsHub {
         let handle = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
-        let declared = hub
-            .capabilities_for(&handle, profile.into())
+        let verified = hub
+            .registry()
+            .resolve(&handle)
             .map_err(refusal_to_js_error)?;
-        Ok(declared.into())
-    }
-
-    /// Returns the support levels of the driver bound to `profile`.
-    ///
-    /// # Errors
-    /// Returns a refusal for an unknown runtime or unavailable driver.
-    pub fn capability_support_for(
-        this: Instance<Self>,
-        runtime: RuntimeView,
-        profile: SessionProfileView,
-    ) -> Result<CapabilitySupportView, JsError> {
-        if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
-        }
-        let hub = this.with(|value| value.hub.clone());
-        let handle = hub
-            .runtime_handle(&runtime.handle)
-            .map_err(refusal_to_js_error)?;
-        let support = hub
-            .capability_support_for(&handle, profile.into())
-            .map_err(refusal_to_js_error)?;
-        Ok(support.into())
-    }
-
-    /// Returns the session profiles the runtime's driver declares.
-    ///
-    /// # Errors
-    /// Returns a refusal for an unknown runtime or unavailable driver.
-    pub fn supported_profiles(
-        this: Instance<Self>,
-        runtime: RuntimeView,
-    ) -> Result<Vec<SessionProfileView>, JsError> {
-        if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
-        }
-        let hub = this.with(|value| value.hub.clone());
-        let handle = hub
-            .runtime_handle(&runtime.handle)
-            .map_err(refusal_to_js_error)?;
-        let profiles = hub
-            .supported_profiles(&handle)
-            .map_err(refusal_to_js_error)?;
-        Ok(profiles.into_iter().map(Into::into).collect())
-    }
-
-    /// Returns the driver's PureReasoning-scoped support levels for `profile`.
-    ///
-    /// # Errors
-    /// Returns a refusal for an unknown runtime or unavailable driver.
-    pub fn pure_reasoning_support_for(
-        this: Instance<Self>,
-        runtime: RuntimeView,
-        profile: SessionProfileView,
-    ) -> Result<PureReasoningSupportView, JsError> {
-        if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
-        }
-        let hub = this.with(|value| value.hub.clone());
-        let handle = hub
-            .runtime_handle(&runtime.handle)
-            .map_err(refusal_to_js_error)?;
-        let support = hub
-            .pure_reasoning_support_for(&handle, profile.into())
-            .map_err(refusal_to_js_error)?;
-        Ok(support.into())
-    }
-
-    /// Returns the driver's StructuredShot-scoped support levels for `profile`.
-    ///
-    /// # Errors
-    /// Returns a refusal for an unknown runtime or unavailable driver.
-    pub fn structured_shot_support_for(
-        this: Instance<Self>,
-        runtime: RuntimeView,
-        profile: SessionProfileView,
-    ) -> Result<StructuredShotSupportView, JsError> {
-        if this.is_disposed() {
-            return Err(JsError::Type("AgentsHub is disposed".to_owned()));
-        }
-        let hub = this.with(|value| value.hub.clone());
-        let handle = hub
-            .runtime_handle(&runtime.handle)
-            .map_err(refusal_to_js_error)?;
-        let support = hub
-            .structured_shot_support_for(&handle, profile.into())
-            .map_err(refusal_to_js_error)?;
-        Ok(support.into())
+        let entry = agents_hub::manifest::Entry {
+            id: verified.entry_id.clone(),
+            display_name: None,
+            command: None,
+            aliases: Vec::new(),
+            bindings: verified
+                .bindings
+                .iter()
+                .map(|binding| agents_hub::ProfileBinding {
+                    id: binding.id.clone(),
+                    profiles: binding.profiles.clone(),
+                    transport: binding.transport.clone(),
+                })
+                .collect(),
+            catalog: None,
+            probe: None,
+        };
+        let adaptation = agents_hub::classify(&entry, &Discovered::Verified(handle), &hub);
+        adaptation_view(&entry, adaptation, &hub)
+            .profile_bindings
+            .into_iter()
+            .find(|row| row.profile == profile)
+            .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::Unsupported)))
     }
 
     /// Performs a handshake for one profile without sending a model prompt.
@@ -479,7 +414,7 @@ impl AgentsHub {
             .collect();
         let pure_reasoning_support = report.pure_reasoning_support.into();
         let structured_shot_support = report.structured_shot_support.into();
-        let host_auth = crate::views::capability_support(report.host_auth);
+        let host_auth = HostAuthStatus::from(report.host_auth);
         let handshake_ms = report.handshake.as_secs_f64() * 1000.0;
         Ok(ProbeView {
             runtime,
@@ -598,22 +533,6 @@ impl AgentsHub {
         Ok(Session::new(session, profile_name))
     }
 
-    /// Synchronously records the JavaScript acknowledgement clock reading.
-    pub fn ack(this: Instance<Self>, seq: u64) {
-        if this.is_disposed() {
-            return;
-        }
-        this.with(|value| {
-            value
-                .acked
-                .lock()
-                .expect("ack clock poisoned")
-                .insert(seq, Instant::now());
-        });
-        #[cfg(feature = "fixture")]
-        fixture::acknowledge(seq);
-    }
-
     /// Releases this hub boundary.
     ///
     /// # Errors
@@ -640,6 +559,25 @@ fn probe_env() -> ProbeEnv {
             .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
             .collect(),
     }
+}
+
+fn adaptation_view(
+    entry: &agents_hub::manifest::Entry,
+    adaptation: Adaptation,
+    hub: &agents_hub::AgentsHub,
+) -> AdaptationView {
+    let mut view = AdaptationView::from(adaptation);
+    for row in &mut view.profile_bindings {
+        if let Some(binding) = entry
+            .bindings
+            .iter()
+            .find(|binding| binding.id == row.binding)
+            && let Ok(driver) = hub.driver(&binding.transport)
+        {
+            row.supports_model_selection = driver.supports_model_selection();
+        }
+    }
+    view
 }
 
 fn driver_name(driver: DriverId) -> &'static str {
@@ -715,8 +653,6 @@ mod fixture {
         plan: Mutex<Option<Plan>>,
         prompt_count: AtomicU64,
         cancel_count: AtomicU64,
-        stream_samples: Mutex<Vec<(Instant, u64)>>,
-        acked: Mutex<BTreeMap<u64, Instant>>,
         cancel_latency: Mutex<Vec<f64>>,
     }
 
@@ -726,8 +662,6 @@ mod fixture {
                 plan: Mutex::new(None),
                 prompt_count: AtomicU64::new(0),
                 cancel_count: AtomicU64::new(0),
-                stream_samples: Mutex::new(Vec::new()),
-                acked: Mutex::new(BTreeMap::new()),
                 cancel_latency: Mutex::new(Vec::new()),
             }
         }
@@ -743,8 +677,6 @@ mod fixture {
             STATE.plan.lock().expect("fixture plan").take();
             STATE.prompt_count.store(0, Ordering::SeqCst);
             STATE.cancel_count.store(0, Ordering::SeqCst);
-            STATE.stream_samples.lock().expect("samples").clear();
-            STATE.acked.lock().expect("acks").clear();
             STATE.cancel_latency.lock().expect("cancel samples").clear();
         }
 
@@ -789,38 +721,11 @@ mod fixture {
                     };
                     *STATE.plan.lock().expect("fixture plan") = Some(plan);
                     STATE.prompt_count.store(0, Ordering::SeqCst);
-                    STATE.stream_samples.lock().expect("samples").clear();
-                    STATE.acked.lock().expect("acks").clear();
                     STATE.cancel_latency.lock().expect("cancel samples").clear();
                     Ok(Value::Null)
                 }
                 "prompt_count" => Ok(json!(STATE.prompt_count.load(Ordering::SeqCst))),
                 "cancel_count" => Ok(json!(STATE.cancel_count.load(Ordering::SeqCst))),
-                "ack" => {
-                    let seq = args
-                        .first()
-                        .and_then(Value::as_u64)
-                        .ok_or("ack requires seq")?;
-                    STATE
-                        .acked
-                        .lock()
-                        .expect("acks")
-                        .insert(seq, Instant::now());
-                    Ok(Value::Null)
-                }
-                "round" => {
-                    let samples = STATE.stream_samples.lock().expect("samples").clone();
-                    let acks = STATE.acked.lock().expect("acks");
-                    let latencies: Vec<f64> = samples
-                        .iter()
-                        .skip(100)
-                        .filter_map(|(emitted, seq)| {
-                            acks.get(seq)
-                                .map(|acked| acked.duration_since(*emitted).as_secs_f64() * 1000.0)
-                        })
-                        .collect();
-                    Ok(json!({"done": latencies.len() >= 900, "stream": summarize(&latencies)}))
-                }
                 "cancel_report" => {
                     let cancel = STATE.cancel_latency.lock().expect("cancel samples");
                     Ok(json!({
@@ -828,35 +733,9 @@ mod fixture {
                         "cancel": summarize(&cancel),
                     }))
                 }
-                "latency_report" => {
-                    let samples = STATE.stream_samples.lock().expect("samples");
-                    let acks = STATE.acked.lock().expect("acks");
-                    let latencies: Vec<f64> = samples
-                        .iter()
-                        .skip(100)
-                        .filter_map(|(emitted, seq)| {
-                            acks.get(seq)
-                                .map(|acked| acked.duration_since(*emitted).as_secs_f64() * 1000.0)
-                        })
-                        .collect();
-                    let cancel = STATE.cancel_latency.lock().expect("cancel samples");
-                    Ok(json!({
-                        "done": latencies.len() >= 900 && cancel.len() >= 200,
-                        "stream": summarize(&latencies),
-                        "cancel": summarize(&cancel),
-                    }))
-                }
                 _ => Err(format!("unknown fake method {method}")),
             }
         }
-    }
-
-    pub(super) fn acknowledge(seq: u64) {
-        STATE
-            .acked
-            .lock()
-            .expect("acks")
-            .insert(seq, Instant::now());
     }
 
     fn summarize(samples: &[f64]) -> Value {
@@ -1167,17 +1046,11 @@ mod fixture {
             else {
                 return Err(Refusal::InvalidInput.into());
             };
-            for seq in 0..frames {
+            for _ in 0..frames {
                 tokio::time::sleep(interval).await;
-                let emitted = Instant::now();
                 sink.push(TurnFrame::Text {
                     delta: "x".repeat(bytes),
                 })?;
-                STATE
-                    .stream_samples
-                    .lock()
-                    .expect("samples")
-                    .push((emitted, seq as u64));
             }
             Ok(TurnOutcome {
                 stop: StopReason::EndTurn,
@@ -1815,7 +1688,7 @@ mod tests {
         discovered: &Discovered,
         hub: &agents_hub::AgentsHub,
     ) -> AdaptationView {
-        agents_hub::classify(entry, discovered, hub).into()
+        super::adaptation_view(entry, agents_hub::classify(entry, discovered, hub), hub)
     }
 
     fn fixture_scripted_entry() -> agents_hub::manifest::Entry {
@@ -2049,6 +1922,14 @@ mod tests {
                 "status": "unadapted",
                 "reason": "driver_not_registered",
                 "driver": null,
+                "capabilities": {
+                    "streaming": false,
+                    "cancel": false,
+                    "permissionPolicy": false,
+                    "mcpInjection": false,
+                    "resume": false,
+                },
+                "supportsModelSelection": false,
                 "support": {
                     "streaming": "unobserved",
                     "cancel": "unobserved",
@@ -2237,6 +2118,14 @@ mod tests {
                     "status": "probe_failed",
                     "reason": "discovery_probe_failed",
                     "driver": "acp",
+                    "capabilities": {
+                        "streaming": true,
+                        "cancel": true,
+                        "permissionPolicy": true,
+                        "mcpInjection": false,
+                        "resume": false,
+                    },
+                    "supportsModelSelection": false,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",
@@ -2273,6 +2162,14 @@ mod tests {
                     "status": "probe_failed",
                     "reason": "untrusted_file",
                     "driver": "acp",
+                    "capabilities": {
+                        "streaming": true,
+                        "cancel": true,
+                        "permissionPolicy": true,
+                        "mcpInjection": false,
+                        "resume": false,
+                    },
+                    "supportsModelSelection": false,
                     "support": {
                         "streaming": "supported",
                         "cancel": "supported",
@@ -2726,12 +2623,13 @@ mod tests {
         let hub = AgentsHub::open(None).await.expect("hub");
         let (runtime, state, _dir) = register_boundary_driver(&hub, "static-mode-unmanaged", false);
         let instance = Instance::new(hub);
-        let capabilities = AgentsHub::capabilities_for(
+        let capabilities = AgentsHub::inspect_profile(
             instance.clone(),
             runtime.clone(),
             SessionProfileView::Agentic,
         )
-        .expect("capabilities");
+        .expect("profile inspection")
+        .capabilities;
         assert!(!capabilities.permission_policy);
         let probed = AgentsHub::probe_for(
             instance.clone(),
@@ -3342,6 +3240,207 @@ mod tests {
                     Err(error) => error,
                 };
             assert_eq!(error.code(), Some("INVALID_INPUT"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_dispose_kills_driver_owned_process_tree() {
+        use agents_hub::supervise::{ProcessTree, SpawnSpec, StdioMode, Supervisor};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct DisposeDriver {
+            cwd: PathBuf,
+            pgid: Arc<Mutex<Option<u32>>>,
+        }
+
+        #[async_trait]
+        impl Driver for DisposeDriver {
+            fn id(&self) -> DriverId {
+                DriverId::Acp
+            }
+
+            fn transport(&self) -> Transport {
+                Transport::Rpc {
+                    protocol: "agents-hub-dispose-test".to_owned(),
+                    args: Vec::new(),
+                }
+            }
+
+            fn declared(&self) -> Capabilities {
+                Capabilities {
+                    streaming: true,
+                    cancel: true,
+                    permission_policy: true,
+                    ..Capabilities::default()
+                }
+            }
+
+            async fn probe(
+                &self,
+                _runtime: &agents_hub::RuntimeHandle,
+                _registry: &RuntimeRegistry,
+                _profile: SessionProfile,
+            ) -> Result<ProbeReport, Refused> {
+                Err(Refusal::Unsupported.into())
+            }
+
+            async fn open_raw(
+                &self,
+                _runtime: &agents_hub::RuntimeHandle,
+                _registry: &RuntimeRegistry,
+                _options: SessionOptions,
+            ) -> Result<Box<dyn DriverSession>, Refused> {
+                let spawned = Supervisor::new()
+                    .spawn_isolated(SpawnSpec {
+                        program: &self.cwd.join("runtime.sh"),
+                        args: &[],
+                        cwd: &self.cwd,
+                        env: &[],
+                        stdin: StdioMode::Piped,
+                        stdout: StdioMode::Piped,
+                        stderr: StdioMode::Null,
+                    })
+                    .await?;
+                let id = spawned.id();
+                *self.pgid.lock().expect("dispose pgid") = Some(id.pgid);
+                let (tree, _stdio) = spawned.into_parts();
+                Ok(Box::new(DisposeSession {
+                    id: SessionHandle::mint(),
+                    tree: Mutex::new(Some(tree)),
+                }))
+            }
+        }
+
+        struct DisposeSession {
+            id: SessionHandle,
+            tree: Mutex<Option<ProcessTree>>,
+        }
+
+        #[async_trait]
+        impl DriverSession for DisposeSession {
+            fn id(&self) -> SessionHandle {
+                self.id.clone()
+            }
+
+            fn capabilities(&self) -> Capabilities {
+                Capabilities {
+                    streaming: true,
+                    cancel: true,
+                    permission_policy: true,
+                    ..Capabilities::default()
+                }
+            }
+
+            async fn attest(&self) -> Result<Attestation, Refused> {
+                Err(Refusal::Unsupported.into())
+            }
+
+            async fn turn(
+                &self,
+                _request: TurnRequest,
+                _sink: &dyn FrameSink,
+            ) -> Result<TurnOutcome, Refused> {
+                Err(Refusal::Unsupported.into())
+            }
+
+            async fn cancel(&self) -> Result<(), Refused> {
+                Ok(())
+            }
+
+            async fn close(&self) -> Result<ReclaimProof, Refused> {
+                drop(self.tree.lock().expect("dispose tree").take());
+                Err(Refusal::Unsupported.into())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let script = dir.path().join("runtime.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 &\n: > ready\nexec /bin/sleep 30\n",
+        )
+        .expect("write dispose fixture");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod dispose fixture");
+        let pgid = Arc::new(Mutex::new(None));
+        let hub = agents_hub::AgentsHub::with_drivers(
+            vec![Arc::new(DisposeDriver {
+                cwd: dir.path().to_path_buf(),
+                pgid: pgid.clone(),
+            })],
+            dir.path().to_path_buf(),
+        );
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "dispose-test".to_owned(),
+            vec![agents_hub::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::Rpc {
+                    protocol: "agents-hub-dispose-test".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &script,
+        )
+        .expect("verified dispose runtime");
+        let handle = hub.registry().issue(verified);
+        let instance = Instance::new(AgentsHub { hub });
+        let session = Instance::new(
+            AgentsHub::open_session(
+                instance,
+                RuntimeView {
+                    handle: handle.as_str().to_owned(),
+                    entry: "dispose-test".to_owned(),
+                },
+                ContractView {
+                    profile: "agentic".to_owned(),
+                    permission_mode: None,
+                    cwd: None,
+                    timeout_ms: None,
+                    model: None,
+                    resume: None,
+                    mcp_servers: None,
+                },
+            )
+            .await
+            .expect("open dispose session"),
+        );
+        for _ in 0..400 {
+            if dir.path().join("ready").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(dir.path().join("ready").exists());
+        let pgid = pgid.lock().expect("dispose pgid").expect("spawned pgid");
+
+        session.dispose();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let output = std::process::Command::new("/bin/ps")
+                .args(["-axo", "pgid=,stat="])
+                .output()
+                .expect("process table");
+            let survivors = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| {
+                    let mut fields = line.split_whitespace();
+                    fields.next().and_then(|value| value.parse::<u32>().ok()) == Some(pgid)
+                        && fields.next().is_some_and(|state| !state.starts_with('Z'))
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if survivors.is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "disposed session left live process-group members: {survivors:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 }

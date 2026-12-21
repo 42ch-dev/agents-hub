@@ -4,6 +4,32 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) fn kill_now(id: crate::supervise::TreeId) {
+    #[cfg(unix)]
+    {
+        if let Some(pgid) = i32::try_from(id.pgid).ok().filter(|pgid| *pgid > 0)
+            && let Some(pid) = rustix::process::Pid::from_raw(pgid)
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = id;
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new(taskkill_path())
+            .arg("/PID")
+            .arg(id.pid.to_string())
+            .args(["/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
 /// Why the tree is being reclaimed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

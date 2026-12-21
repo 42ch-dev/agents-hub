@@ -107,7 +107,11 @@ function makeBinding(
     status: "ready",
     reason: "none",
     driver: driverForBinding(entry, profile),
+    capabilities: READY_CAPABILITIES,
+    supportsModelSelection:
+      entry === "codex" || (entry === "omp" && profile === "structured_shot"),
     support: READY_SUPPORT,
+    hostAuth: "unobserved",
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
     structuredShotSupport:
       profile === "structured_shot" ? READY_STRUCTURED_SHOT_SUPPORT : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
@@ -192,7 +196,6 @@ type FakeHubOptions = {
   supportFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
   pureSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
   structuredShotSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => StructuredShotSupportView;
-  supportedProfilesFor?: (runtime: RuntimeView) => SessionProfileView[];
   catalog?: ModelCatalogView;
   listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
   discover?: () => Promise<DiscoveryView>;
@@ -203,20 +206,24 @@ type FakeHubOptions = {
 function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
   const hub = {
     discover: options.discover ?? (async () => discovery),
-    capabilitiesFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.capabilitiesFor?.(runtime, profile) ?? options.capabilities ?? READY_CAPABILITIES,
-    capabilitySupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.supportFor?.(runtime, profile) ?? options.support ?? READY_SUPPORT,
-    supportedProfiles: (runtime: RuntimeView) =>
-      options.supportedProfilesFor?.(runtime) ??
-      discovery.adaptations.find((item) => item.entry === runtime.entry)?.supportedProfiles ??
-      profilesForEntry(runtime.entry),
-    pureReasoningSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.pureSupportFor?.(runtime, profile) ?? options.pureSupport ?? READY_PURE_SUPPORT,
-    structuredShotSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.structuredShotSupportFor?.(runtime, profile) ??
-      options.structuredShotSupport ??
-      READY_STRUCTURED_SHOT_SUPPORT,
+    inspectProfile: (runtime: RuntimeView, profile: SessionProfileView) => {
+      const binding = discovery.adaptations
+        .find((item) => item.entry === runtime.entry)
+        ?.profileBindings.find((item) => item.profile === profile);
+      if (!binding) throw new Error(`profile binding unavailable: ${runtime.entry}/${profile}`);
+      return {
+        ...binding,
+        capabilities:
+          options.capabilitiesFor?.(runtime, profile) ?? options.capabilities ?? binding.capabilities,
+        support: options.supportFor?.(runtime, profile) ?? options.support ?? binding.support,
+        pureReasoningSupport:
+          options.pureSupportFor?.(runtime, profile) ?? options.pureSupport ?? binding.pureReasoningSupport,
+        structuredShotSupport:
+          options.structuredShotSupportFor?.(runtime, profile) ??
+          options.structuredShotSupport ??
+          binding.structuredShotSupport,
+      };
+    },
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
     probeFor:
       options.probeFor ??
@@ -228,7 +235,6 @@ function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): Agents
       (async () => {
         throw new Error("open session not scripted");
       }),
-    ack: () => undefined,
     close: async () => undefined,
   };
   return hub as unknown as AgentsHub;
@@ -606,6 +612,13 @@ const PARTIAL_BINDING_DISCOVERY: DiscoveryView = {
           status: "unadapted",
           reason: "driver_not_registered",
           driver: null,
+          capabilities: {
+            streaming: false,
+            cancel: false,
+            permissionPolicy: false,
+            mcpInjection: false,
+            resume: false,
+          },
           support: UNOBSERVED_SUPPORT,
           pureReasoningSupport: UNOBSERVED_PURE_SUPPORT,
           structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
@@ -708,12 +721,6 @@ function createScenarioHub(): AgentsHub {
       });
     case "partial-binding":
       return fakeHub(PARTIAL_BINDING_DISCOVERY, {
-        capabilitiesFor: (_runtime, profile) => {
-          if (profile === "agentic") {
-            throw { code: "UNSUPPORTED", message: "driver not registered for agentic" };
-          }
-          return { ...READY_CAPABILITIES, permissionPolicy: false };
-        },
         supportFor: (_runtime, profile) =>
           profile === "pure_reasoning" ? OMP_PURE_SUPPORT : UNOBSERVED_SUPPORT,
         pureSupportFor: (_runtime, profile) =>

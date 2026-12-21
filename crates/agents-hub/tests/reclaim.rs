@@ -12,6 +12,7 @@ use agents_hub::supervise::{
     ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor, Survivor,
     TreeExit,
 };
+use agents_hub::{Refusal, Refused};
 use tempfile::TempDir;
 
 const LEADER_EXITS_CHILD_IGNORES_TERM: &str =
@@ -341,7 +342,7 @@ async fn tree_guard_reclaims_handed_over_tree() {
     let spawned = spawn_script(&dir, &script).await;
     let id = spawned.id();
     let (mut child, guard) = spawned.hand_over();
-    assert_eq!(guard.id, id);
+    assert_eq!(guard.id(), id);
     wait_ready(&dir).await;
 
     let proof = guard
@@ -543,6 +544,33 @@ fn sandbox_denied_observation_is_unverified() {
     );
 }
 
+fn live_group_members(pgid: u32) -> Vec<String> {
+    process_table()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let group = fields.next()?.parse::<u32>().ok()?;
+            let state = fields.next()?;
+            (group == pgid && !state.starts_with('Z')).then(|| line.to_owned())
+        })
+        .collect()
+}
+
+async fn wait_for_group_gone(pgid: u32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let survivors = live_group_members(pgid);
+        if survivors.is_empty() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "process group {pgid} still has live members: {survivors:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn process_table() -> String {
     let output = std::process::Command::new("/bin/ps")
         .args(["-axo", "pgid=,stat=,pid=,ppid=,comm="])
@@ -550,6 +578,101 @@ fn process_table() -> String {
         .unwrap();
     assert!(output.status.success());
     String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn process_tree_drop_kills_unreclaimed_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "drop-tree.sh", TERM_IGNORING_LEADER);
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+
+    drop(tree);
+
+    wait_for_group_gone(id.pgid).await;
+}
+
+#[tokio::test]
+async fn tree_guard_drop_kills_unreclaimed_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "drop-guard.sh", TERM_IGNORING_LEADER);
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (mut child, guard) = spawned.hand_over();
+    wait_ready(&dir).await;
+
+    drop(guard);
+    let _ = child.wait().await.expect("owned handle still waits leader");
+
+    wait_for_group_gone(id.pgid).await;
+}
+
+#[tokio::test]
+async fn question_mark_early_return_kills_unreclaimed_group() {
+    async fn spawn_failing_tree(dir: &TempDir, script: &Path) -> (u32, Result<(), Refused>) {
+        let spawned = spawn_script(dir, script).await;
+        let id = spawned.id();
+        let (_tree, _stdio) = spawned.into_parts();
+        wait_ready(dir).await;
+        let result = (|| {
+            let failed: Result<(), Refused> = Err(Refusal::Unsupported.into());
+            failed?;
+            Ok(())
+        })();
+        (id.pgid, result)
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "early-return.sh", TERM_IGNORING_LEADER);
+    let (pgid, result) = spawn_failing_tree(&dir, &script).await;
+    assert!(result.is_err());
+    wait_for_group_gone(pgid).await;
+}
+
+#[tokio::test]
+async fn cancelled_reclaim_drop_kills_unreclaimed_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "cancel-drop.sh", TERM_IGNORING_LEADER);
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+
+    let result = tokio::time::timeout(
+        Duration::from_millis(20),
+        tree.reclaim(ReclaimRequest {
+            budget: ReclaimBudget {
+                term_grace: Duration::from_secs(5),
+                kill_grace: Duration::from_secs(1),
+                poll: Duration::from_millis(2),
+            },
+            ..request(ReclaimReason::Shutdown, AbortObservation::NotRequested)
+        }),
+    )
+    .await;
+    assert!(result.is_err(), "reclaim future should still be pending");
+
+    wait_for_group_gone(id.pgid).await;
+}
+
+#[tokio::test]
+async fn panic_unwind_drop_kills_unreclaimed_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "panic-drop.sh", TERM_IGNORING_LEADER);
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (tree, _stdio) = spawned.into_parts();
+    wait_ready(&dir).await;
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _tree = tree;
+        panic!("force unwind with an unreclaimed tree");
+    }));
+    assert!(result.is_err());
+
+    wait_for_group_gone(id.pgid).await;
 }
 
 #[tokio::test]

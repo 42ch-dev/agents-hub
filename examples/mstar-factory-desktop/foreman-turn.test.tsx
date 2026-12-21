@@ -127,22 +127,21 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
       let capabilityCode = null;
       let supportedProfiles = null;
       try {
-        capabilities = hub.capabilitiesFor(runtime, "agentic");
+        const inspection = hub.inspectProfile(runtime, "agentic");
+        capabilities = inspection.capabilities;
+        expect(capabilities.mcpInjection).toBe(inspection.support.mcpInjection === "supported");
       } catch (error) {
         capabilityCode = AgentsHub.parseRefusal(error)?.code;
       }
       if (capabilities) {
-        expect(capabilities.mcpInjection).toBe(
-          hub.capabilitySupportFor(runtime, "agentic").mcpInjection === "supported",
-        );
         let pureReasoningSupport = null;
         let pureSupportCode = null;
         try {
-          pureReasoningSupport = hub.pureReasoningSupportFor(runtime, "pure_reasoning");
+          pureReasoningSupport = hub.inspectProfile(runtime, "pure_reasoning").pureReasoningSupport;
         } catch (error) {
           pureSupportCode = AgentsHub.parseRefusal(error)?.code;
         }
-        supportedProfiles = hub.supportedProfiles(runtime);
+        supportedProfiles = discovery.adaptations.find((item) => item.entry === runtime.entry)?.supportedProfiles ?? null;
         if (runtime.entry === "omp") {
           expect(pureSupportCode).toBeNull();
           expect(pureReasoningSupport).toEqual({
@@ -209,7 +208,7 @@ test("installed codex SDK completes real probe AgenticSession and close without 
     return;
   }
   try {
-    expect(hub.capabilitiesFor(runtime, "agentic").permissionPolicy).toBe(true);
+    expect(hub.inspectProfile(runtime, "agentic").capabilities.permissionPolicy).toBe(true);
     const probe = await hub.probeFor(runtime, "agentic");
     const session = await hub.openSession(runtime, { profile: "agentic", permissionMode: allowAll });
     const proof = await session.close();

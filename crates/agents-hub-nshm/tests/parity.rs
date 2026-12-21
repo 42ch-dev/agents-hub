@@ -997,7 +997,7 @@ const PAIRS: &[Pair] = &[
             field!(
                 agents_hub::ProbeReport,
                 host_auth,
-                "hostAuth: CapabilitySupport"
+                "hostAuth: HostAuthStatus"
             ),
             field!(agents_hub::ProbeReport, handshake, "handshakeMs: number"),
         ],
@@ -1142,6 +1142,17 @@ const PAIRS: &[Pair] = &[
                 driver,
                 "driver?: string | null"
             ),
+            method_field!(
+                agents_hub::CapabilitySupportSet,
+                CapabilitySupportSet,
+                to_capabilities,
+                "capabilities: CapabilityView"
+            ),
+            method_plain_field!(
+                dyn agents_hub::Driver,
+                supports_model_selection,
+                "supportsModelSelection: boolean"
+            ),
             field!(
                 agents_hub::ProfileBindingAdaptation,
                 support,
@@ -1160,7 +1171,7 @@ const PAIRS: &[Pair] = &[
             field!(
                 agents_hub::ProfileBindingAdaptation,
                 host_auth,
-                "hostAuth: CapabilitySupport"
+                "hostAuth: HostAuthStatus"
             ),
         ],
     ),
@@ -1418,31 +1429,6 @@ const PAIRS: &[Pair] = &[
         "discover(): Promise<DiscoveryView>",
     ),
     Pair::method(
-        "AgentsHub::capabilities_for",
-        "AgentsHub::capabilitiesFor",
-        "capabilitiesFor(runtime: RuntimeView, profile: SessionProfileView): CapabilityView",
-    ),
-    Pair::method(
-        "AgentsHub::capability_support_for",
-        "AgentsHub::capabilitySupportFor",
-        "capabilitySupportFor(runtime: RuntimeView, profile: SessionProfileView): CapabilitySupportView",
-    ),
-    Pair::method(
-        "AgentsHub::supported_profiles",
-        "AgentsHub::supportedProfiles",
-        "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
-    ),
-    Pair::method(
-        "AgentsHub::pure_reasoning_support_for",
-        "AgentsHub::pureReasoningSupportFor",
-        "pureReasoningSupportFor(runtime: RuntimeView, profile: SessionProfileView): PureReasoningSupportView",
-    ),
-    Pair::method(
-        "AgentsHub::structured_shot_support_for",
-        "AgentsHub::structuredShotSupportFor",
-        "structuredShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): StructuredShotSupportView",
-    ),
-    Pair::method(
         "AgentsHub::probe_for",
         "AgentsHub::probeFor",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
@@ -1558,6 +1544,14 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("SessionHandle", "Rust-only opaque session handle"),
     ("TurnHandle", "Rust-only opaque turn handle"),
     (
+        "HostAuthStatus",
+        "NSHM host-auth status projected from kernel probe and adaptation observations",
+    ),
+    (
+        "RefusalProbe",
+        "Rust argument probe for the NSHM unknown refusal parser",
+    ),
+    (
         "manifest::*",
         "Rust-only layered manifest types and helpers",
     ),
@@ -1636,6 +1630,26 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust-only facade runtime handle lookup",
     ),
     (
+        "AgentsHub::capabilities_for",
+        "core profile query composed by NSHM inspectProfile; no direct JS export",
+    ),
+    (
+        "AgentsHub::capability_support_for",
+        "core profile query composed by NSHM inspectProfile; no direct JS export",
+    ),
+    (
+        "AgentsHub::supported_profiles",
+        "core profile query projected through NSHM discovery adaptations",
+    ),
+    (
+        "AgentsHub::pure_reasoning_support_for",
+        "core profile query composed by NSHM inspectProfile; no direct JS export",
+    ),
+    (
+        "AgentsHub::structured_shot_support_for",
+        "core profile query composed by NSHM inspectProfile; no direct JS export",
+    ),
+    (
         "ProfileBinding",
         "Rust-only manifest profile binding declaration",
     ),
@@ -1677,16 +1691,16 @@ const NSHM_ONLY: &[(&str, &str)] = &[
         "NSHM async factory builds the core AgentsHub and registers fixture drivers",
     ),
     (
-        "AgentsHub::ack",
-        "NSHM JS acknowledgement clock observation; no headless contract counterpart",
-    ),
-    (
         "AgentsHub::close",
         "NSHM hub lifecycle disposal; core facade has no close",
     ),
     (
         "AgentsHub::dispose",
         "nsh-core automatic class disposal hook",
+    ),
+    (
+        "AgentsHub::inspectProfile",
+        "NSHM unified profile inspection composed from core binding observations",
     ),
     (
         "AgentsHub::parseRuntime",
@@ -1717,7 +1731,10 @@ const NSHM_ONLY: &[(&str, &str)] = &[
         "RefusalView",
         "NSHM thrown-error view for stable refusal codes",
     ),
-    ("RefusalProbe", "NSHM thrown-error input probe"),
+    (
+        "HostAuthStatus",
+        "NSHM dedicated host-auth wire status; not a kernel capability",
+    ),
     (
         "McpServerView",
         "NSHM MCP server DTO projected from Rust McpServer/McpTransport before hub admission",
@@ -2072,11 +2089,7 @@ fn rust_names_exist() {
     let _ = agents_hub::AgentsHub::runtime_handle;
     let _ = agents_hub::AgentsHub::manifest;
     let _ = agents_hub::AgentsHub::discover;
-    let _ = agents_hub::AgentsHub::capabilities_for;
-    let _ = agents_hub::AgentsHub::capability_support_for;
-    let _ = agents_hub::AgentsHub::supported_profiles;
-    let _ = agents_hub::AgentsHub::pure_reasoning_support_for;
-    let _ = agents_hub::AgentsHub::structured_shot_support_for;
+    let _ = agents_hub_nshm::AgentsHub::inspect_profile;
     let _ = agents_hub::AgentsHub::probe_for;
     let _ = agents_hub::AgentsHub::list_models;
     let _ = agents_hub::AgentsHub::open_session;

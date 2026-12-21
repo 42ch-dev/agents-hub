@@ -73,8 +73,10 @@ fn structured_shot_declarations_expose_only_the_new_contract() {
         );
     }
     assert!(
-        dts.contains("structuredShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): StructuredShotSupportView"),
-        "missing structuredShotSupportFor method:\n{dts}"
+        dts.contains(
+            "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView"
+        ),
+        "missing inspectProfile method:\n{dts}"
     );
     let request = interface_fields(&dts, "TurnRequestView");
     assert!(

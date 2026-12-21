@@ -47,6 +47,7 @@ pub struct ProcessTree {
     id: TreeId,
     leader_reaped: bool,
     leader_observation_failed: bool,
+    reclaimed: bool,
     #[cfg(unix)]
     observed_exit: Option<ExitStatus>,
 }
@@ -56,8 +57,8 @@ pub struct ProcessTree {
 /// On Unix the driver must keep the leader unreaped until `reclaim` returns, so its
 /// process-group id cannot be recycled while the ladder sends group signals.
 pub struct TreeGuard {
-    /// Identity of the handed-over tree.
-    pub id: TreeId,
+    id: TreeId,
+    reclaimed: bool,
 }
 
 /// Observation of the leader process.
@@ -256,6 +257,7 @@ impl SpawnedTree {
                 id: self.id,
                 leader_reaped: false,
                 leader_observation_failed: false,
+                reclaimed: false,
                 #[cfg(unix)]
                 observed_exit: None,
             },
@@ -265,7 +267,13 @@ impl SpawnedTree {
 
     /// Hands the leader to an SDK while the supervisor keeps the tree identity.
     pub fn hand_over(self) -> (Child, TreeGuard) {
-        (self.leader, TreeGuard { id: self.id })
+        (
+            self.leader,
+            TreeGuard {
+                id: self.id,
+                reclaimed: false,
+            },
+        )
     }
 }
 
@@ -356,21 +364,46 @@ impl ProcessTree {
     pub async fn reclaim(mut self, request: ReclaimRequest) -> ReclaimProof {
         let leader_reaped = self.leader_reaped;
         let leader_observation_failed = self.leader_observation_failed;
-        reclaim::run(
+        let proof = reclaim::run(
             self.id,
             Some(&mut self.leader),
             leader_reaped,
             leader_observation_failed,
             request,
         )
-        .await
+        .await;
+        self.reclaimed = true;
+        proof
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        if !self.reclaimed {
+            reclaim::kill_now(self.id);
+        }
     }
 }
 
 impl TreeGuard {
+    /// Returns the identity of the handed-over tree.
+    pub fn id(&self) -> TreeId {
+        self.id
+    }
+
     /// Reclaims the whole process group while the SDK owns the leader handle.
-    pub async fn reclaim(self, request: ReclaimRequest) -> ReclaimProof {
-        reclaim::run(self.id, None, false, false, request).await
+    pub async fn reclaim(mut self, request: ReclaimRequest) -> ReclaimProof {
+        let proof = reclaim::run(self.id, None, false, false, request).await;
+        self.reclaimed = true;
+        proof
+    }
+}
+
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        if !self.reclaimed {
+            reclaim::kill_now(self.id);
+        }
     }
 }
 
@@ -547,8 +580,14 @@ mod tests {
             }
         }
 
-        assert_eq!(fs::read_to_string(inherited_value).unwrap(), "caller-secret-canary");
-        assert_eq!(fs::read_to_string(isolated_value).unwrap(), "explicit-value");
+        assert_eq!(
+            fs::read_to_string(inherited_value).unwrap(),
+            "caller-secret-canary"
+        );
+        assert_eq!(
+            fs::read_to_string(isolated_value).unwrap(),
+            "explicit-value"
+        );
         let inherited = fs::read_to_string(inherited_env).unwrap();
         let isolated = fs::read_to_string(isolated_env).unwrap();
         assert!(inherited.contains("AGENTS_HUB_SUPERVISE_ENV_INHERIT_TEST=caller-secret-canary"));
@@ -600,7 +639,10 @@ mod tests {
                 budget: ReclaimBudget::default(),
             })
             .await;
-        assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+        assert!(matches!(
+            proof.tree_exit,
+            TreeExit::Gone | TreeExit::ZombiesOnly
+        ));
         assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
     }
 
@@ -642,7 +684,10 @@ mod tests {
                 budget: ReclaimBudget::default(),
             })
             .await;
-        assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+        assert!(matches!(
+            proof.tree_exit,
+            TreeExit::Gone | TreeExit::ZombiesOnly
+        ));
         assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
     }
 

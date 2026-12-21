@@ -46,7 +46,7 @@ const hub = await AgentsHub.open({ cwd: "/path/to/working-dir" });
 try {
   const discovery = await hub.discover();
   for (const runtime of discovery.runtimes) {
-    const capabilities = hub.capabilitiesFor(runtime, "agentic");
+    const capabilities = hub.inspectProfile(runtime, "agentic").capabilities;
     console.log(runtime.entry, capabilities.streaming);
   }
 } finally {
@@ -57,18 +57,18 @@ try {
 Runtime handles are opaque; `DiscoveryView` exposes only `runtimes`, `notInstalled`,
 `untrusted`, `probeFailed`, `spellings` and `adaptations`. Each adaptation row
 carries `supportedProfiles`, `profileBindings` (per-binding, per-profile `binding`,
-`profile`, `status`, `reason`, `driver`, `support`, `pureReasoningSupport`,
-`structuredShotSupport`) and host `catalogAvailable`/`catalogSource`. Profile-routed
-methods are `capabilitiesFor`, `capabilitySupportFor`, `pureReasoningSupportFor`,
-`structuredShotSupportFor` and `probeFor`; host `supportedProfiles` and the host read-only
-`listModels` are separate from the active execution profile. Sessions stream
-sanitized `FrameView` events through `session.turn(request, onFrame)` with
-`hub.ack(frame.seq)`, support `session.cancel()`, and return a `ReclaimProofView`
-from `session.close()`. Permission policy is a closed static field (`denyAll` or
-`allowAll`); there are no JavaScript permission callbacks.
+`profile`, `status`, `reason`, `driver`, `capabilities`, `supportsModelSelection`,
+`support`, `pureReasoningSupport`, `structuredShotSupport` and `hostAuth`) and host
+`catalogAvailable`/`catalogSource`. `hub.inspectProfile(runtime, profile)` returns
+one such row; `probeFor` remains the handshake operation and `listModels` is the
+host read-only catalog query. Sessions stream sanitized `FrameView` events through
+`session.turn(request, onFrame)` without acknowledgements, support
+`session.cancel()`, and return a `ReclaimProofView` from `session.close()`.
+Permission policy is a closed static field (`denyAll` or `allowAll`); there are no
+JavaScript permission callbacks.
 
 The `structured_shot` profile uses `StructuredShotSupportView { outputSchema }` and
-`hub.structuredShotSupportFor(runtime, profile)`. A turn supplies `outputSchema` and an
+`hub.inspectProfile(runtime, profile).structuredShotSupport`. A turn supplies `outputSchema` and an
 optional `deadlineMs`; an omitted deadline uses the session timeout when present and
 otherwise runs without a deadline. `ContractView.model` is admitted on both `agentic`
 and `structured_shot` sessions (rejected with `INVALID_INPUT` on `pure_reasoning` and

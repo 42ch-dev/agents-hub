@@ -10,7 +10,7 @@ use agents_hub::{
     ProviderInfo, PureReasoningSupport, Refusal, SessionProfile, StopReason, StructuredShotSupport,
     TurnOutcome,
 };
-use nsh_core::element::{JsError, JsObject, PropEnum};
+use nsh_core::element::{Arg, JsError, JsIn, JsObject, PropEnum, PropError, TsTypes};
 use serde_json::Value;
 
 /// Exact session profile selector.
@@ -96,6 +96,10 @@ pub struct ProfileBindingView {
     pub reason: String,
     /// Registered driver identifier, when one serves the binding transport.
     pub driver: Option<String>,
+    /// Declared capabilities projected from the binding driver's support levels.
+    pub capabilities: CapabilityView,
+    /// Whether the binding driver accepts a per-session model override.
+    pub supports_model_selection: bool,
     /// Per-capability support levels for the binding driver.
     pub support: CapabilitySupportView,
     /// PureReasoning-scoped seal and attestation support levels.
@@ -103,9 +107,7 @@ pub struct ProfileBindingView {
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupportView,
     /// Host authentication observed for this runtime binding.
-    ///
-    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
-    pub host_auth: CapabilitySupport,
+    pub host_auth: HostAuthStatus,
 }
 
 impl From<ProfileBindingAdaptation> for ProfileBindingView {
@@ -116,10 +118,12 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
             status: adaptation.status.as_str().to_owned(),
             reason: adaptation.reason.as_str().to_owned(),
             driver: adaptation.driver.map(driver_name).map(str::to_owned),
+            capabilities: adaptation.support.to_capabilities().into(),
+            supports_model_selection: false,
             support: adaptation.support.into(),
             pure_reasoning_support: adaptation.pure_reasoning_support.into(),
             structured_shot_support: adaptation.structured_shot_support.into(),
-            host_auth: capability_support(adaptation.host_auth),
+            host_auth: HostAuthStatus::from(adaptation.host_auth),
         }
     }
 }
@@ -270,9 +274,7 @@ pub struct ProbeView {
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupportView,
     /// Host authentication observed by the probe or handshake.
-    ///
-    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
-    pub host_auth: CapabilitySupport,
+    pub host_auth: HostAuthStatus,
     /// Handshake duration in milliseconds.
     pub handshake_ms: f64,
 }
@@ -728,6 +730,31 @@ pub enum CapabilitySupport {
     Unobserved,
 }
 
+/// Host authentication readiness observed for a runtime binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum HostAuthStatus {
+    /// No host authentication evidence has been observed.
+    #[prop(rename = "unobserved")]
+    Unobserved,
+    /// The host authentication path is ready.
+    #[prop(rename = "ready")]
+    Ready,
+    /// Host authentication was observed and is unavailable.
+    #[prop(rename = "unavailable")]
+    Unavailable,
+}
+
+impl From<agents_hub::CapabilitySupport> for HostAuthStatus {
+    fn from(support: agents_hub::CapabilitySupport) -> Self {
+        match support {
+            agents_hub::CapabilitySupport::Supported => Self::Ready,
+            agents_hub::CapabilitySupport::ProtocolUnsupported => Self::Unavailable,
+            agents_hub::CapabilitySupport::NotImplemented
+            | agents_hub::CapabilitySupport::Unobserved => Self::Unobserved,
+        }
+    }
+}
+
 /// Per-capability support levels for one driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
 #[prop(exact)]
@@ -901,22 +928,39 @@ pub struct RefusalView {
     pub message: String,
 }
 
-/// A probe of a thrown refusal.
-#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+/// A non-throwing probe of a thrown refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefusalProbe {
-    /// The stable refusal code.
-    pub code: String,
-    /// The human-readable detail.
-    pub message: String,
+    /// The stable refusal code, when the input is a refusal-shaped object.
+    pub code: Option<String>,
+    /// The human-readable detail, when the input is a refusal-shaped object.
+    pub message: Option<String>,
+}
+
+impl Arg for RefusalProbe {
+    fn ts_type(_types: &mut TsTypes) -> String {
+        "unknown".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        fn string_field(value: JsIn<'_>, key: &str) -> Option<String> {
+            value.field(key).ok()?.get().as_string()
+        }
+
+        Ok(Self {
+            code: string_field(value, "code"),
+            message: string_field(value, "message"),
+        })
+    }
 }
 
 /// Reads a refusal code and message from a thrown error.
 #[must_use]
 pub fn parse_refusal(error: RefusalProbe) -> Option<RefusalView> {
-    let refusal = Refusal::parse(&error.code)?;
+    let refusal = Refusal::parse(error.code.as_deref()?)?;
     Some(RefusalView {
         code: RefusalCode::from_refusal(refusal)?,
-        message: error.message,
+        message: error.message?,
     })
 }
 

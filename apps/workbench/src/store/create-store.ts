@@ -116,8 +116,6 @@ export interface WorkbenchStore {
 
 const PROFILE_PREFERENCE: Profile[] = ["agentic", "pure_reasoning", "structured_shot"];
 const LOOPBACK_PROFILE_PREFERENCE: Profile[] = ["pure_reasoning", "agentic", "structured_shot"];
-// Drivers that both declare StructuredShot and support model selection.
-const STRUCTURED_SHOT_MODEL_DRIVERS = new Set(["codex", "omp_structured_shot"]);
 
 function toRefusal(error: unknown): RefusalView {
   const refusal = AgentsHub.parseRefusal(error);
@@ -277,47 +275,22 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   function loadInspectorCapabilities(runtime: RuntimeView, filter: ProfileFilter) {
     if (!hub) return;
     const adaptation = adaptationFor(discovery(), runtime.entry);
-    let hostProfiles: Profile[];
+    const hostProfiles = adaptation?.supportedProfiles ?? [];
+    setSupportedProfiles(hostProfiles.length > 0 ? hostProfiles : null);
+    const targetProfile = resolveInspectorProfile(filter, hostProfiles, adaptation);
     try {
-      hostProfiles = hub.supportedProfiles(runtime);
+      const inspection = hub.inspectProfile(runtime, targetProfile);
+      setCapabilities(inspection.capabilities);
+      setCapabilitySupport(inspection.support);
+      setPureReasoningSupport(inspection.pureReasoningSupport);
+      setStructuredShotSupport(inspection.structuredShotSupport);
+      setCapabilityError(null);
     } catch (error) {
       setCapabilities(null);
       setCapabilitySupport(null);
       setPureReasoningSupport(null);
       setStructuredShotSupport(null);
-      setSupportedProfiles(null);
       setCapabilityError(toRefusal(error));
-      return;
-    }
-    setSupportedProfiles(hostProfiles);
-    const targetProfile = resolveInspectorProfile(filter, hostProfiles, adaptation);
-    try {
-      const nextCapabilities = hub.capabilitiesFor(runtime, targetProfile);
-      const nextSupport = hub.capabilitySupportFor(runtime, targetProfile);
-      const nextPureSupport = hub.pureReasoningSupportFor(runtime, targetProfile);
-      const nextStructuredShotSupport = hub.structuredShotSupportFor(runtime, targetProfile);
-      setCapabilities(nextCapabilities);
-      setCapabilitySupport(nextSupport);
-      setPureReasoningSupport(nextPureSupport);
-      setStructuredShotSupport(nextStructuredShotSupport);
-      setCapabilityError(null);
-    } catch (error) {
-      const refusal = toRefusal(error);
-      const binding = bindingForProfile(adaptation, targetProfile);
-      if (refusal.code === "UNSUPPORTED" && binding) {
-        setCapabilities(null);
-        setCapabilitySupport(binding.support);
-        setPureReasoningSupport(binding.pureReasoningSupport);
-        setStructuredShotSupport(binding.structuredShotSupport);
-        setCapabilityError(null);
-      } else {
-        setCapabilities(null);
-        setCapabilitySupport(null);
-        setPureReasoningSupport(null);
-        setStructuredShotSupport(null);
-        setSupportedProfiles(null);
-        setCapabilityError(refusal);
-      }
     }
   }
 
@@ -328,7 +301,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       return;
     }
     try {
-      const next = hub.capabilitiesFor(runtime, nextProfile);
+      const next = hub.inspectProfile(runtime, nextProfile).capabilities;
       setConsoleCapabilities(next);
       if (!next.permissionPolicy && policyChoice() === "allowAll") {
         policyChoice.set("none");
@@ -651,11 +624,10 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     }
     if (requestedProfile === "structured_shot" && mode() === "real") {
       const binding = bindingForProfile(adaptationFor(discovery(), runtime.entry), requestedProfile);
-      const driver = binding?.driver ?? null;
       const effective = effectiveConsent();
       const modelId = effective.modelId.trim();
       const provider = effective.provider.trim();
-      if (driver !== null && STRUCTURED_SHOT_MODEL_DRIVERS.has(driver) && modelId !== "") {
+      if (binding?.supportsModelSelection && modelId !== "") {
         contract.model = provider !== "" ? { provider, modelId } : { modelId };
       }
     }
@@ -723,23 +695,15 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setTurnRefusal(null);
     setOutcome(null);
     setFrames([]);
-    const activeHub = hub;
     const activeSession = session;
     try {
       const result = await activeSession.turn(request, (frame) => {
         if (disposed) return;
-        try {
-          activeHub.ack(frame.seq);
-        } catch {
-          // Ack errors must not abort a turn that is already streaming.
-        }
-        if (!disposed) {
-          frames.update((previous) => {
-            const next = previous.length >= MAX_FRAMES ? previous.slice(1) : previous.slice();
-            next.push(frame);
-            return next;
-          });
-        }
+        frames.update((previous) => {
+          const next = previous.length >= MAX_FRAMES ? previous.slice(1) : previous.slice();
+          next.push(frame);
+          return next;
+        });
       });
       if (!disposed && token === turnToken && session === activeSession) setOutcome(result);
     } catch (error) {

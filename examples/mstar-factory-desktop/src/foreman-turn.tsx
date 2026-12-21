@@ -37,7 +37,7 @@ export async function runForemanTurn(
 }
 
 export function injectMcp(hub: AgentsHub, runtime: RuntimeView): never {
-  if (!hub.capabilitiesFor(runtime, "agentic").mcpInjection) {
+  if (!hub.inspectProfile(runtime, "agentic").capabilities.mcpInjection) {
     throw new McpInjectionRefusal("MCP injection is unsupported");
   }
   throw new McpInjectionRefusal("the NSHM contract exposes no MCP injection request");
