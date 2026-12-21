@@ -1795,7 +1795,9 @@ impl OmpRpcSession {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
         let run_dir = create_run_dir()?;
-        let isolate_home = self.isolate_home || is_loopback_base_url(&consent.base_url);
+        let isolate_home = self.isolate_home
+            || is_loopback_base_url(&consent.base_url)
+            || !pure_omp::readable_base_url(&consent.base_url);
         let result = Self::create_process_in(&verified, &run_dir, consent, isolate_home).await;
         match result {
             Ok(mut process) => {

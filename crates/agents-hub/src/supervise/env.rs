@@ -201,6 +201,7 @@ fn append_provider_api_key_env_with(
 }
 
 /// Clears the child environment and applies only the non-secret allowlist.
+#[cfg(any(feature = "claude", feature = "codex"))]
 pub(crate) fn apply_non_secret_env(command: &mut tokio::process::Command) {
     command.env_clear();
     for (key, value) in non_secret_env() {
