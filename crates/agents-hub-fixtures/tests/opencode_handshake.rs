@@ -287,7 +287,7 @@ async fn partial_initialize_frame_times_out_at_initialize_stage() {
 
 #[tokio::test]
 async fn delayed_session_new_times_out_at_session_new_stage() {
-    let harness = Harness::new("delay-new 5500").await;
+    let harness = Harness::new("delay-new 31000").await;
     let started = Instant::now();
     let refusal = harness
         .driver
@@ -309,7 +309,7 @@ async fn delayed_session_new_times_out_at_session_new_stage() {
         refusal.message
     );
     assert!(
-        elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
+        elapsed >= Duration::from_millis(29_900) && elapsed < Duration::from_secs(35),
         "session/new timeout elapsed {elapsed:?}"
     );
     assert!(

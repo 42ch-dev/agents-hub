@@ -538,18 +538,23 @@ fn unwrap_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value,
     let object = details
         .as_object()
         .ok_or_else(|| protocol_error("omp headless yield result.details is not an object"))?;
-    if let Some(status) = object.get("status") {
-        match status.as_str() {
-            Some("success") => object
-                .get("data")
-                .cloned()
-                .ok_or_else(|| protocol_error("omp headless yield envelope is missing data")),
-            _ => Err(protocol_error(
-                "omp headless yield reported non-success status",
-            )),
-        }
-    } else {
-        Ok(details.clone())
+    // Only unwrap the exact `omp` yield envelope shapes so caller-supplied
+    // schemas with a top-level `status` field pass through verbatim.
+    match (object.len(), object.get("status").and_then(Value::as_str)) {
+        (2, Some("success")) => match object.get("data") {
+            Some(data) => Ok(data.clone()),
+            None => Ok(details.clone()),
+        },
+        (1, Some("success")) => Err(protocol_error(
+            "omp headless yield envelope is missing data",
+        )),
+        (2, Some(_)) if object.contains_key("error") => Err(protocol_error(
+            "omp headless yield reported non-success status",
+        )),
+        (1, Some(_)) => Err(protocol_error(
+            "omp headless yield reported non-success status",
+        )),
+        _ => Ok(details.clone()),
     }
 }
 
@@ -1953,6 +1958,26 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
                 "direct object fallback",
                 r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"ok":true}}}"#,
                 Some(serde_json::json!({"ok": true})),
+            ),
+            (
+                "direct object with non-envelope status",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"completed","value":1}}}"#,
+                Some(serde_json::json!({"status": "completed", "value": 1})),
+            ),
+            (
+                "direct object with status success and schema sibling",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","answer":42}}}"#,
+                Some(serde_json::json!({"status": "success", "answer": 42})),
+            ),
+            (
+                "direct object with status success data and extra sibling",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true},"extra":true}}}"#,
+                Some(serde_json::json!({"status": "success", "data": {"ok": true}, "extra": true})),
+            ),
+            (
+                "direct object with status error and schema siblings",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"error","code":500,"detail":"x"}}}"#,
+                Some(serde_json::json!({"status": "error", "code": 500, "detail": "x"})),
             ),
             (
                 "error envelope",
