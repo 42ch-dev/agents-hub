@@ -1,0 +1,377 @@
+# ADR: Pre-0.1.0 root-cause kernel contract: zero secret ingress, one turn deadline, explicit wire handling and an honest public API
+
+Status: proposed — the decisions are locked by Owner ruling and recorded before the kernel cutover they govern; the record becomes implemented only once every criterion below is evidenced on the integrated kernel branch
+
+Date: 2026-12-21
+
+## Problem
+
+Preparing the first stable release showed that the published contract disagrees
+with what the kernel enforces, and that seven root causes keep re-opening while
+each one is patched at a caller:
+
+1. **The kernel is a credential intermediary.** `supervise/env.rs` maps a
+   provider slug to `<PROVIDER>_API_KEY`, reads it from the hub process and
+   forwards it to `dsh`, `omp-rpc` and `omp-structured-shot` children, with a
+   `deepseek-official` alias and a `minimax-code-cn` fallback. Nothing proves
+   the key is the host's own: a stale key reaches the child silently, and when
+   no key arrives the failure surfaces later as a misleading upstream error
+   (`omp-rpc` reports "no default model selected" for a login failure).
+   Capability views claim `Supported` for auth-dependent profiles before
+   anything has proven the host can authenticate.
+2. **Production drivers infer their environment.** `omp-rpc` and `dsh` derive a
+   loopback mode from a base URL, rewrite `HOME` and synthesize a `models.yml`;
+   `codex` gates fixture hooks on `debug_assertions`; the published NSHM crate
+   ships a `fixture` feature, a latency binary and a scripted driver. A debug
+   build and a release build of the same driver are not the same program.
+3. **Two deadlines compete for one turn.** `SessionOptions.timeout` is enforced
+   only by the hub wrapper, `StructuredShotTask.deadline` and NSHM
+   `TurnRequestView.deadlineMs` form a second per-turn bound, three drivers keep
+   private whole-turn budgets, and a one-hour cap is copied into six places. A
+   45-second turn fails under a 120-second session timeout because a 30-second
+   driver budget fires first.
+4. **The wire contract is guessed.** The omp headless yield is unwrapped by
+   object key count, so a caller schema with a `status` field can be misread;
+   the `dsh` driver reads the prompt `message_id` and never uses it, settling
+   turns through a 50 ms quiet-window heuristic.
+5. **Binding arguments mean different things per driver.** `omp-structured-shot`
+   lets a manifest replace its sealed flags, while `omp-rpc`, `dsh` and `claude`
+   silently discard binding arguments.
+6. **The public surface publishes its test seams.** `SessionBounds` and
+   `AgenticSession` are enforced nowhere, `Sdk::OmpRpc` matches no manifest, a
+   custom ACP `env_keys` list exists only to forward a test variable, failed
+   turns are reported on two channels (`StopReason::Refused` or `Err(Refused)`
+   depending on the driver), `ModelSelection.provider` is ignored by one driver
+   and special-cased by another, the Workbench hardcodes which drivers accept a
+   model, and the catalog CLI discards `ReclaimProof` on four paths.
+
+Each has been patched at the caller before. Without a contract the next
+contributor reintroduces the same bypass for the same local reason.
+
+## Proposal
+
+**1. Zero provider-secret ingress; authentication is proven by the host alone.**
+The kernel deletes `provider_api_key_env_name`, `append_provider_api_key_env`,
+`append_provider_api_key_env_with`, the `deepseek-official` alias and the
+`minimax-code-cn` fallback. Every driver child receives exactly
+`non_secret_env()` — the non-secret allowlist, credential-shaped names rejected
+— and nothing else. The kernel never reads a credential file, never selects a
+key and never accepts one from a caller. A host's authentication availability is
+evidenced only by a host-owned probe or handshake: the harness process
+authenticates from its own stored configuration and the kernel observes the
+outcome. Reported per runtime, an auth-dependent support level is `Unobserved`
+until a successful handshake and `Supported` after it; the driver's
+protocol-level declaration is unchanged. A handshake that fails for an
+authentication reason returns one new stable code, `Refusal::HostAuthUnavailable`
+(wire `HOST_AUTH_UNAVAILABLE`), with a constant per-host message that names the
+host's own login or configuration step. The message embeds nothing from child
+stderr, argv, environment or paths; a driver may read child output to classify a
+failure but copies none of it. This reverses the provider-scoped key forwarding
+recorded in `2026-12-21-host-auth-model-selection-and-caret-ranges.md`.
+Accepted trade-off: a `dsh` provider that only an environment key could
+authenticate is unavailable until the host stores its own credentials.
+
+**2. No production inference, no debug-only behavior; one non-published
+development crate.** Production drivers will contain no loopback base-URL
+inference, no isolated-`HOME` branch, no synthetic `models.yml` and no
+`cfg(debug_assertions)` path; `with_catalog_home`, the codex fixture hooks and
+every `AGENTS_HUB_LOOPBACK_*` read are deleted from published code. Mock,
+scripted-latency, loopback and fixture-process behavior moves to one dedicated
+`publish = false` crate under `crates/`. That crate reaches the kernel only
+through extension points a consumer may also use — the `Driver` trait,
+`AgentsHub::with_drivers`/`register_driver`, manifest `Entry` and
+`VerifiedRuntime::verify` — plus one NSHM constructor argument that accepts
+additional `Driver` implementations; the published NSHM crate gains no other
+seam. Workbench development and test builds depend on that crate through their
+manifests; a published package never does.
+
+**3. `SessionOptions.timeout` is the sole overall turn deadline.**
+`StructuredShotTask.deadline` and NSHM `TurnRequestView.deadlineMs` are deleted
+together with their one-hour validation range. One kernel admission validator —
+profile, permission mode, model, resume, MCP servers and timeout — will serve
+the hub, NSHM and direct `Driver::open`; timeout validation and enforcement live
+there, so a direct open rejects zero, accepts any positive value with no upper
+cap (checked deadline arithmetic instead) and enforces the bound exactly once
+without the hub re-wrapping. Drivers delete their whole-turn budgets (the `dsh`
+request budget, the Pi RPC and omp RPC result budgets) and keep protocol-step
+budgets only: handshake, acknowledgement, cancel, reclaim and close. No
+`3_600_000` literal remains. This reverses the per-turn deadline portion of
+`2026-12-20-structured-shot-kernel.md`.
+
+**4. Explicit wire handling; `omp-structured-shot` is Experimental.** The omp
+headless yield is discriminated on the explicit `details.status` field of the
+`yield` tool result: `success` returns `details.data` verbatim, including a
+non-object `data` and any sibling keys; `aborted`, a missing or malformed
+`status`, `isError: true`, and exit `4` without a valid yield each become a
+sanitized protocol refusal. Key count is never used. `dsh` captures
+`SessionPromptResult.message_id`, ignores notifications until the matching
+`agent/inbox/spliced` receipt arrives with that id, and only then accepts that
+turn's events and root idle as completion; the 50 ms drain and the
+`current_turn_evidence` heuristic are deleted. `omp-structured-shot` is labelled
+Experimental in every kernel-owned surface (crate READMEs, kernel spec, binding
+documentation). Experimental is a documentation label, not a support level:
+`StructuredShotSupport` keeps reporting `Supported` for `output_schema`,
+because the driver does implement it, and the label states that the yield
+contract is fixture-proven until the separately authorized live run.
+
+**5. Sealed launch arguments are composed once and treated as data.** Every
+driver's launch command is `sealed_args ++ binding_extra_args`. Sealed flags
+move out of manifest binding `args` into driver constants (the
+`omp-structured-shot` headless flags, Pi RPC `--mode rpc --no-session`, `dsh`
+`--profile sdk`, the omp RPC argv). Binding `args` become extra arguments:
+opaque data passed through unparsed, never inspected for a URL or a mode, and
+never able to reorder or replace a sealed flag. Admission rejects with
+`INVALID_INPUT` any binding argument that names a sealed option, in both
+`--flag value` and `--flag=value` form. Native-SDK drivers (`claude`, `codex`,
+`dsh`) pass extras through the SDK's own argument passthrough where it exists
+and reject a non-empty extra list where it does not — never silently ignore it.
+ACP agents have no sealed flags, so their whole binding `args` list stays data.
+One shared helper composes and validates for all drivers, and the kernel spec
+matches it.
+
+**6. No custom ACP `env_keys`; no published test seams.** For this release a
+custom ACP agent receives `non_secret_env()` only: `AcpAgentSpec.env_keys`,
+`VerifiedRuntime.env_keys`, the launch-time env parameter, the production
+allowlist entry `AGENTS_HUB_TEST_FORWARD` and the `debug_assertions`-gated
+fixture allowlist are deleted. The MCP stdio `env_keys` contract stays: it is
+caller-named, never provider-inferred, and already rejects credential-shaped
+and reserved names. Also removed from published packages: the NSHM `fixture`
+feature, `nshm-latency-fixture` binary, `ScriptedDriver`, the magic `"latency"`
+profile and `rpc_writes`; `CatalogSource::{Fixture, DshDriverProfile}`;
+`readonly_reason::FIXTURE_MANAGED_DESTINATION`; `RpcWriteObservation` and
+`RpcWriteView`; the `dsh_monotonic_ns` re-export; and `DshTimeouts.admission`.
+Fixture scenarios reach test peers through files, the working directory or the
+development crate. This reverses the `env_keys` portion of
+`2026-12-18-custom-acp-agent-registration.md`.
+
+**7. The public API is tightened and honest.**
+
+- *Evolving types are non-exhaustive.* Every public enum and every public struct
+  whose fields may grow, in `agents-hub` and `agents-hub-nshm`, will carry
+  `#[non_exhaustive]`, with constructors where documented usage builds a
+  literal. Items that exist only for tests become `pub(crate)` instead of being
+  annotated.
+- *Internals are crate-private.* `supervise`, `discovery` and `catalog`
+  internals become `pub(crate)`. The public subset of `supervise` is
+  `ReclaimProof` and the proof enums a session close returns; discovery keeps
+  one minimal documented contract; the four `safe_catalog_*` helpers NSHM calls
+  are replaced by one documented catalog validation boundary rather than left
+  public or duplicated. Tests that needed those internals move into the
+  kernel's own `#[cfg(test)]` modules or are rewritten against the public
+  contract.
+- *Unenforced contracts are deleted.* `SessionBounds`, `AgenticSession` and
+  `Sdk::OmpRpc` are removed; `DriverId::OmpRpc` and `Transport::Rpc` stay.
+- *One failed-turn channel.* A failed turn is `Result::Err(Refused)`.
+  `StopReason::Refused` is deleted; `TurnOutcome` carries only `EndTurn`,
+  `MaxTurns` and `Cancelled`. NSHM projects it as a rejected promise, never as
+  `stop: "refused"`.
+- *Unified provider semantics.* `ModelSelection.provider` is an optional exact
+  provider identifier as listed by the runtime's own catalog; `None` means the
+  runtime default. The synthetic `"codex"` provider is removed. One shared
+  admission rule rejects `provider: Some(_)` on any driver whose protocol cannot
+  carry it, instead of ignoring it, and keeps rejecting `model` where
+  `supports_model_selection()` is false.
+- *Model selection is a binding capability.* `ProfileBindingAdaptation` and the
+  NSHM `ProfileBindingView` carry `supports_model_selection`, projected from
+  the driver; the Workbench reads that flag and its hardcoded driver set is
+  deleted.
+- *`ReclaimProof` is preserved.* Every close, cancel, timeout and reclaim path
+  evaluates the proof through the shared lifecycle helper, including the four
+  catalog CLI paths that today discard it; a primary error and a failed proof
+  are both reported.
+
+**Pre-0.1.0 breaking changes this contract carries.** The release notes'
+breaking-change section names:
+
+- `StructuredShotTask.deadline`, NSHM `TurnRequestView.deadlineMs` and the
+  `1..=3_600_000` range; a direct `Driver::open` now validates and enforces
+  `timeout` instead of ignoring it.
+- Whole-turn driver budgets (`dsh`, Pi RPC, omp RPC): turns longer than the old
+  budget complete under the caller's `timeout`.
+- `StopReason::Refused` and the NSHM `stop: "refused"` branch, replaced by the
+  rejection channel; the additive code `HOST_AUTH_UNAVAILABLE`.
+- Provider aliases, the `minimax-code-cn` fallback and all kernel key
+  forwarding; env-key-only `dsh` providers refuse until the host stores
+  credentials.
+- Status-less omp yield details no longer pass through; a `dsh` turn without a
+  matching receipt no longer completes.
+- Binding `args` that carry sealed flags, and manifests relying on extras
+  being ignored; a binding argument naming a sealed option is refused.
+- `SessionBounds`, `AgenticSession`, `Sdk::OmpRpc`.
+- `CatalogSource::{Fixture, DshDriverProfile}` and with them the `dsh` catalog
+  source (`list_models` returns `UNSUPPORTED` until a real source exists).
+- `AcpAgentSpec.env_keys` and its NSHM view field.
+- The NSHM `fixture` feature, `nshm-latency-fixture`, `ScriptedDriver`, the
+  `"latency"` profile and `rpc_writes`; `RpcWriteObservation`;
+  `dsh_monotonic_ns`; `with_catalog_home`; `DshTimeouts.admission`;
+  `readonly_reason::FIXTURE_MANAGED_DESTINATION`; the `AGENTS_HUB_LOOPBACK_*`
+  inputs.
+- The synthetic `"codex"` provider, and silent provider ignore on `claude`.
+- `#[non_exhaustive]` on the evolving public types (external struct literals
+  and exhaustive matches), and every item moved to `pub(crate)`.
+
+## Alternatives considered
+
+**1. Authenticate.**
+*Keep forwarding one matched key but validate it first.* Validating means
+reading it, which is the ingress the ruling removes; a validated wrong key still
+reaches the child. *Read the host's stored credential file to predict
+availability.* Credential inspection by another name, and it couples the kernel
+to every host's storage format. *Reuse `CAPABILITY_UNPROVEN` or `PROBE_FAILED`
+for the auth refusal.* Both avoid a new code, but neither tells the caller to
+configure the host, and `PROBE_FAILED` is the code that today hides a login
+failure behind a default-model message. A dedicated code costs one wire literal
+and one NSHM parity entry on an already non-exhaustive enum.
+
+**2. Development mechanism.**
+*An off-by-default Cargo feature on the published crate.* Ruled out: a feature
+is part of the published contract, and all-features builds, docs and clippy
+would keep carrying it. *`cfg(debug_assertions)`.* Ruled out: a debug build
+would stop being the release program. *`#[cfg(test)]` only.* Covers unit tests
+inside the kernel but cannot reach integration tests in other crates or the
+Workbench. *Absorb the behavior into `agents-hub-loopback` or
+`agents-hub-fixtures`.* Both already exist unpublished, but the former tests
+real binaries against a loopback endpoint and the latter builds fixture peer
+processes; giving either one the NSHM dev backend couples unrelated consumers
+and the `real-binaries` feature to Workbench builds. *A separate NSHM module
+that reimplements the JS surface for the Workbench.* Rejected because the
+surface would drift from the published one.
+
+**3. Deadline authority.**
+*Keep `StructuredShotTask.deadline` as a per-turn bound under the session
+timeout.* Two bounds for one turn keep the "which one fired" ambiguity and the
+duplicated cap; a caller who needs a shorter turn opens a session with a
+shorter timeout. *Keep driver whole-turn budgets as a safety net.* A net
+stricter than the caller's bound is the bug, not a safety net; protocol-step
+budgets already bound each wait. *Keep a large upper cap.* Any cap is a policy
+the caller did not ask for; checked arithmetic prevents the panic the cap
+guarded against.
+
+**4. Wire contract.**
+*Infer the envelope from key count with more cases.* Every new case is another
+schema shape the heuristic misreads; `details.status` is the documented
+discriminant. *Pass every `details` through verbatim.* Passes aborted and error
+yields to the caller as if they were results. *Treat status-less details as
+success for compatibility.* Only the current fixture exercises it, with a
+non-real `status: "error"`; changing the fixture is cheaper than keeping a
+branch no real host uses. *Keep the quiet-window correlation for `dsh`.* A quiet
+window is a race: a slow host loses events, a chatty one delays completion; the
+SDK documents the receipt. *Add an `Experimental` support level.* A support
+level gates admission; the binding should stay admissible and be labelled, not
+be refused.
+
+**5. Sealed arguments.**
+*Let binding `args` replace sealed flags (today's `omp-structured-shot`).* A
+manifest can turn a sealed headless run into an interactive one; the seal is
+not a seal. *Ignore binding `args` everywhere (today's `omp-rpc`, `dsh`,
+`claude`).* Silent ignore makes a manifest lie. *Put extras before sealed args
+so sealed flags win on conflict.* Position does not remove the conflict; some
+CLIs take the last occurrence, some the first. Rejecting the collision is the
+only behavior that is identical across drivers and SDKs.
+
+**6. Test seams.**
+*Keep ACP `env_keys` with the test name removed.* The only name it ever
+forwarded was a test variable; a contract with no consumer is surface to
+maintain and a path back to ingress. *Also remove MCP `env_keys`.* Not ruled on,
+and MCP stdio servers are the caller's own tools whose variables the caller
+names explicitly; it stays with its existing validation. *Keep
+`CatalogSource::DshDriverProfile` with a real implementation.* No production
+source exists for it, so the variant promises a capability nothing provides.
+
+**7. Public API.**
+*Report failed turns as `Ok(TurnOutcome { stop: Refused })` and convert the
+four `Err` drivers.* Touches more production paths and still leaves callers
+inspecting both `Result` and `stop`. *Keep both channels and document which
+failure goes where.* Ruled out: the ruling asks for one. *Enforce
+`SessionBounds` instead of deleting it.* `max_turns`, `idle` and `working_set`
+describe a resident-session model no open path implements; enforcing it would
+invent behavior nobody requested. *Keep the Workbench driver set in sync by
+hand.* It already omits two drivers that accept a model. *Let `claude` keep
+ignoring `provider`.* A silently ignored selection is a wrong model with no
+error. *Leave `supervise` and `discovery` public as a documented test API.* That
+turns process-tree internals into a permanent public contract; relocating the
+tests is the smaller long-term cost.
+
+## Acceptance criteria
+
+- **Secret ingress.** A source scan of `crates/agents-hub/src` and
+  `crates/agents-hub-nshm/src` finds no provider key env name, alias or
+  fallback. With decoy `*_API_KEY` variables for every provider in the parent
+  environment, none reaches a `dsh`, `omp-rpc` or `omp-structured-shot` child.
+  With no stored host credential the handshake returns `HOST_AUTH_UNAVAILABLE`
+  with the same message on every run and no secret value, environment value or
+  path; before any handshake the auth-dependent level for that runtime is
+  `unobserved`.
+- **No inference.** The published crates contain no loopback URL, isolated
+  `HOME`, synthetic `models.yml` or `debug_assertions` branch; per-feature
+  builds of both are warning-free; `cargo package --list` for both contains no
+  fixture, latency or mock artifact; the Workbench Mock mode runs on the
+  development crate alone.
+- **Sole deadline.** Neither deadline field compiles. Each of `dsh`, Pi RPC,
+  omp RPC and ACP completes a 45-second turn under a 120-second `timeout`; a
+  shorter timeout returns `TIMEOUT` with a clean `ReclaimProof`. A direct
+  `Driver::open` rejects zero, accepts a value above the former one-hour cap and
+  enforces it. No hardcoded one-hour literal remains.
+- **Wire.** `{"status":"approved"}` and `{"status":"success","data":1}` pass
+  through verbatim, as does a success with extra siblings; aborted,
+  `isError: true`, malformed and exit-4 cases return a sanitized refusal. `dsh`
+  completes no turn without a matching receipt and ignores prior-turn and
+  delayed events; no quiet-window constant remains. `omp-structured-shot` is
+  Experimental in every kernel-owned surface.
+- **Sealed arguments.** For every driver, a binding argument that redefines a
+  sealed option is refused with `INVALID_INPUT`, sealed args keep their order,
+  a binding extra reaches the child unchanged on every driver that accepts
+  extras, and no driver ignores one. The kernel spec matches.
+- **Public API.** `SessionBounds`, `AgenticSession`, `Sdk::OmpRpc`,
+  `StopReason::Refused`, custom ACP `env_keys`,
+  `CatalogSource::{Fixture, DshDriverProfile}`, `RpcWriteObservation`,
+  `dsh_monotonic_ns`, `with_catalog_home`, `DshTimeouts.admission` and the NSHM
+  fixture surface no longer exist. Every evolving public type is
+  non-exhaustive; `supervise`, `discovery` and `catalog` expose only the
+  documented subset. A failed turn is `Err` on every driver. `provider:
+  Some(_)` is refused on a driver that cannot carry it. The Workbench offers
+  model selection exactly when the binding view says so. Every catalog CLI path
+  returns a `ReclaimProof` or reports its loss, and `ReclaimProof` is preserved
+  on every close, cancel and timeout path.
+
+Installed-host behavior is not a criterion here: the separately authorized
+live run owns that evidence, including honest refusals and absent hosts.
+
+## Risks
+
+- **Hosts that authenticate only by environment key become unavailable.** A
+  `dsh` provider of that kind refuses until the operator stores credentials in
+  the host's own configuration; the refusal message says so. This is the
+  accepted cost of zero ingress.
+- **Auth classification depends on host behavior.** A host that changes its
+  login-failure exit or output could be misclassified as a generic protocol
+  error. Classification lives in one place per driver, is covered by fixture
+  cases per host, and never widens into forwarding a key.
+- **`Unobserved` before handshake can be read as unsupported.** It is a
+  per-runtime, pre-evidence state; the protocol-level declaration and
+  `supported_profiles()` are unchanged, and the views document the difference.
+- **DSH receipt correlation depends on the installed SDK.** If the installed
+  `dsh` does not emit `agent/inbox/spliced`, every turn would time out; that is
+  a blocker to escalate, not a reason to restore the heuristic.
+- **Removing whole-turn budgets exposes a hung host.** A driver that never
+  answers now relies on the caller's `timeout`; a session opened without one
+  runs unbounded by the caller's own choice. Protocol-step budgets still bound
+  each individual wait.
+- **The development crate is a new moving part.** Workbench builds, the latency
+  tests and the loopback suites must all migrate to it before the published
+  seams are deleted, so there is no window where the Workbench has no Mock
+  backend.
+- **The breaking surface is wide.** External struct literals, exhaustive
+  matches, manifests with sealed flags in binding `args` and callers of the
+  synthetic `"codex"` provider all break. Every item is listed above for the
+  release notes; pre-release, no shim is added.
+- **Moving internals to `pub(crate)` relocates tests.** Conformance, fixture and
+  loopback suites that reached into `supervise` and `discovery` are rewritten
+  against the public contract or moved into the kernel; this is the cost of not
+  publishing test API.
+- **Root documentation drifts until the documentation track rewrites it.** Only
+  directly coupled specs and crate READMEs change here, enough to keep the
+  drift guard green.
+- **Fixture evidence is not live evidence.** Nothing above claims an
+  authenticated live turn; `Supported` keeps meaning "the driver implements the
+  protocol", and the Experimental label says so.
