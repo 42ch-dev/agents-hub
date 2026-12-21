@@ -87,7 +87,7 @@ if [[ $MODE == container ]]; then
 fi
 
 if [[ -z $OUTPUT ]]; then
-  OUTPUT="$ROOT/.mstar/iterations/003-real-tests-herdr-coverage/evidence/003-real-conformance-$MODE.json"
+  OUTPUT="$ROOT/target/real-conformance/003-real-conformance-$MODE.json"
 fi
 if [[ -z $SUMMARY ]]; then
   if [[ $OUTPUT == *.json ]]; then SUMMARY="${OUTPUT%.json}.md"; else SUMMARY="${OUTPUT}.md"; fi
