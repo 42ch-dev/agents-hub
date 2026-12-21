@@ -95,6 +95,9 @@ pub struct ProfileBindingAdaptation {
     pub driver: Option<DriverId>,
     /// Driver support levels, or all `Unobserved` when no driver is registered.
     pub support: CapabilitySupportSet,
+    /// Whether the registered driver accepts a per-session model override.
+    /// Defaults to `false` when no driver is registered.
+    pub supports_model_selection: bool,
     /// PureReasoning-scoped support, or all `Unobserved` when no driver is registered.
     pub pure_reasoning_support: PureReasoningSupport,
     /// StructuredShot-scoped support, or all `Unobserved` when no driver is registered.
@@ -192,6 +195,9 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
             || CapabilitySupportSet::all(CapabilitySupport::Unobserved),
             |driver| driver.support(),
         );
+        let supports_model_selection = driver
+            .as_ref()
+            .is_some_and(|driver| driver.supports_model_selection());
         let pure_reasoning_support = driver.as_ref().map_or_else(
             || PureReasoningSupport::all(CapabilitySupport::Unobserved),
             |driver| driver.pure_reasoning_support(),
@@ -223,6 +229,7 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
                 reason,
                 driver: driver_id,
                 support,
+                supports_model_selection,
                 pure_reasoning_support,
                 structured_shot_support,
                 host_auth,

@@ -241,8 +241,7 @@ impl AgentsHub {
                 .cloned()
                 .unwrap_or(Discovered::NotInstalled);
             let adaptation = agents_hub::classify(entry, &discovered, &hub);
-            view.adaptations
-                .push(adaptation_view(entry, adaptation, &hub));
+            view.adaptations.push(adaptation_view(adaptation));
             if runtime_entries.contains(&entry.id) {
                 continue;
             }
@@ -261,7 +260,7 @@ impl AgentsHub {
             });
             let adaptation =
                 agents_hub::classify(&extra.entry, &Discovered::Verified(extra.handle), &hub);
-            let mut adaptation = adaptation_view(&extra.entry, adaptation, &hub);
+            let mut adaptation = adaptation_view(adaptation);
             if let Some(source) = extra.catalog_source {
                 adaptation.catalog_available = true;
                 adaptation.catalog_source = Some(source);
@@ -335,7 +334,7 @@ impl AgentsHub {
             probe: None,
         };
         let adaptation = agents_hub::classify(&entry, &Discovered::Verified(handle), &hub);
-        adaptation_view(&entry, adaptation, &hub)
+        adaptation_view(adaptation)
             .profile_bindings
             .into_iter()
             .find(|row| row.profile == profile)
@@ -511,23 +510,8 @@ impl AgentsHub {
     }
 }
 
-fn adaptation_view(
-    entry: &agents_hub::manifest::Entry,
-    adaptation: Adaptation,
-    hub: &agents_hub::AgentsHub,
-) -> AdaptationView {
-    let mut view = AdaptationView::from(adaptation);
-    for row in &mut view.profile_bindings {
-        if let Some(binding) = entry
-            .bindings
-            .iter()
-            .find(|binding| binding.id == row.binding)
-            && let Ok(driver) = hub.driver(&binding.transport)
-        {
-            row.supports_model_selection = driver.supports_model_selection();
-        }
-    }
-    view
+fn adaptation_view(adaptation: Adaptation) -> AdaptationView {
+    AdaptationView::from(adaptation)
 }
 
 fn driver_name(driver: DriverId) -> &'static str {
@@ -1139,7 +1123,51 @@ mod tests {
         discovered: &Discovered,
         hub: &agents_hub::AgentsHub,
     ) -> AdaptationView {
-        super::adaptation_view(entry, agents_hub::classify(entry, discovered, hub), hub)
+        super::adaptation_view(agents_hub::classify(entry, discovered, hub))
+    }
+
+    #[test]
+    fn adaptation_view_preserves_classified_model_selection() {
+        let entry = agents_hub::manifest::Entry {
+            id: "binding-capability".to_owned(),
+            display_name: None,
+            command: None,
+            aliases: Vec::new(),
+            bindings: vec![agents_hub::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::Acp { args: Vec::new() },
+            }],
+            catalog: None,
+            probe: None,
+        };
+        let adaptation = Adaptation {
+            entry: entry.id.clone(),
+            status: agents_hub::AdaptationStatus::Ready,
+            reason: agents_hub::AdaptationReason::None,
+            supported_profiles: vec![SessionProfile::Agentic],
+            profile_bindings: vec![agents_hub::ProfileBindingAdaptation {
+                binding: "agentic".to_owned(),
+                profile: SessionProfile::Agentic,
+                status: agents_hub::AdaptationStatus::Ready,
+                reason: agents_hub::AdaptationReason::None,
+                driver: Some(DriverId::Acp),
+                support: agents_hub::CapabilitySupportSet::all(agents_hub::CapabilitySupport::Unobserved),
+                supports_model_selection: true,
+                pure_reasoning_support: agents_hub::PureReasoningSupport::all(
+                    agents_hub::CapabilitySupport::Unobserved,
+                ),
+                structured_shot_support: agents_hub::StructuredShotSupport::all(
+                    agents_hub::CapabilitySupport::Unobserved,
+                ),
+                host_auth: agents_hub::CapabilitySupport::Unobserved,
+            }],
+            catalog_available: false,
+            catalog_source: None,
+        };
+
+        let view = super::adaptation_view(adaptation);
+        assert!(view.profile_bindings[0].supports_model_selection);
     }
 
     #[test]

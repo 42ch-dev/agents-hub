@@ -115,7 +115,7 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
             reason: adaptation.reason.as_str().to_owned(),
             driver: adaptation.driver.map(driver_name).map(str::to_owned),
             capabilities: adaptation.support.to_capabilities().into(),
-            supports_model_selection: false,
+            supports_model_selection: adaptation.supports_model_selection,
             support: adaptation.support.into(),
             pure_reasoning_support: adaptation.pure_reasoning_support.into(),
             structured_shot_support: adaptation.structured_shot_support.into(),

@@ -66,7 +66,12 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `[StructuredShot]` for omp StructuredShot. `supports_model_selection()` is
   `true` for `codex`, `omp-structured-shot`, `dsh` and `claude`, and `false` for
   `acp`, `omp-rpc` and `pi-rpc` (ACP `configOptions` selection for `opencode` and
-  `kimi` is deferred beyond the initial release). `omp-structured-shot` is
+  `kimi` is deferred beyond the initial release). Each
+  `ProfileBindingAdaptation` carries that driver result as
+  `supports_model_selection`; NSHM projects it as the stable
+  `ProfileBindingView.supportsModelSelection` field. Unregistered-driver rows
+  report `false`, and rows retain manifest binding/profile order.
+  `omp-structured-shot` is
   **Experimental** and uses `Transport::Headless { protocol: "omp-headless", args }`,
   declares streaming and cancel, and reports
   `StructuredShotSupport.output_schema = Supported`. `acp`
@@ -183,8 +188,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   registration fields cross only through validated views; secret values stay in
   Rust.
 - **Capability honesty.** `Driver::support()` is the source of truth for the five
-  core capabilities, and `Driver::supported_profiles()` is the source of truth for
-  profile admission. `Driver::structured_shot_support()` has exactly one field.
+  core capabilities, `Driver::supported_profiles()` is the source of truth for
+  profile admission, and `Driver::supports_model_selection()` is the source of
+  truth for binding-view model selection. `Driver::structured_shot_support()` has exactly one field.
   No `DriverId` branch or per-profile `required_capabilities()` comparison may
   replace binding and driver admission.
 - **Profile binding routing and read-only catalog.** Every profile-scoped
@@ -246,7 +252,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   before any spawn (`UNSUPPORTED` when `false`). `provider: Some(_)` additionally
   requires `Driver::supports_model_provider()` and an exact safe catalog provider
   id; incapable drivers refuse instead of ignoring it, and no synthetic provider
-  alias is stripped.
+  alias is stripped. Consumers read the binding view's `supportsModelSelection`
+  flag rather than guessing from driver names.
 - **Provider-scoped secret boundary.** `ENV_ALLOWLIST` never carries credential-
   shaped keys. Single-provider `<PROVIDER>_API_KEY` forwarding passes through
   `provider_api_key_env_name` and `append_provider_api_key_env` only for real

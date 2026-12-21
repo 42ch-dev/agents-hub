@@ -1143,8 +1143,8 @@ const PAIRS: &[Pair] = &[
                 to_capabilities,
                 "capabilities: CapabilityView"
             ),
-            method_plain_field!(
-                dyn agents_hub::Driver,
+            field!(
+                agents_hub::ProfileBindingAdaptation,
                 supports_model_selection,
                 "supportsModelSelection: boolean"
             ),
@@ -2250,6 +2250,7 @@ fn rust_projection_sources_are_anchored() {
         let _: agents_hub::AdaptationReason = row.reason;
         let _: &Option<agents_hub::DriverId> = &row.driver;
         let _: agents_hub::CapabilitySupportSet = row.support;
+        let _: bool = row.supports_model_selection;
         let _: agents_hub::PureReasoningSupport = row.pure_reasoning_support;
         let _: agents_hub::StructuredShotSupport = row.structured_shot_support;
     };

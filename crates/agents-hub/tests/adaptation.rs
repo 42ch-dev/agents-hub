@@ -16,6 +16,7 @@ struct StubDriver {
     pure_reasoning_support: PureReasoningSupport,
     structured_shot_support: StructuredShotSupport,
     catalogs: Vec<CatalogSource>,
+    model_selection: bool,
 }
 
 #[async_trait::async_trait]
@@ -51,6 +52,10 @@ impl Driver for StubDriver {
         self.catalogs.contains(&source)
     }
 
+    fn supports_model_selection(&self) -> bool {
+        self.model_selection
+    }
+
     async fn probe(
         &self,
         _runtime: &RuntimeHandle,
@@ -71,7 +76,7 @@ impl Driver for StubDriver {
 }
 
 #[test]
-fn classify_precedence_covers_five_rows() {
+fn adaptation_classify_precedence_covers_five_rows() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
     let entry = |id: &str| {
         manifest
@@ -100,6 +105,7 @@ fn classify_precedence_covers_five_rows() {
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
             structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Supported),
             catalogs: Vec::new(),
+            model_selection: true,
         })],
         std::env::temp_dir(),
     );
@@ -115,6 +121,7 @@ fn classify_precedence_covers_five_rows() {
                  discovered: &Discovered,
                  expected: (AdaptationStatus, AdaptationReason),
                  driver: Option<DriverId>,
+                 supports_model_selection: bool,
                  support: CapabilitySupportSet,
                  supported_profiles: Vec<SessionProfile>,
                  pure_reasoning_support: PureReasoningSupport,
@@ -134,6 +141,7 @@ fn classify_precedence_covers_five_rows() {
                     reason: expected.1,
                     driver,
                     support,
+                    supports_model_selection,
                     pure_reasoning_support,
                     structured_shot_support,
                     host_auth: CapabilitySupport::Unobserved,
@@ -154,6 +162,7 @@ fn classify_precedence_covers_five_rows() {
             AdaptationReason::DiscoveryProbeFailed,
         ),
         None,
+        false,
         unobserved,
         Vec::new(),
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
@@ -168,6 +177,7 @@ fn classify_precedence_covers_five_rows() {
             AdaptationReason::UntrustedFile,
         ),
         None,
+        false,
         unobserved,
         Vec::new(),
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
@@ -183,6 +193,7 @@ fn classify_precedence_covers_five_rows() {
                 AdaptationReason::DriverNotRegistered,
             ),
             None,
+            false,
             unobserved,
             Vec::new(),
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
@@ -195,6 +206,7 @@ fn classify_precedence_covers_five_rows() {
         &Discovered::NotInstalled,
         (AdaptationStatus::Unadapted, AdaptationReason::NotInstalled),
         Some(DriverId::Acp),
+        true,
         stub_support,
         stub_profiles.clone(),
         stub_pure_reasoning,
@@ -206,6 +218,7 @@ fn classify_precedence_covers_five_rows() {
         &verified(),
         (AdaptationStatus::Ready, AdaptationReason::None),
         Some(DriverId::Acp),
+        true,
         stub_support,
         stub_profiles,
         stub_pure_reasoning,
@@ -315,7 +328,7 @@ fn collapse_verdicts_verified_outranks_non_verified() {
 }
 
 #[test]
-fn classify_partial_driver_multi_binding_host_stays_consistent() {
+fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
     let manifest = Discovery::builtin_manifest().expect("builtin manifest");
     let omp = manifest
         .entries
@@ -336,6 +349,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
                 CapabilitySupport::ProtocolUnsupported,
             ),
             catalogs: vec![CatalogSource::OmpRpcAvailableModels],
+            model_selection: false,
         })],
         std::env::temp_dir(),
     );
@@ -357,6 +371,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
             reason: AdaptationReason::DriverNotRegistered,
             driver: None,
             support: unobserved,
+            supports_model_selection: false,
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Unobserved),
             structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Unobserved),
             host_auth: CapabilitySupport::Unobserved,
@@ -371,6 +386,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
             reason: AdaptationReason::None,
             driver: Some(DriverId::OmpRpc),
             support: CapabilitySupportSet::all(CapabilitySupport::NotImplemented),
+            supports_model_selection: false,
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
             structured_shot_support: StructuredShotSupport::all(
                 CapabilitySupport::ProtocolUnsupported
@@ -387,6 +403,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
             reason: AdaptationReason::DriverNotRegistered,
             driver: None,
             support: unobserved,
+            supports_model_selection: false,
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Unobserved),
             structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Unobserved),
             host_auth: CapabilitySupport::Unobserved,
@@ -421,6 +438,7 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
                 CapabilitySupport::ProtocolUnsupported,
             ),
             catalogs: vec![CatalogSource::OpencodeModels],
+            model_selection: false,
         })],
         std::env::temp_dir(),
     );
@@ -437,6 +455,7 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
                 CapabilitySupport::ProtocolUnsupported,
             ),
             catalogs: Vec::new(),
+            model_selection: false,
         })],
         std::env::temp_dir(),
     );

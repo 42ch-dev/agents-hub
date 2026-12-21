@@ -73,6 +73,7 @@ fn declarations_are_opaque_and_forbid_host_control() {
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "inspectProfile(runtime: RuntimeView, profile: SessionProfileView): ProfileBindingView",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
+        "supportsModelSelection: boolean;",
     ] {
         assert!(
             set.declarations.contains(signature),
@@ -166,6 +167,31 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
             "catalogSource": null,
         })
     );
+}
+
+#[test]
+fn binding_view_projects_model_selection_capability() {
+    use agents_hub::{
+        AdaptationReason, AdaptationStatus, CapabilitySupport, CapabilitySupportSet,
+        ProfileBindingAdaptation, PureReasoningSupport, SessionProfile, StructuredShotSupport,
+    };
+
+    for supported in [false, true] {
+        let adaptation = ProfileBindingAdaptation {
+            binding: "binding".to_owned(),
+            profile: SessionProfile::Agentic,
+            status: AdaptationStatus::Ready,
+            reason: AdaptationReason::None,
+            driver: None,
+            support: CapabilitySupportSet::all(CapabilitySupport::Unobserved),
+            supports_model_selection: supported,
+            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Unobserved),
+            structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Unobserved),
+            host_auth: CapabilitySupport::Unobserved,
+        };
+        let json = to_json(&agents_hub_nshm::ProfileBindingView::from(adaptation));
+        assert_eq!(json["supportsModelSelection"], supported);
+    }
 }
 
 #[test]
