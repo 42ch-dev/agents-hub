@@ -71,14 +71,18 @@ const PARTIAL_STRUCTURED_SHOT_SUPPORT: StructuredShotSupportView = {
 
 function profilesForEntry(entry: string): SessionProfileView[] {
   if (entry === "codex") return ["agentic", "structured_shot"];
-  if (entry === "omp") return ["agentic", "pure_reasoning"];
+  if (entry === "omp") return ["agentic", "pure_reasoning", "structured_shot"];
   if (entry === "partial-host") return ["pure_reasoning"];
   if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning", "structured_shot"];
   return ["agentic"];
 }
 
 function driverForBinding(entry: string, profile: SessionProfileView): string {
-  if (entry === "omp") return profile === "pure_reasoning" ? "omp_rpc" : "acp";
+  if (entry === "omp") {
+    if (profile === "pure_reasoning") return "omp_rpc";
+    if (profile === "structured_shot") return "omp_structured_shot";
+    return "acp";
+  }
   if (entry === "codex") return "codex";
   if (entry === "partial-host") return "omp_rpc";
   return "acp";
@@ -418,6 +422,14 @@ const OMP_PURE_SUPPORT: CapabilitySupportView = {
   permissionPolicy: "not_implemented",
 };
 
+const OMP_STRUCTURED_SHOT_SUPPORT: CapabilitySupportView = {
+  streaming: "supported",
+  cancel: "supported",
+  permissionPolicy: "protocol_unsupported",
+  mcpInjection: "protocol_unsupported",
+  resume: "protocol_unsupported",
+};
+
 const CODEX_CAPTURE_SUPPORT: CapabilitySupportView = {
   streaming: "supported",
   cancel: "unobserved",
@@ -456,6 +468,10 @@ const CAPTURE_DISCOVERY: DiscoveryView = {
           driver: "omp_rpc",
           support: OMP_PURE_SUPPORT,
           pureReasoningSupport: READY_PURE_SUPPORT,
+        }),
+        makeBinding("omp", "structured_shot", {
+          driver: "omp_structured_shot",
+          support: OMP_STRUCTURED_SHOT_SUPPORT,
         }),
       ],
       catalogAvailable: true,
@@ -558,6 +574,11 @@ const AC5_DISCOVERY: DiscoveryView = {
           support: AC5_OMP_PURE_SUPPORT,
           pureReasoningSupport: READY_PURE_SUPPORT,
         }),
+        makeBinding("omp", "structured_shot", {
+          driver: "omp_structured_shot",
+          support: AC5_AGENTIC_SUPPORT,
+          structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+        }),
       ],
     }),
   ],
@@ -617,7 +638,9 @@ function captureHub(): AgentsHub {
     },
     supportFor: (runtime, profile) => {
       if (runtime.entry === "omp") {
-        return profile === "pure_reasoning" ? OMP_PURE_SUPPORT : OMP_AGENTIC_SUPPORT;
+        if (profile === "pure_reasoning") return OMP_PURE_SUPPORT;
+        if (profile === "structured_shot") return OMP_STRUCTURED_SHOT_SUPPORT;
+        return OMP_AGENTIC_SUPPORT;
       }
       if (runtime.entry === "codex") return CODEX_CAPTURE_SUPPORT;
       if (runtime.entry === "opencode") return OPENCODE_CAPTURE_SUPPORT;
@@ -625,7 +648,8 @@ function captureHub(): AgentsHub {
     },
     pureSupportFor: (runtime) => CAPTURE_PURE_SUPPORTS[runtime.entry] ?? READY_PURE_SUPPORT,
     structuredShotSupportFor: (runtime, profile) =>
-      runtime.entry === "codex" && profile === "structured_shot"
+      profile === "structured_shot" &&
+      (runtime.entry === "codex" || runtime.entry === "omp" || runtime.entry.startsWith("fixture-"))
         ? READY_STRUCTURED_SHOT_SUPPORT
         : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     listModels: async (runtime) =>
@@ -747,6 +771,10 @@ function createScenarioHub(): AgentsHub {
                   support: OMP_PURE_SUPPORT,
                   pureReasoningSupport: READY_PURE_SUPPORT,
                 }),
+                makeBinding("omp", "structured_shot", {
+                  driver: "omp_structured_shot",
+                  support: OMP_STRUCTURED_SHOT_SUPPORT,
+                }),
               ],
               catalogAvailable: true,
               catalogSource: "omp_rpc_available_models",
@@ -759,9 +787,16 @@ function createScenarioHub(): AgentsHub {
             ...READY_CAPABILITIES,
             permissionPolicy: profile === "agentic",
           }),
-          supportFor: (_runtime, profile) =>
-            profile === "pure_reasoning" ? OMP_PURE_SUPPORT : OMP_AGENTIC_SUPPORT,
+          supportFor: (_runtime, profile) => {
+            if (profile === "pure_reasoning") return OMP_PURE_SUPPORT;
+            if (profile === "structured_shot") return OMP_STRUCTURED_SHOT_SUPPORT;
+            return OMP_AGENTIC_SUPPORT;
+          },
           pureSupportFor: () => READY_PURE_SUPPORT,
+          structuredShotSupportFor: (_runtime, profile) =>
+            profile === "structured_shot"
+              ? READY_STRUCTURED_SHOT_SUPPORT
+              : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
           catalog: {
             providers: [
               {
@@ -781,16 +816,29 @@ function createScenarioHub(): AgentsHub {
           },
           probeFor: async (_runtime, profile) => ({
             runtime: OMP_RUNTIME,
-            driver: profile === "pure_reasoning" ? "omp_rpc" : "acp",
+            driver:
+              profile === "pure_reasoning"
+                ? "omp_rpc"
+                : profile === "structured_shot"
+                  ? "omp_structured_shot"
+                  : "acp",
             profile,
             negotiated: {
               ...READY_CAPABILITIES,
               permissionPolicy: profile === "agentic",
             },
-            support: profile === "pure_reasoning" ? OMP_PURE_SUPPORT : OMP_AGENTIC_SUPPORT,
+            support:
+              profile === "pure_reasoning"
+                ? OMP_PURE_SUPPORT
+                : profile === "structured_shot"
+                  ? OMP_STRUCTURED_SHOT_SUPPORT
+                  : OMP_AGENTIC_SUPPORT,
             supportedProfiles: profilesForEntry(OMP_RUNTIME.entry),
             pureReasoningSupport: READY_PURE_SUPPORT,
-            structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+            structuredShotSupport:
+              profile === "structured_shot"
+                ? READY_STRUCTURED_SHOT_SUPPORT
+                : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
             handshakeMs: 7.5,
           }),
         },
@@ -806,7 +854,8 @@ function createScenarioHub(): AgentsHub {
         pureSupportFor: (runtime) =>
           runtime.entry === "omp" ? READY_PURE_SUPPORT : AC5_CODEX_PURE_SUPPORT,
         structuredShotSupportFor: (runtime, profile) =>
-          runtime.entry === "codex" && profile === "structured_shot"
+          profile === "structured_shot" &&
+          (runtime.entry === "codex" || runtime.entry === "omp")
             ? READY_STRUCTURED_SHOT_SUPPORT
             : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
       });

@@ -79,10 +79,11 @@ function localeKeyPaths(source: string): string[] {
   const keys: string[] = [];
   const stack: { indent: number; key: string }[] = [];
   for (const line of source.split("\n")) {
-    const match = /^(\s*)([A-Za-z0-9_-]+):/.exec(line);
+    const match = /^(\s*)(?:"([^"]+)"|([A-Za-z0-9_-]+)):/.exec(line);
     if (!match) continue;
     const indent = match[1].length;
-    const key = match[2];
+    const key = match[2] || match[3];
+    if (!key) continue;
     while (stack.length > 0 && stack[stack.length - 1].indent >= indent) stack.pop();
     const path = [...stack.map((entry) => entry.key), key].join(".");
     if (key === "_version") continue;
@@ -156,13 +157,17 @@ const PARTIAL_STRUCTURED_SHOT_SUPPORT: StructuredShotSupportView = {
 
 function profilesForEntry(entry: string): SessionProfileView[] {
   if (entry === "codex") return ["agentic", "structured_shot"];
-  if (entry === "omp") return ["agentic", "pure_reasoning"];
+  if (entry === "omp") return ["agentic", "pure_reasoning", "structured_shot"];
   if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning", "structured_shot"];
   return ["agentic"];
 }
 
 function driverForBinding(entry: string, profile: SessionProfileView): string {
-  if (entry === "omp") return profile === "pure_reasoning" ? "omp_rpc" : "acp";
+  if (entry === "omp") {
+    if (profile === "pure_reasoning") return "omp_rpc";
+    if (profile === "structured_shot") return "omp_structured_shot";
+    return "acp";
+  }
   if (entry === "codex") return "codex";
   return "acp";
 }
@@ -517,11 +522,13 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   await app.waitFor("id:runtime-omp", { timeout: 30_000 });
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
 
-  // Default All filter shows omp primary Agentic with Pure Reasoning secondary badge.
+  // Default All filter shows omp primary Agentic with Pure Reasoning and Structured Schema Shot secondary badges.
   expect(app.shows("id:profile-group-agentic")).toBe(true);
   expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-structured_shot")).toBe(true);
   expect(app.texts()).toContain("Host read-only catalog · source: omp_rpc_available_models");
   expect(app.accessibility("id:catalog-status")?.name).toBe("Ready");
   expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
@@ -563,7 +570,21 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   expect(app.texts()).toContain("Host read-only catalog · source: omp_rpc_available_models");
   expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 
-  // Switching Console profile to pure_reasoning disables allowAll independently of profileFilter=agentic.
+  // Structured Schema Shot filter on omp uses the isolated omp_structured_shot binding.
+  await app.press("id:profile-filter-structured_shot");
+  await app.waitFor("id:cap-reason-outputSchema", { timeout: 15_000 });
+  expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
+    "binding: structured_shot · profile: structured_shot · driver: omp_structured_shot",
+  );
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 3 of 3 capabilities",
+  );
+  for (const key of ["streaming", "cancel", "outputSchema"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  expect(app.shows("id:cap-reason-deadline")).toBe(false);
+
+  // Switching Console profile to pure_reasoning disables allowAll independently of profileFilter=structured_shot.
   await app.press("id:profile-pure_reasoning");
   await app.waitUntil(() => !app.enabled("id:policy-allowAll"), { timeout: 5_000 });
   expect(app.enabled("id:policy-allowAll")).toBe(false);
@@ -958,6 +979,9 @@ test("zero-cost blocking matrix and probe retry mode", () => {
   ).toBe(ZERO_COST_GUARD_COPY);
   expect(zeroCostBlock("loopback", "omp", "pure_reasoning", local, profilesForEntry("omp"))).toBeNull();
   expect(zeroCostBlock("loopback", "omp", "agentic", local, profilesForEntry("omp"))).toBe(
+    ZERO_COST_GUARD_COPY,
+  );
+  expect(zeroCostBlock("loopback", "omp", "structured_shot", local, profilesForEntry("omp"))).toBe(
     ZERO_COST_GUARD_COPY,
   );
   expect(zeroCostBlock("loopback", "omp", "pure_reasoning", remote, profilesForEntry("omp"))).toBe(
@@ -1829,6 +1853,7 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.count("id:runtime-omp")).toBe(1);
   expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(true);
   expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
 
   // Pure Reasoning: strict filter, only omp remains; empty attention is hidden.
@@ -1842,16 +1867,18 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.shows("id:bucket-attention")).toBe(false);
   expect(app.texts()).toContain("Discovered 1 verified · 0 not installed · 0 need attention");
 
-  // Structured Schema Shot: codex only, no secondary badge inside a specific Profile tab.
+  // Structured Schema Shot: codex and omp, no secondary badge inside a specific Profile tab.
   await app.press("id:profile-filter-structured_shot");
   await app.waitUntil(
-    () => app.shows("id:runtime-codex") && !app.shows("id:runtime-omp"),
+    () => app.shows("id:runtime-codex") && app.shows("id:runtime-omp"),
     { timeout: 5_000 },
   );
   expect(app.shows("id:profile-group-structured_shot")).toBe(true);
   expect(app.shows("id:profile-group-agentic")).toBe(false);
   expect(app.count("id:runtime-codex")).toBe(1);
+  expect(app.count("id:runtime-omp")).toBe(1);
   expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.shows("id:runtime-opencode")).toBe(false);
 
   // Agentic: omp + codex + opencode, not-installed stays collapsed, attention stays conditional.
@@ -1863,6 +1890,7 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.shows("id:runtime-codex")).toBe(true);
   expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(false);
   expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
   expect(app.texts()).toContain("Discovered 3 verified · 3 not installed · 3 need attention");
   await app.press("id:bucket-notInstalled-toggle");
@@ -1878,6 +1906,7 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.count("id:runtime-omp")).toBe(1);
   expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(true);
   expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
   expect(app.shows("id:profile-group-structured_shot")).toBe(false);
   expect(app.shows("id:bucket-attention")).toBe(true);
 });
@@ -1924,7 +1953,7 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 St
   await app.waitFor("id:cap-reason-zeroToolSeal");
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
-  expect(app.shows("id:inspector-profile-badge-structured_shot")).toBe(false);
+  expect(app.shows("id:inspector-profile-badge-structured_shot")).toBe(true);
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Ready to chat · 3 of 3 capabilities",
   );
@@ -1947,6 +1976,19 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 St
   for (const key of ["cancel", "permissionPolicy", "outputSchema", "deadline"]) {
     expect(app.shows(`id:capability-row-${key}`)).toBe(false);
   }
+
+  await app.press("id:profile-filter-structured_shot");
+  await app.waitFor("id:cap-reason-outputSchema");
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 3 of 3 capabilities",
+  );
+  expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
+    "binding: structured_shot · profile: structured_shot · driver: omp_structured_shot",
+  );
+  for (const key of ["streaming", "cancel", "outputSchema"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  expect(app.shows("id:cap-reason-deadline")).toBe(false);
 });
 
 test("runtimeProfileGroups derives primary groups and strict filters from supportedProfiles", () => {
@@ -1969,7 +2011,11 @@ test("runtimeProfileGroups derives primary groups and strict filters from suppor
   };
   expect(PROFILE_ORDER).toEqual(["agentic", "structured_shot", "pure_reasoning"]);
   expect(primaryProfile([])).toBe("agentic");
-  expect(entryProfiles(discovery, "oh-my-pi")).toEqual(["agentic", "pure_reasoning"]);
+  expect(entryProfiles(discovery, "oh-my-pi")).toEqual([
+    "agentic",
+    "pure_reasoning",
+    "structured_shot",
+  ]);
   const entries = (filter: "all" | "agentic" | "structured_shot" | "pure_reasoning") =>
     runtimeProfileGroups(discovery, filter).map((group) => ({
       profile: group.profile,
@@ -1982,7 +2028,7 @@ test("runtimeProfileGroups derives primary groups and strict filters from suppor
     { profile: "agentic", entries: ["codex", "omp", "fixture-scripted"] },
   ]);
   expect(entries("structured_shot")).toEqual([
-    { profile: "structured_shot", entries: ["codex", "fixture-scripted"] },
+    { profile: "structured_shot", entries: ["codex", "omp", "fixture-scripted"] },
   ]);
   expect(entries("pure_reasoning")).toEqual([
     { profile: "pure_reasoning", entries: ["omp", "fixture-scripted"] },
@@ -3715,6 +3761,9 @@ test("catalogAvailable false skips listModels spawn and allowAll follows Console
   expect(bindingForProfile(adaptation, "pure_reasoning")?.driver).toBe("omp_rpc");
   expect(bindingForProfile(adaptation, "agentic")?.driver).toBe("acp");
   expect(resolveInspectorProfile("structured_shot", ["agentic", "pure_reasoning"], adaptation)).toBe(
+    "structured_shot",
+  );
+  expect(resolveInspectorProfile("structured_shot", ["agentic", "pure_reasoning"], null)).toBe(
     "agentic",
   );
   store.dispose();
@@ -3847,6 +3896,15 @@ test("en and zh-CN locale key paths match for structured-shot copy", async () =>
   const zhKeys = localeKeyPaths(await (await fetch(zhLocaleUrl)).text());
   expect(enKeys).toEqual(zhKeys);
   expect(enKeys).toContain("profile.structured_shot");
+  for (const key of [
+    "capabilities.streaming.on",
+    "capabilities.streaming.off",
+    "capabilities.outputSchema.on",
+    "capabilities.outputSchema.off",
+  ]) {
+    expect(enKeys).toContain(key);
+    expect(zhKeys).toContain(key);
+  }
   for (const removed of [
     "profile.one_shot",
     "inspector.tasks.deadline",
