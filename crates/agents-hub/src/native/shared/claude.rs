@@ -243,6 +243,7 @@ async fn spawn_connected(
     verified: &VerifiedRuntime,
     cwd: &Path,
     resume: Option<&str>,
+    model: Option<&str>,
     mcp_config_path: Option<String>,
     mcp_config_guard: Option<McpConfigGuard>,
 ) -> Result<Connected, Refused> {
@@ -251,6 +252,10 @@ async fn spawn_connected(
         .working_directory(cwd);
     let builder = match resume {
         Some(token) => builder.resume(Some(token)),
+        None => builder,
+    };
+    let builder = match model {
+        Some(model_id) => builder.model(model_id),
         None => builder,
     };
     let builder = match mcp_config_path {
@@ -319,6 +324,10 @@ impl Driver for ClaudeDriver {
         vec![SessionProfile::Agentic]
     }
 
+    fn supports_model_selection(&self) -> bool {
+        true
+    }
+
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
@@ -341,7 +350,7 @@ impl Driver for ClaudeDriver {
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
         let mut connected =
-            spawn_connected(&verified, &std::env::temp_dir(), None, None, None).await?;
+            spawn_connected(&verified, &std::env::temp_dir(), None, None, None, None).await?;
         let evidence = tokio::time::timeout(
             Duration::from_secs(2),
             probe_protocol_evidence(&mut connected.client),
@@ -395,6 +404,20 @@ impl Driver for ClaudeDriver {
         if !cwd.is_dir() {
             return Err(Refusal::InvalidInput.into());
         }
+        let model = match options.model.as_ref() {
+            Some(selection) => {
+                let model_id = selection.model_id.trim();
+                if model_id.is_empty() {
+                    return Err(Refused {
+                        code: Refusal::InvalidInput,
+                        message: "claude model_id must be nonempty".to_owned(),
+                        source: None,
+                    });
+                }
+                Some(model_id)
+            }
+            None => None,
+        };
         let mcp_config_path = mcp_config_guard
             .as_ref()
             .map(|guard| guard.cli_path.clone());
@@ -402,6 +425,7 @@ impl Driver for ClaudeDriver {
             &verified,
             &cwd,
             options.resume.as_deref(),
+            model,
             mcp_config_path,
             mcp_config_guard,
         )
@@ -883,13 +907,19 @@ mod tests {
         let guard = write_private_mcp_config(r#"{"mcpServers":{}}"#).expect("private config");
         let config_dir = guard.dir.clone();
         let config_path = guard.cli_path.clone();
-        let error =
-            match spawn_connected(&verified, root.path(), None, Some(config_path), Some(guard))
-                .await
-            {
-                Ok(_) => panic!("missing executable must fail spawn"),
-                Err(error) => error,
-            };
+        let error = match spawn_connected(
+            &verified,
+            root.path(),
+            None,
+            None,
+            Some(config_path),
+            Some(guard),
+        )
+        .await
+        {
+            Ok(_) => panic!("missing executable must fail spawn"),
+            Err(error) => error,
+        };
         assert_eq!(error.code, Refusal::SpawnFailed);
         assert!(
             !config_dir.exists(),
@@ -958,5 +988,28 @@ mod tests {
             .await
             .expect_err("claude-codes has no catalog call");
         assert_eq!(error.code, Refusal::Unsupported);
+    }
+
+    #[test]
+    fn supports_model_selection_and_wires_cli_model_flag() {
+        assert!(ClaudeDriver.supports_model_selection());
+        let command = ClaudeCliBuilder::new()
+            .command("/bin/echo")
+            .model("claude-sonnet-4-20250514")
+            .build_command()
+            .expect("build command with model");
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let idx = args
+            .iter()
+            .position(|arg| arg == "--model")
+            .expect("--model flag present");
+        assert_eq!(
+            args.get(idx + 1).map(String::as_str),
+            Some("claude-sonnet-4-20250514")
+        );
     }
 }
