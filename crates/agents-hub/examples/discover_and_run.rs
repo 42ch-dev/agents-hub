@@ -5,8 +5,9 @@
 //!
 //! The example never sends a prompt or touches credentials: it discovers
 //! installed harnesses, prints the first verified runtime's declared
-//! capabilities, probes it, opens an agentic session and closes it with a
-//! reclaim proof.
+//! capabilities and profile-scoped support metadata, probes it, opens a
+//! session for its preferred supported profile and closes it with a reclaim
+//! proof.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -75,13 +76,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
 
-    let profile = SessionProfile::Agentic;
-    let capabilities = hub.capabilities_for(handle, profile)?;
     let profiles = hub.supported_profiles(handle)?;
+    let preferred = [
+        SessionProfile::Agentic,
+        SessionProfile::StructuredShot,
+        SessionProfile::PureReasoning,
+    ];
+    let Some(profile) = preferred
+        .into_iter()
+        .find(|candidate| profiles.contains(candidate))
+    else {
+        println!("{name}: no supported execution profile (profiles={profiles:?})");
+        return Ok(());
+    };
+    let capabilities = hub.capabilities_for(handle, profile)?;
     let pure_reasoning = hub.pure_reasoning_support_for(handle, profile)?;
+    let structured_shot = hub.structured_shot_support_for(handle, profile)?;
     println!(
-        "{name}: capabilities streaming={} cancel={} permission_policy={} \
-         mcp_injection={} resume={}",
+        "{name}: selected profile {profile:?}; capabilities streaming={} cancel={} \
+         permission_policy={} mcp_injection={} resume={}",
         capabilities.streaming,
         capabilities.cancel,
         capabilities.permission_policy,
@@ -89,16 +102,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         capabilities.resume
     );
     println!(
-        "{name}: profiles {:?} pure_reasoning zero_tool_seal={} destination_attestation={}",
-        profiles,
+        "{name}: profiles {profiles:?} pure_reasoning zero_tool_seal={} destination_attestation={} \
+         structured_shot output_schema={}",
         pure_reasoning.zero_tool_seal.as_str(),
-        pure_reasoning.destination_attestation.as_str()
+        pure_reasoning.destination_attestation.as_str(),
+        structured_shot.output_schema.as_str()
     );
 
     match hub.probe_for(handle, profile).await {
         Ok(probe) => println!(
-            "{name}: probe ok (driver={:?}, handshake={:?})",
-            probe.driver, probe.handshake
+            "{name}: probe ok (profile={:?}, driver={:?}, handshake={:?})",
+            probe.profile, probe.driver, probe.handshake
         ),
         Err(error) => println!(
             "{name}: probe refused ({}: {})",
@@ -107,7 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
     }
 
-    let options = SessionOptions::new(cwd);
+    let options = SessionOptions::new(cwd).with_profile(profile);
     match hub.open_session(handle, options).await {
         Ok(session) => match session.close().await {
             Ok(proof) => println!("{name}: session closed, reclaim class {:?}", proof.class()),

@@ -17,9 +17,11 @@ permission policy only as the static `permissionMode` field (`"denyAll"` or
 `"allowAll"`, absent means `"denyAll"`). On an `agentic` session, `AllowAll` requires
 the driver to declare `permission_policy: true` (`acp` and `codex`); requesting it on
 any other driver returns `UNSUPPORTED` before a session process is spawned.
-`permissionMode` and `model` are agentic-only overrides; on non-agentic profiles
-(`pure_reasoning`, `structured_shot`) an omitted or explicit `denyAll` is accepted, while
-`allowAll` and `model` are rejected with `INVALID_INPUT`.
+`permissionMode` is an agentic-only override; on non-agentic profiles
+(`pure_reasoning`, `structured_shot`) an omitted or explicit `denyAll` is accepted,
+while `allowAll` is rejected with `INVALID_INPUT`. `model` is admitted on both
+`agentic` and `structured_shot` sessions (rejected with `INVALID_INPUT` on
+`pure_reasoning`, and on fixture `latency` sessions in NSHM).
 
 Driver-specific behavior:
 
@@ -62,9 +64,9 @@ override it with their honest profile set:
 
 | Profile | Built-in drivers | Purpose |
 |---|---|---|
-| `agentic` | `acp`, `claude`, `codex`, `dsh`, `pi-rpc` | Resident multi-turn agent session with optional permission mode, timeout and model override (model requires `codex`). |
+| `agentic` | `acp`, `claude`, `codex`, `dsh`, `pi-rpc` | Resident multi-turn agent session with optional permission mode, timeout and model override (model requires a driver declaring `supports_model_selection`). |
 | `pure_reasoning` | `omp-rpc` only | Sealed zero-tool, zero-context reasoning turn bound to caller consent. |
-| `structured_shot` | `codex`, `omp-structured-shot` | Stateless structured-execution task with an output schema and optional per-turn deadline. |
+| `structured_shot` | `codex`, `omp-structured-shot` | Stateless structured-execution task with an output schema, optional model override and optional per-turn deadline. |
 
 `omp-rpc` declares `supported_profiles() == [pure_reasoning]`, so `agentic` is refused
 for it without any `DriverId` special case. `PureReasoningSupport` reports
@@ -72,8 +74,10 @@ for it without any `DriverId` special case. `PureReasoningSupport` reports
 `protocol_unsupported` for every other built-in driver; only `omp-rpc` includes
 `pure_reasoning`. `StructuredShotSupport` reports `output_schema` as `supported` for
 `codex` and `omp-structured-shot`; `claude` reports `not_implemented`, and the other
-built-in drivers report `protocol_unsupported`. `model_selection` is supported only by
-`codex`. `AgentsHub::capabilities_for`, `capability_support_for`,
+built-in drivers report `protocol_unsupported`. `model_selection` is supported by
+`codex`, `omp-structured-shot`, `dsh`, and `claude` (`acp`, `omp-rpc`, and `pi-rpc`
+report `false` for `0.1.0`; ACP `configOptions` selection for `opencode` and `kimi`
+is future work). `AgentsHub::capabilities_for`, `capability_support_for`,
 `pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for` and the host-level
 `supported_profiles` expose the same synchronous metadata (or profile-routed probe)
 with the same refusals as the binding and driver lookup.
@@ -111,11 +115,14 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
 - `cwd` is canonicalized; a missing or non-directory path returns `INVALID_INPUT`.
 - `timeout` / `timeoutMs` must be non-zero and at most `3_600_000` milliseconds
   (one hour). A turn that exceeds its bound refuses `TIMEOUT` after cancel/reclaim.
-- `permission_mode` and `model` are agentic-only overrides: on `pure_reasoning` and
-  `structured_shot`, an omitted or explicit `denyAll` is accepted, while `allowAll` or any
-  `model` returns `INVALID_INPUT`.
-- `model` (`{ provider?, modelId }`) requires a driver with `supports_model_selection`
-  (`codex` only); otherwise `UNSUPPORTED`.
+- `permission_mode` is an agentic-only override: on `pure_reasoning` and
+  `structured_shot`, an omitted or explicit `denyAll` is accepted, while `allowAll`
+  returns `INVALID_INPUT`.
+- `model` (`{ provider?, modelId }`) is admitted on both `agentic` and
+  `structured_shot` sessions; `pure_reasoning` (and fixture `latency` in NSHM)
+  rejects `model` with `INVALID_INPUT`. It requires a driver with
+  `supports_model_selection` (`codex`, `omp-structured-shot`, `dsh`, `claude`);
+  otherwise `UNSUPPORTED`.
 - `structured_shot` turns carry an `outputSchema` and an optional deadline (the Native
   Shell boundary accepts `deadlineMs` in `1..=3_600_000`). A missing task deadline uses
   the session timeout when present; with neither bound, the turn runs without a
@@ -151,27 +158,46 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
   opaque `RuntimeView { handle, entry }` values. Declarations reject fields such as
   `command`, `shell`, `path`, `exec`, `spawn`, `environ`, `credential` and `pid`;
   runtime tokens are shape-checked 32-hex handles minted by the kernel registry.
-- **Credential zero-touch:** child processes receive only the shared non-secret
-  environment allowlist declared by `ENV_ALLOWLIST` in
-  `crates/agents-hub/src/supervise/env.rs` (authoritative): `PATH`, `TMPDIR`, `TMP`,
-  `LANG`, `LC_ALL`, `LC_CTYPE`, `HOME`, `USER`, `SHELL`, `TERM`,
+- **Credential zero-touch and provider-scoped forwarding:** child processes receive
+  only the shared non-secret environment allowlist declared by `ENV_ALLOWLIST` in
+  `crates/agents-hub/src/supervise/env.rs` (authoritative, 32 entries): `PATH`,
+  `TMPDIR`, `TMP`, `LANG`, `LC_ALL`, `LC_CTYPE`, `HOME`, `USER`, `SHELL`, `TERM`,
   `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
   `XDG_RUNTIME_DIR`, `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY`, `https_proxy`,
   `ALL_PROXY`, `all_proxy`, `NO_PROXY`, `no_proxy`, `SSL_CERT_FILE`,
-  `SSL_CERT_DIR`, `OMP_AGENT_DIR`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `DSH_HOME`
-  and `PI_CODING_AGENT_DIR`. Non-UTF-8 proxy values and values containing `@`,
-  whitespace or control characters are omitted. Custom ACP `env_keys` are limited
-  to explicitly approved non-secret extension names; base names plus `FIXTURE_`,
-  `LD_` and `DYLD_` namespaces are reserved. `agents-hub` does not copy credential
-  files; harnesses own their credentials (Codex credential refresh requests are
-  refused as owned by the harness).
+  `SSL_CERT_DIR`, `OMP_AGENT_DIR`, `OMP_PROFILE`, `CODEX_HOME`,
+  `CLAUDE_CONFIG_DIR`, `DSH_HOME`, `PI_CODING_AGENT_DIR`, and `PI_CONFIG_DIR`.
+  Non-UTF-8 proxy values and values containing `@`, whitespace or control characters
+  are omitted. Separately from `ENV_ALLOWLIST`, `provider_api_key_env_name` and
+  `append_provider_api_key_env` map a validated ASCII `[a-zA-Z0-9_-]+` provider slug
+  to its single matching `<PROVIDER>_API_KEY` (`deepseek-official` maps to
+  `DEEPSEEK_API_KEY`; `minimax-code-cn` falls back to `MINIMAX_API_KEY` only when
+  `MINIMAX_CODE_CN_API_KEY` is unset or empty and not already present). That single
+  key is forwarded only to real host-authenticated child processes in `dsh`
+  (`ModelConfig::Official`), `omp-rpc` host-auth, and `omp-structured-shot` when
+  the provider is known — never in loopback mode, never in isolated tests, and
+  never exposed in NSHM views, logs, argv, or refusals. Custom ACP `env_keys` are
+  limited to explicitly approved non-secret extension names; base names plus
+  `FIXTURE_`, `LD_` and `DYLD_` namespaces are reserved. `agents-hub` does not copy
+  credential files; harnesses own their credentials (Codex credential refresh
+  requests are refused as owned by the harness).
+- **omp host-auth vs loopback coexistence (`omp-rpc`):** `omp-rpc` preserves the
+  8-step prelude seal in both modes. In host-auth mode it uses real host model
+  metadata and forwards only the single matching provider API key when known;
+  synthetic `models.yml` generation is restricted to loopback and isolated test
+  paths. `get_available_models` uses the catalog timeout and bounded drained stderr.
 - **omp StructuredShot isolation:** the `omp` `headless` binding launches one fresh
-  process per turn with a private `0700` guard directory, a `0600` schema file and an
-  isolated `0700` `HOME`. On top of the shared allowlist, host `HOME`, all five XDG
-  entries and `OMP_AGENT_DIR` are removed, and `PI_CODING_AGENT_DIR` is not forwarded;
-  the child instead receives the private `HOME`. The prompt goes only to stdin, and
-  only the final valid `yield` payload becomes a frame. Live authenticated yield and
-  auth-environment behavior remain unverified.
+  process per turn with a private `0700` guard directory, a `0600` schema file, an
+  isolated `0700` `HOME`, a no-fallback overlay, optional `--model` selection,
+  multi-`agent_end` retry recovery, and `result.details` envelope unwrapping. On top
+  of the shared allowlist, host `HOME`, all five XDG entries and `OMP_AGENT_DIR` are
+  removed, and `PI_CODING_AGENT_DIR` is not forwarded; the child instead receives
+  the private `HOME`. Only real host-authenticated runs with a known provider
+  receive the single matching `<PROVIDER>_API_KEY` (never isolated tests). The
+  prompt goes only to stdin, only the final valid `yield` payload becomes a frame,
+  and stderr is sanitized. Real-machine live verification of authenticated yield,
+  model selection, and auth-environment behavior is pending and will be recorded at
+  release verification.
 - **Process supervision and reclaim:** driver child processes run in supervised process
   groups. `cancel` is cooperative; session close runs a bounded termination ladder
   (including escalation to `SIGKILL` when needed) and returns a `ReclaimProof` /
