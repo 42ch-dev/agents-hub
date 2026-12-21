@@ -185,9 +185,16 @@ Call shapes:
   `omp-rpc`, and `[structured_shot]` for `omp-structured-shot`. `omp-rpc` reports
   both PureReasoning levels `"supported"`; `codex` and `omp-structured-shot` report
   StructuredShot `outputSchema` `"supported"`. The `omp` StructuredShot binding uses
-  `Transport::Headless`; real-machine live verification of authenticated yield,
-  model selection, and provider-scoped auth-environment behavior is pending and
-  will be recorded at release verification.
+  `Transport::Headless`. Real-machine live verification passed for `omp`
+  (`list_models`, host-auth `pure_reasoning`, bare unwrapped `structured_shot`,
+  and `agentic` ACP within the `30s` session budget) and `dsh` (`agentic`
+  `Official` via `--dump-config`), with clean `ReclaimProof`s. `codex`
+  `list_models` passed (turns stalled past `60s` on this host after
+  `thread/start` and `turn/start` succeeded); `opencode` `list_models` passed
+  (`opencode acp` requires provider auth env vars not forwarded by `AcpDriver`
+  for `0.1.0`); `kimi` `list_models` passed (upstream `kimi 2.7.2` ACP returned
+  `end_turn` with zero message chunks); `claude` and `pi` are absent on this host
+  (fixture-verified only).
 - `hub.probeFor(runtime, profile)` runs a handshake for that profile without a
   model prompt and may reject with a structured refusal. Its `ProbeView` returns
   `runtime`, `driver`, `profile`, `negotiated`, `support` after probe narrowing,
