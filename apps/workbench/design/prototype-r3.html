@@ -217,6 +217,7 @@ const large = {customizable:true,source:'fixture',readonlyReason:null,providers:
   provider('together',['Qwen3-235B-A22B'],56),provider('local',['qwen3:8b','gemma3:4b'],32)
 ]};
 const loopback = {customizable:true,source:'fixture',readonlyReason:null,providers:[{id:'loopback',models:[{modelId:'synthetic-model',api:'openai-completions',baseUrl:'http://127.0.0.1:43117/v1'}]}]};
+// Simplified single-driver omp fixture; live omp also exposes agentic and the omp_structured_shot binding.
 const localHost = host('omp','omp-rpc',['pure_reasoning','structured_shot'],large,{...unconfirmed,streaming:supported},'ready','none',sealed);
 const hosts = [
   host('codex','codex',['agentic','structured_shot'],readOnly),
