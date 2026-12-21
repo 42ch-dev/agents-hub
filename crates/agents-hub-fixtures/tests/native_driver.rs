@@ -1294,8 +1294,8 @@ async fn cancel_settles_interrupted_turn() {
 #[tokio::test]
 async fn silent_peer_cancel_returns_timeout() {
     let _lock = lock_env();
-    let fixture = Fixture::new("silent-interrupt");
-    let _env = FixtureEnv::set(&fixture, "silent-interrupt");
+    let fixture = Fixture::new("hang-ignore-cancel");
+    let _env = FixtureEnv::set(&fixture, "hang-ignore-cancel");
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let session = Arc::new(fixture.open(&registry, &runtime, None).await);
