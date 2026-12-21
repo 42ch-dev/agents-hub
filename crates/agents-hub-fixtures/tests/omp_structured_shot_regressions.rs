@@ -22,7 +22,6 @@ printf spawned > spawned
 exit 0
 "#;
 const ENV_SCRIPT: &str = r#"#!/bin/sh
-[ -d "$HOME" ] || exit 91
 case " $* " in
     *" --version "*) env > "$0.probe-env"; exit 0 ;;
 esac
@@ -32,7 +31,7 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
 "#;
 const ENV_CHILD_TEST: &str = "probe_and_turn_environment_child";
 const HOST_HOME: &str = "/host/home-canary";
-const REMOVED_ENV_KEYS: &[&str] = &[
+const PRESERVED_ENV_KEYS: &[&str] = &[
     "XDG_CONFIG_HOME",
     "XDG_CACHE_HOME",
     "XDG_DATA_HOME",
@@ -40,7 +39,10 @@ const REMOVED_ENV_KEYS: &[&str] = &[
     "XDG_RUNTIME_DIR",
     "OMP_AGENT_DIR",
     "PI_CODING_AGENT_DIR",
+    "OMP_PROFILE",
+    "PI_CONFIG_DIR",
 ];
+const STRIPPED_ENV_KEYS: &[&str] = &["OPENAI_API_KEY", "UNRELATED_TOKEN", "GITHUB_PAT"];
 
 struct Fixture {
     _root: TempDir,
@@ -131,23 +133,30 @@ fn read_env(path: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn assert_isolated_environment(path: &Path) {
+fn assert_host_auth_environment(path: &Path) {
     let env = read_env(path);
-    for key in REMOVED_ENV_KEYS {
-        assert!(
-            !env.contains_key(*key),
-            "isolated child inherited {key}: {env:?}"
+    for key in PRESERVED_ENV_KEYS {
+        let expected = format!("/host/{key}-canary");
+        assert_eq!(
+            env.get(*key).map(String::as_str),
+            Some(expected.as_str()),
+            "host-auth child dropped {key}: {env:?}"
         );
     }
-    let home = env.get("HOME").expect("isolated child HOME");
-    assert_ne!(home, HOST_HOME, "isolated child inherited host HOME");
-    assert!(
-        Path::new(home).is_absolute(),
-        "private HOME is not absolute"
+    for key in STRIPPED_ENV_KEYS {
+        assert!(
+            !env.contains_key(*key),
+            "host-auth child inherited unrelated secret {key}: {env:?}"
+        );
+    }
+    assert_eq!(
+        env.get("HOME").map(String::as_str),
+        Some(HOST_HOME),
+        "host-auth child must preserve ambient HOME"
     );
 }
 
-async fn assert_environment_isolated() {
+async fn assert_environment_preserved_without_unrelated_secrets() {
     let fixture = Fixture::new(ENV_SCRIPT);
     let driver = OmpStructuredShotDriver::new();
     driver
@@ -157,33 +166,36 @@ async fn assert_environment_isolated() {
             SessionProfile::StructuredShot,
         )
         .await
-        .expect("probe isolated environment");
-    assert_isolated_environment(&sidecar(&fixture.executable, ".probe-env"));
+        .expect("probe host-auth environment");
+    assert_host_auth_environment(&sidecar(&fixture.executable, ".probe-env"));
 
     let session = fixture.open().await;
     let recorder = Recorder::default();
     let outcome = session
         .turn(request(None), &recorder)
         .await
-        .expect("isolated turn");
+        .expect("host-auth turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_isolated_environment(&sidecar(&fixture.executable, ".turn-env"));
-    session.close().await.expect("close isolated session");
+    assert_host_auth_environment(&sidecar(&fixture.executable, ".turn-env"));
+    session.close().await.expect("close host-auth session");
 }
 
 #[test]
-fn probe_and_turn_remove_host_environment_state() {
+fn probe_and_turn_preserve_host_auth_env_and_strip_unrelated_secrets() {
     let mut command = Command::new(std::env::current_exe().expect("current test executable"));
     command
         .args(["--exact", ENV_CHILD_TEST, "--nocapture"])
         .env("OMP_STRUCTURED_SHOT_ENV_CHILD", "1")
         .env("HOME", HOST_HOME);
-    for key in REMOVED_ENV_KEYS {
+    for key in PRESERVED_ENV_KEYS {
         command.env(key, format!("/host/{key}-canary"));
+    }
+    for key in STRIPPED_ENV_KEYS {
+        command.env(key, format!("secret-{key}-canary"));
     }
     let output = command
         .output()
-        .expect("run isolated environment child test");
+        .expect("run host-auth environment child test");
     assert!(
         output.status.success(),
         "environment child failed\nstdout:\n{}\nstderr:\n{}",
@@ -201,7 +213,7 @@ fn probe_and_turn_environment_child() {
         .enable_all()
         .build()
         .expect("environment child runtime")
-        .block_on(assert_environment_isolated());
+        .block_on(assert_environment_preserved_without_unrelated_secrets());
 }
 
 #[tokio::test]
