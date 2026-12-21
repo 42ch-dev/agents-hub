@@ -10,7 +10,7 @@ use std::sync::Arc;
 use agents_hub::discovery::Discovered;
 use agents_hub::manifest::Entry;
 use agents_hub::{
-    Driver, ProfileBinding, Refusal, Refused, SessionProfile, VerifiedRuntime,
+    Driver, ProfileBinding, Refusal, Refused, SessionProfile, Transport, VerifiedRuntime,
 };
 use agents_hub_nshm::{
     AcpAgentSpecView, AdaptationView, AgentsHub, ContractView, DiscoveryView, FrameView,
@@ -122,10 +122,10 @@ fn build_nshm_hub(
     } else {
         missing_latency = Some(latency_entry);
     }
-    let hub = AgentsHub::with_extra_runtimes(drivers, cwd, runtimes);
-    if let (Some(base_url), Some(model_id)) = (
+    if let (Some(base_url), Some(model_id), Some(program)) = (
         std::env::var_os("AGENTS_HUB_LOOPBACK_BASE_URL"),
         std::env::var_os("AGENTS_HUB_LOOPBACK_MODEL"),
+        std::env::var_os("AGENTS_HUB_LOOPBACK_PROGRAM"),
     ) {
         let driver = OmpRpcLoopbackDriver::new(OmpRpcLoopbackConfig {
             provider: "loopback".to_owned(),
@@ -134,8 +134,31 @@ fn build_nshm_hub(
             base_url: base_url.to_string_lossy().into_owned(),
         })
         .map_err(refusal_to_js_error)?;
-        hub.register_driver_override(Arc::new(driver));
+        let entry = Entry {
+            id: "omp-loopback".to_owned(),
+            display_name: None,
+            command: None,
+            aliases: Vec::new(),
+            bindings: vec![ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![SessionProfile::PureReasoning],
+                transport: Transport::Rpc {
+                    protocol: omp_rpc::LOOPBACK_PROTOCOL.to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            catalog: None,
+            probe: None,
+        };
+        let runtime = verify_entry(&entry, Path::new(&program)).map_err(refusal_to_js_error)?;
+        drivers.push(Arc::new(driver));
+        runtimes.push(agents_hub_nshm::ExtraRuntime {
+            entry,
+            runtime,
+            catalog_source: None,
+        });
     }
+    let hub = AgentsHub::with_extra_runtimes(drivers, cwd, runtimes);
     Ok(DevHub {
         hub,
         missing_latency,

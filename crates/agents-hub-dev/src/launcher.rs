@@ -48,6 +48,14 @@ pub(crate) fn wrapper_registry(
             transport: binding.transport.clone(),
         })
         .collect();
+    wrapper_registry_with_bindings(original, program, bindings)
+}
+
+pub(crate) fn wrapper_registry_with_bindings(
+    original: &VerifiedRuntime,
+    program: &Path,
+    bindings: Vec<ProfileBinding>,
+) -> Result<(RuntimeRegistry, RuntimeHandle), Refused> {
     let catalog = original.catalog.as_ref().map(|catalog| CatalogBinding {
         binding: catalog.binding.clone(),
         source: catalog.source,

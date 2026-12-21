@@ -16,22 +16,25 @@ type DiscoverySnapshot = {
 };
 
 function ompRuntimeOrExplicitSkip(discovery: DiscoverySnapshot, label: string) {
-  const runtime = discovery.runtimes.find((candidate) => candidate.entry === "omp");
+  const entry = process.env.AGENTS_HUB_LOOPBACK_BASE_URL && process.env.AGENTS_HUB_LOOPBACK_MODEL
+    ? "omp-loopback"
+    : "omp";
+  const runtime = discovery.runtimes.find((candidate) => candidate.entry === entry);
   if (runtime) return runtime;
   const failureClasses = [
-    discovery.probeFailed.includes("omp") ? "PROBE_FAILED" : null,
-    discovery.untrusted.includes("omp") ? "UNTRUSTED_FILE" : null,
+    discovery.probeFailed.includes(entry) ? "PROBE_FAILED" : null,
+    discovery.untrusted.includes(entry) ? "UNTRUSTED_FILE" : null,
   ].filter((value): value is string => value !== null);
   if (failureClasses.length > 0) {
     const classification = failureClasses.join("+");
     console.log(`${label} DISCOVERY_FAILED classification=${classification}`);
-    throw new Error(`${label} discovery failed for omp: ${classification}`);
+    throw new Error(`${label} discovery failed for ${entry}: ${classification}`);
   }
-  if (discovery.notInstalled.includes("omp")) {
+  if (discovery.notInstalled.includes(entry)) {
     return null;
   }
   console.log(`${label} DISCOVERY_FAILED classification=ABSENT_FROM_ALL_LISTS`);
-  throw new Error(`${label} omp is absent from every discovery list; expected explicit NOT_INSTALLED`);
+  throw new Error(`${label} ${entry} is absent from every discovery list; expected explicit NOT_INSTALLED`);
 }
 
 async function discovered() {

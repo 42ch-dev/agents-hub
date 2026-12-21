@@ -1042,6 +1042,10 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
             "AGENTS_HUB_LOOPBACK_MODEL",
             OsString::from("loopback-model"),
         ),
+        (
+            "AGENTS_HUB_LOOPBACK_PROGRAM",
+            installed_wrapper.clone().into_os_string(),
+        ),
         ("CARGO_NET_OFFLINE", OsString::from("true")),
     ];
     for (key, subdir) in [
@@ -1071,6 +1075,7 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         "PATH",
         "AGENTS_HUB_LOOPBACK_BASE_URL",
         "AGENTS_HUB_LOOPBACK_MODEL",
+        "AGENTS_HUB_LOOPBACK_PROGRAM",
         "CARGO_NET_OFFLINE",
         "CARGO_HOME",
         "RUSTUP_HOME",

@@ -91,15 +91,6 @@ impl AgentsHub {
             .push((transport, driver));
     }
 
-    /// Prepends a driver, overriding earlier drivers with the same transport.
-    pub fn register_driver_override(&self, driver: Arc<dyn Driver>) {
-        let transport = driver.transport();
-        self.drivers
-            .lock()
-            .expect("driver registry poisoned")
-            .insert(0, (transport, driver));
-    }
-
     /// Returns the configured working directory for opened sessions.
     #[must_use]
     pub fn cwd(&self) -> &Path {

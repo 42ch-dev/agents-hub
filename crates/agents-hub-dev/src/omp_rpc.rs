@@ -4,12 +4,44 @@ use std::time::Duration;
 
 use agents_hub::{
     Capabilities, CapabilitySupportSet, CatalogSource, Destination, Driver, DriverId, ModelCatalog,
-    ProbeReport, PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, StructuredShotSupport, Transport, TurnRequest,
+    ProbeReport, ProfileBinding, PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionOptions, SessionProfile, StructuredShotSupport, Transport, TurnRequest,
+    VerifiedRuntime,
 };
 use async_trait::async_trait;
 
-use crate::launcher::{GuardedSession, refused, shell_quote, wrapper_registry, write_wrapper};
+use crate::launcher::{
+    GuardedSession, refused, shell_quote, wrapper_registry, wrapper_registry_with_bindings,
+    write_wrapper,
+};
+
+pub(crate) const LOOPBACK_PROTOCOL: &str = "omp-rpc-loopback";
+
+fn production_bindings(original: &VerifiedRuntime) -> Vec<ProfileBinding> {
+    original
+        .bindings
+        .iter()
+        .map(|binding| ProfileBinding {
+            id: binding.id.clone(),
+            profiles: binding.profiles.clone(),
+            transport: match &binding.transport {
+                Transport::Rpc { protocol, args } if protocol == LOOPBACK_PROTOCOL => {
+                    Transport::Rpc {
+                        protocol: "omp-rpc".to_owned(),
+                        args: args.clone(),
+                    }
+                }
+                other => other.clone(),
+            },
+        })
+        .collect()
+}
+
+fn production_registry(
+    original: &VerifiedRuntime,
+) -> Result<(RuntimeRegistry, RuntimeHandle), Refused> {
+    wrapper_registry_with_bindings(original, &original.canonical, production_bindings(original))
+}
 
 #[cfg(test)]
 mod tests {
@@ -406,7 +438,10 @@ impl Driver for OmpRpcLoopbackDriver {
     }
 
     fn transport(&self) -> Transport {
-        self.driver.transport()
+        Transport::Rpc {
+            protocol: LOOPBACK_PROTOCOL.to_owned(),
+            args: Vec::new(),
+        }
     }
 
     fn declared(&self) -> Capabilities {
@@ -439,7 +474,9 @@ impl Driver for OmpRpcLoopbackDriver {
         registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        self.driver.probe(runtime, registry, profile).await
+        let original = registry.resolve(runtime)?;
+        let (production, handle) = production_registry(&original)?;
+        self.driver.probe(&handle, &production, profile).await
     }
 
     async fn list_models(
@@ -447,7 +484,9 @@ impl Driver for OmpRpcLoopbackDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        self.driver.list_models(runtime, registry).await
+        let original = registry.resolve(runtime)?;
+        let (production, handle) = production_registry(&original)?;
+        self.driver.list_models(&handle, &production).await
     }
 
     async fn open(
@@ -462,7 +501,8 @@ impl Driver for OmpRpcLoopbackDriver {
         write_sidecar(&sidecar, &self.config.destination())?;
         let script = loopback_script(&original.canonical, &sidecar);
         let program = write_wrapper(dir.path(), &script)?;
-        let (wrapped, handle) = wrapper_registry(&original, &program)?;
+        let (wrapped, handle) =
+            wrapper_registry_with_bindings(&original, &program, production_bindings(&original))?;
         let inner = self.driver.open(&handle, &wrapped, options).await?;
         let sidecar_for_turn = sidecar.clone();
         Ok(Box::new(
