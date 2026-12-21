@@ -1514,7 +1514,7 @@ exec sleep 60
 
     async fn spawn_blocked_turn(
         timeout: Option<Duration>,
-    ) -> (Arc<BoundedSession>, TurnJoin, Arc<Recorder>, TempDir) {
+    ) -> (Arc<BoundedSession>, TurnJoin, Recorder, TempDir) {
         let root = tempfile::tempdir().expect("fixture root");
         write_executable(root.path(), NON_READING_SCRIPT);
         let barrier = Arc::new(SpawnBarrier::default());
@@ -1569,7 +1569,7 @@ exec sleep 60
     struct HungTurn {
         session: Arc<OmpStructuredShotSession>,
         turn: TurnJoin,
-        recorder: Arc<Recorder>,
+        recorder: Recorder,
         teardown: ProcessTeardown,
         pgid: u32,
         _root: TempDir,
