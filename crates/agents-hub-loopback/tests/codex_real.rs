@@ -15,8 +15,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use agents_hub_dev::supervise::{
-    AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
-    Supervisor, TreeExit,
+    AbortObservation, Cleanup, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
+    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -26,6 +26,9 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{Instant, timeout};
+
+mod support;
+use support::{spawn_isolated_merged, supervise_wait};
 
 const TURN_BUDGET: Duration = Duration::from_secs(30);
 const CHILD_MARKER: &str = "AGENTS_HUB_LOOPBACK_CODEX_CHILD";
@@ -160,21 +163,14 @@ impl PrivateHome {
         Some(path)
     }
 
-    fn command(&self) -> Result<Command, String> {
+    fn command_parts(&self) -> Result<(PathBuf, Vec<OsString>), String> {
         let wrapper = self.wrapper().ok_or("cannot create Codex wrapper")?;
-        let mut command = Command::new(wrapper);
-        command
-            .args(["app-server", "--listen", "stdio://"])
-            .current_dir(self.root.path())
-            .env_clear();
-        for (key, value) in &self.vars {
-            command.env(key, value);
-        }
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        Ok(command)
+        let args = vec![
+            OsString::from("app-server"),
+            OsString::from("--listen"),
+            OsString::from("stdio://"),
+        ];
+        Ok((wrapper, args))
     }
 
     async fn version_output(&self) -> String {
@@ -333,8 +329,7 @@ fn assert_child_environment() {
 }
 
 struct CodexProcess {
-    child: tokio::process::Child,
-    tree: Option<agents_hub_dev::supervise::TreeGuard>,
+    tree: Option<ProcessTree>,
     writer: tokio::process::ChildStdin,
     reader: BufReader<tokio::process::ChildStdout>,
     next_id: u64,
@@ -342,20 +337,24 @@ struct CodexProcess {
 
 impl CodexProcess {
     async fn start(home: &PrivateHome) -> Result<Self, String> {
-        let command = home.command()?;
+        let (program, args) = home.command_parts()?;
         let spawned = Supervisor::new()
-            .spawn_command(command)
+            .spawn_isolated(SpawnSpec {
+                program: &program,
+                args: &args,
+                cwd: home.root.path(),
+                env: &home.vars,
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
             .await
             .map_err(|error| format!("spawn: {:?}", error.code))?;
-        let (child, tree) = spawned.hand_over();
-        let mut child = child;
-        let writer = child.stdin.take().ok_or("missing Codex stdin")?;
-        let stdout = child.stdout.take().ok_or("missing Codex stdout")?;
+        let (tree, stdio) = spawned.into_parts();
         Ok(Self {
-            child,
             tree: Some(tree),
-            writer,
-            reader: BufReader::new(stdout),
+            writer: stdio.stdin,
+            reader: BufReader::new(stdio.stdout),
             next_id: 1,
         })
     }
@@ -434,19 +433,15 @@ impl CodexProcess {
     async fn finish(mut self, reason: ReclaimReason) -> ReclaimProof {
         let _ = self.writer.shutdown().await;
         drop(self.writer);
-        let proof = self
-            .tree
+        self.tree
             .take()
-            .expect("Codex tree guard")
+            .expect("Codex process tree")
             .reclaim(ReclaimRequest {
                 reason,
                 abort: AbortObservation::NotRequested,
                 budget: RECLAIM_BUDGET,
             })
-            .await;
-        let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
-        proof
+            .await
     }
 }
 
@@ -605,19 +600,20 @@ async fn run_codex_child() {
     );
 }
 
-fn sanitized_launcher(home: &PrivateHome, test_name: &str, marker_key: &str) -> Command {
+fn sanitized_launcher(
+    home: &PrivateHome,
+    test_name: &str,
+    marker_key: &str,
+) -> (PathBuf, Vec<OsString>, Vec<(String, OsString)>) {
     let program = std::env::current_exe().expect("test executable");
-    let mut command = Command::new(&program);
-    command.args(["--exact", test_name, "--nocapture"]);
-    command.env_clear();
-    for (key, value) in &home.vars {
-        command.env(key, value);
-    }
-    command.env(marker_key, "1");
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    command
+    let args = vec![
+        OsString::from("--exact"),
+        OsString::from(test_name),
+        OsString::from("--nocapture"),
+    ];
+    let mut env = home.vars.clone();
+    env.push((marker_key.to_owned(), OsString::from("1")));
+    (program, args, env)
 }
 
 async fn run_sanitized_child(test_name: &str, marker_key: &str) -> Option<(String, String)> {
@@ -633,12 +629,14 @@ async fn run_sanitized_child(test_name: &str, marker_key: &str) -> Option<(Strin
     };
     let launched_home =
         PrivateHome::new("codex-launcher", home.program.clone()).expect("launcher home");
-    let spawned = Supervisor::new()
-        .spawn_command(sanitized_launcher(&launched_home, test_name, marker_key))
+    let (program, args, env) = sanitized_launcher(&launched_home, test_name, marker_key);
+    let cwd = std::env::current_dir().expect("current directory");
+    let spawned = spawn_isolated_merged(&program, &args, &cwd, &env)
         .await
         .expect("spawn sanitized Codex child");
-    let (child, tree) = spawned.hand_over();
-    let (output, proof) = supervise_wait(child, tree, Duration::from_secs(120)).await;
+    let (tree, stdio) = spawned.into_parts();
+    let (output, proof) =
+        supervise_wait(tree, stdio, Duration::from_secs(120), RECLAIM_BUDGET).await;
     assert_clean(&proof);
     assert!(
         !output.timed_out,
@@ -651,11 +649,10 @@ async fn run_sanitized_child(test_name: &str, marker_key: &str) -> Option<(Strin
     );
     let status = output.status.expect("Codex child exit status");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         status.success(),
-        "sanitized Codex child failed: status={status:?} stderr={}",
-        stderr.chars().take(500).collect::<String>()
+        "sanitized Codex child failed: status={status:?} stdout={}",
+        stdout.chars().take(500).collect::<String>()
     );
     assert!(
         stdout.contains("test result: ok"),
@@ -826,91 +823,6 @@ async fn run_codex_resume_child() {
             "reclaim": "clean"
         })
     );
-}
-
-struct SupervisedOutput {
-    status: Option<std::process::ExitStatus>,
-    timed_out: bool,
-    wait_error: Option<String>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-async fn supervise_wait(
-    mut child: tokio::process::Child,
-    tree: agents_hub_dev::supervise::TreeGuard,
-    budget: Duration,
-) -> (SupervisedOutput, ReclaimProof) {
-    use tokio::io::{AsyncRead, AsyncReadExt};
-    async fn drain<R: AsyncRead + Unpin>(mut reader: Option<R>) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        let Some(reader) = reader.as_mut() else {
-            return bytes;
-        };
-        loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
-            }
-        }
-        bytes
-    }
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let mut stdout_task = tokio::spawn(drain(stdout_pipe));
-    let mut stderr_task = tokio::spawn(drain(stderr_pipe));
-    let wait_outcome = timeout(budget, child.wait()).await;
-    let timed_out = wait_outcome.is_err();
-    let (status, wait_error) = match wait_outcome {
-        Ok(Ok(status)) => (Some(status), None),
-        Ok(Err(error)) => (None, Some(error.to_string())),
-        Err(_) => (None, None),
-    };
-    let abnormal = timed_out || wait_error.is_some();
-    let proof = tree
-        .reclaim(ReclaimRequest {
-            reason: if abnormal {
-                ReclaimReason::Timeout
-            } else {
-                ReclaimReason::Shutdown
-            },
-            abort: if abnormal {
-                AbortObservation::Requested
-            } else {
-                AbortObservation::NotRequested
-            },
-            budget: RECLAIM_BUDGET,
-        })
-        .await;
-    if abnormal {
-        let _ = child.start_kill();
-        let _ = timeout(Duration::from_secs(5), child.wait()).await;
-    }
-    let stdout = match timeout(Duration::from_secs(5), &mut stdout_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stdout_task.abort();
-            Vec::new()
-        }
-    };
-    let stderr = match timeout(Duration::from_secs(5), &mut stderr_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stderr_task.abort();
-            Vec::new()
-        }
-    };
-    (
-        SupervisedOutput {
-            status,
-            timed_out,
-            wait_error,
-            stdout,
-            stderr,
-        },
-        proof,
-    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2008,7 +2008,7 @@ async fn run_cancel_phase(
             ));
         }
     };
-    let mut recorder = Tier2Recorder::default();
+    let recorder = Tier2Recorder::default();
     let turn_session = Arc::clone(&session);
     let mut turn_sink = recorder.clone();
     let mut turn_task = tokio::spawn(async move { turn_session.turn(request, &mut turn_sink).await });

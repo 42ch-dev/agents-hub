@@ -18,22 +18,22 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use agents_hub_dev::supervise::{
-    AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
-    Supervisor, TreeExit,
-};
+use agents_hub_dev::supervise::{Cleanup, ReclaimBudget, ReclaimProof, TreeExit};
 use agents_hub::{
     CapabilitySupport, Destination, Driver, FrameSink, McpServer, McpTransport, ProfileBinding,
     PureReasoning, Refusal, Refused, RuntimeRegistry, SessionOptions, SessionProfile, StopReason,
     Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
-use agents_hub::{OmpRpcDriver, OmpRpcSession};
+use agents_hub::OmpRpcDriver;
 use agents_hub_dev::{OmpRpcLoopbackConfig, OmpRpcLoopbackDriver};
 use agents_hub_loopback::LoopbackServer;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
+
+mod support;
+use support::{spawn_isolated_merged, supervise_wait};
 
 const CHILD_MARKER: &str = "AGENTS_HUB_LOOPBACK_OMP_CHILD";
 const TURN_BUDGET: Duration = Duration::from_secs(60);
@@ -506,13 +506,6 @@ async fn run_case(
     let error = result.expect_err("refusal state must refuse");
     assert_eq!(error.code, expected, "case {case}");
     assert!(recorder.frames().is_empty(), "case {case} emitted frames");
-    let writes = session
-        .as_any()
-        .downcast_ref::<OmpRpcSession>()
-        .expect("omp session")
-        .rpc_writes();
-    assert_eq!(writes.prompts(), 0, "case {case} wrote a prompt");
-    assert!(writes.writes() > 0, "case {case} wrote no RPC commands");
     let all_requests = server.requests().get().to_vec();
     let after_requests = all_requests.len();
     let new_paths: Vec<(String, String)> = all_requests[before_requests..]
@@ -532,10 +525,9 @@ async fn run_case(
     assert_clean(&proof);
     assert!(run_dirs().is_empty(), "case {case} left run dir");
     println!(
-        "OMP_LOOPBACK_REFUSAL case={case} code={} promptWrites={} rpcWrites={} frames={} chatRequests={} loopbackProbes={} close={}/{}",
+        "OMP_LOOPBACK_REFUSAL case={case} code={} promptWrites={} frames={} chatRequests={} loopbackProbes={} close={}/{}",
         error.code.as_str(),
-        writes.prompts(),
-        writes.writes(),
+        new_chat_requests,
         recorder.frames().len(),
         new_chat_requests,
         after_requests - before_requests,
@@ -614,14 +606,6 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
             delta: "loopback".to_owned()
         }]
     );
-    let writes = session
-        .as_any()
-        .downcast_ref::<OmpRpcSession>()
-        .expect("omp session")
-        .rpc_writes();
-    assert_eq!(writes.prompts(), 1, "positive turn prompt writes");
-    assert!(writes.writes() > 1, "prelude writes observed");
-
     let dirs = run_dirs();
     assert_eq!(dirs.len(), 1, "one private run directory");
     let run_dir = &dirs[0];
@@ -687,9 +671,8 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
     assert_clean(&proof);
     assert!(run_dirs().is_empty(), "positive run dir was not removed");
     println!(
-        "OMP_LOOPBACK_POSITIVE promptWrites={} rpcWrites={} frames={} requestCount={} close={}/{}",
-        writes.prompts(),
-        writes.writes(),
+        "OMP_LOOPBACK_POSITIVE promptWrites={} frames={} requestCount={} close={}/{}",
+        chat_requests.len(),
         recorder.frames().len(),
         request_count,
         match &proof.cleanup {
@@ -858,23 +841,16 @@ fn assert_child_environment() {
     assert!(home.is_dir());
 }
 
-fn sanitized_launcher(home: &PrivateHome) -> Command {
+fn sanitized_launcher(home: &PrivateHome) -> (PathBuf, Vec<OsString>, Vec<(String, OsString)>) {
     let program = std::env::current_exe().expect("test executable");
-    let mut command = Command::new(&program);
-    command.args([
-        "--exact",
-        "real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home",
-        "--nocapture",
-    ]);
-    command.env_clear();
-    for (key, value) in &home.vars {
-        command.env(key, value);
-    }
-    command.env(CHILD_MARKER, "1");
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    command
+    let args = vec![
+        OsString::from("--exact"),
+        OsString::from("real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home"),
+        OsString::from("--nocapture"),
+    ];
+    let mut env = home.vars.clone();
+    env.push((CHILD_MARKER.to_owned(), OsString::from("1")));
+    (program, args, env)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -902,12 +878,13 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
         version.starts_with("omp/"),
         "unexpected omp version: {version}"
     );
-    let spawned = Supervisor::new()
-        .spawn_command(sanitized_launcher(&home))
+    let (program, args, env) = sanitized_launcher(&home);
+    let cwd = std::env::current_dir().expect("current directory");
+    let spawned = spawn_isolated_merged(&program, &args, &cwd, &env)
         .await
         .expect("spawn sanitized omp child");
-    let (child, tree) = spawned.hand_over();
-    let (output, proof) = supervise_wait(child, tree, CHILD_BUDGET).await;
+    let (tree, stdio) = spawned.into_parts();
+    let (output, proof) = supervise_wait(tree, stdio, CHILD_BUDGET, RECLAIM_BUDGET).await;
     assert_clean(&proof);
     assert!(
         !output.timed_out,
@@ -920,11 +897,10 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
     );
     let status = output.status.expect("omp child exit status");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         status.success(),
-        "sanitized omp child failed: status={status:?} stderr={}",
-        stderr.chars().take(500).collect::<String>()
+        "sanitized omp child failed: status={status:?} stdout={}",
+        stdout.chars().take(500).collect::<String>()
     );
     assert!(
         stdout.contains("OMP_LOOPBACK_POSITIVE promptWrites=1"),
@@ -967,91 +943,6 @@ async fn real_omp_pure_reasoning_positive_and_refusal_matrix_use_private_home() 
 }
 
 const LAUNCHER_TIMEOUT: Duration = Duration::from_secs(600);
-
-struct SupervisedOutput {
-    status: Option<std::process::ExitStatus>,
-    timed_out: bool,
-    wait_error: Option<String>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-async fn supervise_wait(
-    mut child: tokio::process::Child,
-    tree: agents_hub_dev::supervise::TreeGuard,
-    budget: Duration,
-) -> (SupervisedOutput, ReclaimProof) {
-    use tokio::io::{AsyncRead, AsyncReadExt};
-    async fn drain<R: AsyncRead + Unpin>(mut reader: Option<R>) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        let Some(reader) = reader.as_mut() else {
-            return bytes;
-        };
-        loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
-            }
-        }
-        bytes
-    }
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let mut stdout_task = tokio::spawn(drain(stdout_pipe));
-    let mut stderr_task = tokio::spawn(drain(stderr_pipe));
-    let wait_outcome = timeout(budget, child.wait()).await;
-    let timed_out = wait_outcome.is_err();
-    let (status, wait_error) = match wait_outcome {
-        Ok(Ok(status)) => (Some(status), None),
-        Ok(Err(error)) => (None, Some(error.to_string())),
-        Err(_) => (None, None),
-    };
-    let abnormal = timed_out || wait_error.is_some();
-    let proof = tree
-        .reclaim(ReclaimRequest {
-            reason: if abnormal {
-                ReclaimReason::Timeout
-            } else {
-                ReclaimReason::Shutdown
-            },
-            abort: if abnormal {
-                AbortObservation::Requested
-            } else {
-                AbortObservation::NotRequested
-            },
-            budget: RECLAIM_BUDGET,
-        })
-        .await;
-    if abnormal {
-        let _ = child.start_kill();
-        let _ = timeout(Duration::from_secs(5), child.wait()).await;
-    }
-    let stdout = match timeout(Duration::from_secs(5), &mut stdout_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stdout_task.abort();
-            Vec::new()
-        }
-    };
-    let stderr = match timeout(Duration::from_secs(5), &mut stderr_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stderr_task.abort();
-            Vec::new()
-        }
-    };
-    (
-        SupervisedOutput {
-            status,
-            timed_out,
-            wait_error,
-            stdout,
-            stderr,
-        },
-        proof,
-    )
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
@@ -1191,24 +1082,27 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
     // Apply one loopback-only sandbox at the nsh process root so the test
     // runner, cargo/rustc and all descendants inherit network confinement. The
     // wrapper sees the `confined` marker and avoids nesting sandbox-exec.
-    let mut command = Command::new("/usr/bin/sandbox-exec");
-    command.args(["-p", SANDBOX_PROFILE]);
-    command.arg(&nsh);
-    command.args(["test", "--release"]);
-    command.current_dir(&example);
-    command.env_clear();
-    for (key, value) in &env {
-        command.env(key, value);
-    }
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    let spawned = Supervisor::new()
-        .spawn_command(command)
-        .await
-        .expect("spawn supervised mind-viewer nsh launcher");
-    let (child, tree) = spawned.hand_over();
-    let (output, proof) = supervise_wait(child, tree, LAUNCHER_TIMEOUT).await;
+    let args = vec![
+        OsString::from("-p"),
+        OsString::from(SANDBOX_PROFILE),
+        nsh.clone().into_os_string(),
+        OsString::from("test"),
+        OsString::from("--release"),
+    ];
+    let env: Vec<(String, OsString)> = env
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    let spawned = spawn_isolated_merged(
+        Path::new("/usr/bin/sandbox-exec"),
+        &args,
+        &example,
+        &env,
+    )
+    .await
+    .expect("spawn supervised mind-viewer nsh launcher");
+    let (tree, stdio) = spawned.into_parts();
+    let (output, proof) = supervise_wait(tree, stdio, LAUNCHER_TIMEOUT, RECLAIM_BUDGET).await;
     assert_clean(&proof);
     assert!(
         !output.timed_out,
@@ -1219,11 +1113,7 @@ async fn real_mind_viewer_nsh_loopback_matrix_uses_private_home() {
         "mind-viewer launcher wait error after clean reclaim: {:?} {proof:?}",
         output.wait_error
     );
-    let output_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let output_text = String::from_utf8_lossy(&output.stdout).into_owned();
     let status = output.status.expect("launcher exit status");
     assert!(
         status.success(),

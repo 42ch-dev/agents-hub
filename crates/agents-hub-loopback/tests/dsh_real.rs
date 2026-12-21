@@ -549,7 +549,7 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
         .await
         .expect("private cancel home");
     let recorder = Recorder::default();
-    let mut sink = recorder.clone();
+    let sink = recorder.clone();
     let turn_session = Arc::new(session);
     let turn = {
         let session = turn_session.clone();

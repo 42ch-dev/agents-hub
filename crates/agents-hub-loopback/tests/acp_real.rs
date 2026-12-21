@@ -34,6 +34,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::time::{Instant, timeout};
 
+mod support;
+use support::{spawn_isolated_merged, supervise_wait};
+
 const OPEN_BUDGET: Duration = Duration::from_secs(45);
 const TURN_BUDGET: Duration = Duration::from_secs(45);
 const PEER_MARKER: &str = "AGENTS_HUB_LOOPBACK_ACP_PEER";
@@ -629,19 +632,20 @@ async fn run_peer_child(peer: &str) {
     }
 }
 
-fn sanitized_launcher(home: &PrivateHome, peer: &str, test_name: &str) -> Command {
+fn sanitized_launcher(
+    home: &PrivateHome,
+    peer: &str,
+    test_name: &str,
+) -> (PathBuf, Vec<OsString>, Vec<(String, OsString)>) {
     let program = std::env::current_exe().expect("test executable");
-    let mut command = Command::new(&program);
-    command.args(["--exact", test_name, "--nocapture"]);
-    command.env_clear();
-    for (key, value) in &home.vars {
-        command.env(key, value);
-    }
-    command.env(PEER_MARKER, peer);
-    command.stdin(Stdio::null());
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    command
+    let args = vec![
+        OsString::from("--exact"),
+        OsString::from(test_name),
+        OsString::from("--nocapture"),
+    ];
+    let mut env = home.vars.clone();
+    env.push((PEER_MARKER.to_owned(), OsString::from(peer)));
+    (program, args, env)
 }
 
 async fn run_peer_parent(peer: &str, expectation: &str) {
@@ -650,12 +654,14 @@ async fn run_peer_parent(peer: &str, expectation: &str) {
         return;
     }
     let home = PrivateHome::new(&format!("acp-launch-{peer}")).expect("launcher private home");
-    let spawned = Supervisor::new()
-        .spawn_command(sanitized_launcher(&home, peer, LOOPBACK_TEST))
+    let (program, args, env) = sanitized_launcher(&home, peer, LOOPBACK_TEST);
+    let cwd = std::env::current_dir().expect("current directory");
+    let spawned = spawn_isolated_merged(&program, &args, &cwd, &env)
         .await
         .expect("spawn sanitized ACP child");
-    let (child, tree) = spawned.hand_over();
-    let (output, proof) = supervise_wait(child, tree, Duration::from_secs(120)).await;
+    let (tree, stdio) = spawned.into_parts();
+    let (output, proof) =
+        supervise_wait(tree, stdio, Duration::from_secs(120), RECLAIM_BUDGET).await;
     assert_clean(&proof);
     assert!(
         !output.timed_out,
@@ -668,11 +674,10 @@ async fn run_peer_parent(peer: &str, expectation: &str) {
     );
     let status = output.status.expect("ACP child exit status");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         status.success(),
-        "ACP child {peer} failed: status={status:?} stderr={}",
-        stderr.chars().take(500).collect::<String>()
+        "ACP child {peer} failed: status={status:?} stdout={}",
+        stdout.chars().take(500).collect::<String>()
     );
     let marker = stdout
         .lines()
@@ -919,12 +924,14 @@ async fn run_advertise_parent(peer: &str) {
         return;
     }
     let home = PrivateHome::new(&format!("acp-advertise-{peer}")).expect("advertise private home");
-    let spawned = Supervisor::new()
-        .spawn_command(sanitized_launcher(&home, peer, ADVERTISE_TEST))
+    let (program, args, env) = sanitized_launcher(&home, peer, ADVERTISE_TEST);
+    let cwd = std::env::current_dir().expect("current directory");
+    let spawned = spawn_isolated_merged(&program, &args, &cwd, &env)
         .await
         .expect("spawn sanitized ACP advertise child");
-    let (child, tree) = spawned.hand_over();
-    let (output, proof) = supervise_wait(child, tree, Duration::from_secs(120)).await;
+    let (tree, stdio) = spawned.into_parts();
+    let (output, proof) =
+        supervise_wait(tree, stdio, Duration::from_secs(120), RECLAIM_BUDGET).await;
     assert_clean(&proof);
     assert!(
         !output.timed_out,
@@ -937,11 +944,10 @@ async fn run_advertise_parent(peer: &str) {
     );
     let status = output.status.expect("ACP advertise child exit status");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         status.success(),
-        "ACP advertise child {peer} failed: status={status:?} stderr={}",
-        stderr.chars().take(500).collect::<String>()
+        "ACP advertise child {peer} failed: status={status:?} stdout={}",
+        stdout.chars().take(500).collect::<String>()
     );
     let marker = stdout
         .lines()
@@ -964,90 +970,6 @@ async fn run_advertise_parent(peer: &str) {
     println!("ACP_LOOPBACK_ADVERTISE peer={peer} {result}");
 }
 
-struct SupervisedOutput {
-    status: Option<std::process::ExitStatus>,
-    timed_out: bool,
-    wait_error: Option<String>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
-async fn supervise_wait(
-    mut child: tokio::process::Child,
-    tree: agents_hub_dev::supervise::TreeGuard,
-    budget: Duration,
-) -> (SupervisedOutput, ReclaimProof) {
-    use tokio::io::{AsyncRead, AsyncReadExt};
-    async fn drain<R: AsyncRead + Unpin>(mut reader: Option<R>) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        let Some(reader) = reader.as_mut() else {
-            return bytes;
-        };
-        loop {
-            match reader.read(&mut buffer).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => bytes.extend_from_slice(&buffer[..read]),
-            }
-        }
-        bytes
-    }
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let mut stdout_task = tokio::spawn(drain(stdout_pipe));
-    let mut stderr_task = tokio::spawn(drain(stderr_pipe));
-    let wait_outcome = timeout(budget, child.wait()).await;
-    let timed_out = wait_outcome.is_err();
-    let (status, wait_error) = match wait_outcome {
-        Ok(Ok(status)) => (Some(status), None),
-        Ok(Err(error)) => (None, Some(error.to_string())),
-        Err(_) => (None, None),
-    };
-    let abnormal = timed_out || wait_error.is_some();
-    let proof = tree
-        .reclaim(ReclaimRequest {
-            reason: if abnormal {
-                ReclaimReason::Timeout
-            } else {
-                ReclaimReason::Shutdown
-            },
-            abort: if abnormal {
-                AbortObservation::Requested
-            } else {
-                AbortObservation::NotRequested
-            },
-            budget: RECLAIM_BUDGET,
-        })
-        .await;
-    if abnormal {
-        let _ = child.start_kill();
-        let _ = timeout(Duration::from_secs(5), child.wait()).await;
-    }
-    let stdout = match timeout(Duration::from_secs(5), &mut stdout_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stdout_task.abort();
-            Vec::new()
-        }
-    };
-    let stderr = match timeout(Duration::from_secs(5), &mut stderr_task).await {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            stderr_task.abort();
-            Vec::new()
-        }
-    };
-    (
-        SupervisedOutput {
-            status,
-            timed_out,
-            wait_error,
-            stdout,
-            stderr,
-        },
-        proof,
-    )
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_installed_acp_peers_loopback_turns_cancels_and_reclaim() {
