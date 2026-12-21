@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agents_hub::discovery::ProbeEnv;
 use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
 };
@@ -56,7 +57,7 @@ impl Driver for StubDriver {
         Err(Refusal::Unsupported.into())
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
@@ -692,7 +693,7 @@ impl Driver for SupportProbeDriver {
         })
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
@@ -785,7 +786,7 @@ impl Driver for UnmanagedDriver {
         Err(Refusal::Unsupported.into())
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
@@ -1073,32 +1074,35 @@ impl Driver for MatrixDriver {
         Err(Refusal::Unsupported.into())
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        self.opened.fetch_add(1, Ordering::SeqCst);
-        *self.last.lock().expect("options lock") = Some(OpenedOptions {
-            profile: options.profile,
-            permission_mode: options.permission_mode,
-            cwd: options.cwd,
-            timeout: options.timeout,
-            model: options.model,
-            resume: options.resume,
-            mcp_servers: options.mcp_servers,
-        });
-        Ok(Box::new(MatrixSession {
-            declared: self.declared,
-            hang: self.hang,
-            gated: self._gated,
-            cancel_hangs: self.cancel_hangs,
-            cancel_entered: Arc::clone(&self.cancel_entered),
-            cancelled: Arc::clone(&self.cancelled),
-            started: Arc::clone(&self.started),
-            release: Arc::clone(&self._release),
-        }))
+        agents_hub::open_bounded(self, options, |options| async move {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            *self.last.lock().expect("options lock") = Some(OpenedOptions {
+                profile: options.profile,
+                permission_mode: options.permission_mode,
+                cwd: options.cwd,
+                timeout: options.timeout,
+                model: options.model,
+                resume: options.resume,
+                mcp_servers: options.mcp_servers,
+            });
+            Ok(Box::new(MatrixSession {
+                declared: self.declared,
+                hang: self.hang,
+                gated: self._gated,
+                cancel_hangs: self.cancel_hangs,
+                cancel_entered: Arc::clone(&self.cancel_entered),
+                cancelled: Arc::clone(&self.cancelled),
+                started: Arc::clone(&self.started),
+                release: Arc::clone(&self._release),
+            }) as Box<dyn Session>)
+        })
+        .await
     }
 }
 
@@ -1310,6 +1314,50 @@ fn build_matrix_fixture(
         _release: release,
         last,
     }
+}
+
+#[tokio::test]
+async fn open_session_defaults_to_hub_cwd_and_admits_permission_mode_default() {
+    let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
+    let directory = tempfile::tempdir().expect("session cwd");
+    let hub = fixture.hub.clone().with_cwd(directory.path());
+    let session = hub
+        .open_session(
+            &fixture.handle,
+            SessionOptions {
+                permission_mode: PermissionMode::Default,
+                ..SessionOptions::default()
+            },
+        )
+        .await
+        .expect("default cwd and host-default permission mode open");
+    let opened = fixture
+        .last
+        .lock()
+        .expect("options lock")
+        .clone()
+        .expect("opened options");
+    assert_eq!(
+        opened.cwd,
+        std::fs::canonicalize(directory.path()).expect("canonical cwd")
+    );
+    assert_eq!(opened.permission_mode, PermissionMode::Default);
+    session.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn discover_default_uses_the_current_process_probe_env() {
+    let directory = tempfile::tempdir().expect("cwd");
+    let hub = AgentsHub::with_drivers(Vec::new(), directory.path());
+    let report = hub.discover_default().await.expect("discover default");
+    assert!(!report.candidates.is_empty());
+    assert!(matches!(
+        report.answers.first(),
+        Some(agents_hub::discovery::ShellAnswer::Clean(_))
+    ));
+    let env = ProbeEnv::current();
+    assert!(env.deadline > Duration::ZERO);
+    assert!(!env.shell.as_os_str().is_empty());
 }
 
 #[tokio::test]
@@ -1592,14 +1640,14 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
         transport: McpTransport::Stdio {
             command: "fixture-mcp".to_owned(),
             args: Vec::new(),
-            env_keys: vec!["AWS_ACCESS_KEY_ID".to_owned()],
+            env_keys: vec!["PATH".to_owned()],
         },
     };
     for (label, servers) in [
         ("too many", too_many),
         ("duplicate", duplicate),
         ("bad url", vec![bad_url]),
-        ("credential env key", vec![bad_env_key]),
+        ("reserved env key", vec![bad_env_key]),
     ] {
         let error = fixture
             .hub
@@ -1617,7 +1665,7 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
             error.message
         );
         assert!(
-            !error.message.contains("AWS_ACCESS_KEY_ID"),
+            !error.message.contains("PATH"),
             "{label} leaked the env key: {}",
             error.message
         );
@@ -2160,7 +2208,7 @@ impl Driver for RoutingDriver {
         ))
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,

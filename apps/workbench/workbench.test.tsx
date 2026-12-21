@@ -1585,7 +1585,7 @@ test("structured_shot turns send outputSchema without deadlineMs and agentic sen
   store.policyChoice.set("denyAll");
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
-  expect(contracts[0]).toEqual({ profile: "structured_shot" });
+  expect(contracts[0]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
   expect(store.sessionInfo()?.mode).toBe(null);
   await store.sendPrompt();
   expect(requests[0]).toEqual({
@@ -1602,7 +1602,7 @@ test("structured_shot turns send outputSchema without deadlineMs and agentic sen
   store.profile.set("structured_shot");
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
-  expect(contracts[1]).toEqual({ profile: "structured_shot" });
+  expect(contracts[1]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
   await store.sendPrompt();
   expect(requests[1]).toEqual({
     profile: "structured_shot",
@@ -1614,7 +1614,11 @@ test("structured_shot turns send outputSchema without deadlineMs and agentic sen
   store.profile.set("agentic");
   store.policyChoice.set("allowAll");
   await store.openSession();
-  expect(contracts[2]).toEqual({ profile: "agentic", permissionMode: "allowAll" });
+  expect(contracts[2]).toEqual({
+    profile: "agentic",
+    permissionMode: "allowAll",
+    timeoutMs: 30_000,
+  });
   expect(store.sessionInfo()?.mode).toBe("allowAll");
   await store.closeSession();
   store.dispose();
@@ -1710,6 +1714,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   expect(store.sessionOpen()).toBe(true);
   expect(contracts[0]).toEqual({
     profile: "structured_shot",
+    timeoutMs: 30_000,
     model: { provider: "stepfun-cn", modelId: "step-5" },
   });
   await store.closeSession();
@@ -1724,6 +1729,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   await store.openSession();
   expect(contracts[1]).toEqual({
     profile: "structured_shot",
+    timeoutMs: 30_000,
     model: { modelId: "providerless-model" },
   });
   await store.closeSession();
@@ -1737,7 +1743,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   store.profile.set("pure_reasoning");
   await store.openSession();
-  expect(contracts[2]).toEqual({ profile: "pure_reasoning" });
+  expect(contracts[2]).toEqual({ profile: "pure_reasoning", timeoutMs: 30_000 });
   await store.sendPrompt();
   expect(requests[0]).toEqual({
     profile: "pure_reasoning",
@@ -1765,6 +1771,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   await store.openSession();
   expect(contracts[3]).toEqual({
     profile: "structured_shot",
+    timeoutMs: 30_000,
     model: { provider: "codex", modelId: "gpt-6.3-astra" },
   });
   await store.closeSession();

@@ -135,11 +135,15 @@ fn scan_path(commands: &[String], env: &ProbeEnv) -> Result<Vec<(String, PathBuf
         .collect();
     let mut found = Vec::new();
     for command in commands {
-        if let Some(candidate) = dirs
-            .iter()
-            .map(|dir| dir.join(command))
-            .find(|candidate| executable_candidate(candidate))
-        {
+        let candidate = if Path::new(command).is_absolute() {
+            let path = PathBuf::from(command);
+            executable_candidate(&path).then_some(path)
+        } else {
+            dirs.iter()
+                .map(|dir| dir.join(command))
+                .find(|candidate| executable_candidate(candidate))
+        };
+        if let Some(candidate) = candidate {
             found.push((command.clone(), candidate));
         }
     }
@@ -147,11 +151,15 @@ fn scan_path(commands: &[String], env: &ProbeEnv) -> Result<Vec<(String, PathBuf
 }
 
 fn valid_command(command: &str) -> bool {
-    !command.is_empty()
-        && !command.contains('\0')
-        && Path::new(command)
-            .file_name()
-            .is_some_and(|name| name == OsStr::new(command))
+    if command.is_empty() || command.contains('\0') {
+        return false;
+    }
+    if Path::new(command).is_absolute() {
+        return true;
+    }
+    Path::new(command)
+        .file_name()
+        .is_some_and(|name| name == OsStr::new(command))
 }
 
 fn executable_candidate(path: &Path) -> bool {

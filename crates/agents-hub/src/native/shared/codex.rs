@@ -309,12 +309,14 @@ impl Driver for CodexDriver {
         list_codex_models(runtime, registry, None).await
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session: Result<Box<dyn Session>, Refused> = async {
         let mcp_config = codex_mcp_config(&options.mcp_servers)?;
         let connected = spawn_connected(
             runtime,
@@ -345,7 +347,9 @@ impl Driver for CodexDriver {
             close_notify: Arc::new(Notify::new()),
             cancel_notify: Arc::new(Notify::new()),
             close_proof: AsyncMutex::new(None),
-        }))
+        }) as Box<dyn Session>)
+        }.await;
+        Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
 
@@ -752,13 +756,13 @@ impl Driver for CodexCatalogDriver {
         list_codex_models(runtime, registry, Some(&self.catalog_home)).await
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        CodexDriver.open_raw(runtime, registry, options).await
+        CodexDriver.open(runtime, registry, options).await
     }
 }
 

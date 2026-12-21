@@ -46,6 +46,7 @@ pub use capability::{
 };
 pub use contracts::{
     AgenticSession, Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink,
+    open_bounded,
     McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
     ProviderInfo, PureReasoning, Sdk, Session, SessionBounds, SessionOptions, SessionProfile,
     SessionSeal, StopReason, StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest,

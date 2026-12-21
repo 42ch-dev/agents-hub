@@ -3,7 +3,7 @@
 use crate::contracts::{McpServer, McpTransport};
 use crate::manifest::Manifest;
 use crate::refusal::{Refusal, Refused};
-use crate::supervise::env::{credential_shaped_env_key, reserved_env_key};
+use crate::supervise::env::reserved_env_key;
 
 const MAX_RESUME_BYTES: usize = 512;
 const MAX_MCP_SERVERS: usize = 16;
@@ -69,11 +69,30 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 pub(crate) fn valid_program(program: &str) -> bool {
-    !program.is_empty()
-        && program.len() <= 256
-        && program != "."
-        && program != ".."
-        && !program.contains('/')
+    if program.is_empty()
+        || program.len() > 256
+        || program == "."
+        || program == ".."
+        || program.contains('\0')
+    {
+        return false;
+    }
+    if std::path::Path::new(program).is_absolute() {
+        return !program.ends_with('/')
+            && program
+                .split('/')
+                .skip(1)
+                .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+    }
+    !program.contains('/')
+}
+
+fn trusted_absolute_program(program: &str) -> bool {
+    if !std::path::Path::new(program).is_absolute() {
+        return true;
+    }
+    let uid = rustix::process::geteuid().as_raw();
+    crate::handles::trusted_file_chain(std::path::Path::new(program), uid).is_ok()
 }
 
 fn valid_client_field(value: &str) -> bool {
@@ -117,7 +136,14 @@ pub(crate) fn validate_acp_agent_spec(
     if !valid_program(&spec.program) {
         return Err(invalid_input(
             &spec.id,
-            "program must be a bare name of at most 256 bytes",
+            "program must be a bare name or a trusted absolute file of at most 256 bytes",
+        ));
+    }
+    if !trusted_absolute_program(&spec.program) {
+        return Err(refusal(
+            Refusal::UntrustedFile,
+            &spec.id,
+            "program or shebang interpreter is not a trusted file",
         ));
     }
     if spec.argv.iter().any(|arg| arg.contains('\0')) {
@@ -230,8 +256,15 @@ fn validate_mcp_stdio(
     if !valid_program(program) {
         return Err(invalid_input(
             name,
-            "program must be a bare name of at most 256 bytes",
+            "program must be a bare name or a trusted absolute file of at most 256 bytes",
         ));
+    }
+    if !trusted_absolute_program(program) {
+        return Err(Refused {
+            code: Refusal::UntrustedFile,
+            message: format!("mcp_servers: {name}: program is not a trusted executable"),
+            source: None,
+        });
     }
     if program.contains('\0') {
         return Err(invalid_input(name, "program must not contain NUL bytes"));
@@ -270,12 +303,6 @@ fn validate_mcp_stdio(
             return Err(invalid_input(
                 name,
                 "env_keys must not contain duplicate names",
-            ));
-        }
-        if credential_shaped_env_key(key) {
-            return Err(invalid_input(
-                name,
-                "secret-shaped env_keys are not permitted",
             ));
         }
         if reserved_env_key(key) {

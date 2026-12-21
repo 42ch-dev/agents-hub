@@ -435,7 +435,10 @@ fn contract_view_carries_static_permission_mode_without_callbacks() {
     assert_send_sync::<agents_hub_nshm::ContractView>();
     assert_send_sync::<agents_hub_nshm::PermissionMode>();
     let declarations = declarations().declarations;
-    assert!(declarations.contains("export type PermissionMode = \"denyAll\" | \"allowAll\";"));
+    assert!(
+        declarations
+            .contains("export type PermissionMode = \"denyAll\" | \"allowAll\" | \"default\";")
+    );
     assert!(declarations.contains("permissionMode?: PermissionMode | null;"));
     for removed in [
         "PolicyCallback",
@@ -661,10 +664,10 @@ async fn open_session_rejects_invalid_and_unsupported_resume_and_mcp() {
         env_keys: None,
         url: Some("https://fixture.invalid/mcp".to_owned()),
     };
-    let contract = |profile: &str,
+    let contract = |profile: SessionProfileView,
                     resume: Option<String>,
                     mcp_servers: Option<Vec<McpServerView>>| ContractView {
-        profile: profile.to_owned(),
+        profile,
         permission_mode: None,
         cwd: None,
         timeout_ms: None,
@@ -674,32 +677,32 @@ async fn open_session_rejects_invalid_and_unsupported_resume_and_mcp() {
     };
     let cases = [
         (
-            contract("agentic", Some("bad token".to_owned()), None),
+            contract(SessionProfileView::Agentic, Some("bad token".to_owned()), None),
             "INVALID_INPUT",
             vec!["bad token"],
         ),
         (
-            contract("agentic", Some("resume-token".to_owned()), None),
+            contract(SessionProfileView::Agentic, Some("resume-token".to_owned()), None),
             "UNSUPPORTED",
             vec!["resume-token"],
         ),
         (
-            contract("agentic", None, Some(vec![server("Bad Name")])),
+            contract(SessionProfileView::Agentic, None, Some(vec![server("Bad Name")])),
             "INVALID_INPUT",
             vec!["Bad Name"],
         ),
         (
-            contract("agentic", None, Some(vec![server("valid-mcp")])),
+            contract(SessionProfileView::Agentic, None, Some(vec![server("valid-mcp")])),
             "UNSUPPORTED",
             vec!["fixture.invalid"],
         ),
         (
-            contract("pure_reasoning", Some("resume-token".to_owned()), None),
+            contract(SessionProfileView::PureReasoning, Some("resume-token".to_owned()), None),
             "INVALID_INPUT",
             vec!["resume-token"],
         ),
         (
-            contract("pure_reasoning", None, Some(vec![server("valid-mcp")])),
+            contract(SessionProfileView::PureReasoning, None, Some(vec![server("valid-mcp")])),
             "INVALID_INPUT",
             vec!["fixture.invalid"],
         ),
@@ -848,8 +851,8 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     push("relative program", |spec| {
         spec.program = "bin/tool".to_owned()
     });
-    push("absolute program", |spec| {
-        spec.program = "/usr/bin/env".to_owned()
+    push("absolute traversal program", |spec| {
+        spec.program = "/usr/bin/../bin/env".to_owned()
     });
     push("long program", |spec| spec.program = "p".repeat(257));
     push("nul in argv", |spec| {
@@ -966,8 +969,8 @@ async fn register_acp_agent_refuses_missing_and_failed_probes() {
     let error =
         AgentsHub::register_acp_agent(instance.clone(), spec("\0", "--probe-failed-argv-marker"))
             .await
-            .expect_err("probe failure");
-    assert_eq!(error.code(), Some("PROBE_FAILED"));
+            .expect_err("nul program");
+    assert_eq!(error.code(), Some("INVALID_INPUT"));
     assert_refusal_redacted(
         &error,
         &["\0", "--probe-failed-argv-marker"],
@@ -991,7 +994,7 @@ async fn register_acp_agent_refuses_an_untrusted_program_without_host_details() 
     std::fs::create_dir_all(&bin).expect("bin directory");
     let program = bin.join("untrusted-nshm-program");
     std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write program");
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o775))
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777))
         .expect("program mode");
     let previous_home = std::env::var_os("HOME");
     // SAFETY: the static lock serializes process-environment mutation in this test binary.
@@ -1134,7 +1137,7 @@ async fn register_acp_agent_fixture_round_trip() {
         instance.clone(),
         view,
         ContractView {
-            profile: "agentic".to_owned(),
+            profile: SessionProfileView::Agentic,
             permission_mode: None,
             cwd: None,
             timeout_ms: None,
@@ -1229,7 +1232,7 @@ async fn permission_mode_on_pure_reasoning_is_invalid_input() {
         instance.clone(),
         runtime.clone(),
         ContractView {
-            profile: "pure_reasoning".to_owned(),
+            profile: SessionProfileView::PureReasoning,
             permission_mode: Some(PermissionMode::AllowAll),
             cwd: None,
             timeout_ms: None,
@@ -1248,7 +1251,7 @@ async fn permission_mode_on_pure_reasoning_is_invalid_input() {
         instance.clone(),
         runtime.clone(),
         ContractView {
-            profile: "pure_reasoning".to_owned(),
+            profile: SessionProfileView::PureReasoning,
             permission_mode: None,
             cwd: None,
             timeout_ms: None,
@@ -1270,7 +1273,7 @@ async fn permission_mode_on_pure_reasoning_is_invalid_input() {
         instance.clone(),
         runtime,
         ContractView {
-            profile: "structured_shot".to_owned(),
+            profile: SessionProfileView::StructuredShot,
             permission_mode: None,
             cwd: None,
             timeout_ms: None,
@@ -1316,7 +1319,7 @@ async fn pure_reasoning_accepts_explicit_deny_all_and_close_disposes() {
         instance.clone(),
         runtime,
         ContractView {
-            profile: "pure_reasoning".to_owned(),
+            profile: SessionProfileView::PureReasoning,
             permission_mode: Some(PermissionMode::DenyAll),
             cwd: None,
             timeout_ms: None,
@@ -1379,7 +1382,7 @@ async fn close_disposes_while_turn_streams_without_panic() {
         instance.clone(),
         runtime,
         ContractView {
-            profile: "pure_reasoning".to_owned(),
+            profile: SessionProfileView::PureReasoning,
             permission_mode: Some(PermissionMode::DenyAll),
             cwd: None,
             timeout_ms: None,
@@ -1395,7 +1398,7 @@ async fn close_disposes_while_turn_streams_without_panic() {
     let input = JsIn::new(&host, JsRaw([0, 0]));
     let on_frame = <Callback<FrameView, ()> as Arg>::from_js(input).expect("frame callback");
     let request = TurnRequestView {
-        profile: "pure_reasoning".to_owned(),
+        profile: Some(SessionProfileView::PureReasoning),
         consent: Some(DestinationView {
             provider: "fixture".to_owned(),
             model_id: "fixture-model".to_owned(),
@@ -1410,7 +1413,7 @@ async fn close_disposes_while_turn_streams_without_panic() {
         tokio::task::LocalSet::new().run_until(async {
             let turn_instance = session.clone();
             let turn = tokio::task::spawn_local(async move {
-                Session::turn(turn_instance, request, on_frame).await
+                Session::turn(turn_instance, request, Some(on_frame)).await
             });
             while fake.call("prompt_count", &[]).expect("prompt count") != serde_json::json!(1) {
                 tokio::task::yield_now().await;
@@ -1426,80 +1429,6 @@ async fn close_disposes_while_turn_streams_without_panic() {
     assert_eq!(proof.class, "reclaimed");
     assert_eq!(proof.tree_exit, "gone");
     fake.install();
-    AgentsHub::close(instance).await.expect("close hub");
-}
-
-#[cfg(feature = "fixture")]
-#[tokio::test]
-async fn latency_profile_rejects_allow_all_and_model_but_accepts_explicit_deny_all() {
-    use agents_hub_nshm::{
-        AgentsHub, ContractView, ModelSelectionView, OpenOptions, PermissionMode, Session,
-    };
-    use nsh_core::prelude::Instance;
-
-    let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
-    .await
-    .expect("open hub");
-    let instance = Instance::new(hub);
-    let view = AgentsHub::discover(instance.clone())
-        .await
-        .expect("discover");
-    let runtime = view
-        .runtimes
-        .into_iter()
-        .find(|runtime| runtime.entry == "fixture-scripted")
-        .expect("scripted runtime");
-    for contract in [
-        ContractView {
-            profile: "latency".to_owned(),
-            permission_mode: Some(PermissionMode::AllowAll),
-            cwd: None,
-            timeout_ms: None,
-            model: None,
-            resume: None,
-            mcp_servers: None,
-        },
-        ContractView {
-            profile: "latency".to_owned(),
-            permission_mode: None,
-            cwd: None,
-            timeout_ms: None,
-            model: Some(ModelSelectionView {
-                provider: Some("provider".to_owned()),
-                model_id: "model".to_owned(),
-            }),
-            resume: None,
-            mcp_servers: None,
-        },
-    ] {
-        let error = match AgentsHub::open_session(instance.clone(), runtime.clone(), contract).await
-        {
-            Ok(_) => panic!("latency non-agentic options must be refused"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code(), Some("INVALID_INPUT"));
-    }
-    let session = AgentsHub::open_session(
-        instance.clone(),
-        runtime,
-        ContractView {
-            profile: "latency".to_owned(),
-            permission_mode: Some(PermissionMode::DenyAll),
-            cwd: None,
-            timeout_ms: None,
-            model: None,
-            resume: None,
-            mcp_servers: None,
-        },
-    )
-    .await
-    .expect("explicit denyAll latency session");
-    Session::close(Instance::new(session))
-        .await
-        .expect("close latency session");
     AgentsHub::close(instance).await.expect("close hub");
 }
 
@@ -1547,7 +1476,7 @@ async fn scripted_agentic_permission_modes_open_and_run_through_the_nshm_hub() {
             instance.clone(),
             runtime.clone(),
             ContractView {
-                profile: "agentic".to_owned(),
+                profile: SessionProfileView::Agentic,
                 permission_mode: mode,
                 cwd: None,
                 timeout_ms: None,
@@ -1564,12 +1493,12 @@ async fn scripted_agentic_permission_modes_open_and_run_through_the_nshm_hub() {
         let outcome = Session::turn(
             session.clone(),
             TurnRequestView {
-                profile: "agentic".to_owned(),
+                profile: Some(SessionProfileView::Agentic),
                 consent: None,
                 prompt: "needs permission".to_owned(),
                 output_schema: None,
             },
-            on_frame,
+            Some(on_frame),
         )
         .await
         .expect("scripted turn");

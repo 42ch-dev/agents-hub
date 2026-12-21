@@ -1943,7 +1943,7 @@ impl Driver for AdmissionStub {
         Box::pin(async { Err(Refusal::Unsupported.into()) })
     }
 
-    fn open_raw<'life0, 'life1, 'life2, 'async_trait>(
+    fn open<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         _runtime: &'life1 RuntimeHandle,
         _registry: &'life2 RuntimeRegistry,

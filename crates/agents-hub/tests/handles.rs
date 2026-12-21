@@ -95,11 +95,15 @@ fn verify_and_revalidate_accept_a_valid_first_line_before_a_non_utf8_body() {
 }
 
 #[test]
-fn verify_rejects_a_group_writable_shebang_interpreter() {
+fn verify_accepts_group_writable_and_rejects_world_writable_shebang_interpreter() {
     let directory = tempfile::tempdir().expect("temporary directory");
-    let program = shebang_chain(directory.path(), 0o775);
-    let error = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
-        .expect_err("group-writable interpreter is untrusted");
+    let group = shebang_chain(directory.path(), 0o775);
+    VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &group)
+        .expect("group-writable interpreter is allowed for user-private-group setups");
+    let world_root = tempfile::tempdir().expect("temporary directory");
+    let world = shebang_chain(world_root.path(), 0o777);
+    let error = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &world)
+        .expect_err("world-writable interpreter is untrusted");
     assert_eq!(error.code, Refusal::UntrustedFile);
 }
 
@@ -113,7 +117,7 @@ fn revalidate_rejects_a_tampered_shebang_interpreter() {
             .expect("trusted shebang chain verifies"),
     );
     registry.revalidate(&handle).expect("unchanged chain");
-    set_mode(&directory.path().join("interpreter"), 0o775);
+    set_mode(&directory.path().join("interpreter"), 0o777);
     let error = registry
         .revalidate(&handle)
         .expect_err("tampered interpreter fails revalidation");

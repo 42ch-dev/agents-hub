@@ -18,12 +18,8 @@ use agents_hub::{
 };
 use tempfile::TempDir;
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 fn write_wrapper(path: &Path) {
@@ -263,8 +259,10 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         .hub
         .probe_for(&host.handle, SessionProfile::PureReasoning)
         .await
-        .expect_err("omp RPC probe carries no consent destination");
-    assert_eq!(pure_probe.code, Refusal::ConsentMissing);
+        .expect("prompt-free omp RPC probe");
+    assert_eq!(pure_probe.profile, SessionProfile::PureReasoning);
+    assert_eq!(pure_probe.driver, DriverId::OmpRpc);
+    assert_eq!(pure_probe.host_auth, CapabilitySupport::Supported);
 
     let catalog = host
         .hub

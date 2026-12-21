@@ -1038,15 +1038,16 @@ impl Driver for AcpDriver {
         }
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        Ok(Box::new(
-            self.open_session(runtime, registry, options).await?,
-        ))
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session: Box<dyn Session> =
+            Box::new(self.open_session(runtime, registry, options).await?);
+        Ok(crate::contracts::bound_session(session, timeout))
     }
 }
 

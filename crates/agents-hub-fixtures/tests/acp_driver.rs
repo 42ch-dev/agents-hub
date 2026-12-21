@@ -99,12 +99,8 @@ const SECRET_ENV: [(&str, &str); 6] = [
     ("AGENTS_HUB_CALLER_SECRET_CANARY", "caller-secret-canary"),
 ];
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -1499,7 +1495,7 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
                 transport: McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: Vec::new(),
-                    env_keys: vec!["AWS_ACCESS_KEY_ID".to_owned()],
+                    env_keys: vec!["PATH".to_owned()],
                 },
             }]),
         ),
@@ -1580,7 +1576,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
                 transport: McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: Vec::new(),
-                    env_keys: vec!["AWS_ACCESS_KEY_ID".to_owned()],
+                    env_keys: vec!["PATH".to_owned()],
                 },
             }]),
         ),
@@ -1622,7 +1618,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
         assert!(!error.message.contains("bad token"), "{label}");
-        assert!(!error.message.contains("AWS_ACCESS_KEY_ID"), "{label}");
+        assert!(!error.message.contains("PATH"), "{label}");
         assert!(!error.message.contains("secret@"), "{label}");
         assert!(harness.read_requests().is_empty(), "{label} spawned");
         assert!(!harness.pid_file.exists(), "{label} spawned");
@@ -1974,7 +1970,7 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
         ),
     )
     .expect("write wrapper");
-    set_mode(&wrapper, 0o775);
+    set_mode(&wrapper, 0o777);
     let probe_env = ProbeEnv {
         shell: PathBuf::from("/bin/zsh"),
         home,

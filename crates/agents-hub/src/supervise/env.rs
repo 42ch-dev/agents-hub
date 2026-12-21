@@ -36,26 +36,6 @@ const RESERVED_MCP_ENV_KEYS: &[&str] = &[
     "PI_CONFIG_DIR",
 ];
 
-/// Returns whether an environment key is credential-shaped for MCP validation.
-pub(crate) fn credential_shaped_env_key(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    [
-        "API_KEY",
-        "ACCESS_KEY",
-        "KEY_ID",
-        "PRIVATE_KEY",
-        "SIGNING",
-        "TOKEN",
-        "SECRET",
-        "CREDENTIAL",
-        "PASSWORD",
-        "PASSWD",
-        "AUTH",
-    ]
-    .iter()
-    .any(|marker| upper.contains(marker))
-}
-
 /// Returns whether `name` is reserved for MCP stdio validation.
 pub(crate) fn reserved_env_key(name: &str) -> bool {
     RESERVED_MCP_ENV_KEYS.contains(&name)

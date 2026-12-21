@@ -178,8 +178,8 @@ fn validate_mode(metadata: &fs::Metadata, uid: u32) -> Result<(), String> {
     if metadata.mode() & 0o111 == 0 {
         return Err("not executable".to_owned());
     }
-    if metadata.mode() & 0o022 != 0 {
-        return Err("group or other writable".to_owned());
+    if metadata.mode() & 0o002 != 0 {
+        return Err("world writable".to_owned());
     }
     validate_owner(metadata.uid(), uid)
 }
@@ -232,7 +232,7 @@ fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>, String> {
         line.extend_from_slice(bytes);
     }
     let text = std::str::from_utf8(&line).map_err(|_| "shebang line is not UTF-8".to_owned())?;
-    let trimmed = text.trim_start_matches([' ', '\t']);
+    let trimmed = text.trim_end_matches('\r').trim_start_matches([' ', '\t']);
     let interpreter = trimmed.split([' ', '\t']).next().unwrap_or("");
     if interpreter.is_empty() {
         return Err("empty shebang".to_owned());
@@ -511,11 +511,11 @@ mod tests {
                     .code,
                 Refusal::UntrustedFile
             );
-            fs::set_permissions(&plain, fs::Permissions::from_mode(0o775))
-                .expect("mark fixture writable");
+            fs::set_permissions(&plain, fs::Permissions::from_mode(0o777))
+                .expect("mark fixture world writable");
             assert_eq!(
                 VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &plain)
-                    .expect_err("group-writable file")
+                    .expect_err("world-writable file")
                     .code,
                 Refusal::UntrustedFile
             );
@@ -551,12 +551,12 @@ mod tests {
             VerifiedRuntime::verify("fixture".into(), fixture_bindings(), None, &executable)
                 .expect("verify fixture"),
         );
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o775))
-            .expect("make fixture group-writable");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o777))
+            .expect("make fixture world-writable");
         assert_eq!(
             registry
                 .revalidate(&handle)
-                .expect_err("group-writable fixture")
+                .expect_err("world-writable fixture")
                 .code,
             Refusal::UntrustedFile
         );
@@ -580,6 +580,10 @@ mod tests {
         );
         assert_eq!(
             shebang_interpreter(&script(b"#!\t/usr/bin/env python\r\n")).expect("tab separator"),
+            Some(std::path::PathBuf::from("/usr/bin/env"))
+        );
+        assert_eq!(
+            shebang_interpreter(&script(b"#!/usr/bin/env\r\n")).expect("crlf shebang"),
             Some(std::path::PathBuf::from("/usr/bin/env"))
         );
         for (label, body) in [

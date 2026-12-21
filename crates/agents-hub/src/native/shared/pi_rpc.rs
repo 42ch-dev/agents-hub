@@ -292,12 +292,14 @@ impl Driver for PiRpcDriver {
         }
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session: Result<Box<dyn Session>, Refused> = async {
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
@@ -347,7 +349,9 @@ impl Driver for PiRpcDriver {
             }
             return Err(error);
         }
-        Ok(Box::new(session))
+        Ok(Box::new(session) as Box<dyn Session>)
+        }.await;
+        Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
 

@@ -377,7 +377,7 @@ mod tests {
             Err(Refusal::Unsupported.into())
         }
 
-        async fn open_raw(
+        async fn open(
             &self,
             _runtime: &RuntimeHandle,
             _registry: &RuntimeRegistry,

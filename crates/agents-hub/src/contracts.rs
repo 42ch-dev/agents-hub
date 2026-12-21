@@ -33,6 +33,21 @@ impl Destination {
             .any(|field| field.trim().is_empty())
     }
 
+    /// Builds a destination from a catalog provider id and model entry.
+    ///
+    /// Returns `None` when the catalog omits the API or base URL, or when a
+    /// field is blank or the base URL is unreadable.
+    #[must_use]
+    pub fn from_model_info(provider: impl Into<String>, model: &ModelInfo) -> Option<Self> {
+        let destination = Self {
+            provider: provider.into(),
+            model_id: model.model_id.clone(),
+            api: model.api.clone()?,
+            base_url: model.base_url.clone()?,
+        };
+        (!destination.has_blank_field() && destination.is_readable()).then_some(destination)
+    }
+
     /// Checks for non-blank fields and a base URL shaped as `scheme://host`.
     #[must_use]
     pub fn is_readable(&self) -> bool {
@@ -118,19 +133,19 @@ impl Attestation {
 pub struct PureReasoning {
     /// The destination explicitly authorized by the caller.
     pub destination: Destination,
-    /// The serialized JSON object sent as the prompt.
+    /// The prompt text sent to the destination.
     pub prompt: String,
     /// The JSON Schema required for the response.
     pub output_schema: serde_json::Value,
 }
 
 impl PureReasoning {
-    /// Validates consent and the single-object prompt before constructing a turn.
+    /// Validates consent and a non-empty prompt before constructing a turn.
     ///
     /// # Errors
     ///
     /// Returns `CONSENT_MISSING` for an empty destination field and `INVALID_INPUT`
-    /// when the prompt is not exactly one JSON object.
+    /// when the prompt is empty or whitespace-only.
     pub fn new(
         destination: Destination,
         prompt: String,
@@ -139,9 +154,7 @@ impl PureReasoning {
         if destination.has_blank_field() {
             return Err(Refused::from(Refusal::ConsentMissing));
         }
-        let parsed: serde_json::Value =
-            serde_json::from_str(&prompt).map_err(|_| Refused::from(Refusal::InvalidInput))?;
-        if !parsed.is_object() {
+        if prompt.trim().is_empty() {
             return Err(Refused::from(Refusal::InvalidInput));
         }
         Ok(Self {
@@ -177,6 +190,8 @@ pub enum PermissionMode {
     DenyAll,
     /// Accept every permission request the driver routes.
     AllowAll,
+    /// Defer to the host's own permission behavior.
+    Default,
 }
 
 /// The calling mode a session is admitted for.
@@ -474,6 +489,37 @@ pub trait FrameSink: Send + Sync {
     fn push(&self, frame: TurnFrame) -> Result<(), Refused>;
 }
 
+impl FrameSink for () {
+    fn push(&self, _frame: TurnFrame) -> Result<(), Refused> {
+        Ok(())
+    }
+}
+
+impl<F> FrameSink for F
+where
+    F: Fn(TurnFrame) + Send + Sync,
+{
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        self(frame);
+        Ok(())
+    }
+}
+
+impl FrameSink for std::sync::Mutex<Vec<TurnFrame>> {
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        self.lock()
+            .map_err(|_| Refused::from(Refusal::Internal))?
+            .push(frame);
+        Ok(())
+    }
+}
+
+impl FrameSink for std::sync::Arc<std::sync::Mutex<Vec<TurnFrame>>> {
+    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        (&**self).push(frame)
+    }
+}
+
 /// A concrete headless driver implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -602,6 +648,12 @@ pub struct SessionOptions {
     pub mcp_servers: Vec<McpServer>,
 }
 
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self::new(PathBuf::new())
+    }
+}
+
 impl SessionOptions {
     /// Creates default agentic options with `DenyAll`, no timeout, model, resume or MCP servers.
     #[must_use]
@@ -665,7 +717,7 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
     options: &SessionOptions,
 ) -> Result<(), Refused> {
     if options.profile != SessionProfile::Agentic
-        && (options.permission_mode != PermissionMode::DenyAll
+        && (options.permission_mode == PermissionMode::AllowAll
             || options.resume.is_some()
             || !options.mcp_servers.is_empty())
     {
@@ -881,6 +933,9 @@ pub trait Driver: Send + Sync {
     }
     /// Opens a session for a verified runtime after shared admission.
     ///
+    /// Implementations must validate the options before spawning and apply
+    /// the session timeout through [`admit`] and [`bound_session`].
+    ///
     /// # Errors
     ///
     /// Returns a deterministic refusal when admission fails or the session
@@ -890,24 +945,46 @@ pub trait Driver: Send + Sync {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
-    ) -> Result<Box<dyn Session>, Refused> {
-        validate_admission(self, &options)?;
-        let timeout = options.timeout;
-        let session = self.open_raw(runtime, registry, options).await?;
-        Ok(Box::new(crate::hub::BoundedSession::new(session, timeout)))
-    }
-    /// Raw internal seam: opens the driver session without admission or
-    /// timeout wrapping. Callers must use [`Driver::open`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a deterministic refusal when the session cannot be opened.
-    async fn open_raw(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-        options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused>;
+}
+
+/// Admits options, applies the shared timeout and wraps the returned session.
+///
+/// Custom [`Driver`] implementations can use this helper from their [`Driver::open`].
+///
+/// # Errors
+///
+/// Returns the admission refusal or the raw open refusal.
+pub async fn open_bounded<D, F, Fut>(
+    driver: &D,
+    options: SessionOptions,
+    raw: F,
+) -> Result<Box<dyn Session>, Refused>
+where
+    D: Driver + ?Sized,
+    F: FnOnce(SessionOptions) -> Fut,
+    Fut: Future<Output = Result<Box<dyn Session>, Refused>>,
+{
+    let timeout = admit(driver, &options)?;
+    let session = raw(options).await?;
+    Ok(bound_session(session, timeout))
+}
+
+/// Validates options and returns the session timeout to apply.
+pub(crate) fn admit<D: Driver + ?Sized>(
+    driver: &D,
+    options: &SessionOptions,
+) -> Result<Option<Duration>, Refused> {
+    validate_admission(driver, options)?;
+    Ok(options.timeout)
+}
+
+/// Wraps a driver session with the single shared timeout.
+pub(crate) fn bound_session(
+    session: Box<dyn Session>,
+    timeout: Option<Duration>,
+) -> Box<dyn Session> {
+    Box::new(crate::hub::BoundedSession::new(session, timeout))
 }
 
 /// A live headless session owned by one driver.
@@ -986,7 +1063,7 @@ mod tests {
             Err(Refusal::Unsupported.into())
         }
 
-        async fn open_raw(
+        async fn open(
             &self,
             _runtime: &RuntimeHandle,
             _registry: &RuntimeRegistry,
@@ -1077,7 +1154,7 @@ mod tests {
             Err(Refusal::Unsupported.into())
         }
 
-        async fn open_raw(
+        async fn open(
             &self,
             _runtime: &RuntimeHandle,
             _registry: &RuntimeRegistry,

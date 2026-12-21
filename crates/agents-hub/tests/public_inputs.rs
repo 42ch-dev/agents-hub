@@ -54,7 +54,7 @@ impl Driver for ExternalDriver {
         Ok(fixture_report(runtime))
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,

@@ -618,7 +618,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         : requestedPolicy === "allowAll"
           ? "allowAll"
           : "denyAll";
-    const contract: ContractView = { profile: requestedProfile };
+    const contract: ContractView = { profile: requestedProfile, timeoutMs: 30_000 };
     if (requestedProfile === "agentic" && requestedPolicy !== "none") {
       contract.permissionMode = requestedMode ?? "denyAll";
     }

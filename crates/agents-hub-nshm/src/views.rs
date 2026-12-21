@@ -382,6 +382,9 @@ pub enum PermissionMode {
     DenyAll,
     /// Accept every permission request the driver routes.
     AllowAll,
+    /// Defer to the host's own permission behavior.
+    #[prop(rename = "default")]
+    Default,
 }
 
 impl From<PermissionMode> for agents_hub::PermissionMode {
@@ -389,6 +392,7 @@ impl From<PermissionMode> for agents_hub::PermissionMode {
         match mode {
             PermissionMode::DenyAll => Self::DenyAll,
             PermissionMode::AllowAll => Self::AllowAll,
+            PermissionMode::Default => Self::Default,
         }
     }
 }
@@ -398,6 +402,7 @@ impl From<agents_hub::PermissionMode> for PermissionMode {
         match mode {
             agents_hub::PermissionMode::DenyAll => Self::DenyAll,
             agents_hub::PermissionMode::AllowAll => Self::AllowAll,
+            agents_hub::PermissionMode::Default => Self::Default,
         }
     }
 }
@@ -407,7 +412,7 @@ impl From<agents_hub::PermissionMode> for PermissionMode {
 #[prop(exact)]
 pub struct ContractView {
     /// Requested profile.
-    pub profile: String,
+    pub profile: SessionProfileView,
     /// Optional permission mode for an agentic session; absent means deny all.
     pub permission_mode: Option<PermissionMode>,
     /// Working directory override for this session.
@@ -426,8 +431,8 @@ pub struct ContractView {
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
 pub struct TurnRequestView {
-    /// Requested profile.
-    pub profile: String,
+    /// Requested profile; omitted means the session's bound profile.
+    pub profile: Option<SessionProfileView>,
     /// Consent destination for a sealed turn.
     pub consent: Option<DestinationView>,
     /// Prompt sent to the harness.
@@ -446,12 +451,24 @@ pub struct StopView {
     pub code: Option<RefusalCode>,
 }
 
+/// Reported token usage for one completed turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
+#[prop(exact)]
+pub struct UsageView {
+    /// Input tokens consumed.
+    pub input_tokens: u64,
+    /// Output tokens produced.
+    pub output_tokens: u64,
+}
+
 /// Exactly one final turn outcome.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
 pub struct TurnOutcomeView {
     /// Stable stop information.
     pub stop: StopView,
+    /// Token usage when the transport reported it.
+    pub usage: Option<UsageView>,
 }
 
 impl From<TurnOutcome> for TurnOutcomeView {
@@ -467,6 +484,10 @@ impl From<TurnOutcome> for TurnOutcomeView {
                 reason: reason.to_owned(),
                 code,
             },
+            usage: outcome.usage.map(|usage| UsageView {
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+            }),
         }
     }
 }

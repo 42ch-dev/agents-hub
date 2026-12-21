@@ -182,11 +182,8 @@ impl Fixture {
     }
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 #[derive(Default)]

@@ -200,11 +200,8 @@ async fn open_hub_session(fixture: &Fixture, options: SessionOptions) -> Box<dyn
         .expect("open hub session")
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 struct FixtureEnv;
@@ -2407,7 +2404,7 @@ async fn codex_direct_open_validates_resume_and_mcp_before_spawn() {
         (
             "mcp env key",
             SessionOptions {
-                mcp_servers: vec![stdio_server("probe", "python3", &[], &["OPENAI_API_KEY"])],
+                mcp_servers: vec![stdio_server("probe", "python3", &[], &["PATH"])],
                 ..SessionOptions::new(fixture.home.clone())
             },
         ),
@@ -2436,7 +2433,7 @@ async fn codex_direct_open_validates_resume_and_mcp_before_spawn() {
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
         assert!(!error.message.contains("bad token"), "{label}");
-        assert!(!error.message.contains("OPENAI_API_KEY"), "{label}");
+        assert!(!error.message.contains("PATH"), "{label}");
         assert!(
             !fixture.home.join("pids").exists(),
             "{label} spawned fixture"

@@ -561,14 +561,29 @@ async fn read_catalog(
     registry: &RuntimeRegistry,
     timeouts: Timeouts,
     catalog_home: Option<&Path>,
+    require_catalog_binding: bool,
 ) -> Result<ModelCatalog, Refused> {
     let verified = registry.resolve(runtime)?;
     registry.revalidate(runtime)?;
-    let catalog = verified
-        .catalog_binding()
-        .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?;
-    if !matches!(&catalog.transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL)
-    {
+    let transport = if require_catalog_binding {
+        verified
+            .catalog_binding()
+            .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no catalog binding"))?
+            .transport
+            .clone()
+    } else {
+        verified
+            .binding_for_profile(SessionProfile::PureReasoning)
+            .ok_or_else(|| {
+                refused(
+                    Refusal::Unsupported,
+                    "runtime has no PureReasoning binding",
+                )
+            })?
+            .transport
+            .clone()
+    };
+    if !matches!(&transport, Transport::Rpc { protocol, .. } if protocol.as_str() == RPC_PROTOCOL) {
         return Err(refused(
             Refusal::Unsupported,
             "runtime transport is not omp RPC",
@@ -777,15 +792,31 @@ impl Driver for OmpRpcDriver {
 
     async fn probe(
         &self,
-        _runtime: &RuntimeHandle,
-        _registry: &RuntimeRegistry,
-        _profile: SessionProfile,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        // Launch argv pins a consented provider/model; probe carries no consent.
-        Err(refused(
-            Refusal::ConsentMissing,
-            "omp RPC probe requires a consent destination before launch",
-        ))
+        if profile != SessionProfile::PureReasoning {
+            return Err(refused(
+                Refusal::Unsupported,
+                "omp RPC supports only PureReasoning sessions",
+            ));
+        }
+        let started = Instant::now();
+        read_catalog(runtime, registry, self.timeouts, None, false).await?;
+        let support = self.support();
+        Ok(ProbeReport {
+            runtime: runtime.clone(),
+            driver: DriverId::OmpRpc,
+            profile,
+            negotiated: support.to_capabilities(),
+            support,
+            supported_profiles: vec![SessionProfile::PureReasoning],
+            pure_reasoning_support: pure_reasoning_support(),
+            structured_shot_support: self.structured_shot_support(),
+            host_auth: CapabilitySupport::Supported,
+            handshake: started.elapsed(),
+        })
     }
 
     async fn list_models(
@@ -793,16 +824,18 @@ impl Driver for OmpRpcDriver {
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
     ) -> Result<ModelCatalog, Refused> {
-        read_catalog(runtime, registry, self.timeouts, None).await
+        read_catalog(runtime, registry, self.timeouts, None, true).await
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        self.open_with_isolation(runtime, registry, options, false)
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session = self.open_with_isolation(runtime, registry, options, false)?;
+        Ok(crate::contracts::bound_session(session, timeout))
     }
 }
 
@@ -859,18 +892,22 @@ impl Driver for OmpRpcCatalogDriver {
             registry,
             self.timeouts,
             Some(self.catalog_home.as_path()),
+            true,
         )
         .await
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        self.base()
-            .open_with_isolation(runtime, registry, options, true)
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session = self
+            .base()
+            .open_with_isolation(runtime, registry, options, true)?;
+        Ok(crate::contracts::bound_session(session, timeout))
     }
 }
 

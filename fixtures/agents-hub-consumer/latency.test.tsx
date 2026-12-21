@@ -40,7 +40,7 @@ async function measuredTurn(session: Session, prompt: string, hang: boolean): Pr
   expect(session.beginLatencyTurn()).toBe(0);
   const gate = Promise.withResolvers<void>();
   let frames = 0;
-  const outcomePromise = session.turn({ profile: "latency", prompt }, (frame: FrameView) => {
+  const outcomePromise = session.turn({ prompt }, (frame: FrameView) => {
     frames += 1;
     session.ackLatencyFrame(frame.seq);
     if (hang && frames === 1) gate.resolve();
@@ -66,7 +66,7 @@ test("real process driver stream/cancel latency", async () => {
   expect(runtime).toBeDefined();
   console.log(`LATENCY_RUN_ID ${RUN_ID}`);
   console.log(`LATENCY_ENV os=${process.platform} arch=${process.arch} warmup=1 stream_samples=${SAMPLES} cancel_samples=${SAMPLES} frames=${FRAMES} producer_interval_ms=5 clock=rust-instant`);
-  const session = await hub.openSession(runtime!, { profile: "latency" });
+  const session = await hub.openSession(runtime!, { profile: "agentic" });
 
   const warmup = await measuredTurn(session, JSON.stringify({ frames: FRAMES }), false);
   expect(warmup.outcome.stop.reason).toBe("end_turn");

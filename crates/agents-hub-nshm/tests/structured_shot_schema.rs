@@ -143,7 +143,7 @@ async fn structured_shot_turn_request_uses_session_timeout_only() {
         hub.clone(),
         runtime,
         ContractView {
-            profile: "structured_shot".to_owned(),
+            profile: agents_hub_nshm::SessionProfileView::StructuredShot,
             permission_mode: None,
             cwd: None,
             timeout_ms: None,
@@ -157,12 +157,16 @@ async fn structured_shot_turn_request_uses_session_timeout_only() {
     let session = Instance::new(session);
     let host = JsonTestHost::new();
     let request = TurnRequestView {
-        profile: "structured_shot".to_owned(),
+        profile: Some(agents_hub_nshm::SessionProfileView::StructuredShot),
         consent: None,
         prompt: "task".to_owned(),
         output_schema: Some(json!({"type": "object"})),
     };
-    let outcome = Session::turn(session.clone(), request, noop_frame_callback(&host))
+    let outcome = Session::turn(
+        session.clone(),
+        request,
+        Some(noop_frame_callback(&host)),
+    )
         .await
         .expect("structured shot turn uses the session timeout");
     assert_eq!(outcome.stop.reason, "end_turn");

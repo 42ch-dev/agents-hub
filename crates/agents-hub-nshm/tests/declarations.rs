@@ -72,7 +72,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
         "registerAcpAgent(spec: AcpAgentSpecView): Promise<RuntimeView>",
         "close(): Promise<void>",
-        "turn(request: TurnRequestView, onFrame: (onFrame: FrameView) => void): Promise<TurnOutcomeView>",
+        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
         "cancel(): Promise<void>",
         "close(): Promise<ReclaimProofView>",
     ] {
@@ -91,7 +91,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "missing capability field:\n{dts}"
     );
     assert!(
-        dts.contains("export type PermissionMode = \"denyAll\" | \"allowAll\";"),
+        dts.contains("export type PermissionMode = \"denyAll\" | \"allowAll\" | \"default\";"),
         "missing PermissionMode union declaration:\n{dts}"
     );
     assert!(
@@ -132,7 +132,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         dts.contains("spellings: (SpellingView)[]"),
         "missing discovery spellings declaration:\n{dts}"
     );
-    let expectations: [(&str, &[&str]); 17] = [
+    let expectations: [(&str, &[&str]); 18] = [
         ("SpellingView", &["spelling: string;", "entry: string;"]),
         (
             "CapabilityView",
@@ -254,7 +254,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         (
             "ContractView",
             &[
-                "profile: string;",
+                "profile: SessionProfileView;",
                 "permissionMode?: PermissionMode | null;",
                 "cwd?: string | null;",
                 "timeoutMs?: number | null;",
@@ -266,11 +266,15 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         (
             "TurnRequestView",
             &[
-                "profile: string;",
+                "profile?: SessionProfileView | null;",
                 "consent?: DestinationView | null;",
                 "prompt: string;",
                 "outputSchema?: unknown | null;",
             ],
+        ),
+        (
+            "UsageView",
+            &["inputTokens: number;", "outputTokens: number;"],
         ),
     ];
     for (interface, expected) in expectations {

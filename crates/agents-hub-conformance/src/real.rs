@@ -2263,19 +2263,8 @@ fn active_pi() -> Option<ActiveDriver> {
     None
 }
 
-#[cfg(unix)]
 fn current_uid() -> u32 {
-    // SAFETY: geteuid has no arguments or mutable memory and always succeeds.
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
-    // SAFETY: the declaration above matches the platform C signature.
-    unsafe { geteuid() }
-}
-
-#[cfg(not(unix))]
-fn current_uid() -> u32 {
-    0
+    agents_hub::discovery::ProbeEnv::current().uid
 }
 
 #[cfg(test)]

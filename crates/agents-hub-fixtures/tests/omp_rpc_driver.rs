@@ -251,11 +251,8 @@ impl Fixture {
     }
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 #[derive(Default)]
@@ -480,11 +477,13 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         CapabilitySupport::NotImplemented
     );
     assert_eq!(driver.support().resume, CapabilitySupport::NotImplemented);
-    let error = driver
+    let report = driver
         .probe(&runtime, &registry, SessionProfile::PureReasoning)
         .await
-        .expect_err("probe has no consent destination");
-    assert_eq!(error.code, Refusal::ConsentMissing);
+        .expect("prompt-free auth probe");
+    assert_eq!(report.profile, SessionProfile::PureReasoning);
+    assert_eq!(report.driver, DriverId::OmpRpc);
+    assert_eq!(report.host_auth, CapabilitySupport::Supported);
 
     let caller = fixture.home.join("agentic-caller");
     fs::create_dir_all(&caller).expect("caller");

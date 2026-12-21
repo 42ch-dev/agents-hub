@@ -15,12 +15,8 @@ use agents_hub::{
     SessionProfile, Transport, VerifiedBinding,
 };
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 struct Fixture {
@@ -125,7 +121,7 @@ impl Driver for RecordingDriver {
         })
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
@@ -190,8 +186,8 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
     push("relative program", |spec| {
         spec.program = "bin/tool".to_owned()
     });
-    push("absolute program", |spec| {
-        spec.program = "/usr/bin/env".to_owned()
+    push("absolute traversal program", |spec| {
+        spec.program = "/usr/bin/../bin/env".to_owned()
     });
     push("long program", |spec| spec.program = "p".repeat(257));
     push("nul in argv", |spec| {
@@ -262,6 +258,39 @@ async fn spec_validation_rejects_bad_id_program_argv_and_client_info() {
         assert_eq!(probe_calls.load(Ordering::SeqCst), 0, "{label}");
         assert!(hub.registry().list().is_empty(), "{label}");
     }
+}
+
+#[tokio::test]
+async fn registration_accepts_a_trusted_absolute_program_path() {
+    let fixture = Fixture::new();
+    let program = fixture.write_program("absolute-custom-acp", "#!/bin/sh\nexit 0\n", 0o775);
+    let (hub, open_calls, probe_calls, _) = recording_hub(&fixture.cwd);
+    let mut spec = baseline_spec(program.to_str().expect("utf8 program path"));
+    spec.program = program.to_string_lossy().into_owned();
+    spec.id = "absolute-custom-acp".to_owned();
+    let handle = hub
+        .register_acp_agent(spec.clone(), &fixture.env())
+        .await
+        .expect("trusted absolute program registers");
+    let verified = hub.registry().resolve(&handle).expect("resolve");
+    assert_eq!(
+        verified.canonical,
+        std::fs::canonicalize(&program).expect("canonical program")
+    );
+    assert_eq!(open_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).expect("world-writable");
+    let error = hub
+        .register_acp_agent(
+            AcpAgentSpec {
+                id: "absolute-untrusted".to_owned(),
+                ..spec
+            },
+            &fixture.env(),
+        )
+        .await
+        .expect_err("world-writable absolute program is refused");
+    assert_eq!(error.code, Refusal::UntrustedFile);
 }
 
 #[tokio::test]
@@ -370,7 +399,7 @@ async fn registration_reports_missing_and_untrusted_programs_without_host_paths(
         error.message
     );
 
-    fixture.write_program("untrusted-custom-acp", "#!/bin/sh\nexit 0\n", 0o775);
+    fixture.write_program("untrusted-custom-acp", "#!/bin/sh\nexit 0\n", 0o777);
     let error = hub
         .register_acp_agent(baseline_spec("untrusted-custom-acp"), &fixture.env())
         .await
@@ -386,7 +415,7 @@ async fn registration_reports_missing_and_untrusted_programs_without_host_paths(
 
     let interpreter = fixture.home.join("untrusted-interpreter");
     fs::write(&interpreter, "#!/bin/sh\nexit 0\n").expect("write interpreter");
-    fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o775)).expect("interpreter mode");
+    fs::set_permissions(&interpreter, fs::Permissions::from_mode(0o777)).expect("interpreter mode");
     fixture.write_program(
         "chain-custom-acp",
         &format!("#!{}\nexit 0\n", interpreter.display()),
@@ -417,8 +446,8 @@ async fn registration_reports_probe_failed_when_shell_batches_fail() {
     let error = hub
         .register_acp_agent(baseline_spec("\0"), &fixture.env())
         .await
-        .expect_err("nul program breaks every shell batch");
-    assert_eq!(error.code, Refusal::ProbeFailed, "{error}");
+        .expect_err("nul program is invalid input");
+    assert_eq!(error.code, Refusal::InvalidInput, "{error}");
     assert!(
         !error.message.contains(&fixture.root_path()),
         "{}",
@@ -605,7 +634,7 @@ async fn invalidated_registration_is_reverified_before_succeeding() {
         .await
         .expect("registration");
     hub.registry().invalidate(&handle);
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o775)).expect("program mode");
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).expect("program mode");
     let error = hub
         .register_acp_agent(spec, &fixture.env())
         .await

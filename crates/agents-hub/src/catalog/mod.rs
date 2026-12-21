@@ -346,31 +346,75 @@ pub fn safe_catalog_base_url(value: &str) -> bool {
                     return false;
                 }
                 if !segment.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+                    byte.is_ascii_alphanumeric()
+                        || matches!(
+                            byte,
+                            b'-' | b'_' | b'.' | b'~' | b':' | b'@' | b'!' | b'$'
+                                | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+                        )
                 }) {
                     return false;
                 }
-                if catalog_strict_credential_like(segment) {
+                if segment
+                    .split([':', '@'])
+                    .any(|part| catalog_credential_prefixed(part) || catalog_strict_credential_word(part))
+                    || catalog_long_unbroken_alnum(segment)
+                {
                     return false;
                 }
             }
         }
     }
     if let Some(query) = query {
-        let Some(version) = query.strip_prefix("api-version=") else {
-            return false;
-        };
-        if version.is_empty()
-            || version.len() > MAX_CATALOG_QUERY_VALUE_BYTES
-            || !version
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-            || catalog_strict_credential_like(version)
-        {
-            return false;
+        for pair in query.split('&') {
+            let Some((key, value)) = pair.split_once('=') else {
+                return false;
+            };
+            if key.is_empty()
+                || value.is_empty()
+                || value.len() > MAX_CATALOG_QUERY_VALUE_BYTES
+                || !key.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                })
+                || catalog_sensitive_query_key(key)
+                || !value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'.' | b'_' | b'-' | b'~' | b':' | b',')
+                })
+            {
+                return false;
+            }
+            if catalog_strict_credential_like(value) {
+                return false;
+            }
         }
     }
     true
+}
+
+fn catalog_sensitive_query_key(key: &str) -> bool {
+    let compact: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
+    matches!(
+        compact.as_str(),
+        "sig"
+            | "signature"
+            | "key"
+            | "apikey"
+            | "token"
+            | "accesstoken"
+            | "authtoken"
+            | "secret"
+            | "auth"
+            | "authorization"
+            | "password"
+            | "passwd"
+            | "credential"
+            | "credentials"
+    ) || catalog_credential_word(key)
 }
 
 /// A fresh private working directory for one headless catalog call.
@@ -461,6 +505,8 @@ mod tests {
             "http://[::1]:8080/v1",
             "https://example.test/openai?api-version=2024-06-01",
             "https://host/?api-version=2024-06-01",
+            "https://gateway.example/v1/accounts/023e105f4ecef8ad9ca31a8372d0c353/openai?region=us-east-1&api-version=2024-06-01",
+            "https://gateway.example/v1/models/gemini-2.0-flash:generateContent",
         ] {
             assert!(
                 safe_catalog_base_url(value),
@@ -474,7 +520,7 @@ mod tests {
         let lowercase40 = "a".repeat(40);
         let lowercase48 = "a".repeat(48);
         let mixed = format!("aB3{}", "a".repeat(29));
-        let lowercase_path = format!("https://host/{lowercase40}");
+        let lowercase_path = format!("https://host/{lowercase48}");
         for value in [
             "sk-proj-abcdef",
             "sk-aaaaaaaaaaaaaaaaa",

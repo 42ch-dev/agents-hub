@@ -816,6 +816,7 @@ const REFUSAL_MEMBERS: &[FieldPair] = &[
 const PERMISSION_MODE_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::PermissionMode, DenyAll, "denyAll"),
     string_member!(agents_hub::PermissionMode, AllowAll, "allowAll"),
+    string_member!(agents_hub::PermissionMode, Default, "default"),
 ];
 
 const CAPABILITY_SUPPORT_MEMBERS: &[FieldPair] = &[
@@ -1289,9 +1290,24 @@ const PAIRS: &[Pair] = &[
         ],
     ),
     Pair::dto(
+        "Usage",
+        "UsageView",
+        &[
+            field!(agents_hub::Usage, input_tokens, "inputTokens: number"),
+            field!(agents_hub::Usage, output_tokens, "outputTokens: number"),
+        ],
+    ),
+    Pair::dto(
         "TurnOutcome",
         "TurnOutcomeView",
-        &[field!(agents_hub::TurnOutcome, stop, "stop: StopView")],
+        &[
+            field!(agents_hub::TurnOutcome, stop, "stop: StopView"),
+            field!(
+                agents_hub::TurnOutcome,
+                usage,
+                "usage?: UsageView | null"
+            ),
+        ],
     ),
     Pair::dto(
         "ReclaimProof",
@@ -1354,7 +1370,11 @@ const PAIRS: &[Pair] = &[
         "ContractView",
         "ContractView",
         &[
-            field!(agents_hub_nshm::ContractView, profile, "profile: string"),
+            field!(
+                agents_hub_nshm::ContractView,
+                profile,
+                "profile: SessionProfileView"
+            ),
             field!(
                 agents_hub_nshm::ContractView,
                 permission_mode,
@@ -1409,7 +1429,11 @@ const PAIRS: &[Pair] = &[
         "TurnRequestView",
         "TurnRequestView",
         &[
-            field!(agents_hub_nshm::TurnRequestView, profile, "profile: string"),
+            field!(
+                agents_hub_nshm::TurnRequestView,
+                profile,
+                "profile?: SessionProfileView | null"
+            ),
             field!(
                 agents_hub_nshm::TurnRequestView,
                 consent,
@@ -1460,7 +1484,7 @@ const PAIRS: &[Pair] = &[
     Pair::method(
         "Session::turn",
         "Session::turn",
-        "turn(request: TurnRequestView, onFrame: (onFrame: FrameView) => void): Promise<TurnOutcomeView>",
+        "turn(request: TurnRequestView, onFrame?: ((onFrame: FrameView) => void) | null): Promise<TurnOutcomeView>",
     ),
     Pair::method(
         "Session::cancel",
@@ -1475,6 +1499,10 @@ const PAIRS: &[Pair] = &[
 ];
 
 const RUST_ONLY: &[(&str, &str)] = &[
+    (
+        "AgentsHub::discover_default",
+        "Rust convenience wrapper over discover with ProbeEnv::current; NSHM uses discover()",
+    ),
     (
         "classify",
         "core facade classification consumed by NSHM AgentsHub::discover; not a JS export",
@@ -1562,7 +1590,6 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("Sdk", "Rust-only native SDK identifier"),
     ("DriverId", "Rust-only driver identifier"),
     ("AgenticSession", "Rust-only resident session contract"),
-    ("Usage", "Rust-only turn token usage"),
     ("Transport", "Rust-only driver transport recipe"),
     ("AcpDriver", "feature-gated ACP driver"),
     ("AcpSession", "feature-gated ACP session"),
@@ -2446,7 +2473,7 @@ fn rust_projection_sources_are_anchored() {
 
     // NSHM input views -> their generated declarations
     let _ = |view: &agents_hub_nshm::ContractView| {
-        let _: &String = &view.profile;
+        let _: &agents_hub_nshm::SessionProfileView = &view.profile;
         let _: &Option<agents_hub_nshm::PermissionMode> = &view.permission_mode;
         let _: &Option<String> = &view.cwd;
         let _: &Option<u64> = &view.timeout_ms;
@@ -2487,7 +2514,7 @@ fn rust_projection_sources_are_anchored() {
     let _: fn(agents_hub_nshm::McpServerView) -> agents_hub::McpServer =
         agents_hub::McpServer::from;
     let _ = |view: &agents_hub_nshm::TurnRequestView| {
-        let _: &String = &view.profile;
+        let _: &Option<agents_hub_nshm::SessionProfileView> = &view.profile;
         let _: &Option<agents_hub_nshm::DestinationView> = &view.consent;
         let _: &String = &view.prompt;
         let _: &Option<serde_json::Value> = &view.output_schema;
@@ -2585,11 +2612,11 @@ fn capability_support_literals_match_core() {
     assert_eq!(table_literals, rust_literals);
 }
 
-const NSHM_ONLY_PROFILES: &[&str] = &["latency"];
+const NSHM_ONLY_PROFILES: &[&str] = &[];
 
 #[test]
 fn session_profile_literals_match_nshm_contract() {
-    let session_source = include_str!("../src/session.rs");
+    let session_source = include_str!("../src/views.rs");
     for profile in [
         agents_hub::SessionProfile::Agentic,
         agents_hub::SessionProfile::PureReasoning,

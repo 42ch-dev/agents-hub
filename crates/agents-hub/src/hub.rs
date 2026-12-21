@@ -152,6 +152,14 @@ impl AgentsHub {
         Ok(Discovery::run(&manifest, env, &Supervisor::new(), &self.registry).await)
     }
 
+    /// Runs discovery with the current process `ProbeEnv::current()`.
+    ///
+    /// # Errors
+    /// Returns `INTERNAL` when the built-in manifest is invalid.
+    pub async fn discover_default(&self) -> Result<DiscoveryReport, Refused> {
+        self.discover(&ProbeEnv::current()).await
+    }
+
     /// Registers a custom ACP agent subprocess after validation and trust checks.
     ///
     /// # Errors
@@ -186,78 +194,96 @@ impl AgentsHub {
                 args: spec.argv.clone(),
             },
         }];
-        let manifest = Manifest {
-            version: 2,
-            entries: vec![Entry {
-                id: spec.id.clone(),
-                display_name: None,
-                command: Some(spec.program.clone()),
-                aliases: Vec::new(),
-                bindings: bindings.clone(),
-                catalog: None,
-                probe: None,
-            }],
-        };
-        let staging = RuntimeRegistry::new();
-        let report = Discovery::run(&manifest, env, &Supervisor::new(), &staging).await;
-        let verdict = report
-            .candidates
-            .into_iter()
-            .next()
-            .map(|(_, verdict)| verdict);
-        let handle = match verdict {
-            Some(Discovered::Verified(staged)) => {
-                let program = staging
-                    .resolve(&staged)
-                    .map_err(|_| {
-                        refusal(
-                            Refusal::UntrustedFile,
-                            &spec.id,
-                            "program or shebang interpreter is not a trusted file",
-                        )
-                    })?
-                    .canonical
-                    .clone();
-                let verified = VerifiedRuntime::verify(spec.id.clone(), bindings, None, &program)
-                    .map_err(|_| {
-                    refusal(
-                        Refusal::UntrustedFile,
-                        &spec.id,
-                        "program or shebang interpreter is not a trusted file",
-                    )
-                })?;
-                self.registry
-                    .issue(verified.with_launch(spec.client_info.clone()))
-            }
-            Some(Discovered::NotInstalled) => {
-                return Err(refusal(
-                    Refusal::NotInstalled,
-                    &spec.id,
-                    "program is not installed on the login PATH",
-                ));
-            }
-            Some(Discovered::ProbeFailed(_)) => {
-                return Err(refusal(
-                    Refusal::ProbeFailed,
-                    &spec.id,
-                    "login PATH resolution probe failed",
-                ));
-            }
-            Some(Discovered::UntrustedFile(_)) => {
-                return Err(refusal(
+        let verified = if std::path::Path::new(&spec.program).is_absolute() {
+            VerifiedRuntime::verify(
+                spec.id.clone(),
+                bindings,
+                None,
+                std::path::Path::new(&spec.program),
+            )
+            .map_err(|_| {
+                refusal(
                     Refusal::UntrustedFile,
                     &spec.id,
                     "program or shebang interpreter is not a trusted file",
-                ));
-            }
-            None => {
-                return Err(refusal(
-                    Refusal::ProbeFailed,
-                    &spec.id,
-                    "login PATH resolution produced no verdict",
-                ));
+                )
+            })?
+        } else {
+            let manifest = Manifest {
+                version: 2,
+                entries: vec![Entry {
+                    id: spec.id.clone(),
+                    display_name: None,
+                    command: Some(spec.program.clone()),
+                    aliases: Vec::new(),
+                    bindings: bindings.clone(),
+                    catalog: None,
+                    probe: None,
+                }],
+            };
+            let staging = RuntimeRegistry::new();
+            let report = Discovery::run(&manifest, env, &Supervisor::new(), &staging).await;
+            let verdict = report
+                .candidates
+                .into_iter()
+                .next()
+                .map(|(_, verdict)| verdict);
+            match verdict {
+                Some(Discovered::Verified(staged)) => {
+                    let program = staging
+                        .resolve(&staged)
+                        .map_err(|_| {
+                            refusal(
+                                Refusal::UntrustedFile,
+                                &spec.id,
+                                "program or shebang interpreter is not a trusted file",
+                            )
+                        })?
+                        .canonical
+                        .clone();
+                    VerifiedRuntime::verify(spec.id.clone(), bindings, None, &program).map_err(
+                        |_| {
+                            refusal(
+                                Refusal::UntrustedFile,
+                                &spec.id,
+                                "program or shebang interpreter is not a trusted file",
+                            )
+                        },
+                    )?
+                }
+                Some(Discovered::NotInstalled) => {
+                    return Err(refusal(
+                        Refusal::NotInstalled,
+                        &spec.id,
+                        "program is not installed on the login PATH",
+                    ));
+                }
+                Some(Discovered::ProbeFailed(_)) => {
+                    return Err(refusal(
+                        Refusal::ProbeFailed,
+                        &spec.id,
+                        "login PATH resolution probe failed",
+                    ));
+                }
+                Some(Discovered::UntrustedFile(_)) => {
+                    return Err(refusal(
+                        Refusal::UntrustedFile,
+                        &spec.id,
+                        "program or shebang interpreter is not a trusted file",
+                    ));
+                }
+                None => {
+                    return Err(refusal(
+                        Refusal::ProbeFailed,
+                        &spec.id,
+                        "login PATH resolution produced no verdict",
+                    ));
+                }
             }
         };
+        let handle = self
+            .registry
+            .issue(verified.with_launch(spec.client_info.clone()));
         registered.insert(spec.id.clone(), (spec, handle.clone()));
         Ok(handle)
     }
@@ -472,18 +498,23 @@ impl AgentsHub {
         runtime: &RuntimeHandle,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        let mut options = options;
+        if options.cwd.as_os_str().is_empty() {
+            options.cwd = self.cwd.clone();
+        }
         let cwd = canonical_cwd(&options.cwd)?;
         let driver = self.profile_driver(runtime, options.profile)?;
-        let timeout = options.timeout;
-        let mut options = options;
         options.cwd = cwd;
         let profile = options.profile;
         crate::contracts::validate_admission(&*driver, &options)?;
         let driver_id = driver.id();
-        let session = driver.open_raw(runtime, &self.registry, options).await.map_err(|error| {
-            self.record_open_auth_failure(runtime, profile, &error);
-            error
-        })?;
+        let session = driver
+            .open(runtime, &self.registry, options)
+            .await
+            .map_err(|error| {
+                self.record_open_auth_failure(runtime, profile, &error);
+                error
+            })?;
         let binding = self
             .registry
             .resolve(runtime)?
@@ -491,14 +522,12 @@ impl AgentsHub {
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?
             .id
             .clone();
-        Ok(Box::new(
-            BoundedSession::new(session, timeout).with_auth(
-                Arc::clone(&self.host_auth),
-                runtime.clone(),
-                binding,
-                driver_id,
-            ),
-        ))
+        Ok(Box::new(BoundedSession::new(session, None).with_auth(
+            Arc::clone(&self.host_auth),
+            runtime.clone(),
+            binding,
+            driver_id,
+        )))
     }
 }
 
@@ -907,7 +936,7 @@ mod tests {
             Ok(ModelCatalog::readonly(source, Vec::new(), "stub"))
         }
 
-        async fn open_raw(
+        async fn open(
             &self,
             _runtime: &RuntimeHandle,
             _registry: &RuntimeRegistry,

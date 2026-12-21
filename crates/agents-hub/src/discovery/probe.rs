@@ -48,6 +48,26 @@ pub struct ProbeEnv {
     pub env: HashMap<String, String>,
 }
 
+impl ProbeEnv {
+    /// Captures the current process identity, HOME, shell and discovery variables.
+    #[must_use]
+    pub fn current() -> Self {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
+        let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
+        let env = ["PATH", "VOLTA_HOME", "NVM_DIR"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
+            .collect();
+        Self {
+            shell: PathBuf::from(shell),
+            home,
+            uid: rustix::process::geteuid().as_raw(),
+            deadline: Duration::from_secs(5),
+            env,
+        }
+    }
+}
+
 /// One discovery batch, including an opt-in `/bin/sh` fallback.
 #[derive(Debug, Clone)]
 pub enum ShellAnswer {
@@ -535,25 +555,25 @@ mod tests {
                 .expect_err("non-executable")
                 .contains("not executable")
         );
-        for mode in [0o755, 0o775, 0o757] {
+        for mode in [0o755, 0o775] {
             fs::set_permissions(&executable, fs::Permissions::from_mode(mode)).expect("set mode");
             let result = trusted_file(&executable, current_uid());
-            if mode == 0o755 {
-                assert!(result.is_ok(), "{result:?}");
-                if current_uid() != 0 {
-                    assert!(
-                        trusted_file(&executable, current_uid() + 1)
-                            .expect_err("wrong owner")
-                            .contains("foreign owner")
-                    );
-                }
-            } else {
-                assert!(
-                    result
-                        .expect_err("writable file")
-                        .contains("group or other writable")
-                );
-            }
+            assert!(result.is_ok(), "{result:?}");
+        }
+        if current_uid() != 0 {
+            assert!(
+                trusted_file(&executable, current_uid() + 1)
+                    .expect_err("wrong owner")
+                    .contains("foreign owner")
+            );
+        }
+        for mode in [0o757, 0o777] {
+            fs::set_permissions(&executable, fs::Permissions::from_mode(mode)).expect("set mode");
+            assert!(
+                trusted_file(&executable, current_uid())
+                    .expect_err("world-writable file")
+                    .contains("world writable")
+            );
         }
     }
 
@@ -675,8 +695,7 @@ mod tests {
     }
 
     fn current_uid() -> u32 {
-        use rustix::process::geteuid;
-        geteuid().as_raw()
+        ProbeEnv::current().uid
     }
 
     #[test]

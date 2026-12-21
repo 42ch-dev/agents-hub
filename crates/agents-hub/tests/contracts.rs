@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agents_hub::{
-    AgenticSession, Attestation, Capabilities, CatalogSource, Destination, DriverId, McpServer,
-    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProfileBinding,
-    ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    SessionBounds, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
+    AgenticSession, Attestation, Capabilities, CatalogSource, Destination, DriverId, FrameSink,
+    McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
+    ProfileBinding, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Sdk, SessionBounds, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
     StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnHandle, readonly_reason,
     validate_mcp_server,
 };
@@ -457,7 +457,7 @@ fn prelude_checks_each_field_in_fail_closed_order() {
 }
 
 #[test]
-fn pure_reasoning_validates_consent_and_single_object_prompt() {
+fn pure_reasoning_validates_consent_and_accepts_plain_text_prompt() {
     for field in ["provider", "model_id", "api", "base_url"] {
         for blank in ["", " \t"] {
             let mut incomplete = destination();
@@ -477,13 +477,18 @@ fn pure_reasoning_validates_consent_and_single_object_prompt() {
             );
         }
     }
-    for prompt in ["", "not json", "[]", "null", "{} {}"] {
+    for prompt in ["", " \t\n"] {
         assert_eq!(
             PureReasoning::new(destination(), prompt.into(), json!({}))
                 .unwrap_err()
                 .code,
             Refusal::InvalidInput,
         );
+    }
+    for prompt in ["plain text prompt", "@mention", "[]", "{} {}"] {
+        let turn = PureReasoning::new(destination(), prompt.into(), json!({}))
+            .expect("non-empty prompt accepted");
+        assert_eq!(turn.prompt, prompt);
     }
     let turn = PureReasoning::new(
         destination(),
@@ -508,6 +513,52 @@ fn permission_mode_defaults_to_deny_all() {
     let mode = PermissionMode::default();
     assert_eq!(mode, PermissionMode::DenyAll);
     assert_ne!(mode, PermissionMode::AllowAll);
+    assert_ne!(mode, PermissionMode::Default);
+    assert_eq!(
+        serde_json::to_value(PermissionMode::Default).expect("serialize default mode"),
+        json!("default")
+    );
+}
+
+#[test]
+fn destination_builds_from_model_info_and_frame_sinks_accept_conveniences() {
+    let info = ModelInfo {
+        model_id: "model-1".to_owned(),
+        api: Some("responses".to_owned()),
+        base_url: Some("https://gateway.example/v1".to_owned()),
+    };
+    assert_eq!(
+        Destination::from_model_info("provider-1", &info),
+        Some(Destination {
+            provider: "provider-1".to_owned(),
+            model_id: "model-1".to_owned(),
+            api: "responses".to_owned(),
+            base_url: "https://gateway.example/v1".to_owned(),
+        })
+    );
+    assert_eq!(
+        Destination::from_model_info(
+            "provider-1",
+            &ModelInfo {
+                model_id: "model-1".to_owned(),
+                api: None,
+                base_url: Some("https://gateway.example/v1".to_owned()),
+            }
+        ),
+        None
+    );
+    let frame = TurnFrame::Text {
+        delta: "x".to_owned(),
+    };
+    ().push(frame.clone()).expect("unit sink");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let closure_seen = std::sync::Arc::clone(&seen);
+    let sink = move |frame: TurnFrame| closure_seen.lock().expect("seen lock").push(frame);
+    sink.push(frame.clone()).expect("closure sink");
+    assert_eq!(seen.lock().expect("seen lock").len(), 1);
+    let collected = std::sync::Mutex::new(Vec::new());
+    collected.push(frame.clone()).expect("vec sink");
+    assert_eq!(collected.lock().expect("vec lock").len(), 1);
 }
 
 #[test]
@@ -1032,7 +1083,7 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         ("dot program", ".".to_owned()),
         ("dotdot program", "..".to_owned()),
         ("relative program", "bin/tool".to_owned()),
-        ("absolute program", "/usr/bin/env".to_owned()),
+        ("traversal absolute program", "/usr/bin/../bin/env".to_owned()),
         ("long program", "p".repeat(257)),
         ("nul program", "bad\0program-marker".to_owned()),
     ] {
@@ -1068,18 +1119,6 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
     );
     assert_invalid(&duplicate, "duplicate env key", &["CUSTOM_MODE"]);
     for key in [
-        "OPENAI_API_KEY",
-        "SESSION_TOKEN",
-        "CLIENT_SECRET",
-        "AWS_CREDENTIAL",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_ACCESS_KEY",
-        "AZURE_KEY_ID",
-        "TLS_PRIVATE_KEY",
-        "SIGNING_KEY",
-        "DB_PASSWORD",
-        "DB_PASSWD",
-        "AUTH_HEADER",
         "PATH",
         "HOME",
         "XDG_CONFIG_HOME",
@@ -1092,6 +1131,22 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         let server = mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]);
         assert_invalid(&server, key, &[key]);
     }
+    for key in [
+        "OPENAI_API_KEY",
+        "SESSION_TOKEN",
+        "CLIENT_SECRET",
+        "AWS_CREDENTIAL",
+        "AWS_ACCESS_KEY_ID",
+        "DB_PASSWORD",
+        "AUTH_HEADER",
+    ] {
+        validate_mcp_server(&mcp_stdio(
+            "fixture-mcp",
+            Vec::new(),
+            vec![key.to_owned()],
+        ))
+        .expect("credential-shaped env key forwards by name only");
+    }
     for server in [too_many, long_arg, nul_arg, too_many_keys, duplicate] {
         let error = validate_mcp_server(&server).expect_err("invalid stdio");
         assert!(
@@ -1100,6 +1155,29 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
             error.message
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_server_validation_accepts_a_trusted_absolute_program_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let program = directory.path().join("mcp-tool");
+    std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write program");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o775))
+        .expect("group-writable mode");
+    let trusted = mcp_stdio(
+        program.to_str().expect("utf8 path"),
+        Vec::new(),
+        Vec::new(),
+    );
+    validate_mcp_server(&trusted).expect("trusted absolute program is allowed");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777))
+        .expect("world-writable mode");
+    let error = validate_mcp_server(&trusted).expect_err("world-writable absolute program");
+    assert_eq!(error.code, Refusal::UntrustedFile);
+    assert!(!error.message.contains(program.to_str().expect("utf8 path")));
 }
 
 #[test]

@@ -207,11 +207,8 @@ impl Fixture {
     }
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 #[derive(Default)]
@@ -1625,7 +1622,7 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
                 transport: McpTransport::Stdio {
                     command: "python3".to_owned(),
                     args: Vec::new(),
-                    env_keys: vec!["OPENAI_API_KEY".to_owned()],
+                    env_keys: vec!["PATH".to_owned()],
                 },
             }]),
         ),
@@ -1646,7 +1643,7 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
         assert!(!error.message.contains("bad token"), "{label}");
-        assert!(!error.message.contains("OPENAI_API_KEY"), "{label}");
+        assert!(!error.message.contains("PATH"), "{label}");
         assert!(!dir.join("fixture-args.json").exists(), "{label} spawned");
     }
     for (label, server) in [

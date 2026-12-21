@@ -826,12 +826,14 @@ impl Driver for OmpStructuredShotDriver {
         })
     }
 
-    async fn open_raw(
+    async fn open(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
+        let timeout = crate::contracts::admit(self, &options)?;
+        let session: Result<Box<dyn Session>, Refused> = async {
         if options.profile != SessionProfile::StructuredShot {
             return Err(Refusal::Unsupported.into());
         }
@@ -876,7 +878,9 @@ impl Driver for OmpStructuredShotDriver {
             execute_barrier: None,
             #[cfg(test)]
             reclaim_proof_override: None,
-        }))
+        }) as Box<dyn Session>)
+        }.await;
+        Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
 

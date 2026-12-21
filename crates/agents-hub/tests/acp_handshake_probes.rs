@@ -54,12 +54,8 @@ enum Outcome {
     HandshakeFailed(Refusal),
 }
 
-unsafe extern "C" {
-    fn geteuid() -> u32;
-}
-
 fn current_uid() -> u32 {
-    unsafe { geteuid() }
+    ProbeEnv::current().uid
 }
 
 fn manifest_for(tool: &str, command: &str, args: &[&str]) -> Manifest {

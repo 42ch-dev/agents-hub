@@ -84,8 +84,8 @@ pub use views::{
     McpTransportView, ModelCatalogView, ModelSelectionView, ModelView, OpenOptions, PermissionMode,
     ProbeView, ProfileBindingView, ProviderView, PureReasoningSupportView, ReclaimProofView,
     RefusalCode, RefusalProbe, RefusalView, RuntimeView, SessionProfileView, SpellingView,
-    StopView, StructuredShotSupportView, TurnOutcomeView, TurnRequestView, parse_refusal,
-    parse_runtime, refusal_to_js_error,
+    StopView, StructuredShotSupportView, TurnOutcomeView, TurnRequestView, UsageView,
+    parse_refusal, parse_runtime, refusal_to_js_error,
 };
 
 /// The native set imported as `agents-hub`.
@@ -161,11 +161,10 @@ impl AgentsHub {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
         let hub = this.with(|value| value.hub.clone());
-        let env = probe_env();
         let discover_hub = hub.clone();
         let (manifest, report) = nsh_core::element::background(async move {
             let manifest = discover_hub.manifest()?;
-            let report = discover_hub.discover(&env).await?;
+            let report = discover_hub.discover_default().await?;
             Ok::<_, Refused>((manifest, report))
         })
         .await
@@ -316,7 +315,7 @@ impl AgentsHub {
         let hub = this.with(|value| value.hub.clone());
         let spec: agents_hub::AcpAgentSpec = spec.into();
         let entry = spec.id.clone();
-        let env = probe_env();
+        let env = ProbeEnv::current();
         let handle =
             nsh_core::element::background(async move { hub.register_acp_agent(spec, &env).await })
                 .await
@@ -475,20 +474,7 @@ impl AgentsHub {
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
         let invalid = || refusal_to_js_error(Refused::from(Refusal::InvalidInput));
-        #[cfg(feature = "fixture")]
-        let is_latency = contract.profile == "latency";
-        #[cfg(not(feature = "fixture"))]
-        let is_latency = false;
-        let profile = if is_latency {
-            // The fixture-only latency profile uses the scripted driver's
-            // Agentic admission.
-            agents_hub::SessionProfile::Agentic
-        } else {
-            contract
-                .profile
-                .parse::<agents_hub::SessionProfile>()
-                .map_err(|_| invalid())?
-        };
+        let profile: agents_hub::SessionProfile = contract.profile.into();
         let timeout = contract.timeout_ms.map(Duration::from_millis);
         let permission_mode = contract
             .permission_mode
@@ -498,14 +484,14 @@ impl AgentsHub {
             .mcp_servers
             .map(|servers| servers.into_iter().map(Into::into).collect())
             .unwrap_or_default();
-        if (profile != agents_hub::SessionProfile::Agentic || is_latency)
-            && (permission_mode != agents_hub::PermissionMode::DenyAll
+        if profile != agents_hub::SessionProfile::Agentic
+            && (permission_mode == agents_hub::PermissionMode::AllowAll
                 || resume.is_some()
                 || !mcp_servers.is_empty())
         {
             return Err(invalid());
         }
-        if (profile == agents_hub::SessionProfile::PureReasoning || is_latency)
+        if profile == agents_hub::SessionProfile::PureReasoning
             && contract.model.is_some()
         {
             return Err(invalid());
@@ -546,21 +532,6 @@ impl AgentsHub {
     }
 }
 
-fn probe_env() -> ProbeEnv {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_owned());
-    let home = std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from);
-    ProbeEnv {
-        shell: PathBuf::from(shell),
-        home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: ["VOLTA_HOME", "NVM_DIR"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok().map(|value| (key.to_owned(), value)))
-            .collect(),
-    }
-}
-
 fn adaptation_view(
     entry: &agents_hub::manifest::Entry,
     adaptation: Adaptation,
@@ -590,22 +561,6 @@ fn driver_name(driver: DriverId) -> &'static str {
         DriverId::OmpStructuredShot => "omp_structured_shot",
         DriverId::PiRpc => "pi_rpc",
     }
-}
-
-#[cfg(unix)]
-fn current_uid() -> u32 {
-    // SAFETY: geteuid takes no arguments and has no memory-safety preconditions.
-    unsafe {
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        geteuid()
-    }
-}
-
-#[cfg(not(unix))]
-fn current_uid() -> u32 {
-    0
 }
 
 #[cfg(feature = "fixture")]
@@ -842,7 +797,7 @@ mod fixture {
                 ))
             }
         }
-        async fn open_raw(
+        async fn open(
             &self,
             _runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
@@ -1180,7 +1135,7 @@ mod tests {
     fn test_session(state: Arc<CancelState>) -> Instance<Session> {
         Instance::new(Session::new(
             Box::new(StubSession { state }),
-            "agentic".to_owned(),
+            SessionProfileView::Agentic,
         ))
     }
 
@@ -2350,16 +2305,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn current_uid_is_the_effective_uid() {
-        // SAFETY: geteuid takes no arguments and has no memory-safety preconditions.
-        unsafe extern "C" {
-            fn geteuid() -> u32;
-        }
-        assert_eq!(current_uid(), unsafe { geteuid() });
-    }
-
     #[test]
     fn probe_driver_names_are_snake_case() {
         for (driver, expected) in [
@@ -2507,17 +2452,20 @@ mod tests {
                 handshake: Duration::ZERO,
             })
         }
-        async fn open_raw(
+        async fn open(
             &self,
             _runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
             options: SessionOptions,
         ) -> Result<Box<dyn DriverSession>, Refused> {
-            self.state.opened.fetch_add(1, Ordering::SeqCst);
-            *self.state.last_mode.lock().expect("mode lock") = Some(options.permission_mode);
-            Ok(Box::new(BoundarySession {
-                state: self.state.clone(),
-            }))
+            agents_hub::open_bounded(self, options, |options| async move {
+                self.state.opened.fetch_add(1, Ordering::SeqCst);
+                *self.state.last_mode.lock().expect("mode lock") = Some(options.permission_mode);
+                Ok(Box::new(BoundarySession {
+                    state: self.state.clone(),
+                }) as Box<dyn DriverSession>)
+            })
+            .await
         }
     }
 
@@ -2643,7 +2591,7 @@ mod tests {
             instance.clone(),
             runtime.clone(),
             ContractView {
-                profile: "agentic".to_owned(),
+                profile: SessionProfileView::Agentic,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
@@ -2666,7 +2614,7 @@ mod tests {
             instance,
             runtime,
             ContractView {
-                profile: "agentic".to_owned(),
+                profile: SessionProfileView::Agentic,
                 permission_mode: Some(PermissionMode::AllowAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2697,7 +2645,7 @@ mod tests {
             instance.clone(),
             runtime.clone(),
             ContractView {
-                profile: "agentic".to_owned(),
+                profile: SessionProfileView::Agentic,
                 permission_mode: Some(PermissionMode::AllowAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2718,7 +2666,7 @@ mod tests {
             instance,
             runtime,
             ContractView {
-                profile: "pure_reasoning".to_owned(),
+                profile: SessionProfileView::PureReasoning,
                 permission_mode: Some(PermissionMode::DenyAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2755,7 +2703,7 @@ mod tests {
             instance.clone(),
             runtime,
             ContractView {
-                profile: "pure_reasoning".to_owned(),
+                profile: SessionProfileView::PureReasoning,
                 permission_mode: Some(PermissionMode::DenyAll),
                 cwd: None,
                 timeout_ms: None,
@@ -2805,7 +2753,7 @@ mod tests {
                 instance.clone(),
                 runtime.clone(),
                 ContractView {
-                    profile: "agentic".to_owned(),
+                    profile: SessionProfileView::Agentic,
                     permission_mode: mode,
                     cwd: None,
                     timeout_ms: None,
@@ -2955,7 +2903,7 @@ mod tests {
             instance.clone(),
             runtime,
             ContractView {
-                profile: "agentic".to_owned(),
+                profile: SessionProfileView::Agentic,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
@@ -2976,9 +2924,9 @@ mod tests {
             open_boundary_agentic("prepare-structured-shot").await;
         let error = Session::prepare_turn(
             &driver,
-            "structured_shot",
+            SessionProfileView::StructuredShot,
             TurnRequestView {
-                profile: "structured_shot".to_owned(),
+                profile: Some(SessionProfileView::StructuredShot),
                 consent: None,
                 prompt: r#"{"task":true}"#.to_owned(),
                 output_schema: None,
@@ -2989,9 +2937,9 @@ mod tests {
         assert_eq!(error.code(), Some("INVALID_INPUT"));
         let prepared = Session::prepare_turn(
             &driver,
-            "structured_shot",
+            SessionProfileView::StructuredShot,
             TurnRequestView {
-                profile: "structured_shot".to_owned(),
+                profile: Some(SessionProfileView::StructuredShot),
                 consent: None,
                 prompt: r#"{"task":true}"#.to_owned(),
                 output_schema: Some(json!({"type": "object"})),
@@ -3013,9 +2961,9 @@ mod tests {
         let (_session, driver, _state, _dir) = open_boundary_agentic("profile-mismatch").await;
         let error = Session::prepare_turn(
             &driver,
-            "agentic",
+            SessionProfileView::Agentic,
             TurnRequestView {
-                profile: "pure_reasoning".to_owned(),
+                profile: Some(SessionProfileView::PureReasoning),
                 consent: None,
                 prompt: "{}".to_owned(),
                 output_schema: None,
@@ -3026,9 +2974,9 @@ mod tests {
         assert_eq!(error.code(), Some("INVALID_INPUT"));
         let error = Session::prepare_turn(
             &driver,
-            "pure_reasoning",
+            SessionProfileView::PureReasoning,
             TurnRequestView {
-                profile: "agentic".to_owned(),
+                profile: Some(SessionProfileView::Agentic),
                 consent: None,
                 prompt: "hello".to_owned(),
                 output_schema: None,
@@ -3048,7 +2996,7 @@ mod tests {
             instance.clone(),
             runtime.clone(),
             ContractView {
-                profile: "pure_reasoning".to_owned(),
+                profile: SessionProfileView::PureReasoning,
                 permission_mode: Some(PermissionMode::AllowAll),
                 cwd: None,
                 timeout_ms: None,
@@ -3067,7 +3015,7 @@ mod tests {
             instance.clone(),
             runtime.clone(),
             ContractView {
-                profile: "pure_reasoning".to_owned(),
+                profile: SessionProfileView::PureReasoning,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
@@ -3085,25 +3033,11 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.code(), Some("INVALID_INPUT"));
-        let error = match AgentsHub::open_session(
-            instance,
-            runtime,
-            ContractView {
-                profile: "bogus".to_owned(),
-                permission_mode: None,
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-            },
+        let error = nsh_core::element::from_json::<ContractView>(
+            &serde_json::json!({"profile": "bogus"}),
         )
-        .await
-        {
-            Ok(_) => panic!("unknown profile must be refused"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        .expect_err("unknown profile must be refused");
+        assert!(error.0.contains("profile"), "unexpected: {}", error.0);
         assert_eq!(state.opened.load(Ordering::SeqCst), 0);
     }
 
@@ -3125,7 +3059,7 @@ mod tests {
             instance,
             runtime,
             ContractView {
-                profile: "agentic".to_owned(),
+                profile: SessionProfileView::Agentic,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: Some(20),
@@ -3139,9 +3073,9 @@ mod tests {
         let driver = session.session.clone();
         let request = Session::prepare_turn(
             &driver,
-            "agentic",
+            SessionProfileView::Agentic,
             TurnRequestView {
-                profile: "agentic".to_owned(),
+                profile: Some(SessionProfileView::Agentic),
                 consent: None,
                 prompt: "hang".to_owned(),
                 output_schema: None,
@@ -3196,7 +3130,7 @@ mod tests {
         };
         let instance = Instance::new(hub);
         let contract = |cwd: std::path::PathBuf| ContractView {
-            profile: "agentic".to_owned(),
+            profile: SessionProfileView::Agentic,
             permission_mode: None,
             cwd: Some(cwd.display().to_string()),
             timeout_ms: None,
@@ -3285,7 +3219,7 @@ mod tests {
                 Err(Refusal::Unsupported.into())
             }
 
-            async fn open_raw(
+            async fn open(
                 &self,
                 _runtime: &agents_hub::RuntimeHandle,
                 _registry: &RuntimeRegistry,
@@ -3395,7 +3329,7 @@ mod tests {
                     entry: "dispose-test".to_owned(),
                 },
                 ContractView {
-                    profile: "agentic".to_owned(),
+                    profile: SessionProfileView::Agentic,
                     permission_mode: None,
                     cwd: None,
                     timeout_ms: None,
@@ -3543,7 +3477,7 @@ done
                 entry: "omp".to_owned(),
             },
             ContractView {
-                profile: "pure_reasoning".to_owned(),
+                profile: SessionProfileView::PureReasoning,
                 permission_mode: None,
                 cwd: None,
                 timeout_ms: None,
@@ -3561,7 +3495,7 @@ done
 
     fn turn_request(consent: Option<DestinationView>) -> TurnRequestView {
         TurnRequestView {
-            profile: "pure_reasoning".to_owned(),
+                profile: Some(SessionProfileView::PureReasoning),
             consent,
             prompt: r#"{"hello":"world"}"#.to_owned(),
             output_schema: Some(serde_json::json!({"type": "object"})),
@@ -3585,7 +3519,7 @@ done
             open_omp_session(temp.path(), &prompt_log, "[]", MODEL, MODEL).await;
         let request = Session::prepare_turn(
             &driver_session,
-            "pure_reasoning",
+            SessionProfileView::PureReasoning,
             turn_request(Some(consent())),
         )
         .await
@@ -3635,7 +3569,7 @@ done
             .await;
             let request = Session::prepare_turn(
                 &driver_session,
-                "pure_reasoning",
+                SessionProfileView::PureReasoning,
                 turn_request(Some(consent())),
             )
             .await
@@ -3663,7 +3597,11 @@ done
         let prompt_log = temp.path().join("prompts.log");
         let (session, driver_session) =
             open_omp_session(temp.path(), &prompt_log, "[]", MODEL, MODEL).await;
-        let error = Session::prepare_turn(&driver_session, "pure_reasoning", turn_request(None))
+        let error = Session::prepare_turn(
+            &driver_session,
+            SessionProfileView::PureReasoning,
+            turn_request(None),
+        )
             .await
             .expect_err("missing consent");
         assert_eq!(error.code(), Some("CONSENT_MISSING"));
