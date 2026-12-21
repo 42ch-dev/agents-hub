@@ -70,8 +70,16 @@ conformance matrix only where binaries are installed. Absent or `unsupported` re
 are never passes, CI does not run real harness binaries, `claude` real conformance
 currently reports `unsupported`, and `pig` is detection-only (not a built-in harness).
 `omp-structured-shot` is **Supported** for schema-constrained output from deterministic
-fixture evidence; live authenticated `omp` yield and authentication-environment behavior
-remain **unverified**.
+fixture evidence (with `--model` selection, no-fallback overlay, multi-`agent_end`
+retry recovery, `result.details` envelope unwrapping, and sanitized stderr). Real-machine
+live verification passed for `omp` (`list_models`, host-auth `pure_reasoning`, bare
+unwrapped `structured_shot`, and `agentic` ACP within the `30s` session budget) and `dsh`
+(`agentic` `Official` via `--profile sdk --dump-config`), with clean `ReclaimProof`s.
+`codex` `list_models` passed (turns stalled past `60s` on this host after `thread/start`
+and `turn/start` succeeded); `opencode` `list_models` passed (`opencode acp` requires
+provider auth env vars not forwarded by `AcpDriver` for `0.1.0`); `kimi` `list_models`
+passed (upstream `kimi 2.7.2` ACP returned `end_turn` with zero message chunks);
+`claude` and `pi` are absent on this host (fixture-verified only).
 
 ## OS, shells and CI
 
@@ -101,11 +109,11 @@ table, platform matrix and workbench details.
 
 [`apps/workbench`](apps/workbench/README.md) is the Native Shell 0.10 desktop app
 `dev.42ch.agents-hub.workbench` for interactive discovery, capability inspection,
-probes and Agentic/PureReasoning sessions. StructuredShot support in the Workbench
-is not yet available. The existing build targets the previous structured-output
-API and is not compatible with the new NSHM contract until its migration lands.
-Its zero-cost Loopback/Mock mode uses the `127.0.0.1`-only helper at
-`apps/workbench/scripts/loopback-server.ts`.
+probes and Agentic, PureReasoning, and StructuredShot sessions. In **Real (default)**
+mode it uses the host catalog destination and passes the selected catalog `model` to
+`StructuredShot` sessions when supported by the binding driver (`codex`,
+`omp_structured_shot`, `dsh`, `claude`). Its zero-cost Loopback/Mock mode uses the
+`127.0.0.1`-only helper at `apps/workbench/scripts/loopback-server.ts`.
 
 ## Documentation
 

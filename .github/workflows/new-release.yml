@@ -145,6 +145,9 @@ jobs:
           # After both steps: a first release whose version is already current
           # changes no Cargo file but always writes the CHANGELOG section.
           git add Cargo.toml Cargo.lock crates/*/Cargo.toml CHANGELOG.md \
+            README.md README.zh-CN.md docs/hosts-and-platforms.md \
+            docs/quickstart-rust.md docs/quickstart-nshm.md \
+            crates/agents-hub/README.md crates/agents-hub-nshm/README.md \
             apps/*/nsh.json apps/*/nsh.lock examples/*/nsh.json examples/*/nsh.lock \
             fixtures/*/nsh.json fixtures/*/nsh.lock
           if git diff --cached --quiet; then

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -14,6 +15,7 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { DOC_VERSION_FILES, bumpVersion } from "./bump-version.mjs";
 import {
   renderRelease,
   unreleasedBody,
@@ -457,14 +459,14 @@ describe("release workflow", () => {
     assert.doesNotMatch(workflow, /^\s+group:\s*release-main\s*$/m);
   });
 
-  it("stages nsh manifests and locks in the release bump commit", () => {
+  it("stages nsh manifests, locks, and versioned docs in the release bump commit", () => {
     const workflow = readFileSync(
       join(SCRIPT_DIR, "../../.github/workflows/new-release.yml"),
       "utf8",
     );
     assert.match(
       workflow,
-      /apps\/\*\/nsh\.json apps\/\*\/nsh\.lock examples\/\*\/nsh\.json examples\/\*\/nsh\.lock \\\n\s+fixtures\/\*\/nsh\.json fixtures\/\*\/nsh\.lock/,
+      /README\.md README\.zh-CN\.md docs\/hosts-and-platforms\.md \\\n\s+docs\/quickstart-rust\.md docs\/quickstart-nshm\.md \\\n\s+crates\/agents-hub\/README\.md crates\/agents-hub-nshm\/README\.md \\\n\s+apps\/\*\/nsh\.json apps\/\*\/nsh\.lock examples\/\*\/nsh\.json examples\/\*\/nsh\.lock \\\n\s+fixtures\/\*\/nsh\.json fixtures\/\*\/nsh\.lock/,
     );
   });
 });
@@ -747,6 +749,104 @@ describe("bump-version", () => {
     assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), before.cargoLock);
     assert.equal(readFileSync(join(root, "apps/workbench/nsh.lock"), "utf8"), before.nshLock);
     assert.equal(readFileSync(badPath, "utf8"), "{ not json");
+  });
+
+  it("syncs all versioned docs so docs-drift passes on 0.1.0, patch, and prerelease moves", () => {
+    const sourceRoot = join(SCRIPT_DIR, "../..");
+    const root = mkdtempSync(join(tmpdir(), "agents-hub-release-docs-"));
+    tempDirs.push(root);
+    const skipNames = new Set([".git", "target", "node_modules", ".nsh", ".mstar"]);
+    cpSync(sourceRoot, root, {
+      recursive: true,
+      filter: (src) => {
+        const name = src.split(/[\\/]/).pop() ?? "";
+        return !skipNames.has(name);
+      },
+    });
+    initRepo(root);
+
+    const docsDrift = (targetRoot) =>
+      spawnSync(
+        process.execPath,
+        [join(SCRIPT_DIR, "../ci/docs-drift.mjs"), "--root", targetRoot],
+        { encoding: "utf8" },
+      );
+
+    // 0.1.0-alpha.0 -> 0.1.0 (prerelease to stable)
+    const promoted = bumpVersion(root, "0.1.0");
+    assert.equal(promoted.version, "0.1.0");
+    const promotedDrift = docsDrift(root);
+    assert.equal(promotedDrift.status, 0, promotedDrift.stdout + promotedDrift.stderr);
+    for (const relPath of DOC_VERSION_FILES) {
+      const content = readFileSync(join(root, relPath), "utf8");
+      assert.doesNotMatch(content, /0\.1\.0-alpha\.0/, `${relPath} still contains old version`);
+      assert.match(content, /0\.1\.0/, `${relPath} missing bumped version`);
+    }
+    assert.match(readFileSync(join(root, "README.md"), "utf8"), /\(GitHub release \/ tag `v0\.1\.0`\)/);
+    assert.match(readFileSync(join(root, "README.zh-CN.md"), "utf8"), /（GitHub 发布 \/ 标签 `v0\.1\.0`）/);
+
+    // 0.1.0 -> 0.1.1 (stable to patch)
+    const patched = bumpVersion(root, "0.1.1");
+    assert.equal(patched.version, "0.1.1");
+    const patchedDrift = docsDrift(root);
+    assert.equal(patchedDrift.status, 0, patchedDrift.stdout + patchedDrift.stderr);
+    assert.match(
+      readFileSync(join(root, "docs/hosts-and-platforms.md"), "utf8"),
+      /^\| Workspace version \| `0\.1\.1` \|$/m,
+    );
+    assert.match(
+      readFileSync(join(root, "docs/quickstart-rust.md"), "utf8"),
+      /^agents-hub = \{ version = "0\.1\.1", features = \["all-drivers"\] \}$/m,
+    );
+    assert.match(
+      readFileSync(join(root, "docs/quickstart-rust.md"), "utf8"),
+      /tag = "v0\.1\.1"/,
+    );
+    assert.match(
+      readFileSync(join(root, "docs/quickstart-nshm.md"), "utf8"),
+      /"version": "0\.1\.1"/,
+    );
+    assert.match(
+      readFileSync(join(root, "crates/agents-hub/README.md"), "utf8"),
+      /^Version `0\.1\.1` · Rust edition/m,
+    );
+    assert.match(
+      readFileSync(join(root, "crates/agents-hub-nshm/README.md"), "utf8"),
+      /^Version `0\.1\.1` · Rust edition/m,
+    );
+    assert.match(
+      readFileSync(join(root, "crates/agents-hub-nshm/README.md"), "utf8"),
+      /"version": "0\.1\.1"/,
+    );
+
+    // 0.1.1 -> 0.1.1-alpha.1 (stable to prerelease)
+    const pre = bumpVersion(root, "0.1.1-alpha.1", { prerelease: true });
+    assert.equal(pre.version, "0.1.1-alpha.1");
+    const preDrift = docsDrift(root);
+    assert.equal(preDrift.status, 0, preDrift.stdout + preDrift.stderr);
+    assert.match(
+      readFileSync(join(root, "README.md"), "utf8"),
+      /^Current version: `0\.1\.1-alpha\.1` \(GitHub pre-release \/ tag `v0\.1\.1-alpha\.1`\)\.$/m,
+    );
+    assert.match(
+      readFileSync(join(root, "README.zh-CN.md"), "utf8"),
+      /^当前版本：`0\.1\.1-alpha\.1`（GitHub 预发布 \/ 标签 `v0\.1\.1-alpha\.1`）。/m,
+    );
+  });
+
+  it("fails closed when an existing versioned doc file is missing its marker", () => {
+    const root = createFixture();
+    const beforeCargo = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const beforeLock = readFileSync(join(root, "Cargo.lock"), "utf8");
+    const readmePath = join(root, "README.md");
+    writeFileSync(readmePath, "# agents-hub\n\nno version marker here\n");
+
+    const result = run(root, "bump-version.mjs", ["0.1.1"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /README\.md: missing current version line/);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), beforeCargo);
+    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), beforeLock);
+    assert.equal(readFileSync(readmePath, "utf8"), "# agents-hub\n\nno version marker here\n");
   });
 });
 

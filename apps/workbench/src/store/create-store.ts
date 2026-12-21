@@ -117,6 +117,7 @@ export interface WorkbenchStore {
 
 const PROFILE_PREFERENCE: Profile[] = ["agentic", "pure_reasoning", "structured_shot"];
 const LOOPBACK_PROFILE_PREFERENCE: Profile[] = ["pure_reasoning", "agentic", "structured_shot"];
+const MODEL_SELECTION_DRIVERS = new Set(["codex", "omp_structured_shot", "dsh", "claude"]);
 
 function toRefusal(error: unknown): RefusalView {
   const refusal = AgentsHub.parseRefusal(error);
@@ -647,6 +648,16 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     const contract: ContractView = { profile: requestedProfile };
     if (requestedProfile === "agentic" && requestedPolicy !== "none") {
       contract.permissionMode = requestedMode ?? "denyAll";
+    }
+    if (requestedProfile === "structured_shot" && mode() === "real") {
+      const binding = bindingForProfile(adaptationFor(discovery(), runtime.entry), requestedProfile);
+      const driver = binding?.driver ?? null;
+      const effective = effectiveConsent();
+      const modelId = effective.modelId.trim();
+      const provider = effective.provider.trim();
+      if (driver !== null && MODEL_SELECTION_DRIVERS.has(driver) && modelId !== "") {
+        contract.model = provider !== "" ? { provider, modelId } : { modelId };
+      }
     }
     try {
       const opened = await hub.openSession(runtime, contract);
