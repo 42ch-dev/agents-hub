@@ -7,7 +7,7 @@ Date: 2026-12-21
 ## Problem
 
 Preparing the first stable release showed that the published contract disagrees
-with what the kernel enforces, and that seven root causes keep re-opening while
+with what the kernel enforces, and that six root causes keep re-opening while
 each one is patched at a caller:
 
 1. **The kernel is a credential intermediary.** `supervise/env.rs` maps a
@@ -73,9 +73,11 @@ authenticate is unavailable until the host stores its own credentials.
 
 **2. No production inference, no debug-only behavior; one non-published
 development crate.** Production drivers will contain no loopback base-URL
-inference, no isolated-`HOME` branch, no synthetic `models.yml` and no
-`cfg(debug_assertions)` path; `with_catalog_home`, the codex fixture hooks and
-every `AGENTS_HUB_LOOPBACK_*` read are deleted from published code. Mock,
+inference, no loopback or catalog `HOME` rewrite, no synthetic `models.yml` and
+no `cfg(debug_assertions)` path; `with_catalog_home`, the codex fixture hooks
+and every `AGENTS_HUB_LOOPBACK_*` read are deleted from published code. Two
+`HOME` isolations stay unless separately ruled: the discovery shell probe's and
+the per-turn credential-isolating `HOME` of `omp-structured-shot`. Mock,
 scripted-latency, loopback and fixture-process behavior moves to one dedicated
 `publish = false` crate under `crates/`. That crate reaches the kernel only
 through extension points a consumer may also use — the `Driver` trait,
@@ -99,11 +101,14 @@ budgets only: handshake, acknowledgement, cancel, reclaim and close. No
 `2026-12-20-structured-shot-kernel.md`.
 
 **4. Explicit wire handling; `omp-structured-shot` is Experimental.** The omp
-headless yield is discriminated on the explicit `details.status` field of the
-`yield` tool result: `success` returns `details.data` verbatim, including a
-non-object `data` and any sibling keys; `aborted`, a missing or malformed
-`status`, `isError: true`, and exit `4` without a valid yield each become a
-sanitized protocol refusal. Key count is never used. `dsh` captures
+headless yield is discriminated on the explicit outer `details.status` field of
+the `yield` tool result. When it is `success`, `details.data` is returned
+verbatim as the caller payload and is never re-classified: a `details.data` of
+`{"status":"approved"}` and a `details.data` of `{"status":"success","data":1}`
+both remain whole data values, unchanged — an inner `status` key is caller
+data, and `approved` is not an outer yield status. `aborted`, a missing or
+malformed outer `status`, `isError: true`, and exit `4` without a valid yield
+each become a sanitized protocol refusal. Key count is never used. `dsh` captures
 `SessionPromptResult.message_id`, ignores notifications until the matching
 `agent/inbox/spliced` receipt arrives with that id, and only then accepts that
 turn's events and root idle as completion; the 50 ms drain and the
@@ -180,6 +185,13 @@ development crate. This reverses the `env_keys` portion of
   catalog CLI paths that today discard it; a primary error and a failed proof
   are both reported.
 
+**8. Packaging follows the API.** The kernel work owns
+`crates/agents-hub/NOTICE` and `crates/agents-hub-nshm/NOTICE`; both will stay
+byte-identical to the root `NOTICE`. Both published manifests will declare
+docs.rs metadata — all features, with `docsrs` set as a rustdoc cfg — and each
+crate root will enable `doc(cfg)` under that cfg only, so every feature-gated
+public item is labelled on docs.rs while stable local rustdoc still builds.
+
 **Pre-0.1.0 breaking changes this contract carries.** The release notes'
 breaking-change section names:
 
@@ -190,6 +202,9 @@ breaking-change section names:
   budget complete under the caller's `timeout`.
 - `StopReason::Refused` and the NSHM `stop: "refused"` branch, replaced by the
   rejection channel; the additive code `HOST_AUTH_UNAVAILABLE`.
+- Auth-dependent support levels reported for a runtime change from a static
+  `Supported` to `Unobserved` before any handshake, in the kernel and in the
+  NSHM views with parity.
 - Provider aliases, the `minimax-code-cn` fallback and all kernel key
   forwarding; env-key-only `dsh` providers refuse until the host stores
   credentials.
@@ -200,9 +215,11 @@ breaking-change section names:
 - `SessionBounds`, `AgenticSession`, `Sdk::OmpRpc`.
 - `CatalogSource::{Fixture, DshDriverProfile}` and with them the `dsh` catalog
   source (`list_models` returns `UNSUPPORTED` until a real source exists).
-- `AcpAgentSpec.env_keys` and its NSHM view field.
+- `AcpAgentSpec.env_keys`, `VerifiedRuntime.env_keys`, the launch-time env
+  parameter and the NSHM `env_keys` view fields.
 - The NSHM `fixture` feature, `nshm-latency-fixture`, `ScriptedDriver`, the
-  `"latency"` profile and `rpc_writes`; `RpcWriteObservation`;
+  `"latency"` profile and `rpc_writes`; `RpcWriteObservation` and
+  `RpcWriteView`;
   `dsh_monotonic_ns`; `with_catalog_home`; `DshTimeouts.admission`;
   `readonly_reason::FIXTURE_MANAGED_DESTINATION`; the `AGENTS_HUB_LOOPBACK_*`
   inputs.
@@ -302,22 +319,25 @@ tests is the smaller long-term cost.
   with the same message on every run and no secret value, environment value or
   path; before any handshake the auth-dependent level for that runtime is
   `unobserved`.
-- **No inference.** The published crates contain no loopback URL, isolated
-  `HOME`, synthetic `models.yml` or `debug_assertions` branch; per-feature
-  builds of both are warning-free; `cargo package --list` for both contains no
-  fixture, latency or mock artifact; the Workbench Mock mode runs on the
-  development crate alone.
+- **No inference.** The published crates contain no loopback URL, loopback or
+  catalog `HOME` rewrite, synthetic `models.yml` or `debug_assertions` branch;
+  per-feature builds of both are warning-free; `cargo package --list` for both
+  contains no fixture, latency or mock artifact; the Workbench Mock mode runs
+  on the development crate alone.
 - **Sole deadline.** Neither deadline field compiles. Each of `dsh`, Pi RPC,
   omp RPC and ACP completes a 45-second turn under a 120-second `timeout`; a
   shorter timeout returns `TIMEOUT` with a clean `ReclaimProof`. A direct
   `Driver::open` rejects zero, accepts a value above the former one-hour cap and
   enforces it. No hardcoded one-hour literal remains.
-- **Wire.** `{"status":"approved"}` and `{"status":"success","data":1}` pass
-  through verbatim, as does a success with extra siblings; aborted,
-  `isError: true`, malformed and exit-4 cases return a sanitized refusal. `dsh`
-  completes no turn without a matching receipt and ignores prior-turn and
-  delayed events; no quiet-window constant remains. `omp-structured-shot` is
-  Experimental in every kernel-owned surface.
+- **Wire.** With outer `details.status` = `success`, a `details.data` of
+  `{"status":"approved"}` and a `details.data` of
+  `{"status":"success","data":1}` are each returned verbatim as the caller
+  payload and never re-classified, as is a success with extra siblings;
+  `approved` is never read as an outer yield status. Aborted, `isError: true`,
+  malformed and exit-4 cases return a sanitized refusal. `dsh` completes no
+  turn without a matching receipt and ignores prior-turn and delayed events;
+  no quiet-window constant remains. `omp-structured-shot` is Experimental in
+  every kernel-owned surface.
 - **Sealed arguments.** For every driver, a binding argument that redefines a
   sealed option is refused with `INVALID_INPUT`, sealed args keep their order,
   a binding extra reaches the child unchanged on every driver that accepts
@@ -333,6 +353,11 @@ tests is the smaller long-term cost.
   model selection exactly when the binding view says so. Every catalog CLI path
   returns a `ReclaimProof` or reports its loss, and `ReclaimProof` is preserved
   on every close, cancel and timeout path.
+- **Packaging.** The two crate `NOTICE` files are byte-identical to the root
+  `NOTICE`; both published manifests declare docs.rs metadata with all features
+  and the `docsrs` cfg; feature-gated public items carry `doc(cfg)` under that
+  cfg; rustdoc with warnings denied passes for the workspace and for both
+  crates under the `docsrs` cfg.
 
 Installed-host behavior is not a criterion here: the separately authorized
 live run owns that evidence, including honest refusals and absent hosts.
