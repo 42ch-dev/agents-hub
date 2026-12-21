@@ -86,6 +86,7 @@
         "codex",
         "dsh",
         "omp-rpc",
+        "omp-structured-shot",
         "pi-rpc",
         "fixture"
       ]
