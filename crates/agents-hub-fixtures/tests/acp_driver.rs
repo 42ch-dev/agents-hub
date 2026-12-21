@@ -210,13 +210,13 @@ impl Harness {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Collector {
-    frames: Mutex<Vec<TurnFrame>>,
+    frames: std::sync::Arc<Mutex<Vec<TurnFrame>>>,
 }
 
 impl FrameSink for Collector {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.frames.lock().expect("frames lock").push(frame);
         Ok(())
     }
@@ -434,12 +434,12 @@ async fn cancel_returns_timeout_when_turn_ignores_cancel() {
             .await
             .expect("open ignore-cancel session"),
     );
-    let sink = Arc::new(Collector::default());
+    let mut sink = Arc::new(Collector::default());
     let turn_task = tokio::spawn({
         let session = session.clone();
-        let sink = sink.clone();
+        let mut sink = sink.clone();
         async move {
-            let sink_ref: &dyn FrameSink = sink.as_ref();
+            let sink_ref: &mut dyn FrameSink = &mut sink;
             session
                 .turn(
                     TurnRequest::Agentic {
@@ -484,13 +484,13 @@ async fn echo_turn_streams_frames_in_order_and_ends() {
         .await
         .expect("open session");
     assert!(session.id().as_str().starts_with("ses_"));
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("echo turn");
@@ -520,13 +520,13 @@ async fn v1_stream_preserves_message_and_thought_notification_order() {
         )
         .await
         .expect("open stream session");
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "stream".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("stream turn");
@@ -597,7 +597,7 @@ async fn permission_mode_decides_turn_by_option_kind() {
             TurnRequest::Agentic {
                 prompt: "needs permission".to_owned(),
             },
-            &Collector::default(),
+            &mut Collector::default(),
         )
         .await
         .expect("allowed turn");
@@ -618,7 +618,7 @@ async fn permission_mode_decides_turn_by_option_kind() {
             TurnRequest::Agentic {
                 prompt: "needs permission".to_owned(),
             },
-            &Collector::default(),
+            &mut Collector::default(),
         )
         .await
         .expect("denied turn");
@@ -641,12 +641,12 @@ async fn deadline_then_cancel_settles_cancelled() {
             .await
             .expect("open hanging session"),
     );
-    let sink = Arc::new(Collector::default());
+    let mut sink = Arc::new(Collector::default());
     let mut turn_task = tokio::spawn({
         let session = session.clone();
-        let sink = sink.clone();
+        let mut sink = sink.clone();
         async move {
-            let sink_ref: &dyn FrameSink = sink.as_ref();
+            let sink_ref: &mut dyn FrameSink = &mut sink;
             session
                 .turn(
                     TurnRequest::Agentic {
@@ -688,12 +688,12 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
             .await
             .expect("open ignore-cancel session"),
     );
-    let sink = Arc::new(Collector::default());
+    let mut sink = Arc::new(Collector::default());
     let turn_task = tokio::spawn({
         let session = session.clone();
-        let sink = sink.clone();
+        let mut sink = sink.clone();
         async move {
-            let sink_ref: &dyn FrameSink = sink.as_ref();
+            let sink_ref: &mut dyn FrameSink = &mut sink;
             session
                 .turn(
                     TurnRequest::Agentic {
@@ -812,7 +812,7 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
             TurnRequest::Agentic {
                 prompt: "spawn child".to_owned(),
             },
-            &Collector::default(),
+            &mut Collector::default(),
         )
         .await
         .expect("child turn");
@@ -890,7 +890,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         TurnRequest::Agentic {
                             prompt: "cycle".to_owned(),
                         },
-                        &Collector::default(),
+                        &mut Collector::default(),
                     )
                     .await
                     .expect("echo cycle turn");
@@ -917,12 +917,12 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         .await
                         .expect("open cancel cycle"),
                 );
-                let sink = Arc::new(Collector::default());
+                let mut sink = Arc::new(Collector::default());
                 let task = tokio::spawn({
                     let session = session.clone();
-                    let sink = sink.clone();
+                    let mut sink = sink.clone();
                     async move {
-                        let sink_ref: &dyn FrameSink = sink.as_ref();
+                        let sink_ref: &mut dyn FrameSink = &mut sink;
                         session
                             .turn(
                                 TurnRequest::Agentic {
@@ -963,12 +963,12 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                         .await
                         .expect("open kill cycle"),
                 );
-                let sink = Arc::new(Collector::default());
+                let mut sink = Arc::new(Collector::default());
                 let task = tokio::spawn({
                     let session = session.clone();
-                    let sink = sink.clone();
+                    let mut sink = sink.clone();
                     async move {
-                        let sink_ref: &dyn FrameSink = sink.as_ref();
+                        let sink_ref: &mut dyn FrameSink = &mut sink;
                         session
                             .turn(
                                 TurnRequest::Agentic {
@@ -1013,14 +1013,14 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         )
         .await
         .expect("open slow ACP session");
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let started = Instant::now();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "slow".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("45s ACP turn must succeed under 120s timeout");
@@ -1044,16 +1044,16 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
             .await
             .expect("open short ACP session"),
     );
-    let sink = Arc::new(Collector::default());
+    let mut sink = Arc::new(Collector::default());
     let turn_session = Arc::clone(&session);
-    let turn_sink = Arc::clone(&sink);
+    let mut turn_sink = Arc::clone(&sink);
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
                 TurnRequest::Agentic {
                     prompt: "slow".to_owned(),
                 },
-                turn_sink.as_ref(),
+                &mut turn_sink,
             )
             .await
     });
@@ -1079,14 +1079,14 @@ async fn structured_shot_turn_is_unsupported() {
         )
         .await
         .expect("open echo session");
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let error = session
         .turn(
             TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
                 prompt: "task".to_owned(),
                 output_schema: serde_json::json!({"type": "object"}),
             }),
-            &sink,
+            &mut sink,
         )
         .await
         .expect_err("one-shot is unsupported on ACP");
@@ -1279,13 +1279,13 @@ async fn resume_sends_session_load_with_token_cwd_and_mcp_servers() {
     assert_eq!(servers[1]["name"], "remote-http");
     assert_eq!(servers[1]["type"], "http");
 
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "resume-turn".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("resumed turn");
@@ -1547,7 +1547,7 @@ async fn direct_open_rejects_zero_and_misplaced_options_and_enforces_timeout() {
     }
     harness.set_plan("slow 45");
     let session = harness.driver.open(&harness.runtime, &harness.registry, SessionOptions { timeout: Some(Duration::from_millis(200)), ..harness.options(PermissionMode::DenyAll) }).await.expect("bounded ACP session");
-    let error = session.turn(TurnRequest::Agentic { prompt: "slow".to_owned() }, &Collector::default()).await.expect_err("short ACP timeout");
+    let error = session.turn(TurnRequest::Agentic { prompt: "slow".to_owned() }, &mut Collector::default()).await.expect_err("short ACP timeout");
     assert_eq!(error.code, Refusal::Timeout);
     assert!(matches!(session.close().await.expect("close").cleanup, Cleanup::Done { .. }));
 }
@@ -1872,13 +1872,13 @@ async fn register_acp_fixture_round_trip_leaves_no_orphans() {
         .open_session(&handle, SessionOptions::new(&cwd))
         .await
         .expect("open fixture session");
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "round-trip".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("round-trip turn");

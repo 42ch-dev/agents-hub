@@ -1003,7 +1003,7 @@ impl Session for CodexSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
@@ -1243,7 +1243,7 @@ fn cancelled_outcome() -> TurnOutcome {
 async fn stream_turn(
     client: &mut AsyncClient,
     mode: PermissionMode,
-    sink: &dyn FrameSink,
+    sink: &mut dyn FrameSink,
 ) -> Result<TurnOutcome, Refused> {
     let mut usage = None;
     loop {

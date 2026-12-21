@@ -161,14 +161,14 @@ impl Session {
         let (session, profile) = this.with(|value| (value.session.clone(), value.profile.clone()));
         let request = Self::prepare_turn(&session, profile, request).await?;
         let (sender, mut receiver) = mpsc::unbounded_channel();
-        let sink = JsFrameSink {
+        let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
             #[cfg(feature = "fixture")]
             latency: latency.frame_state(),
         };
-        let turn = session.turn(request, &sink);
+        let turn = session.turn(request, &mut sink);
         tokio::pin!(turn);
 
         loop {
@@ -399,7 +399,7 @@ impl FrameSink for JsFrameSink {
         self
     }
 
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         let mut mapper = self.mapper.lock().expect("event mapper poisoned");
         let frame = mapper.map(frame);
         let bytes = frame.budget_bytes();
@@ -465,7 +465,7 @@ mod tests {
         async fn turn(
             &self,
             _request: TurnRequest,
-            _sink: &dyn FrameSink,
+            _sink: &mut dyn FrameSink,
         ) -> Result<TurnOutcome, Refused> {
             Err(Refusal::Unsupported.into())
         }

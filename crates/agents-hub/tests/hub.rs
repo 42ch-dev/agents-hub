@@ -820,7 +820,7 @@ impl Session for UnmanagedSession {
     async fn turn(
         &self,
         _request: TurnRequest,
-        _sink: &dyn FrameSink,
+        _sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         Ok(TurnOutcome {
             stop: StopReason::EndTurn,
@@ -1134,7 +1134,7 @@ impl Session for MatrixSession {
     async fn turn(
         &self,
         _request: TurnRequest,
-        _sink: &dyn FrameSink,
+        _sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.gated {
             self.started.fetch_add(1, Ordering::SeqCst);
@@ -1174,7 +1174,7 @@ impl Session for MatrixSession {
 struct NoopSink;
 
 impl FrameSink for NoopSink {
-    fn push(&self, _frame: agents_hub::TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, _frame: agents_hub::TurnFrame) -> Result<(), Refused> {
         Ok(())
     }
 }
@@ -1905,7 +1905,7 @@ async fn bounded_session_returns_timeout_and_cancels() {
             TurnRequest::Agentic {
                 prompt: "hang".to_owned(),
             },
-            &NoopSink,
+            &mut NoopSink,
         )
         .await
         .expect_err("bounded turn must time out");
@@ -1950,7 +1950,7 @@ async fn bounded_session_times_out_cancel_join_when_cancel_never_settles() {
             TurnRequest::Agentic {
                 prompt: "hang".to_owned(),
             },
-            &NoopSink,
+            &mut NoopSink,
         ),
     )
     .await;
@@ -2026,7 +2026,7 @@ async fn direct_open_validates_and_enforces_session_timeout() {
             TurnRequest::Agentic {
                 prompt: "hang".to_owned(),
             },
-            &NoopSink,
+            &mut NoopSink,
         )
         .await
         .expect_err("direct open must enforce the timeout");

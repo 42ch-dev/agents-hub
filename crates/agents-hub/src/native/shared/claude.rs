@@ -468,7 +468,7 @@ fn cancelled_outcome() -> TurnOutcome {
 
 fn process_output(
     output: ClaudeOutput,
-    sink: &dyn FrameSink,
+    sink: &mut dyn FrameSink,
     usage: &mut Option<Usage>,
 ) -> Result<Option<TurnOutcome>, Refused> {
     match output {
@@ -548,7 +548,7 @@ fn process_output(
 
 async fn drain_stream(
     stream: &mut ResponseStream<'_>,
-    sink: &dyn FrameSink,
+    sink: &mut dyn FrameSink,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     closed: &AtomicBool,
@@ -699,7 +699,7 @@ impl ClaudeSession {
         self.close_proof.lock().await.clone()
     }
 
-    async fn run_turn(&self, prompt: &str, sink: &dyn FrameSink) -> Result<TurnOutcome, Refused> {
+    async fn run_turn(&self, prompt: &str, sink: &mut dyn FrameSink) -> Result<TurnOutcome, Refused> {
         let mut client = self.client.lock().await;
         let mut stream = client.query_stream(prompt).await.map_err(sdk_error)?;
         let phase = drain_stream(
@@ -757,7 +757,7 @@ impl Session for ClaudeSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());

@@ -186,8 +186,8 @@ fn current_uid() -> u32 {
     ProbeEnv::current().uid
 }
 
-#[derive(Default)]
-struct Recorder(Mutex<Vec<TurnFrame>>);
+#[derive(Default, Clone)]
+struct Recorder(std::sync::Arc<Mutex<Vec<TurnFrame>>>);
 
 impl Recorder {
     fn frames(&self) -> Vec<TurnFrame> {
@@ -196,7 +196,7 @@ impl Recorder {
 }
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
     }
@@ -543,13 +543,13 @@ async fn positive_turn_streams_text_and_thought_until_agent_settled_without_at_f
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Arc::new(Recorder::default());
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "Hello @file.txt".to_owned(),
             },
-            recorder.as_ref(),
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -646,13 +646,13 @@ async fn authenticated_proxy_values_are_inherited_for_pi_spawn() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Arc::new(Recorder::default());
     session
         .turn(
             TurnRequest::Agentic {
                 prompt: "Hello @file.txt".to_owned(),
             },
-            recorder.as_ref(),
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -674,22 +674,22 @@ async fn abort_cancels_active_turn_and_close_reclaims_child_group() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Arc::new(Recorder::default());
     let turn = {
         let session = session_arc.clone();
-        let recorder = recorder.clone();
+        let mut recorder = recorder.clone();
         tokio::spawn(async move {
             session
                 .turn(
                     TurnRequest::Agentic {
                         prompt: "cancel".to_owned(),
                     },
-                    recorder.as_ref(),
+                    &mut recorder,
                 )
                 .await
         })
     };
-    wait_for_frames(&recorder, 1).await;
+    wait_for_frames(&mut recorder, 1).await;
     session_arc.cancel().await.expect("cancel");
     let outcome = turn
         .await
@@ -820,7 +820,7 @@ async fn custom_command_timeout_bounds_prompt_write() {
     let started = std::time::Instant::now();
     let error = tokio::time::timeout(
         Duration::from_secs(3),
-        session.turn(TurnRequest::Agentic { prompt }, &Recorder::default()),
+        session.turn(TurnRequest::Agentic { prompt }, &mut Recorder::default()),
     )
     .await
     .expect("command write stayed bounded")
@@ -855,14 +855,14 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         )
         .await
         .expect("open bounded pi session");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let started = Instant::now();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "slow".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("45s pi turn must succeed under 120s timeout");
@@ -882,13 +882,13 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         )
         .await
         .expect("open short pi session");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let error = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hang".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("short pi timeout must fire");
@@ -911,13 +911,13 @@ async fn turn_refusals_and_capabilities_stay_honest() {
         "unsolicited-abort-response",
     ] {
         let (session, _dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let error = session
             .turn(
                 TurnRequest::Agentic {
                     prompt: "hello".to_owned(),
                 },
-                &recorder,
+                &mut recorder,
             )
             .await
             .expect_err(scenario);
@@ -940,7 +940,7 @@ async fn turn_refusals_and_capabilities_stay_honest() {
     )
     .expect("pure request");
     let error = session
-        .turn(TurnRequest::PureReasoning(pure), &Recorder::default())
+        .turn(TurnRequest::PureReasoning(pure), &mut Recorder::default())
         .await
         .expect_err("pure reasoning unsupported");
     assert_eq!(error.code, Refusal::Unsupported);
@@ -955,13 +955,13 @@ async fn handled_prompt_succeeds_only_as_first_disposition() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "handled").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "handled".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("standalone handled disposition");
@@ -983,7 +983,7 @@ async fn handled_prompt_succeeds_only_as_first_disposition() {
             TurnRequest::Agentic {
                 prompt: "duplicate".to_owned(),
             },
-            &Recorder::default(),
+            &mut Recorder::default(),
         )
         .await
         .expect_err("second prompt acknowledgement must be refused");
@@ -1004,22 +1004,22 @@ async fn wrong_id_abort_response_is_rejected_and_reclaimed() {
         .open(&registry, &runtime, "cancel-wrong-abort-id")
         .await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Arc::new(Recorder::default());
     let turn = {
         let session = session_arc.clone();
-        let recorder = recorder.clone();
+        let mut recorder = recorder.clone();
         tokio::spawn(async move {
             session
                 .turn(
                     TurnRequest::Agentic {
                         prompt: "cancel-wrong-id".to_owned(),
                     },
-                    recorder.as_ref(),
+                    &mut recorder,
                 )
                 .await
         })
     };
-    wait_for_frames(&recorder, 1).await;
+    wait_for_frames(&mut recorder, 1).await;
     let cancel_error = session_arc
         .cancel()
         .await
@@ -1048,18 +1048,18 @@ async fn late_abort_reply_survives_consecutive_cancel_turns() {
     let (session, dir) = fixture.open(&registry, &runtime, "cancel-late-reply").await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
     for (prompt, expected_delta) in [("turn-a", "cancel-ready-a"), ("turn-b", "cancel-ready-b")] {
-        let recorder = Arc::new(Recorder::default());
+        let mut recorder = Arc::new(Recorder::default());
         let turn = {
             let session = session_arc.clone();
-            let recorder = recorder.clone();
+            let mut recorder = recorder.clone();
             let prompt = prompt.to_owned();
             tokio::spawn(async move {
                 session
-                    .turn(TurnRequest::Agentic { prompt }, recorder.as_ref())
+                    .turn(TurnRequest::Agentic { prompt }, &mut recorder)
                     .await
             })
         };
-        wait_for_frames(&recorder, 1).await;
+        wait_for_frames(&mut recorder, 1).await;
         session_arc
             .cancel()
             .await
@@ -1096,22 +1096,22 @@ async fn duplicate_abort_reply_is_rejected_and_reclaimed() {
         .open(&registry, &runtime, "cancel-duplicate-abort-reply")
         .await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Arc::new(Recorder::default());
     let turn = {
         let session = session_arc.clone();
-        let recorder = recorder.clone();
+        let mut recorder = recorder.clone();
         tokio::spawn(async move {
             session
                 .turn(
                     TurnRequest::Agentic {
                         prompt: "cancel-duplicate".to_owned(),
                     },
-                    recorder.as_ref(),
+                    &mut recorder,
                 )
                 .await
         })
     };
-    wait_for_frames(&recorder, 1).await;
+    wait_for_frames(&mut recorder, 1).await;
     let cancel_error = session_arc
         .cancel()
         .await

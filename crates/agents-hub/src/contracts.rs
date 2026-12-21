@@ -475,7 +475,7 @@ pub struct TurnOutcome {
 }
 
 /// Destination for frames produced by one turn.
-pub trait FrameSink: Send + Sync {
+pub trait FrameSink: Send {
     /// Returns this sink as a type-erased value when the implementation supports it.
     fn as_any(&self) -> &dyn std::any::Any {
         &()
@@ -486,27 +486,33 @@ pub trait FrameSink: Send + Sync {
     /// # Errors
     ///
     /// Returns a `Refused` when the consumer can no longer accept frames.
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused>;
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused>;
 }
 
 impl FrameSink for () {
-    fn push(&self, _frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
+        Ok(())
+    }
+}
+
+impl FrameSink for Vec<TurnFrame> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
+        self.push(frame);
         Ok(())
     }
 }
 
 impl<F> FrameSink for F
 where
-    F: Fn(TurnFrame) + Send + Sync,
+    F: FnMut(TurnFrame) -> Result<(), Refused> + Send,
 {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
-        self(frame);
-        Ok(())
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
+        self(frame)
     }
 }
 
 impl FrameSink for std::sync::Mutex<Vec<TurnFrame>> {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.lock()
             .map_err(|_| Refused::from(Refusal::Internal))?
             .push(frame);
@@ -514,9 +520,12 @@ impl FrameSink for std::sync::Mutex<Vec<TurnFrame>> {
     }
 }
 
-impl FrameSink for std::sync::Arc<std::sync::Mutex<Vec<TurnFrame>>> {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
-        (&**self).push(frame)
+impl<T> FrameSink for std::sync::Arc<T>
+where
+    T: FrameSink + Clone + Sync,
+{
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
+        std::sync::Arc::make_mut(self).push(frame)
     }
 }
 
@@ -1018,7 +1027,7 @@ pub trait Session: Send + Sync {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused>;
     /// Requests protocol-level cancellation and waits for the turn to settle.
     ///

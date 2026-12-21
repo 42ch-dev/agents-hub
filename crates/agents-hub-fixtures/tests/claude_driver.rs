@@ -213,7 +213,7 @@ impl Recorder {
 }
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
     }
@@ -400,13 +400,13 @@ async fn positive_turn_streams_text_thought_tool_and_clean_argv_env() {
     ]);
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
     assert_eq!(session.capabilities(), ClaudeDriver.declared());
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello fixture".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -550,13 +550,13 @@ async fn authenticated_proxy_values_are_inherited_for_spawn_command() {
         ("no_proxy", "//user:sentinel-proxy-pass@proxy.example:8080"),
     ]);
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");
@@ -589,14 +589,14 @@ async fn stderr_flood_completes_turn_and_close_cleanly() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "stderr-flood").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = tokio::time::timeout(
         Duration::from_secs(5),
         session.turn(
             TurnRequest::Agentic {
                 prompt: "flood stderr".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         ),
     )
     .await
@@ -623,7 +623,7 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
     let session = Arc::new(session);
-    let first = Recorder::default();
+    let mut first = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
@@ -631,7 +631,7 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
                 TurnRequest::Agentic {
                     prompt: "first".to_owned(),
                 },
-                &first,
+                &mut first,
             )
             .await
     });
@@ -648,13 +648,13 @@ async fn cancel_interrupts_and_reclaims_tree_then_allows_next_turn() {
     assert_eq!(interrupts.lines().count(), 1);
     assert!(interrupts.contains("interrupt"));
 
-    let second = Recorder::default();
+    let mut second = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "second".to_owned(),
             },
-            &second,
+            &mut second,
         )
         .await
         .expect("second turn");
@@ -678,14 +678,14 @@ async fn error_paths_refuse_and_reclaim_without_orphans() {
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
         let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             session.turn(
                 TurnRequest::Agentic {
                     prompt: "trigger".to_owned(),
                 },
-                &recorder,
+                &mut recorder,
             ),
         )
         .await
@@ -733,10 +733,10 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
         json!({"type": "object"}),
     )
     .expect("pure request");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     assert_eq!(
         session
-            .turn(TurnRequest::PureReasoning(pure), &recorder)
+            .turn(TurnRequest::PureReasoning(pure), &mut recorder)
             .await
             .expect_err("pure reasoning refused")
             .code,
@@ -749,7 +749,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
                 prompt: "still alive".to_owned(),
                 output_schema: json!({"type": "object"}),
             }),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("one-shot is unsupported on claude");
@@ -759,7 +759,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             TurnRequest::Agentic {
                 prompt: "still alive".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("agentic turn");
@@ -815,7 +815,7 @@ async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
     let (session, dir) = fixture.open(&registry, &runtime, "cancel-held").await;
     fs::write(dir.join("hold-result"), "held").expect("hold result");
     let session: Arc<dyn Session> = Arc::from(session);
-    let first = Recorder::default();
+    let mut first = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
@@ -823,7 +823,7 @@ async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
                 TurnRequest::Agentic {
                     prompt: "held cancel".to_owned(),
                 },
-                &first,
+                &mut first,
             )
             .await
     });
@@ -845,13 +845,13 @@ async fn cancel_waits_for_terminal_result_and_allows_next_turn() {
     let outcome = turn.await.expect("join turn").expect("cancelled outcome");
     assert_eq!(outcome.stop, StopReason::Cancelled);
 
-    let second = Recorder::default();
+    let mut second = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "second".to_owned(),
             },
-            &second,
+            &mut second,
         )
         .await
         .expect("next turn after confirmed cancel");
@@ -873,7 +873,7 @@ async fn unconfirmed_interrupt_times_out_and_retires_stream() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel-silent").await;
     let session: Arc<dyn Session> = Arc::from(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
@@ -881,7 +881,7 @@ async fn unconfirmed_interrupt_times_out_and_retires_stream() {
                 TurnRequest::Agentic {
                     prompt: "unacknowledged".to_owned(),
                 },
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -905,13 +905,13 @@ async fn unconfirmed_interrupt_times_out_and_retires_stream() {
         .expect("join turn")
         .expect_err("turn must report interrupt timeout");
     assert_eq!(error.code, Refusal::Timeout);
-    let next = Recorder::default();
+    let mut next = Recorder::default();
     let error = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "reuse".to_owned(),
             },
-            &next,
+            &mut next,
         )
         .await
         .expect_err("unconfirmed interrupt retires the stream");
@@ -931,13 +931,13 @@ async fn between_turns_cancel_is_invalid_input() {
         session.cancel().await.expect_err("idle cancel").code,
         Refusal::InvalidInput
     );
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -1149,13 +1149,13 @@ async fn mcp_config_is_removed_on_early_error_and_turn_error() {
         .expect("mcp config parent")
         .to_path_buf();
     assert!(config_path.is_file(), "MCP config file missing before turn");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let error = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "trigger".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("malformed peer line");
@@ -1327,7 +1327,7 @@ async fn interrupt_eof_without_terminal_result_refuses_and_reclaims_tree() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel-eof").await;
     let session: Arc<dyn Session> = Arc::from(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
@@ -1335,7 +1335,7 @@ async fn interrupt_eof_without_terminal_result_refuses_and_reclaims_tree() {
                 TurnRequest::Agentic {
                     prompt: "interrupt eof".to_owned(),
                 },
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -1357,13 +1357,13 @@ async fn interrupt_eof_without_terminal_result_refuses_and_reclaims_tree() {
         .expect("join turn")
         .expect_err("turn must fail when interrupt confirmation is lost");
     assert_eq!(turn_error.code, Refusal::ProtocolError);
-    let next = Recorder::default();
+    let mut next = Recorder::default();
     let reuse = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "reuse".to_owned(),
             },
-            &next,
+            &mut next,
         )
         .await
         .expect_err("unconfirmed interrupt retires stream");
@@ -1379,13 +1379,13 @@ async fn sentinel_malformed_peer_error_exposes_only_safe_message() {
     let (session, _dir) = fixture
         .open(&registry, &runtime, "sentinel-malformed")
         .await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let error = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "trigger".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("malformed peer line");

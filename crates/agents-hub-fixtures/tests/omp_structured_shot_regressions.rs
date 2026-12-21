@@ -109,7 +109,7 @@ impl Fixture {
 struct Recorder(Mutex<Vec<TurnFrame>>);
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
     }
@@ -197,9 +197,9 @@ async fn assert_environment_preserved_without_unrelated_secrets() {
     assert_host_auth_environment(&sidecar(&fixture.executable, ".probe-env"));
 
     let session = fixture.open().await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
-        .turn(request(None), &recorder)
+        .turn(request(None), &mut recorder)
         .await
         .expect("host-auth turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);

@@ -79,17 +79,20 @@ impl Driver for LatencyDriver {
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
-        _options: SessionOptions,
+        options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        registry.revalidate(runtime)?;
-        Ok(Box::new(LatencySession {
-            id: SessionHandle::mint(),
-            process: Arc::new(Mutex::new(None)),
-            cancel_requested: Arc::new(AtomicBool::new(false)),
-            cancel_notify: Arc::new(Notify::new()),
-            cancel_done: Arc::new(Mutex::new(None)),
-            turning: Mutex::new(()),
-        }))
+        agents_hub::open_bounded(self, options, |_options| async move {
+            registry.revalidate(runtime)?;
+            Ok(Box::new(LatencySession {
+                id: SessionHandle::mint(),
+                process: Arc::new(Mutex::new(None)),
+                cancel_requested: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(Notify::new()),
+                cancel_done: Arc::new(Mutex::new(None)),
+                turning: Mutex::new(()),
+            }) as Box<dyn Session>)
+        })
+        .await
     }
 }
 
@@ -123,7 +126,7 @@ impl Session for LatencySession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let _turning = self.turning.lock().await;
         let TurnRequest::Agentic { prompt } = request else {

@@ -551,14 +551,18 @@ fn destination_builds_from_model_info_and_frame_sinks_accept_conveniences() {
         delta: "x".to_owned(),
     };
     ().push(frame.clone()).expect("unit sink");
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let closure_seen = std::sync::Arc::clone(&seen);
-    let sink = move |frame: TurnFrame| closure_seen.lock().expect("seen lock").push(frame);
+    let mut collected: Vec<TurnFrame> = Vec::new();
+    FrameSink::push(&mut collected, frame.clone()).expect("vec sink");
+    assert_eq!(collected, [frame.clone()]);
+    let mut captured: Vec<TurnFrame> = Vec::new();
+    let mut sink = |frame: TurnFrame| -> Result<(), Refused> {
+        captured.push(frame);
+        Ok(())
+    };
     sink.push(frame.clone()).expect("closure sink");
+    let mut seen = std::sync::Mutex::new(Vec::new());
+    seen.push(frame.clone()).expect("mutex vec sink");
     assert_eq!(seen.lock().expect("seen lock").len(), 1);
-    let collected = std::sync::Mutex::new(Vec::new());
-    collected.push(frame.clone()).expect("vec sink");
-    assert_eq!(collected.lock().expect("vec lock").len(), 1);
 }
 
 #[test]

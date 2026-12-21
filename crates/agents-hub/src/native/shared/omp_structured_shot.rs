@@ -1020,7 +1020,7 @@ impl OmpStructuredShotSession {
     async fn run_turn(
         &self,
         task: crate::StructuredShotTask,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let overlay = render_overlay(self.model.as_ref())?;
         let guard = TurnGuard::new(Some(&task.output_schema), Some(&overlay))?;
@@ -1138,7 +1138,7 @@ impl Session for OmpStructuredShotSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
@@ -1254,8 +1254,8 @@ exec sleep 60
     const YIELD_LINE: &str = r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}"#;
     const AGENT_END_LINE: &str = r#"{"type":"agent_end"}"#;
 
-    #[derive(Default)]
-    struct Recorder(Mutex<Vec<TurnFrame>>);
+    #[derive(Default, Clone)]
+    struct Recorder(std::sync::Arc<Mutex<Vec<TurnFrame>>>);
 
     impl Recorder {
         fn frames(&self) -> Vec<TurnFrame> {
@@ -1264,7 +1264,7 @@ exec sleep 60
     }
 
     impl FrameSink for Recorder {
-        fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
             self.0.lock().expect("recorder lock").push(frame);
             Ok(())
         }
@@ -1276,7 +1276,7 @@ exec sleep 60
     }
 
     impl FrameSink for ReclaimCheckingRecorder {
-        fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
             let proof = self
                 .reclaim
                 .proof()
@@ -1373,9 +1373,9 @@ exec sleep 60
     async fn run_session_fixture(root: &Path, script: &str, prompt: &str) -> FixtureResult {
         write_executable(root, script);
         let session = test_session(root, None);
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let result = session
-            .turn(request_with_prompt(prompt.to_owned(), None), &recorder)
+            .turn(request_with_prompt(prompt.to_owned(), None), &mut recorder)
             .await;
         let proof = session.close().await.expect("close fixture session");
         assert_clean_proof(&proof);
@@ -1525,12 +1525,12 @@ exec sleep 60
         ));
         let recorder = Arc::new(Recorder::default());
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = Arc::clone(&recorder);
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(
                     request_with_prompt("x".repeat(1024 * 1024), None),
-                    turn_recorder.as_ref(),
+                    &mut turn_recorder,
                 )
                 .await
         });
@@ -1583,10 +1583,10 @@ exec sleep 60
         let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
         let recorder = Arc::new(Recorder::default());
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = Arc::clone(&recorder);
         let turn = tokio::spawn(async move {
             turn_session
-                .turn(request(None), turn_recorder.as_ref())
+                .turn(request(None), &mut turn_recorder)
                 .await
         });
         tokio::time::timeout(WAIT_BUDGET, barrier.published.notified())
@@ -1631,10 +1631,10 @@ exec sleep 60
         let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
         let recorder = Arc::new(Recorder::default());
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = Arc::clone(&recorder);
         let turn = tokio::spawn(async move {
             turn_session
-                .turn(request(deadline), turn_recorder.as_ref())
+                .turn(request(deadline), &mut turn_recorder)
                 .await
         });
 
@@ -1670,13 +1670,13 @@ exec sleep 60
         let root = tempfile::tempdir().expect("fixture root");
         write_executable(root.path(), YIELD_SCRIPT);
         let session = Arc::new(test_session(root.path(), None));
-        let recorder = ReclaimCheckingRecorder {
+        let mut recorder = ReclaimCheckingRecorder {
             frames: Recorder::default(),
             reclaim: Arc::clone(&session.reclaim),
         };
 
         let outcome = session
-            .turn(request(None), &recorder)
+            .turn(request(None), &mut recorder)
             .await
             .expect("successful StructuredShot turn");
         assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -1706,10 +1706,10 @@ exec sleep 60
                 detail: "deterministic reclaim failure".to_owned(),
             },
         });
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
 
         let error = session
-            .turn(request(None), &recorder)
+            .turn(request(None), &mut recorder)
             .await
             .expect_err("failed reclaim must refuse the yielded turn");
         assert_eq!(error.code, Refusal::ReclaimUnverified);
@@ -1732,10 +1732,10 @@ exec sleep 60
         let session = Arc::new(session);
         let recorder = Arc::new(Recorder::default());
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = Arc::clone(&recorder);
         let turn = tokio::spawn(async move {
             turn_session
-                .turn(request(None), turn_recorder.as_ref())
+                .turn(request(None), &mut turn_recorder)
                 .await
         });
         tokio::time::timeout(WAIT_BUDGET, barrier.finished.notified())
@@ -1830,10 +1830,10 @@ exec sleep 60
 
         let process = raw.process.lock().await;
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = Arc::clone(&recorder);
         let cancelled_turn = tokio::spawn(async move {
             turn_session
-                .turn(request(None), turn_recorder.as_ref())
+                .turn(request(None), &mut turn_recorder)
                 .await
         });
         tokio::task::yield_now().await;
@@ -1857,12 +1857,12 @@ exec sleep 60
             .expect("cancel session");
 
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = Arc::clone(&recorder);
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(
                     request_with_prompt("x".repeat(1024 * 1024), None),
-                    turn_recorder.as_ref(),
+                    &mut turn_recorder,
                 )
                 .await
         });
@@ -2301,10 +2301,10 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
         let recorder = Arc::new(Recorder::default());
         let turn_session = Arc::clone(&session);
-        let turn_recorder = Arc::clone(&recorder);
+        let mut turn_recorder = Arc::clone(&recorder);
         let turn = tokio::spawn(async move {
             turn_session
-                .turn(request(None), turn_recorder.as_ref())
+                .turn(request(None), &mut turn_recorder)
                 .await
         });
 

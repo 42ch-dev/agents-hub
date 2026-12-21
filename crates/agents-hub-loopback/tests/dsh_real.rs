@@ -39,11 +39,11 @@ impl PrivateHome {
     }
 }
 
-#[derive(Default)]
-struct Recorder(std::sync::Mutex<Vec<TurnFrame>>);
+#[derive(Default, Clone)]
+struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<TurnFrame>>>);
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder").push(frame);
         Ok(())
     }
@@ -478,14 +478,14 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
         .expect("private turn home");
     let attempt = attempt_directory(&dir);
     private_home_assertions(&attempt).await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = match timeout(
         REQUEST_BUDGET,
         session.turn(
             TurnRequest::Agentic {
                 prompt: "loopback".into(),
             },
-            &recorder,
+            &mut recorder,
         ),
     )
     .await
@@ -548,19 +548,19 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
     let (session, _dir, home) = runtime_open(&runtime, &server, "cancel")
         .await
         .expect("private cancel home");
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Arc::new(Recorder::default());
     let sink: Arc<dyn FrameSink> = recorder.clone();
     let turn_session = Arc::new(session);
     let turn = {
         let session = turn_session.clone();
-        let sink = sink.clone();
+        let mut sink = sink.clone();
         tokio::spawn(async move {
             session
                 .turn(
                     TurnRequest::Agentic {
                         prompt: "cancel-loopback".into(),
                     },
-                    sink.as_ref(),
+                    &mut sink,
                 )
                 .await
         })

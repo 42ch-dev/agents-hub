@@ -592,7 +592,7 @@ impl Tier2Recorder {
 
 #[cfg(feature = "tier2")]
 impl FrameSink for Tier2Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0
             .lock()
             .map_err(|_| Refused::from(Refusal::Internal))?
@@ -1818,8 +1818,8 @@ async fn run_positive_phase(
             ));
         }
     };
-    let recorder = Tier2Recorder::default();
-    let turn = tokio::time::timeout(budget, session.turn(request, &recorder)).await;
+    let mut recorder = Tier2Recorder::default();
+    let turn = tokio::time::timeout(budget, session.turn(request, &mut recorder)).await;
     let close = tokio::time::timeout(Duration::from_secs(15), session.close()).await;
     let expected_path = expected_loopback_path(entry);
     let log = server.requests();
@@ -2002,9 +2002,9 @@ async fn run_cancel_phase(
             ));
         }
     };
-    let recorder = Tier2Recorder::default();
+    let mut recorder = Tier2Recorder::default();
     let turn_session = Arc::clone(&session);
-    let turn_sink = recorder.clone();
+    let mut turn_sink = recorder.clone();
     let mut turn_task = tokio::spawn(async move { turn_session.turn(request, &turn_sink).await });
     let wait_request =
         tokio::time::timeout(Duration::from_secs(15), server.wait_for_requests(1)).await;

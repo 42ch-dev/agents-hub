@@ -1495,7 +1495,7 @@ fn validate_event_shape(event: &Value) -> Result<&str, Refused> {
     Ok(kind)
 }
 
-fn map_event(event: &Value, sink: &dyn FrameSink) -> Result<Option<TurnOutcome>, Refused> {
+fn map_event(event: &Value, sink: &mut dyn FrameSink) -> Result<Option<TurnOutcome>, Refused> {
     match validate_event_shape(event)? {
         "assistant/message" => {
             let content = event
@@ -1600,7 +1600,7 @@ fn is_inbox_receipt(event: &Value, message_id: &str) -> bool {
 async fn run_turn(
     client: &mut Client,
     prompt: &str,
-    sink: &dyn FrameSink,
+    sink: &mut dyn FrameSink,
 ) -> Result<TurnOutcome, Refused> {
     let session_id = client.session_id.clone();
     let params = SessionPromptParams {
@@ -1700,7 +1700,7 @@ impl DshSession {
         &self,
         client: &mut Client,
         prompt: &str,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let mut cancelled = self.closed_rx.clone();
         if *cancelled.borrow_and_update() {
@@ -1740,7 +1740,7 @@ impl Session for DshSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());

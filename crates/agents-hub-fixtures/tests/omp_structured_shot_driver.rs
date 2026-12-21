@@ -112,8 +112,8 @@ impl Fixture {
     }
 }
 
-#[derive(Default)]
-struct Recorder(Mutex<Vec<TurnFrame>>);
+#[derive(Default, Clone)]
+struct Recorder(std::sync::Arc<Mutex<Vec<TurnFrame>>>);
 
 impl Recorder {
     fn frames(&self) -> Vec<TurnFrame> {
@@ -122,7 +122,7 @@ impl Recorder {
 }
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
     }
@@ -641,10 +641,10 @@ async fn success_emits_only_the_last_yield_and_cleans_private_files() {
     let fixture = Fixture::new();
     let caller = fixture.caller("success");
     let session = fixture.open(&caller, None).await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let schema = output_schema();
     let result = session
-        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .turn(request(PROMPT, schema.clone(), None), &mut recorder)
         .await;
     let proof = session.close().await.expect("close successful session");
     let outcome = result.expect("successful StructuredShot turn");
@@ -712,10 +712,10 @@ async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
     ] {
         let caller = fixture.caller(scenario);
         let session = fixture.open(&caller, None).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let schema = output_schema();
         let outcome = session
-            .turn(request(PROMPT, schema.clone(), None), &recorder)
+            .turn(request(PROMPT, schema.clone(), None), &mut recorder)
             .await
             .unwrap_or_else(|error| panic!("{scenario} failed: {error:?}"));
         let proof = session.close().await.expect("close session");
@@ -737,10 +737,10 @@ async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
 
     let caller = fixture.caller("envelope-aborted");
     let session = fixture.open(&caller, None).await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let schema = output_schema();
     let error = session
-        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .turn(request(PROMPT, schema.clone(), None), &mut recorder)
         .await
         .expect_err("aborted envelope must fail closed");
     let proof = session.close().await.expect("close session");
@@ -757,10 +757,10 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
     let fixture = Fixture::new();
     let caller = fixture.caller("auth-error-stderr");
     let session = fixture.open(&caller, None).await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let schema = output_schema();
     let error = session
-        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .turn(request(PROMPT, schema.clone(), None), &mut recorder)
         .await
         .expect_err("auth error stderr scenario must fail");
     let proof = session.close().await.expect("close session");
@@ -817,9 +817,9 @@ async fn host_auth_cache_tracks_successful_turn() {
     let session = fixture.open(&caller, None).await;
     assert_eq!(host_auth(), CapabilitySupport::Unobserved);
 
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
-        .turn(request(PROMPT, output_schema(), None), &recorder)
+        .turn(request(PROMPT, output_schema(), None), &mut recorder)
         .await
         .expect("successful StructuredShot turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -876,10 +876,10 @@ async fn preserves_host_auth_and_inherits_caller_env() {
         .open_session(&fixture.runtime, options)
         .await
         .expect("open model-selected StructuredShot session");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let schema = output_schema();
     let outcome = session
-        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .turn(request(PROMPT, schema.clone(), None), &mut recorder)
         .await
         .expect("model-selected turn");
     let proof = session.close().await.expect("close session");
@@ -954,9 +954,9 @@ async fn exit_codes_map_to_refusals_without_host_detail_leaks() {
         let fixture = Fixture::new();
         let caller = fixture.caller(scenario);
         let session = fixture.open(&caller, None).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let result = session
-            .turn(request(PROMPT, schema.clone(), None), &recorder)
+            .turn(request(PROMPT, schema.clone(), None), &mut recorder)
             .await;
         let proof = session.close().await.expect("close refused session");
         let error = result.expect_err("fixture failure must refuse");
@@ -1001,7 +1001,7 @@ async fn structured_shot_driver_refuses_other_profiles_without_spawning() {
 
     let caller = fixture.caller("success");
     let session = fixture.open(&caller, None).await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let pure = PureReasoning::new(
         Destination {
             provider: "loopback".to_owned(),
@@ -1021,7 +1021,7 @@ async fn structured_shot_driver_refuses_other_profiles_without_spawning() {
     ];
     let mut results = Vec::new();
     for request in requests {
-        results.push(session.turn(request, &recorder).await);
+        results.push(session.turn(request, &mut recorder).await);
     }
     let proof = session.close().await.expect("close unspawned session");
     for result in results {
@@ -1042,14 +1042,14 @@ async fn cancel_reclaims_the_hung_fixture_process_tree() {
     let caller = fixture.caller("hang");
     let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, None).await);
     let mut teardown = HangTeardown::new(Arc::clone(&session), caller.clone());
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Arc::new(Recorder::default());
     let turn_session = Arc::clone(&session);
-    let turn_recorder = Arc::clone(&recorder);
+    let mut turn_recorder = Arc::clone(&recorder);
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
                 request(PROMPT, output_schema(), None),
-                turn_recorder.as_ref(),
+                &mut turn_recorder,
             )
             .await
     });
@@ -1090,14 +1090,14 @@ async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
     let caller = fixture.caller("hang");
     let session: Arc<dyn Session> = Arc::from(fixture.open(&caller, Some(TURN_DEADLINE)).await);
     let mut teardown = HangTeardown::new(Arc::clone(&session), caller.clone());
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Arc::new(Recorder::default());
     let turn_session = Arc::clone(&session);
-    let turn_recorder = Arc::clone(&recorder);
+    let mut turn_recorder = Arc::clone(&recorder);
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
                 request(PROMPT, output_schema(), None),
-                turn_recorder.as_ref(),
+                &mut turn_recorder,
             )
             .await
     });

@@ -265,7 +265,7 @@ impl Recorder {
 }
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder lock").push(frame);
         Ok(())
     }
@@ -1190,11 +1190,11 @@ async fn host_auth_refusal_is_stable_and_sanitized() {
         )
         .await
         .expect("open RPC session");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let error = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("turn auth refusal");
@@ -1242,11 +1242,11 @@ async fn host_auth_cache_tracks_successful_turn() {
         .expect("open RPC session");
     assert_eq!(host_auth(), CapabilitySupport::Unobserved);
 
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("successful RPC turn");
@@ -1346,14 +1346,14 @@ async fn positive_pure_reasoning_writes_one_escaped_prompt_frame_and_closes_clea
         "source": "/help\n@sentinel.txt",
         "nested": {"at": "@"}
     });
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::PureReasoning(pure_request(
                 &payload.to_string(),
                 json!({"type": "object"}),
             )),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -1468,11 +1468,11 @@ async fn positive_chunked_transport_reassembles_frames_and_reuses_process_across
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive-chunked").await;
     for _ in 0..2 {
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let outcome = session
             .turn(
                 TurnRequest::PureReasoning(pure_request(r#"{"step":1}"#, json!({}))),
-                &recorder,
+                &mut recorder,
             )
             .await
             .expect("chunked turn");
@@ -1507,14 +1507,14 @@ async fn consent_missing_and_unsupported_requests_refuse_without_spawning() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
 
     let unsupported = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "hello".to_owned(),
             },
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("agentic unsupported");
@@ -1531,7 +1531,7 @@ async fn consent_missing_and_unsupported_requests_refuse_without_spawning() {
         output_schema: json!({}),
     };
     let error = session
-        .turn(TurnRequest::PureReasoning(incomplete), &recorder)
+        .turn(TurnRequest::PureReasoning(incomplete), &mut recorder)
         .await
         .expect_err("consent missing");
     assert_eq!(error.code, Refusal::ConsentMissing);
@@ -1572,12 +1572,12 @@ async fn pre_prompt_seal_and_attestation_refusals_write_no_prompt() {
     ];
     for (scenario, expected) in cases {
         let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let (result, writes) = observe_prompt_writes(
             &dir,
             session.turn(
                 TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-                &recorder,
+                &mut recorder,
             ),
         )
         .await;
@@ -1611,12 +1611,12 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
         "fallback",
     ] {
         let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let (result, writes) = observe_prompt_writes(
             &dir,
             session.turn(
                 TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-                &recorder,
+                &mut recorder,
             ),
         )
         .await;
@@ -1640,12 +1640,12 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
     let (session, dir) = fixture
         .open_with(ready_timeout, &registry, &runtime, "timeout-ready")
         .await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let (result, writes) = observe_prompt_writes(
         &dir,
         session.turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         ),
     )
     .await;
@@ -1663,12 +1663,12 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
     let (session, dir) = fixture
         .open_with(command_timeout, &registry, &runtime, "timeout-command")
         .await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let (result, writes) = observe_prompt_writes(
         &dir,
         session.turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         ),
     )
     .await;
@@ -1696,10 +1696,10 @@ async fn invalid_bracketed_host_is_prelude_model_unreadable_and_writes_no_prompt
         json!({"type": "object"}),
     )
     .expect("structurally valid pure request");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let (result, writes) = observe_prompt_writes(
         &dir,
-        session.turn(TurnRequest::PureReasoning(pure), &recorder),
+        session.turn(TurnRequest::PureReasoning(pure), &mut recorder),
     )
     .await;
     let error = result.expect_err("invalid bracketed host must refuse");
@@ -1728,12 +1728,12 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         )
         .await
         .expect("open bounded omp session");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let started = Instant::now();
     let outcome = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("45s omp turn must succeed under 120s timeout");
@@ -1754,11 +1754,11 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         )
         .await
         .expect("open short omp session");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let error = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("short omp timeout must fire");
@@ -1784,12 +1784,12 @@ async fn post_prompt_identity_and_result_failures_map_to_the_refusal_table() {
     ];
     for (scenario, expected) in cases {
         let (session, dir) = fixture.open(&registry, &runtime, scenario).await;
-        let recorder = Recorder::default();
+        let mut recorder = Recorder::default();
         let (result, writes) = observe_prompt_writes(
             &dir,
             session.turn(
                 TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-                &recorder,
+                &mut recorder,
             ),
         )
         .await;
@@ -1821,12 +1821,12 @@ async fn post_prompt_identity_and_result_failures_map_to_the_refusal_table() {
         )
         .await
         .expect("open bounded omp RPC session");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let (result, writes) = observe_prompt_writes(
         &dir,
         session.turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         ),
     )
     .await;
@@ -1844,13 +1844,13 @@ async fn stream_cancel_reclaims_process_tree_and_returns_cancelled() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
     let session: Arc<dyn Session> = Arc::from(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
                 TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -1884,11 +1884,11 @@ async fn close_reclaims_child_process_group_and_returns_proof() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "child").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("child positive turn");
@@ -1919,11 +1919,11 @@ async fn attest_after_positive_turn_reads_prelude_without_writing_a_prompt() {
         .await
         .expect_err("no consent-bound process yet");
     assert_eq!(before.code, Refusal::ConsentMissing);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");
@@ -1965,11 +1965,11 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");
@@ -2076,11 +2076,11 @@ async fn isolated_fixture_omits_unrelated_host_environment() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");
@@ -2166,12 +2166,12 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
         )
         .await
         .expect("second session");
-    let r1 = Recorder::default();
-    let r2 = Recorder::default();
+    let mut r1 = Recorder::default();
+    let mut r2 = Recorder::default();
     let request = || pure_request(r#"{"hello":"world"}"#, json!({}));
     let (o1, o2) = tokio::join!(
-        s1.turn(TurnRequest::PureReasoning(request()), &r1),
-        s2.turn(TurnRequest::PureReasoning(request()), &r2)
+        s1.turn(TurnRequest::PureReasoning(request()), &mut r1),
+        s2.turn(TurnRequest::PureReasoning(request()), &mut r2)
     );
     assert_eq!(o1.expect("first turn").stop, StopReason::EndTurn);
     assert_eq!(o2.expect("second turn").stop, StopReason::EndTurn);
@@ -2256,11 +2256,11 @@ async fn private_run_dir_preserves_caller_files_and_isolates_shared_cwd_sessions
         )
         .await
         .expect("failing session");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let error = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect_err("prelude refusal");
@@ -2293,14 +2293,14 @@ async fn non_reading_peer_bounds_prompt_write_and_reclaims_tree() {
         .open_with(driver, &registry, &runtime, "stalled-write")
         .await;
     let session: Arc<dyn Session> = Arc::from(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let prompt = format!("{{\"blob\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
                 TurnRequest::PureReasoning(pure_request(&prompt, json!({}))),
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -2341,14 +2341,14 @@ async fn stalled_prompt_write_can_be_cancelled_and_retires_transport() {
         .open_with(driver, &registry, &runtime, "stalled-write")
         .await;
     let session: Arc<dyn Session> = Arc::from(session);
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let prompt = format!("{{\"blob\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
     let turn_session = session.clone();
     let turn = tokio::spawn(async move {
         turn_session
             .turn(
                 TurnRequest::PureReasoning(pure_request(&prompt, json!({}))),
-                &recorder,
+                &mut recorder,
             )
             .await
     });
@@ -2366,11 +2366,11 @@ async fn stalled_prompt_write_can_be_cancelled_and_retires_transport() {
     assert_eq!(proof.class(), ReclaimClass::Cancelled);
     assert_clean_proof(&proof);
     assert!(group_members(pids[0]).is_empty());
-    let next = Recorder::default();
+    let mut next = Recorder::default();
     let error = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &next,
+            &mut next,
         )
         .await
         .expect_err("partially written transport is retired");
@@ -2387,11 +2387,11 @@ async fn cancel_between_turns_is_invalid_input() {
         session.cancel().await.expect_err("idle cancel").code,
         Refusal::InvalidInput
     );
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("positive turn");
@@ -2421,7 +2421,7 @@ fn assert_early_exit_proof(proof: &agents_hub::supervise::ReclaimProof) {
 }
 
 async fn early_exit_turn(session: &dyn Session, consent_api: &str) -> (Refused, Recorder) {
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let request = PureReasoning::new(
         Destination {
             provider: "loopback".to_owned(),
@@ -2434,7 +2434,7 @@ async fn early_exit_turn(session: &dyn Session, consent_api: &str) -> (Refused, 
     )
     .expect("pure reasoning request");
     let error = session
-        .turn(TurnRequest::PureReasoning(request), &recorder)
+        .turn(TurnRequest::PureReasoning(request), &mut recorder)
         .await
         .expect_err("early-exit launch must refuse");
     (error, recorder)
@@ -2537,9 +2537,9 @@ done
     };
     let request = PureReasoning::new(dest, r#"{"hello":"world"}"#.to_owned(), json!({}))
         .expect("pure reasoning request");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
-        .turn(TurnRequest::PureReasoning(request), &recorder)
+        .turn(TurnRequest::PureReasoning(request), &mut recorder)
         .await
         .expect("host-auth turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -2650,9 +2650,9 @@ async fn isolated_catalog_driver_isolates_non_loopback_destination_without_crede
     };
     let request = PureReasoning::new(dest, r#"{"hello":"world"}"#.to_owned(), json!({}))
         .expect("pure reasoning request");
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = session
-        .turn(TurnRequest::PureReasoning(request), &recorder)
+        .turn(TurnRequest::PureReasoning(request), &mut recorder)
         .await
         .expect("isolated turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
@@ -2717,12 +2717,12 @@ done
     let (session, _dir) = fixture
         .open_with(driver, &registry, &runtime, "positive")
         .await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let started = Instant::now();
     let outcome = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("slow get_available_models must use catalog timeout");
@@ -2769,11 +2769,11 @@ done
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let (session, _dir) = fixture.open(&registry, &runtime, "positive").await;
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
-            &recorder,
+            &mut recorder,
         )
         .await
         .expect("turn");

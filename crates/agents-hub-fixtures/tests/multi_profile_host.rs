@@ -132,7 +132,7 @@ struct Collector {
 }
 
 impl FrameSink for Collector {
-    fn push(&self, frame: TurnFrame) -> Result<(), agents_hub::Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), agents_hub::Refused> {
         self.frames.lock().expect("frames lock").push(frame);
         Ok(())
     }
@@ -298,13 +298,13 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         .open_session(&host.handle, SessionOptions::new(&host.cwd))
         .await
         .expect("open agentic ACP session");
-    let sink = Collector::default();
+    let mut sink = Collector::default();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
                 prompt: "multi-profile".to_owned(),
             },
-            &sink,
+            &mut sink,
         )
         .await
         .expect("agentic turn");

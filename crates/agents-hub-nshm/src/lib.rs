@@ -803,12 +803,15 @@ mod fixture {
             _registry: &RuntimeRegistry,
             options: SessionOptions,
         ) -> Result<Box<dyn DriverSession>, Refused> {
-            Ok(Box::new(ScriptedSession {
-                handle: SessionHandle::mint(),
-                cancel: Arc::new(Notify::new()),
-                cancel_started: Mutex::new(None),
-                mode: options.permission_mode,
-            }))
+            agents_hub::open_bounded(self, options, |options| async move {
+                Ok(Box::new(ScriptedSession {
+                    handle: SessionHandle::mint(),
+                    cancel: Arc::new(Notify::new()),
+                    cancel_started: Mutex::new(None),
+                    mode: options.permission_mode,
+                }) as Box<dyn DriverSession>)
+            })
+            .await
         }
     }
 
@@ -899,7 +902,7 @@ mod fixture {
         async fn turn(
             &self,
             request: TurnRequest,
-            sink: &dyn FrameSink,
+            sink: &mut dyn FrameSink,
         ) -> Result<TurnOutcome, Refused> {
             if let TurnRequest::StructuredShot(_) = &request {
                 STATE.prompt_count.fetch_add(1, Ordering::SeqCst);
@@ -1073,7 +1076,7 @@ mod tests {
         async fn turn(
             &self,
             _request: TurnRequest,
-            _sink: &dyn FrameSink,
+            _sink: &mut dyn FrameSink,
         ) -> Result<TurnOutcome, Refused> {
             Err(Refusal::Unsupported.into())
         }
@@ -2150,7 +2153,7 @@ mod tests {
     #[test]
     fn sink_maps_every_frame_without_dropping_events() {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let sink = JsFrameSink {
+        let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
@@ -2214,13 +2217,13 @@ mod tests {
     #[test]
     fn concurrent_producers_publish_in_sequence_order() {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let sink = Arc::new(JsFrameSink {
+        let sink = Arc::new(std::sync::Mutex::new(JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
             #[cfg(feature = "fixture")]
             latency: None,
-        });
+        }));
         let barrier = Arc::new(std::sync::Barrier::new(9));
         let mut threads = Vec::new();
         for producer in 0..8 {
@@ -2229,10 +2232,12 @@ mod tests {
             threads.push(std::thread::spawn(move || {
                 barrier.wait();
                 for _ in 0..16 {
-                    sink.push(TurnFrame::Text {
-                        delta: format!("producer-{producer}"),
-                    })
-                    .expect("queued");
+                    sink.lock()
+                        .expect("sink lock")
+                        .push(TurnFrame::Text {
+                            delta: format!("producer-{producer}"),
+                        })
+                        .expect("queued");
                 }
             }));
         }
@@ -2250,7 +2255,7 @@ mod tests {
     #[test]
     fn sink_delivers_burst_and_closure_refusal() {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let sink = JsFrameSink {
+        let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
@@ -2282,7 +2287,7 @@ mod tests {
     #[test]
     fn sink_refuses_turn_budget_overflow() {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        let sink = JsFrameSink {
+        let mut sink = JsFrameSink {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
@@ -2492,7 +2497,7 @@ mod tests {
         async fn turn(
             &self,
             _request: TurnRequest,
-            _sink: &dyn FrameSink,
+            _sink: &mut dyn FrameSink,
         ) -> Result<TurnOutcome, Refused> {
             if self.state.hang.load(Ordering::SeqCst) {
                 std::future::pending::<Result<TurnOutcome, Refused>>().await
@@ -2725,7 +2730,7 @@ mod tests {
         struct NullSink;
 
         impl FrameSink for NullSink {
-            fn push(&self, _frame: TurnFrame) -> Result<(), Refused> {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
                 Ok(())
             }
         }
@@ -2771,7 +2776,7 @@ mod tests {
                     TurnRequest::Agentic {
                         prompt: "needs permission".to_owned(),
                     },
-                    &NullSink,
+                    &mut NullSink,
                 )
                 .await
                 .expect("scripted turn");
@@ -3046,7 +3051,7 @@ mod tests {
         struct NullSink;
 
         impl FrameSink for NullSink {
-            fn push(&self, _frame: TurnFrame) -> Result<(), Refused> {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
                 Ok(())
             }
         }
@@ -3085,7 +3090,7 @@ mod tests {
         .expect("agentic request");
         let started = Instant::now();
         let error = driver
-            .turn(request, &NullSink)
+            .turn(request, &mut NullSink)
             .await
             .expect_err("bounded turn must time out");
         assert_eq!(error.code, Refusal::Timeout);
@@ -3273,7 +3278,7 @@ mod tests {
             async fn turn(
                 &self,
                 _request: TurnRequest,
-                _sink: &dyn FrameSink,
+                _sink: &mut dyn FrameSink,
             ) -> Result<TurnOutcome, Refused> {
                 Err(Refusal::Unsupported.into())
             }
@@ -3428,7 +3433,7 @@ done
     struct RecordingSink(Mutex<Vec<TurnFrame>>);
 
     impl FrameSink for RecordingSink {
-        fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+        fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
             self.0.lock().expect("sink lock").push(frame);
             Ok(())
         }

@@ -1504,6 +1504,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "Rust convenience wrapper over discover with ProbeEnv::current; NSHM uses discover()",
     ),
     (
+        "open_bounded",
+        "Rust-only admission and timeout wrapper for custom Driver::open implementations",
+    ),
+    (
         "classify",
         "core facade classification consumed by NSHM AgentsHub::discover; not a JS export",
     ),

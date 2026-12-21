@@ -1632,7 +1632,7 @@ async fn send_prompt(
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
     consent: &Destination,
-    sink: &dyn FrameSink,
+    sink: &mut dyn FrameSink,
     observation: &RpcWriteObservation,
 ) -> Result<TurnOutcome, Refused> {
     process.matched_assistant = false;
@@ -2041,7 +2041,7 @@ impl OmpRpcSession {
     async fn run_turn(
         &self,
         pure: PureReasoning,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
         observation: &RpcWriteObservation,
     ) -> Result<TurnOutcome, Refused> {
         let message = pure_omp::encode_prompt(&pure)?;
@@ -2153,7 +2153,7 @@ impl Session for OmpRpcSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refused::from(Refusal::HandleClosed));

@@ -1124,7 +1124,7 @@ impl Session for AcpSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Refusal::HandleClosed.into());

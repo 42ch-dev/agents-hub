@@ -383,7 +383,7 @@ impl Session for TmpdirSession {
     fn turn<'life0, 'life1, 'async_trait>(
         &'life0 self,
         request: TurnRequest,
-        sink: &'life1 dyn FrameSink,
+        sink: &'life1 mut dyn FrameSink,
     ) -> Pin<Box<dyn Future<Output = Result<TurnOutcome, Refused>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
@@ -494,15 +494,16 @@ fn prompt_count(temp: &TempDir) -> usize {
         .unwrap_or(0)
 }
 
+#[derive(Clone)]
 struct RecordingSink {
-    frames: Mutex<Vec<TurnFrame>>,
+    frames: Arc<Mutex<Vec<TurnFrame>>>,
     first_tx: Option<mpsc::UnboundedSender<()>>,
 }
 
 impl RecordingSink {
     fn collector() -> Arc<Self> {
         Arc::new(Self {
-            frames: Mutex::new(Vec::new()),
+            frames: Arc::new(Mutex::new(Vec::new())),
             first_tx: None,
         })
     }
@@ -511,7 +512,7 @@ impl RecordingSink {
         let (first_tx, first_rx) = mpsc::unbounded_channel();
         (
             Arc::new(Self {
-                frames: Mutex::new(Vec::new()),
+                frames: Arc::new(Mutex::new(Vec::new())),
                 first_tx: Some(first_tx),
             }),
             first_rx,
@@ -527,7 +528,7 @@ impl RecordingSink {
 }
 
 impl FrameSink for RecordingSink {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         let first = match self.frames.lock() {
             Ok(mut frames) => {
                 let first = frames.is_empty();
@@ -546,10 +547,10 @@ impl FrameSink for RecordingSink {
 fn spawn_turn(
     session: Arc<dyn Session>,
     request: TurnRequest,
-    sink: Arc<RecordingSink>,
+    mut sink: Arc<RecordingSink>,
 ) -> JoinHandle<Result<TurnOutcome, Refused>> {
     tokio::spawn(async move {
-        let sink_ref: &dyn FrameSink = sink.as_ref();
+        let sink_ref: &mut dyn FrameSink = &mut sink;
         session.turn(request, sink_ref).await
     })
 }
@@ -812,8 +813,8 @@ async fn stream_pipeline(
     temp: &TempDir,
     frames: usize,
 ) -> Result<Vec<String>, Refusal> {
-    let sink = RecordingSink::collector();
-    let sink_ref: &dyn FrameSink = sink.as_ref();
+    let mut sink = RecordingSink::collector();
+    let sink_ref: &mut dyn FrameSink = &mut sink;
     let request = turn_request(suite.config.fixture, "stream")?;
     let outcome = session
         .turn(request, sink_ref)
@@ -1214,9 +1215,9 @@ async fn check_timeout(suite: &Suite) -> CheckOutcome {
             return CheckOutcome::fail(name, code, vec![format!("request={}", code.as_str())]);
         }
     };
-    let sink = RecordingSink::collector();
+    let mut sink = RecordingSink::collector();
     let outer_bound = deadline.saturating_add(Duration::from_secs(2));
-    let probe = probe_turn_deadline(outer_bound, session.turn(request, sink.as_ref())).await;
+    let probe = probe_turn_deadline(outer_bound, session.turn(request, &mut sink)).await;
     let prompts = prompt_count(&temp);
     let verdict = judge_timeout(deadline, probe, prompts);
     let close = close_session(session.as_ref(), close_bound(&suite.config)).await;
@@ -1618,9 +1619,9 @@ async fn unsupported_zero_tool_seal_evidence(
             }
         };
         if outcome.is_ok() {
-            let sink = RecordingSink::collector();
+            let mut sink = RecordingSink::collector();
             match session
-                .turn(TurnRequest::PureReasoning(pure), sink.as_ref())
+                .turn(TurnRequest::PureReasoning(pure), &mut sink)
                 .await
             {
                 Err(error) if error.code == Refusal::Unsupported => {}
@@ -1689,10 +1690,10 @@ async fn omp_zero_tool_seal(
                 ));
             }
         };
-        let sink = RecordingSink::collector();
+        let mut sink = RecordingSink::collector();
         let result = timeout(
             first_frame_bound(&suite.config),
-            session.turn(request, sink.as_ref()),
+            session.turn(request, &mut sink),
         )
         .await;
         let error = match result {
@@ -1787,10 +1788,10 @@ async fn omp_zero_tool_seal(
             ));
         }
     };
-    let sink = RecordingSink::collector();
+    let mut sink = RecordingSink::collector();
     let result = timeout(
         first_frame_bound(&suite.config),
-        session.turn(request, sink.as_ref()),
+        session.turn(request, &mut sink),
     )
     .await;
     let outcome = match result {
@@ -2185,8 +2186,8 @@ async fn dsh_mcp_injection(
                 ));
             }
         };
-        let sink = RecordingSink::collector();
-        let probe = probe_refusal_turn(watchdog, session.turn(request, sink.as_ref())).await;
+        let mut sink = RecordingSink::collector();
+        let probe = probe_refusal_turn(watchdog, session.turn(request, &mut sink)).await;
         let prompts = prompt_count(&temp);
         let frames_empty = sink.frames().is_empty();
         let close = close_session(session.as_ref(), close_bound(&suite.config)).await;

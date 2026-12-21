@@ -592,7 +592,7 @@ async fn send_prompt(
     pending_abort: &AsyncMutex<Vec<String>>,
     id: &str,
     message: &str,
-    sink: &dyn FrameSink,
+    sink: &mut dyn FrameSink,
     timeouts: Timeouts,
 ) -> Result<TurnOutcome, Refused> {
     let mut fields = Map::new();
@@ -877,7 +877,7 @@ impl PiRpcSession {
         Ok(())
     }
 
-    async fn run_turn(&self, prompt: String, sink: &dyn FrameSink) -> Result<TurnOutcome, Refused> {
+    async fn run_turn(&self, prompt: String, sink: &mut dyn FrameSink) -> Result<TurnOutcome, Refused> {
         let id = self.next_id("prompt");
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
@@ -952,7 +952,7 @@ impl Session for PiRpcSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Refused::from(Refusal::HandleClosed));
@@ -1126,7 +1126,7 @@ mod tests {
 
         struct NullSink;
         impl FrameSink for NullSink {
-            fn push(&self, _frame: TurnFrame) -> Result<(), Refused> {
+            fn push(&mut self, _frame: TurnFrame) -> Result<(), Refused> {
                 Ok(())
             }
         }
@@ -1190,7 +1190,7 @@ done
                 TurnRequest::Agentic {
                     prompt: "hello".to_owned(),
                 },
-                &NullSink,
+                &mut NullSink,
             )
             .await
             .expect_err("missing Pi auth must refuse");

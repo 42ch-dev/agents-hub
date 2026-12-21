@@ -99,13 +99,16 @@ impl Driver for ContractDriver {
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
-        _options: SessionOptions,
+        options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        Ok(Box::new(ContractSession {
-            declared: self.declared,
-            hang: self.hang,
-            state: Arc::clone(&self.state),
-        }))
+        agents_hub::open_bounded(self, options, |_| async move {
+            Ok(Box::new(ContractSession {
+                declared: self.declared,
+                hang: self.hang,
+                state: Arc::clone(&self.state),
+            }) as Box<dyn Session>)
+        })
+        .await
     }
 }
 
@@ -132,7 +135,7 @@ impl Session for ContractSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        _sink: &dyn FrameSink,
+        _sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         self.state.started.fetch_add(1, Ordering::SeqCst);
         self.state
@@ -172,7 +175,7 @@ impl Session for ContractSession {
 struct NoopSink;
 
 impl FrameSink for NoopSink {
-    fn push(&self, _frame: agents_hub::TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, _frame: agents_hub::TurnFrame) -> Result<(), Refused> {
         Ok(())
     }
 }
@@ -252,7 +255,7 @@ async fn assert_timeout_cancels(
 ) {
     let session: Arc<dyn Session> = Arc::from(session);
     let turn_session = Arc::clone(&session);
-    let turn = tokio::spawn(async move { turn_session.turn(request, &NoopSink).await });
+    let turn = tokio::spawn(async move { turn_session.turn(request, &mut NoopSink).await });
     state.turn_started.notified().await;
     tokio::task::yield_now().await;
     assert_eq!(
@@ -436,7 +439,7 @@ async fn structured_shot_without_a_session_timeout_completes() {
     let outcome = session
         .turn(
             TurnRequest::StructuredShot(structured_shot_task()),
-            &NoopSink,
+            &mut NoopSink,
         )
         .await
         .expect("structured shot turn without session timeout");

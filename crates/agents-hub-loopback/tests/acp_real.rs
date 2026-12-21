@@ -164,11 +164,11 @@ impl PrivateHome {
     }
 }
 
-#[derive(Default)]
-struct Recorder(Mutex<Vec<TurnFrame>>);
+#[derive(Default, Clone)]
+struct Recorder(std::sync::Arc<Mutex<Vec<TurnFrame>>>);
 
 impl FrameSink for Recorder {
-    fn push(&self, frame: TurnFrame) -> Result<(), Refused> {
+    fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         self.0.lock().expect("recorder").push(frame);
         Ok(())
     }
@@ -477,14 +477,14 @@ async fn run_peer_child(peer: &str) {
             }
         }
     };
-    let recorder = Recorder::default();
+    let mut recorder = Recorder::default();
     let outcome = timeout(
         TURN_BUDGET,
         session.turn(
             TurnRequest::Agentic {
                 prompt: "Reply with the word loopback".into(),
             },
-            &recorder,
+            &mut recorder,
         ),
     )
     .await;
@@ -555,7 +555,7 @@ async fn run_peer_child(peer: &str) {
             panic!("ACP reopen for cancel failed: {}", error.describe());
         }
     };
-    let recorder = Arc::new(Recorder::default());
+    let mut recorder = Arc::new(Recorder::default());
     let sink: Arc<dyn FrameSink> = recorder.clone();
     let turn = {
         let session = session.clone();
@@ -565,7 +565,7 @@ async fn run_peer_child(peer: &str) {
                     TurnRequest::Agentic {
                         prompt: "cancel-loopback".into(),
                     },
-                    sink.as_ref(),
+                    &mut sink,
                 )
                 .await
         })

@@ -653,7 +653,7 @@ impl Session for BoundedSession {
     async fn turn(
         &self,
         request: TurnRequest,
-        sink: &dyn FrameSink,
+        sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
         let deadline = self
             .timeout
