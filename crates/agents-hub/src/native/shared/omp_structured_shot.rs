@@ -1,7 +1,7 @@
 //! Isolated `omp` headless StructuredShot driver.
 //!
-//! Each turn owns a private schema/HOME guard and one supervised NDJSON process.
-//! Raw host records never become turn frames; only the final valid `yield`
+//! Each turn owns a private schema/config-overlay guard and one supervised NDJSON
+//! process. Raw host records never become turn frames; only the final valid `yield`
 //! payload is emitted after a successful exit and clean reclaim.
 
 use std::ffi::OsString;
@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::supervise::env::non_secret_env;
+use crate::supervise::env::{
+    append_provider_api_key_env, non_secret_env, provider_api_key_env_name,
+};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor, TreeExit,
@@ -20,14 +22,14 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport,
-    TurnFrame, TurnOutcome, TurnRequest,
+    FrameSink, ModelSelection, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
+    Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, ChildStdout};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 const PROTOCOL: &str = "omp-headless";
@@ -55,6 +57,47 @@ const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
 };
 const MAX_LINE_BYTES: usize = 1024 * 1024;
 const MAX_TRANSCRIPT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_STDERR_TAIL_BYTES: usize = 4096;
+const STDERR_JOIN_BUDGET: Duration = Duration::from_millis(200);
+
+const STDERR_DIAGNOSTIC_CLASSES: &[(&str, &str)] = &[
+    ("no default model", "no_default_model"),
+    ("model not found", "model_not_found"),
+    ("unknown model", "unknown_model"),
+    ("invalid model", "invalid_model"),
+    ("no models available", "no_models_available"),
+    ("no api key", "auth_error"),
+    ("invalid api key", "auth_error"),
+    ("not logged in", "auth_error"),
+    ("unauthorized", "auth_error"),
+    ("authentication", "auth_error"),
+    ("401", "auth_error"),
+    ("forbidden", "forbidden"),
+    ("403", "forbidden"),
+    ("rate limit", "rate_limited"),
+    ("too many requests", "rate_limited"),
+    ("quota", "rate_limited"),
+    ("429", "rate_limited"),
+    ("cost cap", "cost_cap"),
+    ("budget exceeded", "cost_cap"),
+    ("invalid schema", "schema_error"),
+    ("schema validation", "schema_error"),
+    ("context length", "context_length"),
+    ("too many tokens", "context_length"),
+    ("max tokens", "context_length"),
+    ("timed out", "network_timeout"),
+    ("etimedout", "network_timeout"),
+    ("econnrefused", "network_error"),
+    ("econnreset", "network_error"),
+    ("enotfound", "network_error"),
+    ("connection refused", "network_error"),
+    ("overloaded", "upstream_error"),
+    ("internal server error", "upstream_error"),
+    ("500", "upstream_error"),
+    ("502", "upstream_error"),
+    ("503", "upstream_error"),
+    ("504", "upstream_error"),
+];
 
 fn refused(code: Refusal, message: impl Into<String>) -> Refused {
     Refused {
@@ -109,12 +152,82 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+fn validate_model_selection(model: &ModelSelection) -> Result<(), Refused> {
+    if model.model_id.is_empty()
+        || model.model_id.starts_with('-')
+        || model
+            .model_id
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(refused(
+            Refusal::InvalidInput,
+            "omp headless model_id is invalid",
+        ));
+    }
+    if let Some(provider) = &model.provider
+        && provider_api_key_env_name(provider).is_none()
+    {
+        return Err(refused(
+            Refusal::InvalidInput,
+            "omp headless model provider is invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn format_model_arg(model: &ModelSelection) -> String {
+    match &model.provider {
+        Some(provider) => format!("{provider}/{}", model.model_id),
+        None => model.model_id.clone(),
+    }
+}
+
+fn render_overlay(model: Option<&ModelSelection>) -> Result<String, Refused> {
+    let mut yaml = String::from("update:\n  auto: false\ntelemetry:\n  otlpExportEnabled: false\n");
+    if let Some(model) = model {
+        yaml.push_str("retry:\n  modelFallback: false\n");
+        if let Some(provider) = &model.provider {
+            // JSON double-quoted string syntax is a valid YAML 1.2 scalar.
+            let quoted = serde_json::to_string(provider).map_err(|_| {
+                refused(
+                    Refusal::InvalidInput,
+                    "omp headless model provider cannot be encoded",
+                )
+            })?;
+            yaml.push_str(&format!(
+                "providers:\n  {quoted}:\n    serverSideFallback: false\n"
+            ));
+        }
+    }
+    Ok(yaml)
+}
+
+fn write_private_file(
+    path: &Path,
+    bytes: &[u8],
+    error_message: &'static str,
+) -> Result<(), Refused> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|_| refused(Refusal::SpawnFailed, error_message))?;
+    file.write_all(bytes)
+        .map_err(|_| refused(Refusal::SpawnFailed, error_message))
+}
+
 struct TurnGuard {
     path: PathBuf,
 }
 
 impl TurnGuard {
-    fn new(schema: Option<&Value>) -> Result<Self, Refused> {
+    fn new(schema: Option<&Value>, overlay: Option<&str>) -> Result<Self, Refused> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut guard = None;
         for _ in 0..100 {
@@ -138,44 +251,31 @@ impl TurnGuard {
                 "omp headless private guard cannot be created",
             )
         })?;
-        create_private_dir(&guard.home()).map_err(|_| {
-            refused(
-                Refusal::SpawnFailed,
-                "omp headless private HOME cannot be created",
-            )
-        })?;
+        if let Some(overlay) = overlay {
+            write_private_file(
+                &guard.overlay_path(),
+                overlay.as_bytes(),
+                "omp headless private overlay cannot be written",
+            )?;
+        }
         if let Some(schema) = schema {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options.open(guard.schema_path()).map_err(|_| {
-                refused(
-                    Refusal::SpawnFailed,
-                    "omp headless private schema cannot be created",
-                )
-            })?;
             let bytes = serde_json::to_vec(schema).map_err(|_| {
                 refused(
                     Refusal::SpawnFailed,
                     "omp headless output schema cannot be encoded",
                 )
             })?;
-            file.write_all(&bytes).map_err(|_| {
-                refused(
-                    Refusal::SpawnFailed,
-                    "omp headless private schema cannot be written",
-                )
-            })?;
+            write_private_file(
+                &guard.schema_path(),
+                &bytes,
+                "omp headless private schema cannot be written",
+            )?;
         }
         Ok(guard)
     }
 
-    fn home(&self) -> PathBuf {
-        self.path.join("home")
+    fn overlay_path(&self) -> PathBuf {
+        self.path.join("overlay.yml")
     }
 
     fn schema_path(&self) -> PathBuf {
@@ -189,23 +289,100 @@ impl Drop for TurnGuard {
     }
 }
 
-fn isolated_environment(home: &Path) -> Vec<(String, OsString)> {
+fn turn_environment(model: Option<&ModelSelection>) -> Vec<(String, OsString)> {
     let mut env = non_secret_env();
-    env.retain(|(key, _)| {
-        !matches!(
-            key.as_str(),
-            "HOME"
-                | "XDG_CONFIG_HOME"
-                | "XDG_CACHE_HOME"
-                | "XDG_DATA_HOME"
-                | "XDG_STATE_HOME"
-                | "XDG_RUNTIME_DIR"
-                | "OMP_AGENT_DIR"
-                | "PI_CODING_AGENT_DIR"
-        )
-    });
-    env.push(("HOME".to_owned(), home.as_os_str().to_owned()));
+    if let Some(provider) = model.and_then(|model| model.provider.as_deref()) {
+        append_provider_api_key_env(&mut env, provider);
+    }
     env
+}
+
+#[derive(Default)]
+struct StderrTail {
+    bytes: u64,
+    tail: Vec<u8>,
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes = self.bytes.saturating_add(chunk.len() as u64);
+        if chunk.len() >= MAX_STDERR_TAIL_BYTES {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&chunk[chunk.len() - MAX_STDERR_TAIL_BYTES..]);
+            return;
+        }
+        let overflow = self.tail.len() + chunk.len();
+        if overflow > MAX_STDERR_TAIL_BYTES {
+            self.tail.drain(..overflow - MAX_STDERR_TAIL_BYTES);
+        }
+        self.tail.extend_from_slice(chunk);
+    }
+
+    fn summary(&self) -> Option<String> {
+        if self.bytes == 0 {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&self.tail);
+        sanitize_stderr_summary(&raw)
+    }
+}
+
+fn matches_stderr_needle(lower: &str, needle: &str) -> bool {
+    if needle.bytes().all(|byte| byte.is_ascii_digit()) {
+        lower
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|token| token == needle)
+    } else {
+        lower.contains(needle)
+    }
+}
+
+/// Maps raw stderr text to a bounded safe ASCII diagnostic class without echoing host content.
+fn sanitize_stderr_summary(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    STDERR_DIAGNOSTIC_CLASSES
+        .iter()
+        .find(|(needle, _)| matches_stderr_needle(&lower, needle))
+        .map(|(_, label)| (*label).to_owned())
+}
+
+fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused {
+    if stderr.bytes > 0 && !matches!(error.code, Refusal::Cancelled | Refusal::DescendantsAlive) {
+        error.message = match stderr.summary() {
+            Some(reason) => format!(
+                "{} (reason: {reason}; stderr: {} bytes)",
+                error.message, stderr.bytes
+            ),
+            None => format!("{} (stderr: {} bytes)", error.message, stderr.bytes),
+        };
+    }
+    error
+}
+
+async fn drain_stderr(mut stderr: ChildStderr, state: Arc<Mutex<StderrTail>>) {
+    let mut buffer = [0_u8; MAX_STDERR_TAIL_BYTES];
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.push(&buffer[..read]);
+            }
+        }
+    }
+}
+
+async fn finish_stderr(mut task: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(STDERR_JOIN_BUDGET, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 async fn spawn_process(
@@ -213,16 +390,16 @@ async fn spawn_process(
     args: &[OsString],
     cwd: &Path,
     env: &[(String, OsString)],
-) -> Result<SpawnedTree, Refused> {
+) -> Result<(SpawnedTree, ChildStderr), Refused> {
     Supervisor::new()
-        .spawn(SpawnSpec {
+        .spawn_with_stderr(SpawnSpec {
             program,
             args,
             cwd,
             env,
             stdin: StdioMode::Piped,
             stdout: StdioMode::Piped,
-            stderr: StdioMode::Null,
+            stderr: StdioMode::Piped,
         })
         .await
         .map_err(|_| refused(Refusal::SpawnFailed, "omp headless process failed to start"))
@@ -330,6 +507,29 @@ async fn next_line(
     }
 }
 
+fn unwrap_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value, Refused> {
+    let details = frame
+        .get("result")
+        .and_then(|result| result.get("details"))
+        .ok_or_else(|| protocol_error("omp headless yield is missing result.details"))?;
+    let object = details
+        .as_object()
+        .ok_or_else(|| protocol_error("omp headless yield result.details is not an object"))?;
+    if let Some(status) = object.get("status") {
+        match status.as_str() {
+            Some("success") => object
+                .get("data")
+                .cloned()
+                .ok_or_else(|| protocol_error("omp headless yield envelope is missing data")),
+            _ => Err(protocol_error(
+                "omp headless yield reported non-success status",
+            )),
+        }
+    } else {
+        Ok(details.clone())
+    }
+}
+
 async fn read_transcript(
     stdout: ChildStdout,
     deadline: Option<Instant>,
@@ -338,7 +538,7 @@ async fn read_transcript(
 ) -> Result<(Option<Value>, bool), Refused> {
     let mut reader = BufReader::new(stdout);
     let mut total_bytes = 0_usize;
-    let mut yielded = None;
+    let mut yielded: Option<Result<Value, Refused>> = None;
     let mut agent_end = false;
     while let Some(line) = next_line(&mut reader, deadline, cancel_requested, cancel_notify).await?
     {
@@ -356,23 +556,26 @@ async fn read_transcript(
         let frame = value
             .as_object()
             .ok_or_else(|| protocol_error("omp headless NDJSON record is not an object"))?;
-        if agent_end {
-            continue;
-        }
         match frame.get("type").and_then(Value::as_str) {
+            Some("agent_start") => {
+                yielded = None;
+                agent_end = false;
+            }
             Some("tool_execution_end")
                 if frame.get("toolName").and_then(Value::as_str) == Some("yield")
                     && frame.get("isError").and_then(Value::as_bool) == Some(false) =>
             {
-                yielded = frame
-                    .get("result")
-                    .and_then(|result| result.get("details"))
-                    .cloned();
+                yielded = Some(unwrap_yield_details(frame));
             }
             Some("agent_end") => agent_end = true,
             _ => {}
         }
     }
+    let yielded = match yielded {
+        Some(Ok(value)) => Some(value),
+        Some(Err(error)) => return Err(error),
+        None => None,
+    };
     Ok((yielded, agent_end))
 }
 
@@ -428,7 +631,7 @@ fn outcome_for_exit(
             Refusal::InvalidInput,
             "omp headless rejected the schema or input",
         )),
-        (Some(1), _, _) => Err(protocol_error("omp headless request failed")),
+        (Some(1), _, _) => Err(protocol_error("omp headless request failed (exit 1)")),
         (Some(3), _, _) => Err(protocol_error("omp headless cost cap refused the request")),
         _ => Err(protocol_error("omp headless exited unexpectedly")),
     }
@@ -536,6 +739,10 @@ impl Driver for OmpStructuredShotDriver {
         StructuredShotSupport::all(CapabilitySupport::Supported)
     }
 
+    fn supports_model_selection(&self) -> bool {
+        true
+    }
+
     async fn probe(
         &self,
         runtime: &RuntimeHandle,
@@ -552,7 +759,7 @@ impl Driver for OmpStructuredShotDriver {
             .binding_for_profile(profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
-        let guard = TurnGuard::new(None)?;
+        let guard = TurnGuard::new(None, None)?;
         let mut args: Vec<OsString> = binding
             .transport
             .args()
@@ -560,9 +767,12 @@ impl Driver for OmpStructuredShotDriver {
             .map(OsString::from)
             .collect();
         args.push(OsString::from("--version"));
-        let env = isolated_environment(&guard.home());
-        let spawned = spawn_process(&verified.canonical, &args, &guard.path, &env).await?;
+        let env = turn_environment(None);
+        let (spawned, stderr) =
+            spawn_process(&verified.canonical, &args, &guard.path, &env).await?;
         let (mut tree, stdio) = spawned.into_parts();
+        let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
+        let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
         drop(stdio);
         let result = wait_for_exit(&mut tree, Instant::now() + PROBE_BUDGET)
             .await
@@ -580,8 +790,14 @@ impl Driver for OmpStructuredShotDriver {
                 budget: RECLAIM_BUDGET,
             })
             .await;
+        finish_stderr(stderr_task).await;
         ensure_reclaimed(&proof)?;
-        result?;
+        if let Err(error) = result {
+            let tail = stderr_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return Err(append_stderr_diagnostic(error, &tail));
+        }
         let support = support_levels().narrowed(&declared_capabilities());
         Ok(ProbeReport {
             runtime: runtime.clone(),
@@ -624,12 +840,16 @@ impl Driver for OmpStructuredShotDriver {
                 "omp headless working directory is not a directory",
             ));
         }
+        if let Some(model) = &options.model {
+            validate_model_selection(model)?;
+        }
         Ok(Box::new(OmpStructuredShotSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
             program: verified.canonical.clone(),
             args: binding.transport.args().to_vec(),
             cwd,
+            model: options.model,
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -693,6 +913,7 @@ pub struct OmpStructuredShotSession {
     program: PathBuf,
     args: Vec<String>,
     cwd: PathBuf,
+    model: Option<ModelSelection>,
     closed: AtomicBool,
     active: AtomicBool,
     cancel_requested: AtomicBool,
@@ -799,13 +1020,20 @@ impl OmpStructuredShotSession {
         task: crate::StructuredShotTask,
         sink: &dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        let guard = TurnGuard::new(Some(&task.output_schema))?;
-        let env = isolated_environment(&guard.home());
+        let overlay = render_overlay(self.model.as_ref())?;
+        let guard = TurnGuard::new(Some(&task.output_schema), Some(&overlay))?;
+        let env = turn_environment(self.model.as_ref());
         let mut args: Vec<OsString> = self.args.iter().map(OsString::from).collect();
+        args.push(OsString::from("--config"));
+        args.push(OsString::from(guard.overlay_path()));
+        if let Some(model) = &self.model {
+            args.push(OsString::from("--model"));
+            args.push(OsString::from(format_model_arg(model)));
+        }
         args.push(OsString::from("--output-schema"));
         args.push(OsString::from(guard.schema_path()));
         let deadline = task.deadline.map(|deadline| Instant::now() + deadline);
-        let stdio = {
+        let (stdio, stderr_state, stderr_task) = {
             let mut process = self.process.lock().await;
             if self.closed.load(Ordering::Acquire) {
                 return Err(Refusal::HandleClosed.into());
@@ -814,8 +1042,10 @@ impl OmpStructuredShotSession {
                 return Err(Refusal::Cancelled.into());
             }
             self.reclaim.reset();
-            let spawned = spawn_process(&self.program, &args, &self.cwd, &env).await?;
+            let (spawned, stderr) = spawn_process(&self.program, &args, &self.cwd, &env).await?;
             let (tree, stdio) = spawned.into_parts();
+            let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
+            let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
             #[cfg(test)]
             if let Some(barrier) = &self.spawn_barrier {
                 *barrier.pgid.lock().expect("spawn pgid lock") = Some(tree.id().pgid);
@@ -827,7 +1057,7 @@ impl OmpStructuredShotSession {
             if let Some(barrier) = &self.spawn_barrier {
                 barrier.published.notify_one();
             }
-            stdio
+            (stdio, stderr_state, stderr_task)
         };
         let result = self.execute(stdio, &task.prompt, deadline).await;
         #[cfg(test)]
@@ -850,9 +1080,15 @@ impl OmpStructuredShotSession {
             AbortObservation::NotRequested
         };
         let proof = self.reclaim(reason, abort).await;
+        finish_stderr(stderr_task).await;
         #[cfg(test)]
         let proof = self.reclaim_proof_override.clone().unwrap_or(proof);
-        let result = with_reclaim_verdict(result, &proof);
+        let result = with_reclaim_verdict(result, &proof).map_err(|error| {
+            let tail = stderr_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            append_stderr_diagnostic(error, &tail)
+        });
         let cancelled = self.cancel_requested.load(Ordering::Acquire);
         let delta = match result {
             Ok(delta) if !cancelled => delta,
@@ -1104,7 +1340,7 @@ exec sleep 60
 
     fn protocol_script(body: &str) -> String {
         format!(
-            "#!/bin/sh\nfor arg do schema=$arg; done\nprintf '%s\\n' \"$HOME\" \"$schema\" > private-paths\n{body}\n"
+            "#!/bin/sh\noverlay=''\nprev=''\nfor arg do\n  if [ \"$prev\" = '--config' ]; then overlay=$arg; fi\n  prev=$arg\n  schema=$arg\ndone\nprintf '%s\\n' \"$overlay\" \"$schema\" > private-paths\n{body}\n"
         )
     }
 
@@ -1115,9 +1351,13 @@ exec sleep 60
     fn assert_private_cleanup(root: &Path) {
         let observed = fs::read_to_string(root.join("private-paths")).expect("private paths");
         let mut paths = observed.lines();
-        let home = PathBuf::from(paths.next().expect("private HOME path"));
+        let overlay = PathBuf::from(paths.next().expect("private overlay path"));
         let schema = PathBuf::from(paths.next().expect("private schema path"));
-        assert!(!home.exists(), "private HOME survived: {}", home.display());
+        assert!(
+            !overlay.exists(),
+            "private overlay survived: {}",
+            overlay.display()
+        );
         assert!(
             !schema.exists(),
             "private schema survived: {}",
@@ -1223,6 +1463,7 @@ exec sleep 60
             program: root.join("omp"),
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
             cwd: root.to_path_buf(),
+            model: None,
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
@@ -1661,6 +1902,207 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         );
         let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
         assert_protocol_failure(&result, &frames, "malformed final yield");
+    }
+
+    #[tokio::test]
+    async fn yield_envelope_unwraps_success_rejects_error_and_allows_direct_object() {
+        let cases = [
+            (
+                "success envelope",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true}}}}"#,
+                Some(serde_json::json!({"ok": true})),
+            ),
+            (
+                "direct object fallback",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"ok":true}}}"#,
+                Some(serde_json::json!({"ok": true})),
+            ),
+            (
+                "error envelope",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"error","error":"boom"}}}"#,
+                None,
+            ),
+            (
+                "success envelope missing data",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success"}}}"#,
+                None,
+            ),
+            (
+                "non-object details",
+                r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":"raw"}}"#,
+                None,
+            ),
+        ];
+        for (case, yield_line, expected) in cases {
+            let transcript = format!("{yield_line}\n{AGENT_END_LINE}\n");
+            let (result, frames, _) = run_transcript_fixture(transcript.as_bytes()).await;
+            match expected {
+                Some(payload) => {
+                    let outcome = result.expect(&format!("{case} must succeed"));
+                    assert_eq!(outcome.stop, StopReason::EndTurn, "{case}");
+                    assert_eq!(frames.len(), 1, "{case}: {frames:?}");
+                    let TurnFrame::Text { delta } = &frames[0] else {
+                        panic!("{case}: expected Text frame, got {:?}", frames[0]);
+                    };
+                    let emitted: Value = serde_json::from_str(delta).expect("yield JSON");
+                    assert_eq!(emitted, payload, "{case}");
+                }
+                None => assert_protocol_failure(&result, &frames, case),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_agent_end_retry_recovers_and_resets_stale_yield() {
+        let retry_transcript = concat!(
+            r#"{"type":"agent_start"}"#,
+            "\n",
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"error","error":"transient"}}}"#,
+            "\n",
+            r#"{"type":"agent_end"}"#,
+            "\n",
+            r#"{"type":"agent_start"}"#,
+            "\n",
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"ok":true}}}}"#,
+            "\n",
+            r#"{"type":"agent_end"}"#,
+            "\n",
+        );
+        let (result, frames, _) = run_transcript_fixture(retry_transcript.as_bytes()).await;
+        let outcome = result.expect("retry recovery must succeed");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        assert_eq!(frames.len(), 1);
+        let TurnFrame::Text { delta } = &frames[0] else {
+            panic!("expected Text frame, got {:?}", frames[0]);
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(delta).expect("retry JSON"),
+            serde_json::json!({"ok": true})
+        );
+
+        let stale_transcript = concat!(
+            r#"{"type":"agent_start"}"#,
+            "\n",
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"ok":true}}}"#,
+            "\n",
+            r#"{"type":"agent_end"}"#,
+            "\n",
+            r#"{"type":"agent_start"}"#,
+            "\n",
+            r#"{"type":"agent_end"}"#,
+            "\n",
+        );
+        let (result, frames, _) = run_transcript_fixture(stale_transcript.as_bytes()).await;
+        assert_protocol_failure(&result, &frames, "stale yield across agent_start");
+    }
+
+    #[test]
+    fn model_selection_validation_and_overlay_rendering() {
+        assert!(
+            validate_model_selection(&ModelSelection {
+                provider: Some("stepfun-cn".to_owned()),
+                model_id: "step-2-16k".to_owned(),
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_model_selection(&ModelSelection {
+                provider: None,
+                model_id: "openai/gpt-5".to_owned(),
+            })
+            .is_ok()
+        );
+        for bad in [
+            ModelSelection {
+                provider: None,
+                model_id: String::new(),
+            },
+            ModelSelection {
+                provider: None,
+                model_id: "has space".to_owned(),
+            },
+            ModelSelection {
+                provider: None,
+                model_id: "bad\nline".to_owned(),
+            },
+            ModelSelection {
+                provider: None,
+                model_id: "-flag".to_owned(),
+            },
+            ModelSelection {
+                provider: Some(String::new()),
+                model_id: "m".to_owned(),
+            },
+            ModelSelection {
+                provider: Some("bad/provider".to_owned()),
+                model_id: "m".to_owned(),
+            },
+            ModelSelection {
+                provider: Some("bad\"quote".to_owned()),
+                model_id: "m".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                validate_model_selection(&bad).unwrap_err().code,
+                Refusal::InvalidInput,
+                "expected INVALID_INPUT for {bad:?}"
+            );
+        }
+
+        let base = render_overlay(None).expect("base overlay");
+        assert!(base.contains("update:\n  auto: false\n"));
+        assert!(base.contains("telemetry:\n  otlpExportEnabled: false\n"));
+        assert!(!base.contains("retry:"));
+        assert!(!base.contains("providers:"));
+
+        let no_provider = render_overlay(Some(&ModelSelection {
+            provider: None,
+            model_id: "gpt-5".to_owned(),
+        }))
+        .expect("model overlay");
+        assert!(no_provider.contains("retry:\n  modelFallback: false\n"));
+        assert!(!no_provider.contains("providers:"));
+
+        let with_provider = render_overlay(Some(&ModelSelection {
+            provider: Some("stepfun-cn".to_owned()),
+            model_id: "step-2-16k".to_owned(),
+        }))
+        .expect("provider overlay");
+        assert!(with_provider.contains("retry:\n  modelFallback: false\n"));
+        assert!(
+            with_provider
+                .contains("providers:\n  \"stepfun-cn\":\n    serverSideFallback: false\n")
+        );
+    }
+
+    #[test]
+    fn sanitize_stderr_summary_never_leaks_paths_secrets_or_arbitrary_text() {
+        let auth_raw = "401 Unauthorized: Bearer sk-test-not-real-000000 OPENAI_API_KEY=sk-nope /var/tmp/example/.omp/logs/omp.2026.log";
+        let summary = sanitize_stderr_summary(auth_raw).expect("auth summary");
+        assert_eq!(summary, "auth_error");
+        assert!(summary.is_ascii() && summary.len() <= 160);
+        for forbidden in [
+            "/var/tmp", ".omp", ".log", "sk-test", "Bearer", "API_KEY", "sk-nope",
+        ] {
+            assert!(
+                !summary.contains(forbidden),
+                "leaked {forbidden}: {summary}"
+            );
+        }
+
+        let opaque_raw = "boom /some/private/path/.omp/logs/run.log sk-opaque-999999 Bearer abcdefgh API_KEY=secretvalue";
+        assert_eq!(sanitize_stderr_summary(opaque_raw), None);
+
+        let pid_only_raw = "process 14019 crashed without matching status";
+        assert_eq!(sanitize_stderr_summary(pid_only_raw), None);
+
+        let mut tail = StderrTail::default();
+        tail.push(&vec![b'x'; MAX_STDERR_TAIL_BYTES + 128]);
+        assert_eq!(tail.tail.len(), MAX_STDERR_TAIL_BYTES);
+        assert_eq!(tail.bytes, (MAX_STDERR_TAIL_BYTES + 128) as u64);
+        tail.push(b"rate limit exceeded");
+        assert_eq!(tail.tail.len(), MAX_STDERR_TAIL_BYTES);
+        assert_eq!(tail.summary().as_deref(), Some("rate_limited"));
     }
 
     #[tokio::test]

@@ -63,6 +63,16 @@ fn run() -> Result<i32, Box<dyn Error>> {
         .map(PathBuf::from)
         .ok_or_else(|| invalid_data("HOME is missing"))?;
     let home_metadata = fs::metadata(&home)?;
+    let overlay_path = optional_flag(&args, "--config").map(PathBuf::from);
+    let (overlay_mode, overlay_content, overlay_in_guard) = match &overlay_path {
+        Some(path) => (
+            Some(mode(&fs::metadata(path)?)),
+            Some(fs::read_to_string(path)?),
+            path.starts_with(guard),
+        ),
+        None => (None, None, false),
+    };
+    let model_arg = optional_flag(&args, "--model").map(str::to_owned);
     write_json(
         &cwd.join("fixture-schema-observation.json"),
         &json!({
@@ -71,6 +81,11 @@ fn run() -> Result<i32, Box<dyn Error>> {
             "schema": schema,
             "file_mode": mode(&schema_metadata),
             "directory_mode": mode(&guard.metadata()?),
+            "overlay_path": overlay_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "overlay_mode": overlay_mode,
+            "overlay_content": overlay_content,
+            "overlay_in_guard": overlay_in_guard,
+            "model_arg": model_arg,
             "home": home.to_string_lossy().into_owned(),
             "home_mode": mode(&home_metadata),
             "home_in_guard": home.starts_with(guard),
@@ -184,6 +199,73 @@ fn run() -> Result<i32, Box<dyn Error>> {
             )?;
             finish(&cwd, 0)
         }
+        "envelope-success" => {
+            emit_raw(&mut transcript, &cwd, &args, &home)?;
+            emit(&mut transcript, &json!({"type": "agent_start"}))?;
+            emit(
+                &mut transcript,
+                &json!({
+                    "type": "tool_execution_end",
+                    "toolName": "yield",
+                    "isError": false,
+                    "result": {"details": {"status": "success", "data": yielded()}},
+                }),
+            )?;
+            emit(
+                &mut transcript,
+                &json!({"type": "agent_end", "messages": []}),
+            )?;
+            finish(&cwd, 0)
+        }
+        "envelope-error" => {
+            emit_raw(&mut transcript, &cwd, &args, &home)?;
+            emit(&mut transcript, &json!({"type": "agent_start"}))?;
+            emit(
+                &mut transcript,
+                &json!({
+                    "type": "tool_execution_end",
+                    "toolName": "yield",
+                    "isError": false,
+                    "result": {"details": {"status": "error", "error": "boom"}},
+                }),
+            )?;
+            emit(
+                &mut transcript,
+                &json!({"type": "agent_end", "messages": []}),
+            )?;
+            finish(&cwd, 0)
+        }
+        "multi-agent-end" => {
+            emit_raw(&mut transcript, &cwd, &args, &home)?;
+            emit(&mut transcript, &json!({"type": "agent_start"}))?;
+            emit(
+                &mut transcript,
+                &json!({"type": "agent_end", "messages": []}),
+            )?;
+            emit(&mut transcript, &json!({"type": "agent_start"}))?;
+            emit(
+                &mut transcript,
+                &json!({
+                    "type": "tool_execution_end",
+                    "toolName": "yield",
+                    "isError": false,
+                    "result": {"details": {"status": "success", "data": yielded()}},
+                }),
+            )?;
+            emit(
+                &mut transcript,
+                &json!({"type": "agent_end", "messages": []}),
+            )?;
+            finish(&cwd, 0)
+        }
+        "auth-error-stderr" => {
+            emit_raw(&mut transcript, &cwd, &args, &home)?;
+            eprintln!(
+                "401 Unauthorized: Bearer test-bearer-token-0000 OPENAI_API_KEY=sk-test-not-real-0000 {}/.omp/logs/debug.log {RAW_STDERR_CANARY}",
+                home.display()
+            );
+            finish(&cwd, 1)
+        }
         "missing-yield" => {
             emit_raw(&mut transcript, &cwd, &args, &home)?;
             emit(
@@ -245,15 +327,15 @@ fn yielded() -> Value {
     })
 }
 
+fn optional_flag<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let index = args.iter().position(|arg| arg == flag)?;
+    args.get(index + 1).map(String::as_str)
+}
+
 fn schema_path(args: &[String]) -> Result<PathBuf, io::Error> {
-    let index = args
-        .iter()
-        .position(|arg| arg == "--output-schema")
-        .ok_or_else(|| invalid_data("--output-schema is missing"))?;
-    let value = args
-        .get(index + 1)
-        .ok_or_else(|| invalid_data("--output-schema has no value"))?;
-    Ok(PathBuf::from(value))
+    optional_flag(args, "--output-schema")
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid_data("--output-schema is missing or has no value"))
 }
 
 #[cfg(unix)]

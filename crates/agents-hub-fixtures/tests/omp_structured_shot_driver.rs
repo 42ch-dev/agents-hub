@@ -13,9 +13,10 @@ use agents_hub::manifest::CatalogBinding;
 use agents_hub::supervise::{Cleanup, ReclaimProof, TreeExit};
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
-    FrameSink, OmpStructuredShotDriver, PureReasoning, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, Session, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
-    StructuredShotTask, Transport, TurnFrame, TurnRequest, VerifiedRuntime, same_transport,
+    FrameSink, ModelSelection, OmpStructuredShotDriver, PureReasoning, PureReasoningSupport,
+    Refusal, Refused, RuntimeHandle, Session, SessionOptions, SessionProfile, StopReason,
+    StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    same_transport,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -134,8 +135,12 @@ struct SchemaObservation {
     schema: Value,
     file_mode: u32,
     directory_mode: u32,
+    overlay_path: Option<PathBuf>,
+    overlay_mode: Option<u32>,
+    overlay_content: Option<String>,
+    overlay_in_guard: bool,
+    model_arg: Option<String>,
     home: PathBuf,
-    home_mode: u32,
     home_in_guard: bool,
 }
 
@@ -216,20 +221,35 @@ fn assert_schema_observation(
     assert!(observation.schema_path.is_absolute(), "schema path");
     assert_eq!(observation.file_mode, 0o600, "schema file mode");
     assert_eq!(observation.directory_mode, 0o700, "guard directory mode");
-    assert_eq!(observation.home_mode, 0o700, "isolated HOME mode");
-    assert!(observation.home_in_guard, "HOME must stay inside the guard");
-    assert_ne!(observation.home, caller.to_path_buf(), "isolated HOME");
+    assert!(
+        !observation.home_in_guard,
+        "HOME must not be replaced by guard"
+    );
     if let Some(real_home) = std::env::var_os("HOME") {
-        assert_ne!(
+        assert_eq!(
             observation.home,
             PathBuf::from(real_home),
-            "fixture must not inherit the user HOME"
+            "fixture must preserve ambient host HOME"
         );
     }
 
+    let overlay_path = observation
+        .overlay_path
+        .as_ref()
+        .expect("overlay path must be passed via --config");
+    assert!(overlay_path.is_absolute(), "overlay path");
+    assert!(observation.overlay_in_guard, "overlay must stay in guard");
+    assert_eq!(observation.overlay_mode, Some(0o600), "overlay file mode");
+    let overlay_content = observation
+        .overlay_content
+        .as_deref()
+        .expect("overlay content");
+    assert!(overlay_content.contains("update:\n  auto: false\n"));
+    assert!(overlay_content.contains("telemetry:\n  otlpExportEnabled: false\n"));
+
     let args = read_args(caller);
     assert!(
-        args.len() >= HEADLESS_ARGS.len() + 3,
+        args.len() >= HEADLESS_ARGS.len() + 5,
         "fixture argv is incomplete: {args:?}"
     );
     let expected_prefix = HEADLESS_ARGS
@@ -240,6 +260,13 @@ fn assert_schema_observation(
         &args[1..=HEADLESS_ARGS.len()],
         expected_prefix.as_slice(),
         "locked headless argv"
+    );
+    let config_flag = HEADLESS_ARGS.len() + 1;
+    assert_eq!(args[config_flag], "--config", "overlay config flag");
+    assert_eq!(
+        PathBuf::from(&args[config_flag + 1]),
+        *overlay_path,
+        "overlay config path"
     );
     let schema_flag = args.len() - 2;
     assert_eq!(args[schema_flag], "--output-schema", "schema flag suffix");
@@ -275,16 +302,18 @@ fn assert_private_cleanup(observation: &SchemaObservation) {
         "schema file survived: {}",
         observation.schema_path.display()
     );
+    if let Some(overlay_path) = &observation.overlay_path {
+        assert!(
+            !overlay_path.exists(),
+            "overlay file survived: {}",
+            overlay_path.display()
+        );
+    }
     let guard = observation.schema_path.parent().expect("schema guard");
     assert!(
         !guard.exists(),
         "schema guard survived: {}",
         guard.display()
-    );
-    assert!(
-        !observation.home.exists(),
-        "isolated HOME survived: {}",
-        observation.home.display()
     );
 }
 
@@ -559,7 +588,7 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert!(!driver.supports_catalog(CatalogSource::OmpRpcAvailableModels));
-    assert!(!driver.supports_model_selection());
+    assert!(driver.supports_model_selection());
 
     let fixture = Fixture::new();
     assert_eq!(
@@ -661,6 +690,180 @@ async fn success_emits_only_the_last_yield_and_cleans_private_files() {
         Some("agent_end")
     );
 
+    assert_clean_proof(&proof);
+    assert_private_cleanup(&observation);
+}
+
+#[tokio::test]
+async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
+    let fixture = Fixture::new();
+
+    for scenario in ["envelope-success", "multi-agent-end"] {
+        let caller = fixture.caller(scenario);
+        let session = fixture.open(&caller, None).await;
+        let recorder = Recorder::default();
+        let schema = output_schema();
+        let outcome = session
+            .turn(request(PROMPT, schema.clone(), None), &recorder)
+            .await
+            .unwrap_or_else(|error| panic!("{scenario} failed: {error:?}"));
+        let proof = session.close().await.expect("close session");
+        assert_eq!(outcome.stop, StopReason::EndTurn, "{scenario}");
+        let frames = recorder.frames();
+        assert_eq!(frames.len(), 1, "{scenario}: {frames:?}");
+        let TurnFrame::Text { delta } = &frames[0] else {
+            panic!("{scenario}: expected Text frame, got {:?}", frames[0]);
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(delta).expect("yield JSON"),
+            yielded(),
+            "{scenario}"
+        );
+        let observation = assert_schema_observation(&caller, PROMPT, &schema);
+        assert_clean_proof(&proof);
+        assert_private_cleanup(&observation);
+    }
+
+    let caller = fixture.caller("envelope-error");
+    let session = fixture.open(&caller, None).await;
+    let recorder = Recorder::default();
+    let schema = output_schema();
+    let error = session
+        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .await
+        .expect_err("error envelope must fail closed");
+    let proof = session.close().await.expect("close session");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(recorder.frames().is_empty());
+    let observation = assert_schema_observation(&caller, PROMPT, &schema);
+    assert_clean_proof(&proof);
+    assert_private_cleanup(&observation);
+
+    let caller = fixture.caller("auth-error-stderr");
+    let session = fixture.open(&caller, None).await;
+    let recorder = Recorder::default();
+    let error = session
+        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .await
+        .expect_err("auth error stderr scenario must fail");
+    let proof = session.close().await.expect("close session");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(
+        error.message.contains("auth_error"),
+        "expected sanitized auth_error class in {:?}",
+        error.message
+    );
+    for forbidden in [
+        "test-bearer-token-0000",
+        "sk-test-not-real-0000",
+        "OPENAI_API_KEY",
+        ".omp/logs",
+        ".log",
+    ] {
+        assert!(
+            !error.message.contains(forbidden),
+            "stderr secret leaked {forbidden:?} in {:?}",
+            error.message
+        );
+    }
+    let observation = assert_schema_observation(&caller, PROMPT, &schema);
+    let pids = read_pids(&caller);
+    assert_refused_redacted(&error, &caller, Some(&observation), &pids);
+    assert_clean_proof(&proof);
+    assert_private_cleanup(&observation);
+}
+
+#[tokio::test]
+async fn preserves_host_auth_and_forwards_only_matching_provider_key() {
+    if std::env::var_os("OMP_SHOT_ENV_CHILD").is_none() {
+        let temp = tempfile::tempdir().expect("env temp root");
+        let home = temp.path().join("home");
+        let xdg = temp.path().join("xdg");
+        let omp_agent = temp.path().join("omp-agent");
+        let pi_agent = temp.path().join("pi-agent");
+        let pi_config = temp.path().join("pi-config");
+        for dir in [&home, &xdg, &omp_agent, &pi_agent, &pi_config] {
+            fs::create_dir_all(dir).expect("create env dir");
+        }
+        let status = Command::new(std::env::current_exe().expect("current test exe"))
+            .args([
+                "--exact",
+                "preserves_host_auth_and_forwards_only_matching_provider_key",
+                "--nocapture",
+            ])
+            .env("OMP_SHOT_ENV_CHILD", "1")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg)
+            .env("OMP_AGENT_DIR", &omp_agent)
+            .env("OMP_PROFILE", "work-profile")
+            .env("PI_CODING_AGENT_DIR", &pi_agent)
+            .env("PI_CONFIG_DIR", &pi_config)
+            .env("STEPFUN_CN_API_KEY", "stepfun-test-canary")
+            .env("OPENAI_API_KEY", "openai-unrelated-canary")
+            .status()
+            .expect("spawn env isolation child test");
+        assert!(status.success(), "env child test failed: {status}");
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let caller = fixture.caller("success");
+    let mut options =
+        SessionOptions::new(caller.clone()).with_profile(SessionProfile::StructuredShot);
+    options.model = Some(ModelSelection {
+        provider: Some("stepfun-cn".to_owned()),
+        model_id: "step-2-16k".to_owned(),
+    });
+    let session = fixture
+        .hub
+        .open_session(&fixture.runtime, options)
+        .await
+        .expect("open model-selected StructuredShot session");
+    let recorder = Recorder::default();
+    let schema = output_schema();
+    let outcome = session
+        .turn(request(PROMPT, schema.clone(), None), &recorder)
+        .await
+        .expect("model-selected turn");
+    let proof = session.close().await.expect("close session");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+
+    let observation = assert_schema_observation(&caller, PROMPT, &schema);
+    assert_eq!(
+        observation.model_arg.as_deref(),
+        Some("stepfun-cn/step-2-16k")
+    );
+    let overlay = observation
+        .overlay_content
+        .as_deref()
+        .expect("overlay content");
+    assert!(overlay.contains("retry:\n  modelFallback: false\n"));
+    assert!(overlay.contains("providers:\n  \"stepfun-cn\":\n    serverSideFallback: false\n"));
+
+    let env = read_env(&caller);
+    for key in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "OMP_AGENT_DIR",
+        "OMP_PROFILE",
+        "PI_CODING_AGENT_DIR",
+        "PI_CONFIG_DIR",
+    ] {
+        assert_eq!(
+            env.get(key).map(String::as_str),
+            std::env::var(key).ok().as_deref(),
+            "host auth env {key} must be preserved"
+        );
+    }
+    assert_eq!(
+        env.get("STEPFUN_CN_API_KEY").map(String::as_str),
+        Some("stepfun-test-canary"),
+        "matching provider API key must be forwarded"
+    );
+    assert!(
+        !env.contains_key("OPENAI_API_KEY"),
+        "unrelated provider API key must not be forwarded"
+    );
     assert_clean_proof(&proof);
     assert_private_cleanup(&observation);
 }
