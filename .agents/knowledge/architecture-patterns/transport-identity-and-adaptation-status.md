@@ -28,13 +28,12 @@ Manifest entries describe launch configuration (for example ACP arguments such a
 - Compare driver identity by transport variant plus its identity field: `Acp` by variant only, `NativeSdk` by `sdk`, `Rpc` by `protocol`, and `Headless` by `protocol`. Ignore `args`; they are launch configuration, not identity. Keep this rule in the core `AgentsHub` facade (`crates/agents-hub/src/hub.rs`, `same_transport`); the NSHM wrapper delegates to it.
 - Keep the manifest as the source of launch arguments and do not rewrite drivers or manifest entries to make equality pass.
 - Keep the manifest strictly headless-only with required `Entry.transport: Transport`; remove dead transport-less entries instead of classifying them as detection-only or model servers.
-- When exposing adaptation state over an opaque module boundary, derive one small record per manifest entry (`entry`, `status`, `reason`) from discovery verdicts plus registrable driver availability, using fixed string vocabularies and first-match precedence:
+- When exposing adaptation state over an opaque module boundary, derive one small record per manifest entry and per `(binding, profile)` row (`entry`, `status`, `reason`, `profileBindings`, `supportedProfiles`, `catalogAvailable`, `catalogSource`) from discovery verdicts plus registrable driver availability, using the fixed vocabularies `ready` / `unadapted` / `probe_failed` and `none` / `not_installed` / `driver_not_registered` / `untrusted_file` / `discovery_probe_failed` with first-match precedence:
   - `ProbeFailed` → `probe_failed` / `discovery_probe_failed`; `UntrustedFile` → `probe_failed` / `untrusted_file` (keep the four discovery buckets `runtimes`, `notInstalled`, `untrusted`, `probeFailed`; untrusted stays in `untrusted`);
-  - driver lookup miss → `unadapted` / `driver_not_registered`;
+  - driver lookup miss or driver profile refusal → `unadapted` / `driver_not_registered`;
   - not installed → `unadapted` / `not_installed`;
-  - corrected `permission_policy` → `ready` / `none`;
-  - otherwise → `partial` / `js_permission_callbacks_unsupported`.
-- Keep `partial` runnable for no-policy sessions and visually distinct from non-executable states. Never forward raw failure payloads, paths, credentials, process IDs, or launch commands into DTOs.
+  - otherwise → `ready` / `none`.
+- Host status aggregates discovery failure first, then `ready` when any row is `ready`, else `unadapted` with the first matching reason. `ready` never implies every declared capability is supported; per-binding `hostAuth` / `supportsModelSelection` carry their own evidence. Never forward raw failure payloads, paths, credentials, process IDs, or launch commands into DTOs.
 - Derive counts and test cases from the manifest rather than literal numbers, and include a feature-gated test that resolves real manifest entries through the core `AgentsHub` facade so removing a driver registration fails a test.
 
 ## Why This Matters

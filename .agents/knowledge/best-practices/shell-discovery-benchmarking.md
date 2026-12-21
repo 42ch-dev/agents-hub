@@ -19,7 +19,7 @@ tags:
 
 ## Context
 
-Measuring how long it takes to discover many candidate CLI commands across login shells is easy to get wrong: startup files leak the real `PATH`, aliases masquerade as installed commands, shell candidates can be executed accidentally, and one-time supervisor startup cost swamps the measurement. On macOS, `/etc/profile` and `/etc/zprofile` run `path_helper`, which can rewrite `PATH` even when the caller passes a restricted environment.
+Production `agents-hub` discovery scans the caller `PATH` in pure Rust and spawns no login shell by default; this benchmark applies to the explicit opt-in login-shell probe and to shell-batch comparisons, not to default discovery. Measuring how long it takes to discover many candidate CLI commands across login shells is easy to get wrong: startup files leak the real `PATH`, aliases masquerade as installed commands, shell candidates can be executed accidentally, and one-time supervisor startup cost swamps the measurement. On macOS, `/etc/profile` and `/etc/zprofile` run `path_helper`, which can rewrite `PATH` even when the caller passes a restricted environment.
 
 ## Guidance
 

@@ -21,16 +21,16 @@ tags:
 
 ## Context
 
-Each harness reports its available Provider and Model catalog differently: Codex app-server returns `model/list`, omp RPC returns `get_available_models`, DSH exposes only its driver-injected profile, while stable ACP 5.9, pi-rpc and the Claude SDK expose no headless listing call. Runtime-reported URLs and identifiers can contain query/fragment credentials, userinfo, host-like paths, or key-shaped model IDs, and production reads of configured catalogs need the user's ambient `HOME` while tests must stay isolated.
+Each harness reports its available Provider and Model catalog differently: Codex app-server returns `model/list`, omp RPC returns `get_available_models`, ACP hosts expose `kimi provider list --json` or `opencode models`, while DSH, pi-rpc and the Claude SDK expose no headless listing call (production DSH returns `UNSUPPORTED`). Runtime-reported URLs and identifiers can contain query/fragment credentials, userinfo, host-like paths, or key-shaped model IDs, and production reads of configured catalogs need the user's ambient `HOME` while tests must stay isolated.
 
 ## Guidance
 
 - Treat every runtime-reported field (`provider.id`, `model_id`, `api`, `base_url`) as untrusted input. Apply a strict allow policy at the adapter and repeat the filter when converting to opaque views:
-  - URLs: allow only `http`/`https` with a valid host and valid port; path segments may use only `[A-Za-z0-9._~-]`; reject userinfo (`@`), query (`?`), fragment (`#`), non-http schemes (`file:`, etc.), backslashes, percent-encoding, traversal segments, whitespace/control characters, and any path segment matching the credential heuristics (key prefixes such as `sk-`/`ghp_`/`AKIA`/`eyJ`, credential words such as `secret`/`token`/`api_key`, and long unbroken alphanumeric runs).
+  - URLs: allow only `http`/`https` with a valid host and valid port; retain a valid gateway path and query instead of dropping them silently; path segments may use only the allowed catalog character set; reject userinfo (`@`), fragment (`#`), non-http schemes (`file:`, etc.), backslashes, percent-encoding, traversal segments, whitespace/control characters, sensitive query keys (`sig`/`key`/`token`/`secret`/`auth`/`password` etc.), empty or oversized query values, and any path/query segment matching the credential heuristics (key prefixes such as `sk-`/`ghp_`/`AKIA`/`eyJ`, credential words such as `secret`/`token`/`api_key`, and long unbroken alphanumeric runs).
   - Names/IDs: reject blank/whitespace/control/delimiter values, leading/trailing slashes, traversal, `://`, and credential-shaped values (recognizable key prefixes such as `sk-`/`sk-proj-`/`ghp_`/`AKIA`/`AIza`/`eyJ`, credential-word segments such as `api_key`/`secret`/`password`/`token`/`auth`, and long unbroken high-entropy alphanumeric strings).
   - Preserve ordinary safe values such as namespaced model IDs (`openai/gpt-5`) and versioned endpoints (`/v1`, `/api/v1`).
 - Use only headless protocol calls or structured driver data; never PTY/TUI/OSC scraping and never send a prompt or billing request to discover a catalog. When no stable headless interface exists, return honest `UNSUPPORTED`.
-- Production catalog reads use the runtime's configured catalog with the ambient `HOME` (no config mutation or injected overlay/models file); tests isolate `HOME` per child through a test-only driver wrapper (never process-global environment mutation) and use fixture peers. A real CLI may create its own runtime cache/log/daemon files under `HOME`; configured files must stay byte-identical.
+- Production catalog reads use the runtime's configured catalog with the ambient `HOME` (no configured-file mutation and no synthetic `models.yml`); `omp-rpc` catalog reads use a private temporary working directory with an offline `--config` overlay, and ACP CLI reads use a temporary working directory. Tests isolate `HOME` per child through a test-only driver wrapper or development crate (never process-global environment mutation) and use fixture peers. A real CLI may create its own runtime cache/log/daemon files under `HOME`; configured files must stay byte-identical.
 - Bound pagination (`next_cursor`) with a page cap, repeated-cursor guard, and enclosing timeout; expose only opaque provider/model fields and never carry credentials, keys, headers, or host paths.
 
 ## Why This Matters
@@ -73,3 +73,5 @@ let catalog = runtime_models
     })
     .collect();
 ```
+
+Consumers cross the single documented boundary `ModelCatalog::sanitized`; the `safe_catalog_*` helpers stay crate-private in the kernel rather than published API.

@@ -1,16 +1,11 @@
 # ADR: StructuredShot kernel contract and isolated omp headless binding
 
-Status: implemented — StructuredShot is the single structured-execution profile, deadline is optional per turn, and omp uses an isolated headless binding with fixture-backed support
+Status: implemented — StructuredShot is the single structured-execution profile, `SessionOptions.timeout` is the sole overall turn bound, and omp uses a headless binding over the ambient host `HOME` with an Experimental explicit yield contract
 
 Date: 2026-12-20
 
 Supersedes: the OneShot naming and support-deadline portions of `2026-12-19-profile-scoped-capabilities.md` and `2026-12-20-multi-profile-host-bindings.md`; the OneShot naming and deadline-as-profile-gate portions of `2026-12-18-closed-permission-mode-and-symmetric-sessions.md`; and the OneShot parser/support vocabulary portions of `2026-12-18-public-docs-ssot-drift-guard.md`. Their historical bodies remain unchanged.
 
-`omp-structured-shot` is **Experimental**. The proposed
-`2026-12-21-release-010-root-cause-kernel.md` ADR supersedes the earlier
-envelope handling: only outer `result.details.status: "success"` with terminal
-`data` completes a turn, and that data is returned verbatim. The Experimental
-label is documentation, not a new `StructuredShotSupport` level.
 
 ## Problem
 
@@ -25,9 +20,12 @@ to claim a second support level unrelated to schema-constrained output.
 `omp` also exposed a usable headless JSON mode but had no kernel binding for it.
 Reusing the ACP or RPC drivers would either import the wrong session semantics or
 weaken the existing PureReasoning seal. A structured turn needs one fresh process,
-a private schema file, an isolated home directory, bounded NDJSON parsing,
-final-yield extraction and supervised reclaim without exposing host state or raw
-protocol records.
+a private schema and overlay guard, bounded NDJSON parsing, explicit final-yield
+extraction and supervised reclaim without exposing host state or raw protocol
+records. An isolated production `HOME` was initially used to keep host state
+out; the root-cause ADR replaced that with ambient `HOME` inherited from the
+caller and a narrower per-turn guard, because production hosts authenticate from
+their own stored configuration under that `HOME`.
 
 ## Decision
 
@@ -43,46 +41,56 @@ output_schema }` carries a `CapabilitySupport`; `all(level)` sets that field and
 Claude reports `NotImplemented`, and the other built-in drivers report
 `ProtocolUnsupported`.
 
-**Deadline is optional per turn.** `StructuredShotTask.deadline` and NSHM
-`TurnRequestView.deadlineMs` are optional. Rust accepts any nonzero `Duration` up
-to one hour, including sub-millisecond values; NSHM constrains `deadlineMs` to
-`1..=3_600_000` milliseconds. A supplied deadline is bounded by the session
-timeout when both exist. A missing task deadline uses the session timeout when
-present; with neither bound the turn runs without a deadline. `BoundedSession`
-cancels and reclaims on expiry. Deadline is not a support level.
+**The session timeout is the sole overall turn bound.** `StructuredShotTask`
+carries only `prompt` and `output_schema`; `StructuredShotTask.deadline` and NSHM
+`TurnRequestView.deadlineMs` do not exist. `SessionOptions.timeout` is validated
+by the shared admission path (zero rejected, any positive duration accepted with
+checked deadline arithmetic and no upper cap) and enforced once for hub, NSHM and
+direct `Driver::open`. Drivers keep protocol-step budgets (probe, schema/cancel,
+reclaim, stderr drain) only.
 
 **omp has a third binding over `Transport::Headless`.** The built-in manifest
 adds `DriverId::OmpStructuredShot`, feature `omp-structured-shot`, and binding
-`structured_shot` with protocol `omp-headless`. Its argv is `-p --mode json
---output-schema-mode strict --no-session --no-tools --no-extensions --no-skills
---no-rules --no-context-files --no-lsp --no-title`. The existing ACP and
-PureReasoning bindings remain unchanged, and one verified `omp` handle serves all
-three routes.
+`structured_shot` with protocol `omp-headless`. Its sealed argv is
+`-p --mode json --output-schema-mode strict --no-session --no-tools
+--no-extensions --no-skills --no-rules --no-context-files --no-lsp --no-title`.
+The existing ACP and PureReasoning bindings remain unchanged, and one verified
+`omp` handle serves all three routes.
 
-**Each omp StructuredShot turn is isolated.** The driver creates a `0700` guard
-directory with a `0600` schema file and a `0700` isolated `HOME`, removes host
-`HOME`/XDG/`OMP_AGENT_DIR` state and `PI_CODING_AGENT_DIR`, writes the prompt only
-to stdin, and closes stdin. It bounds NDJSON per line and in total bytes, ignores
-raw records before the final result, and emits exactly one final text frame from
-the last non-error `yield` tool result before `agent_end`.
+**Each omp StructuredShot turn has one narrow guard.** The driver creates a
+private `0700` guard directory holding the `0600` schema file, the `0600` config
+overlay and the temporary working directory. It launches over the ambient host
+`HOME` inherited from the caller environment, writes the prompt only to stdin,
+closes stdin, and never rewrites `HOME` or forwards a provider key. It bounds
+NDJSON per line and in total bytes and emits exactly one final text frame from a
+valid outer `details.status: "success"` yield with terminal `details.data`,
+returned verbatim.
 
-**Exit and reclaim mapping is deterministic.** Exit `0` succeeds only with a
-valid yield and `agent_end`; exit `2` maps to `INVALID_INPUT`; exits `1`, `3` and
-`4` map to `PROTOCOL_ERROR`; missing or unexpected status is `PROTOCOL_ERROR`.
-The kernel deadline/cancel path and `Supervisor`/`ProcessTree` enforce reclaim.
-The driver does not use `--max-time`, and stderr is discarded at spawn.
+**The yield contract is explicit and deterministic.** Only an outer `status` of
+`success` with terminal `data` produces the payload; an inner `status` key is
+caller data and `approved` is not an outer status. Outer success without `data`,
+non-terminal section yields, `aborted`, malformed/missing status, `isError: true`
+and exit `4` without a valid yield map to sanitized `PROTOCOL_ERROR` refusals;
+key count is never used. Exit `0` succeeds only with a valid yield and
+`agent_end`; exit `2` maps to `INVALID_INPUT`; exits `1`, `3` and `4` map to
+`PROTOCOL_ERROR`. Stderr is piped, drained and sanitized before any error
+reporting; `--max-time` is not used. The kernel cancellation/session-timeout path
+and `Supervisor`/`ProcessTree` enforce reclaim.
 
 **Sealed launch arguments move to the driver.** The headless argv is a
-driver-owned sealed constant; `omp-headless` and `pi-rpc` manifest bindings
-carry no sealed flags, and binding `args` are appended extras. A binding arg
-naming a sealed option is refused with `INVALID_INPUT`. The proposed
-`2026-12-21-release-010-root-cause-kernel.md` ADR owns this policy.
+driver-owned sealed constant; manifest bindings carry no sealed flags, and
+binding `args` are appended extras. A binding arg naming a sealed option is
+refused with `INVALID_INPUT`.
 
-**Docs and drift guards follow the implemented contract.** Public docs, crate
-READMEs, the kernel spec, conformance naming and docs-drift parsers/tests use
-StructuredShot vocabulary, the one-field support shape, the headless transport and
-the third omp binding. The support tables disclose that live authenticated omp
-yield and authentication-environment behavior are unverified.
+**Experimental label and evidence boundary.** `omp-structured-shot` is
+**Experimental** in every kernel-owned surface. Experimental is a documentation
+label, not a `StructuredShotSupport` level: `output_schema` remains `Supported`
+because the driver implements it, and the label states the yield contract is
+proven by deterministic fixtures until the separately authorized live run.
+Public docs, crate READMEs, the kernel spec and conformance naming use
+StructuredShot vocabulary, the one-field support shape, the headless transport
+and the third omp binding. Fixture evidence does not claim an authenticated live
+turn.
 
 ## Alternatives considered
 
@@ -91,21 +99,19 @@ but preserves a misleading turn-count name and makes optional deadline enforceme
 look like protocol support. Rejected because the public contract would continue
 to describe a capability the kernel does not have.
 
-**Make deadline mandatory again.** A required deadline simplifies one branch in
-consumers, but rejects valid long-running structured work and hides the existing
-session-timeout fallback. Rejected because optional per-turn bounds are already
-implemented and preserve caller choice.
+**Keep `StructuredShotTask.deadline` as a per-turn bound under the session timeout.** Two bounds for one turn keep the "which one fired" ambiguity and duplicate the cap; a caller needing a shorter turn opens a session with a shorter timeout. Rejected in favor of one `SessionOptions.timeout` authority.
 
 **Route omp StructuredShot through ACP or RPC.** ACP has no stable structured
 output surface, and the RPC driver is sealed for PureReasoning with different
 framing and attestation semantics. Rejected because either route would misstate
 the protocol or weaken an existing profile.
 
-**Use a persistent omp process or ambient HOME.** A persistent process would
-complicate per-turn schema isolation, while ambient HOME would expose user
-configuration and session state. Rejected because one fresh process and a
-private HOME are the smallest boundary that matches headless mode and the
-zero-touch credential policy.
+**Use a persistent omp process or an isolated production `HOME`.** A persistent
+process would complicate per-turn schema isolation, while an isolated `HOME`
+hides the host's own stored configuration and forces the kernel to forward
+credentials to authenticate. Rejected in favor of one fresh process per turn,
+the ambient host `HOME` inherited from the caller, and a narrow guard that owns
+only schema, overlay and temporary working directory.
 
 **Enable a real-binary conformance tier now.** A live authenticated run could
 exercise provider behavior, but it requires credentials and network access and
@@ -118,21 +124,27 @@ authorized live run exists.
 - **Breaking pre-release vocabulary cutover.** Consumers must migrate OneShot
   profile literals, task/support types and NSHM methods to StructuredShot. The
   repository has no compatibility shim before its initial release.
+- **One overall turn bound.** Removing `StructuredShotTask.deadline` and
+  `TurnRequestView.deadlineMs` means callers bound a structured turn by opening
+  the session with `SessionOptions.timeout`/`timeoutMs`; the Workbench passes
+  `timeoutMs` explicitly.
 - **Support metadata becomes narrower.** `StructuredShotSupportView` has one
-  field, and docs-drift rejects the removed deadline support column. Optional
-  deadline semantics are documented at the task and session boundary instead.
-- **omp gains a useful isolated route.** One runtime handle serves ACP agentic,
+  field, and docs-drift rejects the removed deadline support column. Deadline
+  semantics live at the session boundary instead.
+- **omp gains a useful headless route.** One runtime handle serves ACP agentic,
   RPC PureReasoning and headless StructuredShot without changing the first two
-  bindings or the host catalog recipe.
+  bindings or the host catalog recipe. The per-turn guard keeps schema and
+  overlay private while the ambient host `HOME` lets the host authenticate from
+  its own stored configuration or inherited caller environment.
 - **Host detail leakage stays closed.** Schema contents, prompts, raw NDJSON,
   stderr, environment, paths, argv, PIDs and session headers remain inside the
-  driver; only the final yield payload reaches frames.
+  driver; only the final yield payload reaches frames, and refusals carry no raw
+  child output.
 - **Evidence is tiered honestly.** Deterministic fixtures prove argv, private
-  file modes, environment isolation, framing, exit mapping, cancellation,
-  deadline reclaim and close behavior. `Supported` does not claim a live
-  authenticated provider turn; live omp yield and auth-environment behavior
-  remain unverified.
-- **Maintenance anchors expand.** Docs-drift now derives seven driver rows,
-  headless transport identity and one-field StructuredShot support from source.
-  Fixture and regression suites remain the executable evidence for the omp
-  boundary.
+  file modes, ambient-environment handling, explicit outer-status framing, exit
+  mapping, cancellation, timeout reclaim and close behavior. `Supported` does not
+  claim a live authenticated provider turn; the Experimental label records that
+  the yield contract awaits the separately authorized live run.
+- **Maintenance anchors expand.** Docs-drift derives seven driver rows, headless
+  transport identity and one-field StructuredShot support from source. Fixture
+  and regression suites remain the executable evidence for the omp boundary.

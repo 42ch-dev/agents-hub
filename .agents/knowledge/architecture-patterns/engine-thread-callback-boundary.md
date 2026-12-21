@@ -31,7 +31,7 @@ A native module runtime may bind callbacks and promises to the engine thread tha
 
 ## Dated note (2026-12-18)
 
-Plan `006-permission-sessions` removed the permission callback path: `PolicyCallback`, `PermissionRequestView`, `PermissionDecisionView`, `callback.rs` and the Rust `PermissionPolicy` closure escape hatch no longer exist. Permission decisions cross NSHM only as the static closed `PermissionMode` enum (`denyAll` | `allowAll`). The boundary rule still applies to any future callback: engine-thread-only callback and answer values must never cross a worker boundary, no unsafe thread-local bridge is allowed, and a callback that cannot be delivered on the engine thread must fail closed before spawning external work. The `onFrame` frame delivery channel remains an `nsh-core` callback posted from the turn loop.
+The permission callback path was removed: `PolicyCallback`, `PermissionRequestView`, `PermissionDecisionView`, `callback.rs` and the Rust `PermissionPolicy` closure escape hatch no longer exist. Permission decisions cross NSHM only as the static closed `PermissionMode` enum (`denyAll` | `allowAll` | `default`; `default` defers to the host's own permission behavior). The boundary rule still applies to any future callback: engine-thread-only callback and answer values must never cross a worker boundary, no unsafe thread-local bridge is allowed, and a callback that cannot be delivered on the engine thread must fail closed before spawning external work. The optional `onFrame` frame delivery channel remains an `nsh-core` callback posted from the turn loop.
 
 ## Why This Matters
 
