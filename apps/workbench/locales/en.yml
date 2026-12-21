@@ -133,7 +133,6 @@ inspector:
     mcpInjection: "Attach MCP tool servers"
     resume: "Resume an earlier conversation"
     outputSchema: "Get a structured reply"
-    deadline: "Finish within the time limit"
   categories:
     notImplemented: "Not implemented yet (planned)"
     protocolUnsupported: "Not possible with this runtime's protocol"
@@ -155,40 +154,36 @@ capabilities:
   columnOff: "What you cannot do"
   streaming:
     label: "Chat with streaming replies"
-    on: "See replies, thinking steps and tool calls arrive live as they happen."
-    off: "Replies arrive only after the turn finishes; there is no live stream."
+    "on": "See replies, thinking steps and tool calls arrive live as they happen."
+    "off": "Replies arrive only after the turn finishes; there is no live stream."
   cancel:
     label: "Stop a reply mid-way"
-    on: "Stop an active turn and safely clean up its process tree."
-    off: "Once a turn starts, you cannot reliably stop it."
+    "on": "Stop an active turn and safely clean up its process tree."
+    "off": "Once a turn starts, you cannot reliably stop it."
   zeroToolSeal:
     label: "Keep isolated turns free of tools and history"
-    on: "Prove that an isolated turn has no system prompt, no tools and no history."
-    off: "The runtime cannot prove an isolated turn is free of tools and history, so isolated reasoning is blocked."
+    "on": "Prove that an isolated turn has no system prompt, no tools and no history."
+    "off": "The runtime cannot prove an isolated turn is free of tools and history, so isolated reasoning is blocked."
   destinationAttestation:
     label: "Verify the destination before each prompt"
-    on: "Check that provider, model, API and base URL match before any prompt; a mismatch refuses without writing."
-    off: "The runtime cannot verify the destination, so requests cannot be attested."
+    "on": "Check that provider, model, API and base URL match before any prompt; a mismatch refuses without writing."
+    "off": "The runtime cannot verify the destination, so requests cannot be attested."
   permissionPolicy:
     label: "Permission mode: deny all / allow all"
-    on: "The runtime enforces permission decisions, so you can choose deny all or allow all."
-    off: "Only deny all is available; allow all stays disabled."
+    "on": "The runtime enforces permission decisions, so you can choose deny all or allow all."
+    "off": "Only deny all is available; allow all stays disabled."
   mcpInjection:
     label: "Attach MCP tool servers"
-    on: "Attach external MCP tool servers to a session."
-    off: "This runtime cannot attach MCP tool servers yet."
+    "on": "Attach external MCP tool servers to a session."
+    "off": "This runtime cannot attach MCP tool servers yet."
   resume:
     label: "Resume an earlier conversation"
-    on: "Continue a previous session from another process."
-    off: "Every session starts fresh; earlier conversations cannot be resumed yet."
+    "on": "Continue a previous session from another process."
+    "off": "Every session starts fresh; earlier conversations cannot be resumed yet."
   outputSchema:
     label: "Get a structured reply"
-    on: "Ask the one-shot task to answer in a JSON object that matches the requested structure."
-    off: "The task reply cannot be constrained to a requested structure."
-  deadline:
-    label: "Finish within the time limit"
-    on: "The one-shot task stops and refuses if it runs longer than its 30-second deadline."
-    off: "A one-shot task cannot be bounded by a deadline."
+    "on": "Ask the Structured Schema Shot task to answer in a JSON object that matches the requested structure."
+    "off": "The Structured Schema Shot reply cannot be constrained to a requested structure."
 console:
   title: "Interactive Session Console"
   sessionOpen: "Session open · %{entry} · %{profile} · mode %{mode}"
