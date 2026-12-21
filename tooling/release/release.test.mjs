@@ -482,9 +482,12 @@ describe("release workflow", () => {
 
     const preflight = jobs.get("preflight");
     assert.deepEqual(jobNeeds(preflight), ["prepare"]);
-    assert.match(preflight, /^ {4}permissions:\n {6}contents: read$/m);
+    assert.deepEqual(jobPermissions(preflight), ["contents: read"]);
     assert.doesNotMatch(preflight, /id-token:/);
-    assert.match(preflight, /run: \.\/tooling\/release\/preflight-publish\.sh/);
+    assert.doesNotMatch(preflight, /secrets\.|CARGO_REGISTRY_TOKEN/);
+    assert.deepEqual(jobRunCommands(preflight), [
+      "./tooling/release/preflight-publish.sh",
+    ]);
 
     const publishJobs = [...jobs.keys()].filter((id) => id.startsWith("publish-"));
     assert.deepEqual(publishJobs.sort(), [
@@ -509,14 +512,34 @@ describe("release workflow", () => {
         assert.doesNotMatch(block, /id-token:/, `${id} must not mint a token`);
       }
     }
+
+    const finalize = jobs.get("finalize");
+    assert.ok(finalize, "finalize job must exist");
+    assert.deepEqual(jobNeeds(finalize).slice().sort(), [
+      "prepare",
+      "publish-agents-hub",
+      "publish-agents-hub-nshm",
+    ]);
+    assert.equal(
+      jobFoldedScalar(finalize, "if"),
+      "always() && !cancelled() && needs.prepare.result == 'success' && needs.publish-agents-hub.result == 'success' && needs.publish-agents-hub-nshm.result == 'success'",
+    );
   });
 
-  it("runs the exact workspace dry-run command in preflight", () => {
+  it("runs only the exact workspace dry-run command in preflight", () => {
     const script = readFileSync(join(SCRIPT_DIR, "preflight-publish.sh"), "utf8");
-    assert.match(
-      script,
-      /^cargo publish --workspace --dry-run --locked --registry crates-io$/m,
-    );
+    const commands = script
+      .split("\n")
+      .filter((line) => line.trim() !== "" && !line.trimStart().startsWith("#"));
+    assert.deepEqual(commands, [
+      "set -euo pipefail",
+      "if [[ $# -ne 0 ]]; then",
+      '  echo "usage: $0" >&2',
+      "  exit 2",
+      "fi",
+      "unset CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN",
+      "cargo publish --workspace --dry-run --locked --registry crates-io",
+    ]);
   });
 });
 
@@ -594,6 +617,75 @@ function transitiveNeeds(job, jobs) {
     stack.push(...jobNeeds(jobs.get(dep)));
   }
   return seen;
+}
+
+/**
+ * @param {string} block
+ * @returns {string[]} Permission entries declared by the job.
+ */
+function jobPermissions(block) {
+  const lines = block.split("\n");
+  const starts = lines
+    .map((line, index) => (/^ {4}permissions:\s*$/.test(line) ? index : -1))
+    .filter((index) => index !== -1);
+  assert.equal(starts.length, 1, "job must declare exactly one permissions block");
+  const entries = [];
+  for (let index = starts[0] + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === "") {
+      continue;
+    }
+    if (!line.startsWith("      ")) {
+      break;
+    }
+    entries.push(line.trim());
+  }
+  return entries;
+}
+
+/**
+ * @param {string} block
+ * @returns {string[]} Run commands declared by the job.
+ */
+function jobRunCommands(block) {
+  const lines = block.split("\n");
+  const commands = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const inline = /^ {8}run:\s*(.+)$/.exec(lines[index]);
+    if (inline) {
+      commands.push(inline[1].trim());
+      continue;
+    }
+    if (/^ {8}run:\s*[|>][-+]?\s*$/.test(lines[index])) {
+      const body = [];
+      let next = index + 1;
+      while (
+        next < lines.length &&
+        (lines[next].trim() === "" || lines[next].startsWith("          "))
+      ) {
+        body.push(lines[next].replace(/^ {10}/, ""));
+        next += 1;
+      }
+      commands.push(body.join("\n").trim());
+      index = next - 1;
+    }
+  }
+  return commands;
+}
+
+/**
+ * @param {string} block
+ * @param {string} field
+ * @returns {string} Normalized folded scalar value of `field: >`.
+ */
+function jobFoldedScalar(block, field) {
+  const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(
+    `^ {4}${escaped}:\\s*>\\s*\\n((?: {6}.+\\n?)+)`,
+    "m",
+  ).exec(block);
+  assert.ok(match, `missing folded ${field}`);
+  return match[1].replace(/\s+/g, " ").trim();
 }
 
 describe("bump-version", () => {
@@ -883,13 +975,9 @@ describe("bump-version", () => {
     // Copy only tracked files so local untracked artifacts never leak into the fixture.
     const tracked = gitOutput(sourceRoot, ["ls-files", "-z"]).split("\0").filter(Boolean);
     for (const relPath of tracked) {
-      const source = join(sourceRoot, relPath);
-      if (!existsSync(source)) {
-        continue;
-      }
       const dest = join(root, relPath);
       mkdirSync(dirname(dest), { recursive: true });
-      cpSync(source, dest);
+      cpSync(join(sourceRoot, relPath), dest);
     }
     initRepo(root);
 
