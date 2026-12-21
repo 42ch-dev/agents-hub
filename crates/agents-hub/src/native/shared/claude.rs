@@ -299,6 +299,20 @@ async fn spawn_connected(
     })
 }
 
+fn validate_model_id(raw: &str) -> Result<&str, Refused> {
+    if raw.is_empty()
+        || raw.starts_with('-')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(Refused {
+            code: Refusal::InvalidInput,
+            message: "claude model_id is invalid".to_owned(),
+            source: None,
+        });
+    }
+    Ok(raw)
+}
+
 #[async_trait]
 impl Driver for ClaudeDriver {
     fn id(&self) -> DriverId {
@@ -405,17 +419,7 @@ impl Driver for ClaudeDriver {
             return Err(Refusal::InvalidInput.into());
         }
         let model = match options.model.as_ref() {
-            Some(selection) => {
-                let model_id = selection.model_id.trim();
-                if model_id.is_empty() {
-                    return Err(Refused {
-                        code: Refusal::InvalidInput,
-                        message: "claude model_id must be nonempty".to_owned(),
-                        source: None,
-                    });
-                }
-                Some(model_id)
-            }
+            Some(selection) => Some(validate_model_id(&selection.model_id)?),
             None => None,
         };
         let mcp_config_path = mcp_config_guard
@@ -1010,6 +1014,25 @@ mod tests {
         assert_eq!(
             args.get(idx + 1).map(String::as_str),
             Some("claude-sonnet-4-20250514")
+        );
+        for bad in [
+            "",
+            "   ",
+            " claude",
+            "claude\n",
+            "-bad",
+            "--model=x",
+            "a\0b",
+        ] {
+            assert_eq!(
+                validate_model_id(bad).expect_err(bad).code,
+                Refusal::InvalidInput,
+                "invalid model_id accepted: {bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_model_id("claude-sonnet-4-20250514").expect("valid model_id"),
+            "claude-sonnet-4-20250514"
         );
     }
 }

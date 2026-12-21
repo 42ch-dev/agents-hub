@@ -1818,6 +1818,14 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
+        ("XDG_CACHE_HOME", "/tmp/agents-hub-xdg-cache"),
+        ("XDG_DATA_HOME", "/tmp/agents-hub-xdg-data"),
+        ("XDG_STATE_HOME", "/tmp/agents-hub-xdg-state"),
+        ("XDG_RUNTIME_DIR", "/tmp/agents-hub-xdg-run"),
+        ("OMP_AGENT_DIR", "/tmp/agents-hub-omp-agent"),
+        ("OMP_PROFILE", "work"),
+        ("PI_CONFIG_DIR", "/tmp/agents-hub-pi-config"),
+        ("PI_CODING_AGENT_DIR", "/tmp/agents-hub-pi-coding"),
         ("HTTP_PROXY", "http://127.0.0.1:9"),
         ("http_proxy", "http://127.0.0.1:9"),
         ("HTTPS_PROXY", "http://127.0.0.1:9"),
@@ -1861,10 +1869,22 @@ async fn fixture_environment_excludes_credentials_and_overlay_contains_only_cons
     for key in env_object.keys() {
         assert!(allowed.contains(key.as_str()), "unexpected env key: {key}");
     }
-    assert_eq!(
-        env_object.get("XDG_CONFIG_HOME").and_then(Value::as_str),
-        Some("/tmp/agents-hub-xdg")
-    );
+    for stripped in [
+        "OMP_AGENT_DIR",
+        "OMP_PROFILE",
+        "PI_CONFIG_DIR",
+        "PI_CODING_AGENT_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+    ] {
+        assert!(
+            !env_object.contains_key(stripped),
+            "isolated loopback spawn forwarded host config/profile variable: {stripped}"
+        );
+    }
     for proxy in [
         "HTTP_PROXY",
         "http_proxy",

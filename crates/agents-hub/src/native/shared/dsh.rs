@@ -478,6 +478,26 @@ async fn drain_stderr(mut stderr: ChildStderr, state: Arc<std::sync::Mutex<Stder
     }
 }
 
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn into_inner(mut self) -> Option<JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 async fn stop_stderr_task(task: Option<JoinHandle<()>>) {
     if let Some(task) = task {
         task.abort();
@@ -750,15 +770,18 @@ async fn dump_dsh_default_model_with_budget(
         })?;
     let (mut tree, stdio) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-    let stderr_task = tokio::spawn(drain_stderr(stderr, stderr_tail));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(stderr, stderr_tail)));
     let stdin = stdio.stdin;
     let stdout = stdio.stdout;
     drop(stdin);
 
     let outcome = tokio::time::timeout(budget, async {
-        let bytes = read_bounded_stdout(stdout, DUMP_CONFIG_MAX_STDOUT_BYTES).await;
+        let bytes = match read_bounded_stdout(stdout, DUMP_CONFIG_MAX_STDOUT_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(()) => return (Err(()), Err(())),
+        };
         let status = wait_for_leader_exit(&mut tree).await;
-        (bytes, status)
+        (Ok(bytes), status)
     })
     .await;
 
@@ -768,15 +791,9 @@ async fn dump_dsh_default_model_with_budget(
         ReclaimReason::Shutdown
     };
     let proof = reclaim_tree(tree, reason).await;
-    stop_stderr_task(Some(stderr_task)).await;
-    let reclaim = ensure_reclaimed(&proof);
+    stop_stderr_task(stderr_task.into_inner()).await;
     drop(attempt_dir);
-    reclaim.map_err(|_| {
-        refused(
-            Refusal::ProbeFailed,
-            "DSH default model discovery process could not be reclaimed",
-        )
-    })?;
+    ensure_reclaimed(&proof)?;
 
     let (bytes, status) = outcome.map_err(|_| {
         refused(
@@ -1166,9 +1183,29 @@ fn build_spawn_env(
     attempt_id: &str,
     resolved_provider: &str,
 ) -> Vec<(String, OsString)> {
+    build_spawn_env_with(
+        model_config,
+        attempt_dir,
+        attempt_id,
+        resolved_provider,
+        |key| std::env::var_os(key),
+    )
+}
+
+fn build_spawn_env_with(
+    model_config: &ModelConfig,
+    attempt_dir: &Path,
+    attempt_id: &str,
+    resolved_provider: &str,
+    lookup: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(String, OsString)> {
     let mut env = crate::supervise::env::non_secret_env();
     if matches!(model_config, ModelConfig::Official) {
-        crate::supervise::env::append_provider_api_key_env(&mut env, resolved_provider);
+        crate::supervise::env::append_provider_api_key_env_with(
+            &mut env,
+            resolved_provider,
+            lookup,
+        );
     }
     env.push((
         "DSH_ATTEMPT_DIR".to_owned(),
@@ -2079,30 +2116,26 @@ EOF
     #[test]
     fn build_spawn_env_scopes_api_keys_to_official_only() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let saved_ds = std::env::var_os("DEEPSEEK_API_KEY");
-        let saved_oa = std::env::var_os("OPENAI_API_KEY");
-        unsafe {
-            std::env::set_var("DEEPSEEK_API_KEY", "test-ds-key");
-            std::env::set_var("OPENAI_API_KEY", "test-oa-key");
-        }
-        let official_env = build_spawn_env(
+        let lookup = |key: &str| match key {
+            "DEEPSEEK_API_KEY" => Some(OsString::from("test-ds-key")),
+            "OPENAI_API_KEY" => Some(OsString::from("test-oa-key")),
+            _ => None,
+        };
+        let official_env = build_spawn_env_with(
             &ModelConfig::Official,
             dir.path(),
             "attempt-1",
             "deepseek-official",
+            lookup,
         );
         let loopback = ModelConfig::Loopback(Arc::new(loopback_config("http://127.0.0.1:8080/v1")));
-        let loopback_env = build_spawn_env(&loopback, dir.path(), "attempt-2", "deepseek-official");
-        unsafe {
-            match saved_ds {
-                Some(v) => std::env::set_var("DEEPSEEK_API_KEY", v),
-                None => std::env::remove_var("DEEPSEEK_API_KEY"),
-            }
-            match saved_oa {
-                Some(v) => std::env::set_var("OPENAI_API_KEY", v),
-                None => std::env::remove_var("OPENAI_API_KEY"),
-            }
-        }
+        let loopback_env = build_spawn_env_with(
+            &loopback,
+            dir.path(),
+            "attempt-2",
+            "deepseek-official",
+            lookup,
+        );
         assert!(
             official_env
                 .iter()
