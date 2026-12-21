@@ -25,7 +25,7 @@ fn destination() -> Destination {
 
 #[test]
 fn every_refusal_round_trips_through_wire_and_json() {
-    assert_eq!(Refusal::ALL.len(), 24);
+    assert_eq!(Refusal::ALL.len(), 25);
     assert_eq!(
         Refusal::parse("PROTOCOL_ERROR"),
         Some(Refusal::ProtocolError)

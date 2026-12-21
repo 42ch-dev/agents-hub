@@ -70,6 +70,7 @@ impl Driver for LatencyDriver {
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
+            host_auth: CapabilitySupport::Unobserved,
             handshake: Duration::ZERO,
         })
     }

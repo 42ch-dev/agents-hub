@@ -479,6 +479,7 @@ impl AgentsHub {
             .collect();
         let pure_reasoning_support = report.pure_reasoning_support.into();
         let structured_shot_support = report.structured_shot_support.into();
+        let host_auth = crate::views::capability_support(report.host_auth);
         let handshake_ms = report.handshake.as_secs_f64() * 1000.0;
         Ok(ProbeView {
             runtime,
@@ -489,6 +490,7 @@ impl AgentsHub {
             supported_profiles,
             pure_reasoning_support,
             structured_shot_support,
+            host_auth,
             handshake_ms,
         })
     }
@@ -930,6 +932,7 @@ mod fixture {
                 supported_profiles: self.supported_profiles(),
                 pure_reasoning_support: self.pure_reasoning_support(),
                 structured_shot_support: self.structured_shot_support(),
+                host_auth: agents_hub::CapabilitySupport::Unobserved,
                 handshake: Duration::ZERO,
             })
         }
@@ -2604,6 +2607,7 @@ mod tests {
                 supported_profiles: self.supported_profiles(),
                 pure_reasoning_support: self.pure_reasoning_support(),
                 structured_shot_support: self.structured_shot_support(),
+                host_auth: agents_hub::CapabilitySupport::Unobserved,
                 handshake: Duration::ZERO,
             })
         }

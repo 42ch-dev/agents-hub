@@ -1170,7 +1170,7 @@ async fn catalog_reports_bounded_content_free_stderr_on_failure() {
 
 #[tokio::test]
 async fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed() {
-    let hint = "No default model selected. Use /login or set an API key.\nSee /Users/alice/.omp/models.yml pid=1234 API_KEY=sk-proj-demo file:///private/tmp/secret NOTACODE\n";
+    let hint = "No default model selected. Select a local model with /model or --model.\nSee /Users/alice/.omp/models.yml pid=1234 SECRET=sk-proj-demo file:///private/tmp/secret NOTACODE\n";
     let script = format!("#!/bin/sh\nprintf '%s' '{hint}' >&2\nexit 1\n");
     let fixture = Fixture::with_launcher(&script);
     let registry = RuntimeRegistry::new();
@@ -1199,7 +1199,7 @@ async fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed(
         "models.yml",
         "pid=1234",
         "1234",
-        "API_KEY",
+        "SECRET",
         "sk-proj-demo",
         "file://",
         "secret",
@@ -1212,6 +1212,63 @@ async fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed(
             error.message
         );
     }
+}
+
+#[tokio::test]
+async fn host_auth_refusal_is_stable_and_sanitized() {
+    let script = "#!/bin/sh\nprintf '401 Unauthorized: API_KEY=sentinel-omp-key /private/omp/config.yml\\n' >&2\nexit 1\n";
+    let fixture = Fixture::with_launcher(script);
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let expected = "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration";
+    let catalog_home = tempfile::tempdir().expect("catalog home");
+    let mut messages = Vec::new();
+    for _ in 0..2 {
+        let error = OmpRpcDriver::with_catalog_home(catalog_home.path().to_path_buf())
+            .list_models(&runtime, &registry)
+            .await
+            .expect_err("missing host auth refuses");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(error.message, expected);
+        assert!(!error.message.contains("stderr:"));
+        for forbidden in [
+            "sentinel-omp-key",
+            "API_KEY",
+            "/private/omp",
+            "config.yml",
+            "Unauthorized",
+        ] {
+            assert!(!error.message.contains(forbidden), "leaked {forbidden}");
+        }
+        messages.push(error.message);
+    }
+    assert_eq!(messages[0], messages[1]);
+
+    let caller = tempfile::tempdir().expect("caller");
+    let session = OmpRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                profile: SessionProfile::PureReasoning,
+                permission_mode: PermissionMode::DenyAll,
+                ..SessionOptions::new(caller.path())
+            },
+        )
+        .await
+        .expect("open RPC session");
+    let recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &recorder,
+        )
+        .await
+        .expect_err("turn auth refusal");
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_eq!(error.message, expected);
+    assert!(recorder.frames().is_empty());
+    assert_clean_proof(&session.close().await.expect("close refused session"));
 }
 
 #[tokio::test]

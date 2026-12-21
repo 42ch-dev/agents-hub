@@ -37,6 +37,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::native::pure::omp_rpc as pure_omp;
+use crate::refusal::host_auth_unavailable;
 
 const COMMAND_BUDGET: Duration = Duration::from_secs(10);
 const READY_BUDGET: Duration = Duration::from_secs(60);
@@ -497,13 +498,54 @@ impl StderrTail {
             .windows(MARKER.len())
             .any(|window| window == MARKER)
     }
+
+    fn is_auth_failure(&self) -> bool {
+        is_auth_failure_text(&String::from_utf8_lossy(&self.tail))
+    }
+}
+
+fn is_auth_failure_text(text: &str) -> bool {
+    let bounded = text
+        .char_indices()
+        .nth(4096)
+        .map_or(text, |(index, _)| &text[..index]);
+    let lower = bounded.to_ascii_lowercase();
+    [
+        "authentication",
+        "unauthorized",
+        "not logged in",
+        "login required",
+        "/login",
+        "invalid api key",
+        "no api key",
+        "missing api key",
+        "api key",
+        "api_key",
+        "apikey",
+        "credential",
+        "401",
+    ]
+    .iter()
+    .any(|marker| {
+        if marker.bytes().all(|byte| byte.is_ascii_digit()) {
+            lower
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .any(|token| token == *marker)
+        } else {
+            lower.contains(marker)
+        }
+    })
 }
 
 const MISSING_DEFAULT_MODEL_MESSAGE: &str =
     "omp RPC exited before ready: no default model selected";
 
 fn map_catalog_error(error: Refused, pre_ready: bool, stderr: &StderrTail) -> Refused {
-    if pre_ready && error.code == Refusal::ProtocolError && stderr.contains_missing_default_model()
+    if error.code == Refusal::ProtocolError && stderr.is_auth_failure() {
+        host_auth_unavailable(DriverId::OmpRpc)
+    } else if pre_ready
+        && error.code == Refusal::ProtocolError
+        && stderr.contains_missing_default_model()
     {
         refused(Refusal::ProbeFailed, MISSING_DEFAULT_MODEL_MESSAGE)
     } else {
@@ -512,6 +554,9 @@ fn map_catalog_error(error: Refused, pre_ready: bool, stderr: &StderrTail) -> Re
 }
 
 fn append_catalog_stderr(mut error: Refused, stderr: &StderrTail) -> Refused {
+    if error.code == Refusal::HostAuthUnavailable {
+        return error;
+    }
     if stderr.bytes > 0 {
         error.message = match stderr.safe_code() {
             Some(code) => format!(
@@ -624,6 +669,7 @@ async fn read_catalog(
         frames,
         reader,
         stderr_task: Some(stderr_task),
+        stderr: Arc::clone(&stderr_state),
         next_id: 0,
         ready: false,
         inbox_failure: None,
@@ -1169,6 +1215,7 @@ struct Process {
     frames: mpsc::Receiver<FrameEvent>,
     reader: JoinHandle<()>,
     stderr_task: Option<JoinHandle<()>>,
+    stderr: Arc<Mutex<StderrTail>>,
     next_id: u64,
     ready: bool,
     inbox_failure: Option<Refusal>,
@@ -1281,10 +1328,29 @@ impl Process {
             };
             let frame = match event {
                 Some(FrameEvent::Frame(frame)) => frame,
-                Some(FrameEvent::Fatal(code)) => return Err(Refused::from(code)),
+                Some(FrameEvent::Fatal(code)) => {
+                    if code == Refusal::ProtocolError
+                        && self
+                            .stderr
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .is_auth_failure()
+                    {
+                        return Err(host_auth_unavailable(DriverId::OmpRpc));
+                    }
+                    return Err(Refused::from(code));
+                }
                 Some(FrameEvent::Closed) | None => {
                     if let Some(code) = self.inbox_failure {
                         return Err(Refused::from(code));
+                    }
+                    if self
+                        .stderr
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_auth_failure()
+                    {
+                        return Err(host_auth_unavailable(DriverId::OmpRpc));
                     }
                     return Err(protocol_error("omp RPC process closed its stdout"));
                 }
@@ -1392,6 +1458,19 @@ async fn request(
         return Err(protocol_error("omp RPC response id does not match"));
     }
     if frame.get("success").and_then(Value::as_bool) != Some(true) {
+        let nested_message = frame
+            .get("error")
+            .and_then(Value::as_object)
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str);
+        if ["error", "message"]
+            .iter()
+            .filter_map(|key| frame.get(*key).and_then(Value::as_str))
+            .chain(nested_message)
+            .any(is_auth_failure_text)
+        {
+            return Err(host_auth_unavailable(DriverId::OmpRpc));
+        }
         return Err(protocol_error("omp RPC command was not successful"));
     }
     Ok(frame.get("data").cloned().unwrap_or(Value::Null))
@@ -1934,6 +2013,7 @@ impl OmpRpcSession {
             frames,
             reader,
             stderr_task: Some(stderr_task),
+            stderr: stderr_state,
             next_id: 0,
             ready: false,
             inbox_failure: None,
@@ -2610,10 +2690,33 @@ mod tests {
     }
 
     #[test]
+    fn host_auth_failure_maps_to_stable_refusal_without_stderr_detail() {
+        assert!(super::is_auth_failure_text("missing API_KEY"));
+        assert!(!super::is_auth_failure_text("upstream error 1401"));
+        let mut auth = super::StderrTail::default();
+        auth.push(b"401 Unauthorized: API_KEY=secret /private/path\n");
+        let error = super::map_catalog_error(
+            super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout"),
+            true,
+            &auth,
+        );
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(
+            error.message,
+            "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration"
+        );
+        let error = super::append_catalog_stderr(error, &auth);
+        assert!(!error.message.contains("stderr:"));
+        for forbidden in ["secret", "/private/path", "API_KEY", "Unauthorized"] {
+            assert!(!error.message.contains(forbidden));
+        }
+    }
+
+    #[test]
     fn catalog_pre_ready_missing_default_model_maps_to_sanitized_probe_failed() {
         let mut missing = super::StderrTail::default();
         missing.push(
-            b"No default model selected. Use /login, set an API key environment variable, or select a local model with /model or --model.\nSee /secret/path/models.yml\n",
+            b"No default model selected. Select a local model with /model or --model.\nSee /secret/path/models.yml SECRET=value\n",
         );
         let error = super::refused(Refusal::ProtocolError, "omp RPC process closed its stdout");
         let mapped = super::map_catalog_error(error, true, &missing);
@@ -2902,6 +3005,7 @@ mod tests {
             frames,
             reader,
             stderr_task: Some(stderr_task),
+            stderr: Arc::clone(&stderr_state),
             next_id: 0,
             ready: false,
             inbox_failure: None,

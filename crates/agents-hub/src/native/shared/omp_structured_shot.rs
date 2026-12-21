@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::supervise::env::{non_secret_env, valid_provider_slug};
+use crate::refusal::host_auth_unavailable;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor, TreeExit,
@@ -67,6 +68,9 @@ const STDERR_DIAGNOSTIC_CLASSES: &[(&str, &str)] = &[
     ("no api key", "auth_error"),
     ("invalid api key", "auth_error"),
     ("not logged in", "auth_error"),
+    ("api_key", "auth_error"),
+    ("apikey", "auth_error"),
+    ("login required", "auth_error"),
     ("unauthorized", "auth_error"),
     ("authentication", "auth_error"),
     ("401", "auth_error"),
@@ -342,7 +346,13 @@ fn sanitize_stderr_summary(raw: &str) -> Option<String> {
 }
 
 fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused {
+    if error.code == Refusal::HostAuthUnavailable {
+        return error;
+    }
     if stderr.bytes > 0 && !matches!(error.code, Refusal::Cancelled | Refusal::DescendantsAlive) {
+        if stderr.summary().as_deref() == Some("auth_error") {
+            return host_auth_unavailable(DriverId::OmpStructuredShot);
+        }
         error.message = match stderr.summary() {
             Some(reason) => format!(
                 "{} (reason: {reason}; stderr: {} bytes)",
@@ -841,6 +851,7 @@ impl Driver for OmpStructuredShotDriver {
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
+            host_auth: CapabilitySupport::Unobserved,
             handshake: started.elapsed(),
         })
     }
@@ -2185,6 +2196,24 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         tail.push(b"rate limit exceeded");
         assert_eq!(tail.tail.len(), MAX_STDERR_TAIL_BYTES);
         assert_eq!(tail.summary().as_deref(), Some("rate_limited"));
+    }
+
+    #[test]
+    fn host_auth_failure_maps_to_stable_refusal_without_stderr_detail() {
+        let mut auth = StderrTail::default();
+        auth.push(b"401 Unauthorized: Bearer secret /private/path API_KEY=value\n");
+        let error = append_stderr_diagnostic(
+            refused(Refusal::ProtocolError, "omp headless request failed (exit 1)"),
+            &auth,
+        );
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(
+            error.message,
+            "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration"
+        );
+        for forbidden in ["secret", "/private/path", "API_KEY", "Unauthorized", "stderr:"] {
+            assert!(!error.message.contains(forbidden));
+        }
     }
 
     #[tokio::test]

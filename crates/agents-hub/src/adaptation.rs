@@ -97,6 +97,8 @@ pub struct ProfileBindingAdaptation {
     pub pure_reasoning_support: PureReasoningSupport,
     /// StructuredShot-scoped support, or all `Unobserved` when no driver is registered.
     pub structured_shot_support: StructuredShotSupport,
+    /// Host authentication observed for this runtime binding.
+    pub host_auth: CapabilitySupport,
 }
 
 /// The adaptation verdict for one manifest entry.
@@ -199,6 +201,12 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
             .map(|driver| driver.supported_profiles())
             .unwrap_or_default();
         for profile in &binding.profiles {
+            let host_auth = match discovered {
+                Discovered::Verified(runtime) => hub
+                    .host_auth_support_for(runtime, *profile)
+                    .unwrap_or(CapabilitySupport::Unobserved),
+                _ => CapabilitySupport::Unobserved,
+            };
             let (status, reason) = binding_verdict(
                 discovered,
                 driver.as_ref().is_some(),
@@ -213,6 +221,7 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
                 support,
                 pure_reasoning_support,
                 structured_shot_support,
+                host_auth,
             });
         }
     }

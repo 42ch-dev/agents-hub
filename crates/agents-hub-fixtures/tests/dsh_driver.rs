@@ -566,6 +566,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         }
     );
     assert_eq!(report.support, support);
+    assert_eq!(report.host_auth, CapabilitySupport::Supported);
     assert_eq!(report.supported_profiles, driver.supported_profiles());
     assert_eq!(
         report.pure_reasoning_support,
@@ -577,6 +578,44 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         before,
         "probe attempt directory was not cleaned up"
     );
+}
+
+#[tokio::test]
+async fn host_auth_refusal_is_stable_and_sanitized() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let executable = fixture.home.join("bin/dsh");
+    fs::write(
+        &executable,
+        "#!/bin/sh\nprintf '401 Unauthorized: API_KEY=sentinel-dsh-key /private/dsh/config.yml\\n' >&2\nexit 1\n",
+    )
+    .expect("auth launcher");
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("launcher mode");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let expected = "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration";
+    let mut messages = Vec::new();
+    for _ in 0..2 {
+        let error = DshDriver::default()
+            .probe(&runtime, &registry, SessionProfile::Agentic)
+            .await
+            .expect_err("missing host auth refuses");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(error.message, expected);
+        assert_error_chain_redacted(
+            &error,
+            &[
+                "sentinel-dsh-key",
+                "API_KEY",
+                "/private/dsh",
+                "config.yml",
+                "Unauthorized",
+            ],
+        );
+        messages.push(error.message);
+    }
+    assert_eq!(messages[0], messages[1]);
 }
 
 #[tokio::test]

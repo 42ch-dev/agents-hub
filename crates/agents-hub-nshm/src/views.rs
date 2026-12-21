@@ -102,6 +102,8 @@ pub struct ProfileBindingView {
     pub pure_reasoning_support: PureReasoningSupportView,
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupportView,
+    /// Host authentication observed for this runtime binding.
+    pub host_auth: CapabilitySupport,
 }
 
 impl From<ProfileBindingAdaptation> for ProfileBindingView {
@@ -115,6 +117,7 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
             support: adaptation.support.into(),
             pure_reasoning_support: adaptation.pure_reasoning_support.into(),
             structured_shot_support: adaptation.structured_shot_support.into(),
+            host_auth: capability_support(adaptation.host_auth),
         }
     }
 }
@@ -267,6 +270,8 @@ pub struct ProbeView {
     pub pure_reasoning_support: PureReasoningSupportView,
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupportView,
+    /// Host authentication observed by the probe or handshake.
+    pub host_auth: CapabilitySupport,
     /// Handshake duration in milliseconds.
     pub handshake_ms: f64,
 }
@@ -544,6 +549,9 @@ pub enum RefusalCode {
     /// Runtime probing failed.
     #[prop(rename = "PROBE_FAILED")]
     ProbeFailed,
+    /// The host cannot authenticate with its own stored configuration.
+    #[prop(rename = "HOST_AUTH_UNAVAILABLE")]
+    HostAuthUnavailable,
     /// The runtime file is not trusted.
     #[prop(rename = "UNTRUSTED_FILE")]
     UntrustedFile,
@@ -619,6 +627,7 @@ impl RefusalCode {
         match self {
             Self::NotInstalled => "NOT_INSTALLED",
             Self::ProbeFailed => "PROBE_FAILED",
+            Self::HostAuthUnavailable => "HOST_AUTH_UNAVAILABLE",
             Self::UntrustedFile => "UNTRUSTED_FILE",
             Self::UnknownRuntime => "UNKNOWN_RUNTIME",
             Self::Unsupported => "UNSUPPORTED",
@@ -648,6 +657,7 @@ impl RefusalCode {
         Some(match refusal {
             Refusal::NotInstalled => Self::NotInstalled,
             Refusal::ProbeFailed => Self::ProbeFailed,
+            Refusal::HostAuthUnavailable => Self::HostAuthUnavailable,
             Refusal::UntrustedFile => Self::UntrustedFile,
             Refusal::UnknownRuntime => Self::UnknownRuntime,
             Refusal::Unsupported => Self::Unsupported,
@@ -758,7 +768,7 @@ fn driver_name(driver: DriverId) -> &'static str {
     }
 }
 
-fn capability_support(level: agents_hub::CapabilitySupport) -> CapabilitySupport {
+pub(crate) fn capability_support(level: agents_hub::CapabilitySupport) -> CapabilitySupport {
     match level {
         agents_hub::CapabilitySupport::Supported => CapabilitySupport::Supported,
         agents_hub::CapabilitySupport::NotImplemented => CapabilitySupport::NotImplemented,

@@ -35,6 +35,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::native::lifecycle::ensure_reclaimed;
+use crate::refusal::host_auth_unavailable;
 
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const DUMP_CONFIG_BUDGET: Duration = Duration::from_secs(10);
@@ -107,7 +108,48 @@ fn protocol_error(message: impl Into<String>) -> Refused {
     refused(Refusal::ProtocolError, message)
 }
 
+fn is_auth_failure(text: &str) -> bool {
+    let bounded = text
+        .char_indices()
+        .nth(4096)
+        .map_or(text, |(index, _)| &text[..index]);
+    let lower = bounded.to_ascii_lowercase();
+    [
+        "authentication",
+        "unauthorized",
+        "not logged in",
+        "login required",
+        "invalid api key",
+        "no api key",
+        "missing api key",
+        "api_key",
+        "apikey",
+        "login required",
+        "/login",
+        "credential",
+        "401",
+    ]
+    .iter()
+    .any(|marker| {
+        if marker.bytes().all(|byte| byte.is_ascii_digit()) {
+            lower
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .any(|token| token == *marker)
+        } else {
+            lower.contains(marker)
+        }
+    })
+}
+
 fn sdk_error(error: DshError) -> Refused {
+    let auth_failure = match &error {
+        DshError::JsonRpc { message, .. } => is_auth_failure(message),
+        DshError::TransportClosed(message) => is_auth_failure(message),
+        _ => false,
+    };
+    if auth_failure {
+        return host_auth_unavailable(DriverId::Dsh);
+    }
     let code = match &error {
         DshError::RequestTimeout { .. } => Refusal::Timeout,
         DshError::RuntimeNotFound(_) => Refusal::NotInstalled,
@@ -461,6 +503,10 @@ impl StderrTail {
         }
         self.bytes.extend_from_slice(chunk);
     }
+
+    fn is_auth_failure(&self) -> bool {
+        is_auth_failure(&String::from_utf8_lossy(&self.bytes))
+    }
 }
 
 async fn drain_stderr(mut stderr: ChildStderr, state: Arc<std::sync::Mutex<StderrTail>>) {
@@ -770,7 +816,7 @@ async fn dump_dsh_default_model_with_budget(
         })?;
     let (mut tree, stdio) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-    let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(stderr, stderr_tail)));
+    let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail))));
     let stdin = stdio.stdin;
     let stdout = stdio.stdout;
     drop(stdin);
@@ -814,6 +860,13 @@ async fn dump_dsh_default_model_with_budget(
         )
     })?;
     if !status.success() {
+        if stderr_tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_auth_failure()
+        {
+            return Err(host_auth_unavailable(DriverId::Dsh));
+        }
         return Err(refused(
             Refusal::ProbeFailed,
             "DSH default model discovery exited with failure",
@@ -1127,6 +1180,9 @@ fn response_value(response: JsonRpcResponse) -> Result<Value, Refused> {
     match response.outcome {
         deepseek_harness_sdk::JsonRpcResponseOutcome::Success { result } => Ok(result),
         deepseek_harness_sdk::JsonRpcResponseOutcome::Error { error } => {
+            if is_auth_failure(&error.message) {
+                return Err(host_auth_unavailable(DriverId::Dsh));
+            }
             let message = if error.code == Some(-32603)
                 && error.message == "no adapter registered for provider \"loopback\""
             {
@@ -1395,6 +1451,7 @@ impl Driver for DshDriver {
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
+            host_auth: CapabilitySupport::Supported,
             handshake: started.elapsed(),
         })
     }
@@ -1909,6 +1966,24 @@ mod tests {
             &path,
         )
         .expect("verified script")
+    }
+
+    #[test]
+    fn host_auth_failure_classification_is_explicit_and_sanitized() {
+        assert!(is_auth_failure("401 Unauthorized: API_KEY=secret /private/path"));
+        assert!(is_auth_failure("not logged in"));
+        assert!(is_auth_failure("missing API_KEY"));
+        assert!(!is_auth_failure("DSH protocol request failed"));
+        assert!(!is_auth_failure("upstream error 1401"));
+        let error = host_auth_unavailable(DriverId::Dsh);
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert_eq!(
+            error.message,
+            "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration"
+        );
+        for forbidden in ["secret", "/private/path", "API_KEY", "Unauthorized"] {
+            assert!(!error.message.contains(forbidden));
+        }
     }
 
     #[test]

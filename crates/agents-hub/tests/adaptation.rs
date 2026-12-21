@@ -136,6 +136,7 @@ fn classify_precedence_covers_five_rows() {
                     support,
                     pure_reasoning_support,
                     structured_shot_support,
+                    host_auth: CapabilitySupport::Unobserved,
                 }],
                 catalog_available: false,
                 catalog_source: None,
@@ -358,6 +359,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
             support: unobserved,
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Unobserved),
             structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Unobserved),
+            host_auth: CapabilitySupport::Unobserved,
         }
     );
     assert_eq!(
@@ -373,6 +375,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
             structured_shot_support: StructuredShotSupport::all(
                 CapabilitySupport::ProtocolUnsupported
             ),
+            host_auth: CapabilitySupport::Unobserved,
         }
     );
     assert_eq!(
@@ -386,6 +389,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
             support: unobserved,
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Unobserved),
             structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Unobserved),
+            host_auth: CapabilitySupport::Unobserved,
         }
     );
     assert!(adaptation.catalog_available);

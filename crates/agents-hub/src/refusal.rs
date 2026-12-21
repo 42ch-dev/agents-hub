@@ -17,6 +17,9 @@ pub enum Refusal {
     /// The runtime probe did not complete successfully.
     #[error("probe failed")]
     ProbeFailed,
+    /// The host cannot authenticate with its own stored configuration.
+    #[error("host authentication is unavailable")]
+    HostAuthUnavailable,
     /// The runtime file is not a trusted file.
     #[error("file is not trusted")]
     UntrustedFile,
@@ -90,6 +93,7 @@ impl Refusal {
     pub const ALL: &'static [Self] = &[
         Self::NotInstalled,
         Self::ProbeFailed,
+        Self::HostAuthUnavailable,
         Self::UntrustedFile,
         Self::UnknownRuntime,
         Self::Unsupported,
@@ -120,6 +124,7 @@ impl Refusal {
         match self {
             Self::NotInstalled => "NOT_INSTALLED",
             Self::ProbeFailed => "PROBE_FAILED",
+            Self::HostAuthUnavailable => "HOST_AUTH_UNAVAILABLE",
             Self::UntrustedFile => "UNTRUSTED_FILE",
             Self::UnknownRuntime => "UNKNOWN_RUNTIME",
             Self::Unsupported => "UNSUPPORTED",
@@ -152,6 +157,31 @@ impl Refusal {
             .iter()
             .copied()
             .find(|candidate| candidate.as_str() == code)
+    }
+}
+
+#[cfg(any(
+    feature = "dsh",
+    feature = "omp-rpc",
+    feature = "omp-structured-shot"
+))]
+pub(crate) fn host_auth_unavailable(host: super::DriverId) -> Refused {
+    let message = match host {
+        super::DriverId::Dsh => {
+            "DSH host authentication is unavailable; log in with DSH or configure credentials in DSH's own host configuration"
+        }
+        super::DriverId::OmpRpc => {
+            "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration"
+        }
+        super::DriverId::OmpStructuredShot => {
+            "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration"
+        }
+        _ => "host authentication is unavailable; log in with the host or configure its own credentials",
+    };
+    Refused {
+        code: Refusal::HostAuthUnavailable,
+        message: message.to_owned(),
+        source: None,
     }
 }
 

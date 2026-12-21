@@ -578,6 +578,8 @@ pub struct ProbeReport {
     pub pure_reasoning_support: PureReasoningSupport,
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupport,
+    /// Host authentication observed by the probe or handshake.
+    pub host_auth: CapabilitySupport,
     /// Time spent completing the handshake.
     pub handshake: Duration,
 }

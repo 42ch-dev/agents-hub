@@ -1,5 +1,5 @@
 use agents_hub::Refusal;
-use agents_hub_nshm::{AgentsHub, CapabilitySupport, RefusalCode, SessionProfileView};
+use agents_hub_nshm::{AgentsHub, RefusalCode, SessionProfileView};
 use nsh_core::element::description::{ExportKind, SetDescription};
 
 fn declarations() -> SetDescription {
@@ -383,6 +383,7 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
                 "structuredShotSupport": {
                     "outputSchema": "unobserved",
                 },
+                "hostAuth": "unobserved",
             }],
             "catalogAvailable": false,
             "catalogSource": null,
@@ -1671,7 +1672,7 @@ fn refusal_probes_require_a_known_code_and_message() {
 fn refusal_codes_match_the_kernel_one_to_one() {
     let codes = AgentsHub::refusal_codes();
     assert_eq!(codes.len(), Refusal::ALL.len());
-    assert_eq!(codes.len(), 24);
+    assert_eq!(codes.len(), 25);
     for (code, refusal) in codes.iter().zip(Refusal::ALL) {
         assert_eq!(code.as_str(), refusal.as_str());
         assert_eq!(Refusal::parse(code.as_str()), Some(*refusal));
@@ -1680,6 +1681,15 @@ fn refusal_codes_match_the_kernel_one_to_one() {
 
 #[test]
 fn refusal_conversion_preserves_code_and_detail() {
+    let auth = agents_hub_nshm::refusal_to_js_error(Refusal::HostAuthUnavailable.into());
+    let nsh_core::element::JsError::Fields(fields) = auth else {
+        panic!("host auth refusal must attach fields");
+    };
+    assert_eq!(
+        fields.field("code"),
+        Some(&serde_json::json!("HOST_AUTH_UNAVAILABLE"))
+    );
+
     let error = agents_hub_nshm::refusal_to_js_error(Refusal::InvalidInput.into());
     assert_eq!(error.message(), "invalid input");
     let nsh_core::element::JsError::Fields(fields) = error else {
@@ -1930,6 +1940,7 @@ fn probe_view_serializes_support_levels_without_host_details() {
             agents_hub::CapabilitySupport::ProtocolUnsupported,
         )
         .into(),
+        host_auth: agents_hub_nshm::CapabilitySupport::Unobserved,
         handshake_ms: 12.5,
     };
     let json = to_json(&view);
@@ -1975,6 +1986,7 @@ fn probe_view_serializes_support_levels_without_host_details() {
         })
     );
     assert_eq!(json["handshakeMs"], 12.5);
+    assert_eq!(json["hostAuth"], "unobserved");
     let text = json.to_string();
     for forbidden in [
         "/",

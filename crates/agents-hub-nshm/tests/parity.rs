@@ -752,6 +752,11 @@ impl Pair {
 const REFUSAL_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::Refusal, NotInstalled, "NOT_INSTALLED"),
     string_member!(agents_hub::Refusal, ProbeFailed, "PROBE_FAILED"),
+    string_member!(
+        agents_hub::Refusal,
+        HostAuthUnavailable,
+        "HOST_AUTH_UNAVAILABLE"
+    ),
     string_member!(agents_hub::Refusal, UntrustedFile, "UNTRUSTED_FILE"),
     string_member!(agents_hub::Refusal, UnknownRuntime, "UNKNOWN_RUNTIME"),
     string_member!(agents_hub::Refusal, Unsupported, "UNSUPPORTED"),
@@ -989,6 +994,11 @@ const PAIRS: &[Pair] = &[
                 structured_shot_support,
                 "structuredShotSupport: StructuredShotSupportView"
             ),
+            field!(
+                agents_hub::ProbeReport,
+                host_auth,
+                "hostAuth: CapabilitySupport"
+            ),
             field!(agents_hub::ProbeReport, handshake, "handshakeMs: number"),
         ],
     ),
@@ -1146,6 +1156,11 @@ const PAIRS: &[Pair] = &[
                 agents_hub::ProfileBindingAdaptation,
                 structured_shot_support,
                 "structuredShotSupport: StructuredShotSupportView"
+            ),
+            field!(
+                agents_hub::ProfileBindingAdaptation,
+                host_auth,
+                "hostAuth: CapabilitySupport"
             ),
         ],
     ),

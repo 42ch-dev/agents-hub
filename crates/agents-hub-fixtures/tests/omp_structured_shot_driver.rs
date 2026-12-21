@@ -739,20 +739,26 @@ async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
     assert_clean_proof(&proof);
     assert_private_cleanup(&observation);
 
+}
+
+#[tokio::test]
+async fn host_auth_refusal_is_stable_and_sanitized() {
+    let fixture = Fixture::new();
     let caller = fixture.caller("auth-error-stderr");
     let session = fixture.open(&caller, None).await;
     let recorder = Recorder::default();
+    let schema = output_schema();
     let error = session
         .turn(request(PROMPT, schema.clone(), None), &recorder)
         .await
         .expect_err("auth error stderr scenario must fail");
     let proof = session.close().await.expect("close session");
-    assert_eq!(error.code, Refusal::ProtocolError);
-    assert!(
-        error.message.contains("auth_error"),
-        "expected sanitized auth_error class in {:?}",
-        error.message
+    assert_eq!(error.code, Refusal::HostAuthUnavailable);
+    assert_eq!(
+        error.message,
+        "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration"
     );
+    assert!(!error.message.contains("stderr:"));
     for forbidden in [
         "test-bearer-token-0000",
         "sk-test-not-real-0000",
