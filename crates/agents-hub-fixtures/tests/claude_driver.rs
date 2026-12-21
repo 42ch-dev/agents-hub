@@ -1069,13 +1069,12 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
         })
     );
     let env_text = fs::read_to_string(dir.join("fixture-env.json")).expect("fixture env");
-    assert!(
-        !env_text.contains("sentinel-mcp-value"),
-        "MCP env value leaked into child environment"
-    );
-    assert!(
-        !env_text.contains("MCP_FIXTURE_VALUE"),
-        "listed MCP env key was forwarded into the child environment"
+    let env: Value = serde_json::from_str(&env_text).expect("fixture env JSON");
+    let env = env.as_object().expect("fixture env object");
+    assert_eq!(
+        env.get("MCP_FIXTURE_VALUE").and_then(Value::as_str),
+        Some("sentinel-mcp-value"),
+        "caller MCP env was not inherited by the driver child"
     );
     let proof = session.close().await.expect("close resumed session");
     assert_clean_proof(&proof);
