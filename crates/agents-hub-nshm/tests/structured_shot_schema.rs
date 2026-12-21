@@ -9,7 +9,6 @@ use agents_hub_nshm::{
 use nsh_core::element::description::SetDescription;
 use serde_json::json;
 
-
 fn declarations() -> SetDescription {
     SetDescription::of(&agents_hub_nshm::registry()).expect("agents-hub registry")
 }

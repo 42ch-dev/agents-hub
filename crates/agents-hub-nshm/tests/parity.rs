@@ -1302,11 +1302,7 @@ const PAIRS: &[Pair] = &[
         "TurnOutcomeView",
         &[
             field!(agents_hub::TurnOutcome, stop, "stop: StopView"),
-            field!(
-                agents_hub::TurnOutcome,
-                usage,
-                "usage?: UsageView | null"
-            ),
+            field!(agents_hub::TurnOutcome, usage, "usage?: UsageView | null"),
         ],
     ),
     Pair::dto(
@@ -2550,7 +2546,7 @@ fn refusal_and_adaptation_literals_match_core() {
     }
     for status in agents_hub::AdaptationStatus::ALL {
         let view: agents_hub_nshm::AdaptationView = agents_hub::Adaptation {
-            entry: "fixture".to_owned(),
+            entry: "test".to_owned(),
             status: *status,
             reason: agents_hub::AdaptationReason::None,
             supported_profiles: Vec::new(),
@@ -2563,7 +2559,7 @@ fn refusal_and_adaptation_literals_match_core() {
     }
     for reason in agents_hub::AdaptationReason::ALL {
         let view: agents_hub_nshm::AdaptationView = agents_hub::Adaptation {
-            entry: "fixture".to_owned(),
+            entry: "test".to_owned(),
             status: agents_hub::AdaptationStatus::Ready,
             reason: *reason,
             supported_profiles: Vec::new(),

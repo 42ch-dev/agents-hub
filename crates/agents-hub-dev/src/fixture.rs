@@ -7,9 +7,8 @@ use std::time::{Duration, Instant};
 use agents_hub::{
     Attestation, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
     FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal,
-    Refused, RuntimeRegistry, Session,
-    SessionHandle, SessionOptions, SessionProfile, SessionSeal, StopReason, StructuredShotSupport,
-    Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Refused, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
+    StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
 use async_trait::async_trait;
 use nsh_core::fake::Fake;
@@ -162,7 +161,7 @@ impl Driver for ScriptedDriver {
 
     fn transport(&self) -> Transport {
         Transport::Rpc {
-            protocol: "agents-hub-scripted-dev".to_owned(),
+            protocol: "agents-hub-fixture".to_owned(),
             args: Vec::new(),
         }
     }
@@ -227,11 +226,11 @@ impl Driver for ScriptedDriver {
             _ => false,
         };
         let providers = vec![ProviderInfo {
-            id: "scripted".to_owned(),
+            id: "fixture".to_owned(),
             models: vec![ModelInfo {
-                model_id: "scripted-model".to_owned(),
-                api: Some("scripted".to_owned()),
-                base_url: Some("https://scripted.invalid".to_owned()),
+                model_id: "fixture-model".to_owned(),
+                api: Some("fixture".to_owned()),
+                base_url: Some("https://fixture.invalid".to_owned()),
             }],
         }];
         if customizable {
@@ -293,10 +292,10 @@ impl Session for ScriptedSession {
             _ => AttestField::Ok,
         };
         let consent = Destination {
-            provider: "scripted".to_owned(),
-            model_id: "scripted-model".to_owned(),
-            api: "scripted".to_owned(),
-            base_url: "https://scripted.invalid".to_owned(),
+            provider: "fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            api: "fixture".to_owned(),
+            base_url: "https://fixture.invalid".to_owned(),
         };
         let mut attestation = Attestation {
             session: Some(SessionSeal {
@@ -357,19 +356,26 @@ impl Session for ScriptedSession {
         request: TurnRequest,
         sink: &mut dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        if let TurnRequest::StructuredShot(_) = &request {
-            STATE.prompt_count.fetch_add(1, Ordering::SeqCst);
-            return Ok(TurnOutcome {
-                stop: StopReason::EndTurn,
-                usage: None,
-            });
-        }
         let plan = STATE
             .plan
             .lock()
             .expect("script plan")
             .clone()
             .ok_or(Refusal::Internal)?;
+        if let TurnRequest::StructuredShot(_) = &request {
+            STATE.prompt_count.fetch_add(1, Ordering::SeqCst);
+            if matches!(&plan, Plan::Hang) {
+                self.cancel.notified().await;
+                return Ok(TurnOutcome {
+                    stop: StopReason::Cancelled,
+                    usage: None,
+                });
+            }
+            return Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage: None,
+            });
+        }
         if matches!(plan, Plan::StructuredEvents) {
             for frame in [
                 TurnFrame::Thought {
@@ -575,7 +581,10 @@ mod tests {
         ] {
             let mut options = SessionOptions::new(directory.path());
             options.permission_mode = mode;
-            let session = hub.open_session(&runtime, options).await.expect("open session");
+            let session = hub
+                .open_session(&runtime, options)
+                .await
+                .expect("open session");
             let outcome = session
                 .turn(
                     TurnRequest::Agentic {
@@ -601,7 +610,7 @@ mod tests {
         let server = |name: &str| agents_hub::McpServer {
             name: name.to_owned(),
             transport: agents_hub::McpTransport::Http {
-                url: "https://scripted.invalid/mcp".to_owned(),
+                url: "https://fixture.invalid/mcp".to_owned(),
             },
         };
         let cases = [
@@ -614,8 +623,7 @@ mod tests {
                 Refusal::Unsupported,
             ),
             (
-                SessionOptions::new(directory.path())
-                    .with_mcp_servers(vec![server("Bad Name")]),
+                SessionOptions::new(directory.path()).with_mcp_servers(vec![server("Bad Name")]),
                 Refusal::InvalidInput,
             ),
             (
@@ -671,14 +679,20 @@ mod tests {
         HubFake
             .call("script", &[json!("catalog customizable")])
             .expect("customizable plan");
-        let catalog = hub.list_models(&runtime).await.expect("customizable catalog");
+        let catalog = hub
+            .list_models(&runtime)
+            .await
+            .expect("customizable catalog");
         assert!(catalog.customizable);
 
         HubFake
             .call("script", &[json!("catalog unsupported")])
             .expect("unsupported plan");
         assert_eq!(
-            hub.list_models(&runtime).await.expect_err("unsupported catalog").code,
+            hub.list_models(&runtime)
+                .await
+                .expect_err("unsupported catalog")
+                .code,
             Refusal::Unsupported
         );
         HubFake.install();

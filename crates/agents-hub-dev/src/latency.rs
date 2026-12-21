@@ -6,15 +6,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use agents_hub::{Refusal, Refused};
+use nsh_core::element::JsObject;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, JsObject)]
+#[prop(exact)]
 pub struct LatencyFrameView {
     pub seq: u64,
     pub boundary_ns: u64,
     pub js_ack_ns: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, JsObject)]
+#[prop(exact)]
 pub struct LatencyTurnView {
     pub frames: Vec<LatencyFrameView>,
     pub cancel_ns: Option<u64>,

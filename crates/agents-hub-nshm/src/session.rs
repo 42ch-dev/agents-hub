@@ -58,7 +58,10 @@ impl Session {
         profile: SessionProfileView,
         request: TurnRequestView,
     ) -> Result<TurnRequest, JsError> {
-        if request.profile.is_some_and(|requested| requested != profile) {
+        if request
+            .profile
+            .is_some_and(|requested| requested != profile)
+        {
             return Err(refusal_to_js_error(Refused::from(Refusal::InvalidInput)));
         }
         let invalid = || refusal_to_js_error(Refused::from(Refusal::InvalidInput));
@@ -213,7 +216,6 @@ impl Session {
         };
         outcome
     }
-
 
     /// Reclaims the session and returns the driver's real proof.
     ///
@@ -447,7 +449,9 @@ mod tests {
             close_entered: Arc::new(Notify::new()),
             release_cancel: Arc::new(Notify::new()),
             release_close: Arc::new(Notify::new()),
-            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+            pure_reasoning_support: PureReasoningSupport::all(
+                CapabilitySupport::ProtocolUnsupported,
+            ),
         }) as Arc<dyn DriverSession>;
         let prepared = Session::prepare_turn(
             &driver,
@@ -492,25 +496,19 @@ mod tests {
         };
 
         let supported = driver(PureReasoningSupport::all(CapabilitySupport::Supported));
-        let prepared = Session::prepare_turn(
-            &supported,
-            SessionProfileView::PureReasoning,
-            request(),
-        )
-            .await
-            .expect("supported PureReasoning session skips prelude attestation");
+        let prepared =
+            Session::prepare_turn(&supported, SessionProfileView::PureReasoning, request())
+                .await
+                .expect("supported PureReasoning session skips prelude attestation");
         assert!(matches!(prepared, TurnRequest::PureReasoning(_)));
 
         let unsupported = driver(PureReasoningSupport::all(
             CapabilitySupport::ProtocolUnsupported,
         ));
-        let error = Session::prepare_turn(
-            &unsupported,
-            SessionProfileView::PureReasoning,
-            request(),
-        )
-            .await
-            .expect_err("unsupported PureReasoning session must attest");
+        let error =
+            Session::prepare_turn(&unsupported, SessionProfileView::PureReasoning, request())
+                .await
+                .expect_err("unsupported PureReasoning session must attest");
         assert_eq!(error.code(), Some("UNSUPPORTED"));
     }
 }

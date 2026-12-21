@@ -1186,7 +1186,7 @@ fn probe_view_serializes_support_levels_without_host_details() {
     let view = ProbeView {
         runtime: RuntimeView {
             handle: "rt_0123456789abcdef0123456789abcdef".to_owned(),
-            entry: "fixture-scripted".to_owned(),
+            entry: "test-runtime".to_owned(),
         },
         driver: "acp".to_owned(),
         profile: SessionProfileView::PureReasoning,
@@ -1208,7 +1208,7 @@ fn probe_view_serializes_support_levels_without_host_details() {
         handshake_ms: 12.5,
     };
     let json = to_json(&view);
-    assert_eq!(json["runtime"]["entry"], "fixture-scripted");
+    assert_eq!(json["runtime"]["entry"], "test-runtime");
     assert_eq!(json["driver"], "acp");
     assert_eq!(json["profile"], "pure_reasoning");
     assert_eq!(json["negotiated"]["permissionPolicy"], true);
@@ -1277,34 +1277,31 @@ fn model_catalog_view_serializes_without_host_details() {
 
     let view = ModelCatalogView {
         providers: vec![ProviderView {
-            id: "fixture".to_owned(),
+            id: "test".to_owned(),
             models: vec![ModelView {
-                model_id: "fixture-model".to_owned(),
-                api: Some("fixture".to_owned()),
-                base_url: Some("https://fixture.invalid".to_owned()),
+                model_id: "test-model".to_owned(),
+                api: Some("test".to_owned()),
+                base_url: Some("https://test.invalid".to_owned()),
             }],
         }],
-        source: "fixture".to_owned(),
+        source: "test".to_owned(),
         customizable: false,
-        readonly_reason: Some("fixture_managed_destination".to_owned()),
+        readonly_reason: Some("test_managed_destination".to_owned()),
     };
     let json = to_json(&view);
-    assert_eq!(json["providers"][0]["id"], "fixture");
-    assert_eq!(
-        json["providers"][0]["models"][0]["modelId"],
-        "fixture-model"
-    );
-    assert_eq!(json["providers"][0]["models"][0]["api"], "fixture");
+    assert_eq!(json["providers"][0]["id"], "test");
+    assert_eq!(json["providers"][0]["models"][0]["modelId"], "test-model");
+    assert_eq!(json["providers"][0]["models"][0]["api"], "test");
     assert_eq!(
         json["providers"][0]["models"][0]["baseUrl"],
-        "https://fixture.invalid"
+        "https://test.invalid"
     );
-    assert_eq!(json["source"], "fixture");
+    assert_eq!(json["source"], "test");
     assert_eq!(json["customizable"], false);
-    assert_eq!(json["readonlyReason"], "fixture_managed_destination");
+    assert_eq!(json["readonlyReason"], "test_managed_destination");
 
     let text = json.to_string();
-    let without_url = text.replace("https://fixture.invalid", "");
+    let without_url = text.replace("https://test.invalid", "");
     assert!(
         !without_url.contains('/'),
         "unexpected path separator in catalog:\n{text}"

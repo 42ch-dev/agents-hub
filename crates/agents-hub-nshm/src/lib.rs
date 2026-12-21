@@ -7,7 +7,8 @@
 //!
 //! Driver features are forwarded explicitly (`acp`, `claude`, `codex`, `dsh`,
 //! `omp-rpc`, `omp-structured-shot`, `pi-rpc`) or all at once via `all-drivers`.
-//! Rust consumers may inject additional drivers through [`AgentsHub::with_drivers`].
+//! Rust consumers may inject additional drivers and verified runtimes through
+//! [`AgentsHub::with_extra_runtimes`].
 //!
 //! # Example
 //!
@@ -76,21 +77,66 @@ fn native(registry: &mut Registry) {
     registry.class::<Session>();
 }
 
+/// A verified runtime and its opaque discovery metadata supplied by a Rust host.
+pub struct ExtraRuntime {
+    /// Manifest entry used to classify the runtime.
+    pub entry: agents_hub::manifest::Entry,
+    /// Verified runtime issued into this hub's registry.
+    pub runtime: agents_hub::VerifiedRuntime,
+    /// Optional catalog-source label projected to Native Shell consumers.
+    pub catalog_source: Option<String>,
+}
+
+#[derive(Clone)]
+struct RegisteredExtraRuntime {
+    entry: agents_hub::manifest::Entry,
+    handle: agents_hub::RuntimeHandle,
+    catalog_source: Option<String>,
+}
+
 /// The static boundary for opaque kernel values.
 #[class]
 pub struct AgentsHub {
     hub: agents_hub::AgentsHub,
+    extra_runtimes: Vec<RegisteredExtraRuntime>,
 }
 
 impl AgentsHub {
     /// Creates a Native Shell hub with built-in drivers plus additional Rust drivers.
     #[must_use]
-    pub fn with_drivers(cwd: impl Into<PathBuf>, drivers: Vec<Arc<dyn Driver>>) -> Self {
+    pub fn with_extra_drivers(drivers: Vec<Arc<dyn Driver>>, cwd: impl Into<PathBuf>) -> Self {
+        Self::with_extra_runtimes(drivers, cwd, Vec::new())
+    }
+
+    /// Creates a Native Shell hub with additional drivers and verified runtimes.
+    ///
+    /// The supplied runtimes are issued into the hub registry and returned by
+    /// [`AgentsHub::discover`] without exposing their host metadata to JavaScript.
+    #[must_use]
+    pub fn with_extra_runtimes(
+        drivers: Vec<Arc<dyn Driver>>,
+        cwd: impl Into<PathBuf>,
+        runtimes: Vec<ExtraRuntime>,
+    ) -> Self {
         let hub = agents_hub::AgentsHub::new().with_cwd(cwd);
         for driver in drivers {
             hub.register_driver(driver);
         }
-        Self { hub }
+        let extra_runtimes = runtimes
+            .into_iter()
+            .map(|extra| {
+                let handle = hub.registry().issue(extra.runtime);
+                RegisteredExtraRuntime {
+                    entry: extra.entry,
+                    handle,
+                    catalog_source: extra.catalog_source,
+                }
+            })
+            .collect();
+        Self {
+            hub,
+            extra_runtimes,
+        }
     }
 }
 
@@ -102,7 +148,10 @@ impl AgentsHub {
             .and_then(|options| options.cwd)
             .map_or_else(std::env::temp_dir, PathBuf::from);
         let hub = agents_hub::AgentsHub::new().with_cwd(cwd);
-        Ok(Self { hub })
+        Ok(Self {
+            hub,
+            extra_runtimes: Vec::new(),
+        })
     }
 
     /// Returns every stable refusal code in wire order.
@@ -144,7 +193,8 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
-        let hub = this.with(|value| value.hub.clone());
+        let (hub, extra_runtimes) =
+            this.with(|value| (value.hub.clone(), value.extra_runtimes.clone()));
         let discover_hub = hub.clone();
         let (manifest, report) = nsh_core::element::background(async move {
             let manifest = discover_hub.manifest()?;
@@ -202,6 +252,19 @@ impl AgentsHub {
                 Discovered::NotInstalled => view.not_installed.push(entry.id.clone()),
                 Discovered::Verified(_) => {}
             }
+        }
+        for extra in extra_runtimes {
+            view.runtimes.push(RuntimeView {
+                handle: extra.handle.as_str().to_owned(),
+                entry: extra.entry.id.clone(),
+            });
+            let adaptation =
+                agents_hub::classify(&extra.entry, &Discovered::Verified(extra.handle), &hub);
+            let mut adaptation = adaptation_view(&extra.entry, adaptation, &hub);
+            if let Some(source) = extra.catalog_source {
+                adaptation.catalog_source = Some(source);
+            }
+            view.adaptations.push(adaptation);
         }
         Ok(view)
     }
@@ -345,7 +408,16 @@ impl AgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("AgentsHub is disposed".to_owned()));
         }
-        let hub = this.with(|value| value.hub.clone());
+        let (hub, catalog_source) = this.with(|value| {
+            (
+                value.hub.clone(),
+                value
+                    .extra_runtimes
+                    .iter()
+                    .find(|extra| extra.handle.as_str() == runtime.handle)
+                    .and_then(|extra| extra.catalog_source.clone()),
+            )
+        });
         let handle = hub
             .runtime_handle(&runtime.handle)
             .map_err(refusal_to_js_error)?;
@@ -353,7 +425,11 @@ impl AgentsHub {
             .await
             .map_err(|_| refusal_to_js_error(Refused::from(Refusal::Internal)))?
             .map_err(refusal_to_js_error)?;
-        Ok(catalog.into())
+        let mut catalog: ModelCatalogView = catalog.into();
+        if let Some(source) = catalog_source {
+            catalog.source = source;
+        }
+        Ok(catalog)
     }
 
     /// Opens an opaque session after checking the exact contract.
@@ -396,9 +472,7 @@ impl AgentsHub {
         {
             return Err(invalid());
         }
-        if profile == agents_hub::SessionProfile::PureReasoning
-            && contract.model.is_some()
-        {
+        if profile == agents_hub::SessionProfile::PureReasoning && contract.model.is_some() {
             return Err(invalid());
         }
         let model = contract.model.map(Into::into);
@@ -474,7 +548,6 @@ mod tests {
     use agents_hub::Attestation;
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-
 
     struct StubSession {
         state: Arc<CancelState>,
@@ -1068,7 +1141,6 @@ mod tests {
         super::adaptation_view(entry, agents_hub::classify(entry, discovered, hub), hub)
     }
 
-
     #[test]
     fn adaptation_precedence_covers_five_rows() {
         let manifest = Discovery::builtin_manifest().expect("builtin manifest");
@@ -1147,7 +1219,13 @@ mod tests {
             );
         }
         // Row 5: drivers that route permission requests are ready.
-        check("codex", entry("codex"), &verified(), &hub, ("ready", "none"));
+        check(
+            "codex",
+            entry("codex"),
+            &verified(),
+            &hub,
+            ("ready", "none"),
+        );
         for id in ["opencode", "kimi", "agy", "dsh", "omp", "pi", "claude"] {
             check(id, entry(id), &verified(), &hub, ("ready", "none"));
         }
@@ -1370,7 +1448,6 @@ mod tests {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
-
         };
         sink.push(TurnFrame::Thought {
             delta: "private".to_owned(),
@@ -1433,7 +1510,6 @@ mod tests {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
-
         }));
         let barrier = Arc::new(std::sync::Barrier::new(9));
         let mut threads = Vec::new();
@@ -1470,7 +1546,6 @@ mod tests {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
-
         };
         for _ in 0..128 {
             sink.push(TurnFrame::Text {
@@ -1501,7 +1576,6 @@ mod tests {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
-
         };
         for _ in 0..crate::events::MAX_FRAMES_PER_TURN {
             sink.push(TurnFrame::Text {
@@ -1698,12 +1772,12 @@ mod tests {
             hang: AtomicBool::new(false),
             cancelled: AtomicUsize::new(0),
         });
-        let hub = AgentsHub::with_drivers(
-            directory.path().to_path_buf(),
+        let hub = AgentsHub::with_extra_drivers(
             vec![Arc::new(BoundaryDriver {
                 transport: transport.clone(),
                 state,
             })],
+            directory.path().to_path_buf(),
         );
         assert_eq!(hub.hub.cwd(), directory.path());
         assert!(hub.hub.driver(&transport).is_ok());
@@ -2088,10 +2162,9 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.code(), Some("INVALID_INPUT"));
-        let error = nsh_core::element::from_json::<ContractView>(
-            &serde_json::json!({"profile": "bogus"}),
-        )
-        .expect_err("unknown profile must be refused");
+        let error =
+            nsh_core::element::from_json::<ContractView>(&serde_json::json!({"profile": "bogus"}))
+                .expect_err("unknown profile must be refused");
         assert!(error.0.contains("profile"), "unexpected: {}", error.0);
         assert_eq!(state.opened.load(Ordering::SeqCst), 0);
     }
@@ -2375,7 +2448,10 @@ mod tests {
         )
         .expect("verified dispose runtime");
         let handle = hub.registry().issue(verified);
-        let instance = Instance::new(AgentsHub { hub });
+        let instance = Instance::new(AgentsHub {
+            hub,
+            extra_runtimes: Vec::new(),
+        });
         let session = Instance::new(
             AgentsHub::open_session(
                 instance,
@@ -2550,7 +2626,7 @@ done
 
     fn turn_request(consent: Option<DestinationView>) -> TurnRequestView {
         TurnRequestView {
-                profile: Some(SessionProfileView::PureReasoning),
+            profile: Some(SessionProfileView::PureReasoning),
             consent,
             prompt: r#"{"hello":"world"}"#.to_owned(),
             output_schema: Some(serde_json::json!({"type": "object"})),
@@ -2657,8 +2733,8 @@ done
             SessionProfileView::PureReasoning,
             turn_request(None),
         )
-            .await
-            .expect_err("missing consent");
+        .await
+        .expect_err("missing consent");
         assert_eq!(error.code(), Some("CONSENT_MISSING"));
         let logged = fs::read_to_string(&prompt_log).unwrap_or_default();
         assert!(logged.trim().is_empty());

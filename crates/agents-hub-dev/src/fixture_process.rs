@@ -1,7 +1,7 @@
 //! Fixture-only supervised JSON-lines process driver for NSHM latency measurements.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -23,7 +23,30 @@ use tokio::sync::{Mutex, Notify};
 
 pub const PROTOCOL: &str = "agents-hub-latency-fixture";
 
-pub struct LatencyDriver;
+pub struct LatencyDriver {
+    fixture: Option<PathBuf>,
+}
+
+impl Default for LatencyDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatencyDriver {
+    /// Creates a driver that resolves its helper beside the host executable.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { fixture: None }
+    }
+
+    /// Uses an explicit helper executable, primarily for Rust integration tests.
+    #[must_use]
+    pub fn with_fixture(mut self, fixture: impl Into<PathBuf>) -> Self {
+        self.fixture = Some(fixture.into());
+        self
+    }
+}
 
 #[async_trait]
 impl Driver for LatencyDriver {
@@ -90,6 +113,7 @@ impl Driver for LatencyDriver {
                 cancel_notify: Arc::new(Notify::new()),
                 cancel_done: Arc::new(Mutex::new(None)),
                 turning: Mutex::new(()),
+                fixture: self.fixture.clone(),
             }) as Box<dyn Session>)
         })
         .await
@@ -103,6 +127,7 @@ struct LatencySession {
     cancel_notify: Arc<Notify>,
     cancel_done: Arc<Mutex<Option<Result<(), Refused>>>>,
     turning: Mutex<()>,
+    fixture: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -112,11 +137,11 @@ impl Session for LatencySession {
     }
 
     fn capabilities(&self) -> Capabilities {
-        LatencyDriver.declared()
+        LatencyDriver::new().declared()
     }
 
     fn pure_reasoning_support(&self) -> PureReasoningSupport {
-        LatencyDriver.pure_reasoning_support()
+        LatencyDriver::new().pure_reasoning_support()
     }
 
     async fn attest(&self) -> Result<agents_hub::Attestation, Refused> {
@@ -143,7 +168,7 @@ impl Session for LatencySession {
             .get("cancel_delay_ms")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let verified = current_fixture()?;
+        let verified = current_fixture(self.fixture.as_deref())?;
         let supervisor = Supervisor::new();
         let spawned = supervisor
             .spawn_isolated(SpawnSpec {
@@ -196,6 +221,7 @@ impl Session for LatencySession {
                         .to_owned();
                     if let Some(measurement) = &measurement {
                         measurement.produce();
+                        measurement.boundary(1);
                     }
                     sink.push(TurnFrame::Text { delta })?;
 
@@ -247,6 +273,7 @@ impl Session for LatencySession {
                             let delta = value.get("delta").and_then(Value::as_str).unwrap_or_default().to_owned();
                             if let Some(measurement) = &measurement {
                                 measurement.produce();
+                                measurement.boundary(emitted + 1);
                             }
                             if let Err(error) = sink.push(TurnFrame::Text { delta }) {
                                 break Err(error);
@@ -320,9 +347,26 @@ async fn reclaim(session: &LatencySession) -> ReclaimProof {
     .await
 }
 
-fn current_fixture() -> Result<VerifiedRuntime, Refused> {
+fn current_fixture(fixture: Option<&Path>) -> Result<VerifiedRuntime, Refused> {
+    if let Some(fixture) = fixture {
+        return verify_fixture(fixture);
+    }
     let executable = std::env::current_exe().map_err(|_| Refusal::UntrustedFile)?;
     optional_fixture(&executable).ok_or(Refusal::UntrustedFile.into())
+}
+
+fn verify_fixture(fixture: &Path) -> Result<VerifiedRuntime, Refused> {
+    VerifiedRuntime::verify(
+        "fixture-latency-process".to_owned(),
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: LatencyDriver::new().transport(),
+        }],
+        None,
+        fixture,
+    )
+    .map_err(|_| Refusal::UntrustedFile.into())
 }
 
 pub(crate) fn optional_fixture(executable: &Path) -> Option<VerifiedRuntime> {
@@ -330,19 +374,8 @@ pub(crate) fn optional_fixture(executable: &Path) -> Option<VerifiedRuntime> {
         "nshm-latency-fixture{}",
         std::env::consts::EXE_SUFFIX
     ));
-    VerifiedRuntime::verify(
-        "fixture-latency-process".to_owned(),
-        vec![ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: LatencyDriver.transport(),
-        }],
-        None,
-        &sibling,
-    )
-    .ok()
+    verify_fixture(&sibling).ok()
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -366,7 +399,7 @@ mod tests {
             vec![ProfileBinding {
                 id: "agentic".to_owned(),
                 profiles: vec![SessionProfile::Agentic],
-                transport: LatencyDriver.transport(),
+                transport: LatencyDriver::new().transport(),
             }],
             None,
             &helper,
@@ -383,11 +416,11 @@ mod tests {
     #[test]
     fn driver_declares_agentic_only_without_pure_reasoning_support() {
         assert_eq!(
-            LatencyDriver.supported_profiles(),
+            LatencyDriver::new().supported_profiles(),
             vec![SessionProfile::Agentic]
         );
         assert_eq!(
-            LatencyDriver.pure_reasoning_support(),
+            LatencyDriver::new().pure_reasoning_support(),
             PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
         );
     }
