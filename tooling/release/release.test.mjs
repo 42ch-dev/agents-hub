@@ -469,7 +469,132 @@ describe("release workflow", () => {
       /README\.md README\.zh-CN\.md docs\/hosts-and-platforms\.md \\\n\s+docs\/quickstart-rust\.md docs\/quickstart-nshm\.md \\\n\s+crates\/agents-hub\/README\.md crates\/agents-hub-nshm\/README\.md \\\n\s+apps\/\*\/nsh\.json apps\/\*\/nsh\.lock examples\/\*\/nsh\.json examples\/\*\/nsh\.lock \\\n\s+fixtures\/\*\/nsh\.json fixtures\/\*\/nsh\.lock/,
     );
   });
+
+  it("gates every publish job behind the single workspace preflight", () => {
+    const workflow = readFileSync(
+      join(SCRIPT_DIR, "../../.github/workflows/release.yml"),
+      "utf8",
+    );
+    const jobs = parseWorkflowJobs(workflow);
+    assert.ok(jobs.has("preflight"));
+    assert.equal(jobs.has("verify-agents-hub"), false);
+    assert.equal(jobs.has("verify-agents-hub-nshm"), false);
+
+    const preflight = jobs.get("preflight");
+    assert.deepEqual(jobNeeds(preflight), ["prepare"]);
+    assert.match(preflight, /^ {4}permissions:\n {6}contents: read$/m);
+    assert.doesNotMatch(preflight, /id-token:/);
+    assert.match(preflight, /run: \.\/tooling\/release\/preflight-publish\.sh/);
+
+    const publishJobs = [...jobs.keys()].filter((id) => id.startsWith("publish-"));
+    assert.deepEqual(publishJobs.sort(), [
+      "publish-agents-hub",
+      "publish-agents-hub-nshm",
+    ]);
+    assert.deepEqual(jobNeeds(jobs.get("publish-agents-hub")), [
+      "prepare",
+      "preflight",
+    ]);
+    assert.deepEqual(jobNeeds(jobs.get("publish-agents-hub-nshm")), [
+      "prepare",
+      "preflight",
+      "publish-agents-hub",
+    ]);
+    for (const job of publishJobs) {
+      assert.ok(transitiveNeeds(job, jobs).has("preflight"), `${job} needs preflight`);
+      assert.match(jobs.get(job), /id-token: write/);
+    }
+    for (const [id, block] of jobs) {
+      if (!id.startsWith("publish-")) {
+        assert.doesNotMatch(block, /id-token:/, `${id} must not mint a token`);
+      }
+    }
+  });
+
+  it("runs the exact workspace dry-run command in preflight", () => {
+    const script = readFileSync(join(SCRIPT_DIR, "preflight-publish.sh"), "utf8");
+    assert.match(
+      script,
+      /^cargo publish --workspace --dry-run --locked --registry crates-io$/m,
+    );
+  });
 });
+
+/**
+ * @param {string} workflow
+ * @returns {Map<string, string>} Job id to its YAML block.
+ */
+function parseWorkflowJobs(workflow) {
+  const jobsSection = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length);
+  /** @type {Map<string, string>} */
+  const jobs = new Map();
+  let current = null;
+  let lines = [];
+  for (const line of jobsSection.split("\n")) {
+    const match = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line);
+    if (match) {
+      if (current !== null) {
+        jobs.set(current, lines.join("\n"));
+      }
+      current = match[1];
+      lines = [line];
+    } else if (/^ {2}#/.test(line)) {
+      if (current !== null) {
+        jobs.set(current, lines.join("\n"));
+      }
+      current = null;
+      lines = [];
+    } else if (current !== null) {
+      lines.push(line);
+    }
+  }
+  if (current !== null) {
+    jobs.set(current, lines.join("\n"));
+  }
+  return jobs;
+}
+
+/**
+ * @param {string} block
+ * @returns {string[]}
+ */
+function jobNeeds(block) {
+  const inline = /^ {4}needs:\s*\[([^\]]*)\]\s*$/m.exec(block);
+  if (inline) {
+    return inline[1]
+      .split(",")
+      .map((need) => need.trim())
+      .filter(Boolean);
+  }
+  const multiline = /^ {4}needs:\s*\n((?: {6}- .+\n?)+)/m.exec(block);
+  if (multiline) {
+    return multiline[1]
+      .split("\n")
+      .map((line) => line.replace(/^\s*-\s*/, "").trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+/**
+ * @param {string} job
+ * @param {Map<string, string>} jobs
+ * @returns {Set<string>}
+ */
+function transitiveNeeds(job, jobs) {
+  const seen = new Set();
+  const stack = [...jobNeeds(jobs.get(job))];
+  while (stack.length > 0) {
+    const dep = stack.pop();
+    if (seen.has(dep)) {
+      continue;
+    }
+    seen.add(dep);
+    assert.ok(jobs.has(dep), `${job} needs unknown job ${dep}`);
+    stack.push(...jobNeeds(jobs.get(dep)));
+  }
+  return seen;
+}
 
 describe("bump-version", () => {
   it("rewrites the workspace version, workspace dependency requirement and every member lock entry only", () => {
@@ -758,9 +883,13 @@ describe("bump-version", () => {
     // Copy only tracked files so local untracked artifacts never leak into the fixture.
     const tracked = gitOutput(sourceRoot, ["ls-files", "-z"]).split("\0").filter(Boolean);
     for (const relPath of tracked) {
+      const source = join(sourceRoot, relPath);
+      if (!existsSync(source)) {
+        continue;
+      }
       const dest = join(root, relPath);
       mkdirSync(dirname(dest), { recursive: true });
-      cpSync(join(sourceRoot, relPath), dest);
+      cpSync(source, dest);
     }
     initRepo(root);
 

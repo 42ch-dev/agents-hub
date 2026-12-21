@@ -6,9 +6,9 @@
 #   checkout (safe re-run after a partial publish job); a different source SHA
 #   is refused so a changed source must use a new version.
 # - Uploads with `--locked --no-verify`: the verification build is
-#   `verify-crate.sh`, run by a separate job that holds no registry credential,
-#   and `--no-verify` keeps this credential-bearing job free of dependency
-#   build scripts.
+#   `preflight-publish.sh`, run by a separate job that holds no registry
+#   credential, and `--no-verify` keeps this credential-bearing job free of
+#   dependency build scripts.
 # - Retries transient registry responses (502/503/504) at a fixed interval.
 # - Treats the registry's duplicate-version answer as success only when the
 #   published source matches this checkout too: cargo's `is already uploaded`
