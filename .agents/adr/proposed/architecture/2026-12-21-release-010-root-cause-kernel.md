@@ -1,16 +1,30 @@
 # ADR: Pre-0.1.0 root-cause kernel contract: zero kernel credential handling, one turn deadline, explicit wire handling and an honest public API
 
-Status: proposed — the decisions are locked by Owner ruling and recorded before the kernel cutover they govern, and decision 1 is amended to Owner Ruling 1 Model 2 (OS parent-environment inheritance) under Goal Contract r2; the record becomes implemented only once every criterion below is evidenced on the integrated kernel branch
+Status: proposed — the decisions are locked by Owner ruling and recorded before the kernel cutover they govern; decision 1 is amended to Owner Ruling 1 Model 2 (OS parent-environment inheritance) and decision 9 adds the adopter-friction amendment, under Goal Contract r3; the record becomes implemented only once every criterion below is evidenced on the integrated kernel branch
 
 Date: 2026-12-21
 
 ## Problem
 
-Preparing the first stable release showed that the published contract disagrees
-with what the kernel enforces, and that six root causes keep re-opening while
-each one is patched at a caller:
+The Owner's standing principle comes first: minimize third-party library
+adopter friction — never burden integrators for internal ceremony or
+speculative defensive rules. Every rule this contract keeps is one a real
+failure forced; each one it drops had a local justification and cost an
+adopter. Preparing the first stable release showed that the published contract
+disagrees with what the kernel enforces, that six root causes keep re-opening
+while each one is patched at a caller, and that the patches themselves charged
+adopters:
 
-1. **The kernel is a credential intermediary.** `supervise/env.rs` maps a
+1. **Adopter friction is the first cost to remove.** A third-party crate could
+   not build a non-exhaustive request type, could discover a harness only
+   through three to four isolated login shells, could not open a driver without
+   naming a Cargo feature it had never heard of, lost model and tool payloads
+   to a pattern filter that treated a path, a JSON escape or the text `api_key`
+   as a failure, and read a login failure as a missing protocol. Each rule had
+   a local justification; together they were ceremony the adopter paid for.
+   Only the Owner's genuine hard invariants are kept (decision 9); every
+   other rule here either is one of them or removes friction.
+2. **The kernel is a credential intermediary.** `supervise/env.rs` maps a
    provider slug to `<PROVIDER>_API_KEY`, reads it from the hub process and
    forwards it to `dsh`, `omp-rpc` and `omp-structured-shot` children, with a
    `deepseek-official` alias and a `minimax-code-cn` fallback. Nothing proves
@@ -24,25 +38,25 @@ each one is patched at a caller:
    variable the caller already exports (`pi`, `dsh` `deepseek-official`)
    refuses although the caller supplied valid auth, and the refusal surfaces
    as a generic protocol error — a live `pi` probe showed exactly that.
-2. **Production drivers infer their environment.** `omp-rpc` and `dsh` derive a
+3. **Production drivers infer their environment.** `omp-rpc` and `dsh` derive a
    loopback mode from a base URL, rewrite `HOME` and synthesize a `models.yml`;
    `codex` gates fixture hooks on `debug_assertions`; the published NSHM crate
    ships a `fixture` feature, a latency binary and a scripted driver. A debug
    build and a release build of the same driver are not the same program.
-3. **Two deadlines compete for one turn.** `SessionOptions.timeout` is enforced
+4. **Two deadlines compete for one turn.** `SessionOptions.timeout` is enforced
    only by the hub wrapper, `StructuredShotTask.deadline` and NSHM
    `TurnRequestView.deadlineMs` form a second per-turn bound, three drivers keep
    private whole-turn budgets, and a one-hour cap is copied into six places. A
    45-second turn fails under a 120-second session timeout because a 30-second
    driver budget fires first.
-4. **The wire contract is guessed.** The omp headless yield is unwrapped by
+5. **The wire contract is guessed.** The omp headless yield is unwrapped by
    object key count, so a caller schema with a `status` field can be misread;
    the `dsh` driver reads the prompt `message_id` and never uses it, settling
    turns through a 50 ms quiet-window heuristic.
-5. **Binding arguments mean different things per driver.** `omp-structured-shot`
+6. **Binding arguments mean different things per driver.** `omp-structured-shot`
    lets a manifest replace its sealed flags, while `omp-rpc`, `dsh` and `claude`
    silently discard binding arguments.
-6. **The public surface publishes its test seams.** `SessionBounds` and
+7. **The public surface publishes its test seams.** `SessionBounds` and
    `AgenticSession` are enforced nowhere, `Sdk::OmpRpc` matches no manifest, a
    custom ACP `env_keys` list exists only to forward a test variable, failed
    turns are reported on two channels (`StopReason::Refused` or `Err(Refused)`
@@ -50,8 +64,9 @@ each one is patched at a caller:
    and special-cased by another, the Workbench hardcodes which drivers accept a
    model, and the catalog CLI discards `ReclaimProof` on four paths.
 
-Each has been patched at the caller before. Without a contract the next
-contributor reintroduces the same bypass for the same local reason.
+The last six have each been patched at the caller before. Without a contract
+the next contributor reintroduces the same bypass for the same local reason,
+or adds the next defensive rule that becomes the next adopter trap.
 
 ## Proposal
 
@@ -72,12 +87,14 @@ file, never selects a key and never accepts one from a caller. A host's
 authentication availability is evidenced only by a host-owned probe, handshake
 or turn outcome: the harness process authenticates from its own stored
 configuration or from the environment it inherited, and the kernel observes
-the outcome. Reported per runtime, an auth-dependent support level is
-`Unobserved` until a successful probe, handshake or turn and `Supported` after
-it; the driver's protocol-level declaration is unchanged. An authentication
-failure — neither a stored login nor the caller environment provides valid
-auth — returns one new stable code, `Refusal::HostAuthUnavailable` (wire
-`HOST_AUTH_UNAVAILABLE`), with a constant per-host message that names the
+the outcome. Reported per runtime, a dedicated `HostAuthStatus` (decision 9) is
+`Unobserved` until a successful probe, handshake or turn, `Ready` after it and
+`Unavailable` once authentication is proven to fail; the driver's protocol-level
+`CapabilitySupport` declaration carries no auth and is unchanged. An
+authentication failure — neither a stored login nor the caller environment
+provides valid auth — returns one new stable code,
+`Refusal::HostAuthUnavailable` (wire `HOST_AUTH_UNAVAILABLE`), with a constant
+per-host message that names the
 host's own login step or the caller environment. The message embeds nothing
 from child stderr, argv, environment or paths; a driver may read child output
 to classify a failure but copies none of it. This reverses the provider-scoped
@@ -97,14 +114,14 @@ track (Track B), not to this kernel change.
 
 *Pi RPC.* The Pi RPC driver is bound by the same rule and must classify a
 `prompt` rejected for a missing login — the RPC `error` frame — as
-`HOST_AUTH_UNAVAILABLE`, never as `PROTOCOL_ERROR`; must report `host_auth`
-`Unobserved` until its own probe, handshake or turn proves otherwise, and
-record that success like every other auth-dependent driver; and must drain
-the child `stderr` it pipes, keeping only what classification needs and
+`HOST_AUTH_UNAVAILABLE`, never as `PROTOCOL_ERROR`; must report
+`HostAuthStatus::Unobserved` until its own probe, handshake or turn proves
+otherwise, and record `Ready` like every other auth-dependent driver; and must
+drain the child `stderr` it pipes, keeping only what classification needs and
 copying nothing into a message. An undrained pipe can stall the child, and
 that output is where the host's login hint appears. The real-binary
-conformance run reports the probe's `host_auth` and that refusal, so a
-tier-one handshake pass is never read as an authenticated host.
+conformance run reports the `HostAuthStatus` and that refusal, so a tier-one
+handshake pass is never read as an authenticated host.
 
 **2. No production inference, no debug-only behavior; one non-published
 development crate.** Production drivers will contain no loopback base-URL
@@ -116,13 +133,13 @@ read are deleted from published code. Every production driver,
 reaches it through the inherited caller environment, so the host authenticates
 from its own stored configuration or from the caller's variables; the per-turn
 `TurnGuard` of `omp-structured-shot` overrides no `HOME` and holds only the
-config overlay, the schema file and a temporary working directory. Two
-isolations stay, both outside the production drivers: the `HOME` isolation in
-`discovery/probe.rs`, which protects dotfiles and secrets while a login shell
-is probed for `PATH`, and the explicit isolation each test and loopback
-fixture applies to its own child. No production driver selects between an
-isolated and an ambient environment. Mock, scripted-latency, loopback and
-fixture-process behavior moves to one dedicated
+config overlay, the schema file and a temporary working directory. The
+isolation that remains is outside the production drivers: the explicit
+isolation each test and loopback fixture applies to its own child, and the
+isolated environment of a login-shell probe that is offered only on explicit
+opt-in (decision 9) — discovery itself no longer isolates `HOME` by default.
+No production driver selects between an isolated and an ambient environment.
+Mock, scripted-latency, loopback and fixture-process behavior moves to one dedicated
 `publish = false` crate under `crates/`. That crate reaches the kernel only
 through extension points a consumer may also use — the `Driver` trait,
 `AgentsHub::with_drivers`/`register_driver`, manifest `Entry` and
@@ -138,11 +155,12 @@ profile, permission mode, model, resume, MCP servers and timeout — will serve
 the hub, NSHM and direct `Driver::open`; timeout validation and enforcement live
 there, so a direct open rejects zero, accepts any positive value with no upper
 cap (checked deadline arithmetic instead) and enforces the bound exactly once
-without the hub re-wrapping. Drivers delete their whole-turn budgets (the `dsh`
-request budget, the Pi RPC and omp RPC result budgets) and keep protocol-step
-budgets only: handshake, acknowledgement, cancel, reclaim and close. No
-`3_600_000` literal remains. This reverses the per-turn deadline portion of
-`2026-12-20-structured-shot-kernel.md`.
+without the hub re-wrapping. `Driver::open` is that validated entry and the
+only public one (decision 9). Drivers delete their whole-turn budgets (the
+`dsh` request budget, the Pi RPC and omp RPC result budgets) and keep
+protocol-step budgets only: handshake, acknowledgement, cancel, reclaim and
+close. No `3_600_000` literal remains. This reverses the per-turn deadline
+portion of `2026-12-20-structured-shot-kernel.md`.
 
 **4. Explicit wire handling; `omp-structured-shot` is Experimental.** The omp
 headless yield is discriminated on the explicit outer `details.status` field of
@@ -187,10 +205,11 @@ deleted: `AcpAgentSpec.env_keys`, `VerifiedRuntime.env_keys`, the launch-time
 env parameter, the production allowlist entry `AGENTS_HUB_TEST_FORWARD`, the
 `debug_assertions`-gated fixture allowlist and its `FIXTURE_*` entries. The
 MCP stdio `env_keys` contract stays: it is caller-named, never
-provider-inferred, and already rejects credential-shaped and reserved names.
-Also removed from published packages: the NSHM `fixture` feature,
-`nshm-latency-fixture` binary, `ScriptedDriver`, the magic `"latency"` profile
-and `rpc_writes`; `CatalogSource::{Fixture, DshDriverProfile}`;
+provider-inferred, name-only and never logged, and rejects reserved names;
+since decision 9 it no longer refuses a credential-shaped one. Also removed
+from published packages: the NSHM `fixture` feature, `nshm-latency-fixture`
+binary, `ScriptedDriver`, the magic `"latency"` profile and `rpc_writes`;
+`CatalogSource::{Fixture, DshDriverProfile}`;
 `readonly_reason::FIXTURE_MANAGED_DESTINATION`; `RpcWriteObservation` and
 `RpcWriteView`; the `dsh_monotonic_ns` re-export; and `DshTimeouts.admission`.
 Fixture scenarios reach test peers through files, the working directory or the
@@ -201,9 +220,10 @@ development crate. This reverses the `env_keys` portion of
 
 - *Evolving types are non-exhaustive.* Every public enum and every public struct
   whose fields may grow, in `agents-hub` and `agents-hub-nshm`, will carry
-  `#[non_exhaustive]`, with constructors where documented usage builds a
-  literal. Items that exist only for tests become `pub(crate)` instead of being
-  annotated.
+  `#[non_exhaustive]`; every non-exhaustive input or extension struct provides
+  `::new()` and complete `with_*()` builders, or stays a constructible
+  plain-data struct (decision 9). Items that exist only for tests become
+  `pub(crate)` instead of being annotated.
 - *Internals are crate-private.* `supervise`, `discovery` and `catalog`
   internals become `pub(crate)`. The public subset of `supervise` is
   `ReclaimProof` and the proof enums a session close returns; discovery keeps
@@ -231,7 +251,8 @@ development crate. This reverses the `env_keys` portion of
 - *`ReclaimProof` is preserved.* Every close, cancel, timeout and reclaim path
   evaluates the proof through the shared lifecycle helper, including the four
   catalog CLI paths that today discard it; a primary error and a failed proof
-  are both reported.
+  are both reported. A `Drop` safety net kills a tree no path reclaimed
+  (decision 9); it reports nothing and replaces no proof.
 
 **8. Packaging follows the API.** The kernel work owns
 `crates/agents-hub/NOTICE` and `crates/agents-hub-nshm/NOTICE`; both will stay
@@ -239,6 +260,111 @@ byte-identical to the root `NOTICE`. Both published manifests will declare
 docs.rs metadata — all features, with `docsrs` set as a rustdoc cfg — and each
 crate root will enable `doc(cfg)` under that cfg only, so every feature-gated
 public item is labelled on docs.rs while stable local rustdoc still builds.
+
+**9. Adopter friction leaves the public surface.** The Owner's amendment for
+this release is normative here. Each item keeps the hard invariants — opaque
+`RuntimeHandle`, zero PTY, a closed `PermissionMode` with no JS permission
+callback, the `PureReasoning` 8-step prelude seal and `@` escaping, explicit
+`close().await -> ReclaimProof` as the primary reclaim contract, world-writable
+binary rejection and the shebang recursion limit, zero kernel secret handling,
+one `SessionOptions.timeout` authority and one failure channel — and removes a
+rule that charged an adopter without protecting one.
+
+- *Payloads pass through faithfully.* The NSHM event bridge separates opaque
+  kernel metadata from model and tool payload content. It no longer replaces
+  a `Text`, `Thought` or `StructuredShot` frame with `status: "failed"`
+  because the content holds a home- or temp-directory path, a valid JSON
+  escape such as `\\`, the text `api_key`, a `pid:` key or more than 64 KB;
+  the `StructuredShot` single-frame cap is raised or lifted. An MCP tool name
+  is validated by character set and passed verbatim, never collapsed to
+  `"tool"`, and `path`, `cwd` and `command` stay in tool input payloads.
+- *Discovery scans `PATH` in Rust.* Discovery spawns no login shell by
+  default. It scans the caller process `PATH` — or `ProbeEnv.env["PATH"]`
+  when one is supplied — in pure Rust, applies a cross-platform
+  `PathEnrichment` whose `/usr/local/bin` and `/usr/local/sbin` entries now
+  serve Linux as well as macOS, and keeps file-level trust-chain
+  verification of every candidate. A login-shell probe may remain only as an
+  explicit opt-in, isolated and with the `fish` `set -gx PATH` syntax fixed.
+  This supersedes the earlier permission for a default `HOME` isolation in
+  `discovery/probe.rs`.
+- *Non-exhaustive inputs stay constructible.* Every public input or extension
+  struct that carries `#[non_exhaustive]` — `StructuredShotTask`,
+  `ModelSelection`, `Destination`, `AcpAgentSpec`, `ClientInfo`, `McpServer`,
+  `ProbeEnv`, `SessionOptions`, `ProbeReport`, `Entry`, `ProfileBinding`,
+  `CatalogBinding` — provides `::new()` and a complete chain of `with_*()`
+  builders, or stays a plain-data struct an external crate builds with a
+  struct literal. An external crate can construct every core request type
+  and implement a custom `Driver` and `Manifest`.
+- *MSRVs are decoupled.* `agents-hub` declares the lowest MSRV its own
+  dependency tree needs, measured with a real toolchain, in
+  `crates/agents-hub/Cargo.toml#rust-version`; `agents-hub-nshm` and every
+  member that needs `nsh-core` keep the MSRV `nsh-core` requires in their own
+  `rust-version`. The pure-Rust kernel is no longer dragged to the Native
+  Shell floor.
+- *Drivers work out of the box.* `agents-hub-nshm` gains `all-drivers`,
+  matching `agents-hub`. The `agents-hub` `default` feature becomes a working
+  driver set, `["all-drivers"]`; `default-features = false` stays the slim
+  build. A missing-driver `UNSUPPORTED` refusal names the Cargo feature that
+  supplies the driver. The Workbench manifest, the examples and the crate
+  READMEs match.
+- *`Drop` backs the explicit close.* `close().await -> ReclaimProof` stays
+  the primary reclaim contract. `ProcessTree` and `TreeGuard` also implement
+  `Drop`: a tree not yet reclaimed gets `killpg(pgid, SIGKILL)` or the
+  platform equivalent, so an early `?` return, a cancellation, a panic or a
+  JS `using` / `dispose()` path leaves no orphaned `setsid()` tree.
+- *`parseRefusal` never throws on an unknown.* `AgentsHub.parseRefusal`
+  decodes its `unknown` input at run time: a plain JS `Error`, a `TypeError`,
+  `null` or an object without string `code` and `message` returns
+  `Ok(None)` — `null` — not a `TypeError`.
+- *The write-only acknowledgement goes.* `AgentsHub.ack(seq)` and the
+  never-read, never-bounded `acked` map are test artifacts on a public
+  surface; both are deleted with every `ack()` call in the Workbench, the
+  examples and the tests.
+- *Host auth has its own status.* `CapabilitySupport::ProtocolUnsupported`
+  never means "not logged in". A dedicated public
+  `HostAuthStatus::{Unobserved, Ready, Unavailable}` — NSHM `"unobserved" |
+  "ready" | "unavailable"` — carries what decision 1 proves, with a public
+  query method. The NSHM capability queries converge into one
+  `inspectProfile(runtime, profile)`, or an equivalent single-source
+  `ProfileBindingView` carrying `supportsModelSelection` and `hostAuth`, and
+  the Workbench drops its multi-call `try/catch` fallback glue.
+- *Hello world is short.* `ProbeEnv::current()` and `hub.discover_default()`
+  replace the hand-written uid lookup; `FrameSink` is implemented for
+  closures, `()` and `Vec`; `open_session` defaults to `hub.cwd()` instead of
+  ignoring `with_cwd()`. In NSHM `onFrame` is optional on
+  `session.turn(request, onFrame?)`, an omitted `request.profile` means the
+  session's bound profile, the TypeScript bindings keep their union types (a
+  `SessionProfileView`, not a raw `string`) and `TurnOutcomeView.usage` is
+  exposed; a `runOnce` helper is permitted, not required.
+- *`PermissionMode::Default`.* A new variant, NSHM `"default"`, defers to the
+  host's own permission behavior and every driver accepts it. The trap it
+  removes: a driver without permission routing silently ignored `DenyAll` yet
+  rejected `AllowAll`.
+- *Model 2 follows through.* `McpTransport::Stdio.env_keys` no longer refuses
+  a credential-shaped name such as `TOKEN` or `API_KEY`: the contract stays
+  name-only — the kernel checks the names and never inspects or logs a value
+  — and reserved names stay refused. An explicit absolute path that passes
+  trust-chain verification is accepted by `valid_program`, `AcpAgentSpec` and
+  `McpTransport::Stdio`. Shebang parsing trims `\r` on CRLF lines, and a
+  group-writable `0o020` binary on a Linux user-private-group setup is no
+  longer mistaken for a world-writable `0o002` one, which stays a hard
+  rejection.
+- *`PureReasoning` loses its hidden traps.* `PureReasoning::new` accepts a
+  plain-text prompt when the 8-step prelude seal has no hard JSON dependency;
+  `@` escaping and the seal are unchanged. `Destination::from_model_info`
+  exists. `safe_catalog_base_url` keeps a valid gateway path and query
+  instead of dropping them silently. `omp-rpc` has a prompt-free auth probe,
+  so `probe_for(PureReasoning)` no longer fails unconditionally with
+  `CONSENT_MISSING`.
+- *No public "do not call".* The public `Driver` trait exposes no `open_raw`;
+  admission wraps an internal entry point or an explicit `open_bounded`
+  helper. The Workbench passes `timeoutMs` explicitly on
+  `openSession({ timeoutMs })`, so its `structured_shot` turns stay bounded
+  now that `deadlineMs` is gone.
+
+Deferred, not in this contract: a standalone published NSHM testing crate
+(`agents-hub-nshm-testing`) is deferred past this release and is not added;
+the documentation track notes it as planned work.
 
 **Pre-0.1.0 breaking changes this contract carries.** The release notes'
 breaking-change section names:
@@ -256,16 +382,17 @@ breaking-change section names:
   budget complete under the caller's `timeout`.
 - `StopReason::Refused` and the NSHM `stop: "refused"` branch, replaced by the
   rejection channel; the additive code `HOST_AUTH_UNAVAILABLE`.
-- Auth-dependent support levels reported for a runtime change from a static
-  `Supported` to `Unobserved` before any probe, handshake or turn, in the
-  kernel and in the NSHM views with parity.
+- Host auth is reported per runtime through the dedicated `HostAuthStatus` —
+  `Unobserved` before any probe, handshake or turn, `Ready` after one — instead
+  of a static `Supported` on an auth-dependent capability, in the kernel and in
+  the NSHM views with parity.
 - Provider aliases, the `minimax-code-cn` fallback and all kernel key
   forwarding. A `dsh` provider that authenticates from an environment key,
   `deepseek-official` included, and `pi` work whenever the caller's
   environment or the host's stored login provides auth.
 - Pi RPC: a missing host login is `HOST_AUTH_UNAVAILABLE`, not
-  `PROTOCOL_ERROR`; `host_auth` is reported per runtime and moves to
-  `Supported` after a successful turn; the child `stderr` is drained.
+  `PROTOCOL_ERROR`; its `HostAuthStatus` is reported per runtime and moves to
+  `Ready` after a successful turn; the child `stderr` is drained.
 - Status-less omp yield details no longer pass through; a `dsh` turn without a
   matching receipt no longer completes.
 - Binding `args` that carry sealed flags, and manifests relying on extras
@@ -283,7 +410,20 @@ breaking-change section names:
   inputs.
 - The synthetic `"codex"` provider, and silent provider ignore on `claude`.
 - `#[non_exhaustive]` on the evolving public types (external struct literals
-  and exhaustive matches), and every item moved to `pub(crate)`.
+  and exhaustive matches), each non-exhaustive input gaining `::new()` and
+  `with_*()` builders, and every item moved to `pub(crate)`.
+- Discovery no longer spawns login shells by default: `PATH` is scanned in
+  Rust with cross-platform enrichment, and a login-shell probe is opt-in.
+- `agents-hub` declares its own lowest MSRV, below `agents-hub-nshm`'s;
+  `default` now enables `all-drivers`, and `agents-hub-nshm` gains
+  `all-drivers`.
+- `PermissionMode::Default` (NSHM `"default"`), additive and accepted by every
+  driver.
+- `HostAuthStatus` replaces auth carried on `CapabilitySupport`; the NSHM
+  capability queries converge into `inspectProfile`; `AgentsHub.ack` is
+  removed; `parseRefusal` returns `null` for anything that is not a refusal.
+- No public `open_raw` remains on `Driver`.
+- MCP `env_keys` accepts credential-shaped names.
 - Documentation: the crate READMEs, the kernel spec and
   `docs/concepts-and-security.md` now state the caller-environment inheritance
   and its security disclosure, including that a Native Shell native child is
@@ -367,10 +507,11 @@ forwarded was a test variable, and once the child inherits the caller
 environment whole there is nothing left for a name-and-forward list to add; a
 contract with no consumer is surface to maintain. *Also remove MCP
 `env_keys`.* Not ruled on: MCP stdio servers are the caller's own tools whose
-variables the caller names explicitly, and the contract stays with its
-existing validation. *Keep `CatalogSource::DshDriverProfile` with a real
-implementation.* No production source exists for it, so the variant promises a
-capability nothing provides.
+variables the caller names explicitly, and the contract stays; decision 9
+lifts only its credential-name refusal.
+*Keep `CatalogSource::DshDriverProfile` with a real implementation.* No
+production source exists for it, so the variant promises a capability that
+nothing provides.
 
 **7. Public API.**
 *Report failed turns as `Ok(TurnOutcome { stop: Refused })` and convert the
@@ -386,6 +527,26 @@ error. *Leave `supervise` and `discovery` public as a documented test API.* That
 turns process-tree internals into a permanent public contract; relocating the
 tests is the smaller long-term cost.
 
+**8. Adopter friction.**
+*Keep the default login-shell probe and only fix its `fish` syntax.* Three to
+four isolated shells per discovery remain a cost every adopter pays for a
+`PATH` a Rust scan reads directly; the probe becomes opt-in for the shells
+that need it. *Keep refusing credential-shaped MCP `env_keys` names.* Under
+decision 1 the same variable reaches a driver child untouched, so the refusal
+only broke an MCP server that needs it; name-only handling and the never-log
+rule are the real invariant. *Keep `open_raw` public behind a "do not call"
+note.* A documented hazard on a public trait is still a public contract to
+keep. *Report host auth through `CapabilitySupport`.* One enum would answer
+two questions — does the protocol carry it, and is the host logged in — which
+is how `ProtocolUnsupported` came to hide a login failure. *Keep the payload
+pattern filter and add exceptions.* Every exception is another silent
+failure waiting for a payload nobody predicted; the caller's data is the
+caller's. *Let the Workbench inherit a default now that `deadlineMs` is
+gone.* A silently unbounded structured shot is the deadline bug again; the
+caller states its bound. *Publish the NSHM testing crate now.* Deferred by
+the Owner past this release: a third published crate to support before its
+consumers exist.
+
 ## Acceptance criteria
 
 - **Kernel credential handling.** A source scan of `crates/agents-hub/src` and
@@ -398,19 +559,21 @@ tests is the smaller long-term cost.
   `pi-rpc`, `omp-rpc`, `omp-structured-shot`, `codex`, `claude`, ACP and model
   listing — calls `env_clear()` or filters names through `ENV_ALLOWLIST`; a
   variable set only in the parent environment, a decoy provider key included,
-  reaches every child unchanged. The `discovery/probe.rs` login-shell probe
-  and the test and loopback fixtures keep their explicit isolation.
+  reaches every child unchanged. The test and loopback fixtures keep their
+  explicit isolation, and so does an opt-in login-shell probe.
 - **Host-auth proof and refusal.** With neither a stored host credential nor
   a caller environment that provides auth, the probe, handshake or turn
   returns `HOST_AUTH_UNAVAILABLE` with the same message on every run, naming
   host login or caller environment, and with no secret value, environment
-  value or path; before any evidence the auth-dependent level for that
-  runtime is `unobserved`. A Pi RPC `prompt` rejected for a missing login
-  returns that code, never `PROTOCOL_ERROR`; a successful Pi RPC turn moves
-  its `host_auth` to `Supported`; a Pi child that writes more than a pipe
-  buffer to `stderr` never stalls; and the real-binary conformance run
-  reports the probe's `host_auth` and that refusal for a `pi` entry without
-  credentials, instead of a bare tier-one handshake pass.
+  value or path; the runtime's `HostAuthStatus` is `unobserved` before any
+  evidence, `ready` after a successful probe, handshake or turn and
+  `unavailable` after a proven authentication failure. A Pi RPC `prompt`
+  rejected for a missing login returns that code, never `PROTOCOL_ERROR`; a
+  successful Pi RPC turn moves its `HostAuthStatus` to `ready`; a Pi child
+  that writes more than a pipe buffer to `stderr` never stalls; and the
+  real-binary conformance run reports the `HostAuthStatus` and that refusal
+  for a `pi` entry without credentials, instead of a bare tier-one handshake
+  pass.
 - **Disclosure.** The crate READMEs, the kernel spec,
   `docs/concepts-and-security.md` and the release notes state that driver
   children inherit the caller environment, that unrelated environment secrets
@@ -423,11 +586,48 @@ tests is the smaller long-term cost.
   rewritten `HOME`, synthetic `models.yml` or `debug_assertions` branch;
   `omp-structured-shot` launches with the ambient host `HOME` reaching it
   through the inherited caller environment, and its `TurnGuard` holds no
-  `HOME`; the only `HOME` isolation in the published crates is
-  `discovery/probe.rs`. Per-feature builds of both published crates are
+  `HOME`; no published crate isolates `HOME` by default — an opt-in
+  login-shell probe is the only isolated `HOME`, and only when the caller
+  asks for it. Per-feature builds of both published crates are
   warning-free; `cargo package --list` for both contains no fixture, latency
   or mock artifact; the Workbench Mock mode runs on the development crate
   alone.
+- **Payloads.** A `Text`, `Thought` or `StructuredShot` frame carrying a
+  home- or temp-directory path, `\\`, the text `api_key`, a `pid:` key or
+  more than 64 KB of JSON reaches the JS caller unchanged; a custom MCP tool
+  name arrives verbatim; `path`, `cwd` and `command` stay in tool input.
+  Each former silent failure has a fixture case.
+- **Discovery.** With no opt-in, discovery spawns no shell: it finds a
+  harness on the caller `PATH`, on `ProbeEnv.env["PATH"]`, and in
+  `/usr/local/bin` and `/usr/local/sbin` on Linux and macOS, and still
+  verifies the trust chain of each file. The opt-in login-shell probe runs
+  with an isolated environment and a working `fish` invocation.
+- **Constructibility.** Every struct named in decision 9 is built from an
+  external test crate through `::new()` and `with_*()`, or as a plain-data
+  literal; a custom `Driver` and `Manifest` compile outside the workspace.
+- **MSRV and features.** `agents-hub` builds on the MSRV it declares and
+  `agents-hub-nshm` on its own; `all-drivers` exists on both; a default
+  build opens a driver; a missing-driver refusal names the feature.
+- **Reclaim.** Dropping an unreclaimed `ProcessTree` / `TreeGuard` leaves no
+  survivor in the process group for each of early return, cancellation, panic
+  and JS `using` / `dispose()`; explicit `close().await` still returns the
+  `ReclaimProof`.
+- **NSHM API.** `parseRefusal` returns `null` for a plain `Error`, a
+  `TypeError`, `null` and an object without string `code` and `message`;
+  `ack` and `acked` are absent; `HostAuthStatus` is reported per runtime with
+  NSHM parity; one `inspectProfile` call supplies what the Workbench
+  previously assembled from six.
+- **Conveniences and traps.** `ProbeEnv::current()`, `discover_default()`,
+  the `FrameSink` impls for closures, `()` and `Vec`, and the `hub.cwd()`
+  default exist; `onFrame` is optional and an omitted profile means the
+  bound one; `PermissionMode::Default` is admitted on every driver; a
+  credential-shaped MCP `env_keys` name forwards by name and is never
+  logged; a verified absolute path, a CRLF shebang and a `0o020` binary are
+  accepted while `0o002` is rejected; `PureReasoning::new` accepts plain
+  text; `Destination::from_model_info` exists; a gateway URL with a path and
+  a query survives `safe_catalog_base_url`; `probe_for(PureReasoning)` on
+  `omp-rpc` reaches an auth verdict; no public `open_raw` remains; the
+  Workbench passes `timeoutMs`. No NSHM testing crate is published.
 - **Sole deadline.** Neither deadline field compiles. Each of `dsh`, Pi RPC,
   omp RPC and ACP completes a 45-second turn under a 120-second `timeout`; a
   shorter timeout returns `TIMEOUT` with a clean `ReclaimProof`. A direct
@@ -490,10 +690,11 @@ unrelated key.
   per host, and never widens into handling a key. A piped child `stderr`
   that nobody drains can stall the child, so every driver that pipes it
   drains it.
-- **`Unobserved` pre-evidence can be read as unsupported.** It is a
-  per-runtime state before any probe, handshake or turn; the protocol-level
-  declaration and `supported_profiles()` are unchanged, and the views document
-  the difference.
+- **`HostAuthStatus::Unobserved` pre-evidence can be read as unsupported.**
+  It is a per-runtime state before any probe, handshake or turn; the
+  protocol-level `CapabilitySupport` declaration and `supported_profiles()`
+  are unchanged, and a dedicated status instead of an overloaded capability
+  level is what makes the difference readable.
 - **DSH receipt correlation depends on the installed SDK.** If the installed
   `dsh` does not emit `agent/inbox/spliced`, every turn would time out; that is
   a blocker to escalate, not a reason to restore the heuristic.
@@ -518,6 +719,22 @@ unrelated key.
   drift guard green; the caller-environment disclosure owed to
   `docs/concepts-and-security.md` and the release notes lands with that
   rewrite (Track B), after the kernel change.
+- **Rust `PATH` scanning sees a different `PATH` than a login shell.** A
+  harness installed only by a shell profile's own lines, not on the caller's
+  inherited `PATH`, is no longer found by default; the opt-in login-shell
+  probe is the recovery, and the trust chain is still verified per file.
+- **Two MSRVs are two toolchains to test.** A dependency bump that raises the
+  kernel floor must be caught by the kernel's own MSRV job, not the NSHM one;
+  the CI matrix is the documentation track's.
+- **Default features grow the default build.** `all-drivers` as the default
+  pulls every driver's SDK into a default build; `default-features = false`
+  stays the slim path and the refusal names the feature to add back.
+- **`Drop` can only kill, not prove.** A `Drop` reclaim reports nothing; the
+  `ReclaimProof` still comes only from the explicit close, which stays the
+  primary contract.
+- **Payload pass-through forwards what the model says.** The NSHM bridge no
+  longer filters content by pattern, so a secret a model echoes reaches the
+  caller; it is the caller's data and the caller's hygiene, as in decision 1.
 - **Fixture evidence is not live evidence.** Nothing above claims an
   authenticated live turn; `Supported` keeps meaning "the driver implements the
   protocol", and the Experimental label says so.
