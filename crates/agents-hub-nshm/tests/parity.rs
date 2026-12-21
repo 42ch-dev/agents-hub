@@ -1708,7 +1708,7 @@ const RUST_ONLY: &[(&str, &str)] = &[
 const NSHM_ONLY: &[(&str, &str)] = &[
     (
         "AgentsHub::open",
-        "NSHM async factory builds the core AgentsHub and registers fixture drivers",
+        "NSHM async factory builds the core AgentsHub with built-in drivers only",
     ),
     (
         "AgentsHub::close",
@@ -1730,23 +1730,7 @@ const NSHM_ONLY: &[(&str, &str)] = &[
         "AgentsHub::parseRefusal",
         "NSHM thrown-error probe over RefusalView",
     ),
-    (
-        "Session::beginLatencyTurn",
-        "fixture-only latency measurement clock",
-    ),
-    (
-        "Session::ackLatencyFrame",
-        "fixture-only latency acknowledgement recorder",
-    ),
-    ("Session::takeLatencyReport", "fixture-only latency report"),
-    (
-        "Session::rpcWrites",
-        "fixture-only transport write observation",
-    ),
     ("Session::dispose", "nsh-core automatic class disposal hook"),
-    ("LatencyFrameView", "fixture-only latency frame DTO"),
-    ("LatencyTurnView", "fixture-only latency report DTO"),
-    ("RpcWriteView", "fixture-only RPC write count DTO"),
     (
         "RefusalView",
         "NSHM thrown-error view for stable refusal codes",
@@ -2627,13 +2611,6 @@ fn session_profile_literals_match_nshm_contract() {
         assert!(
             lib_source.contains(&quoted),
             "NSHM source lacks NSHM-only profile literal {quoted}"
-        );
-        assert!(
-            !session_source.contains(&quoted)
-                || session_source.contains(&format!(
-                    "#[cfg(feature = \"fixture\")]\n            {quoted}"
-                )),
-            "fixture-only profile {quoted} must stay behind the fixture feature"
         );
     }
     #[cfg(feature = "codex")]

@@ -343,12 +343,6 @@ pub(crate) fn optional_fixture(executable: &Path) -> Option<VerifiedRuntime> {
     .ok()
 }
 
-pub fn fixture_transport() -> Transport {
-    Transport::Rpc {
-        protocol: PROTOCOL.to_owned(),
-        args: Vec::new(),
-    }
-}
 
 #[cfg(test)]
 mod tests {

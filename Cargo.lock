@@ -88,9 +88,12 @@ name = "agents-hub-dev"
 version = "0.1.0-alpha.0"
 dependencies = [
  "agents-hub",
+ "agents-hub-nshm",
  "async-trait",
+ "nsh-core",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

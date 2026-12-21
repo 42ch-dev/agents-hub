@@ -799,7 +799,7 @@ fn catalog_source_name(source: CatalogSource) -> &'static str {
         CatalogSource::KimiProviderList => "kimi_provider_list",
         CatalogSource::OpencodeModels => "opencode_models",
         CatalogSource::DshDriverProfile => "dsh_driver_profile",
-        CatalogSource::Fixture => "fixture",
+        CatalogSource::Fixture => "unknown",
     }
 }
 

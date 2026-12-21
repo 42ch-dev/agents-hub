@@ -322,7 +322,7 @@ fn frame_declarations_expose_only_exact_tagged_fields() {
         .nth(1)
         .expect("FrameView declaration");
     let union = frame
-        .split("export interface LatencyFrameView")
+        .split("\nexport interface ")
         .next()
         .expect("event union only");
     assert_eq!(union.matches("seq: number;").count(), 5);

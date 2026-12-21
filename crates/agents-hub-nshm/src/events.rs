@@ -596,7 +596,7 @@ mod tests {
         let input = json!({
             "path": "/Users/private/file",
             "cwd": "/tmp/work",
-            "command": "fixture-command",
+            "command": "test-command",
             "api_key": "literal",
             "nested": {"/Users/canary/private": 1},
             "large": "x".repeat(MAX_METADATA_BYTES + 1)

@@ -1,18 +1,14 @@
 use agents_hub::Refusal;
-use agents_hub_nshm::{AgentsHub, CapabilitySupport, RefusalCode, SessionProfileView};
+use agents_hub_nshm::{AgentsHub, RefusalCode, SessionProfileView};
 use nsh_core::element::description::{ExportKind, SetDescription};
 
 fn declarations() -> SetDescription {
     SetDescription::of(&agents_hub_nshm::registry()).expect("one specifier")
 }
 
-#[cfg(all(feature = "fixture", unix))]
+#[cfg(all(feature = "acp", unix))]
 static HOME_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[cfg(feature = "fixture")]
-static FIXTURE_PLAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[cfg(feature = "fixture")]
 const FORBIDDEN_HOST_WORDS: &[&str] = &[
     "command",
     "shell",
@@ -24,7 +20,6 @@ const FORBIDDEN_HOST_WORDS: &[&str] = &[
     "pid",
 ];
 
-#[cfg(feature = "fixture")]
 fn assert_refusal_redacted(
     error: &nsh_core::element::JsError,
     supplied: &[&str],
@@ -103,241 +98,6 @@ fn declarations_are_opaque_and_forbid_host_control() {
     }
     assert!(AgentsHub::refusal_codes().len() == Refusal::ALL.len());
     assert!(AgentsHub::capability_names().len() == 5);
-}
-
-#[cfg(feature = "fixture")]
-#[tokio::test]
-async fn probe_reports_the_verified_registry_entry_id() {
-    use agents_hub_nshm::{AgentsHub, OpenOptions};
-    use nsh_core::prelude::Instance;
-
-    let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
-    .await
-    .expect("open hub");
-    let instance = Instance::new(hub);
-    let view = AgentsHub::discover(instance.clone())
-        .await
-        .expect("discover");
-    let fixture = view
-        .runtimes
-        .into_iter()
-        .find(|runtime| runtime.entry == "fixture-scripted")
-        .expect("scripted runtime");
-    let probed = AgentsHub::probe_for(
-        instance.clone(),
-        fixture.clone(),
-        SessionProfileView::Agentic,
-    )
-    .await
-    .expect("probe");
-    assert_eq!(probed.runtime.handle, fixture.handle);
-    assert_eq!(probed.runtime.entry, "fixture-scripted");
-    assert_eq!(probed.driver, "acp");
-    assert_eq!(probed.profile, SessionProfileView::Agentic);
-    assert_eq!(probed.support.streaming, CapabilitySupport::Supported);
-    assert_eq!(probed.support.cancel, CapabilitySupport::Supported);
-    assert_eq!(
-        probed.support.permission_policy,
-        CapabilitySupport::Supported
-    );
-    assert_eq!(
-        probed.support.mcp_injection,
-        CapabilitySupport::NotImplemented
-    );
-    assert_eq!(probed.support.resume, CapabilitySupport::NotImplemented);
-    assert_eq!(
-        probed.supported_profiles,
-        vec![
-            SessionProfileView::Agentic,
-            SessionProfileView::PureReasoning,
-            SessionProfileView::StructuredShot,
-        ]
-    );
-    assert_eq!(
-        probed.pure_reasoning_support.zero_tool_seal,
-        CapabilitySupport::Supported
-    );
-    assert_eq!(
-        probed.pure_reasoning_support.destination_attestation,
-        CapabilitySupport::Supported
-    );
-    assert_eq!(
-        probed.structured_shot_support.output_schema,
-        CapabilitySupport::Supported
-    );
-
-    let inspection = AgentsHub::inspect_profile(
-        instance.clone(),
-        fixture.clone(),
-        SessionProfileView::Agentic,
-    )
-    .expect("profile inspection");
-    assert_eq!(inspection.capabilities, probed.negotiated);
-    assert_eq!(inspection.support, probed.support);
-    assert_eq!(inspection.host_auth, probed.host_auth);
-    assert!(!inspection.supports_model_selection);
-
-    let pure_reasoning = AgentsHub::inspect_profile(
-        instance.clone(),
-        fixture.clone(),
-        SessionProfileView::PureReasoning,
-    )
-    .expect("pure reasoning inspection");
-    assert_eq!(
-        pure_reasoning.pure_reasoning_support,
-        probed.pure_reasoning_support
-    );
-    let structured_shot = AgentsHub::inspect_profile(
-        instance.clone(),
-        fixture,
-        SessionProfileView::StructuredShot,
-    )
-    .expect("structured shot inspection");
-    assert_eq!(
-        structured_shot.structured_shot_support,
-        probed.structured_shot_support
-    );
-    AgentsHub::close(instance).await.expect("close hub");
-}
-
-#[cfg(feature = "fixture")]
-#[tokio::test]
-async fn discover_adaptations_cover_manifest_entries_and_fixture() {
-    use agents_hub::discovery::Discovery;
-    use agents_hub_nshm::OpenOptions;
-    use nsh_core::prelude::Instance;
-
-    let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
-    .await
-    .expect("open hub");
-    let instance = Instance::new(hub);
-    let view = AgentsHub::discover(instance.clone())
-        .await
-        .expect("discover");
-    let manifest = Discovery::builtin_manifest().expect("builtin manifest");
-    assert!(view.adaptations.len() > manifest.entries.len());
-    for (entry, adaptation) in manifest.entries.iter().zip(&view.adaptations) {
-        assert_eq!(adaptation.entry, entry.id);
-    }
-    let scripted = view
-        .adaptations
-        .iter()
-        .find(|adaptation| adaptation.entry == "fixture-scripted")
-        .expect("fixture adaptation");
-    assert_eq!(
-        (scripted.status.as_str(), scripted.reason.as_str()),
-        ("ready", "none")
-    );
-    assert_eq!(
-        scripted.supported_profiles,
-        vec![
-            SessionProfileView::Agentic,
-            SessionProfileView::PureReasoning,
-            SessionProfileView::StructuredShot,
-        ]
-    );
-    assert_eq!(scripted.profile_bindings.len(), 3);
-    for (row, expected_profile) in scripted.profile_bindings.iter().zip([
-        SessionProfileView::Agentic,
-        SessionProfileView::PureReasoning,
-        SessionProfileView::StructuredShot,
-    ]) {
-        assert_eq!(row.binding, "fixture");
-        assert_eq!(row.profile, expected_profile);
-        assert_eq!(
-            (row.status.as_str(), row.reason.as_str()),
-            ("ready", "none")
-        );
-        assert_eq!(row.driver.as_deref(), Some("acp"));
-        assert!(row.capabilities.streaming);
-        assert!(!row.supports_model_selection);
-        assert_eq!(row.host_auth, agents_hub_nshm::HostAuthStatus::Unobserved);
-        assert_eq!(row.support.streaming, CapabilitySupport::Supported);
-        assert_eq!(
-            row.pure_reasoning_support.zero_tool_seal,
-            CapabilitySupport::Supported
-        );
-        assert_eq!(
-            row.pure_reasoning_support.destination_attestation,
-            CapabilitySupport::Supported
-        );
-        assert_eq!(
-            row.structured_shot_support.output_schema,
-            CapabilitySupport::Supported
-        );
-    }
-    assert!(scripted.catalog_available);
-    assert_eq!(scripted.catalog_source.as_deref(), Some("fixture"));
-    let expected: Vec<(String, String)> = manifest
-        .probe_commands()
-        .into_iter()
-        .map(|(entry_id, spelling)| (spelling, entry_id))
-        .collect();
-    let observed: Vec<(String, String)> = view
-        .spellings
-        .iter()
-        .map(|row| (row.spelling.clone(), row.entry.clone()))
-        .collect();
-    assert_eq!(observed, expected);
-    assert!(
-        view.spellings
-            .iter()
-            .any(|row| row.spelling == "claude-code" && row.entry == "claude")
-    );
-    let manifest_ids: std::collections::BTreeSet<&str> = manifest
-        .entries
-        .iter()
-        .map(|entry| entry.id.as_str())
-        .collect();
-    let manifest_order: std::collections::BTreeMap<&str, usize> = manifest
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| (entry.id.as_str(), index))
-        .collect();
-    let runtime_entries: std::collections::BTreeSet<&str> = view
-        .runtimes
-        .iter()
-        .map(|runtime| runtime.entry.as_str())
-        .collect();
-    let mut handles = std::collections::BTreeSet::new();
-    for runtime in &view.runtimes {
-        assert!(
-            handles.insert(runtime.handle.as_str()),
-            "duplicate runtime handle {}",
-            runtime.handle
-        );
-    }
-    let mut bucket_ids = std::collections::BTreeSet::new();
-    for bucket in [&view.not_installed, &view.probe_failed, &view.untrusted] {
-        let mut previous = None;
-        for id in bucket {
-            assert!(
-                manifest_ids.contains(id.as_str()),
-                "bucket id {id} is not a canonical manifest entry id"
-            );
-            assert!(
-                bucket_ids.insert(id.as_str()),
-                "duplicate canonical bucket id {id}"
-            );
-            assert!(
-                !runtime_entries.contains(id.as_str()),
-                "entry {id} appears in both runtimes and a non-verified bucket"
-            );
-            let order = manifest_order[id.as_str()];
-            if let Some(previous) = previous {
-                assert!(previous < order, "bucket id {id} is out of manifest order");
-            }
-            previous = Some(order);
-        }
-    }
-    AgentsHub::close(instance).await.expect("close hub");
 }
 
 #[test]
@@ -635,91 +395,6 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
     );
 }
 
-#[cfg(feature = "fixture")]
-#[tokio::test]
-async fn open_session_rejects_invalid_and_unsupported_resume_and_mcp() {
-    use agents_hub_nshm::{AgentsHub, ContractView, McpServerView, McpTransportView, OpenOptions};
-    use nsh_core::prelude::Instance;
-
-    let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
-    .await
-    .expect("open hub");
-    let instance = Instance::new(hub);
-    let view = AgentsHub::discover(instance.clone())
-        .await
-        .expect("discover");
-    let runtime = view
-        .runtimes
-        .into_iter()
-        .find(|runtime| runtime.entry == "fixture-scripted")
-        .expect("scripted runtime");
-    let server = |name: &str| McpServerView {
-        name: name.to_owned(),
-        transport: McpTransportView::Http,
-        program: None,
-        args: None,
-        env_keys: None,
-        url: Some("https://fixture.invalid/mcp".to_owned()),
-    };
-    let contract = |profile: SessionProfileView,
-                    resume: Option<String>,
-                    mcp_servers: Option<Vec<McpServerView>>| ContractView {
-        profile,
-        permission_mode: None,
-        cwd: None,
-        timeout_ms: None,
-        model: None,
-        resume,
-        mcp_servers,
-    };
-    let cases = [
-        (
-            contract(SessionProfileView::Agentic, Some("bad token".to_owned()), None),
-            "INVALID_INPUT",
-            vec!["bad token"],
-        ),
-        (
-            contract(SessionProfileView::Agentic, Some("resume-token".to_owned()), None),
-            "UNSUPPORTED",
-            vec!["resume-token"],
-        ),
-        (
-            contract(SessionProfileView::Agentic, None, Some(vec![server("Bad Name")])),
-            "INVALID_INPUT",
-            vec!["Bad Name"],
-        ),
-        (
-            contract(SessionProfileView::Agentic, None, Some(vec![server("valid-mcp")])),
-            "UNSUPPORTED",
-            vec!["fixture.invalid"],
-        ),
-        (
-            contract(SessionProfileView::PureReasoning, Some("resume-token".to_owned()), None),
-            "INVALID_INPUT",
-            vec!["resume-token"],
-        ),
-        (
-            contract(SessionProfileView::PureReasoning, None, Some(vec![server("valid-mcp")])),
-            "INVALID_INPUT",
-            vec!["fixture.invalid"],
-        ),
-    ];
-    for (contract, expected, supplied) in cases {
-        let error = match AgentsHub::open_session(instance.clone(), runtime.clone(), contract).await
-        {
-            Ok(_) => panic!("invalid or unsupported resume/MCP must be refused"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code(), Some(expected));
-        assert_refusal_redacted(&error, &supplied, Some(root.path()));
-    }
-    AgentsHub::close(instance).await.expect("close hub");
-}
-
-#[cfg(feature = "fixture")]
 #[tokio::test]
 async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
     use agents_hub_nshm::{AcpAgentSpecView, ClientInfoView, OpenOptions};
@@ -803,7 +478,6 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
     AgentsHub::close(instance).await.expect("close hub");
 }
 
-#[cfg(feature = "fixture")]
 #[tokio::test]
 async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     use agents_hub_nshm::{AcpAgentSpecView, ClientInfoView, OpenOptions};
@@ -932,7 +606,6 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     AgentsHub::close(instance).await.expect("close hub");
 }
 
-#[cfg(feature = "fixture")]
 #[tokio::test]
 async fn register_acp_agent_refuses_missing_and_failed_probes() {
     use agents_hub_nshm::{AcpAgentSpecView, ClientInfoView, OpenOptions};
@@ -979,7 +652,7 @@ async fn register_acp_agent_refuses_missing_and_failed_probes() {
     AgentsHub::close(instance).await.expect("close hub");
 }
 
-#[cfg(all(feature = "fixture", unix))]
+#[cfg(unix)]
 #[tokio::test]
 async fn register_acp_agent_refuses_an_untrusted_program_without_host_details() {
     use std::os::unix::fs::PermissionsExt;
@@ -987,20 +660,12 @@ async fn register_acp_agent_refuses_an_untrusted_program_without_host_details() 
     use agents_hub_nshm::{AcpAgentSpecView, OpenOptions};
     use nsh_core::prelude::Instance;
 
-    let _guard = HOME_ENV_LOCK.lock().await;
     let root = tempfile::tempdir().expect("temporary directory");
-    let home = root.path().join("home");
-    let bin = home.join("bin");
-    std::fs::create_dir_all(&bin).expect("bin directory");
-    let program = bin.join("untrusted-nshm-program");
+    let program = root.path().join("untrusted-nshm-program");
     std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write program");
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777))
         .expect("program mode");
-    let previous_home = std::env::var_os("HOME");
-    // SAFETY: the static lock serializes process-environment mutation in this test binary.
-    unsafe {
-        std::env::set_var("HOME", &home);
-    }
+    let program_text = program.display().to_string();
     let hub = AgentsHub::open(Some(OpenOptions {
         cwd: Some(root.path().display().to_string()),
     }))
@@ -1009,29 +674,23 @@ async fn register_acp_agent_refuses_an_untrusted_program_without_host_details() 
     let instance = Instance::new(hub);
     let spec = AcpAgentSpecView {
         id: "custom-acp-nshm".to_owned(),
-        program: "untrusted-nshm-program".to_owned(),
+        program: program_text.clone(),
         argv: vec!["--untrusted-argv-marker".to_owned()],
         client_info: None,
     };
-    let result = AgentsHub::register_acp_agent(instance.clone(), spec).await;
-    // SAFETY: restore the process environment under the same lock.
-    unsafe {
-        match previous_home {
-            Some(value) => std::env::set_var("HOME", value),
-            None => std::env::remove_var("HOME"),
-        }
-    }
-    let error = result.expect_err("untrusted program");
+    let error = AgentsHub::register_acp_agent(instance.clone(), spec)
+        .await
+        .expect_err("untrusted program");
     assert_eq!(error.code(), Some("UNTRUSTED_FILE"));
     assert_refusal_redacted(
         &error,
-        &["untrusted-nshm-program", "--untrusted-argv-marker"],
+        &[program_text.as_str(), "--untrusted-argv-marker"],
         Some(root.path()),
     );
     AgentsHub::close(instance).await.expect("close hub");
 }
 
-#[cfg(all(feature = "fixture", feature = "acp", unix))]
+#[cfg(all(feature = "acp", unix))]
 #[tokio::test]
 async fn register_acp_agent_fixture_round_trip() {
     use std::os::unix::fs::PermissionsExt;
@@ -1166,7 +825,6 @@ async fn register_acp_agent_fixture_round_trip() {
     AgentsHub::close(instance).await.expect("close hub");
 }
 
-#[cfg(feature = "fixture")]
 #[tokio::test]
 async fn register_acp_agent_keeps_unknown_runtime_refusals_stable() {
     use agents_hub_nshm::{OpenOptions, RuntimeView};
@@ -1204,308 +862,6 @@ async fn register_acp_agent_keeps_unknown_runtime_refusals_stable() {
         .expect_err("unknown runtime models");
     assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
     assert_refusal_redacted(&error, &[], Some(root.path()));
-    AgentsHub::close(instance).await.expect("close hub");
-}
-
-#[cfg(feature = "fixture")]
-#[tokio::test]
-async fn permission_mode_on_pure_reasoning_is_invalid_input() {
-    use agents_hub_nshm::{AgentsHub, ContractView, OpenOptions, PermissionMode};
-    use nsh_core::prelude::Instance;
-
-    let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
-    .await
-    .expect("open hub");
-    let instance = Instance::new(hub);
-    let view = AgentsHub::discover(instance.clone())
-        .await
-        .expect("discover");
-    let runtime = view
-        .runtimes
-        .into_iter()
-        .find(|runtime| runtime.entry == "fixture-scripted")
-        .expect("scripted runtime");
-    let error = match AgentsHub::open_session(
-        instance.clone(),
-        runtime.clone(),
-        ContractView {
-            profile: SessionProfileView::PureReasoning,
-            permission_mode: Some(PermissionMode::AllowAll),
-            cwd: None,
-            timeout_ms: None,
-            model: None,
-            resume: None,
-            mcp_servers: None,
-        },
-    )
-    .await
-    {
-        Ok(_) => panic!("mode on pure reasoning must be refused"),
-        Err(error) => error,
-    };
-    assert_eq!(error.code(), Some("INVALID_INPUT"));
-    let error = match AgentsHub::open_session(
-        instance.clone(),
-        runtime.clone(),
-        ContractView {
-            profile: SessionProfileView::PureReasoning,
-            permission_mode: None,
-            cwd: None,
-            timeout_ms: None,
-            model: Some(agents_hub_nshm::ModelSelectionView {
-                provider: Some("provider".to_owned()),
-                model_id: "model".to_owned(),
-            }),
-            resume: None,
-            mcp_servers: None,
-        },
-    )
-    .await
-    {
-        Ok(_) => panic!("model on pure reasoning must be refused"),
-        Err(error) => error,
-    };
-    assert_eq!(error.code(), Some("INVALID_INPUT"));
-    let error = match AgentsHub::open_session(
-        instance.clone(),
-        runtime,
-        ContractView {
-            profile: SessionProfileView::StructuredShot,
-            permission_mode: None,
-            cwd: None,
-            timeout_ms: None,
-            model: Some(agents_hub_nshm::ModelSelectionView {
-                provider: Some("provider".to_owned()),
-                model_id: "model".to_owned(),
-            }),
-            resume: None,
-            mcp_servers: None,
-        },
-    )
-    .await
-    {
-        Ok(_) => panic!("model on unsupported structured shot driver must be refused"),
-        Err(error) => error,
-    };
-    assert_eq!(error.code(), Some("UNSUPPORTED"));
-    AgentsHub::close(instance).await.expect("close hub");
-}
-
-#[cfg(feature = "fixture")]
-#[tokio::test]
-async fn pure_reasoning_accepts_explicit_deny_all_and_close_disposes() {
-    use agents_hub_nshm::{AgentsHub, ContractView, OpenOptions, PermissionMode, Session};
-    use nsh_core::prelude::Instance;
-
-    let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
-    .await
-    .expect("open hub");
-    let instance = Instance::new(hub);
-    let view = AgentsHub::discover(instance.clone())
-        .await
-        .expect("discover");
-    let runtime = view
-        .runtimes
-        .into_iter()
-        .find(|runtime| runtime.entry == "fixture-scripted")
-        .expect("scripted runtime");
-    let session = AgentsHub::open_session(
-        instance.clone(),
-        runtime,
-        ContractView {
-            profile: SessionProfileView::PureReasoning,
-            permission_mode: Some(PermissionMode::DenyAll),
-            cwd: None,
-            timeout_ms: None,
-            model: None,
-            resume: None,
-            mcp_servers: None,
-        },
-    )
-    .await
-    .expect("explicit denyAll pure reasoning session");
-    let session = Instance::new(session);
-    Session::close(session.clone())
-        .await
-        .expect("close session");
-    let error = Session::close(session)
-        .await
-        .expect_err("successful close disposes session");
-    assert_eq!(error.code(), None);
-    assert_eq!(error.message(), "Session is disposed");
-    AgentsHub::close(instance).await.expect("close hub");
-}
-
-#[cfg(feature = "fixture")]
-#[tokio::test]
-async fn close_disposes_while_turn_streams_without_panic() {
-    use agents_hub_nshm::{
-        AgentsHub, ContractView, DestinationView, FrameView, OpenOptions, PermissionMode, Session,
-        TurnRequestView,
-    };
-    use nsh_core::element::{Arg, Callback, Instance, JsIn, JsRaw};
-
-    let _fixture_guard = FIXTURE_PLAN_LOCK.lock().await;
-    let registry = agents_hub_nshm::registry();
-    let fake = registry
-        .fakes()
-        .into_iter()
-        .find(|(name, _)| *name == "agents-hub")
-        .expect("agents-hub fake")
-        .1;
-    fake.install();
-    fake.call("script", &[serde_json::json!("stream 2 1 5")])
-        .expect("stream plan");
-
-    let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
-    .await
-    .expect("open hub");
-    let instance = Instance::new(hub);
-    let view = AgentsHub::discover(instance.clone())
-        .await
-        .expect("discover");
-    let runtime = view
-        .runtimes
-        .into_iter()
-        .find(|runtime| runtime.entry == "fixture-scripted")
-        .expect("scripted runtime");
-    let session = AgentsHub::open_session(
-        instance.clone(),
-        runtime,
-        ContractView {
-            profile: SessionProfileView::PureReasoning,
-            permission_mode: Some(PermissionMode::DenyAll),
-            cwd: None,
-            timeout_ms: None,
-            model: None,
-            resume: None,
-            mcp_servers: None,
-        },
-    )
-    .await
-    .expect("pure reasoning session");
-    let session = Instance::new(session);
-    let host = JsonTestHost::new();
-    let input = JsIn::new(&host, JsRaw([0, 0]));
-    let on_frame = <Callback<FrameView, ()> as Arg>::from_js(input).expect("frame callback");
-    let request = TurnRequestView {
-        profile: Some(SessionProfileView::PureReasoning),
-        consent: Some(DestinationView {
-            provider: "fixture".to_owned(),
-            model_id: "fixture-model".to_owned(),
-            api: "fixture".to_owned(),
-            base_url: "https://fixture.invalid".to_owned(),
-        }),
-        prompt: r#"{"ok":true}"#.to_owned(),
-        output_schema: None,
-    };
-    let (outcome, proof) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        tokio::task::LocalSet::new().run_until(async {
-            let turn_instance = session.clone();
-            let turn = tokio::task::spawn_local(async move {
-                Session::turn(turn_instance, request, Some(on_frame)).await
-            });
-            while fake.call("prompt_count", &[]).expect("prompt count") != serde_json::json!(1) {
-                tokio::task::yield_now().await;
-            }
-            let proof = Session::close(session).await.expect("close");
-            let outcome = turn.await.expect("turn task").expect("turn settles");
-            (outcome, proof)
-        }),
-    )
-    .await
-    .expect("turn and close must settle");
-    assert_eq!(outcome.stop.reason, "end_turn");
-    assert_eq!(proof.class, "reclaimed");
-    assert_eq!(proof.tree_exit, "gone");
-    fake.install();
-    AgentsHub::close(instance).await.expect("close hub");
-}
-
-#[cfg(feature = "fixture")]
-#[tokio::test]
-async fn scripted_agentic_permission_modes_open_and_run_through_the_nshm_hub() {
-    use agents_hub_nshm::{
-        AgentsHub, ContractView, FrameView, OpenOptions, PermissionMode, Session, TurnRequestView,
-    };
-    use nsh_core::element::{Arg, Callback, Instance, JsIn, JsRaw};
-
-    let _fixture_guard = FIXTURE_PLAN_LOCK.lock().await;
-    let registry = agents_hub_nshm::registry();
-    let fake = registry
-        .fakes()
-        .into_iter()
-        .find(|(name, _)| *name == "agents-hub")
-        .expect("agents-hub fake")
-        .1;
-    fake.install();
-    fake.call("script", &[serde_json::json!("permission")])
-        .expect("permission plan");
-
-    let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
-    .await
-    .expect("open hub");
-    let instance = Instance::new(hub);
-    let view = AgentsHub::discover(instance.clone())
-        .await
-        .expect("discover");
-    let runtime = view
-        .runtimes
-        .into_iter()
-        .find(|runtime| runtime.entry == "fixture-scripted")
-        .expect("scripted runtime");
-    let host = JsonTestHost::new();
-    for (mode, expected) in [
-        (Some(PermissionMode::AllowAll), "end_turn"),
-        (None, "cancelled"),
-    ] {
-        let session = AgentsHub::open_session(
-            instance.clone(),
-            runtime.clone(),
-            ContractView {
-                profile: SessionProfileView::Agentic,
-                permission_mode: mode,
-                cwd: None,
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-            },
-        )
-        .await
-        .expect("agentic session");
-        let session = Instance::new(session);
-        let input = JsIn::new(&host, JsRaw([0, 0]));
-        let on_frame = <Callback<FrameView, ()> as Arg>::from_js(input).expect("frame callback");
-        let outcome = Session::turn(
-            session.clone(),
-            TurnRequestView {
-                profile: Some(SessionProfileView::Agentic),
-                consent: None,
-                prompt: "needs permission".to_owned(),
-                output_schema: None,
-            },
-            Some(on_frame),
-        )
-        .await
-        .expect("scripted turn");
-        assert_eq!(outcome.stop.reason, expected);
-        Session::close(session).await.expect("close session");
-    }
-    fake.install();
     AgentsHub::close(instance).await.expect("close hub");
 }
 

@@ -22,7 +22,6 @@ omp-rpc = ["agents-hub/omp-rpc"]
 omp-structured-shot = ["agents-hub/omp-structured-shot"]
 pi-rpc = ["agents-hub/pi-rpc"]
 all-drivers = ["acp", "claude", "codex", "dsh", "omp-rpc", "omp-structured-shot", "pi-rpc"]
-fixture = []
 
 [dependencies]
 agents-hub.workspace = true
@@ -35,8 +34,3 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 nsh-core = { version = "0.10.1", features = ["declarations"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
-
-[[bin]]
-name = "nshm-latency-fixture"
-path = "src/bin/nshm-latency-fixture.rs"
-required-features = ["fixture"]

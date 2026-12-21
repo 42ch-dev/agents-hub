@@ -9,8 +9,6 @@ use agents_hub_nshm::{
 use nsh_core::element::description::SetDescription;
 use serde_json::json;
 
-#[cfg(feature = "fixture")]
-mod support;
 
 fn declarations() -> SetDescription {
     SetDescription::of(&agents_hub_nshm::registry()).expect("agents-hub registry")
@@ -116,61 +114,4 @@ fn structured_shot_turn_request_rejects_the_removed_deadline_field() {
             error.0
         );
     }
-}
-
-#[cfg(feature = "fixture")]
-#[tokio::test]
-async fn structured_shot_turn_request_uses_session_timeout_only() {
-    use agents_hub_nshm::{AgentsHub, ContractView, OpenOptions, Session, TurnRequestView};
-    use nsh_core::element::Instance;
-
-    use support::{JsonTestHost, noop_frame_callback};
-
-    let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
-    .await
-    .expect("open hub");
-    let hub = Instance::new(hub);
-    let view = AgentsHub::discover(hub.clone()).await.expect("discover");
-    let runtime = view
-        .runtimes
-        .into_iter()
-        .find(|runtime| runtime.entry == "fixture-scripted")
-        .expect("scripted runtime");
-    let session = AgentsHub::open_session(
-        hub.clone(),
-        runtime,
-        ContractView {
-            profile: agents_hub_nshm::SessionProfileView::StructuredShot,
-            permission_mode: None,
-            cwd: None,
-            timeout_ms: None,
-            model: None,
-            resume: None,
-            mcp_servers: None,
-        },
-    )
-    .await
-    .expect("structured shot session");
-    let session = Instance::new(session);
-    let host = JsonTestHost::new();
-    let request = TurnRequestView {
-        profile: Some(agents_hub_nshm::SessionProfileView::StructuredShot),
-        consent: None,
-        prompt: "task".to_owned(),
-        output_schema: Some(json!({"type": "object"})),
-    };
-    let outcome = Session::turn(
-        session.clone(),
-        request,
-        Some(noop_frame_callback(&host)),
-    )
-        .await
-        .expect("structured shot turn uses the session timeout");
-    assert_eq!(outcome.stop.reason, "end_turn");
-
-    Session::close(session).await.expect("close session");
-    AgentsHub::close(hub).await.expect("close hub");
 }

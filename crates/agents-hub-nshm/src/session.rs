@@ -7,17 +7,11 @@ use agents_hub::{
     Destination, FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession,
     StructuredShotTask, TurnFrame, TurnRequest,
 };
-#[cfg(feature = "fixture")]
-use nsh_core::element::JsObject;
 use nsh_core::element::{Callback, Instance, JsError, class};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use crate::events::{EventMapper, FrameView, MAX_BYTES_PER_TURN, MAX_FRAMES_PER_TURN};
-#[cfg(feature = "fixture")]
-use crate::latency;
-#[cfg(feature = "fixture")]
-use crate::latency::LatencyTurnView;
 use crate::views::{
     ReclaimProofView, SessionProfileView, TurnOutcomeView, TurnRequestView, refusal_to_js_error,
 };
@@ -43,19 +37,6 @@ pub struct Session {
     profile: SessionProfileView,
     cancel: Arc<AsyncMutex<Option<CancelState>>>,
     late_cancel_error: Arc<AsyncMutex<Option<Refused>>>,
-    #[cfg(feature = "fixture")]
-    latency: Arc<latency::LatencyState>,
-}
-
-/// Fixture-only counts of flushed RPC writes and their prompt subset.
-#[cfg(feature = "fixture")]
-#[derive(Debug, Clone, Copy, JsObject)]
-#[prop(exact)]
-pub struct RpcWriteView {
-    /// Total RPC lines flushed to the child process.
-    pub writes: u64,
-    /// RPC lines that carry a consumer prompt.
-    pub prompts: u64,
 }
 
 impl Session {
@@ -65,8 +46,6 @@ impl Session {
             profile,
             cancel: Arc::new(AsyncMutex::new(None)),
             late_cancel_error: Arc::new(AsyncMutex::new(None)),
-            #[cfg(feature = "fixture")]
-            latency: Arc::new(latency::LatencyState::default()),
         }
     }
 
@@ -149,15 +128,6 @@ impl Session {
         if this.is_disposed() {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
-        #[cfg(feature = "fixture")]
-        let (session, profile, latency) = this.with(|value| {
-            (
-                value.session.clone(),
-                value.profile.clone(),
-                value.latency.clone(),
-            )
-        });
-        #[cfg(not(feature = "fixture"))]
         let (session, profile) = this.with(|value| (value.session.clone(), value.profile.clone()));
         let request = Self::prepare_turn(&session, profile, request).await?;
         let (sender, mut receiver) = mpsc::unbounded_channel();
@@ -165,8 +135,6 @@ impl Session {
             sender,
             mapper: Mutex::new(EventMapper::default()),
             budget: Mutex::new(FrameBudget::default()),
-            #[cfg(feature = "fixture")]
-            latency: latency.frame_state(),
         };
         let turn = session.turn(request, &mut sink);
         tokio::pin!(turn);
@@ -178,29 +146,23 @@ impl Session {
                     let mapped = result
                         .map(TurnOutcomeView::from)
                         .map_err(refusal_to_js_error);
-                    #[cfg(feature = "fixture")]
-                    latency.finish();
                     receiver.close();
                     while let Ok(frame) = receiver.try_recv() {
                         if let Some(on_frame) = &on_frame {
                             on_frame.post(frame);
                         }
-                        #[cfg(feature = "fixture")]
-                        latency.post_enqueued();
+
                     }
                     return mapped;
                 }
                 frame = receiver.recv() => {
                     let Some(frame) = frame else {
-                        #[cfg(feature = "fixture")]
-                        latency.finish();
                         return turn.await.map(TurnOutcomeView::from).map_err(refusal_to_js_error);
                     };
                     if let Some(on_frame) = &on_frame {
                         on_frame.post(frame);
                     }
-                    #[cfg(feature = "fixture")]
-                    latency.post_enqueued();
+
                 }
             }
         }
@@ -216,11 +178,6 @@ impl Session {
             return Err(JsError::Type("Session is disposed".to_owned()));
         }
         let session = this.with(|value| value.session.clone());
-        #[cfg(feature = "fixture")]
-        let latency = this.with(|value| {
-            value.latency.cancel_started();
-            value.latency.clone()
-        });
         let cancel = this.with(|value| value.cancel.clone());
         let mut slot = cancel.lock().await;
         if slot
@@ -254,49 +211,9 @@ impl Session {
                 Some(Ok(())) | None => Err(refusal_to_js_error(Refused::from(Refusal::Timeout))),
             },
         };
-        #[cfg(feature = "fixture")]
-        latency.cancel_acknowledged();
         outcome
     }
 
-    /// Starts a fixture-only Rust monotonic clock for the next measured turn.
-    #[cfg(feature = "fixture")]
-    pub fn begin_latency_turn(this: Instance<Self>) -> Result<u64, JsError> {
-        this.with(|value| value.latency.begin())
-            .map_err(refusal_to_js_error)
-    }
-
-    /// Records a JavaScript acknowledgement on the active Rust clock.
-    #[cfg(feature = "fixture")]
-    pub fn ack_latency_frame(this: Instance<Self>, seq: u64) {
-        this.with(|value| value.latency.ack(seq));
-    }
-
-    /// Takes the completed fixture-only latency report.
-    #[cfg(feature = "fixture")]
-    pub fn take_latency_report(this: Instance<Self>) -> Option<LatencyTurnView> {
-        this.with(|value| value.latency.take())
-    }
-
-    /// Returns fixture-only transport write counts for an omp RPC session.
-    #[cfg(feature = "fixture")]
-    pub fn rpc_writes(this: Instance<Self>) -> Option<RpcWriteView> {
-        this.with(|value| {
-            let _session = value.session.as_ref();
-            #[cfg(feature = "omp-rpc")]
-            if let Some(driver) = _session
-                .as_any()
-                .downcast_ref::<agents_hub::OmpRpcSession>()
-            {
-                let observation = driver.rpc_writes();
-                return Some(RpcWriteView {
-                    writes: observation.writes(),
-                    prompts: observation.prompts(),
-                });
-            }
-            None
-        })
-    }
 
     /// Reclaims the session and returns the driver's real proof.
     ///
@@ -389,16 +306,9 @@ pub(crate) struct JsFrameSink {
     pub(crate) sender: mpsc::UnboundedSender<FrameView>,
     pub(crate) mapper: Mutex<EventMapper>,
     pub(crate) budget: Mutex<FrameBudget>,
-    #[cfg(feature = "fixture")]
-    pub(crate) latency: Option<Arc<latency::FrameMeasurement>>,
 }
 
 impl FrameSink for JsFrameSink {
-    #[cfg(feature = "fixture")]
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn push(&mut self, frame: TurnFrame) -> Result<(), Refused> {
         let mut mapper = self.mapper.lock().expect("event mapper poisoned");
         let frame = mapper.map(frame);
@@ -412,17 +322,13 @@ impl FrameSink for JsFrameSink {
         budget.frames = frames;
         budget.bytes = total_bytes;
         drop(budget);
-        #[cfg(feature = "fixture")]
-        if let Some(latency) = &self.latency {
-            latency.boundary(frame.seq());
-        }
         self.sender
             .send(frame)
             .map_err(|_| Refusal::Cancelled.into())
     }
 }
 
-#[cfg(all(test, feature = "fixture"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use agents_hub::supervise::{
@@ -567,10 +473,10 @@ mod tests {
         let request = || TurnRequestView {
             profile: Some(SessionProfileView::PureReasoning),
             consent: Some(crate::views::DestinationView {
-                provider: "fixture".to_owned(),
-                model_id: "fixture-model".to_owned(),
-                api: "fixture".to_owned(),
-                base_url: "https://fixture.invalid".to_owned(),
+                provider: "test".to_owned(),
+                model_id: "test-model".to_owned(),
+                api: "test".to_owned(),
+                base_url: "https://test.invalid".to_owned(),
             }),
             prompt: "{}".to_owned(),
             output_schema: None,
