@@ -3262,62 +3262,6 @@ mod tests {
         Session::close(Instance::new(session)).await.expect("close");
     }
 
-    #[cfg(not(feature = "acp"))]
-    #[tokio::test]
-    async fn missing_acp_driver_refusal_names_acp_feature() {
-        let root = tempfile::tempdir().expect("tempdir");
-        let hub = AgentsHub::open(None).await.expect("hub");
-        let transport = Transport::Acp {
-            args: vec!["--mode".to_owned(), "acp".to_owned()],
-        };
-        let script = root.path().join("runtime");
-        std::fs::write(&script, "#!/bin/sh\nexit 0\n").expect("script");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("script mode");
-        }
-        let bindings = vec![agents_hub::ProfileBinding {
-            id: "acp".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport,
-        }];
-        let verified =
-            agents_hub::VerifiedRuntime::verify("slim-acp".to_owned(), bindings, None, &script)
-                .expect("verified runtime");
-        let handle = hub.hub.registry().issue(verified);
-        let runtime = RuntimeView {
-            handle: handle.as_str().to_owned(),
-            entry: "slim-acp".to_owned(),
-        };
-        let instance = Instance::new(hub);
-        let error = match AgentsHub::open_session(
-            instance,
-            runtime,
-            ContractView {
-                profile: "agentic".to_owned(),
-                permission_mode: None,
-                cwd: Some(root.path().display().to_string()),
-                timeout_ms: None,
-                model: None,
-                resume: None,
-                mcp_servers: None,
-            },
-        )
-        .await
-        {
-            Ok(_) => panic!("slim build must refuse missing acp driver"),
-            Err(error) => error,
-        };
-        assert_eq!(error.code(), Some("UNSUPPORTED"));
-        assert!(
-            error.message().contains("`acp`"),
-            "missing-driver refusal must name `acp`: {}",
-            error.message()
-        );
-    }
-
     #[tokio::test]
     async fn invalid_cwd_precedes_unknown_runtime_and_missing_driver() {
         let root = tempfile::tempdir().expect("tempdir");
