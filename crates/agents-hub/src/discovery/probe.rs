@@ -236,7 +236,7 @@ async fn run_batch(
     };
     let read_result = tokio::time::timeout_at(deadline.into(), read).await;
     if read_result.is_err() {
-        process
+        let proof = process
             .reclaim(ReclaimRequest {
                 reason: ReclaimReason::Timeout,
                 abort: AbortObservation::NotRequested,
@@ -245,7 +245,11 @@ async fn run_batch(
             .await;
         return ShellAnswer::Failed(ProbeFailure {
             shell,
-            detail: format!("probe exceeded deadline {:?}", env.deadline),
+            detail: format!(
+                "probe exceeded deadline {:?}; reclaim cleanup={:?} proof={proof:?}",
+                env.deadline,
+                proof.class()
+            ),
         });
     }
     if output.len() > MAX_PROBE_STDOUT_BYTES {
