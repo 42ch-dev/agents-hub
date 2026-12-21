@@ -1287,7 +1287,7 @@ async fn permission_mode_on_pure_reasoning_is_invalid_input() {
     assert_eq!(error.code(), Some("INVALID_INPUT"));
     let error = match AgentsHub::open_session(
         instance.clone(),
-        runtime,
+        runtime.clone(),
         ContractView {
             profile: "pure_reasoning".to_owned(),
             permission_mode: None,
@@ -1307,6 +1307,28 @@ async fn permission_mode_on_pure_reasoning_is_invalid_input() {
         Err(error) => error,
     };
     assert_eq!(error.code(), Some("INVALID_INPUT"));
+    let error = match AgentsHub::open_session(
+        instance.clone(),
+        runtime,
+        ContractView {
+            profile: "structured_shot".to_owned(),
+            permission_mode: None,
+            cwd: None,
+            timeout_ms: None,
+            model: Some(agents_hub_nshm::ModelSelectionView {
+                provider: Some("provider".to_owned()),
+                model_id: "model".to_owned(),
+            }),
+            resume: None,
+            mcp_servers: None,
+        },
+    )
+    .await
+    {
+        Ok(_) => panic!("model on unsupported structured shot driver must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), Some("UNSUPPORTED"));
     AgentsHub::close(instance).await.expect("close hub");
 }
 

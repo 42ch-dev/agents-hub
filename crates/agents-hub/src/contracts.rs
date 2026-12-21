@@ -246,7 +246,7 @@ impl From<SessionProfile> for String {
     }
 }
 
-/// A model and optional provider override for an agentic session.
+/// A model and optional provider override for an agentic or structured-shot session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSelection {
     /// Provider identifier; the runtime default applies when absent.
@@ -592,7 +592,7 @@ pub struct SessionOptions {
     pub cwd: PathBuf,
     /// Wall-clock bound for one turn when set.
     pub timeout: Option<Duration>,
-    /// Optional model and provider override for an agentic session.
+    /// Optional model and provider override for an agentic or structured-shot session.
     pub model: Option<ModelSelection>,
     /// Optional token identifying a prior session to resume.
     pub resume: Option<String>,

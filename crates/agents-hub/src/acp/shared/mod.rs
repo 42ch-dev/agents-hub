@@ -43,8 +43,8 @@ use crate::supervise::env::{acp_spawn_env_key_allowed, credential_shaped_env_key
 
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
-const SESSION_BUDGET: Duration = Duration::from_secs(5);
-const HANDSHAKE_BUDGET: Duration = Duration::from_secs(30);
+const SESSION_BUDGET: Duration = Duration::from_secs(30);
+const HANDSHAKE_BUDGET: Duration = Duration::from_secs(45);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
 
