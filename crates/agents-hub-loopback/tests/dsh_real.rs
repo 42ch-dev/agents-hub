@@ -13,7 +13,7 @@ use std::time::Duration;
 use agents_hub::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
 use agents_hub::{DshApi, DshDriver, DshModelConfig};
 use agents_hub::{
-    FrameSink, PermissionMode, ProfileBinding, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
+    Driver, FrameSink, PermissionMode, ProfileBinding, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
     Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
     VerifiedRuntime,
 };
@@ -323,7 +323,7 @@ async fn runtime_open(
     runtime: &DshRuntime,
     server: &LoopbackServer,
     label: &str,
-) -> io::Result<(Box<agents_hub::DshSession>, PathBuf, PrivateHome)> {
+) -> io::Result<(Box<dyn Session>, PathBuf, PrivateHome)> {
     let home = PrivateHome::new(label)?;
     let dir = home.0.path().join("run");
     fs::create_dir_all(&dir)?;
@@ -335,7 +335,7 @@ async fn runtime_open(
     })
     .expect("validated loopback config");
     let session = driver
-        .open_concrete(
+        .open(
             &runtime.handle,
             &runtime.registry,
             SessionOptions {
@@ -609,10 +609,7 @@ async fn real_dsh_loopback_turn_cancel_and_reclaim() {
         ReclaimClass::Cancelled,
         "cancelled turn proof classification: {proof:?}"
     );
-    let proof_after_close = turn_session
-        .reclaim_proof()
-        .await
-        .expect("cached reclaim proof");
+    let proof_after_close = turn_session.close().await.expect("cached reclaim proof");
     assert_clean_proof(&proof_after_close);
     assert_eq!(
         proof_after_close, proof,

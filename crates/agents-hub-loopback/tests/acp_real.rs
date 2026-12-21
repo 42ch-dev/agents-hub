@@ -394,7 +394,7 @@ async fn open_session(
     let driver = AcpDriver::new();
     timeout(
         OPEN_BUDGET,
-        driver.open_session(
+        driver.open(
             &handle,
             &registry,
             SessionOptions {
@@ -405,7 +405,6 @@ async fn open_session(
     )
     .await
     .map_err(|_| OpenTimeout)?
-    .map(|session| Box::new(session) as Box<dyn Session>)
     .map_err(|error| OpenRefused {
         code: error.code,
         message: error.message,

@@ -12,13 +12,12 @@ use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimReason,
-    ReclaimRequest, Supervisor, TreeExit,
+    Cleanup, LeaderExit, ReclaimClass, ReclaimReason, Supervisor, TreeExit,
 };
 use agents_hub::{
     AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, CatalogBinding, ClientInfo, Driver,
     DriverId, FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
 };
 use tempfile::TempDir;
@@ -269,22 +268,6 @@ impl Collector {
     }
 }
 
-fn fast_budget() -> ReclaimBudget {
-    ReclaimBudget {
-        term_grace: Duration::from_millis(15),
-        kill_grace: Duration::from_millis(500),
-        poll: Duration::from_millis(2),
-    }
-}
-
-fn reclaim_request(reason: ReclaimReason, abort: AbortObservation) -> ReclaimRequest {
-    ReclaimRequest {
-        reason,
-        abort,
-        budget: fast_budget(),
-    }
-}
-
 fn declared() -> Capabilities {
     Capabilities {
         streaming: true,
@@ -428,7 +411,7 @@ async fn silent_peer_handshakes_time_out_and_are_reclaimed() {
 
     let refusal = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
@@ -483,7 +466,7 @@ async fn cancel_returns_timeout_when_turn_ignores_cancel() {
     let session = Arc::new(
         harness
             .driver
-            .open_session(
+            .open(
                 &harness.runtime,
                 &harness.registry,
                 harness.options(PermissionMode::DenyAll),
@@ -519,13 +502,7 @@ async fn cancel_returns_timeout_when_turn_ignores_cancel() {
         elapsed >= Duration::from_millis(4900) && elapsed < Duration::from_secs(8),
         "cancel wait elapsed {elapsed:?}"
     );
-    let proof = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Timeout,
-            AbortObservation::Requested,
-        ))
-        .await
-        .expect("reclaim proof");
+    let proof = session.close().await.expect("close after ignored cancel");
     assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
     let joined = tokio::time::timeout(Duration::from_secs(3), turn_task)
         .await
@@ -648,7 +625,7 @@ async fn permission_mode_decides_turn_by_option_kind() {
     let harness = Harness::new("permission").await;
     let session = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::AllowAll),
@@ -665,16 +642,11 @@ async fn permission_mode_decides_turn_by_option_kind() {
         .await
         .expect("allowed turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    let _ = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Shutdown,
-            AbortObservation::NotRequested,
-        ))
-        .await;
+    let _ = session.close().await;
 
     let denying = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
@@ -691,13 +663,7 @@ async fn permission_mode_decides_turn_by_option_kind() {
         .await
         .expect("denied turn");
     assert_eq!(outcome.stop, StopReason::Cancelled);
-    let proof = denying
-        .reclaim(reclaim_request(
-            ReclaimReason::Shutdown,
-            AbortObservation::NotRequested,
-        ))
-        .await
-        .expect("reclaim proof");
+    let proof = denying.close().await.expect("close denying session");
     assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
 }
 
@@ -707,7 +673,7 @@ async fn deadline_then_cancel_settles_cancelled() {
     let session = Arc::new(
         harness
             .driver
-            .open_session(
+            .open(
                 &harness.runtime,
                 &harness.registry,
                 harness.options(PermissionMode::DenyAll),
@@ -743,21 +709,9 @@ async fn deadline_then_cancel_settles_cancelled() {
         .expect("turn task join");
     let outcome = joined.expect("turn outcome");
     assert_eq!(outcome.stop, StopReason::Cancelled);
-    let proof = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Cancelled,
-            AbortObservation::Observed,
-        ))
-        .await
-        .expect("reclaim proof");
-    assert_eq!(proof.class(), ReclaimClass::Cancelled);
-    assert_eq!(proof.abort, AbortObservation::Observed);
-    assert_eq!(
-        proof.cleanup,
-        Cleanup::Done {
-            escalated_to_kill: false
-        }
-    );
+    let proof = session.close().await.expect("close cancelled session");
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
 }
 
 #[tokio::test]
@@ -766,7 +720,7 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
     let session = Arc::new(
         harness
             .driver
-            .open_session(
+            .open(
                 &harness.runtime,
                 &harness.registry,
                 harness.options(PermissionMode::DenyAll),
@@ -796,27 +750,11 @@ async fn hang_ignore_cancel_is_ended_by_reclaim_ladder() {
         cancel.is_err(),
         "ignore-cancel fixture must not settle protocol cancel"
     );
-    let proof = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Timeout,
-            AbortObservation::Requested,
-        ))
-        .await
-        .expect("reclaim proof");
-    assert_eq!(proof.class(), ReclaimClass::Timeout);
-    assert_eq!(proof.reason, ReclaimReason::Timeout);
-    assert_eq!(proof.abort, AbortObservation::Requested);
-    assert_eq!(proof.leader_exit, LeaderExit::Exited);
-    assert_eq!(
-        proof.cleanup,
-        Cleanup::Done {
-            escalated_to_kill: false
-        }
-    );
-    assert!(matches!(
-        proof.tree_exit,
-        TreeExit::Gone | TreeExit::ZombiesOnly
-    ));
+    let proof = session.close().await.expect("close ignore-cancel session");
+    assert_eq!(proof.reason, ReclaimReason::Shutdown);
+    assert!(matches!(proof.leader_exit, LeaderExit::Exited | LeaderExit::Gone));
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
     let joined = tokio::time::timeout(Duration::from_secs(3), turn_task)
         .await
         .expect("turn task ends after reclaim")
@@ -829,20 +767,14 @@ async fn ignore_term_escalates_to_sigkill() {
     let harness = Harness::new("ignore-term").await;
     let session = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
         )
         .await
         .expect("open ignore-term session");
-    let proof = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Shutdown,
-            AbortObservation::NotRequested,
-        ))
-        .await
-        .expect("reclaim proof");
+    let proof = session.close().await.expect("close ignore-term session");
     assert_eq!(proof.leader_exit, LeaderExit::Exited);
     assert_eq!(
         proof.cleanup,
@@ -861,7 +793,7 @@ async fn close_after_handshake_deadline_keeps_independent_budget_and_cached_proo
     let harness = Harness::new("ignore-term").await;
     let session = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
@@ -886,7 +818,7 @@ async fn repeated_close_returns_the_first_reclaim_proof() {
     let harness = Harness::new("ignore-term").await;
     let session = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
@@ -899,14 +831,8 @@ async fn repeated_close_returns_the_first_reclaim_proof() {
         second, first,
         "repeat close fabricated or replaced survivor evidence"
     );
-    let reclaimed = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Timeout,
-            AbortObservation::Requested,
-        ))
-        .await
-        .expect("repeated reclaim");
-    assert_eq!(reclaimed, first, "repeat reclaim replaced the first proof");
+    let reclaimed = session.close().await.expect("repeated close");
+    assert_eq!(reclaimed, first, "repeat close replaced the first proof");
 }
 
 #[tokio::test]
@@ -914,7 +840,7 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
     let harness = Harness::new("child 30").await;
     let session = harness
         .driver
-        .open_session(
+        .open(
             &harness.runtime,
             &harness.registry,
             harness.options(PermissionMode::DenyAll),
@@ -944,15 +870,9 @@ async fn child_survivor_is_reclaimed_with_its_tree() {
         .expect("child pid");
     assert_ne!(leader, child);
     assert!(pid_is_live(child), "child must be alive before reclaim");
-    let proof = session
-        .reclaim(reclaim_request(
-            ReclaimReason::Cancelled,
-            AbortObservation::Observed,
-        ))
-        .await
-        .expect("reclaim proof");
+    let proof = session.close().await.expect("close child session");
     assert_eq!(proof.pgid, Some(leader));
-    assert_eq!(proof.class(), ReclaimClass::Cancelled);
+    assert_eq!(proof.class(), ReclaimClass::Reclaimed);
     assert!(matches!(
         proof.leader_exit,
         LeaderExit::Exited | LeaderExit::Gone
@@ -998,7 +918,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                 harness.set_plan("echo 1 4");
                 let session = harness
                     .driver
-                    .open_session(
+                    .open(
                         &harness.runtime,
                         &harness.registry,
                         harness.options(PermissionMode::DenyAll),
@@ -1015,13 +935,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                     .await
                     .expect("echo cycle turn");
                 assert_eq!(outcome.stop, StopReason::EndTurn);
-                let proof = session
-                    .reclaim(reclaim_request(
-                        ReclaimReason::Shutdown,
-                        AbortObservation::NotRequested,
-                    ))
-                    .await
-                    .expect("reclaim proof");
+                let proof = session.close().await.expect("close echo cycle");
                 assert_eq!(
                     proof.cleanup,
                     Cleanup::Done {
@@ -1035,7 +949,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                 let session = Arc::new(
                     harness
                         .driver
-                        .open_session(
+                        .open(
                             &harness.runtime,
                             &harness.registry,
                             harness.options(PermissionMode::DenyAll),
@@ -1067,13 +981,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                     .expect("join")
                     .expect("turn");
                 assert_eq!(outcome.stop, StopReason::Cancelled);
-                let proof = session
-                    .reclaim(reclaim_request(
-                        ReclaimReason::Cancelled,
-                        AbortObservation::Observed,
-                    ))
-                    .await
-                    .expect("reclaim proof");
+                let proof = session.close().await.expect("close cancel cycle");
                 assert_eq!(
                     proof.cleanup,
                     Cleanup::Done {
@@ -1087,7 +995,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                 let session = Arc::new(
                     harness
                         .driver
-                        .open_session(
+                        .open(
                             &harness.runtime,
                             &harness.registry,
                             harness.options(PermissionMode::DenyAll),
@@ -1113,13 +1021,7 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
                 });
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 let _ = tokio::time::timeout(Duration::from_millis(20), session.cancel()).await;
-                let proof = session
-                    .reclaim(reclaim_request(
-                        ReclaimReason::Timeout,
-                        AbortObservation::Requested,
-                    ))
-                    .await
-                    .expect("reclaim proof");
+                let proof = session.close().await.expect("close kill cycle");
                 assert_eq!(
                     proof.cleanup,
                     Cleanup::Done {
@@ -1152,6 +1054,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         .await
         .expect("open slow ACP session");
     let sink = Collector::default();
+    let started = Instant::now();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
@@ -1161,6 +1064,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         )
         .await
         .expect("45s ACP turn must succeed under 120s timeout");
+    assert!(started.elapsed() >= Duration::from_secs(40));
     assert_eq!(outcome.stop, StopReason::EndTurn);
     session.close().await.expect("close slow session");
 
@@ -1673,6 +1577,23 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
 }
 
 #[tokio::test]
+async fn direct_open_rejects_zero_and_misplaced_options_and_enforces_timeout() {
+    let harness = Harness::new("caps").await;
+    for options in [
+        SessionOptions { timeout: Some(Duration::ZERO), ..harness.options(PermissionMode::DenyAll) },
+        SessionOptions { profile: SessionProfile::PureReasoning, permission_mode: PermissionMode::AllowAll, ..harness.options(PermissionMode::DenyAll) },
+    ] {
+        let error = harness.driver.open(&harness.runtime, &harness.registry, options).await.map(|_| ()).expect_err("invalid direct ACP option");
+        assert_eq!(error.code, Refusal::InvalidInput);
+    }
+    harness.set_plan("slow 45");
+    let session = harness.driver.open(&harness.runtime, &harness.registry, SessionOptions { timeout: Some(Duration::from_millis(200)), ..harness.options(PermissionMode::DenyAll) }).await.expect("bounded ACP session");
+    let error = session.turn(TurnRequest::Agentic { prompt: "slow".to_owned() }, &Collector::default()).await.expect_err("short ACP timeout");
+    assert_eq!(error.code, Refusal::Timeout);
+    assert!(matches!(session.close().await.expect("close").cleanup, Cleanup::Done { .. }));
+}
+
+#[tokio::test]
 async fn direct_open_validates_resume_and_mcp_before_spawn() {
     let harness = Harness::new("caps").await;
     let cases = [
@@ -1732,7 +1653,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
     for (label, options) in cases {
         let error = harness
             .driver
-            .open_session(&harness.runtime, &harness.registry, options)
+            .open(&harness.runtime, &harness.registry, options)
             .await
             .map(|_| ())
             .expect_err(label);

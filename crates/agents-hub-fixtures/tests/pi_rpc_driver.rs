@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
@@ -907,6 +907,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         .await
         .expect("open bounded pi session");
     let recorder = Recorder::default();
+    let started = Instant::now();
     let outcome = session
         .turn(
             TurnRequest::Agentic {
@@ -916,6 +917,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         )
         .await
         .expect("45s pi turn must succeed under 120s timeout");
+    assert!(started.elapsed() >= Duration::from_secs(40));
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_clean_proof(&session.close().await.expect("close"));
     let dir = fixture.run_dir("hang-turn");

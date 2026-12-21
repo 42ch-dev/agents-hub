@@ -16,7 +16,7 @@ use agents_hub::manifest::Manifest;
 use agents_hub::supervise::Supervisor;
 use agents_hub::supervise::{Cleanup, TreeExit};
 use agents_hub::{
-    PermissionMode, ProfileBinding, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
+    Driver, PermissionMode, ProfileBinding, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
     SessionProfile,
 };
 use tempfile::TempDir;
@@ -233,7 +233,7 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
                     permission_mode: PermissionMode::DenyAll,
                     ..SessionOptions::new(cwd.path().to_path_buf())
                 };
-                match driver.open_session(&runtime, &registry, options).await {
+                match driver.open(&runtime, &registry, options).await {
                     Ok(session) => {
                         let handshake_ms = handshake_started.elapsed().as_millis();
                         let close_started = Instant::now();

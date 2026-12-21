@@ -21,7 +21,7 @@ use agents_hub::manifest::Manifest;
 use agents_hub::supervise::{AbortObservation, ReclaimRequest, Supervisor};
 use agents_hub::{
     CatalogBinding, Driver, PermissionMode, ProfileBinding, Refusal, RuntimeHandle,
-    RuntimeRegistry, Session, SessionOptions, SessionProfile, VerifiedRuntime,
+    RuntimeRegistry, SessionOptions, SessionProfile, VerifiedRuntime,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, ReadBuf};
@@ -183,7 +183,7 @@ async fn no_first_byte_times_out_at_startup_stage() {
     let started = Instant::now();
     let refusal = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .open(&harness.runtime, &harness.registry, harness.options())
         .await
         .err()
         .expect("silent session must time out");
@@ -241,7 +241,7 @@ async fn delayed_first_byte_near_three_seconds_succeeds_for_probe_and_open() {
     let started = Instant::now();
     let session = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .open(&harness.runtime, &harness.registry, harness.options())
         .await
         .expect("delayed first byte near 3s must succeed for open");
     let elapsed = started.elapsed();
@@ -291,7 +291,7 @@ async fn delayed_session_new_times_out_at_session_new_stage() {
     let started = Instant::now();
     let refusal = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .open(&harness.runtime, &harness.registry, harness.options())
         .await
         .err()
         .expect("delayed session/new must time out");
@@ -332,7 +332,7 @@ async fn delayed_initialize_inside_bound_succeeds() {
 
     let session = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .open(&harness.runtime, &harness.registry, harness.options())
         .await
         .expect("session within bound succeeds");
     session.close().await.expect("session closes");
@@ -350,7 +350,7 @@ async fn wrong_protocol_version_is_protocol_error() {
 
     let refusal = harness
         .driver
-        .open_session(&harness.runtime, &harness.registry, harness.options())
+        .open(&harness.runtime, &harness.registry, harness.options())
         .await
         .err()
         .expect("wrong version must fail session open");
@@ -990,7 +990,7 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
     let started = Instant::now();
     let total_deadline = started + Duration::from_secs(10);
     let result = driver
-        .open_session(
+        .open(
             &target.runtime,
             &target.registry,
             SessionOptions {
@@ -1004,17 +1004,9 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
         Ok(session) => {
             let shutdown_started = Instant::now();
             let remaining = total_deadline.saturating_duration_since(Instant::now());
-            let close = session
-                .reclaim(ReclaimRequest {
-                    reason: agents_hub::supervise::ReclaimReason::Shutdown,
-                    abort: AbortObservation::NotRequested,
-                    budget: agents_hub::supervise::ReclaimBudget {
-                        term_grace: remaining * 4 / 5,
-                        kill_grace: remaining - remaining * 4 / 5,
-                        poll: Duration::from_millis(20),
-                    },
-                })
-                .await;
+            let close = tokio::time::timeout(remaining, session.close())
+                .await
+                .unwrap_or_else(|_| Err(agents_hub::Refusal::Timeout.into()));
             let shutdown_ms = shutdown_started.elapsed().as_millis();
             if Instant::now() >= total_deadline {
                 println!(

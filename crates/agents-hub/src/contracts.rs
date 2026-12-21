@@ -896,7 +896,8 @@ pub trait Driver: Send + Sync {
         let session = self.open_raw(runtime, registry, options).await?;
         Ok(Box::new(crate::hub::BoundedSession::new(session, timeout)))
     }
-    /// Opens the raw driver session without admission or timeout wrapping.
+    /// Raw internal seam: opens the driver session without admission or
+    /// timeout wrapping. Callers must use [`Driver::open`].
     ///
     /// # Errors
     ///

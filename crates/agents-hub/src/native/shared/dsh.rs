@@ -1521,23 +1521,6 @@ impl DshDriver {
     }
 }
 
-impl DshDriver {
-    /// Opens a concrete fixture session for lifecycle evidence.
-    ///
-    /// # Errors
-    /// Returns the same refusals as [`Driver::open`].
-    pub async fn open_concrete(
-        &self,
-        runtime: &RuntimeHandle,
-        registry: &RuntimeRegistry,
-        options: SessionOptions,
-    ) -> Result<Box<DshSession>, Refused> {
-        Ok(Box::new(
-            self.open_session(runtime, registry, options).await?,
-        ))
-    }
-}
-
 fn map_event(event: &Value, sink: &dyn FrameSink) -> Result<Option<TurnOutcome>, Refused> {
     let Some(kind) = event.get("type").and_then(Value::as_str) else {
         return Err(protocol_error("session event type is missing or invalid"));

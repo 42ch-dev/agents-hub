@@ -669,12 +669,12 @@ impl AcpDriver {
         }
     }
 
-    /// Opens a session returning the concrete session with its reclaim handle.
+    /// Opens the concrete ACP session behind [`Driver::open`].
     ///
     /// # Errors
     ///
     /// Returns a deterministic refusal when the runtime cannot be resolved, spawned or handshaken.
-    pub async fn open_session(
+    async fn open_session(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
@@ -1126,6 +1126,10 @@ impl AcpSession {
 
 #[async_trait::async_trait]
 impl Session for AcpSession {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn id(&self) -> SessionHandle {
         self.id.clone()
     }

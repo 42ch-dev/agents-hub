@@ -1796,6 +1796,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         .await
         .expect("open bounded omp session");
     let recorder = Recorder::default();
+    let started = Instant::now();
     let outcome = session
         .turn(
             TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
@@ -1803,6 +1804,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         )
         .await
         .expect("45s omp turn must succeed under 120s timeout");
+    assert!(started.elapsed() >= Duration::from_secs(40));
     assert_eq!(outcome.stop, StopReason::EndTurn);
     assert_clean_proof(&session.close().await.expect("close"));
     let dir = fixture.run_dir("timeout-result");
