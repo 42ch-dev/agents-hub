@@ -2063,6 +2063,7 @@ mod tests {
                 "structuredShotSupport": {
                     "outputSchema": "unobserved",
                 },
+                "hostAuth": "unobserved",
             })
         );
         let rpc = &view.profile_bindings[1];
@@ -2250,6 +2251,7 @@ mod tests {
                     "structuredShotSupport": {
                         "outputSchema": "protocol_unsupported",
                     },
+                    "hostAuth": "unobserved",
                 }],
                 "catalogAvailable": false,
                 "catalogSource": null,
@@ -2285,6 +2287,7 @@ mod tests {
                     "structuredShotSupport": {
                         "outputSchema": "protocol_unsupported",
                     },
+                    "hostAuth": "unobserved",
                 }],
                 "catalogAvailable": false,
                 "catalogSource": null,
