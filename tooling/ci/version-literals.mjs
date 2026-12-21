@@ -48,7 +48,7 @@ function loadLiveVersions(root) {
     for (const entry of readManifestVersions(manifestText, target.crate)) {
       sdkVersions.set(entry.version, target.crate);
     }
-    if (target.pinStyle === 'caret-minor') {
+    if (target.pinStyle === 'caret' || target.pinStyle === 'caret-minor') {
       for (const ver of readLockfileVersions(lockText, target.crate)) {
         sdkVersions.set(ver, target.crate);
       }

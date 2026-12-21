@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Daily Rust SDK update scanner and exact-pin manifest updater.
+// Daily Rust SDK update scanner and SemVer caret manifest updater.
 //
 //   node tooling/ci/sdk-updates.mjs check [--crate <name>] [--json] [--root <dir>]
 //   node tooling/ci/sdk-updates.mjs apply --crate <name> --version <x.y.z> [--root <dir>]
@@ -13,14 +13,16 @@ const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..'
 const USER_AGENT = 'agents-hub-sdk-updater (https://github.com/42ch-dev/agents-hub)';
 
 // Rust SDKs tracked by the daily updater workflow.
-// `pinStyle: 'exact'` maintains `=X.Y.Z` pins in manifests.
+// `pinStyle: 'caret'` compares against `Cargo.lock`, keeps `X.Y.Z` untouched
+// for in-range updates, and bumps `X.Y.Z` (plain caret, never `=`) when a new
+// version falls outside the caret range or migrates a legacy `=X.Y.Z` pin.
 // `pinStyle: 'caret-minor'` compares against `Cargo.lock`, keeps `X.Y` untouched
 // for in-range updates, and bumps `X.Y` when a new minor/major release ships.
 export const TARGET_SDKS = [
   {
     crate: 'claude-codes',
     label: 'Claude Code',
-    pinStyle: 'exact',
+    pinStyle: 'caret',
     manifests: ['crates/agents-hub/Cargo.toml'],
     feature: 'claude',
     notes: [
@@ -43,7 +45,7 @@ export const TARGET_SDKS = [
   {
     crate: 'deepseek-harness-sdk',
     label: 'DSH',
-    pinStyle: 'exact',
+    pinStyle: 'caret',
     manifests: ['crates/agents-hub/Cargo.toml'],
     feature: 'dsh',
     notes: [
@@ -53,7 +55,7 @@ export const TARGET_SDKS = [
   {
     crate: 'agent-client-protocol',
     label: 'ACP',
-    pinStyle: 'exact',
+    pinStyle: 'caret',
     manifests: [
       'crates/agents-hub/Cargo.toml',
       'crates/agents-hub-fixtures/Cargo.toml',
@@ -66,6 +68,7 @@ export const TARGET_SDKS = [
 ];
 
 const STABLE_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const CARET_SEMVER = /^\^?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const MINOR_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const DEP_SECTION_RE =
   /^(?:dependencies|dev-dependencies|build-dependencies|workspace\.dependencies|target\..+\.(?:dependencies|dev-dependencies|build-dependencies))$/;
@@ -74,8 +77,30 @@ export function isStableSemver(value) {
   return typeof value === 'string' && STABLE_SEMVER.test(value);
 }
 
+export function isCaretSemver(value) {
+  return typeof value === 'string' && CARET_SEMVER.test(value);
+}
+
 export function isMinorSemver(value) {
   return typeof value === 'string' && MINOR_SEMVER.test(value);
+}
+
+// Cargo caret semantics for full X.Y.Z requirements:
+// - `X.Y.Z` (X > 0): matches >=X.Y.Z, <(X+1).0.0
+// - `0.Y.Z` (Y > 0): matches >=0.Y.Z, <0.(Y+1).0
+// - `0.0.Z`: matches ==0.0.Z
+export function matchesCaret(caretReq, version) {
+  if (!isCaretSemver(caretReq) || !isStableSemver(version)) return false;
+  const normalized = caretReq.startsWith('^') ? caretReq.slice(1) : caretReq;
+  const [reqMaj, reqMin, reqPatch] = normalized.split('.').map(Number);
+  const [maj, min, patch] = version.split('.').map(Number);
+  if (reqMaj > 0) {
+    return maj === reqMaj && (min > reqMin || (min === reqMin && patch >= reqPatch));
+  }
+  if (reqMin > 0) {
+    return maj === 0 && min === reqMin && patch >= reqPatch;
+  }
+  return maj === 0 && min === 0 && patch === reqPatch;
 }
 
 export function matchesCaretMinor(minorReq, version) {
@@ -148,25 +173,25 @@ function isDepSection(section) {
 }
 
 /**
- * Rewrite exact (`=X.Y.Z`) or caret-minor (`X.Y`) version entries for `crate`
- * inside TOML dependency tables. Preserves comments, formatting, inline-table
- * fields, and line endings.
+ * Rewrite caret (`X.Y.Z`) or caret-minor (`X.Y`) version entries for `crate`
+ * inside TOML dependency tables. Never emits exact `=` pins. Preserves
+ * comments, formatting, inline-table fields, and line endings.
  */
-export function rewriteManifestVersion(tomlText, crate, newVersion, { pinStyle = 'exact' } = {}) {
-  const formattedVersion =
-    pinStyle === 'caret-minor'
-      ? (() => {
-          if (!isMinorSemver(newVersion)) {
-            throw new Error(`Invalid target minor version ${JSON.stringify(newVersion)}; expected X.Y`);
-          }
-          return newVersion;
-        })()
-      : (() => {
-          if (!isStableSemver(newVersion)) {
-            throw new Error(`Invalid target version ${JSON.stringify(newVersion)}; expected stable X.Y.Z`);
-          }
-          return `=${newVersion}`;
-        })();
+export function rewriteManifestVersion(tomlText, crate, newVersion, { pinStyle = 'caret' } = {}) {
+  let formattedVersion;
+  if (pinStyle === 'caret-minor') {
+    if (!isMinorSemver(newVersion)) {
+      throw new Error(`Invalid target minor version ${JSON.stringify(newVersion)}; expected X.Y`);
+    }
+    formattedVersion = newVersion;
+  } else if (pinStyle === 'caret') {
+    if (!isStableSemver(newVersion)) {
+      throw new Error(`Invalid target version ${JSON.stringify(newVersion)}; expected stable X.Y.Z`);
+    }
+    formattedVersion = newVersion;
+  } else {
+    throw new Error(`Unsupported pinStyle ${JSON.stringify(pinStyle)}; expected 'caret' or 'caret-minor'`);
+  }
   const eol = tomlText.includes('\r\n') ? '\r\n' : '\n';
   const lines = tomlText.split(/\r?\n/);
   const keyPat = `(?:${escapeRegExp(crate)}|"${escapeRegExp(crate)}")`;
@@ -358,9 +383,10 @@ export async function checkSdkUpdates({
     let manifestVersion = rawEntries[0].raw;
 
     if (target.pinStyle === 'caret-minor') {
-      if (!isMinorSemver(current)) {
+      const invalid = rawEntries.find((entry) => !isMinorSemver(entry.raw.replace(/^\^/, '')));
+      if (invalid) {
         throw new Error(
-          `Current manifest version for ${target.crate} is not an X.Y caret pin: ${JSON.stringify(manifestVersion)}`,
+          `Current manifest version for ${target.crate} is not an X.Y caret requirement: ${JSON.stringify(invalid.raw)}`,
         );
       }
       const lockText = readFileSync(join(root, 'Cargo.lock'), 'utf8');
@@ -381,10 +407,33 @@ export async function checkSdkUpdates({
           `Locked version ${current} for ${target.crate} does not satisfy manifest requirement ${distinct[0]}`,
         );
       }
-    } else if (!isStableSemver(current)) {
-      throw new Error(
-        `Current version for ${target.crate} is not a stable X.Y.Z pin: ${JSON.stringify(manifestVersion)}`,
-      );
+    } else if (target.pinStyle === 'caret') {
+      const invalid = rawEntries.find((entry) => !isCaretSemver(entry.raw));
+      if (invalid) {
+        throw new Error(
+          `Current manifest version for ${target.crate} is not a caret X.Y.Z requirement: ${JSON.stringify(invalid.raw)}`,
+        );
+      }
+      const lockText = readFileSync(join(root, 'Cargo.lock'), 'utf8');
+      const lockVersions = [...new Set(readLockfileVersions(lockText, target.crate))];
+      if (lockVersions.length !== 1) {
+        throw new Error(
+          `Expected exactly one locked version for ${target.crate} in Cargo.lock, found: ${lockVersions.join(', ') || 'none'}`,
+        );
+      }
+      current = lockVersions[0];
+      if (!isStableSemver(current)) {
+        throw new Error(
+          `Locked version for ${target.crate} is not a stable X.Y.Z: ${JSON.stringify(current)}`,
+        );
+      }
+      if (!matchesCaret(distinct[0], current)) {
+        throw new Error(
+          `Locked version ${current} for ${target.crate} does not satisfy manifest requirement ${distinct[0]}`,
+        );
+      }
+    } else {
+      throw new Error(`Unsupported pinStyle ${JSON.stringify(target.pinStyle)} for ${target.crate}`);
     }
 
     const { latest, updatedAt, repository } = await fetchLatestStableVersion(target.crate, fetchImpl);
@@ -424,7 +473,13 @@ export function applySdkUpdate({ root = DEFAULT_ROOT, crate, version }) {
       if (existing.length === 0) {
         throw new Error(`Dependency ${target.crate} not found in ${relPath}`);
       }
-      if (existing.every((entry) => matchesCaretMinor(entry.version, version))) {
+      if (
+        existing.every(
+          (entry) =>
+            isMinorSemver(entry.raw.replace(/^\^/, '')) &&
+            matchesCaretMinor(entry.version, version),
+        )
+      ) {
         continue;
       }
       const nextMinor = toMinorSemver(version);
@@ -443,8 +498,17 @@ export function applySdkUpdate({ root = DEFAULT_ROOT, crate, version }) {
       continue;
     }
 
+    const existing = readManifestVersions(original, target.crate);
+    if (existing.length === 0) {
+      throw new Error(`Dependency ${target.crate} not found in ${relPath}`);
+    }
+    if (
+      existing.every((entry) => isCaretSemver(entry.raw) && matchesCaret(entry.raw, version))
+    ) {
+      continue;
+    }
     const result = rewriteManifestVersion(original, target.crate, version, {
-      pinStyle: 'exact',
+      pinStyle: 'caret',
     });
     if (result.text !== original) {
       writeFileSync(fullPath, result.text, 'utf8');
@@ -452,7 +516,7 @@ export function applySdkUpdate({ root = DEFAULT_ROOT, crate, version }) {
         manifest: relPath,
         count: result.count,
         previousVersions: result.previousVersions,
-        nextVersion: `=${version}`,
+        nextVersion: version,
       });
     }
   }
