@@ -1,4 +1,5 @@
 import { AgentsHub } from "agents-hub";
+import { DevAgentsHub } from "agents-hub-dev";
 import type {
   CapabilitySupportView,
   CapabilityView,
@@ -18,7 +19,7 @@ import type {
   TurnOutcomeView,
   TurnRequestView,
 } from "agents-hub";
-import { signal } from "nsh";
+import { appInfo, host, signal } from "nsh";
 import type { Signal } from "nsh";
 import { t } from "nsh/i18n";
 import {
@@ -116,6 +117,13 @@ export interface WorkbenchStore {
 
 const PROFILE_PREFERENCE: Profile[] = ["agentic", "pure_reasoning", "structured_shot"];
 const LOOPBACK_PROFILE_PREFERENCE: Profile[] = ["pure_reasoning", "agentic", "structured_shot"];
+
+async function openWorkbenchHub(): Promise<AgentsHub> {
+  if (appInfo().development || host.params.devBackend === true) {
+    return (await DevAgentsHub.open()) as unknown as AgentsHub;
+  }
+  return AgentsHub.open();
+}
 
 function toRefusal(error: unknown): RefusalView {
   const refusal = AgentsHub.parseRefusal(error);
@@ -480,7 +488,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         }
         if (disposed || token !== discoverToken) return;
       } else {
-        const pending = (openHub ?? (() => AgentsHub.open()))();
+        const pending = (openHub ?? openWorkbenchHub)();
         hubOpening = pending;
         try {
           const opened = await pending;

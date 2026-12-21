@@ -81,9 +81,12 @@
       "path": "../../crates/agents-hub-nshm",
       "version": "0.1.0-alpha.0",
       "features": [
-        "all-drivers",
-        "fixture"
+        "all-drivers"
       ]
+    },
+    "agents-hub-dev": {
+      "path": "../../crates/agents-hub-dev",
+      "version": "0.1.0-alpha.0"
     }
   }
 }

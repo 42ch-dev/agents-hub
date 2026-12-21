@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
 import type { App, LayoutTreeNode } from "nsh/test";
 import { AgentsHub } from "agents-hub";
+import { DevAgentsHub } from "agents-hub-dev";
 import enLocaleUrl from "./locales/en.yml?url";
 import zhLocaleUrl from "./locales/zh-CN.yml?url";
 import type {
@@ -61,7 +62,12 @@ import {
 import type { UserTaskRow } from "./src/workbench";
 
 async function launch() {
-  const app = await open("./App.tsx", { width: 1280, height: 900, platform: "macos" });
+  const app = await open("./App.tsx", {
+    width: 1280,
+    height: 900,
+    platform: "macos",
+    host: { params: { devBackend: true } },
+  });
   await app.waitFor("id:runtime-fixture-scripted", { timeout: 30_000 });
   return app;
 }
@@ -557,10 +563,10 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   await app.waitFor("id:runtime-omp", { timeout: 30_000 });
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
 
-  // Default All filter shows omp primary Agentic with Pure Reasoning and Structured Schema Shot secondary badges.
+  // Default All filter shows omp primary Agentic without secondary sidebar badges; Inspector keeps profile badges.
   expect(app.shows("id:profile-group-agentic")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-structured_shot")).toBe(true);
@@ -2052,15 +2058,15 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.texts()).toContain("Structured Schema Shot");
   expect(app.texts()).toContain("Pure Reasoning");
 
-  // All: one row per host under its primary profile, secondary badges for codex and omp.
+  // All: one row per host under its primary profile, without secondary sidebar badges.
   expect(app.shows("id:profile-group-agentic")).toBe(true);
   expect(app.shows("id:profile-group-pure_reasoning")).toBe(false);
   expect(app.shows("id:profile-group-structured_shot")).toBe(false);
   expect(app.count("id:runtime-codex")).toBe(1);
   expect(app.count("id:runtime-omp")).toBe(1);
-  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
 
   // Pure Reasoning: strict filter, only omp remains; empty attention is hidden.
@@ -2103,7 +2109,7 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   await app.press("id:bucket-notInstalled-toggle");
   await app.waitFor("id:bucket-row-notInstalled-kimi");
 
-  // All restores single rows with their secondary badges.
+  // All restores single rows without secondary badges.
   await app.press("id:profile-filter-all");
   await app.waitUntil(
     () => app.shows("id:runtime-omp") && app.shows("id:runtime-opencode"),
@@ -2111,9 +2117,9 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   );
   expect(app.count("id:runtime-codex")).toBe(1);
   expect(app.count("id:runtime-omp")).toBe(1);
-  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
-  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.shows("id:profile-group-structured_shot")).toBe(false);
   expect(app.shows("id:bucket-attention")).toBe(true);
 });
@@ -4031,7 +4037,7 @@ test("structured_shot support fallbacks expose one field and no deadline capabil
 });
 
 test("structured_shot NSHM turn rejects the removed request deadlineMs", async () => {
-  const hub = await AgentsHub.open();
+  const hub = await DevAgentsHub.open();
   try {
     const discovery = await hub.discover();
     const runtime = discovery.runtimes.find((item) => item.entry === "fixture-scripted");
@@ -4044,11 +4050,16 @@ test("structured_shot NSHM turn rejects the removed request deadlineMs", async (
     });
     const session = await hub.openSession(runtime, { profile: "structured_shot" });
     try {
-      const outcome = await session.turn(
-        { profile: "structured_shot", prompt: '{"task":true}', outputSchema: { type: "object" } },
-        () => undefined,
-      );
-      expect(outcome.stop.reason).toBe("end_turn");
+      let code: string | undefined;
+      try {
+        await session.turn(
+          { profile: "structured_shot", prompt: '{"task":true}', outputSchema: { type: "object" } },
+          () => undefined,
+        );
+      } catch (error) {
+        code = (error as { code?: string }).code;
+      }
+      expect(code).toBe("UNSUPPORTED");
     } finally {
       await session.close();
     }
