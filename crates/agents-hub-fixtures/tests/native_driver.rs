@@ -1732,7 +1732,11 @@ async fn structured_shot_is_unsupported_on_non_codex_drivers() {
     for (driver, transport, id) in drivers {
         assert_eq!(driver.id(), id);
         assert!(!driver.structured_shot_support().is_supported(), "{id:?}");
-        assert!(!driver.supports_model_selection(), "{id:?}");
+        assert_eq!(
+            driver.supports_model_selection(),
+            matches!(id, DriverId::Claude | DriverId::Dsh),
+            "{id:?}"
+        );
         assert!(
             !driver
                 .supported_profiles()
@@ -2535,4 +2539,212 @@ async fn codex_destination_attestation_remains_protocol_unsupported() {
         Refusal::Unsupported
     );
     session.close().await.expect("close");
+}
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+impl EnvGuard {
+    fn set(pairs: &[(&'static str, &str)]) -> Self {
+        let mut saved = Vec::with_capacity(pairs.len());
+        for &(key, value) in pairs {
+            saved.push((key, std::env::var_os(key)));
+            unsafe {
+                std::env::set_var(key, value);
+            }
+        }
+        Self { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in self.saved.drain(..) {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+}
+
+fn copy_fixture_bin(dir: &Path, name: &str, src: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = dir.join(name);
+    fs::copy(src, &path).expect("copy fixture binary");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fixture binary");
+    path
+}
+
+#[tokio::test]
+async fn dsh_driver_supports_model_selection_and_forwards_provider_api_key() {
+    let _lock = lock_env();
+    let _env = EnvGuard::set(&[
+        ("DEEPSEEK_API_KEY", "test-deepseek-key"),
+        ("STEPFUN_CN_API_KEY", "test-stepfun-key"),
+        ("OPENAI_API_KEY", "test-openai-key"),
+    ]);
+    let root = tempfile::tempdir().expect("temp root");
+    let exe = copy_fixture_bin(root.path(), "dsh", env!("CARGO_BIN_EXE_dsh-fixture"));
+    let registry = RuntimeRegistry::new();
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "dsh".to_owned(),
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Dsh,
+                args: vec!["--profile".to_owned(), "sdk".to_owned()],
+            },
+        }],
+        None,
+        &exe,
+    )
+    .expect("verified dsh fixture");
+    let handle = registry.issue(verified);
+    let driver = DshDriver::new();
+    assert!(driver.supports_model_selection());
+
+    // Default (no options.model) uses --dump-config result and forwards DEEPSEEK_API_KEY only.
+    let default_dir = root.path().join("default");
+    fs::create_dir_all(&default_dir).expect("default dir");
+    fs::write(default_dir.join("fixture-scenario"), "positive").expect("scenario");
+    let session = driver
+        .open(&handle, &registry, SessionOptions::new(&default_dir))
+        .await
+        .expect("open default dsh session");
+    let recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("default turn");
+    let init: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(default_dir.join("fixture-init.json")).expect("fixture init"),
+    )
+    .expect("init json");
+    assert_eq!(init["provider"], "deepseek-official");
+    assert_eq!(init["model"], "deepseek-flash");
+    let env: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(default_dir.join("fixture-env.json")).expect("fixture env"),
+    )
+    .expect("env json");
+    assert_eq!(env["DEEPSEEK_API_KEY"], "test-deepseek-key");
+    assert!(env.get("STEPFUN_CN_API_KEY").is_none());
+    assert!(env.get("OPENAI_API_KEY").is_none());
+    session.close().await.expect("close default session");
+
+    // Explicit provider+model skips --dump-config and forwards only the selected provider key.
+    let explicit_dir = root.path().join("explicit");
+    fs::create_dir_all(&explicit_dir).expect("explicit dir");
+    fs::write(explicit_dir.join("fixture-scenario"), "positive").expect("scenario");
+    let options = SessionOptions {
+        model: Some(ModelSelection {
+            provider: Some("stepfun-cn".to_owned()),
+            model_id: "step-3.5-flash".to_owned(),
+        }),
+        ..SessionOptions::new(&explicit_dir)
+    };
+    let session = driver
+        .open(&handle, &registry, options)
+        .await
+        .expect("open explicit dsh session");
+    let recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("explicit turn");
+    let init: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(explicit_dir.join("fixture-init.json")).expect("fixture init"),
+    )
+    .expect("init json");
+    assert_eq!(init["provider"], "stepfun-cn");
+    assert_eq!(init["model"], "step-3.5-flash");
+    let env: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(explicit_dir.join("fixture-env.json")).expect("fixture env"),
+    )
+    .expect("env json");
+    assert_eq!(env["STEPFUN_CN_API_KEY"], "test-stepfun-key");
+    assert!(env.get("DEEPSEEK_API_KEY").is_none());
+    assert!(env.get("OPENAI_API_KEY").is_none());
+    session.close().await.expect("close explicit session");
+}
+
+#[tokio::test]
+async fn claude_driver_supports_model_selection_and_passes_model_flag() {
+    let _lock = lock_env();
+    let root = tempfile::tempdir().expect("temp root");
+    let exe = copy_fixture_bin(root.path(), "claude", env!("CARGO_BIN_EXE_claude-fixture"));
+    let registry = RuntimeRegistry::new();
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "claude".to_owned(),
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Claude,
+                args: Vec::new(),
+            },
+        }],
+        None,
+        &exe,
+    )
+    .expect("verified claude fixture");
+    let handle = registry.issue(verified);
+    assert!(ClaudeDriver.supports_model_selection());
+
+    let run_dir = root.path().join("run");
+    fs::create_dir_all(&run_dir).expect("run dir");
+    fs::write(run_dir.join("fixture-scenario"), "positive").expect("scenario");
+    let options = SessionOptions {
+        model: Some(ModelSelection {
+            provider: None,
+            model_id: "claude-sonnet-4-20250514".to_owned(),
+        }),
+        ..SessionOptions::new(&run_dir)
+    };
+    let session = ClaudeDriver
+        .open(&handle, &registry, options)
+        .await
+        .expect("open claude session with model");
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    let args: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(run_dir.join("fixture-args.json")).expect("fixture args"),
+    )
+    .expect("args json");
+    let args: Vec<&str> = args
+        .as_array()
+        .expect("args array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let idx = args
+        .iter()
+        .position(|arg| *arg == "--model")
+        .expect("--model flag passed to claude fixture");
+    assert_eq!(args.get(idx + 1).copied(), Some("claude-sonnet-4-20250514"));
+    session.close().await.expect("close claude session");
 }

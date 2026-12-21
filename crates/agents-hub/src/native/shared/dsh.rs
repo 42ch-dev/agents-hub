@@ -4,23 +4,23 @@
 //! child, environment, deadlines, and process-group reclaim proof.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, Supervisor, TreeExit, apply_non_secret_env,
+    AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
+    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
-    readonly_reason,
+    DriverId, FrameSink, ModelCatalog, ModelInfo, ModelSelection, ProbeReport, ProviderInfo,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
+    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
+    TurnRequest, VerifiedRuntime, readonly_reason,
 };
 use async_trait::async_trait;
 use deepseek_harness_sdk::{
@@ -29,13 +29,17 @@ use deepseek_harness_sdk::{
     SessionPromptResult,
 };
 use serde_json::{Value, json};
-use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::io::AsyncReadExt;
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::native::lifecycle::ensure_reclaimed;
 
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
+const DUMP_CONFIG_BUDGET: Duration = Duration::from_secs(10);
+const DUMP_CONFIG_MAX_STDOUT_BYTES: usize = 1024 * 1024;
+const STDERR_TAIL_MAX_BYTES: usize = 4096;
 const REQUEST_BUDGET: Duration = Duration::from_secs(30);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
@@ -434,22 +438,439 @@ enum Incoming {
     Failed(Refused),
 }
 
+struct StderrTail {
+    bytes: Vec<u8>,
+}
+
+impl Default for StderrTail {
+    fn default() -> Self {
+        Self { bytes: Vec::new() }
+    }
+}
+
+impl StderrTail {
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.len() >= STDERR_TAIL_MAX_BYTES {
+            self.bytes.clear();
+            self.bytes
+                .extend_from_slice(&chunk[chunk.len() - STDERR_TAIL_MAX_BYTES..]);
+            return;
+        }
+        let overflow = self
+            .bytes
+            .len()
+            .saturating_add(chunk.len())
+            .saturating_sub(STDERR_TAIL_MAX_BYTES);
+        if overflow > 0 {
+            self.bytes.drain(..overflow);
+        }
+        self.bytes.extend_from_slice(chunk);
+    }
+}
+
+async fn drain_stderr(mut stderr: ChildStderr, state: Arc<std::sync::Mutex<StderrTail>>) {
+    let mut buffer = [0_u8; STDERR_TAIL_MAX_BYTES];
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let mut state = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.push(&buffer[..read]);
+            }
+        }
+    }
+}
+
+async fn stop_stderr_task(task: Option<JoinHandle<()>>) {
+    if let Some(task) = task {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+fn parse_yaml_kv(line: &str) -> Option<(&str, &str)> {
+    for (idx, ch) in line.char_indices() {
+        if ch == ':' {
+            let rest = &line[idx + 1..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let key = line[..idx].trim();
+                if !key.is_empty() {
+                    return Some((key, rest));
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+fn parse_yaml_scalar(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let value = if let Some(rest) = trimmed.strip_prefix('\'') {
+        let mut chars = rest.char_indices().peekable();
+        let mut out = String::new();
+        let mut closed = false;
+        let mut trailing = "";
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\'' {
+                if let Some((_, '\'')) = chars.peek().copied() {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    closed = true;
+                    trailing = &rest[idx + 1..];
+                    break;
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let trailing = trailing.trim_start();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        out
+    } else if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut chars = rest.char_indices();
+        let mut out = String::new();
+        let mut closed = false;
+        let mut trailing = "";
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\\' {
+                let (_, escaped) = chars.next()?;
+                match escaped {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else if ch == '"' {
+                closed = true;
+                trailing = &rest[idx + 1..];
+                break;
+            } else {
+                out.push(ch);
+            }
+        }
+        if !closed {
+            return None;
+        }
+        let trailing = trailing.trim_start();
+        if !trailing.is_empty() && !trailing.starts_with('#') {
+            return None;
+        }
+        out
+    } else {
+        let mut end = trimmed.len();
+        let mut prev_ws = false;
+        for (idx, ch) in trimmed.char_indices() {
+            if ch == '#' && prev_ws {
+                end = idx;
+                break;
+            }
+            prev_ws = ch == ' ' || ch == '\t';
+        }
+        trimmed[..end].trim().to_owned()
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+fn parse_dsh_default_model(yaml: &str) -> Option<(String, String)> {
+    struct ItemState {
+        item_indent: usize,
+        id: Option<String>,
+        config_indent: Option<usize>,
+        config_entry_indent: Option<usize>,
+        provider: Option<String>,
+        model: Option<String>,
+    }
+
+    impl ItemState {
+        fn finish(self) -> Option<(String, String)> {
+            if self.id.as_deref() == Some("agent-default-model") {
+                Some((self.provider?, self.model?))
+            } else {
+                None
+            }
+        }
+    }
+
+    let mut current: Option<ItemState> = None;
+
+    for raw_line in yaml.lines() {
+        let indent = raw_line.bytes().take_while(|b| *b == b' ').count();
+        let content = raw_line[indent..].trim_end();
+        if content.is_empty() || content.starts_with('#') {
+            continue;
+        }
+
+        if let Some(state) = current.as_ref()
+            && indent <= state.item_indent
+            && let Some(finished) = current.take().and_then(ItemState::finish)
+        {
+            return Some(finished);
+        }
+
+        if let Some(item_rest) = content
+            .strip_prefix("- ")
+            .or_else(|| (content == "-").then_some(""))
+        {
+            let mut state = ItemState {
+                item_indent: indent,
+                id: None,
+                config_indent: None,
+                config_entry_indent: None,
+                provider: None,
+                model: None,
+            };
+            if let Some((key, value)) = parse_yaml_kv(item_rest) {
+                match key {
+                    "id" => state.id = parse_yaml_scalar(value),
+                    "config" => {
+                        state.config_indent = Some(indent + 2);
+                    }
+                    _ => {}
+                }
+            }
+            current = Some(state);
+            continue;
+        }
+
+        let Some(state) = current.as_mut() else {
+            continue;
+        };
+
+        if let Some(config_indent) = state.config_indent {
+            if indent <= config_indent {
+                state.config_indent = None;
+                state.config_entry_indent = None;
+            } else {
+                let entry_indent = *state.config_entry_indent.get_or_insert(indent);
+                if indent == entry_indent
+                    && let Some((key, value)) = parse_yaml_kv(content)
+                {
+                    match key {
+                        "provider" => state.provider = parse_yaml_scalar(value),
+                        "model" => state.model = parse_yaml_scalar(value),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+        }
+
+        if let Some((key, value)) = parse_yaml_kv(content) {
+            match key {
+                "id" => state.id = parse_yaml_scalar(value),
+                "config" => {
+                    state.config_indent = Some(indent);
+                    state.config_entry_indent = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    current.and_then(ItemState::finish)
+}
+
+async fn read_bounded_stdout(mut stdout: ChildStdout, limit: usize) -> Result<Vec<u8>, ()> {
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        match stdout.read(&mut buffer).await {
+            Ok(0) => return Ok(output),
+            Ok(read) => {
+                if output.len().saturating_add(read) > limit {
+                    return Err(());
+                }
+                output.extend_from_slice(&buffer[..read]);
+            }
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+async fn wait_for_leader_exit(tree: &mut ProcessTree) -> Result<std::process::ExitStatus, ()> {
+    loop {
+        match tree.leader() {
+            LeaderState::Exited(status) => return Ok(status),
+            LeaderState::Alive => tokio::time::sleep(Duration::from_millis(5)).await,
+            LeaderState::AlreadyReaped | LeaderState::ObservationFailed => return Err(()),
+        }
+    }
+}
+
+async fn dump_dsh_default_model(verified: &VerifiedRuntime) -> Result<(String, String), Refused> {
+    dump_dsh_default_model_with_budget(verified, DUMP_CONFIG_BUDGET).await
+}
+
+async fn dump_dsh_default_model_with_budget(
+    verified: &VerifiedRuntime,
+    budget: Duration,
+) -> Result<(String, String), Refused> {
+    let attempt_dir = AttemptDir::new().map_err(|_| {
+        refused(
+            Refusal::ProbeFailed,
+            "DSH default model discovery cannot create temporary directory",
+        )
+    })?;
+    let args = [
+        OsString::from("--profile"),
+        OsString::from("sdk"),
+        OsString::from("--dump-config"),
+    ];
+    let env = crate::supervise::env::non_secret_env();
+    let (spawned, stderr) = Supervisor::new()
+        .spawn_with_stderr(SpawnSpec {
+            program: verified.canonical.as_path(),
+            args: &args,
+            cwd: attempt_dir.path(),
+            env: &env,
+            stdin: StdioMode::Piped,
+            stdout: StdioMode::Piped,
+            stderr: StdioMode::Piped,
+        })
+        .await
+        .map_err(|_| {
+            refused(
+                Refusal::ProbeFailed,
+                "DSH default model discovery failed to start",
+            )
+        })?;
+    let (mut tree, stdio) = spawned.into_parts();
+    let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
+    let stderr_task = tokio::spawn(drain_stderr(stderr, stderr_tail));
+    let stdin = stdio.stdin;
+    let stdout = stdio.stdout;
+    drop(stdin);
+
+    let outcome = tokio::time::timeout(budget, async {
+        let bytes = read_bounded_stdout(stdout, DUMP_CONFIG_MAX_STDOUT_BYTES).await;
+        let status = wait_for_leader_exit(&mut tree).await;
+        (bytes, status)
+    })
+    .await;
+
+    let reason = if outcome.is_err() {
+        ReclaimReason::Timeout
+    } else {
+        ReclaimReason::Shutdown
+    };
+    let proof = reclaim_tree(tree, reason).await;
+    stop_stderr_task(Some(stderr_task)).await;
+    let reclaim = ensure_reclaimed(&proof);
+    drop(attempt_dir);
+    reclaim.map_err(|_| {
+        refused(
+            Refusal::ProbeFailed,
+            "DSH default model discovery process could not be reclaimed",
+        )
+    })?;
+
+    let (bytes, status) = outcome.map_err(|_| {
+        refused(
+            Refusal::ProbeFailed,
+            "DSH default model discovery timed out",
+        )
+    })?;
+    let bytes = bytes.map_err(|_| {
+        refused(
+            Refusal::ProbeFailed,
+            "DSH default model discovery output failed or exceeded limit",
+        )
+    })?;
+    let status = status.map_err(|_| {
+        refused(
+            Refusal::ProbeFailed,
+            "DSH default model discovery exit status could not be observed",
+        )
+    })?;
+    if !status.success() {
+        return Err(refused(
+            Refusal::ProbeFailed,
+            "DSH default model discovery exited with failure",
+        ));
+    }
+    let yaml = std::str::from_utf8(&bytes).map_err(|_| {
+        refused(
+            Refusal::ProbeFailed,
+            "DSH default model discovery output is not valid UTF-8",
+        )
+    })?;
+    parse_dsh_default_model(yaml).ok_or_else(|| {
+        refused(
+            Refusal::ProbeFailed,
+            "DSH default model is missing from runtime configuration",
+        )
+    })
+}
+
+async fn resolve_model(
+    verified: &VerifiedRuntime,
+    model_config: &ModelConfig,
+    selection: Option<&ModelSelection>,
+) -> Result<(String, String), Refused> {
+    match model_config {
+        ModelConfig::Loopback(config) => Ok((config.provider.clone(), config.model.clone())),
+        ModelConfig::Official => {
+            let caller_provider = selection
+                .and_then(|s| s.provider.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let caller_model = selection
+                .map(|s| s.model_id.trim())
+                .filter(|s| !s.is_empty());
+            if let (Some(provider), Some(model)) = (caller_provider, caller_model) {
+                return Ok((provider.to_owned(), model.to_owned()));
+            }
+            let (dumped_provider, dumped_model) = dump_dsh_default_model(verified).await?;
+            let provider = caller_provider
+                .map(str::to_owned)
+                .unwrap_or(dumped_provider);
+            let model = caller_model.map(str::to_owned).unwrap_or(dumped_model);
+            Ok((provider, model))
+        }
+    }
+}
+
 struct Client {
     writer: JsonRpcLineTransport<tokio::io::Empty, ChildStdin>,
     incoming: mpsc::UnboundedReceiver<Incoming>,
     reader: JoinHandle<()>,
+    stderr_task: Option<JoinHandle<()>>,
     timeouts: ClientTimeouts,
     next_id: u64,
     notifications: std::collections::VecDeque<deepseek_harness_sdk::Notification>,
     session_id: String,
+    provider: String,
+    model: String,
 }
 
 impl Client {
     fn new(
         stdout: ChildStdout,
         stdin: ChildStdin,
+        stderr_task: JoinHandle<()>,
         timeouts: ClientTimeouts,
         session_id: impl Into<String>,
+        provider: impl Into<String>,
+        model: impl Into<String>,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let reader = tokio::spawn(async move {
@@ -476,11 +897,18 @@ impl Client {
             writer: JsonRpcLineTransport::new(tokio::io::empty(), stdin),
             incoming: rx,
             reader,
+            stderr_task: Some(stderr_task),
             timeouts,
             next_id: 0,
             notifications: std::collections::VecDeque::new(),
             session_id: session_id.into(),
+            provider: provider.into(),
+            model: model.into(),
         }
+    }
+
+    async fn stop_stderr(&mut self) {
+        stop_stderr_task(self.stderr_task.take()).await;
     }
 
     async fn write(
@@ -618,12 +1046,8 @@ impl Client {
         .await
     }
 
-    async fn initialize(
-        &mut self,
-        cwd: &Path,
-        model_config: &ModelConfig,
-    ) -> Result<InitializeResult, Refused> {
-        let params = initialize_params(cwd, model_config);
+    async fn initialize(&mut self, cwd: &Path) -> Result<InitializeResult, Refused> {
+        let params = initialize_params(cwd, &self.provider, &self.model);
         let value = self
             .request(
                 "initialize",
@@ -681,6 +1105,9 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.reader.abort();
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -728,11 +1155,7 @@ struct Connected {
     attempt_dir: AttemptDir,
 }
 
-fn initialize_params(cwd: &Path, model_config: &ModelConfig) -> InitializeParams {
-    let (provider, model) = match model_config {
-        ModelConfig::Official => ("deepseek-official", "deepseek-v4-flash"),
-        ModelConfig::Loopback(config) => (config.provider.as_str(), config.model.as_str()),
-    };
+fn initialize_params(cwd: &Path, provider: &str, model: &str) -> InitializeParams {
     InitializeParams {
         cwd: cwd.to_string_lossy().into_owned(),
         provider: provider.to_owned(),
@@ -742,6 +1165,29 @@ fn initialize_params(cwd: &Path, model_config: &ModelConfig) -> InitializeParams
     }
 }
 
+fn build_spawn_env(
+    model_config: &ModelConfig,
+    attempt_dir: &Path,
+    attempt_id: &str,
+    resolved_provider: &str,
+) -> Vec<(String, OsString)> {
+    let mut env = crate::supervise::env::non_secret_env();
+    if matches!(model_config, ModelConfig::Official) {
+        crate::supervise::env::append_provider_api_key_env(&mut env, resolved_provider);
+    }
+    env.push((
+        "DSH_ATTEMPT_DIR".to_owned(),
+        attempt_dir.as_os_str().to_owned(),
+    ));
+    env.push(("DSH_ATTEMPT_ID".to_owned(), OsString::from(attempt_id)));
+    if matches!(model_config, ModelConfig::Loopback(_)) {
+        env.retain(|(key, _)| key != "DSH_HOME" && key != "HOME");
+        env.push(("DSH_HOME".to_owned(), attempt_dir.as_os_str().to_owned()));
+        env.push(("HOME".to_owned(), attempt_dir.as_os_str().to_owned()));
+    }
+    env
+}
+
 async fn spawn_connected(
     verified: &VerifiedRuntime,
     cwd: &Path,
@@ -749,6 +1195,8 @@ async fn spawn_connected(
     session_id: impl Into<String>,
     timeouts: ClientTimeouts,
     model_config: &ModelConfig,
+    resolved_provider: &str,
+    resolved_model: &str,
 ) -> Result<Connected, Refused> {
     let attempt_dir = AttemptDir::new()?;
     if let ModelConfig::Loopback(config) = model_config
@@ -756,24 +1204,23 @@ async fn spawn_connected(
     {
         return Err(error);
     }
-    let mut command = Command::new(&verified.canonical);
-    command
-        .args(["--profile", "sdk"])
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    apply_non_secret_env(&mut command);
-    command
-        .env("DSH_ATTEMPT_DIR", attempt_dir.path().as_os_str())
-        .env("DSH_ATTEMPT_ID", attempt_id);
-    if matches!(model_config, ModelConfig::Loopback(_)) {
-        command
-            .env("DSH_HOME", attempt_dir.path().as_os_str())
-            .env("HOME", attempt_dir.path().as_os_str());
-    }
-    let spawned = Supervisor::new()
-        .spawn_command(command)
+    let args = [OsString::from("--profile"), OsString::from("sdk")];
+    let env = build_spawn_env(
+        model_config,
+        attempt_dir.path(),
+        attempt_id,
+        resolved_provider,
+    );
+    let (spawned, stderr) = Supervisor::new()
+        .spawn_with_stderr(SpawnSpec {
+            program: verified.canonical.as_path(),
+            args: &args,
+            cwd,
+            env: &env,
+            stdin: StdioMode::Piped,
+            stdout: StdioMode::Piped,
+            stderr: StdioMode::Piped,
+        })
         .await
         .map_err(|error| Refused {
             code: error.code,
@@ -781,8 +1228,18 @@ async fn spawn_connected(
             source: Some(Box::new(error)),
         })?;
     let (tree, pipes) = spawned.into_parts();
+    let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
+    let stderr_task = tokio::spawn(drain_stderr(stderr, stderr_tail));
     Ok(Connected {
-        client: Client::new(pipes.stdout, pipes.stdin, timeouts, session_id),
+        client: Client::new(
+            pipes.stdout,
+            pipes.stdin,
+            stderr_task,
+            timeouts,
+            session_id,
+            resolved_provider,
+            resolved_model,
+        ),
         tree,
         attempt_dir,
     })
@@ -850,6 +1307,10 @@ impl Driver for DshDriver {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     }
 
+    fn supports_model_selection(&self) -> bool {
+        true
+    }
+
     fn supports_catalog(&self, source: CatalogSource) -> bool {
         matches!(source, CatalogSource::DshDriverProfile)
             && matches!(self.model_config, ModelConfig::Loopback(_))
@@ -892,6 +1353,8 @@ impl Driver for DshDriver {
         validate_transport(&binding.transport)?;
         let cwd = std::env::temp_dir();
         let attempt_id = SessionHandle::mint();
+        let (resolved_provider, resolved_model) =
+            resolve_model(&verified, &self.model_config, None).await?;
         let connected = spawn_connected(
             &verified,
             &cwd,
@@ -899,6 +1362,8 @@ impl Driver for DshDriver {
             SESSION_ID,
             client_timeouts(self.timeouts),
             &self.model_config,
+            &resolved_provider,
+            &resolved_model,
         )
         .await?;
         let Connected {
@@ -906,8 +1371,9 @@ impl Driver for DshDriver {
             tree,
             attempt_dir,
         } = connected;
-        let result = client.initialize(&cwd, &self.model_config).await;
+        let result = client.initialize(&cwd).await;
         let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+        client.stop_stderr().await;
         drop(client);
         let reclaim = ensure_reclaimed(&proof);
         drop(attempt_dir);
@@ -981,6 +1447,8 @@ impl DshDriver {
             ));
         }
         let handle = SessionHandle::mint();
+        let (resolved_provider, resolved_model) =
+            resolve_model(&verified, &self.model_config, options.model.as_ref()).await?;
         let connected = spawn_connected(
             &verified,
             &cwd,
@@ -988,6 +1456,8 @@ impl DshDriver {
             SESSION_ID,
             client_timeouts(self.timeouts),
             &self.model_config,
+            &resolved_provider,
+            &resolved_model,
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
@@ -998,7 +1468,6 @@ impl DshDriver {
         } = connected;
         Ok(DshSession {
             client: AsyncMutex::new(client),
-            model_config: self.model_config.clone(),
             tree: AsyncMutex::new(Some(tree)),
             attempt_dir: std::sync::Mutex::new(Some(attempt_dir)),
             cwd,
@@ -1211,7 +1680,6 @@ async fn run_turn_events(
 /// A resident supervised DeepSeek Harness session.
 pub struct DshSession {
     client: AsyncMutex<Client>,
-    model_config: ModelConfig,
     tree: AsyncMutex<Option<ProcessTree>>,
     attempt_dir: std::sync::Mutex<Option<AttemptDir>>,
     cwd: PathBuf,
@@ -1255,7 +1723,7 @@ impl DshSession {
             _ = cancelled.changed() => Err(refused(Refusal::Cancelled, "DSH turn cancelled")),
             result = async {
                 if !self.initialized.load(Ordering::Acquire) {
-                    client.initialize(&self.cwd, &self.model_config).await?;
+                    client.initialize(&self.cwd).await?;
                     self.initialized.store(true, Ordering::Release);
                 }
                 run_turn(client, prompt, sink).await
@@ -1318,6 +1786,7 @@ impl Session for DshSession {
             self.closed_tx.send_replace(true);
             if let Some(tree) = self.tree.lock().await.take() {
                 let proof = reclaim_tree(tree, reason).await;
+                self.client.lock().await.stop_stderr().await;
                 *self.close_proof.lock().await = Some(proof.clone());
                 let reclaim = ensure_reclaimed(&proof);
                 self.clear_attempt_dir();
@@ -1396,6 +1865,7 @@ impl Session for DshSession {
             return Err(Refusal::ReclaimUnverified.into());
         };
         let proof = reclaim_tree(tree, ReclaimReason::Shutdown).await;
+        self.client.lock().await.stop_stderr().await;
         *self.close_proof.lock().await = Some(proof.clone());
         let reclaim = ensure_reclaimed(&proof);
         self.clear_attempt_dir();
@@ -1417,11 +1887,254 @@ mod tests {
         }
     }
 
+    fn verified_script(dir: &Path, name: &str, body: &str) -> VerifiedRuntime {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        VerifiedRuntime::verify(
+            "dsh".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::NativeSdk {
+                    sdk: Sdk::Dsh,
+                    args: vec!["--profile".to_owned(), "sdk".to_owned()],
+                },
+            }],
+            None,
+            &path,
+        )
+        .expect("verified script")
+    }
+
     #[test]
-    fn official_initialization_defaults_are_preserved() {
-        let params = initialize_params(Path::new("/tmp/run"), &ModelConfig::Official);
-        assert_eq!(params.provider, "deepseek-official");
-        assert_eq!(params.model, "deepseek-v4-flash");
+    fn supports_model_selection_is_true() {
+        assert!(DshDriver::new().supports_model_selection());
+        assert!(DshDriver::default().supports_model_selection());
+    }
+
+    #[test]
+    fn parse_dsh_default_model_handles_quotes_comments_indentation_and_boundaries() {
+        let basic = "\
+- id: agent-default-model
+  name: '@deepseek-ai/dsh-agent-default-model'
+  config:
+    provider: deepseek-official
+    model: deepseek-flash
+";
+        assert_eq!(
+            parse_dsh_default_model(basic),
+            Some(("deepseek-official".to_owned(), "deepseek-flash".to_owned()))
+        );
+
+        let quoted_nested = "\
+plugins:
+  - id: other
+    config:
+      provider: wrong-provider
+      model: wrong-model
+  - id: 'agent-default-model' # matched item
+    name: \"@deepseek-ai/dsh-agent-default-model\"
+    config: # block config
+      # comment inside config
+      nested:
+        provider: shadowed-provider
+        model: shadowed-model
+      provider: 'stepfun-cn' # provider comment
+      model: \"step-3.5-flash\" # model comment
+  - id: trailing
+    config:
+      provider: trailing-provider
+      model: trailing-model
+";
+        assert_eq!(
+            parse_dsh_default_model(quoted_nested),
+            Some(("stepfun-cn".to_owned(), "step-3.5-flash".to_owned()))
+        );
+
+        let escaped = "\
+- id: agent-default-model
+    config:
+        provider: 'it''s-a-provider'
+        model: \"model-\\\"quoted\\\"\"
+";
+        assert_eq!(
+            parse_dsh_default_model(escaped),
+            Some(("it's-a-provider".to_owned(), "model-\"quoted\"".to_owned()))
+        );
+
+        let stopped_by_next_item = "\
+- id: agent-default-model
+  config:
+    provider: deepseek-official
+- id: next-item
+  config:
+    model: should-not-leak
+";
+        assert_eq!(parse_dsh_default_model(stopped_by_next_item), None);
+
+        let stopped_by_dedent = "\
+plugins:
+  - id: agent-default-model
+    config:
+      provider: deepseek-official
+other:
+  model: should-not-leak
+";
+        assert_eq!(parse_dsh_default_model(stopped_by_dedent), None);
+
+        let empty_values = "\
+- id: agent-default-model
+  config:
+    provider: ''
+    model: \"\"
+";
+        assert_eq!(parse_dsh_default_model(empty_values), None);
+        assert_eq!(parse_dsh_default_model("id: unrelated\n"), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_model_uses_caller_pair_without_dump_config() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(dir.path(), "dsh-never-run", "#!/bin/sh\nexit 42\n");
+        let selection = ModelSelection {
+            provider: Some("custom-provider".to_owned()),
+            model_id: "custom-model".to_owned(),
+        };
+        let resolved = resolve_model(&verified, &ModelConfig::Official, Some(&selection))
+            .await
+            .expect("explicit pair skips dump-config");
+        assert_eq!(
+            resolved,
+            ("custom-provider".to_owned(), "custom-model".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_model_falls_back_to_dump_config_and_merges_partial_selection() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let verified = verified_script(
+            dir.path(),
+            "dsh-dump",
+            r#"#!/bin/sh
+cat <<'EOF'
+- id: agent-default-model
+  name: '@deepseek-ai/dsh-agent-default-model'
+  config:
+    provider: dumped-provider
+    model: dumped-model
+EOF
+"#,
+        );
+
+        let default_resolved = resolve_model(&verified, &ModelConfig::Official, None)
+            .await
+            .expect("dump-config fallback");
+        assert_eq!(
+            default_resolved,
+            ("dumped-provider".to_owned(), "dumped-model".to_owned())
+        );
+
+        let model_only = ModelSelection {
+            provider: None,
+            model_id: "override-model".to_owned(),
+        };
+        let merged = resolve_model(&verified, &ModelConfig::Official, Some(&model_only))
+            .await
+            .expect("merge caller model with dumped provider");
+        assert_eq!(
+            merged,
+            ("dumped-provider".to_owned(), "override-model".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_model_returns_sanitized_probe_failed_on_dump_config_errors() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        for (name, body) in [
+            (
+                "dsh-fail",
+                "#!/bin/sh\necho 'sentinel-secret /private/path' >&2\nexit 1\n",
+            ),
+            (
+                "dsh-missing",
+                "#!/bin/sh\necho '- id: other'\necho '  config: {}'\n",
+            ),
+            ("dsh-bad-utf8", "#!/bin/sh\nprintf '\\377\\376'\n"),
+        ] {
+            let verified = verified_script(dir.path(), name, body);
+            let error = resolve_model(&verified, &ModelConfig::Official, None)
+                .await
+                .expect_err("dump-config error must refuse");
+            assert_eq!(error.code, Refusal::ProbeFailed, "{name}");
+            assert!(!error.message.contains("sentinel-secret"), "{name}");
+            assert!(!error.message.contains("/private/path"), "{name}");
+            assert!(!error.message.contains("deepseek-v4"), "{name}");
+        }
+
+        let hanging = verified_script(dir.path(), "dsh-hang", "#!/bin/sh\nexec /bin/sleep 30\n");
+        let error = dump_dsh_default_model_with_budget(&hanging, Duration::from_millis(100))
+            .await
+            .expect_err("hanging dump-config must time out and reclaim");
+        assert_eq!(error.code, Refusal::ProbeFailed);
+        assert!(error.message.contains("timed out"));
+    }
+
+    #[test]
+    fn build_spawn_env_scopes_api_keys_to_official_only() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let saved_ds = std::env::var_os("DEEPSEEK_API_KEY");
+        let saved_oa = std::env::var_os("OPENAI_API_KEY");
+        unsafe {
+            std::env::set_var("DEEPSEEK_API_KEY", "test-ds-key");
+            std::env::set_var("OPENAI_API_KEY", "test-oa-key");
+        }
+        let official_env = build_spawn_env(
+            &ModelConfig::Official,
+            dir.path(),
+            "attempt-1",
+            "deepseek-official",
+        );
+        let loopback = ModelConfig::Loopback(Arc::new(loopback_config("http://127.0.0.1:8080/v1")));
+        let loopback_env = build_spawn_env(&loopback, dir.path(), "attempt-2", "deepseek-official");
+        unsafe {
+            match saved_ds {
+                Some(v) => std::env::set_var("DEEPSEEK_API_KEY", v),
+                None => std::env::remove_var("DEEPSEEK_API_KEY"),
+            }
+            match saved_oa {
+                Some(v) => std::env::set_var("OPENAI_API_KEY", v),
+                None => std::env::remove_var("OPENAI_API_KEY"),
+            }
+        }
+        assert!(
+            official_env
+                .iter()
+                .any(|(k, v)| k == "DEEPSEEK_API_KEY" && v == "test-ds-key")
+        );
+        assert!(
+            !official_env.iter().any(|(k, _)| k == "OPENAI_API_KEY"),
+            "unrelated provider key must not be forwarded"
+        );
+        assert!(
+            !loopback_env
+                .iter()
+                .any(|(k, _)| k == "DEEPSEEK_API_KEY" || k == "OPENAI_API_KEY"),
+            "loopback mode must forward zero credentials"
+        );
+        assert!(
+            loopback_env
+                .iter()
+                .any(|(k, v)| k == "HOME" && v == dir.path().as_os_str())
+        );
+        assert!(
+            loopback_env
+                .iter()
+                .any(|(k, v)| k == "DSH_HOME" && v == dir.path().as_os_str())
+        );
     }
 
     #[test]
@@ -1432,7 +2145,7 @@ mod tests {
             panic!("loopback configuration selected");
         };
         assert_eq!(shared.provider, config.provider);
-        let params = initialize_params(Path::new("/tmp/run"), &driver.model_config);
+        let params = initialize_params(Path::new("/tmp/run"), &shared.provider, &shared.model);
         assert_eq!(params.provider, config.provider);
         assert_eq!(params.model, config.model);
         assert_eq!(driver.clone().declared(), declared_capabilities());
@@ -1597,14 +2310,22 @@ mod tests {
         let mut client_child = tokio::process::Command::new("/bin/cat")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .expect("client pipes");
+        let stderr_task = tokio::spawn(drain_stderr(
+            client_child.stderr.take().expect("client stderr"),
+            Arc::new(std::sync::Mutex::new(StderrTail::default())),
+        ));
         let client = Client::new(
             client_child.stdout.take().expect("client stdout"),
             client_child.stdin.take().expect("client stdin"),
+            stderr_task,
             client_timeouts(Timeouts::default()),
             SESSION_ID,
+            "loopback",
+            "loopback-model",
         );
         let failed = ReclaimProof {
             tree_exit: TreeExit::Unverified,
@@ -1625,7 +2346,6 @@ mod tests {
         let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
         let session = DshSession {
             client: AsyncMutex::new(client),
-            model_config: ModelConfig::Official,
             tree: AsyncMutex::new(None),
             attempt_dir: std::sync::Mutex::new(None),
             cwd: PathBuf::new(),
