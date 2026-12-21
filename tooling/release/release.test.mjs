@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -568,6 +569,10 @@ describe("release workflow", () => {
     );
     assert.doesNotMatch(script, /cargo publish --workspace/);
     assert.doesNotMatch(script, /cargo publish -p agents-hub/);
+    assert.match(script, /os\.path\.realpath\(/);
+    assert.doesNotMatch(script, /os\.path\.abspath\(/);
+    assert.match(script, /while IFS= read -r pkg; do/);
+    assert.doesNotMatch(script, /\bmapfile\b/);
   });
 });
 
@@ -864,11 +869,34 @@ describe("preflight-publish", () => {
       readFileSync(fixture.configLog, "utf8"),
       [
         "[patch.crates-io]",
-        `"base" = { path = ${JSON.stringify(join(fixture.root, "crates/base"))} }`,
-        `"mid" = { path = ${JSON.stringify(join(fixture.root, "crates/mid"))} }`,
-        `"top" = { path = ${JSON.stringify(join(fixture.root, "crates/top"))} }`,
+        `"base" = { path = ${JSON.stringify(realpathSync(join(fixture.root, "crates/base")))} }`,
+        `"mid" = { path = ${JSON.stringify(realpathSync(join(fixture.root, "crates/mid")))} }`,
+        `"top" = { path = ${JSON.stringify(realpathSync(join(fixture.root, "crates/top")))} }`,
         "",
       ].join("\n"),
+    );
+  });
+
+  it("exercises the package loop without Bash 4 mapfile", () => {
+    const fixture = createPreflightFixture({
+      packages: [
+        { name: "second", dependencies: ["first"] },
+        { name: "first" },
+      ],
+    });
+    const bashEnv = join(fixture.bin, "bash-env.sh");
+    writeFileSync(
+      bashEnv,
+      `mapfile() {\n  echo "mapfile is unavailable on this bash" >&2\n  return 127\n}\n`,
+    );
+    const result = runPreflight(fixture, { BASH_ENV: bashEnv });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(
+      readFileSync(fixture.log, "utf8").trim().split("\n"),
+      [
+        "publish -p first --locked --dry-run --registry crates-io",
+        "publish -p second --locked --dry-run --registry crates-io",
+      ],
     );
   });
 

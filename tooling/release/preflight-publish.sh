@@ -46,7 +46,7 @@ for package in metadata.get("packages", []):
     publish = package.get("publish")
     packages[package["name"]] = {
         "publishable": publish is None or len(publish) > 0,
-        "path": os.path.abspath(os.path.dirname(package["manifest_path"])),
+        "path": os.path.realpath(os.path.dirname(package["manifest_path"])),
     }
 
 publishable = sorted(name for name, info in packages.items() if info["publishable"])
@@ -98,13 +98,15 @@ with open(os.path.join(tmp_dir, "packages.txt"), "w", encoding="utf-8") as handl
         handle.write(name + "\n")
 PY
 
-mapfile -t packages < "${tmp_dir}/packages.txt"
-if (( ${#packages[@]} == 0 )); then
+if [[ ! -s "${tmp_dir}/packages.txt" ]]; then
   echo "error: no publishable workspace packages found" >&2
   exit 1
 fi
 
-for pkg in "${packages[@]}"; do
+while IFS= read -r pkg; do
+  if [[ -z "${pkg}" ]]; then
+    continue
+  fi
   echo "preflight: cargo publish -p ${pkg} --locked --dry-run --registry crates-io"
   cargo --config "${tmp_dir}/config.toml" publish -p "${pkg}" --locked --dry-run --registry crates-io
-done
+done < "${tmp_dir}/packages.txt"
