@@ -52,6 +52,8 @@ const ENV_ALLOWLIST: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "DSH_HOME",
     "PI_CODING_AGENT_DIR",
+    "OMP_PROFILE",
+    "PI_CONFIG_DIR",
 ];
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -676,7 +678,10 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
         }
         assert!(
             ENV_ALLOWLIST.contains(&key.as_str())
-                || matches!(key.as_str(), "DSH_ATTEMPT_DIR" | "DSH_ATTEMPT_ID"),
+                || matches!(
+                    key.as_str(),
+                    "DSH_ATTEMPT_DIR" | "DSH_ATTEMPT_ID" | "DEEPSEEK_API_KEY"
+                ),
             "unexpected env key: {key}"
         );
     }
@@ -690,7 +695,14 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     assert!(env_object.contains_key("DSH_ATTEMPT_DIR"));
     assert!(env_object.contains_key("DSH_ATTEMPT_ID"));
     assert!(!env_object.contains_key("DSH_LAUNCH_MONO_NS"));
-    assert!(!env_object.contains_key("DEEPSEEK_API_KEY"));
+    let expected_deepseek_key = std::env::var("DEEPSEEK_API_KEY")
+        .ok()
+        .filter(|value| !value.is_empty());
+    assert_eq!(
+        env.get("DEEPSEEK_API_KEY").and_then(Value::as_str),
+        expected_deepseek_key.as_deref(),
+        "Official mode forwards only the matching DEEPSEEK_API_KEY when non-empty"
+    );
     for (name, value) in SECRET_ENV {
         assert!(
             !env_object.contains_key(name),

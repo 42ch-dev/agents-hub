@@ -199,8 +199,8 @@ test('A2 fails when a capability-matrix cell drifts', (t) => {
   const root = makeFixture(t);
   mutate(root, 'docs/supported-harnesses.md', (text) =>
     text.replace(
-      '| `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | no |',
-      '| `claude` | `native_sdk` | no | yes | no | yes | yes | yes | no | no | no | no |',
+      '| `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | yes |',
+      '| `claude` | `native_sdk` | no | yes | no | yes | yes | yes | no | no | no | yes |',
     ),
   );
   assertFailsOn(runDrift(root), 'A2');
