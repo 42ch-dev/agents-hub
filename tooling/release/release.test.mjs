@@ -478,7 +478,6 @@ describe("release workflow", () => {
     const jobs = parseWorkflowJobs(workflow);
     assert.ok(jobs.has("preflight"));
     assert.equal(jobs.has("verify-agents-hub"), false);
-    assert.equal(jobs.has("verify-agents-hub-nshm"), false);
 
     const preflight = jobs.get("preflight");
     assert.deepEqual(jobNeeds(preflight), ["prepare"]);
@@ -494,6 +493,21 @@ describe("release workflow", () => {
       "preflight must not persist checkout credentials",
     );
 
+    const verifyNshm = jobs.get("verify-agents-hub-nshm");
+    assert.ok(verifyNshm, "verify-agents-hub-nshm job must exist");
+    assert.deepEqual(jobNeeds(verifyNshm), ["prepare", "publish-agents-hub"]);
+    assert.deepEqual(jobPermissions(verifyNshm), ["contents: read"]);
+    assert.doesNotMatch(verifyNshm, /id-token:/);
+    assert.doesNotMatch(verifyNshm, /secrets\.|CARGO_REGISTRY_TOKEN/);
+    assert.deepEqual(jobRunCommands(verifyNshm), [
+      "cargo publish -p agents-hub-nshm --locked --dry-run --registry crates-io",
+    ]);
+    assert.match(
+      verifyNshm,
+      /^ {10}persist-credentials: false$/m,
+      "verify-agents-hub-nshm must not persist checkout credentials",
+    );
+
     const publishJobs = [...jobs.keys()].filter((id) => id.startsWith("publish-"));
     assert.deepEqual(publishJobs.sort(), [
       "publish-agents-hub",
@@ -507,6 +521,7 @@ describe("release workflow", () => {
       "prepare",
       "preflight",
       "publish-agents-hub",
+      "verify-agents-hub-nshm",
     ]);
     for (const job of publishJobs) {
       const block = jobs.get(job);
@@ -537,20 +552,22 @@ describe("release workflow", () => {
     );
   });
 
-  it("runs only the exact workspace dry-run command in preflight", () => {
+  it("discovers publishable packages dynamically and dry-runs each with an external patch config", () => {
     const script = readFileSync(join(SCRIPT_DIR, "preflight-publish.sh"), "utf8");
-    const commands = script
-      .split("\n")
-      .filter((line) => line.trim() !== "" && !line.trimStart().startsWith("#"));
-    assert.deepEqual(commands, [
-      "set -euo pipefail",
-      "if [[ $# -ne 0 ]]; then",
-      '  echo "usage: $0" >&2',
-      "  exit 2",
-      "fi",
-      "unset CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN",
-      "cargo publish --workspace --dry-run --locked --registry crates-io",
-    ]);
+    assert.match(script, /cargo metadata --no-deps --format-version 1/);
+    assert.match(script, /mktemp -d/);
+    assert.match(script, /trap ['"]rm -rf/);
+    assert.match(
+      script,
+      /unset CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN/,
+    );
+    assert.match(script, /\$# -ne 0/);
+    assert.match(
+      script,
+      /cargo --config "\$\{tmp_dir\}\/config\.toml" publish -p "\$\{pkg\}" --locked --dry-run --registry crates-io/,
+    );
+    assert.doesNotMatch(script, /cargo publish --workspace/);
+    assert.doesNotMatch(script, /cargo publish -p agents-hub/);
   });
 });
 
@@ -698,6 +715,237 @@ function jobFoldedScalar(block, field) {
   assert.ok(match, `missing folded ${field}`);
   return match[1].replace(/\s+/g, " ").trim();
 }
+
+/**
+ * @param {string} root
+ * @param {{ name: string, publish?: string[] | null, dependencies?: Array<string | { name: string, kind?: string | null }> }} spec
+ * @returns {object}
+ */
+function preflightPackage(root, { name, publish = null, dependencies = [] }) {
+  const dir = join(root, "crates", name);
+  mkdirSync(dir, { recursive: true });
+  const manifest = join(dir, "Cargo.toml");
+  writeFileSync(manifest, `[package]\nname = "${name}"\n`);
+  return {
+    name,
+    version: "0.1.0",
+    source: null,
+    publish,
+    manifest_path: manifest,
+    dependencies: dependencies.map((dependency) => {
+      const entry = typeof dependency === "string" ? { name: dependency } : dependency;
+      return {
+        name: entry.name,
+        kind: entry.kind ?? null,
+        path: null,
+        source: null,
+      };
+    }),
+  };
+}
+
+/**
+ * Offline fixture for preflight-publish.sh with a fake cargo that serves
+ * metadata and records each per-package publish dry-run invocation.
+ *
+ * @param {{ packages?: object[], metadataOutput?: string, failPackage?: string }} options
+ * @returns {{ root: string, bin: string, tmp: string, log: string, configLog: string, configPathLog: string, envLog: string }}
+ */
+function createPreflightFixture({ packages = [], metadataOutput, failPackage = "" }) {
+  const root = mkdtempSync(join(tmpdir(), "agents-hub-preflight-"));
+  tempDirs.push(root);
+  writeFileSync(join(root, "Cargo.toml"), "[workspace]\nmembers = []\n");
+  writeFileSync(join(root, "Cargo.lock"), "# fixture lockfile\n");
+  const bin = mkdtempSync(join(tmpdir(), "agents-hub-preflight-bin-"));
+  tempDirs.push(bin);
+  const tmp = join(bin, "tmp");
+  mkdirSync(tmp, { recursive: true });
+  const metadataFile = join(bin, "metadata.json");
+  const packagesMetadata = packages.map((spec) => preflightPackage(root, spec));
+  writeFileSync(
+    metadataFile,
+    metadataOutput ?? JSON.stringify({ packages: packagesMetadata }),
+  );
+  const log = join(bin, "publish.log");
+  const configLog = join(bin, "config.toml");
+  const configPathLog = join(bin, "config-paths.log");
+  const envLog = join(bin, "env.log");
+  writeFileSync(
+    join(bin, "cargo"),
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "metadata" ]]; then
+  cat "${metadataFile}"
+  exit 0
+fi
+if [[ "\${1:-}" == "--config" ]]; then
+  config="$2"
+  shift 2
+  printf '%s\\n' "$config" >> "${configPathLog}"
+  cp "$config" "${configLog}"
+  printf '%s\\n' "$*" >> "${log}"
+  printf '%s|%s\\n' "\${CARGO_REGISTRY_TOKEN:-}" "\${CARGO_REGISTRIES_CRATES_IO_TOKEN:-}" >> "${envLog}"
+  pkg=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -p) pkg="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [[ -n "${failPackage}" && "$pkg" == "${failPackage}" ]]; then
+    echo "simulated failure for $pkg" >&2
+    exit 101
+  fi
+  exit 0
+fi
+echo "unexpected cargo invocation: $*" >&2
+exit 2
+`,
+  );
+  chmodSync(join(bin, "cargo"), 0o755);
+  return { root, bin, tmp, log, configLog, configPathLog, envLog };
+}
+
+/**
+ * @param {{ root: string, bin: string, tmp: string }} fixture
+ * @param {Record<string, string>} [env]
+ */
+function runPreflight(fixture, env = {}) {
+  return spawnSync("bash", [join(SCRIPT_DIR, "preflight-publish.sh")], {
+    cwd: fixture.root,
+    env: {
+      ...process.env,
+      PATH: `${fixture.bin}:${process.env.PATH}`,
+      TMPDIR: fixture.tmp,
+      ...env,
+    },
+    encoding: "utf8",
+  });
+}
+
+describe("preflight-publish", () => {
+  it("discovers publishable packages and dry-runs them in dependency order with an external patch config", () => {
+    const fixture = createPreflightFixture({
+      packages: [
+        { name: "top", dependencies: ["mid"] },
+        { name: "fixture", publish: [], dependencies: ["base"] },
+        { name: "base" },
+        {
+          name: "mid",
+          dependencies: ["base", "registry-dep", { name: "top", kind: "dev" }],
+        },
+      ],
+    });
+    const result = runPreflight(fixture, {
+      CARGO_REGISTRY_TOKEN: "must-not-leak",
+      CARGO_REGISTRIES_CRATES_IO_TOKEN: "must-not-leak-either",
+    });
+    assert.equal(result.status, 0, result.stderr);
+
+    const calls = readFileSync(fixture.log, "utf8").trim().split("\n");
+    assert.deepEqual(calls, [
+      "publish -p base --locked --dry-run --registry crates-io",
+      "publish -p mid --locked --dry-run --registry crates-io",
+      "publish -p top --locked --dry-run --registry crates-io",
+    ]);
+    assert.equal(
+      readFileSync(fixture.envLog, "utf8").trim().split("\n").every((line) => line === "|"),
+      true,
+      "publish dry-runs must run without registry tokens",
+    );
+    assert.doesNotMatch(readFileSync(fixture.log, "utf8"), /fixture/);
+
+    const configPath = readFileSync(fixture.configPathLog, "utf8").trim();
+    assert.ok(configPath.startsWith(fixture.tmp), configPath);
+    assert.equal(configPath.startsWith(fixture.root), false);
+    assert.equal(existsSync(dirname(configPath)), false, "temp config dir must be cleaned");
+    assert.deepEqual(readdirSync(fixture.tmp), []);
+    assert.equal(
+      readFileSync(fixture.configLog, "utf8"),
+      [
+        "[patch.crates-io]",
+        `"base" = { path = ${JSON.stringify(join(fixture.root, "crates/base"))} }`,
+        `"mid" = { path = ${JSON.stringify(join(fixture.root, "crates/mid"))} }`,
+        `"top" = { path = ${JSON.stringify(join(fixture.root, "crates/top"))} }`,
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("fails closed on a dependency cycle without dry-running any package", () => {
+    const fixture = createPreflightFixture({
+      packages: [
+        { name: "a", dependencies: ["b"] },
+        { name: "b", dependencies: ["a"] },
+      ],
+    });
+    const result = runPreflight(fixture);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /dependency cycle/);
+    assert.equal(existsSync(fixture.log), false);
+    assert.deepEqual(readdirSync(fixture.tmp), []);
+  });
+
+  it("fails closed when there are no publishable packages or empty metadata", () => {
+    const none = createPreflightFixture({
+      packages: [{ name: "fixture", publish: [] }],
+    });
+    const noneResult = runPreflight(none);
+    assert.notEqual(noneResult.status, 0);
+    assert.match(noneResult.stderr, /no publishable workspace packages/);
+    assert.equal(existsSync(none.log), false);
+
+    const empty = createPreflightFixture({ metadataOutput: "" });
+    const emptyResult = runPreflight(empty);
+    assert.notEqual(emptyResult.status, 0);
+    assert.equal(existsSync(empty.log), false);
+    assert.deepEqual(readdirSync(empty.tmp), []);
+  });
+
+  it("stops later package dry-runs after a package failure", () => {
+    const fixture = createPreflightFixture({
+      packages: [
+        { name: "top", dependencies: ["mid"] },
+        { name: "mid", dependencies: ["base"] },
+        { name: "base" },
+      ],
+      failPackage: "mid",
+    });
+    const result = runPreflight(fixture);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /simulated failure for mid/);
+    assert.deepEqual(
+      readFileSync(fixture.log, "utf8").trim().split("\n"),
+      [
+        "publish -p base --locked --dry-run --registry crates-io",
+        "publish -p mid --locked --dry-run --registry crates-io",
+      ],
+    );
+    assert.deepEqual(readdirSync(fixture.tmp), []);
+  });
+
+  it("rejects arguments with a usage error and runs nothing", () => {
+    const fixture = createPreflightFixture({
+      packages: [{ name: "base" }],
+    });
+    const result = spawnSync(
+      "bash",
+      [join(SCRIPT_DIR, "preflight-publish.sh"), "agents-hub"],
+      {
+        cwd: fixture.root,
+        env: {
+          ...process.env,
+          PATH: `${fixture.bin}:${process.env.PATH}`,
+          TMPDIR: fixture.tmp,
+        },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /usage:/);
+    assert.equal(existsSync(fixture.log), false);
+  });
+});
 
 describe("bump-version", () => {
   it("rewrites the workspace version, workspace dependency requirement and every member lock entry only", () => {

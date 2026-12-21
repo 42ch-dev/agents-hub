@@ -60,16 +60,18 @@ jobs:
         run: node tooling/semver/check.mjs --static
 
   # preflight: `contents: read`, no `id-token`, credentials not persisted — the
-  # workspace-wide `cargo publish --workspace --dry-run` verification build runs
-  # dependency build scripts, and a process (not just its environment) must hold
-  # no credential it could read or mint. It gates every upload below.
+  # workspace-wide dry-run verification build runs dependency build scripts, and
+  # a process (not just its environment) must hold no credential it could read
+  # or mint. It gates every upload below.
   #
   # publish-*: `id-token: write` for crates.io Trusted Publishing; the upload
   # runs `--no-verify`, so no dependency build script shares its job.
   #
-  # Order: agents-hub then agents-hub-nshm. Both uploads run only after the
-  # workspace preflight succeeds, and `agents-hub-nshm` still waits for the
-  # `agents-hub` upload.
+  # verify-agents-hub-nshm: credential-free dry-run against the real crates.io
+  # registry after `agents-hub` uploads, because `agents-hub-nshm` inherits the
+  # workspace `agents-hub` dependency by version. `publish-agents-hub-nshm`
+  # waits for this verification, the workspace preflight, and the `agents-hub`
+  # upload.
   preflight:
     name: preflight
     needs: [prepare]
@@ -117,9 +119,28 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
 
+  verify-agents-hub-nshm:
+    name: verify-agents-hub-nshm
+    needs: [prepare, publish-agents-hub]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify agents-hub-nshm
+        run: cargo publish -p agents-hub-nshm --locked --dry-run --registry crates-io
+
   publish-agents-hub-nshm:
     name: publish-agents-hub-nshm
-    needs: [prepare, preflight, publish-agents-hub]
+    needs: [prepare, preflight, publish-agents-hub, verify-agents-hub-nshm]
     runs-on: ubuntu-latest
     permissions:
       contents: read
