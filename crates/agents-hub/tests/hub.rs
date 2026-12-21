@@ -385,45 +385,72 @@ fn pi_manifest_transport_is_unsupported_without_pi_rpc_feature() {
 }
 
 #[test]
-fn default_features_register_all_builtin_drivers() {
+fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_feature() {
     let hub = AgentsHub::new();
-    let transports = [
-        Transport::Acp { args: Vec::new() },
-        Transport::NativeSdk {
-            sdk: Sdk::Claude,
-            args: Vec::new(),
-        },
-        Transport::NativeSdk {
-            sdk: Sdk::Codex,
-            args: Vec::new(),
-        },
-        Transport::NativeSdk {
-            sdk: Sdk::Dsh,
-            args: Vec::new(),
-        },
-        Transport::Rpc {
-            protocol: "omp-rpc".to_owned(),
-            args: Vec::new(),
-        },
-        Transport::Rpc {
-            protocol: "pi-rpc".to_owned(),
-            args: Vec::new(),
-        },
-        Transport::Headless {
-            protocol: "omp-headless".to_owned(),
-            args: Vec::new(),
-        },
+    let cases = [
+        (Transport::Acp { args: Vec::new() }, "acp", cfg!(feature = "acp")),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Claude,
+                args: Vec::new(),
+            },
+            "claude",
+            cfg!(feature = "claude"),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Codex,
+                args: Vec::new(),
+            },
+            "codex",
+            cfg!(feature = "codex"),
+        ),
+        (
+            Transport::NativeSdk {
+                sdk: Sdk::Dsh,
+                args: Vec::new(),
+            },
+            "dsh",
+            cfg!(feature = "dsh"),
+        ),
+        (
+            Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            "omp-rpc",
+            cfg!(feature = "omp-rpc"),
+        ),
+        (
+            Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args: Vec::new(),
+            },
+            "pi-rpc",
+            cfg!(feature = "pi-rpc"),
+        ),
+        (
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: Vec::new(),
+            },
+            "omp-structured-shot",
+            cfg!(feature = "omp-structured-shot"),
+        ),
     ];
-    if cfg!(feature = "all-drivers") {
-        for transport in transports {
-            assert!(hub.driver(&transport).is_ok(), "{transport:?}");
+    for (transport, feature, enabled) in cases {
+        match hub.driver(&transport) {
+            Ok(_) => assert!(enabled, "unexpected driver for {transport:?}"),
+            Err(error) => {
+                assert!(!enabled, "missing driver for {transport:?}");
+                assert_eq!(error.code, Refusal::Unsupported, "{transport:?}");
+                assert!(
+                    error.message.contains(feature),
+                    "missing-driver refusal for {transport:?} did not name `{feature}`: {}",
+                    error.message
+                );
+            }
         }
-    } else {
-        let error = hub
-            .driver(&Transport::Acp { args: Vec::new() })
-            .err()
-            .expect("slim build has no acp driver");
-        assert!(error.message.contains("`acp`"), "{}", error.message);
     }
 }
 

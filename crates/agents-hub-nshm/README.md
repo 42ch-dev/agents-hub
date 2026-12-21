@@ -17,8 +17,10 @@ Version `0.1.0-alpha.0` · Rust edition 2024 · MSRV 1.97 · Apache-2.0.
 | `all-drivers` | Enable every driver feature above. |
 | `fixture` | Test-only scripted fixture drivers for `nsh test`; not a production harness driver. |
 
-`default = []` keeps this crate's slim default; enable `all-drivers` or explicit
-driver features in `nsh.json`, matching `agents-hub`.
+Feature names match `agents-hub` (`all-drivers` and each driver), but the defaults
+intentionally differ: `agents-hub` defaults to `all-drivers` while this crate keeps
+`default = []` for the slim build. Enable `all-drivers` or explicit driver features
+in `nsh.json`.
 
 ## Minimal usage
 

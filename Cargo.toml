@@ -5,7 +5,9 @@ members = ["crates/agents-hub", "crates/agents-hub-nshm", "crates/agents-hub-fix
 [workspace.package]
 version = "0.1.0-alpha.0"
 edition = "2024"
-# Workspace floor for members that link nsh-core; agents-hub declares its own lower MSRV.
+# Workspace floor: nsh-core requires 1.97, so agents-hub-nshm and the unpublished
+# agents-hub-fixtures, agents-hub-conformance and agents-hub-loopback members inherit
+# 1.97 via rust-version.workspace = true; agents-hub declares its own measured lower MSRV.
 rust-version = "1.97"
 license = "Apache-2.0"
 repository = "https://github.com/42ch-dev/agents-hub"
