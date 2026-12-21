@@ -12,9 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::supervise::env::{
-    append_provider_api_key_env, non_secret_env, provider_api_key_env_name,
-};
+use crate::supervise::env::{non_secret_env, valid_provider_slug};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor, TreeExit,
@@ -166,7 +164,7 @@ fn validate_model_selection(model: &ModelSelection) -> Result<(), Refused> {
         ));
     }
     if let Some(provider) = &model.provider
-        && provider_api_key_env_name(provider).is_none()
+        && !valid_provider_slug(provider)
     {
         return Err(refused(
             Refusal::InvalidInput,
@@ -289,12 +287,8 @@ impl Drop for TurnGuard {
     }
 }
 
-fn turn_environment(model: Option<&ModelSelection>) -> Vec<(String, OsString)> {
-    let mut env = non_secret_env();
-    if let Some(provider) = model.and_then(|model| model.provider.as_deref()) {
-        append_provider_api_key_env(&mut env, provider);
-    }
-    env
+fn turn_environment() -> Vec<(String, OsString)> {
+    non_secret_env()
 }
 
 #[derive(Default)]
@@ -803,7 +797,7 @@ impl Driver for OmpStructuredShotDriver {
             .map(OsString::from)
             .collect();
         args.push(OsString::from("--version"));
-        let env = turn_environment(None);
+        let env = turn_environment();
         let (spawned, stderr) =
             spawn_process(&verified.canonical, &args, &guard.path, &env).await?;
         let (mut tree, stdio) = spawned.into_parts();
@@ -1061,7 +1055,7 @@ impl OmpStructuredShotSession {
     ) -> Result<TurnOutcome, Refused> {
         let overlay = render_overlay(self.model.as_ref())?;
         let guard = TurnGuard::new(Some(&task.output_schema), Some(&overlay))?;
-        let env = turn_environment(self.model.as_ref());
+        let env = turn_environment();
         let mut args: Vec<OsString> = self.args.iter().map(OsString::from).collect();
         args.push(OsString::from("--config"));
         args.push(OsString::from(guard.overlay_path()));

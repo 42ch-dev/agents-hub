@@ -636,6 +636,8 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     let _lock = lock_env();
     let mut vars = SECRET_ENV.to_vec();
     vars.extend([
+        ("DEEPSEEK_API_KEY", "sentinel-deepseek-key"),
+        ("MINIMAX_API_KEY", "sentinel-minimax-key"),
         ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
         ("HTTP_PROXY", "http://127.0.0.1:9"),
         ("http_proxy", "http://127.0.0.1:9"),
@@ -678,11 +680,27 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
         }
         assert!(
             ENV_ALLOWLIST.contains(&key.as_str())
-                || matches!(
-                    key.as_str(),
-                    "DSH_ATTEMPT_DIR" | "DSH_ATTEMPT_ID" | "DEEPSEEK_API_KEY"
-                ),
+                || matches!(key.as_str(), "DSH_ATTEMPT_DIR" | "DSH_ATTEMPT_ID"),
             "unexpected env key: {key}"
+        );
+        let upper = key.to_ascii_uppercase();
+        assert!(
+            ![
+                "API_KEY",
+                "ACCESS_KEY",
+                "KEY_ID",
+                "PRIVATE_KEY",
+                "SIGNING",
+                "TOKEN",
+                "SECRET",
+                "CREDENTIAL",
+                "PASSWORD",
+                "PASSWD",
+                "AUTH"
+            ]
+            .iter()
+            .any(|marker| upper.contains(marker)),
+            "credential-shaped child env key: {key}"
         );
     }
     for name in ENV_ALLOWLIST {
@@ -695,14 +713,12 @@ async fn positive_turn_streams_mapped_frames_with_allowlisted_ambient_env() {
     assert!(env_object.contains_key("DSH_ATTEMPT_DIR"));
     assert!(env_object.contains_key("DSH_ATTEMPT_ID"));
     assert!(!env_object.contains_key("DSH_LAUNCH_MONO_NS"));
-    let expected_deepseek_key = std::env::var("DEEPSEEK_API_KEY")
-        .ok()
-        .filter(|value| !value.is_empty());
-    assert_eq!(
-        env.get("DEEPSEEK_API_KEY").and_then(Value::as_str),
-        expected_deepseek_key.as_deref(),
-        "Official mode forwards only the matching DEEPSEEK_API_KEY when non-empty"
-    );
+    for decoy in ["DEEPSEEK_API_KEY", "MINIMAX_API_KEY"] {
+        assert!(
+            !env_object.contains_key(decoy),
+            "Official mode must not forward provider key: {decoy}"
+        );
+    }
     for (name, value) in SECRET_ENV {
         assert!(
             !env_object.contains_key(name),

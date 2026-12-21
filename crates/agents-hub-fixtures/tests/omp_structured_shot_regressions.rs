@@ -42,7 +42,14 @@ const PRESERVED_ENV_KEYS: &[&str] = &[
     "OMP_PROFILE",
     "PI_CONFIG_DIR",
 ];
-const STRIPPED_ENV_KEYS: &[&str] = &["OPENAI_API_KEY", "UNRELATED_TOKEN", "GITHUB_PAT"];
+const STRIPPED_ENV_KEYS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "STEPFUN_CN_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "MINIMAX_API_KEY",
+    "UNRELATED_TOKEN",
+    "GITHUB_PAT",
+];
 
 struct Fixture {
     _root: TempDir,
@@ -147,6 +154,27 @@ fn assert_host_auth_environment(path: &Path) {
         assert!(
             !env.contains_key(*key),
             "host-auth child inherited unrelated secret {key}: {env:?}"
+        );
+    }
+    for key in env.keys() {
+        let upper = key.to_ascii_uppercase();
+        assert!(
+            ![
+                "API_KEY",
+                "ACCESS_KEY",
+                "KEY_ID",
+                "PRIVATE_KEY",
+                "SIGNING",
+                "TOKEN",
+                "SECRET",
+                "CREDENTIAL",
+                "PASSWORD",
+                "PASSWD",
+                "AUTH"
+            ]
+            .iter()
+            .any(|marker| upper.contains(marker)),
+            "credential-shaped child env key: {key}: {env:?}"
         );
     }
     assert_eq!(

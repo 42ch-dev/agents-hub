@@ -774,7 +774,7 @@ async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
 }
 
 #[tokio::test]
-async fn preserves_host_auth_and_forwards_only_matching_provider_key() {
+async fn preserves_host_auth_and_forwards_zero_provider_keys() {
     if std::env::var_os("OMP_SHOT_ENV_CHILD").is_none() {
         let temp = tempfile::tempdir().expect("env temp root");
         let home = temp.path().join("home");
@@ -788,7 +788,7 @@ async fn preserves_host_auth_and_forwards_only_matching_provider_key() {
         let status = Command::new(std::env::current_exe().expect("current test exe"))
             .args([
                 "--exact",
-                "preserves_host_auth_and_forwards_only_matching_provider_key",
+                "preserves_host_auth_and_forwards_zero_provider_keys",
                 "--nocapture",
             ])
             .env("OMP_SHOT_ENV_CHILD", "1")
@@ -799,6 +799,8 @@ async fn preserves_host_auth_and_forwards_only_matching_provider_key() {
             .env("PI_CODING_AGENT_DIR", &pi_agent)
             .env("PI_CONFIG_DIR", &pi_config)
             .env("STEPFUN_CN_API_KEY", "stepfun-test-canary")
+            .env("DEEPSEEK_API_KEY", "deepseek-test-canary")
+            .env("MINIMAX_API_KEY", "minimax-test-canary")
             .env("OPENAI_API_KEY", "openai-unrelated-canary")
             .status()
             .expect("spawn env isolation child test");
@@ -855,15 +857,38 @@ async fn preserves_host_auth_and_forwards_only_matching_provider_key() {
             "host auth env {key} must be preserved"
         );
     }
-    assert_eq!(
-        env.get("STEPFUN_CN_API_KEY").map(String::as_str),
-        Some("stepfun-test-canary"),
-        "matching provider API key must be forwarded"
-    );
-    assert!(
-        !env.contains_key("OPENAI_API_KEY"),
-        "unrelated provider API key must not be forwarded"
-    );
+    for forbidden in [
+        "STEPFUN_CN_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "MINIMAX_API_KEY",
+        "OPENAI_API_KEY",
+    ] {
+        assert!(
+            !env.contains_key(forbidden),
+            "provider API key must not be forwarded: {forbidden}"
+        );
+    }
+    for key in env.keys() {
+        let upper = key.to_ascii_uppercase();
+        assert!(
+            ![
+                "API_KEY",
+                "ACCESS_KEY",
+                "KEY_ID",
+                "PRIVATE_KEY",
+                "SIGNING",
+                "TOKEN",
+                "SECRET",
+                "CREDENTIAL",
+                "PASSWORD",
+                "PASSWD",
+                "AUTH"
+            ]
+            .iter()
+            .any(|marker| upper.contains(marker)),
+            "credential-shaped child env key: {key}"
+        );
+    }
     assert_clean_proof(&proof);
     assert_private_cleanup(&observation);
 }

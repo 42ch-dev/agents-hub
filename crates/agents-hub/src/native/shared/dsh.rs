@@ -1181,32 +1181,8 @@ fn build_spawn_env(
     model_config: &ModelConfig,
     attempt_dir: &Path,
     attempt_id: &str,
-    resolved_provider: &str,
-) -> Vec<(String, OsString)> {
-    build_spawn_env_with(
-        model_config,
-        attempt_dir,
-        attempt_id,
-        resolved_provider,
-        |key| std::env::var_os(key),
-    )
-}
-
-fn build_spawn_env_with(
-    model_config: &ModelConfig,
-    attempt_dir: &Path,
-    attempt_id: &str,
-    resolved_provider: &str,
-    lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<(String, OsString)> {
     let mut env = crate::supervise::env::non_secret_env();
-    if matches!(model_config, ModelConfig::Official) {
-        crate::supervise::env::append_provider_api_key_env_with(
-            &mut env,
-            resolved_provider,
-            lookup,
-        );
-    }
     env.push((
         "DSH_ATTEMPT_DIR".to_owned(),
         attempt_dir.as_os_str().to_owned(),
@@ -1237,12 +1213,7 @@ async fn spawn_connected(
         return Err(error);
     }
     let args = [OsString::from("--profile"), OsString::from("sdk")];
-    let env = build_spawn_env(
-        model_config,
-        attempt_dir.path(),
-        attempt_id,
-        resolved_provider,
-    );
+    let env = build_spawn_env(model_config, attempt_dir.path(), attempt_id);
     let (spawned, stderr) = Supervisor::new()
         .spawn_with_stderr(SpawnSpec {
             program: verified.canonical.as_path(),
@@ -1952,12 +1923,12 @@ mod tests {
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
-    provider: deepseek-official
+    provider: deepseek
     model: deepseek-flash
 ";
         assert_eq!(
             parse_dsh_default_model(basic),
-            Some(("deepseek-official".to_owned(), "deepseek-flash".to_owned()))
+            Some(("deepseek".to_owned(), "deepseek-flash".to_owned()))
         );
 
         let quoted_nested = "\
@@ -1999,7 +1970,7 @@ plugins:
         let stopped_by_next_item = "\
 - id: agent-default-model
   config:
-    provider: deepseek-official
+    provider: deepseek
 - id: next-item
   config:
     model: should-not-leak
@@ -2010,7 +1981,7 @@ plugins:
 plugins:
   - id: agent-default-model
     config:
-      provider: deepseek-official
+      provider: deepseek
 other:
   model: should-not-leak
 ";
@@ -2114,43 +2085,25 @@ EOF
     }
 
     #[test]
-    fn build_spawn_env_scopes_api_keys_to_official_only() {
+    fn build_spawn_env_forwards_zero_credentials_in_official_and_loopback_modes() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let lookup = |key: &str| match key {
-            "DEEPSEEK_API_KEY" => Some(OsString::from("test-ds-key")),
-            "OPENAI_API_KEY" => Some(OsString::from("test-oa-key")),
-            _ => None,
-        };
-        let official_env = build_spawn_env_with(
-            &ModelConfig::Official,
-            dir.path(),
-            "attempt-1",
-            "deepseek-official",
-            lookup,
-        );
+        let official_env = build_spawn_env(&ModelConfig::Official, dir.path(), "attempt-1");
         let loopback = ModelConfig::Loopback(Arc::new(loopback_config("http://127.0.0.1:8080/v1")));
-        let loopback_env = build_spawn_env_with(
-            &loopback,
-            dir.path(),
-            "attempt-2",
-            "deepseek-official",
-            lookup,
-        );
-        assert!(
-            official_env
-                .iter()
-                .any(|(k, v)| k == "DEEPSEEK_API_KEY" && v == "test-ds-key")
-        );
-        assert!(
-            !official_env.iter().any(|(k, _)| k == "OPENAI_API_KEY"),
-            "unrelated provider key must not be forwarded"
-        );
-        assert!(
-            !loopback_env
-                .iter()
-                .any(|(k, _)| k == "DEEPSEEK_API_KEY" || k == "OPENAI_API_KEY"),
-            "loopback mode must forward zero credentials"
-        );
+        let loopback_env = build_spawn_env(&loopback, dir.path(), "attempt-2");
+        for env in [&official_env, &loopback_env] {
+            for (key, _) in env {
+                assert!(
+                    !crate::supervise::env::credential_shaped_env_key(key),
+                    "credential-shaped env key must never be forwarded: {key}"
+                );
+            }
+            for forbidden in ["DEEPSEEK_API_KEY", "OPENAI_API_KEY"] {
+                assert!(
+                    !env.iter().any(|(key, _)| key == forbidden),
+                    "provider key must not be forwarded: {forbidden}"
+                );
+            }
+        }
         assert!(
             loopback_env
                 .iter()

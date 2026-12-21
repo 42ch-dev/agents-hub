@@ -101,14 +101,36 @@ impl Drop for HostEnv<'_> {
     }
 }
 
-const SECRET_ENV: [(&str, &str); 6] = [
+const SECRET_ENV: [(&str, &str); 9] = [
     ("OPENAI_API_KEY", "canary-secret-value"),
     ("ANTHROPIC_API_KEY", "canary-secret-value"),
+    ("STEPFUN_CN_API_KEY", "canary-secret-value"),
+    ("DEEPSEEK_API_KEY", "canary-secret-value"),
+    ("MINIMAX_API_KEY", "canary-secret-value"),
     ("TEST_TOKEN", "canary-secret-value"),
     ("SOME_SECRET", "canary-secret-value"),
     ("GOOGLE_API_KEY", "canary-secret-value"),
     ("OMP_TEST_SECRET", "canary-secret-value"),
 ];
+
+fn credential_shaped(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "API_KEY",
+        "ACCESS_KEY",
+        "KEY_ID",
+        "PRIVATE_KEY",
+        "SIGNING",
+        "TOKEN",
+        "SECRET",
+        "CREDENTIAL",
+        "PASSWORD",
+        "PASSWD",
+        "AUTH",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+}
 
 struct Fixture {
     _root: TempDir,
@@ -2360,7 +2382,7 @@ async fn fixture_early_exit_before_ready_returns_original_refusal_and_clean_clos
 }
 
 #[tokio::test]
-async fn host_auth_preserves_ambient_home_forwards_only_matching_key_and_omits_models_yml() {
+async fn host_auth_preserves_ambient_home_forwards_zero_provider_keys_and_omits_models_yml() {
     let script = r#"#!/bin/sh
 out="$HOME"
 cp -p overlay.yml "$out/captured-overlay.yml" 2>/dev/null || true
@@ -2405,6 +2427,8 @@ done
             ("PI_CODING_AGENT_DIR", "/tmp/agents-hub-pi-coding"),
             ("XDG_CONFIG_HOME", "/tmp/agents-hub-xdg"),
             ("STEPFUN_CN_API_KEY", "stepfun-canary-key"),
+            ("DEEPSEEK_API_KEY", "deepseek-unrelated-canary"),
+            ("MINIMAX_API_KEY", "minimax-unrelated-canary"),
             ("OPENAI_API_KEY", "openai-unrelated-canary"),
             ("ANTHROPIC_API_KEY", "anthropic-unrelated-canary"),
             ("SOME_SECRET", "unrelated-secret-canary"),
@@ -2461,14 +2485,23 @@ done
         env_map.get("XDG_CONFIG_HOME").copied(),
         Some("/tmp/agents-hub-xdg")
     );
-    assert_eq!(
-        env_map.get("STEPFUN_CN_API_KEY").copied(),
-        Some("stepfun-canary-key")
-    );
-    for forbidden in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "SOME_SECRET"] {
+    for forbidden in [
+        "STEPFUN_CN_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "MINIMAX_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "SOME_SECRET",
+    ] {
         assert!(
             !env_map.contains_key(forbidden),
-            "unrelated env var leaked in host-auth mode: {forbidden}"
+            "credential env var leaked in host-auth mode: {forbidden}"
+        );
+    }
+    for key in env_map.keys() {
+        assert!(
+            !credential_shaped(key),
+            "credential-shaped child env key in host-auth mode: {key}"
         );
     }
 

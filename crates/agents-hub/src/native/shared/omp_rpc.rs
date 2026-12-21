@@ -1904,8 +1904,6 @@ impl OmpRpcSession {
         if isolate_home {
             strip_isolated_home_env(&mut env);
             env.push(("HOME".to_owned(), cwd.as_os_str().to_owned()));
-        } else {
-            crate::supervise::env::append_provider_api_key_env(&mut env, &consent.provider);
         }
 
         let (spawned, stderr) = Supervisor::new()
