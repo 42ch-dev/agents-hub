@@ -954,6 +954,12 @@ async fn exit_codes_map_to_refusals_without_host_detail_leaks() {
     let cases = [
         ("missing-yield", 4, Refusal::ProtocolError, output_schema()),
         (
+            "exit-four-with-valid-yield",
+            4,
+            Refusal::ProtocolError,
+            output_schema(),
+        ),
+        (
             "invalid-schema",
             2,
             Refusal::InvalidInput,

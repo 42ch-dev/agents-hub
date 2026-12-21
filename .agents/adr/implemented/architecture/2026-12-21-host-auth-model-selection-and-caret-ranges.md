@@ -135,7 +135,10 @@ Deferred beyond `0.1.0`; `acp` keeps `supports_model_selection() == false`.
 - **Live verification outcomes.** Real-machine live verification passed for `omp`
   (`list_models`, host-auth `pure_reasoning`, bare unwrapped `structured_shot`,
   and `agentic` ACP within the `30s` session budget) and `dsh` (`agentic`
-  `Official` via `--dump-config`), with clean `ReclaimProof`s. `codex`
+  `Official` via `--dump-config`), with clean `ReclaimProof`s. The older live
+  bare unwrapped `structured_shot` evidence predates and does not verify the new
+  explicit outer-status yield contract; that contract is fixture-proven and
+  remains Experimental pending the separately authorized live run. `codex`
   `list_models` passed (turns stalled past `60s` on this host after
   `thread/start` and `turn/start` succeeded); `opencode` `list_models` passed
   (`opencode acp` requires provider auth env vars not forwarded by `AcpDriver`

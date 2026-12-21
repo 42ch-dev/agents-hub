@@ -311,6 +311,23 @@ fn run() -> Result<i32, Box<dyn Error>> {
             )?;
             finish(&cwd, 4)
         }
+        "exit-four-with-valid-yield" => {
+            emit_raw(&mut transcript, &cwd, &args, &home)?;
+            emit(
+                &mut transcript,
+                &json!({
+                    "type": "tool_execution_end",
+                    "toolName": "yield",
+                    "isError": false,
+                    "result": {"details": {"status": "success", "data": yielded()}},
+                }),
+            )?;
+            emit(
+                &mut transcript,
+                &json!({"type": "agent_end", "messages": []}),
+            )?;
+            finish(&cwd, 4)
+        }
         "invalid-schema" => {
             emit_raw(&mut transcript, &cwd, &args, &home)?;
             emit_error(&mut transcript, &cwd, &args, &home, &schema_path)?;

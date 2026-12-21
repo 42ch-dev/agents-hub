@@ -1981,16 +1981,6 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
                 r#"{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{}}"#,
                 None,
             ),
-            (
-                "error yield cannot reuse an earlier payload",
-                r#"{"type":"tool_execution_end","toolName":"yield","isError":true,"result":{"details":{"status":"success","data":{"stale":true}}}}"#,
-                None,
-            ),
-            (
-                "missing isError is malformed",
-                r#"{"type":"tool_execution_end","toolName":"yield","result":{"details":{"status":"success","data":{"ok":true}}}}"#,
-                None,
-            ),
         ];
         for (case, yield_line, expected) in cases {
             let transcript = format!("{yield_line}\n{AGENT_END_LINE}\n");
@@ -2009,6 +1999,21 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
                 }
                 None => assert_protocol_failure(&result, &frames, case),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_or_malformed_final_yield_cannot_reuse_earlier_success() {
+        for final_yield in [
+            r#"{"type":"tool_execution_end","toolName":"yield","isError":true,"result":{"details":{"status":"success","data":{"stale":true}}}}"#,
+            r#"{"type":"tool_execution_end","toolName":"yield","result":{"details":{"status":"success","data":{"stale":true}}}}"#,
+        ] {
+            let transcript = format!("{YIELD_LINE}\n{final_yield}\n{AGENT_END_LINE}\n");
+            let (result, frames, _) = run_transcript_fixture(transcript.as_bytes()).await;
+            assert_protocol_failure(&result, &frames, "failed final yield");
+            let error = result.expect_err("failed final yield must refuse");
+            assert_eq!(error.message, "omp headless yield tool failed");
+            assert!(error.source.is_none());
         }
     }
 
