@@ -1,6 +1,8 @@
 import { expect, open, test } from "nsh/test";
 import type { App, LayoutTreeNode } from "nsh/test";
 import { AgentsHub } from "agents-hub";
+import enLocaleUrl from "./locales/en.yml?url";
+import zhLocaleUrl from "./locales/zh-CN.yml?url";
 import type {
   AdaptationView,
   CapabilitySupportView,
@@ -8,7 +10,7 @@ import type {
   DiscoveryView,
   FrameView,
   ModelCatalogView,
-  OneShotSupportView,
+  StructuredShotSupportView,
   ProbeView,
   ProfileBindingView,
   PureReasoningSupportView,
@@ -50,7 +52,7 @@ import {
   resolveSpelling,
   runtimeProfileGroups,
   taskReasonCategory,
-  unobservedOneShotSupport,
+  unobservedStructuredShotSupport,
   unobservedPureReasoningSupport,
   unobservedSupport,
   validateDestination,
@@ -71,6 +73,24 @@ async function launchHarness(scenario: string) {
     platform: "macos",
     host: { params: { scenario } },
   });
+}
+
+function localeKeyPaths(source: string): string[] {
+  const keys: string[] = [];
+  const stack: { indent: number; key: string }[] = [];
+  for (const line of source.split("\n")) {
+    const match = /^(\s*)(?:"([^"]+)"|([A-Za-z0-9_-]+)):/.exec(line);
+    if (!match) continue;
+    const indent = match[1].length;
+    const key = match[2] || match[3];
+    if (!key) continue;
+    while (stack.length > 0 && stack[stack.length - 1].indent >= indent) stack.pop();
+    const path = [...stack.map((entry) => entry.key), key].join(".");
+    if (key === "_version") continue;
+    keys.push(path);
+    stack.push({ indent, key });
+  }
+  return keys;
 }
 
 function countLayoutTestIDs(nodes: LayoutTreeNode[], prefix: string): number {
@@ -120,31 +140,34 @@ const READY_PURE_SUPPORT: PureReasoningSupportView = {
   zeroToolSeal: "supported",
   destinationAttestation: "supported",
 };
-const READY_ONE_SHOT_SUPPORT: OneShotSupportView = {
+const READY_STRUCTURED_SHOT_SUPPORT: StructuredShotSupportView = {
   outputSchema: "supported",
-  deadline: "supported",
 };
-const UNOBSERVED_ONE_SHOT_SUPPORT: OneShotSupportView = unobservedOneShotSupport();
+const UNOBSERVED_STRUCTURED_SHOT_SUPPORT: StructuredShotSupportView =
+  unobservedStructuredShotSupport();
 const UNOBSERVED_PURE_SUPPORT: PureReasoningSupportView = unobservedPureReasoningSupport();
 const UNOBSERVED_SUPPORT: CapabilitySupportView = unobservedSupport();
 const MIXED_PURE_SUPPORT: PureReasoningSupportView = {
   zeroToolSeal: "protocol_unsupported",
   destinationAttestation: "unobserved",
 };
-const PARTIAL_ONE_SHOT_SUPPORT: OneShotSupportView = {
+const PARTIAL_STRUCTURED_SHOT_SUPPORT: StructuredShotSupportView = {
   outputSchema: "not_implemented",
-  deadline: "unobserved",
 };
 
 function profilesForEntry(entry: string): SessionProfileView[] {
-  if (entry === "codex") return ["agentic", "one_shot"];
-  if (entry === "omp") return ["agentic", "pure_reasoning"];
-  if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning"];
+  if (entry === "codex") return ["agentic", "structured_shot"];
+  if (entry === "omp") return ["agentic", "pure_reasoning", "structured_shot"];
+  if (entry.startsWith("fixture-")) return ["agentic", "pure_reasoning", "structured_shot"];
   return ["agentic"];
 }
 
 function driverForBinding(entry: string, profile: SessionProfileView): string {
-  if (entry === "omp") return profile === "pure_reasoning" ? "omp_rpc" : "acp";
+  if (entry === "omp") {
+    if (profile === "pure_reasoning") return "omp_rpc";
+    if (profile === "structured_shot") return "omp_structured_shot";
+    return "acp";
+  }
   if (entry === "codex") return "codex";
   return "acp";
 }
@@ -170,7 +193,8 @@ function makeBinding(
     driver: driverForBinding(entry, profile),
     support: READY_SUPPORT,
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
-    oneShotSupport: profile === "one_shot" ? READY_ONE_SHOT_SUPPORT : UNOBSERVED_ONE_SHOT_SUPPORT,
+    structuredShotSupport:
+      profile === "structured_shot" ? READY_STRUCTURED_SHOT_SUPPORT : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     ...overrides,
   };
 }
@@ -242,11 +266,11 @@ type FakeHubOptions = {
   capabilities?: CapabilityView;
   support?: CapabilitySupportView;
   pureSupport?: PureReasoningSupportView;
-  oneShotSupport?: OneShotSupportView;
+  structuredShotSupport?: StructuredShotSupportView;
   capabilitiesFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilityView;
   supportFor?: (runtime: RuntimeView, profile: SessionProfileView) => CapabilitySupportView;
   pureSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => PureReasoningSupportView;
-  oneShotSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => OneShotSupportView;
+  structuredShotSupportFor?: (runtime: RuntimeView, profile: SessionProfileView) => StructuredShotSupportView;
   supportedProfilesFor?: (runtime: RuntimeView) => SessionProfileView[];
   catalog?: ModelCatalogView;
   discover?: () => Promise<DiscoveryView>;
@@ -268,8 +292,10 @@ function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): Agents
       profilesForEntry(runtime.entry),
     pureReasoningSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
       options.pureSupportFor?.(runtime, profile) ?? options.pureSupport ?? READY_PURE_SUPPORT,
-    oneShotSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
-      options.oneShotSupportFor?.(runtime, profile) ?? options.oneShotSupport ?? READY_ONE_SHOT_SUPPORT,
+    structuredShotSupportFor: (runtime: RuntimeView, profile: SessionProfileView) =>
+      options.structuredShotSupportFor?.(runtime, profile) ??
+      options.structuredShotSupport ??
+      READY_STRUCTURED_SHOT_SUPPORT,
     listModels: options.listModels ?? (async () => options.catalog ?? EMPTY_CATALOG),
     probeFor:
       options.probeFor ??
@@ -347,7 +373,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(app.shows("id:policy-hint")).toBe(true);
   expect(app.shows("id:profile-agentic")).toBe(true);
   expect(app.shows("id:profile-pure_reasoning")).toBe(true);
-  expect(app.shows("id:profile-one_shot")).toBe(true);
+  expect(app.shows("id:profile-structured_shot")).toBe(true);
   expect(app.shows("id:loopback-helper-defaults")).toBe(false);
   expect(texts.some((text) => text.includes("JS permission callbacks"))).toBe(false);
   expect(texts.some((text) => text.includes("js_permission_callbacks_unsupported"))).toBe(false);
@@ -419,7 +445,7 @@ test("auto-discovery renders compact single-row legend and tooltip copy", async 
   expect(app.enabled("id:policy-denyAll")).toBe(true);
   expect(app.enabled("id:profile-agentic")).toBe(true);
   expect(app.enabled("id:profile-pure_reasoning")).toBe(true);
-  expect(app.enabled("id:profile-one_shot")).toBe(false);
+  expect(app.enabled("id:profile-structured_shot")).toBe(true);
   const loopbackTexts = app.texts();
   for (const label of [
     "Chat with streaming replies",
@@ -496,11 +522,13 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   await app.waitFor("id:runtime-omp", { timeout: 30_000 });
   await app.waitFor("id:catalog-source", { timeout: 15_000 });
 
-  // Default All filter shows omp primary Agentic with Pure Reasoning secondary badge.
+  // Default All filter shows omp primary Agentic with Pure Reasoning and Structured Schema Shot secondary badges.
   expect(app.shows("id:profile-group-agentic")).toBe(true);
   expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-structured_shot")).toBe(true);
   expect(app.texts()).toContain("Host read-only catalog · source: omp_rpc_available_models");
   expect(app.accessibility("id:catalog-status")?.name).toBe("Ready");
   expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
@@ -542,7 +570,21 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   expect(app.texts()).toContain("Host read-only catalog · source: omp_rpc_available_models");
   expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 
-  // Switching Console profile to pure_reasoning disables allowAll independently of profileFilter=agentic.
+  // Structured Schema Shot filter on omp uses the isolated omp_structured_shot binding.
+  await app.press("id:profile-filter-structured_shot");
+  await app.waitFor("id:cap-reason-outputSchema", { timeout: 15_000 });
+  expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
+    "binding: structured_shot · profile: structured_shot · driver: omp_structured_shot",
+  );
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 3 of 3 capabilities",
+  );
+  for (const key of ["streaming", "cancel", "outputSchema"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  expect(app.shows("id:cap-reason-deadline")).toBe(false);
+
+  // Switching Console profile to pure_reasoning disables allowAll independently of profileFilter=structured_shot.
   await app.press("id:profile-pure_reasoning");
   await app.waitUntil(() => !app.enabled("id:policy-allowAll"), { timeout: 5_000 });
   expect(app.enabled("id:policy-allowAll")).toBe(false);
@@ -552,7 +594,7 @@ test("omp switches Agentic and Pure Reasoning with host read-only catalog readab
   await app.waitUntil(() => !app.enabled("id:profile-agentic"), { timeout: 5_000 });
   expect(app.enabled("id:profile-agentic")).toBe(false);
   expect(app.enabled("id:profile-pure_reasoning")).toBe(true);
-  expect(app.enabled("id:profile-one_shot")).toBe(false);
+  expect(app.enabled("id:profile-structured_shot")).toBe(false);
   expect(app.texts()).toContain("Host read-only catalog · source: omp_rpc_available_models");
 });
 
@@ -930,10 +972,16 @@ test("zero-cost blocking matrix and probe retry mode", () => {
     zeroCostBlock("loopback", "fixture-scripted", "pure_reasoning", remote, profilesForEntry("fixture-scripted")),
   ).toBeNull();
   expect(
-    zeroCostBlock("loopback", "fixture-scripted", "one_shot", remote, profilesForEntry("fixture-scripted")),
+    zeroCostBlock("loopback", "fixture-scripted", "structured_shot", remote, profilesForEntry("fixture-scripted")),
+  ).toBeNull();
+  expect(
+    zeroCostBlock("loopback", "fixture-scripted", "structured_shot", remote, ["agentic", "pure_reasoning"]),
   ).toBe(ZERO_COST_GUARD_COPY);
   expect(zeroCostBlock("loopback", "omp", "pure_reasoning", local, profilesForEntry("omp"))).toBeNull();
   expect(zeroCostBlock("loopback", "omp", "agentic", local, profilesForEntry("omp"))).toBe(
+    ZERO_COST_GUARD_COPY,
+  );
+  expect(zeroCostBlock("loopback", "omp", "structured_shot", local, profilesForEntry("omp"))).toBe(
     ZERO_COST_GUARD_COPY,
   );
   expect(zeroCostBlock("loopback", "omp", "pure_reasoning", remote, profilesForEntry("omp"))).toBe(
@@ -1055,7 +1103,7 @@ test("loopback disables Pure Reasoning when supportedProfiles excludes it", asyn
   await app.waitFor("id:cap-permissionPolicy");
   expect(app.enabled("id:profile-agentic")).toBe(true);
   expect(app.enabled("id:profile-pure_reasoning")).toBe(false);
-  expect(app.enabled("id:profile-one_shot")).toBe(false);
+  expect(app.enabled("id:profile-structured_shot")).toBe(false);
 });
 
 test("unmanaged runtime keeps agentic controls and surfaces probe refusal", async () => {
@@ -1081,13 +1129,13 @@ test("unmanaged runtime keeps agentic controls and surfaces probe refusal", asyn
   expect(store.selectedRuntime()?.entry).toBe("omp");
   expect(store.capabilitySupport()).toEqual(UNMANAGED_SUPPORT);
   expect(inspectorProfile("all", store.supportedProfiles())).toBe("pure_reasoning");
-  expect(inspectorProfile("one_shot", store.supportedProfiles())).toBe("pure_reasoning");
+  expect(inspectorProfile("structured_shot", store.supportedProfiles())).toBe("pure_reasoning");
   const tasks = capabilityTasks(
     store.capabilitySupport(),
     inspectorProfile("all", store.supportedProfiles()),
     null,
     store.pureReasoningSupport(),
-    store.oneShotSupport(),
+    store.structuredShotSupport(),
   );
   expect(tasks.map((task) => task.key)).toEqual([
     "streaming",
@@ -1285,7 +1333,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     capabilitySupportFor: () => READY_SUPPORT,
     supportedProfiles: (runtime: RuntimeView) => profilesForEntry(runtime.entry),
     pureReasoningSupportFor: () => READY_PURE_SUPPORT,
-    oneShotSupportFor: () => UNOBSERVED_ONE_SHOT_SUPPORT,
+    structuredShotSupportFor: () => UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     listModels: async () => ({
       providers: [],
       source: "fixture",
@@ -1320,7 +1368,7 @@ test("stale probe completions cannot repopulate inspection selection", async () 
     support: READY_SUPPORT,
     supportedProfiles: profilesForEntry(runtime.entry),
     pureReasoningSupport: READY_PURE_SUPPORT,
-    oneShotSupport: UNOBSERVED_ONE_SHOT_SUPPORT,
+    structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     handshakeMs: 1,
   };
   pending[0].resolve(probeView);
@@ -1454,7 +1502,7 @@ test("refused session close keeps the session open and retry succeeds", async ()
   store.dispose();
 });
 
-test("one_shot turns send outputSchema and deadlineMs and agentic sends permissionMode", async () => {
+test("structured_shot turns send outputSchema and deadlineMs and agentic sends permissionMode", async () => {
   const discovery: DiscoveryView = {
     runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME],
     notInstalled: [],
@@ -1489,15 +1537,15 @@ test("one_shot turns send outputSchema and deadlineMs and agentic sends permissi
   expect(store.mode()).toBe("real");
   expect(store.selected()?.entry).toBe("codex");
 
-  store.profile.set("one_shot");
+  store.profile.set("structured_shot");
   store.policyChoice.set("denyAll");
   await store.openSession();
   expect(store.sessionOpen()).toBe(true);
-  expect(contracts[0]).toEqual({ profile: "one_shot" });
+  expect(contracts[0]).toEqual({ profile: "structured_shot" });
   expect(store.sessionInfo()?.mode).toBe(null);
   await store.sendPrompt();
   expect(requests[0]).toEqual({
-    profile: "one_shot",
+    profile: "structured_shot",
     prompt: '{"ok":true}',
     outputSchema: { type: "object" },
     deadlineMs: 30_000,
@@ -1508,17 +1556,23 @@ test("one_shot turns send outputSchema and deadlineMs and agentic sends permissi
   await settle();
   expect(store.mode()).toBe("loopback");
   expect(store.selected()?.entry).toBe("fixture-scripted");
-  store.profile.set("one_shot");
+  store.profile.set("structured_shot");
   await store.openSession();
-  expect(store.sessionOpen()).toBe(false);
-  expect(store.openRefusal()?.code).toBe("UNSUPPORTED");
-  expect(store.openRefusal()?.message).toBe(ZERO_COST_GUARD_COPY);
-  expect(contracts.length).toBe(1);
+  expect(store.sessionOpen()).toBe(true);
+  expect(contracts[1]).toEqual({ profile: "structured_shot" });
+  await store.sendPrompt();
+  expect(requests[1]).toEqual({
+    profile: "structured_shot",
+    prompt: '{"ok":true}',
+    outputSchema: { type: "object" },
+    deadlineMs: 30_000,
+  });
+  await store.closeSession();
 
   store.profile.set("agentic");
   store.policyChoice.set("allowAll");
   await store.openSession();
-  expect(contracts[1]).toEqual({ profile: "agentic", permissionMode: "allowAll" });
+  expect(contracts[2]).toEqual({ profile: "agentic", permissionMode: "allowAll" });
   expect(store.sessionInfo()?.mode).toBe("allowAll");
   await store.closeSession();
   store.dispose();
@@ -1755,7 +1809,7 @@ test("inspection selection disables console, permission and prompt for not-insta
     for (const id of [
       "profile-agentic",
       "profile-pure_reasoning",
-      "profile-one_shot",
+      "profile-structured_shot",
       "open-session",
       "close-session",
       "send-button",
@@ -1783,22 +1837,23 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   await app.waitFor("id:runtime-codex", { timeout: 30_000 });
   await app.waitFor("id:runtime-omp");
   expect(app.shows("id:profile-selector")).toBe(true);
-  for (const filter of ["all", "agentic", "one_shot", "pure_reasoning"]) {
+  for (const filter of ["all", "agentic", "structured_shot", "pure_reasoning"]) {
     expect(app.shows(`id:profile-filter-${filter}`)).toBe(true);
   }
   expect(app.texts()).toContain("All");
   expect(app.texts()).toContain("Agentic");
-  expect(app.texts()).toContain("One-Shot");
+  expect(app.texts()).toContain("Structured Schema Shot");
   expect(app.texts()).toContain("Pure Reasoning");
 
   // All: one row per host under its primary profile, secondary badges for codex and omp.
   expect(app.shows("id:profile-group-agentic")).toBe(true);
   expect(app.shows("id:profile-group-pure_reasoning")).toBe(false);
-  expect(app.shows("id:profile-group-one_shot")).toBe(false);
+  expect(app.shows("id:profile-group-structured_shot")).toBe(false);
   expect(app.count("id:runtime-codex")).toBe(1);
   expect(app.count("id:runtime-omp")).toBe(1);
-  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(true);
   expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
 
   // Pure Reasoning: strict filter, only omp remains; empty attention is hidden.
@@ -1812,16 +1867,18 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   expect(app.shows("id:bucket-attention")).toBe(false);
   expect(app.texts()).toContain("Discovered 1 verified · 0 not installed · 0 need attention");
 
-  // One-Shot: codex only, no secondary badge inside a specific Profile tab.
-  await app.press("id:profile-filter-one_shot");
+  // Structured Schema Shot: codex and omp, no secondary badge inside a specific Profile tab.
+  await app.press("id:profile-filter-structured_shot");
   await app.waitUntil(
-    () => app.shows("id:runtime-codex") && !app.shows("id:runtime-omp"),
+    () => app.shows("id:runtime-codex") && app.shows("id:runtime-omp"),
     { timeout: 5_000 },
   );
-  expect(app.shows("id:profile-group-one_shot")).toBe(true);
+  expect(app.shows("id:profile-group-structured_shot")).toBe(true);
   expect(app.shows("id:profile-group-agentic")).toBe(false);
   expect(app.count("id:runtime-codex")).toBe(1);
-  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(false);
+  expect(app.count("id:runtime-omp")).toBe(1);
+  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.shows("id:runtime-opencode")).toBe(false);
 
   // Agentic: omp + codex + opencode, not-installed stays collapsed, attention stays conditional.
@@ -1831,8 +1888,9 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
     { timeout: 5_000 },
   );
   expect(app.shows("id:runtime-codex")).toBe(true);
-  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(false);
+  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(false);
   expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(false);
   expect(app.accessibility("id:bucket-notInstalled-toggle")?.expanded).toBe(false);
   expect(app.texts()).toContain("Discovered 3 verified · 3 not installed · 3 need attention");
   await app.press("id:bucket-notInstalled-toggle");
@@ -1846,20 +1904,21 @@ test("profile selector groups hosts and filters strictly from DTO profiles", asy
   );
   expect(app.count("id:runtime-codex")).toBe(1);
   expect(app.count("id:runtime-omp")).toBe(1);
-  expect(app.shows("id:profile-badge-codex-one_shot")).toBe(true);
+  expect(app.shows("id:profile-badge-codex-structured_shot")).toBe(true);
   expect(app.shows("id:profile-badge-omp-pure_reasoning")).toBe(true);
-  expect(app.shows("id:profile-group-one_shot")).toBe(false);
+  expect(app.shows("id:profile-badge-omp-structured_shot")).toBe(true);
+  expect(app.shows("id:profile-group-structured_shot")).toBe(false);
   expect(app.shows("id:bucket-attention")).toBe(true);
 });
 
-test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 OneShot without noise", async () => {
+test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 Structured Schema Shot without noise", async () => {
   const app = await launchHarness("ac5");
   await app.waitFor("id:runtime-codex", { timeout: 30_000 });
   await app.waitFor("id:cap-reason-streaming");
 
   // Agentic: 5 core capabilities only; codex PureReasoning protocol_unsupported never leaks.
   expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
-  expect(app.shows("id:inspector-profile-badge-one_shot")).toBe(true);
+  expect(app.shows("id:inspector-profile-badge-structured_shot")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(false);
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Ready to chat · 5 of 5 capabilities",
@@ -1873,17 +1932,17 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 On
   }
   expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
 
-  // One-Shot: streaming + existing OneShot outputSchema/deadline.
-  await app.press("id:profile-filter-one_shot");
+  // Structured Schema Shot: streaming + cancel + outputSchema, no deadline capability row.
+  await app.press("id:profile-filter-structured_shot");
   await app.waitFor("id:cap-reason-outputSchema");
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Ready to chat · 3 of 3 capabilities",
   );
   expect(countLayoutTestIDs(app.layoutTree(), "cap-reason-")).toBe(3);
-  for (const key of ["streaming", "outputSchema", "deadline"]) {
+  for (const key of ["streaming", "cancel", "outputSchema"]) {
     expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
   }
-  for (const key of ["cancel", "permissionPolicy", "resume", "zeroToolSeal", "destinationAttestation"]) {
+  for (const key of ["permissionPolicy", "resume", "zeroToolSeal", "destinationAttestation", "deadline"]) {
     expect(app.shows(`id:cap-reason-${key}`)).toBe(false);
   }
   expect(app.texts()).not.toContain("Not possible with this runtime's protocol");
@@ -1894,7 +1953,7 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 On
   await app.waitFor("id:cap-reason-zeroToolSeal");
   expect(app.shows("id:inspector-profile-badge-pure_reasoning")).toBe(true);
   expect(app.shows("id:inspector-profile-badge-agentic")).toBe(true);
-  expect(app.shows("id:inspector-profile-badge-one_shot")).toBe(false);
+  expect(app.shows("id:inspector-profile-badge-structured_shot")).toBe(true);
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Ready to chat · 3 of 3 capabilities",
   );
@@ -1917,6 +1976,19 @@ test("Profile-scoped Inspector renders 5/5 Agentic, 3/3 PureReasoning and 3/3 On
   for (const key of ["cancel", "permissionPolicy", "outputSchema", "deadline"]) {
     expect(app.shows(`id:capability-row-${key}`)).toBe(false);
   }
+
+  await app.press("id:profile-filter-structured_shot");
+  await app.waitFor("id:cap-reason-outputSchema");
+  expect(app.accessibility("id:inspector-status")?.name).toBe(
+    "Ready to chat · 3 of 3 capabilities",
+  );
+  expect(app.accessibility("id:inspector-binding-meta")?.name).toBe(
+    "binding: structured_shot · profile: structured_shot · driver: omp_structured_shot",
+  );
+  for (const key of ["streaming", "cancel", "outputSchema"]) {
+    expect(app.accessibility(`id:cap-reason-${key}`)?.name).toBe("✓");
+  }
+  expect(app.shows("id:cap-reason-deadline")).toBe(false);
 });
 
 test("runtimeProfileGroups derives primary groups and strict filters from supportedProfiles", () => {
@@ -1937,10 +2009,14 @@ test("runtimeProfileGroups derives primary groups and strict filters from suppor
       { spelling: "fixture-scripted", entry: "fixture-scripted" },
     ],
   };
-  expect(PROFILE_ORDER).toEqual(["agentic", "one_shot", "pure_reasoning"]);
+  expect(PROFILE_ORDER).toEqual(["agentic", "structured_shot", "pure_reasoning"]);
   expect(primaryProfile([])).toBe("agentic");
-  expect(entryProfiles(discovery, "oh-my-pi")).toEqual(["agentic", "pure_reasoning"]);
-  const entries = (filter: "all" | "agentic" | "one_shot" | "pure_reasoning") =>
+  expect(entryProfiles(discovery, "oh-my-pi")).toEqual([
+    "agentic",
+    "pure_reasoning",
+    "structured_shot",
+  ]);
+  const entries = (filter: "all" | "agentic" | "structured_shot" | "pure_reasoning") =>
     runtimeProfileGroups(discovery, filter).map((group) => ({
       profile: group.profile,
       entries: group.rows.map((row) => row.entry),
@@ -1951,7 +2027,9 @@ test("runtimeProfileGroups derives primary groups and strict filters from suppor
   expect(entries("agentic")).toEqual([
     { profile: "agentic", entries: ["codex", "omp", "fixture-scripted"] },
   ]);
-  expect(entries("one_shot")).toEqual([{ profile: "one_shot", entries: ["codex"] }]);
+  expect(entries("structured_shot")).toEqual([
+    { profile: "structured_shot", entries: ["codex", "omp", "fixture-scripted"] },
+  ]);
   expect(entries("pure_reasoning")).toEqual([
     { profile: "pure_reasoning", entries: ["omp", "fixture-scripted"] },
   ]);
@@ -2563,7 +2641,7 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
     "agentic",
     null,
     MIXED_PURE_SUPPORT,
-    READY_ONE_SHOT_SUPPORT,
+    READY_STRUCTURED_SHOT_SUPPORT,
   );
   const byKey = (rows: UserTaskRow[], key: string) => rows.find((row) => row.key === key);
   expect(tasks.map((row) => row.key)).toEqual([
@@ -2594,7 +2672,7 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
     "pure_reasoning",
     null,
     READY_PURE_SUPPORT,
-    UNOBSERVED_ONE_SHOT_SUPPORT,
+    UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
   );
   expect(pureTasks.map((row) => row.key)).toEqual([
     "streaming",
@@ -2611,7 +2689,7 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
       ...READY_PURE_SUPPORT,
       zeroToolSeal: "not_implemented",
     },
-    UNOBSERVED_ONE_SHOT_SUPPORT,
+    UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
   );
   expect(byKey(blockedPure, "zeroToolSeal")?.category).toBe("not-implemented");
   expect(byKey(blockedPure, "streaming")?.category).toBe("supported");
@@ -2620,31 +2698,37 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
     "pure_reasoning",
     null,
     MIXED_PURE_SUPPORT,
-    UNOBSERVED_ONE_SHOT_SUPPORT,
+    UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
   );
   expect(byKey(mixedPure, "zeroToolSeal")?.category).toBe("protocol-unsupported");
   expect(byKey(mixedPure, "destinationAttestation")?.category).toBe("unobserved");
 
-  const oneShotTasks = capabilityTasks(
+  const structuredShotTasks = capabilityTasks(
     READY_SUPPORT,
-    "one_shot",
+    "structured_shot",
     null,
     UNOBSERVED_PURE_SUPPORT,
-    READY_ONE_SHOT_SUPPORT,
+    READY_STRUCTURED_SHOT_SUPPORT,
   );
-  expect(oneShotTasks.map((row) => row.key)).toEqual(["streaming", "outputSchema", "deadline"]);
-  expect(oneShotTasks.every((row) => row.category === "supported")).toBe(true);
+  expect(structuredShotTasks.map((row) => row.key)).toEqual([
+    "streaming",
+    "cancel",
+    "outputSchema",
+  ]);
+  expect(structuredShotTasks.every((row) => row.category === "supported")).toBe(true);
+  expect(byKey(structuredShotTasks, "deadline")).toBe(undefined);
 
-  const partialOneShotTasks = capabilityTasks(
+  const partialStructuredShotTasks = capabilityTasks(
     READY_SUPPORT,
-    "one_shot",
+    "structured_shot",
     null,
     UNOBSERVED_PURE_SUPPORT,
-    PARTIAL_ONE_SHOT_SUPPORT,
+    PARTIAL_STRUCTURED_SHOT_SUPPORT,
   );
-  expect(byKey(partialOneShotTasks, "streaming")?.category).toBe("supported");
-  expect(byKey(partialOneShotTasks, "outputSchema")?.category).toBe("not-implemented");
-  expect(byKey(partialOneShotTasks, "deadline")?.category).toBe("unobserved");
+  expect(byKey(partialStructuredShotTasks, "streaming")?.category).toBe("supported");
+  expect(byKey(partialStructuredShotTasks, "cancel")?.category).toBe("supported");
+  expect(byKey(partialStructuredShotTasks, "outputSchema")?.category).toBe("not-implemented");
+  expect(byKey(partialStructuredShotTasks, "deadline")).toBe(undefined);
 
   const unconfirmedAgentic = capabilityTasks(
     { ...READY_SUPPORT, streaming: "unobserved", cancel: "not_implemented" },
@@ -2654,10 +2738,10 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
   expect(byKey(unconfirmedAgentic, "cancel")?.category).toBe("not-implemented");
 
   expect(inspectorProfile("all", profilesForEntry("codex"))).toBe("agentic");
-  expect(inspectorProfile("one_shot", profilesForEntry("codex"))).toBe("one_shot");
+  expect(inspectorProfile("structured_shot", profilesForEntry("codex"))).toBe("structured_shot");
   expect(inspectorProfile("pure_reasoning", profilesForEntry("codex"))).toBe("agentic");
   expect(inspectorProfile("all", ["pure_reasoning"])).toBe("pure_reasoning");
-  expect(inspectorProfile("one_shot", ["pure_reasoning"])).toBe("pure_reasoning");
+  expect(inspectorProfile("structured_shot", ["pure_reasoning"])).toBe("pure_reasoning");
   expect(inspectorProfile("pure_reasoning", ["pure_reasoning"])).toBe("pure_reasoning");
 
   const failed = capabilityTasks(mixedSupport, "agentic", "failed");
@@ -2672,7 +2756,7 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
       "pure_reasoning",
       null,
       READY_PURE_SUPPORT,
-      UNOBSERVED_ONE_SHOT_SUPPORT,
+      UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     ),
   ).toEqual({ ready: true, supported: 3, total: 3 });
   expect(capabilitySummary(READY_SUPPORT, "agentic")).toEqual({
@@ -2683,10 +2767,10 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
   expect(
     capabilitySummary(
       READY_SUPPORT,
-      "one_shot",
+      "structured_shot",
       null,
       UNOBSERVED_PURE_SUPPORT,
-      READY_ONE_SHOT_SUPPORT,
+      READY_STRUCTURED_SHOT_SUPPORT,
     ),
   ).toEqual({
     ready: true,
@@ -2696,14 +2780,14 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
   expect(
     capabilitySummary(
       READY_SUPPORT,
-      "one_shot",
+      "structured_shot",
       null,
       UNOBSERVED_PURE_SUPPORT,
-      PARTIAL_ONE_SHOT_SUPPORT,
+      PARTIAL_STRUCTURED_SHOT_SUPPORT,
     ),
   ).toEqual({
     ready: true,
-    supported: 1,
+    supported: 2,
     total: 3,
   });
   expect(
@@ -2712,7 +2796,7 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
       "pure_reasoning",
       "failed",
       READY_PURE_SUPPORT,
-      UNOBSERVED_ONE_SHOT_SUPPORT,
+      UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     ),
   ).toEqual({ ready: false, supported: 0, total: 3 });
   expect(
@@ -2721,7 +2805,7 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
       "pure_reasoning",
       "not-installed",
       READY_PURE_SUPPORT,
-      UNOBSERVED_ONE_SHOT_SUPPORT,
+      UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     ),
   ).toEqual({ ready: false, supported: 0, total: 3 });
   expect(
@@ -2730,7 +2814,7 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
       "pure_reasoning",
       "not-implemented",
       READY_PURE_SUPPORT,
-      UNOBSERVED_ONE_SHOT_SUPPORT,
+      UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     ),
   ).toEqual({ ready: false, supported: 0, total: 3 });
   expect(
@@ -2739,7 +2823,7 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
       "agentic",
       null,
       READY_PURE_SUPPORT,
-      UNOBSERVED_ONE_SHOT_SUPPORT,
+      UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     ),
   ).toEqual({ ready: false, supported: 2, total: 5 });
 
@@ -2756,15 +2840,16 @@ test("support DTO maps reason categories and profile-scoped tasks stay exact", (
     "zeroToolSeal",
     "destinationAttestation",
   ]);
-  expect(capabilityTableRows("one_shot").map((row) => row.key)).toEqual([
+  expect(capabilityTableRows("structured_shot").map((row) => row.key)).toEqual([
     "streaming",
+    "cancel",
     "outputSchema",
-    "deadline",
   ]);
+  expect(capabilityTableRows("structured_shot").some((row) => row.key === "deadline")).toBe(false);
   for (const row of [
     ...rows,
     ...capabilityTableRows("pure_reasoning"),
-    ...capabilityTableRows("one_shot"),
+    ...capabilityTableRows("structured_shot"),
   ]) {
     expect(row.label.length).toBeGreaterThan(0);
     expect(row.onText.length).toBeGreaterThan(0);
@@ -3295,7 +3380,7 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
     support: READY_SUPPORT,
     supportedProfiles: profilesForEntry(FIXTURE_RUNTIME.entry),
     pureReasoningSupport: READY_PURE_SUPPORT,
-    oneShotSupport: UNOBSERVED_ONE_SHOT_SUPPORT,
+    structuredShotSupport: UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
     handshakeMs: 1,
   });
   store.selectInspection("grok");
@@ -3313,7 +3398,7 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
   store.dispose();
 });
 
-test("loopback mode resets one_shot profiles and never autofills destinations for uninstalled inspection", async () => {
+test("loopback mode resets unsupported structured_shot profiles and never autofills destinations for uninstalled inspection", async () => {
   const discovery: DiscoveryView = {
     runtimes: [OMP_RUNTIME],
     notInstalled: ["grok"],
@@ -3333,7 +3418,7 @@ test("loopback mode resets one_shot profiles and never autofills destinations fo
   await settle();
   expect(store.mode()).toBe("real");
   expect(store.selectedRuntime()?.entry).toBe("omp");
-  store.profile.set("one_shot");
+  store.profile.set("structured_shot");
   store.chooseMode("loopback");
   await settle();
   expect(store.mode()).toBe("loopback");
@@ -3350,10 +3435,10 @@ test("loopback mode resets one_shot profiles and never autofills destinations fo
   const fixtureStore = createStore(async () => fakeHub(readyDiscovery()));
   await fixtureStore.discover();
   await settle();
-  fixtureStore.profile.set("one_shot");
+  fixtureStore.profile.set("structured_shot");
   fixtureStore.chooseMode("loopback");
   await settle();
-  expect(fixtureStore.profile()).toBe("agentic");
+  expect(fixtureStore.profile()).toBe("structured_shot");
   fixtureStore.dispose();
 });
 
@@ -3445,7 +3530,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     expect(zhTexts).toContain("agents-hub 工作台");
     expect(zhTexts).toContain("全部");
     expect(zhTexts).toContain("智能体");
-    expect(zhTexts).toContain("单次任务");
+    expect(zhTexts).toContain("结构化 Schema 单轮");
     expect(zhTexts).toContain("纯推理");
     expect(zhTexts).toContain("发现");
     expect(zhTexts).toContain("运行时检查器");
@@ -3468,7 +3553,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
       "profile-filter-all",
       "profile-agentic",
       "profile-pure_reasoning",
-      "profile-one_shot",
+      "profile-structured_shot",
       "policy-none",
       "policy-allowAll",
       "policy-denyAll",
@@ -3478,7 +3563,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     ]) {
       expect(app.shows(`id:${id}`)).toBe(true);
     }
-    for (const literal of ["agentic", "pure_reasoning", "one_shot", "none", "allowAll", "denyAll"]) {
+    for (const literal of ["agentic", "pure_reasoning", "structured_shot", "none", "allowAll", "denyAll"]) {
       expect(zhTexts).toContain(literal);
     }
     await app.press("id:capability-table-toggle");
@@ -3512,7 +3597,7 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
     const enTexts = app.texts();
     expect(enTexts).toContain("Runtime Inspector");
     expect(enTexts).toContain("All");
-    expect(enTexts).toContain("One-Shot");
+    expect(enTexts).toContain("Structured Schema Shot");
     expect(enTexts).toContain("Pure Reasoning");
     expect(enTexts).toContain("Read-only: fixture_managed_destination");
     expect(enTexts).toContain("Ready to chat · 3 of 5 capabilities");
@@ -3535,51 +3620,46 @@ test("language switch en -> zh-CN -> en localizes copy while testIDs and protoco
   }
 });
 
-test("codex one_shot Inspector and ProbeResult consume real OneShotSupportView levels", async () => {
-  const app = await launchHarness("codex-oneshot-partial");
+test("codex structured_shot Inspector and ProbeResult consume real StructuredShotSupportView levels", async () => {
+  const app = await launchHarness("codex-structured-shot-partial");
   await app.waitFor("id:runtime-codex", { timeout: 30_000 });
   await app.waitFor("id:cap-reason-streaming", { timeout: 15_000 });
   expect(app.accessibility("id:inspector-status")?.name).toBe(
     "Ready to chat · 3 of 5 capabilities",
   );
 
-  // Switch Inspector filter to one_shot: outputSchema/deadline reflect DTO (not hardcoded supported).
-  await app.press("id:profile-filter-one_shot");
+  // Switch Inspector filter to structured_shot: rows come from DTO, and no deadline capability row exists.
+  await app.press("id:profile-filter-structured_shot");
   await app.waitFor("id:cap-reason-outputSchema", { timeout: 15_000 });
   expect(app.accessibility("id:cap-reason-streaming")?.name).toBe("✓");
+  expect(app.accessibility("id:cap-reason-cancel")?.name).toBe("✓");
   expect(app.accessibility("id:cap-reason-outputSchema")?.name).toBe(
     "Not implemented yet (planned)",
   );
-  expect(app.accessibility("id:cap-reason-deadline")?.name).toBe(
-    "Not confirmed on this machine — click Probe",
-  );
   expect(app.viewStyle("id:cap-reason-outputSchema")?.backgroundColor).toBe("#f1f3f5ff");
-  expect(app.viewStyle("id:cap-reason-deadline")?.backgroundColor).toBe("#fff1d9ff");
+  expect(app.shows("id:cap-reason-deadline")).toBe(false);
   expect(app.accessibility("id:inspector-status")?.name).toBe(
-    "Ready to chat · 1 of 3 capabilities",
+    "Ready to chat · 2 of 3 capabilities",
   );
 
-  // Probe captures one_shot profile & oneShotSupport; stays pinned after profileFilter changes.
+  // Probe captures structured_shot profile & structuredShotSupport; stays pinned after profileFilter changes.
   await app.press("id:probe-button");
   await app.waitFor("id:probe-result", { timeout: 15_000 });
-  expect(app.accessibility("id:probe-profile")?.name).toBe("profile: one_shot");
+  expect(app.accessibility("id:probe-profile")?.name).toBe("profile: structured_shot");
   expect(app.accessibility("id:probe-cap-reason-streaming")?.name).toBe("✓");
+  expect(app.accessibility("id:probe-cap-reason-cancel")?.name).toBe("✓");
   expect(app.accessibility("id:probe-cap-reason-outputSchema")?.name).toBe(
     "Not implemented yet (planned)",
   );
-  expect(app.accessibility("id:probe-cap-reason-deadline")?.name).toBe(
-    "Not confirmed on this machine — click Probe",
-  );
+  expect(app.shows("id:probe-cap-reason-deadline")).toBe(false);
 
   await app.press("id:profile-filter-agentic");
   await app.waitFor("id:cap-reason-permissionPolicy", { timeout: 15_000 });
-  expect(app.accessibility("id:probe-profile")?.name).toBe("profile: one_shot");
+  expect(app.accessibility("id:probe-profile")?.name).toBe("profile: structured_shot");
   expect(app.accessibility("id:probe-cap-reason-outputSchema")?.name).toBe(
     "Not implemented yet (planned)",
   );
-  expect(app.accessibility("id:probe-cap-reason-deadline")?.name).toBe(
-    "Not confirmed on this machine — click Probe",
-  );
+  expect(app.shows("id:probe-cap-reason-deadline")).toBe(false);
 });
 
 test("partial-driver multi-binding host groups under ready profile and shows neutral unadapted binding without refusal card", async () => {
@@ -3680,10 +3760,161 @@ test("catalogAvailable false skips listModels spawn and allowAll follows Console
 
   expect(bindingForProfile(adaptation, "pure_reasoning")?.driver).toBe("omp_rpc");
   expect(bindingForProfile(adaptation, "agentic")?.driver).toBe("acp");
-  expect(resolveInspectorProfile("one_shot", ["agentic", "pure_reasoning"], adaptation)).toBe(
+  expect(resolveInspectorProfile("structured_shot", ["agentic", "pure_reasoning"], adaptation)).toBe(
+    "structured_shot",
+  );
+  expect(resolveInspectorProfile("structured_shot", ["agentic", "pure_reasoning"], null)).toBe(
     "agentic",
   );
   store.dispose();
+});
+
+test("structured_shot selection consumes structuredShotSupportFor and renders only outputSchema", async () => {
+  const codexSupportCalls: string[] = [];
+  const discovery: DiscoveryView = {
+    runtimes: [CODEX_RUNTIME],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [makeAdaptation("codex")],
+    spellings: [{ spelling: "codex", entry: "codex" }],
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      structuredShotSupportFor: (_runtime, profile) => {
+        codexSupportCalls.push(profile);
+        return READY_STRUCTURED_SHOT_SUPPORT;
+      },
+    }),
+  );
+  await store.discover();
+  await settle();
+  expect(store.supportedProfiles()).toEqual(["agentic", "structured_shot"]);
+  codexSupportCalls.length = 0;
+  store.setProfileFilter("structured_shot");
+  expect(codexSupportCalls).toEqual(["structured_shot"]);
+  expect(store.structuredShotSupport()).toEqual({ outputSchema: "supported" });
+  expect(Object.keys(store.structuredShotSupport() ?? {})).toEqual(["outputSchema"]);
+  const tasks = capabilityTasks(
+    store.capabilitySupport(),
+    "structured_shot",
+    null,
+    store.pureReasoningSupport(),
+    store.structuredShotSupport(),
+  );
+  expect(tasks.map((row) => row.key)).toEqual(["streaming", "cancel", "outputSchema"]);
+  expect(tasks.some((row) => row.key === "deadline")).toBe(false);
+
+  store.setProfile("structured_shot");
+  expect(store.profile()).toBe("structured_shot");
+  expect(store.consoleCapabilities()?.permissionPolicy).toBe(true);
+  expect(store.policyChoice()).toBe("none");
+  store.dispose();
+});
+
+test("structured_shot support fallbacks expose one field and no deadline capability row", () => {
+  expect(Object.keys(unobservedStructuredShotSupport())).toEqual(["outputSchema"]);
+  expect(unobservedStructuredShotSupport()).toEqual({ outputSchema: "unobserved" });
+  expect(Object.keys(READY_STRUCTURED_SHOT_SUPPORT)).toEqual(["outputSchema"]);
+  expect(Object.keys(PARTIAL_STRUCTURED_SHOT_SUPPORT)).toEqual(["outputSchema"]);
+  const tableKeys = capabilityTableRows("structured_shot").map((row) => row.key);
+  expect(tableKeys).toEqual(["streaming", "cancel", "outputSchema"]);
+  expect(tableKeys).not.toContain("deadline");
+});
+
+test("structured_shot NSHM turn accepts an absent deadlineMs and rejects invalid supplied bounds", async () => {
+  const hub = await AgentsHub.open();
+  try {
+    const discovery = await hub.discover();
+    const runtime = discovery.runtimes.find((item) => item.entry === "fixture-scripted");
+    if (!runtime) throw new Error("fixture-scripted runtime missing");
+    expect(hub.supportedProfiles(runtime)).toContain("structured_shot");
+    expect(hub.structuredShotSupportFor(runtime, "structured_shot")).toEqual({
+      outputSchema: "supported",
+    });
+    const session = await hub.openSession(runtime, { profile: "structured_shot" });
+    try {
+      const outcome = await session.turn(
+        { profile: "structured_shot", prompt: '{"task":true}', outputSchema: { type: "object" } },
+        () => undefined,
+      );
+      expect(outcome.stop.reason).toBe("end_turn");
+      const valid = await session.turn(
+        {
+          profile: "structured_shot",
+          prompt: '{"task":true}',
+          outputSchema: { type: "object" },
+          deadlineMs: 1_500,
+        },
+        () => undefined,
+      );
+      expect(valid.stop.reason).toBe("end_turn");
+      for (const invalid of [0, 3_600_001]) {
+        let code: string | null = null;
+        try {
+          await session.turn(
+            {
+              profile: "structured_shot",
+              prompt: '{"task":true}',
+              outputSchema: { type: "object" },
+              deadlineMs: invalid,
+            },
+            () => undefined,
+          );
+        } catch (error) {
+          code = AgentsHub.parseRefusal(error)?.code ?? null;
+        }
+        expect(code).toBe("INVALID_INPUT");
+      }
+      for (const invalid of [-1, 1.5]) {
+        let rejected = false;
+        try {
+          await session.turn(
+            {
+              profile: "structured_shot",
+              prompt: '{"task":true}',
+              outputSchema: { type: "object" },
+              deadlineMs: invalid,
+            },
+            () => undefined,
+          );
+        } catch {
+          rejected = true;
+        }
+        expect(rejected).toBe(true);
+      }
+    } finally {
+      await session.close();
+    }
+  } finally {
+    await hub.close();
+  }
+});
+
+test("en and zh-CN locale key paths match for structured-shot copy", async () => {
+  const enKeys = localeKeyPaths(await (await fetch(enLocaleUrl)).text());
+  const zhKeys = localeKeyPaths(await (await fetch(zhLocaleUrl)).text());
+  expect(enKeys).toEqual(zhKeys);
+  expect(enKeys).toContain("profile.structured_shot");
+  for (const key of [
+    "capabilities.streaming.on",
+    "capabilities.streaming.off",
+    "capabilities.outputSchema.on",
+    "capabilities.outputSchema.off",
+  ]) {
+    expect(enKeys).toContain(key);
+    expect(zhKeys).toContain(key);
+  }
+  for (const removed of [
+    "profile.one_shot",
+    "inspector.tasks.deadline",
+    "capabilities.deadline.label",
+    "capabilities.deadline.on",
+    "capabilities.deadline.off",
+  ]) {
+    expect(enKeys).not.toContain(removed);
+    expect(zhKeys).not.toContain(removed);
+  }
 });
 
 test("non-UNSUPPORTED capability refusal does not fall back to static binding support", async () => {

@@ -53,9 +53,8 @@ test("rejected turn closes the opened session before rethrowing", async () => {
       driver: "acp",
       profile: "agentic",
       negotiated: {},
-      oneShotSupport: {
+      structuredShotSupport: {
         outputSchema: "protocol_unsupported",
-        deadline: "protocol_unsupported",
       },
       handshakeMs: 0,
     }),
@@ -90,9 +89,8 @@ test("rejected turn keeps close failure observable on the turn error", async () 
       driver: "acp",
       profile: "agentic",
       negotiated: {},
-      oneShotSupport: {
+      structuredShotSupport: {
         outputSchema: "protocol_unsupported",
-        deadline: "protocol_unsupported",
       },
       handshakeMs: 0,
     }),

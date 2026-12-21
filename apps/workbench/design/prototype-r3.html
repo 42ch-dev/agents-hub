@@ -187,16 +187,16 @@ const paths = {
 const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name]}"/></svg>`;
 let zh = false;
 const t = (en,cn) => zh ? cn : en;
-const profiles = ['all','agentic','one_shot','pure_reasoning'];
-const label = key => ({all:t('All','全部'),agentic:t('Agentic','智能体'),one_shot:t('One-Shot','单次任务'),pure_reasoning:t('Pure Reasoning','纯推理')})[key];
+const profiles = ['all','agentic','structured_shot','pure_reasoning'];
+const label = key => ({all:t('All','全部'),agentic:t('Agentic','智能体'),structured_shot:t('Structured Schema Shot','结构化 Schema 单轮'),pure_reasoning:t('Pure Reasoning','纯推理')})[key];
 const core = ['streaming','cancel','permissionPolicy','mcpInjection','resume'];
 const supported = 'supported';
 const base = Object.fromEntries(core.map(key => [key,supported]));
 const unconfirmed = Object.fromEntries(core.map(key => [key,'unobserved']));
 const sealed = {zeroToolSeal:supported,destinationAttestation:supported};
 const noSeal = {zeroToolSeal:'not_implemented',destinationAttestation:'not_implemented'};
-// These two scenario outcomes illustrate the One-Shot UI, not CapabilitySupportView fields.
-const oneShot = {outputSchema:supported,deadline:supported};
+// Scenario outcome illustrating Structured Schema Shot, not a CapabilitySupportView field.
+const structuredShot = {outputSchema:supported};
 // Local AdaptationView values. Driver/catalog are fixture metadata, not extra DTO fields.
 function host(entry,driver,supportedProfiles,catalog,support=base,status='ready',reason='none',pureReasoningSupport=noSeal) {
   return {driver,catalog,adaptation:{entry,status,reason,support,supportedProfiles,pureReasoningSupport}};
@@ -217,9 +217,10 @@ const large = {customizable:true,source:'fixture',readonlyReason:null,providers:
   provider('together',['Qwen3-235B-A22B'],56),provider('local',['qwen3:8b','gemma3:4b'],32)
 ]};
 const loopback = {customizable:true,source:'fixture',readonlyReason:null,providers:[{id:'loopback',models:[{modelId:'synthetic-model',api:'openai-completions',baseUrl:'http://127.0.0.1:43117/v1'}]}]};
-const localHost = host('omp','omp-rpc',['pure_reasoning'],large,{...unconfirmed,streaming:supported},'ready','none',sealed);
+// Simplified single-driver omp fixture; live omp also exposes agentic and the omp_structured_shot binding.
+const localHost = host('omp','omp-rpc',['pure_reasoning','structured_shot'],large,{...unconfirmed,streaming:supported},'ready','none',sealed);
 const hosts = [
-  host('codex','codex',['agentic','one_shot'],readOnly),
+  host('codex','codex',['agentic','structured_shot'],readOnly),
   host('opencode','acp',['agentic'],large),
   host('claude','claude',['agentic'],null,{...base,mcpInjection:'not_implemented',resume:'unobserved'}),
   host('pi','pi-rpc',['agentic'],null,{...base,permissionPolicy:'not_implemented'}),
@@ -336,14 +337,13 @@ function taskInfo() {
     resume:[t('Resume session','恢复会话'),t('Continue a previous conversation.','接着上次的对话继续。')],
     zeroToolSeal:[t('No tools or history','隔离工具和历史记录'),t('Verify a clean turn without tools, history or a system prompt.','确认本轮不带工具、历史记录或系统提示。')],
     destinationAttestation:[t('Verify destination','验证目标'),t('Block the prompt if the approved destination changes.','已确认的目标发生变化时，阻止发送。')],
-    outputSchema:[t('Output schema','输出结构'),t('Require a reply that matches the requested structure.','要求回复符合指定的数据结构。')],
-    deadline:[t('Deadline','时限'),t('Limit this task to 30 seconds.','将任务时限设为 30 秒。')]
+    outputSchema:[t('Output schema','输出结构'),t('Require a reply that matches the requested structure.','要求回复符合指定的数据结构。')]
   };
 }
 function inspector() {
   const a = selected.adaptation;
   const view = probe ?? a;
-  const tasks = profile() === 'agentic' ? view.support : {streaming:view.support.streaming,...(profile()==='one_shot'?oneShot:view.pureReasoningSupport)};
+  const tasks = profile() === 'agentic' ? view.support : profile() === 'structured_shot' ? {streaming:view.support.streaming,cancel:view.support.cancel,...structuredShot} : {streaming:view.support.streaming,...view.pureReasoningSupport};
   const rows = Object.entries(tasks);
   const info = taskInfo();
   const count = rows.filter(([,s])=>s===supported).length;

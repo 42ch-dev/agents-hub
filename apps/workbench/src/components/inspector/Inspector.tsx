@@ -4,10 +4,10 @@ import type { JSX } from "nsh/jsx-runtime";
 import { t } from "nsh/i18n";
 import type {
   CapabilitySupportView,
-  OneShotSupportView,
   ProbeView,
   ProfileBindingView,
   PureReasoningSupportView,
+  StructuredShotSupportView,
 } from "agents-hub";
 import {
   adaptationCopy,
@@ -37,7 +37,7 @@ import { profileLabel } from "../sidebar/ProfileGroup";
 function CapabilityTable(props: {
   support: () => CapabilitySupportView | null;
   pureSupport: () => PureReasoningSupportView | null;
-  oneShotSupport: () => OneShotSupportView | null;
+  structuredShotSupport: () => StructuredShotSupportView | null;
   profile: () => Profile;
   overrideCategory: () => ReasonCategory | null;
 }) {
@@ -47,7 +47,7 @@ function CapabilityTable(props: {
       props.profile(),
       props.overrideCategory(),
       props.pureSupport(),
-      props.oneShotSupport(),
+      props.structuredShotSupport(),
     );
   return (
     <View testID="capability-table" style={styles.entryRow}>
@@ -141,7 +141,7 @@ function ProbeResult(props: { probe: ProbeView }) {
       <UserTaskList
         support={() => props.probe.support}
         pureSupport={() => props.probe.pureReasoningSupport}
-        oneShotSupport={() => props.probe.oneShotSupport}
+        structuredShotSupport={() => props.probe.structuredShotSupport}
         profile={() => props.probe.profile}
         testIDPrefix="probe-cap"
       />
@@ -182,9 +182,9 @@ export function Inspector(props: { store: WorkbenchStore }) {
     return activeBinding()?.pureReasoningSupport ?? null;
   }
 
-  function inspectorOneShotSupport(): OneShotSupportView | null {
-    if (selectedRuntime()) return store.oneShotSupport();
-    return activeBinding()?.oneShotSupport ?? null;
+  function inspectorStructuredShotSupport(): StructuredShotSupportView | null {
+    if (selectedRuntime()) return store.structuredShotSupport();
+    return activeBinding()?.structuredShotSupport ?? null;
   }
 
   function inspectorOverrideCategory(): ReasonCategory | null {
@@ -213,7 +213,7 @@ export function Inspector(props: { store: WorkbenchStore }) {
       activeProfile(),
       inspectorOverrideCategory(),
       inspectorPureSupport(),
-      inspectorOneShotSupport(),
+      inspectorStructuredShotSupport(),
     );
     return summary.ready
       ? t("inspector.status.ready", { supported: summary.supported, total: summary.total })
@@ -375,7 +375,7 @@ export function Inspector(props: { store: WorkbenchStore }) {
           <UserTaskList
             support={() => inspectorCapabilitySupport()}
             pureSupport={() => inspectorPureSupport()}
-            oneShotSupport={() => inspectorOneShotSupport()}
+            structuredShotSupport={() => inspectorStructuredShotSupport()}
             profile={activeProfile}
             overrideCategory={() => inspectorOverrideCategory()}
           />
@@ -414,7 +414,7 @@ export function Inspector(props: { store: WorkbenchStore }) {
             <CapabilityTable
               support={() => inspectorCapabilitySupport()}
               pureSupport={() => inspectorPureSupport()}
-              oneShotSupport={() => inspectorOneShotSupport()}
+              structuredShotSupport={() => inspectorStructuredShotSupport()}
               profile={activeProfile}
               overrideCategory={() => inspectorOverrideCategory()}
             />
