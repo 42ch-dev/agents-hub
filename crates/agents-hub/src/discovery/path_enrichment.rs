@@ -57,6 +57,8 @@ impl PathEnrichment {
         candidates.extend([
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/opt/homebrew/sbin"),
+        ]);
+        candidates.extend([
             PathBuf::from("/usr/local/bin"),
             PathBuf::from("/usr/local/sbin"),
         ]);
@@ -187,5 +189,18 @@ mod tests {
         let detected = PathEnrichment::detect(&temp.path().join("home"), &env);
         assert!(detected.dirs.contains(&volta.join("bin")));
         assert!(detected.dirs.contains(&node_bin));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_includes_usr_local_binaries_on_every_unix_platform() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let detected = PathEnrichment::detect(temp.path(), &HashMap::new());
+        for directory in ["/usr/local/bin", "/usr/local/sbin"] {
+            let directory = PathBuf::from(directory);
+            if directory.is_dir() {
+                assert!(detected.dirs.contains(&directory), "{directory:?}");
+            }
+        }
     }
 }

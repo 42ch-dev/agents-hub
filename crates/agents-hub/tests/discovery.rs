@@ -254,6 +254,91 @@ fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
 }
 
 #[tokio::test]
+async fn default_discovery_never_executes_shells() {
+    let fixture = Fixture::new();
+    let marker = fixture._root.path().join("shell-ran");
+    for name in ["zsh", "bash", "fish", "sh"] {
+        let shell = fixture.executable(name, &format!("printf ran > '{}'", marker.display()));
+        assert_eq!(shell, fixture.bin.join(name));
+    }
+    let mut env = fixture.env("/bin/zsh");
+    env.shell = fixture.bin.join("zsh");
+    env.env.insert(
+        "PATH".to_owned(),
+        fixture.bin.display().to_string(),
+    );
+    let report = Discovery::run(
+        &fixture.manifest(&["ke-never-installed"]),
+        &env,
+        &Supervisor::new(),
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    assert!(!marker.exists(), "default discovery executed a shell");
+    assert!(matches!(
+        &report.answers[..],
+        [ShellAnswer::Clean(batch)] if !batch.fallback && batch.shell == agents_hub::discovery::ProbeShell::Sh
+    ));
+}
+
+#[tokio::test]
+async fn default_discovery_uses_caller_path_override() {
+    let fixture = Fixture::new();
+    let caller_bin = fixture._root.path().join("caller-bin");
+    fs::create_dir(&caller_bin).expect("caller bin");
+    let executable = caller_bin.join("ke-caller-path");
+    fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("caller executable");
+    set_mode(&executable, 0o755);
+    let mut env = fixture.env("/bin/zsh");
+    env.env.insert(
+        "PATH".to_owned(),
+        caller_bin.display().to_string(),
+    );
+    let report = Discovery::run(
+        &fixture.manifest(&["ke-caller-path"]),
+        &env,
+        &Supervisor::new(),
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    assert!(matches!(
+        answer(&report, "ke-caller-path"),
+        Discovered::Verified(_)
+    ));
+}
+
+#[tokio::test]
+async fn non_executable_shadow_does_not_hide_a_later_path_entry() {
+    let fixture = Fixture::new();
+    let first = fixture._root.path().join("first");
+    let second = fixture._root.path().join("second");
+    fs::create_dir(&first).expect("first bin");
+    fs::create_dir(&second).expect("second bin");
+    let shadow = first.join("ke-path-shadow");
+    fs::write(&shadow, "#!/bin/sh\nexit 0\n").expect("shadow file");
+    set_mode(&shadow, 0o644);
+    let executable = second.join("ke-path-shadow");
+    fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("executable");
+    set_mode(&executable, 0o755);
+    let mut env = fixture.env("/bin/zsh");
+    env.env.insert(
+        "PATH".to_owned(),
+        format!("{}:{}", first.display(), second.display()),
+    );
+    let report = Discovery::run(
+        &fixture.manifest(&["ke-path-shadow"]),
+        &env,
+        &Supervisor::new(),
+        &RuntimeRegistry::new(),
+    )
+    .await;
+    assert!(matches!(
+        answer(&report, "ke-path-shadow"),
+        Discovered::Verified(_)
+    ));
+}
+
+#[tokio::test]
 async fn verified_runtime_is_registered_and_alias_reuses_it() {
     let fixture = Fixture::new();
     fixture.executable("ke-fixture", "exit 0");
@@ -417,7 +502,7 @@ async fn untrusted_and_non_executable_files_are_rejected() {
 #[tokio::test]
 async fn missing_fish_records_gap_and_uses_fallback() {
     let fixture = Fixture::new();
-    let report = Discovery::run(
+    let report = Discovery::run_with_login_shell(
         &fixture.manifest(&["ke-never-installed"]),
         &fixture.env("/bin/zsh"),
         &Supervisor::new(),

@@ -36,37 +36,37 @@ pub enum ProbeShell {
 /// Caller-owned identity and timing for a discovery batch.
 #[derive(Debug, Clone)]
 pub struct ProbeEnv {
-    /// Absolute login-shell executable.
+    /// Login-shell executable used only by explicit shell probing.
     pub shell: PathBuf,
-    /// Isolated HOME used for shell startup files.
+    /// Caller HOME used for PATH enrichment and isolated only for opt-in shell probing.
     pub home: PathBuf,
     /// Current user id used by the file trust rules.
     pub uid: u32,
-    /// Maximum duration of the shell batch.
+    /// Maximum duration of an opt-in shell batch.
     pub deadline: Duration,
-    /// Caller environment overrides used for PATH enrichment.
+    /// Caller environment overrides; `PATH` selects the pure-Rust scan path when supplied.
     pub env: HashMap<String, String>,
 }
 
-/// One shell attempt, including the `/bin/sh` fallback.
+/// One discovery batch, including an opt-in `/bin/sh` fallback.
 #[derive(Debug, Clone)]
 pub enum ShellAnswer {
-    /// A clean, nonce-framed batch.
+    /// A clean discovery batch.
     Clean(BatchProbe),
-    /// A failed shell attempt and its diagnostic.
+    /// A failed discovery batch and its diagnostic.
     Failed(ProbeFailure),
 }
 
-/// Verified framing from one batch.
+/// Verified candidates from one batch.
 #[derive(Debug, Clone)]
 pub struct BatchProbe {
-    /// Shell that actually ran.
+    /// Shell dialect used by the batch; `Sh` also identifies a pure-Rust PATH scan.
     pub shell: ProbeShell,
-    /// Whether this was the `/bin/sh -c` fallback.
+    /// Whether this was an opt-in `/bin/sh -c` fallback; false for pure-Rust PATH scans.
     pub fallback: bool,
-    /// Wall time including shell cleanup.
+    /// Wall time for the batch.
     pub elapsed: Duration,
-    /// Command names paired with absolute paths reported by the shell.
+    /// Command names paired with absolute paths reported by the batch.
     pub found: Vec<(String, PathBuf)>,
 }
 
@@ -489,7 +489,7 @@ fn resolve_shell(shell: ProbeShell, env: &ProbeEnv) -> Option<PathBuf> {
         .find(|path| trusted_file(path, env.uid).is_ok())
 }
 
-fn quote(value: &str) -> String {
+pub(super) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 

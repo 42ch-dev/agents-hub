@@ -437,6 +437,7 @@ mod tests {
         TurnOutcome,
     };
     use async_trait::async_trait;
+    use serde_json::json;
     use tokio::sync::Notify;
 
     struct GatedDriver {
@@ -533,6 +534,36 @@ mod tests {
                     .expect("cancel after dispose");
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn prepare_structured_shot_preserves_payload_canaries() {
+        let prompt = "\\ /Users/private/file api_key".to_owned();
+        let output_schema = json!({"data": "x".repeat(70 * 1024)});
+        let driver = Arc::new(GatedDriver {
+            cancel_entered: Arc::new(Notify::new()),
+            close_entered: Arc::new(Notify::new()),
+            release_cancel: Arc::new(Notify::new()),
+            release_close: Arc::new(Notify::new()),
+            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
+        }) as Arc<dyn DriverSession>;
+        let prepared = Session::prepare_turn(
+            &driver,
+            "structured_shot",
+            TurnRequestView {
+                profile: "structured_shot".to_owned(),
+                consent: None,
+                prompt: prompt.clone(),
+                output_schema: Some(output_schema.clone()),
+            },
+        )
+        .await
+        .expect("structured shot request prepares");
+        let TurnRequest::StructuredShot(task) = prepared else {
+            panic!("expected StructuredShot request");
+        };
+        assert_eq!(task.prompt, prompt);
+        assert_eq!(task.output_schema, output_schema);
     }
 
     #[tokio::test]
