@@ -1938,7 +1938,8 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             let (result, frames, _) = run_transcript_fixture(transcript.as_bytes()).await;
             match expected {
                 Some(payload) => {
-                    let outcome = result.expect(&format!("{case} must succeed"));
+                    let outcome =
+                        result.unwrap_or_else(|error| panic!("{case} must succeed: {error:?}"));
                     assert_eq!(outcome.stop, StopReason::EndTurn, "{case}");
                     assert_eq!(frames.len(), 1, "{case}: {frames:?}");
                     let TurnFrame::Text { delta } = &frames[0] else {

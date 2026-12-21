@@ -438,14 +438,9 @@ enum Incoming {
     Failed(Refused),
 }
 
+#[derive(Default)]
 struct StderrTail {
     bytes: Vec<u8>,
-}
-
-impl Default for StderrTail {
-    fn default() -> Self {
-        Self { bytes: Vec::new() }
-    }
 }
 
 impl StderrTail {
@@ -1195,9 +1190,9 @@ async fn spawn_connected(
     session_id: impl Into<String>,
     timeouts: ClientTimeouts,
     model_config: &ModelConfig,
-    resolved_provider: &str,
-    resolved_model: &str,
+    resolved: (&str, &str),
 ) -> Result<Connected, Refused> {
+    let (resolved_provider, resolved_model) = resolved;
     let attempt_dir = AttemptDir::new()?;
     if let ModelConfig::Loopback(config) = model_config
         && let Err(error) = write_loopback_profile(attempt_dir.path(), config)
@@ -1362,8 +1357,7 @@ impl Driver for DshDriver {
             SESSION_ID,
             client_timeouts(self.timeouts),
             &self.model_config,
-            &resolved_provider,
-            &resolved_model,
+            (&resolved_provider, &resolved_model),
         )
         .await?;
         let Connected {
@@ -1456,8 +1450,7 @@ impl DshDriver {
             SESSION_ID,
             client_timeouts(self.timeouts),
             &self.model_config,
-            &resolved_provider,
-            &resolved_model,
+            (&resolved_provider, &resolved_model),
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
