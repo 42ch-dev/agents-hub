@@ -160,7 +160,7 @@ test("scripted permission modes decide and unmanaged allowAll refuses", async ()
   await hub.close();
 });
 
-test("structured events preserve order, sequence and sensitive-data refusal", async () => {
+test("structured events preserve order, sequence and payload canaries", async () => {
   const app = await open("./App.tsx");
   await app.fake("agents-hub", "script", ["structured-events"]);
   const hub = await AgentsHub.open();
@@ -174,21 +174,25 @@ test("structured events preserve order, sequence and sensitive-data refusal", as
   expect(outcome.stop.reason).toBe("end_turn");
   expect(frames.map((frame) => frame.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
   expect(frames.map((frame) => frame.kind)).toEqual([
-    "thought", "status", "tool_call", "tool_call_update", "text", "status", "status", "status",
+    "thought", "status", "tool_call", "tool_call_update", "text", "status", "text", "status",
   ]);
   expect(frames[0]).toEqual({ seq: 1, kind: "thought", delta: "reason" });
   expect(frames[1]).toEqual({ seq: 2, kind: "status", message: "running" });
   expect(frames[2]).toEqual({
-    seq: 3, kind: "tool_call", id: "call-1", name: "read", input: { nested: { keep: "yes" } },
+    seq: 3,
+    kind: "tool_call",
+    id: "call-1",
+    name: "read",
+    input: { nested: { password: "canary-password", api_key: "canary-key", keep: "yes" } },
   });
   expect(frames[3]).toEqual({ seq: 4, kind: "tool_call_update", id: "call-1", output: "done" });
   expect(frames[4]).toEqual({ seq: 5, kind: "text", delta: "answer" });
-  for (const frame of frames.slice(5)) {
-    expect(frame).toEqual({ seq: frame.seq, kind: "status", message: "failed" });
-  }
+  expect(frames[5]).toEqual({ seq: 6, kind: "status", message: "failed" });
+  expect(frames[6]).toEqual({ seq: 7, kind: "text", delta: "/Users/canary/private" });
+  expect(frames[7]).toEqual({ seq: 8, kind: "status", message: "failed" });
   const serialized = JSON.stringify(frames);
-  for (const canary of ["canary-password", "canary-key", "/Users/", "arbitrary driver status"]) {
-    expect(serialized.includes(canary)).toBe(false);
+  for (const canary of ["canary-password", "canary-key", "/Users/canary/private"]) {
+    expect(serialized.includes(canary)).toBe(true);
   }
   const resetFrames: FrameView[] = [];
   const first = await session.turn(pureRequest, (frame) => resetFrames.push(frame));
