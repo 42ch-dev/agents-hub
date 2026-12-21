@@ -668,7 +668,7 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
       name: 'macos',
       next: 'clippy-features',
       runner: 'macos-latest',
-      expected: [rustToolchain, 'toolchain: stable', 'cargo test --locked -p agents-hub --lib'],
+      expected: [rustToolchain, 'toolchain: stable', 'cargo test --locked -p agents-hub --lib --test reclaim'],
       absent: [/mold/, /apt-get/, /gdb/],
     },
     {

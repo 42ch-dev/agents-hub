@@ -655,7 +655,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-      - run: cargo test --locked -p agents-hub --lib
+      - run: cargo test --locked -p agents-hub --lib --test reclaim
 
   clippy-features:
     needs: docs-only
