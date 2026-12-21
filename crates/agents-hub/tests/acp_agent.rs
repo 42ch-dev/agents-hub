@@ -126,7 +126,7 @@ impl Driver for RecordingDriver {
         })
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,

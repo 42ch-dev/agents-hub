@@ -19,7 +19,6 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 const SHORT_DEADLINE: Duration = Duration::from_millis(20);
-const LONG_DEADLINE: Duration = Duration::from_millis(3_600_000);
 
 #[derive(Default)]
 struct TurnState {
@@ -96,7 +95,7 @@ impl Driver for ContractDriver {
         })
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
@@ -238,11 +237,10 @@ async fn open_structured_shot(
     (session, state)
 }
 
-fn structured_shot_task(deadline: Option<Duration>) -> StructuredShotTask {
+fn structured_shot_task() -> StructuredShotTask {
     StructuredShotTask {
         prompt: r#"{"task":true}"#.to_owned(),
         output_schema: json!({"type": "object"}),
-        deadline,
     }
 }
 
@@ -433,15 +431,15 @@ async fn hub_probe_and_adaptation_expose_structured_shot_support() {
 }
 
 #[tokio::test]
-async fn structured_shot_without_a_deadline_completes_without_a_session_timeout() {
+async fn structured_shot_without_a_session_timeout_completes() {
     let (session, state) = open_structured_shot(None, false).await;
     let outcome = session
         .turn(
-            TurnRequest::StructuredShot(structured_shot_task(None)),
+            TurnRequest::StructuredShot(structured_shot_task()),
             &NoopSink,
         )
         .await
-        .expect("structured shot turn without deadline");
+        .expect("structured shot turn without session timeout");
     assert_eq!(
         outcome,
         TurnOutcome {
@@ -451,59 +449,20 @@ async fn structured_shot_without_a_deadline_completes_without_a_session_timeout(
     );
     assert_eq!(state.started.load(Ordering::SeqCst), 1);
     assert_eq!(state.cancelled.load(Ordering::SeqCst), 0);
-    {
-        let requests = state.requests.lock().expect("turn request lock");
-        match requests.as_slice() {
-            [TurnRequest::StructuredShot(task)] => assert_eq!(task.deadline, None),
-            other => panic!("unexpected structured shot requests: {other:?}"),
-        }
-    }
     session
         .close()
         .await
         .expect("close structured shot session");
 }
 
-#[tokio::test]
-async fn structured_shot_rejects_invalid_supplied_deadlines_before_the_turn() {
-    for deadline in [Duration::ZERO, LONG_DEADLINE + Duration::from_millis(1)] {
-        let (session, state) = open_structured_shot(None, true).await;
-        let error = session
-            .turn(
-                TurnRequest::StructuredShot(structured_shot_task(Some(deadline))),
-                &NoopSink,
-            )
-            .await
-            .expect_err("invalid structured shot deadline");
-        assert_eq!(error.code, Refusal::InvalidInput);
-        assert_eq!(state.started.load(Ordering::SeqCst), 0);
-        assert_eq!(state.cancelled.load(Ordering::SeqCst), 0);
-        session
-            .close()
-            .await
-            .expect("close structured shot session");
-    }
-}
-
 #[tokio::test(start_paused = true)]
-async fn structured_shot_deadline_and_session_timeout_cancel_on_expiry() {
-    for (session_timeout, task_deadline, expected) in [
-        (None, Some(SHORT_DEADLINE), SHORT_DEADLINE),
-        (Some(SHORT_DEADLINE), None, SHORT_DEADLINE),
-        (
-            Some(Duration::from_secs(5)),
-            Some(SHORT_DEADLINE),
-            SHORT_DEADLINE,
-        ),
-        (Some(SHORT_DEADLINE), Some(LONG_DEADLINE), SHORT_DEADLINE),
-    ] {
-        let (session, state) = open_structured_shot(session_timeout, true).await;
-        assert_timeout_cancels(
-            session,
-            state,
-            TurnRequest::StructuredShot(structured_shot_task(task_deadline)),
-            expected,
-        )
-        .await;
-    }
+async fn session_timeout_cancels_structured_shot_on_expiry() {
+    let (session, state) = open_structured_shot(Some(SHORT_DEADLINE), true).await;
+    assert_timeout_cancels(
+        session,
+        state,
+        TurnRequest::StructuredShot(structured_shot_task()),
+        SHORT_DEADLINE,
+    )
+    .await;
 }

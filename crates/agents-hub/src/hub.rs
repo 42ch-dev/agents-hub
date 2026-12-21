@@ -13,12 +13,10 @@ use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
-    ModelCatalog,
-    PermissionMode, ProbeReport, PureReasoningSupport, Session, SessionHandle, SessionOptions,
+    ModelCatalog, ProbeReport, PureReasoningSupport, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
 };
 
-pub(crate) const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 type DriverEntries = Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>;
@@ -475,39 +473,13 @@ impl AgentsHub {
     ) -> Result<Box<dyn Session>, Refused> {
         let cwd = canonical_cwd(&options.cwd)?;
         let driver = self.profile_driver(runtime, options.profile)?;
-        if options.profile != SessionProfile::Agentic
-            && (options.permission_mode != PermissionMode::DenyAll
-                || options.resume.is_some()
-                || !options.mcp_servers.is_empty())
-        {
-            return Err(Refusal::InvalidInput.into());
-        }
-        if options.profile == SessionProfile::PureReasoning && options.model.is_some() {
-            return Err(Refusal::InvalidInput.into());
-        }
-        if options
-            .timeout
-            .is_some_and(|timeout| timeout.is_zero() || timeout > MAX_TURN_TIMEOUT)
-        {
-            return Err(Refusal::InvalidInput.into());
-        }
-        let declared = driver.declared();
-        if options.profile == SessionProfile::Agentic
-            && options.permission_mode == PermissionMode::AllowAll
-            && !declared.permission_policy
-        {
-            return Err(Refusal::Unsupported.into());
-        }
-        if options.model.is_some() && !driver.supports_model_selection() {
-            return Err(Refusal::Unsupported.into());
-        }
-        crate::contracts::validate_session_options(&*driver, &options)?;
         let timeout = options.timeout;
         let mut options = options;
         options.cwd = cwd;
         let profile = options.profile;
+        crate::contracts::validate_admission(&*driver, &options)?;
         let driver_id = driver.id();
-        let session = driver.open(runtime, &self.registry, options).await.map_err(|error| {
+        let session = driver.open_raw(runtime, &self.registry, options).await.map_err(|error| {
             self.record_open_auth_failure(runtime, profile, &error);
             error
         })?;
@@ -518,48 +490,80 @@ impl AgentsHub {
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?
             .id
             .clone();
-        Ok(Box::new(BoundedSession {
-            inner: session,
-            timeout,
-            admission: tokio::sync::Mutex::new(()),
-            host_auth: Arc::clone(&self.host_auth),
-            runtime: runtime.clone(),
-            binding,
-            driver: driver_id,
-        }))
+        Ok(Box::new(
+            BoundedSession::new(session, timeout).with_auth(
+                Arc::clone(&self.host_auth),
+                runtime.clone(),
+                binding,
+                driver_id,
+            ),
+        ))
     }
 }
 
-struct BoundedSession {
-    inner: Box<dyn Session>,
-    timeout: Option<Duration>,
-    admission: tokio::sync::Mutex<()>,
+struct AuthRecorder {
     host_auth: HostAuthStates,
     runtime: RuntimeHandle,
     binding: String,
     driver: DriverId,
 }
 
+pub(crate) struct BoundedSession {
+    inner: Box<dyn Session>,
+    timeout: Option<Duration>,
+    admission: tokio::sync::Mutex<()>,
+    auth: Option<AuthRecorder>,
+}
+
 impl BoundedSession {
+    pub(crate) fn new(inner: Box<dyn Session>, timeout: Option<Duration>) -> Self {
+        Self {
+            inner,
+            timeout,
+            admission: tokio::sync::Mutex::new(()),
+            auth: None,
+        }
+    }
+
+    pub(crate) fn with_auth(
+        mut self,
+        host_auth: HostAuthStates,
+        runtime: RuntimeHandle,
+        binding: String,
+        driver: DriverId,
+    ) -> Self {
+        self.auth = Some(AuthRecorder {
+            host_auth,
+            runtime,
+            binding,
+            driver,
+        });
+        self
+    }
+
     fn record_auth_failure(&self, error: &Refused) {
-        if error.code == Refusal::HostAuthUnavailable {
-            self.host_auth
+        if let Some(auth) = &self.auth
+            && error.code == Refusal::HostAuthUnavailable
+        {
+            auth.host_auth
                 .lock()
                 .expect("host auth registry poisoned")
                 .insert(
-                    (self.runtime.clone(), self.binding.clone()),
+                    (auth.runtime.clone(), auth.binding.clone()),
                     CapabilitySupport::ProtocolUnsupported,
                 );
         }
     }
 
     fn record_auth_success(&self) {
-        if matches!(self.driver, DriverId::OmpRpc | DriverId::OmpStructuredShot) {
-            self.host_auth
+        if let Some(auth) = &self.auth
+            && matches!(auth.driver, DriverId::OmpRpc | DriverId::OmpStructuredShot)
+        {
+            auth.host_auth
                 .lock()
                 .expect("host auth registry poisoned")
                 .insert(
-                    (self.runtime.clone(), self.binding.clone()),
+                    (auth.runtime.clone(), auth.binding.clone()),
                     CapabilitySupport::Supported,
                 );
         }
@@ -608,23 +612,9 @@ impl Session for BoundedSession {
         request: TurnRequest,
         sink: &dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        if let TurnRequest::StructuredShot(task) = &request
-            && task
-                .deadline
-                .is_some_and(|deadline| deadline.is_zero() || deadline > MAX_TURN_TIMEOUT)
-        {
-            return Err(Refusal::InvalidInput.into());
-        }
-        let bound = match (self.timeout, &request) {
-            (Some(timeout), TurnRequest::StructuredShot(task)) => Some(
-                task.deadline
-                    .map_or(timeout, |deadline| timeout.min(deadline)),
-            ),
-            (Some(timeout), _) => Some(timeout),
-            (None, TurnRequest::StructuredShot(task)) => task.deadline,
-            (None, _) => None,
-        };
-        let deadline = bound.map(|bound| tokio::time::Instant::now() + bound);
+        let deadline = self
+            .timeout
+            .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
         let _admission = match deadline {
             Some(deadline) => {
                 tokio::select! {
@@ -866,7 +856,7 @@ mod tests {
             Ok(ModelCatalog::readonly(source, Vec::new(), "stub"))
         }
 
-        async fn open(
+        async fn open_raw(
             &self,
             _runtime: &RuntimeHandle,
             _registry: &RuntimeRegistry,

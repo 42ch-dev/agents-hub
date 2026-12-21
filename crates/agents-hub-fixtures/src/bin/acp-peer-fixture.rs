@@ -24,6 +24,7 @@ enum Plan {
     Stream,
     Permission,
     Hang { ignore_cancel: bool },
+    Slow { seconds: u64 },
     Child { seconds: u64 },
     Silent,
     DelayInit { millis: u64 },
@@ -122,6 +123,12 @@ fn parse_plan() -> std::result::Result<(Plan, bool, Advertised), String> {
             },
             "hang-ignore-cancel" => Plan::Hang {
                 ignore_cancel: true,
+            },
+            "slow" => Plan::Slow {
+                seconds: tokens
+                    .get(1)
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(45),
             },
             "child" => Plan::Child {
                 seconds: tokens
@@ -299,6 +306,15 @@ fn handle_prompt(
             Ok(())
         }
         Plan::Silent => Ok(()),
+        Plan::Slow { seconds } => {
+            cx.clone().spawn(async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                send_text(&cx, &session_id, echo_text(0, 11))?;
+                responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+                Ok(())
+            })?;
+            Ok(())
+        }
         Plan::DelayInit { .. }
         | Plan::DelayNew { .. }
         | Plan::StallInit
@@ -514,13 +530,14 @@ async fn run() -> Result<()> {
         )
         .on_receive_notification(
             async move |_cancel: CancelNotification, _cx| {
-                if let Plan::Hang {
-                    ignore_cancel: false,
-                } = cancel_state.plan
-                    && let Some(responder) =
-                        cancel_state.pending.lock().expect("pending lock").take()
-                {
-                    let _ = responder.respond(PromptResponse::new(StopReason::Cancelled));
+                let plan = cancel_state.plan;
+                if matches!(
+                    plan,
+                    Plan::Hang {
+                        ignore_cancel: false
+                    } | Plan::Slow { .. }
+                ) {
+                    cancel_state.pending.lock().expect("pending lock").take();
                 }
                 Ok(())
             },

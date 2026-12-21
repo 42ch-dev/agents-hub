@@ -799,7 +799,6 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
                 prompt: "still alive".to_owned(),
                 output_schema: json!({"type": "object"}),
-                deadline: Some(Duration::from_secs(5)),
             }),
             &recorder,
         )

@@ -1,5 +1,5 @@
 use agents_hub::Refusal;
-use agents_hub_nshm::{AgentsHub, RefusalCode, SessionProfileView};
+use agents_hub_nshm::{AgentsHub, CapabilitySupport, RefusalCode, SessionProfileView};
 use nsh_core::element::description::{ExportKind, SetDescription};
 
 fn declarations() -> SetDescription {
@@ -464,7 +464,6 @@ fn session_options_and_structured_shot_views_parse_strictly() {
         "cwd?: string | null;",
         "timeoutMs?: number | null;",
         "model?: ModelSelectionView | null;",
-        "deadlineMs?: number | null;",
         "resume?: string | null;",
         "mcpServers?: (McpServerView)[] | null;",
     ] {
@@ -494,11 +493,9 @@ fn session_options_and_structured_shot_views_parse_strictly() {
         nsh_core::element::from_json(&serde_json::json!({
             "profile": "structured_shot",
             "prompt": "task",
-            "outputSchema": {"type": "object"},
-            "deadlineMs": 900
+            "outputSchema": {"type": "object"}
         }))
         .expect("one-shot request");
-    assert_eq!(request.deadline_ms, Some(900));
     assert_eq!(
         request.output_schema,
         Some(serde_json::json!({"type": "object"}))
@@ -512,9 +509,9 @@ fn session_options_and_structured_shot_views_parse_strictly() {
         nsh_core::element::from_json::<agents_hub_nshm::TurnRequestView>(&serde_json::json!({
             "profile": "structured_shot",
             "prompt": "task",
-            "deadlineMs": -1
+            "deadlineMs": 900
         }))
-        .expect_err("negative deadline must fail");
+        .expect_err("removed request deadline field must be rejected");
     assert!(error.0.contains("deadlineMs"), "unexpected: {}", error.0);
 }
 
@@ -1446,7 +1443,6 @@ async fn close_disposes_while_turn_streams_without_panic() {
         }),
         prompt: r#"{"ok":true}"#.to_owned(),
         output_schema: None,
-        deadline_ms: None,
     };
     let (outcome, proof) = tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -1611,7 +1607,6 @@ async fn scripted_agentic_permission_modes_open_and_run_through_the_nshm_hub() {
                 consent: None,
                 prompt: "needs permission".to_owned(),
                 output_schema: None,
-                deadline_ms: None,
             },
             on_frame,
         )

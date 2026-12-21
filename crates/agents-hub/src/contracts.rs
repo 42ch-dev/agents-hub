@@ -372,8 +372,6 @@ pub struct StructuredShotTask {
     pub prompt: String,
     /// JSON Schema required for the result.
     pub output_schema: serde_json::Value,
-    /// Optional deadline applied by the caller around the turn.
-    pub deadline: Option<Duration>,
 }
 
 impl StructuredShotTask {
@@ -654,32 +652,52 @@ impl std::fmt::Debug for SessionOptions {
     }
 }
 
-/// Validates resume and MCP fields against the profile and the driver's support levels.
+/// Validates profile, permission mode, model, resume, MCP servers and timeout
+/// for hub, NSHM and direct driver opens.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_INPUT` for misplaced or malformed resume/MCP fields and
-/// `UNSUPPORTED` when the driver does not implement the requested capability.
-pub(crate) fn validate_session_options(
-    driver: &dyn Driver,
+/// Returns `INVALID_INPUT` for misplaced or malformed options and an
+/// unrepresentable timeout, and `UNSUPPORTED` when the driver does not
+/// admit the requested profile or capability.
+pub(crate) fn validate_admission<D: Driver + ?Sized>(
+    driver: &D,
     options: &SessionOptions,
 ) -> Result<(), Refused> {
-    if (options.resume.is_some() || !options.mcp_servers.is_empty())
-        && options.profile != SessionProfile::Agentic
+    if options.profile != SessionProfile::Agentic
+        && (options.permission_mode != PermissionMode::DenyAll
+            || options.resume.is_some()
+            || !options.mcp_servers.is_empty())
     {
-        return Err(Refused {
-            code: Refusal::InvalidInput,
-            message: format!(
-                "{:?} profile does not admit resume or MCP servers",
-                options.profile
-            ),
-            source: None,
-        });
+        return Err(Refusal::InvalidInput.into());
+    }
+    if options.profile == SessionProfile::PureReasoning && options.model.is_some() {
+        return Err(Refusal::InvalidInput.into());
+    }
+    if options
+        .timeout
+        .is_some_and(|timeout| {
+            timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none()
+        })
+    {
+        return Err(Refusal::InvalidInput.into());
     }
     if let Some(resume) = &options.resume {
         validate_resume(resume)?;
     }
     validate_mcp_servers(&options.mcp_servers)?;
+    if !driver.supported_profiles().contains(&options.profile) {
+        return Err(Refusal::Unsupported.into());
+    }
+    if options.profile == SessionProfile::Agentic
+        && options.permission_mode == PermissionMode::AllowAll
+        && !driver.declared().permission_policy
+    {
+        return Err(Refusal::Unsupported.into());
+    }
+    if options.model.is_some() && !driver.supports_model_selection() {
+        return Err(Refusal::Unsupported.into());
+    }
     let support = driver.support();
     if options.resume.is_some() && support.resume != CapabilitySupport::Supported {
         return Err(Refused {
@@ -861,12 +879,29 @@ pub trait Driver: Send + Sync {
         let _ = (runtime, registry);
         Err(Refusal::Unsupported.into())
     }
-    /// Opens a session for a verified runtime.
+    /// Opens a session for a verified runtime after shared admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deterministic refusal when admission fails or the session
+    /// cannot be opened.
+    async fn open(
+        &self,
+        runtime: &RuntimeHandle,
+        registry: &RuntimeRegistry,
+        options: SessionOptions,
+    ) -> Result<Box<dyn Session>, Refused> {
+        validate_admission(self, &options)?;
+        let timeout = options.timeout;
+        let session = self.open_raw(runtime, registry, options).await?;
+        Ok(Box::new(crate::hub::BoundedSession::new(session, timeout)))
+    }
+    /// Opens the raw driver session without admission or timeout wrapping.
     ///
     /// # Errors
     ///
     /// Returns a deterministic refusal when the session cannot be opened.
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
@@ -950,7 +985,7 @@ mod tests {
             Err(Refusal::Unsupported.into())
         }
 
-        async fn open(
+        async fn open_raw(
             &self,
             _runtime: &RuntimeHandle,
             _registry: &RuntimeRegistry,
@@ -1041,7 +1076,7 @@ mod tests {
             Err(Refusal::Unsupported.into())
         }
 
-        async fn open(
+        async fn open_raw(
             &self,
             _runtime: &RuntimeHandle,
             _registry: &RuntimeRegistry,

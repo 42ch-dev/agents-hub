@@ -1136,6 +1136,74 @@ async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
 }
 
 #[tokio::test]
+async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
+    let harness = Harness::new("slow 45").await;
+    let session = harness
+        .driver
+        .open(
+            &harness.runtime,
+            &harness.registry,
+            SessionOptions {
+                permission_mode: PermissionMode::DenyAll,
+                timeout: Some(Duration::from_secs(120)),
+                ..harness.options(PermissionMode::DenyAll)
+            },
+        )
+        .await
+        .expect("open slow ACP session");
+    let sink = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "slow".to_owned(),
+            },
+            &sink,
+        )
+        .await
+        .expect("45s ACP turn must succeed under 120s timeout");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    session.close().await.expect("close slow session");
+
+    harness.set_plan("slow 45");
+    let session = Arc::new(
+        harness
+            .driver
+            .open(
+                &harness.runtime,
+                &harness.registry,
+                SessionOptions {
+                    permission_mode: PermissionMode::DenyAll,
+                    timeout: Some(Duration::from_millis(200)),
+                    ..harness.options(PermissionMode::DenyAll)
+                },
+            )
+            .await
+            .expect("open short ACP session"),
+    );
+    let sink = Arc::new(Collector::default());
+    let turn_session = Arc::clone(&session);
+    let turn_sink = Arc::clone(&sink);
+    let turn = tokio::spawn(async move {
+        turn_session
+            .turn(
+                TurnRequest::Agentic {
+                    prompt: "slow".to_owned(),
+                },
+                turn_sink.as_ref(),
+            )
+            .await
+    });
+    let error = turn
+        .await
+        .expect("join turn")
+        .expect_err("short ACP timeout must fire");
+    assert_eq!(error.code, Refusal::Timeout);
+    let proof = session.close().await.expect("close after timeout");
+    assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
+    assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+}
+
+#[tokio::test]
 async fn structured_shot_turn_is_unsupported() {
     let harness = Harness::new("echo 1 4").await;
     let session = harness
@@ -1153,7 +1221,6 @@ async fn structured_shot_turn_is_unsupported() {
             TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
                 prompt: "task".to_owned(),
                 output_schema: serde_json::json!({"type": "object"}),
-                deadline: Some(Duration::from_secs(5)),
             }),
             &sink,
         )

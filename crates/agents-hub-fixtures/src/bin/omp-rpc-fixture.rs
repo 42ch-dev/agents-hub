@@ -263,6 +263,25 @@ fn run() {
                         );
                         hang();
                     }
+                    "slow-turn-45s" => {
+                        send_frame(
+                            &mut out,
+                            &scenario,
+                            &json!({
+                                "type": "response",
+                                "id": id,
+                                "success": true,
+                                "data": {"agentInvoked": true}
+                            }),
+                        );
+                        std::thread::sleep(Duration::from_secs(45));
+                        send_frame(
+                            &mut out,
+                            &scenario,
+                            &message_end(&consent.provider, &consent.model_id, None, None),
+                        );
+                        send_prompt_result(&mut out, &scenario, &id, true);
+                    }
                     "prompt-rejected" => send_frame(
                         &mut out,
                         &scenario,

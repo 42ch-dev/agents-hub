@@ -333,9 +333,8 @@ async fn wait_for_pids(dir: &Path) -> Vec<u32> {
     fixture_pids(dir)
 }
 
-fn short_driver(admission: Duration) -> DshDriver {
+fn short_driver(_admission: Duration) -> DshDriver {
     DshDriver::with_timeouts(DshTimeouts {
-        admission,
         request: Duration::from_secs(30),
     })
 }
@@ -1072,6 +1071,65 @@ async fn repeated_turns_succeed_without_receipts_even_with_short_admission_budge
 }
 
 #[tokio::test]
+async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("slow-turn-45s");
+    let session = DshDriver::default()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                permission_mode: PermissionMode::DenyAll,
+                timeout: Some(Duration::from_secs(120)),
+                ..SessionOptions::new(dir.clone())
+            },
+        )
+        .await
+        .expect("open bounded session");
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "slow".into(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("45s turn must succeed under 120s timeout");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_clean_proof(&session.close().await.expect("close"));
+    let dir = fixture.run_dir("hang-turn");
+    let session = DshDriver::default()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                permission_mode: PermissionMode::DenyAll,
+                timeout: Some(Duration::from_millis(200)),
+                ..SessionOptions::new(dir.clone())
+            },
+        )
+        .await
+        .expect("open short bounded session");
+    let recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hang".into(),
+            },
+            &recorder,
+        )
+        .await
+        .expect_err("short timeout must fire");
+    assert_eq!(error.code, Refusal::Timeout);
+    let proof = session.close().await.expect("close after timeout");
+    assert_clean_proof(&proof);
+}
+
+#[tokio::test]
 async fn non_reading_peer_bounds_write_and_reclaims_tree() {
     let _lock = lock_env();
     let fixture = Fixture::new();
@@ -1079,7 +1137,6 @@ async fn non_reading_peer_bounds_write_and_reclaims_tree() {
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("stalled-write");
     let session = DshDriver::with_timeouts(DshTimeouts {
-        admission: Duration::from_secs(2),
         request: Duration::from_millis(250),
     })
     .open_concrete(
@@ -1172,20 +1229,18 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
         let registry = RuntimeRegistry::new();
         let runtime = fixture.discover(&registry).await;
         let dir = fixture.run_dir("silent-after-receipt");
-        let session = DshDriver::with_timeouts(DshTimeouts {
-            admission: Duration::from_secs(2),
-            request: Duration::from_millis(250),
-        })
-        .open_concrete(
-            &runtime,
-            &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
-        )
-        .await
-        .expect("open");
+        let session = DshDriver::default()
+            .open(
+                &runtime,
+                &registry,
+                SessionOptions {
+                    permission_mode: PermissionMode::DenyAll,
+                    timeout: Some(Duration::from_millis(250)),
+                    ..SessionOptions::new(dir.clone())
+                },
+            )
+            .await
+            .expect("open bounded session");
         let recorder = Recorder::default();
         let started = Instant::now();
         let error = session
@@ -1201,10 +1256,8 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
         assert!(started.elapsed() < Duration::from_secs(2));
         let pids = fixture_pids(&dir);
         assert_eq!(prompt_lines(&dir).len(), 1);
-        let proof = session.reclaim_proof().await.expect("retained proof");
-        assert_eq!(proof.reason, ReclaimReason::Timeout);
+        let proof = session.close().await.expect("close");
         assert_clean_proof(&proof);
-        assert_clean_proof(&session.close().await.expect("close"));
         assert_no_group_members(pids[0]).await;
     }
     {

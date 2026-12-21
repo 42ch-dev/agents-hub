@@ -41,7 +41,6 @@ use crate::refusal::host_auth_unavailable;
 
 const COMMAND_BUDGET: Duration = Duration::from_secs(10);
 const READY_BUDGET: Duration = Duration::from_secs(60);
-const RESULT_BUDGET: Duration = Duration::from_secs(60);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -273,7 +272,6 @@ fn parse_available_models(data: &Value) -> Result<Vec<ProviderInfo>, Refused> {
 struct Timeouts {
     command: Duration,
     ready: Duration,
-    result: Duration,
     catalog: Duration,
 }
 
@@ -282,7 +280,6 @@ impl Default for Timeouts {
         Self {
             command: COMMAND_BUDGET,
             ready: READY_BUDGET,
-            result: RESULT_BUDGET,
             catalog: DEFAULT_CATALOG_BUDGET,
         }
     }
@@ -295,8 +292,6 @@ pub struct OmpRpcTimeouts {
     pub command: Duration,
     /// Bound from spawn to the unsolicited ready frame.
     pub ready: Duration,
-    /// Bound for the final prompt result.
-    pub result: Duration,
 }
 
 impl From<OmpRpcTimeouts> for Timeouts {
@@ -304,7 +299,6 @@ impl From<OmpRpcTimeouts> for Timeouts {
         Self {
             command: timeouts.command,
             ready: timeouts.ready,
-            result: timeouts.result,
             catalog: DEFAULT_CATALOG_BUDGET,
         }
     }
@@ -337,7 +331,6 @@ impl OmpRpcDriver {
         options: SessionOptions,
         isolate_home: bool,
     ) -> Result<Box<dyn Session>, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         if options.profile != SessionProfile::PureReasoning {
@@ -808,7 +801,7 @@ impl Driver for OmpRpcDriver {
         read_catalog(runtime, registry, self.timeouts, None).await
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
@@ -875,7 +868,7 @@ impl Driver for OmpRpcCatalogDriver {
         .await
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
@@ -1283,7 +1276,7 @@ impl Process {
 
     async fn next_frame(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         cancel_requested: &AtomicBool,
         cancel_notify: &Notify,
         consent: &Destination,
@@ -1295,8 +1288,14 @@ impl Process {
             if cancel_requested.load(Ordering::Acquire) {
                 return Err(Refused::from(Refusal::Cancelled));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let sleep = tokio::time::sleep(remaining);
+            let sleep = async {
+                match deadline {
+                    Some(deadline) => {
+                        tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::pin!(sleep);
             let event = tokio::select! {
                 biased;
@@ -1437,7 +1436,7 @@ async fn request(
     )
     .await?;
     let frame = process
-        .next_frame(deadline, cancel_requested, cancel_notify, consent)
+        .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
         .await?;
     if frame.get("type").and_then(Value::as_str) != Some("response") {
         return Err(protocol_error("omp RPC returned an unexpected reply"));
@@ -1474,7 +1473,7 @@ async fn handshake(
 ) -> Result<(), Refused> {
     let ready_deadline = Instant::now() + timeouts.ready;
     let frame = process
-        .next_frame(ready_deadline, cancel_requested, cancel_notify, consent)
+        .next_frame(Some(ready_deadline), cancel_requested, cancel_notify, consent)
         .await?;
     if frame.get("type").and_then(Value::as_str) != Some("ready") {
         return Err(protocol_error("omp RPC did not start with a ready frame"));
@@ -1626,7 +1625,7 @@ async fn send_prompt(
     )
     .await?;
     let response = process
-        .next_frame(deadline, cancel_requested, cancel_notify, consent)
+        .next_frame(Some(deadline), cancel_requested, cancel_notify, consent)
         .await?;
     if response.get("type").and_then(Value::as_str) != Some("response") {
         return Err(protocol_error(
@@ -1649,12 +1648,7 @@ async fn send_prompt(
         return Err(protocol_error("omp RPC prompt did not invoke the agent"));
     }
     let result = process
-        .next_frame(
-            Instant::now() + timeouts.result,
-            cancel_requested,
-            cancel_notify,
-            consent,
-        )
+        .next_frame(None, cancel_requested, cancel_notify, consent)
         .await?;
     if result.get("type").and_then(Value::as_str) != Some("prompt_result") {
         return Err(protocol_error("omp RPC prompt result is missing"));

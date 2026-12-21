@@ -1502,7 +1502,7 @@ test("refused session close keeps the session open and retry succeeds", async ()
   store.dispose();
 });
 
-test("structured_shot turns send outputSchema and deadlineMs and agentic sends permissionMode", async () => {
+test("structured_shot turns send outputSchema without deadlineMs and agentic sends permissionMode", async () => {
   const discovery: DiscoveryView = {
     runtimes: [CODEX_RUNTIME, FIXTURE_RUNTIME],
     notInstalled: [],
@@ -1548,7 +1548,6 @@ test("structured_shot turns send outputSchema and deadlineMs and agentic sends p
     profile: "structured_shot",
     prompt: '{"ok":true}',
     outputSchema: { type: "object" },
-    deadlineMs: 30_000,
   });
   await store.closeSession();
 
@@ -1565,7 +1564,6 @@ test("structured_shot turns send outputSchema and deadlineMs and agentic sends p
     profile: "structured_shot",
     prompt: '{"ok":true}',
     outputSchema: { type: "object" },
-    deadlineMs: 30_000,
   });
   await store.closeSession();
 
@@ -3980,7 +3978,7 @@ test("structured_shot support fallbacks expose one field and no deadline capabil
   expect(tableKeys).not.toContain("deadline");
 });
 
-test("structured_shot NSHM turn accepts an absent deadlineMs and rejects invalid supplied bounds", async () => {
+test("structured_shot NSHM turn rejects the removed request deadlineMs", async () => {
   const hub = await AgentsHub.open();
   try {
     const discovery = await hub.discover();
@@ -3997,34 +3995,7 @@ test("structured_shot NSHM turn accepts an absent deadlineMs and rejects invalid
         () => undefined,
       );
       expect(outcome.stop.reason).toBe("end_turn");
-      const valid = await session.turn(
-        {
-          profile: "structured_shot",
-          prompt: '{"task":true}',
-          outputSchema: { type: "object" },
-          deadlineMs: 1_500,
-        },
-        () => undefined,
-      );
-      expect(valid.stop.reason).toBe("end_turn");
-      for (const invalid of [0, 3_600_001]) {
-        let code: string | null = null;
-        try {
-          await session.turn(
-            {
-              profile: "structured_shot",
-              prompt: '{"task":true}',
-              outputSchema: { type: "object" },
-              deadlineMs: invalid,
-            },
-            () => undefined,
-          );
-        } catch (error) {
-          code = AgentsHub.parseRefusal(error)?.code ?? null;
-        }
-        expect(code).toBe("INVALID_INPUT");
-      }
-      for (const invalid of [-1, 1.5]) {
+      for (const invalid of [null, 1_500, 0, -1, 1.5]) {
         let rejected = false;
         try {
           await session.turn(

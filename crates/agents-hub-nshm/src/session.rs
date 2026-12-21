@@ -20,8 +20,6 @@ use crate::latency;
 use crate::latency::LatencyTurnView;
 use crate::views::{ReclaimProofView, TurnOutcomeView, TurnRequestView, refusal_to_js_error};
 
-const MAX_DURATION_MS: u64 = 3_600_000;
-
 struct CancelState {
     handle: tokio::task::JoinHandle<Result<(), Refused>>,
 }
@@ -86,10 +84,7 @@ impl Session {
         let request = match request.profile.as_str() {
             #[cfg(feature = "fixture")]
             "latency" => {
-                if request.consent.is_some()
-                    || request.output_schema.is_some()
-                    || request.deadline_ms.is_some()
-                {
+                if request.consent.is_some() || request.output_schema.is_some() {
                     return Err(invalid());
                 }
                 TurnRequest::Agentic {
@@ -97,10 +92,7 @@ impl Session {
                 }
             }
             "agentic" => {
-                if request.consent.is_some()
-                    || request.output_schema.is_some()
-                    || request.deadline_ms.is_some()
-                {
+                if request.consent.is_some() || request.output_schema.is_some() {
                     return Err(invalid());
                 }
                 TurnRequest::Agentic {
@@ -108,9 +100,6 @@ impl Session {
                 }
             }
             "pure_reasoning" => {
-                if request.deadline_ms.is_some() {
-                    return Err(invalid());
-                }
                 let consent = request
                     .consent
                     .ok_or_else(|| refusal_to_js_error(Refused::from(Refusal::ConsentMissing)))?;
@@ -133,16 +122,9 @@ impl Session {
                     return Err(invalid());
                 }
                 let output_schema = request.output_schema.ok_or_else(invalid)?;
-                if request
-                    .deadline_ms
-                    .is_some_and(|deadline_ms| !(1..=MAX_DURATION_MS).contains(&deadline_ms))
-                {
-                    return Err(invalid());
-                }
                 TurnRequest::StructuredShot(StructuredShotTask {
                     prompt: request.prompt,
                     output_schema,
-                    deadline: request.deadline_ms.map(Duration::from_millis),
                 })
             }
             _ => return Err(invalid()),
@@ -565,7 +547,6 @@ mod tests {
             }),
             prompt: "{}".to_owned(),
             output_schema: None,
-            deadline_ms: None,
         };
         let driver = |support| {
             Arc::new(GatedDriver {

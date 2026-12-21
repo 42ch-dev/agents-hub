@@ -7,7 +7,7 @@ use agents_hub_nshm::{
     CapabilitySupport, SessionProfileView, StructuredShotSupportView, TurnRequestView,
 };
 use nsh_core::element::description::SetDescription;
-use serde_json::{Value, json};
+use serde_json::json;
 
 #[cfg(feature = "fixture")]
 mod support;
@@ -82,8 +82,8 @@ fn structured_shot_declarations_expose_only_the_new_contract() {
         "missing optional outputSchema field:\n{dts}"
     );
     assert!(
-        request.contains("deadlineMs?: number | null;"),
-        "missing optional deadlineMs field:\n{dts}"
+        !request.contains("deadlineMs"),
+        "request-level deadlineMs must be removed:\n{dts}"
     );
     for legacy in [
         "OneShotSupportView",
@@ -99,37 +99,15 @@ fn structured_shot_declarations_expose_only_the_new_contract() {
 }
 
 #[test]
-fn structured_shot_turn_request_parses_an_optional_deadline() {
-    for (deadline, expected) in [
-        (None, None),
-        (Some(Value::Null), None),
-        (Some(json!(1_500)), Some(1_500)),
-    ] {
-        let mut request = json!({
-            "profile": "structured_shot",
-            "prompt": "task",
-            "outputSchema": {"type": "object"},
-        });
-        if let Some(deadline) = deadline {
-            request["deadlineMs"] = deadline;
-        }
-        let parsed: TurnRequestView =
-            nsh_core::element::from_json(&request).expect("parse structured shot request");
-        assert_eq!(parsed.deadline_ms, expected);
-        assert_eq!(
-            parsed.output_schema,
-            Some(json!({"type": "object"})),
-            "request={request}"
-        );
-    }
-    for invalid in [json!(-1), json!(1.5)] {
+fn structured_shot_turn_request_rejects_the_removed_deadline_field() {
+    for invalid in [json!(null), json!(1_500), json!(0), json!(-1), json!(1.5)] {
         let error = nsh_core::element::from_json::<TurnRequestView>(&json!({
             "profile": "structured_shot",
             "prompt": "task",
             "outputSchema": {"type": "object"},
             "deadlineMs": invalid,
         }))
-        .expect_err("invalid deadlineMs must fail");
+        .expect_err("removed deadlineMs must fail");
         assert!(
             error.0.contains("deadlineMs"),
             "unexpected deadlineMs error: {}",
@@ -140,7 +118,7 @@ fn structured_shot_turn_request_parses_an_optional_deadline() {
 
 #[cfg(feature = "fixture")]
 #[tokio::test]
-async fn structured_shot_turn_request_enforces_deadline_bounds() {
+async fn structured_shot_turn_request_uses_session_timeout_only() {
     use agents_hub_nshm::{AgentsHub, ContractView, OpenOptions, Session, TurnRequestView};
     use nsh_core::element::Instance;
 
@@ -176,38 +154,16 @@ async fn structured_shot_turn_request_enforces_deadline_bounds() {
     .expect("structured shot session");
     let session = Instance::new(session);
     let host = JsonTestHost::new();
-    let request = |deadline_ms| TurnRequestView {
+    let request = TurnRequestView {
         profile: "structured_shot".to_owned(),
         consent: None,
         prompt: "task".to_owned(),
         output_schema: Some(json!({"type": "object"})),
-        deadline_ms: Some(deadline_ms),
     };
-
-    for deadline_ms in [0, 3_600_001] {
-        let error = Session::turn(
-            session.clone(),
-            request(deadline_ms),
-            noop_frame_callback(&host),
-        )
+    let outcome = Session::turn(session.clone(), request, noop_frame_callback(&host))
         .await
-        .expect_err("out-of-range structured shot deadline");
-        assert_eq!(
-            error.code(),
-            Some("INVALID_INPUT"),
-            "deadlineMs={deadline_ms}: {error:?}"
-        );
-    }
-    for deadline_ms in [1, 3_600_000] {
-        let outcome = Session::turn(
-            session.clone(),
-            request(deadline_ms),
-            noop_frame_callback(&host),
-        )
-        .await
-        .expect("inclusive structured shot deadline endpoint");
-        assert_eq!(outcome.stop.reason, "end_turn", "deadlineMs={deadline_ms}");
-    }
+        .expect("structured shot turn uses the session timeout");
+    assert_eq!(outcome.stop.reason, "end_turn");
 
     Session::close(session).await.expect("close session");
     AgentsHub::close(hub).await.expect("close hub");

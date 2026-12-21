@@ -172,9 +172,7 @@ fn client_timeouts(timeouts: Timeouts) -> ClientTimeouts {
 /// Explicit request deadline budgets.
 #[derive(Debug, Clone, Copy)]
 pub struct DshTimeouts {
-    /// Retained for API compatibility; no longer gates turns.
-    pub admission: Duration,
-    /// Bound for one SDK request and the terminal event wait.
+    /// Bound for one SDK request.
     pub request: Duration,
 }
 
@@ -1120,18 +1118,11 @@ impl Client {
 
     async fn next_event(
         &mut self,
-        deadline: Instant,
     ) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
         if let Some(notification) = self.notifications.pop_front() {
             return Ok(Some(notification));
         }
-        let incoming = tokio::time::timeout(
-            deadline.saturating_duration_since(Instant::now()),
-            self.incoming.recv(),
-        )
-        .await
-        .map_err(|_| refused(Refusal::Timeout, "DSH terminal event deadline elapsed"))?;
-        match incoming {
+        match self.incoming.recv().await {
             Some(Incoming::Frame(frame)) => {
                 if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
                     return Err(protocol_error("invalid JSON-RPC version"));
@@ -1444,13 +1435,12 @@ impl Driver for DshDriver {
         })
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
@@ -1478,7 +1468,6 @@ impl DshDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<DshSession, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
@@ -1678,11 +1667,9 @@ async fn run_turn_events(
     if receipt.message_id.is_empty() {
         return Err(protocol_error("session prompt message id is empty"));
     }
-    let terminal_budget = client.timeouts.request_timeout.unwrap_or(REQUEST_BUDGET);
-    let terminal_deadline = Instant::now() + terminal_budget;
     let mut current_turn_evidence = false;
     loop {
-        let Some(notification) = client.next_event(terminal_deadline).await? else {
+        let Some(notification) = client.next_event().await? else {
             return Err(protocol_error(
                 "DSH transport closed before turn completion",
             ));

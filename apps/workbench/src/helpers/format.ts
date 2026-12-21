@@ -17,7 +17,6 @@ export type ProfileFilter = "all" | Profile;
 export type PolicyChoice = "none" | "allowAll" | "denyAll";
 export type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed" | "attention";
 
-export const STRUCTURED_SHOT_DEADLINE_MS = 30_000;
 export const MAX_FRAMES = 500;
 
 export type SessionInfo = {

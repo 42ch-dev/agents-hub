@@ -458,7 +458,6 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                         config,
                         driver: ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
                             agents_hub::DshTimeouts {
-                                admission: config.deadline.max(Duration::from_secs(1)),
                                 request: Duration::from_secs(10),
                             },
                         )),
@@ -485,7 +484,6 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                             agents_hub::OmpRpcTimeouts {
                                 command: Duration::from_secs(5),
                                 ready: Duration::from_secs(5),
-                                result: Duration::from_secs(10),
                             },
                         )),
                         binary,

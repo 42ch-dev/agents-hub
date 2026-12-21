@@ -2219,7 +2219,6 @@ fn active_codex() -> Option<ActiveDriver> {
 fn active_dsh() -> Option<ActiveDriver> {
     Some(ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
         agents_hub::DshTimeouts {
-            admission: Duration::from_secs(5),
             request: Duration::from_secs(10),
         },
     )))
@@ -2236,7 +2235,6 @@ fn active_omp() -> Option<ActiveDriver> {
         agents_hub::OmpRpcDriver::with_timeouts(agents_hub::OmpRpcTimeouts {
             command: Duration::from_secs(5),
             ready: Duration::from_secs(5),
-            result: Duration::from_secs(10),
         }),
     ))
 }

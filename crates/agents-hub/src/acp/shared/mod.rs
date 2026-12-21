@@ -680,7 +680,7 @@ impl AcpDriver {
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<AcpSession, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
+        crate::contracts::validate_admission(self, &options)?;
         let deadlines = Deadlines::new();
         let (mut tree, stdio, runtime_handle, client_info) = spawn_acp(
             &self.supervisor,
@@ -1060,7 +1060,7 @@ impl Driver for AcpDriver {
         }
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,

@@ -37,7 +37,6 @@ const PROTOCOL: &str = "pi-rpc";
 const RPC_ARGS: &[&str] = &["--mode", "rpc", "--no-session"];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const COMMAND_BUDGET: Duration = Duration::from_secs(10);
-const RESULT_BUDGET: Duration = Duration::from_secs(60);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const ORDERLY_EOF_BUDGET: Duration = Duration::from_secs(1);
@@ -64,7 +63,6 @@ fn protocol_error(message: impl Into<String>) -> Refused {
 struct Timeouts {
     handshake: Duration,
     command: Duration,
-    result: Duration,
 }
 
 impl Default for Timeouts {
@@ -72,7 +70,6 @@ impl Default for Timeouts {
         Self {
             handshake: HANDSHAKE_BUDGET,
             command: COMMAND_BUDGET,
-            result: RESULT_BUDGET,
         }
     }
 }
@@ -84,8 +81,6 @@ pub struct PiRpcTimeouts {
     pub handshake: Duration,
     /// Bound for one command write/response.
     pub command: Duration,
-    /// Bound for the final `agent_settled` event.
-    pub result: Duration,
 }
 
 impl From<PiRpcTimeouts> for Timeouts {
@@ -93,7 +88,6 @@ impl From<PiRpcTimeouts> for Timeouts {
         Self {
             handshake: timeouts.handshake,
             command: timeouts.command,
-            result: timeouts.result,
         }
     }
 }
@@ -266,13 +260,12 @@ impl Driver for PiRpcDriver {
         }
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
@@ -495,17 +488,24 @@ async fn write_command(
 
 async fn next_frame(
     frames: &mut mpsc::Receiver<FrameEvent>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Map<String, Value>, Refused> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(Refused::from(Refusal::Timeout));
-    }
-    match tokio::time::timeout(remaining, frames.recv()).await {
-        Err(_) => Err(Refused::from(Refusal::Timeout)),
-        Ok(Some(FrameEvent::Frame(frame))) => Ok(frame),
-        Ok(Some(FrameEvent::Fatal(code))) => Err(Refused::from(code)),
-        Ok(Some(FrameEvent::Closed)) | Ok(None) => {
+    let event = match deadline {
+        Some(deadline) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Refused::from(Refusal::Timeout));
+            }
+            tokio::time::timeout(remaining, frames.recv())
+                .await
+                .map_err(|_| Refused::from(Refusal::Timeout))?
+        }
+        None => frames.recv().await,
+    };
+    match event {
+        Some(FrameEvent::Frame(frame)) => Ok(frame),
+        Some(FrameEvent::Fatal(code)) => Err(Refused::from(code)),
+        Some(FrameEvent::Closed) | None => {
             Err(protocol_error("pi RPC process closed its stdout"))
         }
     }
@@ -528,7 +528,7 @@ async fn request(
     write_command(stdin, &Value::Object(fields), budget).await?;
     let deadline = Instant::now() + budget;
     loop {
-        let frame = next_frame(&mut process.frames, deadline).await?;
+        let frame = next_frame(&mut process.frames, Some(deadline)).await?;
         let Some(kind) = frame.get("type").and_then(Value::as_str) else {
             return Err(protocol_error("pi RPC record type is missing or invalid"));
         };
@@ -562,9 +562,10 @@ async fn send_prompt(
     fields.insert("type".to_owned(), Value::String("prompt".to_owned()));
     fields.insert("message".to_owned(), Value::String(message.to_owned()));
     write_command(stdin, &Value::Object(fields), timeouts.command).await?;
-    let deadline = Instant::now() + timeouts.result;
+    let ack_deadline = Instant::now() + timeouts.command;
     let mut accepted = false;
     loop {
+        let deadline = (!accepted).then_some(ack_deadline);
         let frame = next_frame(&mut process.frames, deadline).await?;
         let Some(kind) = frame.get("type").and_then(Value::as_str) else {
             return Err(protocol_error("pi RPC record type is missing or invalid"));

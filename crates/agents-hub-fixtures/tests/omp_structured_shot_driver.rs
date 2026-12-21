@@ -160,11 +160,10 @@ fn yielded() -> Value {
     })
 }
 
-fn request(prompt: &str, schema: Value, deadline: Option<Duration>) -> TurnRequest {
+fn request(prompt: &str, schema: Value, _deadline: Option<Duration>) -> TurnRequest {
     TurnRequest::StructuredShot(StructuredShotTask {
         prompt: prompt.to_owned(),
         output_schema: schema,
-        deadline,
     })
 }
 

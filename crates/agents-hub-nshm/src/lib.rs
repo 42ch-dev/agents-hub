@@ -554,11 +554,7 @@ impl AgentsHub {
                 .parse::<agents_hub::SessionProfile>()
                 .map_err(|_| invalid())?
         };
-        let timeout = match contract.timeout_ms {
-            Some(ms) if (1..=3_600_000).contains(&ms) => Some(Duration::from_millis(ms)),
-            Some(_) => return Err(invalid()),
-            None => None,
-        };
+        let timeout = contract.timeout_ms.map(Duration::from_millis);
         let permission_mode = contract
             .permission_mode
             .map_or(agents_hub::PermissionMode::DenyAll, Into::into);
@@ -967,7 +963,7 @@ mod fixture {
                 ))
             }
         }
-        async fn open(
+        async fn open_raw(
             &self,
             _runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
@@ -2611,7 +2607,7 @@ mod tests {
                 handshake: Duration::ZERO,
             })
         }
-        async fn open(
+        async fn open_raw(
             &self,
             _runtime: &agents_hub::RuntimeHandle,
             _registry: &RuntimeRegistry,
@@ -3074,44 +3070,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn structured_shot_requires_schema_and_accepts_an_optional_deadline() {
+    async fn structured_shot_requires_schema() {
         let (_session, driver, _state, _dir) =
             open_boundary_agentic("prepare-structured-shot").await;
-        let request = |output_schema, deadline_ms| TurnRequestView {
-            profile: "structured_shot".to_owned(),
-            consent: None,
-            prompt: r#"{"task":true}"#.to_owned(),
-            output_schema,
-            deadline_ms,
-        };
-        for (schema, deadline) in [
-            (None, Some(1_000)),
-            (Some(json!({"type": "object"})), Some(0)),
-            (Some(json!({"type": "object"})), Some(3_600_001)),
-        ] {
-            let error =
-                Session::prepare_turn(&driver, "structured_shot", request(schema, deadline))
-                    .await
-                    .expect_err("invalid structured-shot input must be validated");
-            assert_eq!(error.code(), Some("INVALID_INPUT"));
-        }
-        for (deadline_ms, expected) in [(None, None), (Some(1_500), Some(1_500))] {
-            let prepared = Session::prepare_turn(
-                &driver,
-                "structured_shot",
-                request(Some(json!({"type": "object"})), deadline_ms),
-            )
-            .await
-            .expect("valid structured-shot request");
-            assert_eq!(
-                prepared,
-                TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
-                    prompt: r#"{"task":true}"#.to_owned(),
-                    output_schema: json!({"type": "object"}),
-                    deadline: expected.map(Duration::from_millis),
-                })
-            );
-        }
+        let error = Session::prepare_turn(
+            &driver,
+            "structured_shot",
+            TurnRequestView {
+                profile: "structured_shot".to_owned(),
+                consent: None,
+                prompt: r#"{"task":true}"#.to_owned(),
+                output_schema: None,
+            },
+        )
+        .await
+        .expect_err("structured-shot requires a schema");
+        assert_eq!(error.code(), Some("INVALID_INPUT"));
+        let prepared = Session::prepare_turn(
+            &driver,
+            "structured_shot",
+            TurnRequestView {
+                profile: "structured_shot".to_owned(),
+                consent: None,
+                prompt: r#"{"task":true}"#.to_owned(),
+                output_schema: Some(json!({"type": "object"})),
+            },
+        )
+        .await
+        .expect("valid structured-shot request");
+        assert_eq!(
+            prepared,
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
+                prompt: r#"{"task":true}"#.to_owned(),
+                output_schema: json!({"type": "object"}),
+            })
+        );
     }
 
     #[tokio::test]
@@ -3125,7 +3118,6 @@ mod tests {
                 consent: None,
                 prompt: "{}".to_owned(),
                 output_schema: None,
-                deadline_ms: None,
             },
         )
         .await
@@ -3139,7 +3131,6 @@ mod tests {
                 consent: None,
                 prompt: "hello".to_owned(),
                 output_schema: None,
-                deadline_ms: None,
             },
         )
         .await
@@ -3253,7 +3244,6 @@ mod tests {
                 consent: None,
                 prompt: "hang".to_owned(),
                 output_schema: None,
-                deadline_ms: None,
             },
         )
         .await
@@ -3468,7 +3458,6 @@ done
             consent,
             prompt: r#"{"hello":"world"}"#.to_owned(),
             output_schema: Some(serde_json::json!({"type": "object"})),
-            deadline_ms: None,
         }
     }
 

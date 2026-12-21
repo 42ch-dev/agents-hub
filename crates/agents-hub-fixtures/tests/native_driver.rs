@@ -1668,7 +1668,6 @@ async fn codex_structured_shot_forwards_output_schema() {
             TurnRequest::StructuredShot(StructuredShotTask {
                 prompt: "structured".to_owned(),
                 output_schema: schema.clone(),
-                deadline: Some(Duration::from_secs(5)),
             }),
             &recorder,
         )
@@ -1931,7 +1930,6 @@ async fn queued_turn_deadline_does_not_cancel_active_codex_turn() {
             TurnRequest::StructuredShot(StructuredShotTask {
                 prompt: "second".to_owned(),
                 output_schema: serde_json::json!({"type": "object"}),
-                deadline: Some(Duration::from_millis(50)),
             }),
             &second_recorder,
         )
@@ -1959,7 +1957,7 @@ async fn queued_turn_deadline_does_not_cancel_active_codex_turn() {
 }
 
 #[tokio::test]
-async fn invalid_structured_shot_deadlines_refuse_in_hub_and_direct_codex_session() {
+async fn invalid_session_timeouts_refuse_in_hub_and_direct_codex_session() {
     let _lock = lock_env();
     {
         let fixture = Fixture::new("slow 600");
@@ -1988,34 +1986,14 @@ async fn invalid_structured_shot_deadlines_refuse_in_hub_and_direct_codex_sessio
                 .await
         });
         wait_turn_started(&fixture).await;
-        for deadline in [Duration::ZERO, Duration::from_millis(3_600_001)] {
-            let started = std::time::Instant::now();
-            let error = session
-                .turn(
-                    TurnRequest::StructuredShot(StructuredShotTask {
-                        prompt: "invalid".to_owned(),
-                        output_schema: serde_json::json!({"type": "object"}),
-                        deadline: Some(deadline),
-                    }),
-                    &Recorder::default(),
-                )
-                .await
-                .expect_err("invalid StructuredShot deadline must refuse through the hub");
-            assert_eq!(error.code, Refusal::InvalidInput);
-            assert!(
-                started.elapsed() < Duration::from_millis(200),
-                "hub validation waited for admission lock: {:?}",
-                started.elapsed()
-            );
-        }
+        let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
+        assert_eq!(requests.matches("turn/start").count(), 1);
         let outcome = tokio::time::timeout(Duration::from_secs(5), first)
             .await
             .expect("first turn join budget")
             .expect("join first turn")
             .expect("first turn");
         assert_eq!(outcome.stop, StopReason::EndTurn);
-        let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
-        assert_eq!(requests.matches("turn/start").count(), 1);
         session.close().await.expect("close hub session");
         assert_no_group_members(fixture_pid(&fixture)).await;
     }
@@ -2033,24 +2011,10 @@ async fn invalid_structured_shot_deadlines_refuse_in_hub_and_direct_codex_sessio
             )
             .await
             .expect("open direct one-shot session");
-        for deadline in [Duration::ZERO, Duration::from_millis(3_600_001)] {
-            let error = session
-                .turn(
-                    TurnRequest::StructuredShot(StructuredShotTask {
-                        prompt: "invalid".to_owned(),
-                        output_schema: serde_json::json!({"type": "object"}),
-                        deadline: Some(deadline),
-                    }),
-                    &Recorder::default(),
-                )
-                .await
-                .expect_err("invalid StructuredShot deadline must refuse directly");
-            assert_eq!(error.code, Refusal::InvalidInput);
-        }
         let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
         assert!(
             !requests.contains("turn/start"),
-            "invalid direct StructuredShot deadline wrote turn/start: {requests}"
+            "unexpected direct turn/start: {requests}"
         );
         session.close().await.expect("close direct session");
         assert_no_group_members(fixture_pid(&fixture)).await;

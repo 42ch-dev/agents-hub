@@ -309,13 +309,12 @@ impl Driver for CodexDriver {
         list_codex_models(runtime, registry, None).await
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        crate::contracts::validate_session_options(self, &options)?;
         let mcp_config = codex_mcp_config(&options.mcp_servers)?;
         let connected = spawn_connected(
             runtime,
@@ -753,13 +752,13 @@ impl Driver for CodexCatalogDriver {
         list_codex_models(runtime, registry, Some(&self.catalog_home)).await
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
         options: SessionOptions,
     ) -> Result<Box<dyn Session>, Refused> {
-        CodexDriver.open(runtime, registry, options).await
+        CodexDriver.open_raw(runtime, registry, options).await
     }
 }
 
@@ -1024,13 +1023,6 @@ impl Session for CodexSession {
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
-        }
-        if let TurnRequest::StructuredShot(task) = &request
-            && task.deadline.is_some_and(|deadline| {
-                deadline.is_zero() || deadline > crate::hub::MAX_TURN_TIMEOUT
-            })
-        {
-            return Err(Refusal::InvalidInput.into());
         }
         let (prompt, schema) = match request {
             TurnRequest::Agentic { prompt } => (prompt, None),

@@ -75,7 +75,7 @@ impl Driver for LatencyDriver {
         })
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,

@@ -33,7 +33,6 @@ import {
 } from "../helpers/capabilities";
 import {
   MAX_FRAMES,
-  STRUCTURED_SHOT_DEADLINE_MS,
   allowedRuntimes,
   catalogDestinations,
   entryProfiles,
@@ -717,7 +716,6 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       request.outputSchema = { type: "object" };
     } else if (requestedProfile === "structured_shot") {
       request.outputSchema = { type: "object" };
-      request.deadlineMs = STRUCTURED_SHOT_DEADLINE_MS;
     }
     const token = ++turnToken;
     setSending(true);

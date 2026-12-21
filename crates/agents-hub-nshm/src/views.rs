@@ -435,8 +435,6 @@ pub struct TurnRequestView {
     pub prompt: String,
     /// Consumer output schema for a sealed or structured-shot turn.
     pub output_schema: Option<Value>,
-    /// Optional structured-shot deadline in milliseconds.
-    pub deadline_ms: Option<u64>,
 }
 
 /// Stable final stop information.

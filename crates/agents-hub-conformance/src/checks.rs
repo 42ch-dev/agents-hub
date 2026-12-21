@@ -438,6 +438,7 @@ async fn open_driver(
             SessionOptions {
                 profile: fixture_profile(suite.config.fixture),
                 permission_mode: PermissionMode::DenyAll,
+                timeout: Some(suite.config.deadline),
                 ..SessionOptions::new(temp.path().to_path_buf())
             },
         )
@@ -1143,10 +1144,7 @@ fn timeout_target(suite: &Suite) -> Result<Suite, &'static str> {
                     suite,
                     FixtureKind::Dsh,
                     ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
-                        agents_hub::DshTimeouts {
-                            admission: deadline.max(Duration::from_secs(1)),
-                            request: deadline,
-                        },
+                        agents_hub::DshTimeouts { request: deadline },
                     )),
                     deadline,
                 ))
@@ -1166,7 +1164,6 @@ fn timeout_target(suite: &Suite) -> Result<Suite, &'static str> {
                         agents_hub::OmpRpcTimeouts {
                             command: Duration::from_secs(5),
                             ready: Duration::from_secs(5),
-                            result: deadline,
                         },
                     )),
                     deadline,
@@ -1945,7 +1942,7 @@ impl Driver for AdmissionStub {
         Box::pin(async { Err(Refusal::Unsupported.into()) })
     }
 
-    fn open<'life0, 'life1, 'life2, 'async_trait>(
+    fn open_raw<'life0, 'life1, 'life2, 'async_trait>(
         &'life0 self,
         _runtime: &'life1 RuntimeHandle,
         _registry: &'life2 RuntimeRegistry,
@@ -2144,7 +2141,7 @@ async fn dsh_mcp_injection(
         suite,
         FixtureKind::Dsh,
         ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
-            agents_hub::DshTimeouts { admission, request },
+            agents_hub::DshTimeouts { request },
         )),
         deadline,
     );

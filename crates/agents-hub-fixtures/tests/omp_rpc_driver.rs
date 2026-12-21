@@ -1703,7 +1703,6 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
     let ready_timeout = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
         command: Duration::from_millis(500),
         ready: Duration::from_millis(200),
-        result: Duration::from_millis(500),
     });
     let (session, dir) = fixture
         .open_with(ready_timeout, &registry, &runtime, "timeout-ready")
@@ -1727,7 +1726,6 @@ async fn pre_prompt_protocol_refusals_and_deadlines_write_no_prompt() {
     let command_timeout = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
         command: Duration::from_millis(200),
         ready: Duration::from_secs(2),
-        result: Duration::from_millis(500),
     });
     let (session, dir) = fixture
         .open_with(command_timeout, &registry, &runtime, "timeout-command")
@@ -1779,6 +1777,62 @@ async fn invalid_bracketed_host_is_prelude_model_unreadable_and_writes_no_prompt
 }
 
 #[tokio::test]
+async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("slow-turn-45s");
+    let session = OmpRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                profile: SessionProfile::PureReasoning,
+                permission_mode: PermissionMode::DenyAll,
+                timeout: Some(Duration::from_secs(120)),
+                ..SessionOptions::new(dir.clone())
+            },
+        )
+        .await
+        .expect("open bounded omp session");
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &recorder,
+        )
+        .await
+        .expect("45s omp turn must succeed under 120s timeout");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_clean_proof(&session.close().await.expect("close"));
+    let dir = fixture.run_dir("timeout-result");
+    let session = OmpRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                profile: SessionProfile::PureReasoning,
+                permission_mode: PermissionMode::DenyAll,
+                timeout: Some(Duration::from_millis(200)),
+                ..SessionOptions::new(dir.clone())
+            },
+        )
+        .await
+        .expect("open short omp session");
+    let recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &recorder,
+        )
+        .await
+        .expect_err("short omp timeout must fire");
+    assert_eq!(error.code, Refusal::Timeout);
+    let proof = session.close().await.expect("close after timeout");
+    assert_clean_proof(&proof);
+}
+
+#[tokio::test]
 async fn post_prompt_identity_and_result_failures_map_to_the_refusal_table() {
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -1817,14 +1871,21 @@ async fn post_prompt_identity_and_result_failures_map_to_the_refusal_table() {
         assert_clean_proof(&proof);
     }
 
-    let result_timeout = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
-        command: Duration::from_secs(1),
-        ready: Duration::from_secs(2),
-        result: Duration::from_millis(200),
-    });
-    let (session, dir) = fixture
-        .open_with(result_timeout, &registry, &runtime, "timeout-result")
-        .await;
+    let result_timeout = OmpRpcDriver::new();
+    let dir = fixture.run_dir("timeout-result");
+    let session = result_timeout
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                profile: SessionProfile::PureReasoning,
+                permission_mode: PermissionMode::DenyAll,
+                timeout: Some(Duration::from_millis(200)),
+                ..SessionOptions::new(dir.clone())
+            },
+        )
+        .await
+        .expect("open bounded omp RPC session");
     let recorder = Recorder::default();
     let (result, writes) = observe_prompt_writes(
         &dir,
@@ -1838,7 +1899,6 @@ async fn post_prompt_identity_and_result_failures_map_to_the_refusal_table() {
     assert_eq!(error.code, Refusal::Timeout);
     assert_eq!(writes, 1, "result timeout wrote one prompt");
     let proof = session.close().await.expect("close after result timeout");
-    assert_eq!(proof.class(), ReclaimClass::Timeout);
     assert_clean_proof(&proof);
 }
 
@@ -2302,7 +2362,6 @@ async fn non_reading_peer_bounds_prompt_write_and_reclaims_tree() {
     let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
         command: Duration::from_millis(250),
         ready: Duration::from_secs(2),
-        result: Duration::from_millis(500),
     });
     let (session, dir) = fixture
         .open_with(driver, &registry, &runtime, "stalled-write")
@@ -2351,7 +2410,6 @@ async fn stalled_prompt_write_can_be_cancelled_and_retires_transport() {
     let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
         command: Duration::from_secs(5),
         ready: Duration::from_secs(2),
-        result: Duration::from_millis(500),
     });
     let (session, dir) = fixture
         .open_with(driver, &registry, &runtime, "stalled-write")
@@ -2733,7 +2791,6 @@ done
     let driver = OmpRpcDriver::with_timeouts(OmpRpcTimeouts {
         command: Duration::from_millis(300),
         ready: Duration::from_secs(2),
-        result: Duration::from_secs(2),
     })
     .with_catalog_timeout(Duration::from_secs(3));
     let (session, _dir) = fixture

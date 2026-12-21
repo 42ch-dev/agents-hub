@@ -11,8 +11,8 @@ use agents_hub::{
     CatalogSource, Driver, DriverId, FrameSink, McpServer, McpTransport, ModelCatalog,
     ModelSelection, PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, Refusal,
     Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnOutcome,
-    TurnRequest, VerifiedRuntime, same_transport,
+    SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
+    VerifiedRuntime, same_transport,
 };
 
 struct StubDriver {
@@ -56,7 +56,7 @@ impl Driver for StubDriver {
         Err(Refusal::Unsupported.into())
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
@@ -566,7 +566,7 @@ impl Driver for SupportProbeDriver {
         })
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
@@ -659,7 +659,7 @@ impl Driver for UnmanagedDriver {
         Err(Refusal::Unsupported.into())
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
@@ -902,13 +902,13 @@ struct MatrixDriver {
     pure_reasoning_support: PureReasoningSupport,
     model_selection: bool,
     hang: bool,
-    gated: bool,
+    _gated: bool,
     cancel_hangs: bool,
     cancel_entered: Arc<tokio::sync::Notify>,
     opened: Arc<AtomicUsize>,
     cancelled: Arc<AtomicUsize>,
     started: Arc<AtomicUsize>,
-    release: Arc<tokio::sync::Notify>,
+    _release: Arc<tokio::sync::Notify>,
     last: Arc<Mutex<Option<OpenedOptions>>>,
 }
 
@@ -947,7 +947,7 @@ impl Driver for MatrixDriver {
         Err(Refusal::Unsupported.into())
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,
@@ -966,12 +966,12 @@ impl Driver for MatrixDriver {
         Ok(Box::new(MatrixSession {
             declared: self.declared,
             hang: self.hang,
-            gated: self.gated,
+            gated: self._gated,
             cancel_hangs: self.cancel_hangs,
             cancel_entered: Arc::clone(&self.cancel_entered),
             cancelled: Arc::clone(&self.cancelled),
             started: Arc::clone(&self.started),
-            release: Arc::clone(&self.release),
+            release: Arc::clone(&self._release),
         }))
     }
 }
@@ -1056,7 +1056,7 @@ struct MatrixFixture {
     cancelled: Arc<AtomicUsize>,
     cancel_entered: Arc<tokio::sync::Notify>,
     started: Arc<AtomicUsize>,
-    release: Arc<tokio::sync::Notify>,
+    _release: Arc<tokio::sync::Notify>,
     last: Arc<Mutex<Option<OpenedOptions>>>,
 }
 
@@ -1158,13 +1158,13 @@ fn build_matrix_fixture(
             pure_reasoning_support,
             model_selection,
             hang,
-            gated,
+            _gated: gated,
             cancel_hangs,
             cancel_entered: Arc::clone(&cancel_entered),
             opened: Arc::clone(&opened),
             cancelled: Arc::clone(&cancelled),
             started: Arc::clone(&started),
-            release: Arc::clone(&release),
+            _release: Arc::clone(&release),
             last: Arc::clone(&last),
         })],
         std::env::temp_dir(),
@@ -1181,7 +1181,7 @@ fn build_matrix_fixture(
         cancelled,
         cancel_entered,
         started,
-        release,
+        _release: release,
         last,
     }
 }
@@ -1696,16 +1696,10 @@ async fn misplaced_mode_model_and_duration_are_invalid_input() {
     assert_eq!(pure.opened.load(Ordering::SeqCst), 0);
 
     let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, true, false);
-    for options in [
-        SessionOptions {
-            timeout: Some(Duration::ZERO),
-            ..SessionOptions::new(fixture.hub.cwd())
-        },
-        SessionOptions {
-            timeout: Some(Duration::from_millis(3_600_001)),
-            ..SessionOptions::new(fixture.hub.cwd())
-        },
-    ] {
+    for options in [SessionOptions {
+        timeout: Some(Duration::ZERO),
+        ..SessionOptions::new(fixture.hub.cwd())
+    }] {
         let error = fixture
             .hub
             .open_session(&fixture.handle, options)
@@ -1809,150 +1803,62 @@ async fn bounded_session_times_out_cancel_join_when_cancel_never_settles() {
 }
 
 #[tokio::test]
-async fn queued_turn_deadline_does_not_cancel_owner_turn() {
-    let fixture = matrix_fixture_with_gate(
-        DriverId::Codex,
-        streaming_and_cancel(),
-        true,
-        true,
-        false,
-        true,
-        false,
-    );
-    let session = Arc::new(
-        fixture
-            .hub
-            .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
-            .await
-            .expect("open session"),
-    );
-    let first_session = Arc::clone(&session);
-    let first = tokio::spawn(async move {
-        first_session
-            .turn(
-                TurnRequest::Agentic {
-                    prompt: "first".to_owned(),
-                },
-                &NoopSink,
-            )
-            .await
-    });
-    for _ in 0..1000 {
-        if fixture.started.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
-    let started = std::time::Instant::now();
-    let error = session
-        .turn(
-            TurnRequest::StructuredShot(StructuredShotTask {
-                prompt: "second".to_owned(),
-                output_schema: serde_json::json!({"type": "object"}),
-                deadline: Some(Duration::from_millis(30)),
-            }),
-            &NoopSink,
-        )
-        .await
-        .expect_err("queued turn deadline must time out");
-    assert_eq!(error.code, Refusal::Timeout);
-    assert!(started.elapsed() < Duration::from_millis(500));
-    assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
-    fixture.release.notify_one();
-    let outcome = first.await.expect("join").expect("first turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
-    session.close().await.expect("close");
-}
-
-#[tokio::test]
-async fn waiter_resumed_after_deadline_and_admission_returns_timeout_without_start() {
-    let fixture = matrix_fixture_with_gate(
-        DriverId::Codex,
-        streaming_and_cancel(),
-        true,
-        true,
-        false,
-        true,
-        false,
-    );
-    let session = Arc::new(
-        fixture
-            .hub
-            .open_session(&fixture.handle, SessionOptions::new(fixture.hub.cwd()))
-            .await
-            .expect("open session"),
-    );
-    let first_session = Arc::clone(&session);
-    let first = tokio::spawn(async move {
-        first_session
-            .turn(
-                TurnRequest::Agentic {
-                    prompt: "first".to_owned(),
-                },
-                &NoopSink,
-            )
-            .await
-    });
-    for _ in 0..1000 {
-        if fixture.started.load(Ordering::SeqCst) > 0 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
-    let mut second = std::pin::pin!(session.turn(
-        TurnRequest::StructuredShot(StructuredShotTask {
-            prompt: "second".to_owned(),
-            output_schema: serde_json::json!({"type": "object"}),
-            deadline: Some(Duration::from_millis(30)),
-        }),
-        &NoopSink,
-    ));
-    std::future::poll_fn(|cx| {
-        let _ = Future::poll(second.as_mut(), cx);
-        std::task::Poll::Ready(())
-    })
-    .await;
-    fixture.release.notify_one();
-    let first_outcome = first.await.expect("join").expect("first turn");
-    assert_eq!(first_outcome.stop, StopReason::EndTurn);
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    let error = second
-        .await
-        .expect_err("expired waiter must not start the driver");
-    assert_eq!(error.code, Refusal::Timeout);
-    assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
-    assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 0);
-    session.close().await.expect("close");
-}
-
-#[tokio::test]
-async fn structured_shot_deadline_bounds_turn_without_session_timeout() {
+async fn direct_open_validates_and_enforces_session_timeout() {
     let fixture = matrix_fixture(DriverId::Codex, streaming_and_cancel(), true, true, true);
-    let session = fixture
-        .hub
-        .open_session(
+    let driver = fixture.hub.driver(
+        &Transport::Rpc {
+            protocol: "matrix".to_owned(),
+            args: Vec::new(),
+        },
+    ).expect("matrix driver");
+    let error = driver
+        .open(
             &fixture.handle,
-            SessionOptions::new(fixture.hub.cwd()).with_profile(SessionProfile::StructuredShot),
+            fixture.hub.registry(),
+            SessionOptions {
+                timeout: Some(Duration::ZERO),
+                ..SessionOptions::new(fixture.hub.cwd())
+            },
         )
         .await
-        .expect("open one-shot session");
-    let error = session
+        .err()
+        .expect("zero timeout must be refused");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    let session = driver
+        .open(
+            &fixture.handle,
+            fixture.hub.registry(),
+            SessionOptions {
+                timeout: Some(Duration::from_secs(86_400)),
+                ..SessionOptions::new(fixture.hub.cwd())
+            },
+        )
+        .await
+        .expect("positive timeout above former cap must be accepted");
+    session.close().await.expect("close");
+    let bounded = driver
+        .open(
+            &fixture.handle,
+            fixture.hub.registry(),
+            SessionOptions {
+                timeout: Some(Duration::from_millis(20)),
+                ..SessionOptions::new(fixture.hub.cwd())
+            },
+        )
+        .await
+        .expect("short timeout opens");
+    let error = bounded
         .turn(
-            TurnRequest::StructuredShot(StructuredShotTask {
+            TurnRequest::Agentic {
                 prompt: "hang".to_owned(),
-                output_schema: serde_json::json!({"type": "object"}),
-                deadline: Some(Duration::from_millis(20)),
-            }),
+            },
             &NoopSink,
         )
         .await
-        .expect_err("one-shot deadline must bound the turn");
+        .expect_err("direct open must enforce the timeout");
     assert_eq!(error.code, Refusal::Timeout);
     assert_eq!(fixture.cancelled.load(Ordering::SeqCst), 1);
-    session.close().await.expect("close");
+    bounded.close().await.expect("close");
 }
 
 #[test]
@@ -2128,7 +2034,7 @@ impl Driver for RoutingDriver {
         ))
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         _runtime: &RuntimeHandle,
         _registry: &RuntimeRegistry,

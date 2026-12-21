@@ -115,11 +115,10 @@ impl FrameSink for Recorder {
     }
 }
 
-fn request(deadline: Option<Duration>) -> TurnRequest {
+fn request(_deadline: Option<Duration>) -> TurnRequest {
     TurnRequest::StructuredShot(StructuredShotTask {
         prompt: "deterministic prompt".to_owned(),
         output_schema: json!({"type": "object"}),
-        deadline,
     })
 }
 
@@ -245,24 +244,21 @@ fn probe_and_turn_environment_child() {
 }
 
 #[tokio::test]
-async fn direct_sessions_reject_invalid_deadlines_before_spawn() {
+async fn direct_sessions_reject_zero_session_timeout_before_spawn() {
     let fixture = Fixture::new(SPAWN_SCRIPT);
-    let session = fixture.open().await;
-    let recorder = Recorder::default();
-    for deadline in [Duration::ZERO, Duration::from_millis(3_600_001)] {
-        let error = session
-            .turn(request(Some(deadline)), &recorder)
-            .await
-            .expect_err("invalid direct deadline must be refused");
-        assert_eq!(error.code, Refusal::InvalidInput);
-        assert!(
-            !fixture.caller.join("spawned").exists(),
-            "deadline {deadline:?} reached process creation"
-        );
-    }
-    assert!(recorder.0.lock().expect("recorder lock").is_empty());
-    session
-        .close()
+    let error = OmpStructuredShotDriver::new()
+        .open(
+            &fixture.runtime,
+            &fixture.registry,
+            SessionOptions {
+                timeout: Some(Duration::ZERO),
+                ..SessionOptions::new(fixture.caller.clone())
+                    .with_profile(SessionProfile::StructuredShot)
+            },
+        )
         .await
-        .expect("close invalid-deadline session");
+        .err()
+        .expect("zero session timeout must be refused");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!fixture.caller.join("spawned").exists());
 }

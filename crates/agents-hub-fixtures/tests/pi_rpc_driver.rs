@@ -834,7 +834,6 @@ async fn handshake_and_protocol_refusals_map_to_protocol_error() {
     let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
         handshake: Duration::from_millis(100),
         command: Duration::from_secs(1),
-        result: Duration::from_secs(1),
     });
     let dir = fixture.run_dir("hang-handshake");
     let error = fixture
@@ -863,7 +862,6 @@ async fn custom_command_timeout_bounds_prompt_write() {
     let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts {
         handshake: Duration::from_secs(5),
         command: Duration::from_millis(200),
-        result: Duration::from_secs(1),
     });
     let session = fixture
         .open_in(driver, &registry, &runtime, dir.clone())
@@ -887,6 +885,65 @@ async fn custom_command_timeout_bounds_prompt_write() {
     let proof = session.close().await.expect("close");
     assert_clean_proof(&proof);
     assert_no_private_home(&dir);
+}
+
+#[tokio::test]
+async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
+    let _env = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let dir = fixture.run_dir("slow-turn-45s");
+    let session = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                permission_mode: PermissionMode::DenyAll,
+                timeout: Some(Duration::from_secs(120)),
+                ..SessionOptions::new(dir.clone())
+            },
+        )
+        .await
+        .expect("open bounded pi session");
+    let recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "slow".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect("45s pi turn must succeed under 120s timeout");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_clean_proof(&session.close().await.expect("close"));
+    let dir = fixture.run_dir("hang-turn");
+    let session = PiRpcDriver::new()
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions {
+                permission_mode: PermissionMode::DenyAll,
+                timeout: Some(Duration::from_millis(200)),
+                ..SessionOptions::new(dir.clone())
+            },
+        )
+        .await
+        .expect("open short pi session");
+    let recorder = Recorder::default();
+    let error = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hang".to_owned(),
+            },
+            &recorder,
+        )
+        .await
+        .expect_err("short pi timeout must fire");
+    assert_eq!(error.code, Refusal::Timeout);
+    let proof = session.close().await.expect("close after timeout");
+    assert_clean_proof(&proof);
 }
 
 #[tokio::test]

@@ -222,6 +222,14 @@ fn main() {
                     write_json(&cwd.join("fixture-prompt-ack"), &json!({}));
                     hang();
                 }
+                if scenario == "slow-turn-45s" {
+                    std::thread::sleep(std::time::Duration::from_secs(45));
+                    positive_turn(&mut out, session_id);
+                    continue;
+                }
+                if scenario == "hang-turn" {
+                    hang();
+                }
                 match scenario.as_str() {
                     "two-turns" => {}
                     "eof" => {

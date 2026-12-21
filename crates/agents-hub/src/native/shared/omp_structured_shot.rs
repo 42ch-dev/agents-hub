@@ -434,7 +434,6 @@ async fn spawn_process(
 async fn write_prompt(
     stdin: &mut ChildStdin,
     prompt: &str,
-    deadline: Option<Instant>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<(), Refused> {
@@ -444,16 +443,7 @@ async fn write_prompt(
             .await
             .map_err(|_| protocol_error("omp headless prompt write failed"))
     };
-    let delay = async {
-        match deadline {
-            Some(deadline) => {
-                tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await
-            }
-            None => std::future::pending::<()>().await,
-        }
-    };
     tokio::pin!(write);
-    tokio::pin!(delay);
     loop {
         tokio::select! {
             biased;
@@ -462,7 +452,6 @@ async fn write_prompt(
                     return Err(Refusal::Cancelled.into());
                 }
             }
-            _ = &mut delay => return Err(Refusal::Timeout.into()),
             result = &mut write => return result,
         }
     }
@@ -498,7 +487,6 @@ async fn read_line_limited(reader: &mut BufReader<ChildStdout>) -> Result<Option
 
 async fn next_line(
     reader: &mut BufReader<ChildStdout>,
-    deadline: Option<Instant>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<Option<Vec<u8>>, Refused> {
@@ -506,20 +494,8 @@ async fn next_line(
         if cancel_requested.load(Ordering::Acquire) {
             return Err(Refusal::Cancelled.into());
         }
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return Err(Refusal::Timeout.into());
-        }
         let read = read_line_limited(reader);
-        let delay = async {
-            match deadline {
-                Some(deadline) => {
-                    tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
         tokio::pin!(read);
-        tokio::pin!(delay);
         tokio::select! {
             biased;
             _ = cancel_notify.notified() => {
@@ -527,7 +503,6 @@ async fn next_line(
                     return Err(Refusal::Cancelled.into());
                 }
             }
-            _ = &mut delay => return Err(Refusal::Timeout.into()),
             result = &mut read => return result.map_err(|_| protocol_error("omp headless NDJSON is invalid or too large")),
         }
     }
@@ -563,7 +538,6 @@ fn unwrap_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value,
 
 async fn read_transcript(
     stdout: ChildStdout,
-    deadline: Option<Instant>,
     cancel_requested: &AtomicBool,
     cancel_notify: &Notify,
 ) -> Result<(Option<Value>, bool), Refused> {
@@ -571,7 +545,7 @@ async fn read_transcript(
     let mut total_bytes = 0_usize;
     let mut yielded: Option<Result<Value, Refused>> = None;
     let mut agent_end = false;
-    while let Some(line) = next_line(&mut reader, deadline, cancel_requested, cancel_notify).await?
+    while let Some(line) = next_line(&mut reader, cancel_requested, cancel_notify).await?
     {
         total_bytes = total_bytes.saturating_add(line.len().saturating_add(1));
         if total_bytes > MAX_TRANSCRIPT_BYTES {
@@ -855,7 +829,7 @@ impl Driver for OmpStructuredShotDriver {
         })
     }
 
-    async fn open(
+    async fn open_raw(
         &self,
         runtime: &RuntimeHandle,
         registry: &RuntimeRegistry,
@@ -864,7 +838,6 @@ impl Driver for OmpStructuredShotDriver {
         if options.profile != SessionProfile::StructuredShot {
             return Err(Refusal::Unsupported.into());
         }
-        crate::contracts::validate_session_options(self, &options)?;
         let verified = registry.resolve(runtime)?;
         registry.revalidate(runtime)?;
         let binding = verified
@@ -973,7 +946,7 @@ pub struct OmpStructuredShotSession {
 }
 
 impl OmpStructuredShotSession {
-    async fn wait_for_exit(&self, deadline: Option<Instant>) -> Result<Option<i32>, Refused> {
+    async fn wait_for_exit(&self) -> Result<Option<i32>, Refused> {
         loop {
             let state = {
                 let mut process = self.process.lock().await;
@@ -989,15 +962,7 @@ impl OmpStructuredShotSession {
                 }
                 Some(LeaderState::Alive) => {}
             }
-            let remaining =
-                deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-            if remaining == Some(Duration::ZERO) {
-                return Err(Refusal::Timeout.into());
-            }
-            let delay = remaining.map_or(Duration::from_millis(5), |remaining| {
-                Duration::from_millis(5).min(remaining)
-            });
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -1031,17 +996,11 @@ impl OmpStructuredShotSession {
         proof
     }
 
-    async fn execute(
-        &self,
-        stdio: TreeStdio,
-        prompt: &str,
-        deadline: Option<Instant>,
-    ) -> Result<String, Refused> {
+    async fn execute(&self, stdio: TreeStdio, prompt: &str) -> Result<String, Refused> {
         let TreeStdio { mut stdin, stdout } = stdio;
         write_prompt(
             &mut stdin,
             prompt,
-            deadline,
             &self.cancel_requested,
             &self.cancel_notify,
         )
@@ -1049,12 +1008,11 @@ impl OmpStructuredShotSession {
         drop(stdin);
         let (yielded, agent_end) = read_transcript(
             stdout,
-            deadline,
             &self.cancel_requested,
             &self.cancel_notify,
         )
         .await?;
-        let code = self.wait_for_exit(deadline).await?;
+        let code = self.wait_for_exit().await?;
         outcome_for_exit(code, yielded, agent_end)
     }
 
@@ -1075,7 +1033,6 @@ impl OmpStructuredShotSession {
         }
         args.push(OsString::from("--output-schema"));
         args.push(OsString::from(guard.schema_path()));
-        let deadline = task.deadline.map(|deadline| Instant::now() + deadline);
         let (stdio, stderr_state, stderr_task) = {
             let mut process = self.process.lock().await;
             if self.closed.load(Ordering::Acquire) {
@@ -1105,7 +1062,7 @@ impl OmpStructuredShotSession {
             }
             (stdio, stderr_state, stderr_task)
         };
-        let result = self.execute(stdio, &task.prompt, deadline).await;
+        let result = self.execute(stdio, &task.prompt).await;
         #[cfg(test)]
         if let Some(barrier) = &self.execute_barrier {
             barrier.finished.notify_one();
@@ -1189,13 +1146,6 @@ impl Session for OmpStructuredShotSession {
         let _turning = self.turning.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(Refusal::HandleClosed.into());
-        }
-        if let TurnRequest::StructuredShot(task) = &request
-            && task.deadline.is_some_and(|deadline| {
-                deadline.is_zero() || deadline > crate::hub::MAX_TURN_TIMEOUT
-            })
-        {
-            return Err(Refusal::InvalidInput.into());
         }
         let TurnRequest::StructuredShot(task) = request else {
             return Err(Refusal::Unsupported.into());
@@ -1365,15 +1315,14 @@ exec sleep 60
         }
     }
 
-    fn request(deadline: Option<Duration>) -> TurnRequest {
-        request_with_prompt("deterministic prompt".to_owned(), deadline)
+    fn request(_deadline: Option<Duration>) -> TurnRequest {
+        request_with_prompt("deterministic prompt".to_owned(), None)
     }
 
-    fn request_with_prompt(prompt: String, deadline: Option<Duration>) -> TurnRequest {
+    fn request_with_prompt(prompt: String, _deadline: Option<Duration>) -> TurnRequest {
         TurnRequest::StructuredShot(crate::StructuredShotTask {
             prompt,
             output_schema: serde_json::json!({"type": "object"}),
-            deadline,
         })
     }
 
