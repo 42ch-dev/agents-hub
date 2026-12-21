@@ -926,7 +926,7 @@ impl Driver for DshDriver {
             support,
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
-            one_shot_support: self.one_shot_support(),
+            structured_shot_support: self.structured_shot_support(),
             handshake: started.elapsed(),
         })
     }
@@ -1295,7 +1295,7 @@ impl Session for DshSession {
         }
         let prompt = match request {
             TurnRequest::Agentic { prompt } => prompt,
-            TurnRequest::OneShot(_) => return Err(Refusal::Unsupported.into()),
+            TurnRequest::StructuredShot(_) => return Err(Refusal::Unsupported.into()),
             TurnRequest::PureReasoning(_) => return Err(Refusal::Unsupported.into()),
         };
         let mut client = self.client.lock().await;

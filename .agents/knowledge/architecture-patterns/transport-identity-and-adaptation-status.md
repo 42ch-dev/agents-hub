@@ -1,6 +1,7 @@
 ---
 module: agents-hub-nshm
 date: 2026-12-17
+last_updated: 2026-12-21
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -24,7 +25,7 @@ Manifest entries describe launch configuration (for example ACP arguments such a
 
 ## Guidance
 
-- Compare driver identity by transport variant plus its identity field: `Acp` by variant only, `NativeSdk` by `sdk`, and `Rpc` by `protocol`. Ignore `args`; they are launch parameters, not identity. Keep this rule in the core `AgentsHub` facade (`crates/agents-hub/src/hub.rs`, `same_transport`); the NSHM wrapper delegates to it.
+- Compare driver identity by transport variant plus its identity field: `Acp` by variant only, `NativeSdk` by `sdk`, `Rpc` by `protocol`, and `Headless` by `protocol`. Ignore `args`; they are launch configuration, not identity. Keep this rule in the core `AgentsHub` facade (`crates/agents-hub/src/hub.rs`, `same_transport`); the NSHM wrapper delegates to it.
 - Keep the manifest as the source of launch arguments and do not rewrite drivers or manifest entries to make equality pass.
 - Keep the manifest strictly headless-only with required `Entry.transport: Transport`; remove dead transport-less entries instead of classifying them as detection-only or model servers.
 - When exposing adaptation state over an opaque module boundary, derive one small record per manifest entry (`entry`, `status`, `reason`) from discovery verdicts plus registrable driver availability, using fixed string vocabularies and first-match precedence:
@@ -72,6 +73,9 @@ fn same_transport(a: &Transport, b: &Transport) -> bool {
         (Transport::Acp { .. }, Transport::Acp { .. }) => true,
         (Transport::NativeSdk { sdk: x, .. }, Transport::NativeSdk { sdk: y, .. }) => x == y,
         (Transport::Rpc { protocol: x, .. }, Transport::Rpc { protocol: y, .. }) => x == y,
+        (Transport::Headless { protocol: x, .. }, Transport::Headless { protocol: y, .. }) => {
+            x == y
+        }
         _ => false,
     }
 }

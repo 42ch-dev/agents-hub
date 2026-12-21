@@ -4,17 +4,17 @@ use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     Adaptation, AdaptationReason, AdaptationStatus, AgentsHub, Capabilities, CapabilitySupport,
-    CapabilitySupportSet, CatalogSource, Driver, DriverId, OneShotSupport, ProbeReport,
-    ProfileBinding, ProfileBindingAdaptation, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, Transport, classify,
-    collapse_verdicts,
+    CapabilitySupportSet, CatalogSource, Driver, DriverId, ProbeReport, ProfileBinding,
+    ProfileBindingAdaptation, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, SessionProfile, StructuredShotSupport, Transport,
+    classify, collapse_verdicts,
 };
 
 struct StubDriver {
     transport: Transport,
     supported_profiles: Vec<SessionProfile>,
     pure_reasoning_support: PureReasoningSupport,
-    one_shot_support: OneShotSupport,
+    structured_shot_support: StructuredShotSupport,
     catalogs: Vec<CatalogSource>,
 }
 
@@ -43,8 +43,8 @@ impl Driver for StubDriver {
         self.pure_reasoning_support
     }
 
-    fn one_shot_support(&self) -> OneShotSupport {
-        self.one_shot_support
+    fn structured_shot_support(&self) -> StructuredShotSupport {
+        self.structured_shot_support
     }
 
     fn supports_catalog(&self, source: CatalogSource) -> bool {
@@ -98,7 +98,7 @@ fn classify_precedence_covers_five_rows() {
             },
             supported_profiles: vec![SessionProfile::Agentic],
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
-            one_shot_support: OneShotSupport::all(CapabilitySupport::Supported),
+            structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Supported),
             catalogs: Vec::new(),
         })],
         std::env::temp_dir(),
@@ -110,7 +110,7 @@ fn classify_precedence_covers_five_rows() {
     let stub_support = CapabilitySupportSet::all(CapabilitySupport::NotImplemented);
     let stub_profiles = vec![SessionProfile::Agentic];
     let stub_pure_reasoning = PureReasoningSupport::all(CapabilitySupport::Supported);
-    let stub_one_shot = OneShotSupport::all(CapabilitySupport::Supported);
+    let stub_structured_shot = StructuredShotSupport::all(CapabilitySupport::Supported);
     let check = |hub: &AgentsHub,
                  discovered: &Discovered,
                  expected: (AdaptationStatus, AdaptationReason),
@@ -118,7 +118,7 @@ fn classify_precedence_covers_five_rows() {
                  support: CapabilitySupportSet,
                  supported_profiles: Vec<SessionProfile>,
                  pure_reasoning_support: PureReasoningSupport,
-                 one_shot_support: OneShotSupport| {
+                 structured_shot_support: StructuredShotSupport| {
         let adaptation = classify(entry, discovered, hub);
         assert_eq!(
             adaptation,
@@ -135,7 +135,7 @@ fn classify_precedence_covers_five_rows() {
                     driver,
                     support,
                     pure_reasoning_support,
-                    one_shot_support,
+                    structured_shot_support,
                 }],
                 catalog_available: false,
                 catalog_source: None,
@@ -156,7 +156,7 @@ fn classify_precedence_covers_five_rows() {
         unobserved,
         Vec::new(),
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
-        OneShotSupport::all(CapabilitySupport::Unobserved),
+        StructuredShotSupport::all(CapabilitySupport::Unobserved),
     );
     // Row 2: untrusted file payload is never forwarded and outranks a missing driver.
     check(
@@ -170,7 +170,7 @@ fn classify_precedence_covers_five_rows() {
         unobserved,
         Vec::new(),
         PureReasoningSupport::all(CapabilitySupport::Unobserved),
-        OneShotSupport::all(CapabilitySupport::Unobserved),
+        StructuredShotSupport::all(CapabilitySupport::Unobserved),
     );
     // Row 3: missing driver outranks verified and not-installed verdicts.
     for discovered in [verified(), Discovered::NotInstalled] {
@@ -185,7 +185,7 @@ fn classify_precedence_covers_five_rows() {
             unobserved,
             Vec::new(),
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
-            OneShotSupport::all(CapabilitySupport::Unobserved),
+            StructuredShotSupport::all(CapabilitySupport::Unobserved),
         );
     }
     // Row 4: registered driver without an installed runtime.
@@ -197,7 +197,7 @@ fn classify_precedence_covers_five_rows() {
         stub_support,
         stub_profiles.clone(),
         stub_pure_reasoning,
-        stub_one_shot,
+        stub_structured_shot,
     );
     // Row 5: a registered driver with an installed runtime is ready.
     check(
@@ -208,7 +208,7 @@ fn classify_precedence_covers_five_rows() {
         stub_support,
         stub_profiles,
         stub_pure_reasoning,
-        stub_one_shot,
+        stub_structured_shot,
     );
 }
 
@@ -322,7 +322,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
         .find(|entry| entry.id == "omp")
         .expect("omp manifest entry")
         .clone();
-    assert_eq!(omp.bindings.len(), 2);
+    assert_eq!(omp.bindings.len(), 3);
     let hub = AgentsHub::with_drivers(
         vec![Arc::new(StubDriver {
             transport: Transport::Rpc {
@@ -331,7 +331,9 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
             },
             supported_profiles: vec![SessionProfile::PureReasoning],
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
-            one_shot_support: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            structured_shot_support: StructuredShotSupport::all(
+                CapabilitySupport::ProtocolUnsupported,
+            ),
             catalogs: vec![CatalogSource::OmpRpcAvailableModels],
         })],
         std::env::temp_dir(),
@@ -343,7 +345,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
         adaptation.supported_profiles,
         vec![SessionProfile::PureReasoning]
     );
-    assert_eq!(adaptation.profile_bindings.len(), 2);
+    assert_eq!(adaptation.profile_bindings.len(), 3);
     let unobserved = CapabilitySupportSet::all(CapabilitySupport::Unobserved);
     assert_eq!(
         adaptation.profile_bindings[0],
@@ -355,7 +357,7 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
             driver: None,
             support: unobserved,
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Unobserved),
-            one_shot_support: OneShotSupport::all(CapabilitySupport::Unobserved),
+            structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Unobserved),
         }
     );
     assert_eq!(
@@ -368,7 +370,22 @@ fn classify_partial_driver_multi_binding_host_stays_consistent() {
             driver: Some(DriverId::OmpRpc),
             support: CapabilitySupportSet::all(CapabilitySupport::NotImplemented),
             pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Supported),
-            one_shot_support: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            structured_shot_support: StructuredShotSupport::all(
+                CapabilitySupport::ProtocolUnsupported
+            ),
+        }
+    );
+    assert_eq!(
+        adaptation.profile_bindings[2],
+        ProfileBindingAdaptation {
+            binding: "structured_shot".to_owned(),
+            profile: SessionProfile::StructuredShot,
+            status: AdaptationStatus::Unadapted,
+            reason: AdaptationReason::DriverNotRegistered,
+            driver: None,
+            support: unobserved,
+            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Unobserved),
+            structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Unobserved),
         }
     );
     assert!(adaptation.catalog_available);
@@ -396,7 +413,9 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
             pure_reasoning_support: PureReasoningSupport::all(
                 CapabilitySupport::ProtocolUnsupported,
             ),
-            one_shot_support: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            structured_shot_support: StructuredShotSupport::all(
+                CapabilitySupport::ProtocolUnsupported,
+            ),
             catalogs: vec![CatalogSource::OpencodeModels],
         })],
         std::env::temp_dir(),
@@ -410,7 +429,9 @@ fn classify_catalog_availability_requires_verified_discovery_and_catalog_support
             pure_reasoning_support: PureReasoningSupport::all(
                 CapabilitySupport::ProtocolUnsupported,
             ),
-            one_shot_support: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            structured_shot_support: StructuredShotSupport::all(
+                CapabilitySupport::ProtocolUnsupported,
+            ),
             catalogs: Vec::new(),
         })],
         std::env::temp_dir(),

@@ -9,10 +9,10 @@ use agents_hub::supervise::{
 use agents_hub::{
     AgentsHub, Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogBinding,
     CatalogSource, Driver, DriverId, FrameSink, McpServer, McpTransport, ModelCatalog,
-    ModelSelection, OneShotSupport, OneShotTask, PermissionMode, ProbeReport, ProfileBinding,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnOutcome, TurnRequest,
-    VerifiedRuntime, same_transport,
+    ModelSelection, PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnOutcome,
+    TurnRequest, VerifiedRuntime, same_transport,
 };
 
 struct StubDriver {
@@ -457,9 +457,9 @@ async fn registered_runtime_delegates_to_its_driver() {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(
-        hub.one_shot_support_for(&handle, SessionProfile::Agentic)
+        hub.structured_shot_support_for(&handle, SessionProfile::Agentic)
             .expect("one shot support"),
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(
         hub.probe_for(&handle, SessionProfile::Agentic)
@@ -498,7 +498,7 @@ async fn registered_runtime_delegates_to_its_driver() {
         hub.pure_reasoning_support_for(&unregistered, SessionProfile::Agentic)
             .expect_err("unregistered handle")
             .code,
-        hub.one_shot_support_for(&unregistered, SessionProfile::Agentic)
+        hub.structured_shot_support_for(&unregistered, SessionProfile::Agentic)
             .expect_err("unregistered handle")
             .code,
     ] {
@@ -560,7 +560,7 @@ impl Driver for SupportProbeDriver {
             support,
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
-            one_shot_support: self.one_shot_support(),
+            structured_shot_support: self.structured_shot_support(),
             handshake: Duration::ZERO,
         })
     }
@@ -620,8 +620,8 @@ async fn probe_narrowing_marks_unobserved_and_protocol_unsupported_unavailable()
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(
-        report.one_shot_support,
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+        report.structured_shot_support,
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(report.negotiated, report.support.to_capabilities());
     assert!(report.negotiated.streaming);
@@ -1062,12 +1062,12 @@ struct MatrixFixture {
 fn matrix_fixture(
     id: DriverId,
     declared: Capabilities,
-    one_shot: bool,
+    structured_shot: bool,
     model_selection: bool,
     hang: bool,
 ) -> MatrixFixture {
-    let profiles = if one_shot {
-        vec![SessionProfile::Agentic, SessionProfile::OneShot]
+    let profiles = if structured_shot {
+        vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
     } else {
         vec![SessionProfile::Agentic]
     };
@@ -1086,14 +1086,14 @@ fn matrix_fixture(
 fn matrix_fixture_with_gate(
     id: DriverId,
     declared: Capabilities,
-    one_shot: bool,
+    structured_shot: bool,
     model_selection: bool,
     hang: bool,
     gated: bool,
     cancel_hangs: bool,
 ) -> MatrixFixture {
-    let profiles = if one_shot {
-        vec![SessionProfile::Agentic, SessionProfile::OneShot]
+    let profiles = if structured_shot {
+        vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
     } else {
         vec![SessionProfile::Agentic]
     };
@@ -1186,13 +1186,13 @@ fn build_matrix_fixture(
 }
 
 #[tokio::test]
-async fn one_shot_refuses_before_spawn_without_support() {
+async fn structured_shot_refuses_before_spawn_without_support() {
     let refused = matrix_fixture(DriverId::Acp, streaming_and_cancel(), false, false, false);
     let error = refused
         .hub
         .open_session(
             &refused.handle,
-            SessionOptions::new(refused.hub.cwd()).with_profile(SessionProfile::OneShot),
+            SessionOptions::new(refused.hub.cwd()).with_profile(SessionProfile::StructuredShot),
         )
         .await
         .err()
@@ -1205,7 +1205,7 @@ async fn one_shot_refuses_before_spawn_without_support() {
         .hub
         .open_session(
             &supported.handle,
-            SessionOptions::new(supported.hub.cwd()).with_profile(SessionProfile::OneShot),
+            SessionOptions::new(supported.hub.cwd()).with_profile(SessionProfile::StructuredShot),
         )
         .await
         .expect("supported one-shot opens");
@@ -1218,7 +1218,7 @@ async fn one_shot_refuses_before_spawn_without_support() {
             .as_ref()
             .expect("opened options")
             .profile,
-        SessionProfile::OneShot
+        SessionProfile::StructuredShot
     );
     session.close().await.expect("close");
 }
@@ -1463,10 +1463,14 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
 #[tokio::test]
 async fn non_agentic_profile_refuses_resume_and_mcp_as_invalid_input() {
     let pure = pure_reasoning_fixture(DriverId::OmpRpc, streaming_and_cancel());
-    let one_shot = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, false, false);
+    let structured_shot = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, false, false);
     for (label, fixture, profile) in [
         ("pure_reasoning", &pure, SessionProfile::PureReasoning),
-        ("one_shot", &one_shot, SessionProfile::OneShot),
+        (
+            "structured_shot",
+            &structured_shot,
+            SessionProfile::StructuredShot,
+        ),
     ] {
         for options in [
             SessionOptions::new(fixture.hub.cwd())
@@ -1649,7 +1653,7 @@ async fn misplaced_mode_model_and_duration_are_invalid_input() {
     };
     for options in [
         SessionOptions {
-            profile: SessionProfile::OneShot,
+            profile: SessionProfile::StructuredShot,
             model: Some(selection.clone()),
             ..SessionOptions::new(fixture.hub.cwd())
         },
@@ -1803,10 +1807,10 @@ async fn queued_turn_deadline_does_not_cancel_owner_turn() {
     let started = std::time::Instant::now();
     let error = session
         .turn(
-            TurnRequest::OneShot(OneShotTask {
+            TurnRequest::StructuredShot(StructuredShotTask {
                 prompt: "second".to_owned(),
                 output_schema: serde_json::json!({"type": "object"}),
-                deadline: Duration::from_millis(30),
+                deadline: Some(Duration::from_millis(30)),
             }),
             &NoopSink,
         )
@@ -1859,10 +1863,10 @@ async fn waiter_resumed_after_deadline_and_admission_returns_timeout_without_sta
     }
     assert_eq!(fixture.started.load(Ordering::SeqCst), 1);
     let mut second = std::pin::pin!(session.turn(
-        TurnRequest::OneShot(OneShotTask {
+        TurnRequest::StructuredShot(StructuredShotTask {
             prompt: "second".to_owned(),
             output_schema: serde_json::json!({"type": "object"}),
-            deadline: Duration::from_millis(30),
+            deadline: Some(Duration::from_millis(30)),
         }),
         &NoopSink,
     ));
@@ -1885,22 +1889,22 @@ async fn waiter_resumed_after_deadline_and_admission_returns_timeout_without_sta
 }
 
 #[tokio::test]
-async fn one_shot_deadline_bounds_turn_without_session_timeout() {
+async fn structured_shot_deadline_bounds_turn_without_session_timeout() {
     let fixture = matrix_fixture(DriverId::Codex, streaming_and_cancel(), true, true, true);
     let session = fixture
         .hub
         .open_session(
             &fixture.handle,
-            SessionOptions::new(fixture.hub.cwd()).with_profile(SessionProfile::OneShot),
+            SessionOptions::new(fixture.hub.cwd()).with_profile(SessionProfile::StructuredShot),
         )
         .await
         .expect("open one-shot session");
     let error = session
         .turn(
-            TurnRequest::OneShot(OneShotTask {
+            TurnRequest::StructuredShot(StructuredShotTask {
                 prompt: "hang".to_owned(),
                 output_schema: serde_json::json!({"type": "object"}),
-                deadline: Duration::from_millis(20),
+                deadline: Some(Duration::from_millis(20)),
             }),
             &NoopSink,
         )
@@ -2005,7 +2009,7 @@ struct RoutingDriver {
     profiles: Vec<SessionProfile>,
     declared: Capabilities,
     pure_reasoning_support: PureReasoningSupport,
-    one_shot_support: OneShotSupport,
+    structured_shot_support: StructuredShotSupport,
     catalogs: Vec<CatalogSource>,
     open_code: Refusal,
     counters: RoutingCounters,
@@ -2033,8 +2037,8 @@ impl Driver for RoutingDriver {
         self.pure_reasoning_support
     }
 
-    fn one_shot_support(&self) -> OneShotSupport {
-        self.one_shot_support
+    fn structured_shot_support(&self) -> StructuredShotSupport {
+        self.structured_shot_support
     }
 
     fn supports_catalog(&self, source: CatalogSource) -> bool {
@@ -2060,7 +2064,7 @@ impl Driver for RoutingDriver {
             support: self.support(),
             supported_profiles: self.profiles.clone(),
             pure_reasoning_support: self.pure_reasoning_support,
-            one_shot_support: self.one_shot_support,
+            structured_shot_support: self.structured_shot_support,
             handshake: Duration::ZERO,
         })
     }
@@ -2109,7 +2113,7 @@ fn routing_driver(
     profiles: Vec<SessionProfile>,
     declared: Capabilities,
     pure_reasoning_support: PureReasoningSupport,
-    one_shot_support: OneShotSupport,
+    structured_shot_support: StructuredShotSupport,
     catalogs: Vec<CatalogSource>,
     open_code: Refusal,
 ) -> (Arc<dyn Driver>, RoutingCounters) {
@@ -2124,7 +2128,7 @@ fn routing_driver(
         profiles,
         declared,
         pure_reasoning_support,
-        one_shot_support,
+        structured_shot_support,
         catalogs,
         open_code,
         counters: RoutingCounters {
@@ -2157,7 +2161,7 @@ fn codex_transport() -> Transport {
 }
 
 #[tokio::test]
-async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
+async fn hub_routes_profile_queries_probe_and_structured_shot_metadata() {
     let acp_declared = Capabilities {
         streaming: true,
         cancel: true,
@@ -2178,7 +2182,7 @@ async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
         vec![SessionProfile::Agentic],
         acp_declared,
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
         Vec::new(),
         Refusal::Internal,
     );
@@ -2188,17 +2192,17 @@ async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
         vec![SessionProfile::PureReasoning],
         rpc_declared,
         PureReasoningSupport::all(CapabilitySupport::Supported),
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
         vec![CatalogSource::OmpRpcAvailableModels],
         Refusal::SpawnFailed,
     );
     let (codex, codex_counters) = routing_driver(
         DriverId::Codex,
         codex_transport(),
-        vec![SessionProfile::OneShot],
+        vec![SessionProfile::StructuredShot],
         codex_declared,
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
-        OneShotSupport::all(CapabilitySupport::Supported),
+        StructuredShotSupport::all(CapabilitySupport::Supported),
         vec![CatalogSource::CodexModelList],
         Refusal::ProtocolError,
     );
@@ -2206,7 +2210,11 @@ async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
     let runtime = issued_runtime(
         &hub,
         vec![
-            binding("one_shot", &[SessionProfile::OneShot], codex_transport()),
+            binding(
+                "structured_shot",
+                &[SessionProfile::StructuredShot],
+                codex_transport(),
+            ),
             binding(
                 "pure_reasoning",
                 &[SessionProfile::PureReasoning],
@@ -2228,7 +2236,7 @@ async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
         rpc_declared
     );
     assert_eq!(
-        hub.capabilities_for(&runtime, SessionProfile::OneShot)
+        hub.capabilities_for(&runtime, SessionProfile::StructuredShot)
             .expect("one shot capabilities"),
         codex_declared
     );
@@ -2248,14 +2256,14 @@ async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(
-        hub.one_shot_support_for(&runtime, SessionProfile::OneShot)
+        hub.structured_shot_support_for(&runtime, SessionProfile::StructuredShot)
             .expect("one shot scoped support"),
-        OneShotSupport::all(CapabilitySupport::Supported)
+        StructuredShotSupport::all(CapabilitySupport::Supported)
     );
     assert_eq!(
-        hub.one_shot_support_for(&runtime, SessionProfile::Agentic)
+        hub.structured_shot_support_for(&runtime, SessionProfile::Agentic)
             .expect("agentic one shot scoped support"),
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     assert_eq!(
         hub.supported_profiles(&runtime)
@@ -2263,7 +2271,7 @@ async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
         vec![
             SessionProfile::Agentic,
             SessionProfile::PureReasoning,
-            SessionProfile::OneShot,
+            SessionProfile::StructuredShot,
         ]
     );
 
@@ -2274,8 +2282,8 @@ async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
     assert_eq!(agentic.profile, SessionProfile::Agentic);
     assert_eq!(agentic.driver, DriverId::Acp);
     assert_eq!(
-        agentic.one_shot_support,
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+        agentic.structured_shot_support,
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)
     );
     let pure = hub
         .probe_for(&runtime, SessionProfile::PureReasoning)
@@ -2287,15 +2295,15 @@ async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
         pure.pure_reasoning_support,
         PureReasoningSupport::all(CapabilitySupport::Supported)
     );
-    let one_shot = hub
-        .probe_for(&runtime, SessionProfile::OneShot)
+    let structured_shot = hub
+        .probe_for(&runtime, SessionProfile::StructuredShot)
         .await
         .expect("one shot probe");
-    assert_eq!(one_shot.profile, SessionProfile::OneShot);
-    assert_eq!(one_shot.driver, DriverId::Codex);
+    assert_eq!(structured_shot.profile, SessionProfile::StructuredShot);
+    assert_eq!(structured_shot.driver, DriverId::Codex);
     assert_eq!(
-        one_shot.one_shot_support,
-        OneShotSupport::all(CapabilitySupport::Supported)
+        structured_shot.structured_shot_support,
+        StructuredShotSupport::all(CapabilitySupport::Supported)
     );
     assert_eq!(
         *acp_counters
@@ -2316,7 +2324,7 @@ async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
             .probe_profiles
             .lock()
             .expect("probe profiles lock"),
-        vec![SessionProfile::OneShot]
+        vec![SessionProfile::StructuredShot]
     );
 
     let limited = issued_runtime(
@@ -2325,13 +2333,13 @@ async fn hub_routes_profile_queries_probe_and_one_shot_metadata() {
         None,
     );
     assert_eq!(
-        hub.capabilities_for(&limited, SessionProfile::OneShot)
+        hub.capabilities_for(&limited, SessionProfile::StructuredShot)
             .expect_err("missing binding")
             .code,
         Refusal::Unsupported
     );
     assert_eq!(
-        hub.probe_for(&limited, SessionProfile::OneShot)
+        hub.probe_for(&limited, SessionProfile::StructuredShot)
             .await
             .expect_err("missing binding")
             .code,
@@ -2359,7 +2367,7 @@ async fn open_session_routes_by_profile_and_refuses_missing_binding_or_driver() 
         vec![SessionProfile::Agentic],
         declared,
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
         Vec::new(),
         Refusal::Internal,
     );
@@ -2369,17 +2377,17 @@ async fn open_session_routes_by_profile_and_refuses_missing_binding_or_driver() 
         vec![SessionProfile::PureReasoning],
         declared,
         PureReasoningSupport::all(CapabilitySupport::Supported),
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
         Vec::new(),
         Refusal::SpawnFailed,
     );
     let (codex, codex_counters) = routing_driver(
         DriverId::Codex,
         codex_transport(),
-        vec![SessionProfile::OneShot],
+        vec![SessionProfile::StructuredShot],
         declared,
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
-        OneShotSupport::all(CapabilitySupport::Supported),
+        StructuredShotSupport::all(CapabilitySupport::Supported),
         Vec::new(),
         Refusal::ProtocolError,
     );
@@ -2394,7 +2402,11 @@ async fn open_session_routes_by_profile_and_refuses_missing_binding_or_driver() 
                 &[SessionProfile::PureReasoning],
                 omp_rpc_transport(),
             ),
-            binding("codex", &[SessionProfile::OneShot], codex_transport()),
+            binding(
+                "codex",
+                &[SessionProfile::StructuredShot],
+                codex_transport(),
+            ),
         ],
         None,
     );
@@ -2402,7 +2414,7 @@ async fn open_session_routes_by_profile_and_refuses_missing_binding_or_driver() 
     for (profile, expected) in [
         (SessionProfile::Agentic, Refusal::Internal),
         (SessionProfile::PureReasoning, Refusal::SpawnFailed),
-        (SessionProfile::OneShot, Refusal::ProtocolError),
+        (SessionProfile::StructuredShot, Refusal::ProtocolError),
     ] {
         let error = hub
             .open_session(
@@ -2433,7 +2445,7 @@ async fn open_session_routes_by_profile_and_refuses_missing_binding_or_driver() 
             .opened_profiles
             .lock()
             .expect("opened profiles lock"),
-        vec![SessionProfile::OneShot]
+        vec![SessionProfile::StructuredShot]
     );
 
     let limited = issued_runtime(
@@ -2441,7 +2453,10 @@ async fn open_session_routes_by_profile_and_refuses_missing_binding_or_driver() 
         vec![binding("acp", &[SessionProfile::Agentic], acp_transport())],
         None,
     );
-    for profile in [SessionProfile::PureReasoning, SessionProfile::OneShot] {
+    for profile in [
+        SessionProfile::PureReasoning,
+        SessionProfile::StructuredShot,
+    ] {
         let error = hub
             .open_session(
                 &limited,
@@ -2478,8 +2493,8 @@ async fn open_session_routes_by_profile_and_refuses_missing_binding_or_driver() 
     let unadmitted = issued_runtime(
         &hub,
         vec![binding(
-            "acp_one_shot",
-            &[SessionProfile::OneShot],
+            "acp_structured_shot",
+            &[SessionProfile::StructuredShot],
             acp_transport(),
         )],
         None,
@@ -2487,20 +2502,20 @@ async fn open_session_routes_by_profile_and_refuses_missing_binding_or_driver() 
     let error = hub
         .open_session(
             &unadmitted,
-            SessionOptions::new(cwd.path()).with_profile(SessionProfile::OneShot),
+            SessionOptions::new(cwd.path()).with_profile(SessionProfile::StructuredShot),
         )
         .await
         .err()
         .expect("driver profile refusal");
     assert_eq!(error.code, Refusal::Unsupported);
     assert_eq!(
-        hub.capabilities_for(&unadmitted, SessionProfile::OneShot)
+        hub.capabilities_for(&unadmitted, SessionProfile::StructuredShot)
             .expect_err("driver profile refusal")
             .code,
         Refusal::Unsupported
     );
     assert_eq!(
-        hub.probe_for(&unadmitted, SessionProfile::OneShot)
+        hub.probe_for(&unadmitted, SessionProfile::StructuredShot)
             .await
             .expect_err("driver profile refusal")
             .code,
@@ -2526,7 +2541,7 @@ async fn open_session_routes_by_profile_and_refuses_missing_binding_or_driver() 
             .opened_profiles
             .lock()
             .expect("opened profiles lock"),
-        vec![SessionProfile::OneShot]
+        vec![SessionProfile::StructuredShot]
     );
 }
 
@@ -2543,7 +2558,7 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
         vec![SessionProfile::Agentic],
         declared,
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
         Vec::new(),
         Refusal::Internal,
     );
@@ -2553,7 +2568,7 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
         vec![SessionProfile::PureReasoning],
         declared,
         PureReasoningSupport::all(CapabilitySupport::Supported),
-        OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+        StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
         vec![CatalogSource::OmpRpcAvailableModels],
         Refusal::SpawnFailed,
     );

@@ -1,12 +1,13 @@
 # Supported harnesses
 
 The built-in harness manifest (`crates/agents-hub/harnesses.json`, schema version 2)
-declares **26 hosts** with **27 execution-profile bindings** across `acp`,
-`native_sdk` and `rpc`: 22 hosts include an `acp` binding, 3 use `native_sdk`
-(`claude`, `codex`, `dsh`), and 2 use `rpc` (`omp` and `pi`). `omp` is one host
-with both an `acp` binding for `agentic` and an `rpc` (`omp-rpc`) binding for
-`pure_reasoning`. Manifest entries are declarations; an entry does not assert that
-the executable is installed, adapted, or real-binary verified.
+declares **26 hosts** with **28 execution-profile bindings** across `acp`,
+`native_sdk`, `rpc` and `headless`: 22 bindings use `acp`, 3 use `native_sdk`
+(`claude`, `codex`, `dsh`), 2 use `rpc` (`omp` and `pi`), and 1 uses `headless`
+(`omp-structured-shot`). `omp` is one host with an `acp` binding for `agentic`, an
+`rpc` (`omp-rpc`) binding for `pure_reasoning`, and an isolated `headless` binding
+for `structured_shot`. Manifest entries are declarations; an entry does not assert
+that the executable is installed, adapted, or real-binary verified.
 
 ## Transport kinds
 
@@ -15,6 +16,8 @@ the executable is installed, adapted, or real-binary verified.
 - `native_sdk` — in-process native SDK adapters (`claude`, `codex`, `dsh`).
 - `rpc` — versioned JSONL RPC protocols (`omp-rpc` for `omp --mode rpc`, `pi-rpc` for
   `pi --mode rpc --no-session`).
+- `headless` — one-process structured-output protocols; `omp-headless` runs
+  `omp --mode json` with strict schema output and isolated per-turn state.
 
 Each host is declared once with an ordered `bindings: Vec<ProfileBinding>` where
 `ProfileBinding { id, profiles, transport }` binds one transport recipe to one or
@@ -35,9 +38,9 @@ catalog binding. A verified handle is not a capability or conformance claim.
 | ID | Command | Aliases | Bindings | Catalog |
 |---|---|---|---|---|
 | `claude` | `claude` | `claude-code` | `agentic`: `agentic` → `native_sdk` (`claude`) | — |
-| `codex` | `codex` | — | `agentic`: `agentic`, `one_shot` → `native_sdk` (`codex`) | `agentic` → `codex_model_list` |
+| `codex` | `codex` | — | `agentic`: `agentic`, `structured_shot` → `native_sdk` (`codex`) | `agentic` → `codex_model_list` |
 | `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`) | `agentic` → `dsh_driver_profile` |
-| `omp` | `omp` | `oh-my-pi` | `acp`: `agentic` → `acp` args `--mode acp`; `pure_reasoning`: `pure_reasoning` → `rpc` (`omp-rpc`) | `pure_reasoning` → `omp_rpc_available_models` |
+| `omp` | `omp` | `oh-my-pi` | `acp`: `agentic` → `acp` args `--mode acp`; `pure_reasoning`: `pure_reasoning` → `rpc` (`omp-rpc`); `structured_shot`: `structured_shot` → `headless` (`omp-headless`) args `-p --mode json --output-schema-mode strict --no-session --no-tools --no-extensions --no-skills --no-rules --no-context-files --no-lsp --no-title` | `pure_reasoning` → `omp_rpc_available_models` |
 | `hermes` | `hermes` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `devin` | `devin` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `opencode` | `opencode` | `opencode-v2` | `agentic`: `agentic` → `acp` args `acp` | `agentic` → `opencode_models` |
@@ -64,10 +67,22 @@ catalog binding. A verified handle is not a capability or conformance claim.
 ### `omp` caveats
 
 - The `omp` host declares an `acp` binding for `agentic` with transport args
-  `["--mode", "acp"]` and a `pure_reasoning` binding over `rpc` (`omp-rpc`), with
-  host catalog `omp_rpc_available_models` on the `pure_reasoning` binding.
-  Discovery verifies the `omp` executable once and issues one runtime handle
-  serving both bindings.
+  `["--mode", "acp"]`, a `pure_reasoning` binding over `rpc` (`omp-rpc`), and a
+  `structured_shot` binding over `headless` (`omp-headless`), with host catalog
+  `omp_rpc_available_models` on the `pure_reasoning` binding. Discovery verifies the
+  `omp` executable once and issues one runtime handle serving all three bindings.
+- The `omp-structured-shot` driver admits only `structured_shot`. Each turn spawns
+  one fresh `omp --mode json` process with strict schema output, a private schema
+  file and an isolated `HOME`; host `HOME`/XDG/`OMP_AGENT_DIR` state is removed and
+  `PI_CODING_AGENT_DIR` is not forwarded. Only the last valid non-error `yield`
+  before `agent_end` becomes a frame. Exit `0` succeeds only with that yield and
+  `agent_end`; exit `2` maps to `INVALID_INPUT`, exits `1`/`3`/`4` map to
+  `PROTOCOL_ERROR`, and missing or unexpected status is `PROTOCOL_ERROR`.
+- StructuredShot support is `Supported` for `output_schema` on both `codex` and
+  `omp-structured-shot`. The omp classification rests on deterministic fixture
+  evidence and the prior Stage 0 evidence; live authenticated `omp` yield and
+  authentication-environment behavior remain **unverified**. No real-binary
+  conformance tier is enabled for `Transport::Headless`.
 - `omp --mode acp` completes a promptless ACP v1 `initialize` handshake with
   `loadSession` and HTTP/SSE MCP capabilities, but ACP v1 has no stable model
   listing and exposes no model catalog; ACP `session/new` returns only `mode` and
@@ -105,7 +120,7 @@ The manifest file is `crates/agents-hub/harnesses.json`.
   `verify(entry_id, bindings, catalog, path)` and `with_launch(client_info, env_keys)`.
 - Rust hub methods: `AgentsHub::{runtime_handle, capabilities_for,
   capability_support_for, supported_profiles, pure_reasoning_support_for,
-  one_shot_support_for, probe_for, list_models, open_session}`. Profile-scoped
+  structured_shot_support_for, probe_for, list_models, open_session}`. Profile-scoped
   queries and `open_session` resolve the verified binding that owns the requested
   profile (`UNSUPPORTED` when absent), resolve the driver for that binding's
   transport by `same_transport` (`UNSUPPORTED` when absent), and require
@@ -125,12 +140,12 @@ The manifest file is `crates/agents-hub/harnesses.json`.
   entry) and `adaptations` rows (`{ entry, status, reason, supportedProfiles,
   profileBindings, catalogAvailable, catalogSource }`). Each `profileBindings` row
   is `ProfileBindingView { binding, profile, status, reason, driver, support,
-  pureReasoningSupport, oneShotSupport }`; `status` is `ready`, `unadapted` or
+  pureReasoningSupport, structuredShotSupport }`; `status` is `ready`, `unadapted` or
   `probe_failed`, `support` carries the binding driver's five capability levels or
   all `unobserved` when no driver is registered for the binding transport,
   `pureReasoningSupport` carries `zeroToolSeal` and `destinationAttestation`
-  levels or all `unobserved` without a driver, and `oneShotSupport` carries
-  `outputSchema` and `deadline` levels or all `unobserved` without a driver.
+  levels or all `unobserved` without a driver, and `structuredShotSupport` carries
+  the `outputSchema` level or `unobserved` without a driver.
   `supportedProfiles` is the deduplicated union of driver-admitted binding
   profiles in `SessionProfile::ALL` order; `catalogAvailable` is true only when
   discovery is `verified`, the catalog binding resolves to a registered driver,
@@ -138,11 +153,11 @@ The manifest file is `crates/agents-hub/harnesses.json`.
   exactly when available.
 - Native Shell hub methods (camelCase generated): `capabilitiesFor(runtime,
   profile)`, `capabilitySupportFor(runtime, profile)`, `pureReasoningSupportFor(runtime,
-  profile)`, `oneShotSupportFor(runtime, profile)`, `probeFor(runtime, profile)`,
+  profile)`, `structuredShotSupportFor(runtime, profile)`, `probeFor(runtime, profile)`,
   host-level `supportedProfiles(runtime)`, host read-only `listModels(runtime)`,
   and `openSession(runtime, contract)`. `ProbeView` carries `runtime`, `driver`,
   `profile`, `negotiated`, `support`, `supportedProfiles`, `pureReasoningSupport`,
-  `oneShotSupport` and `handshakeMs`; its `profile` records the profile handed to
+  `structuredShotSupport` and `handshakeMs`; its `profile` records the profile handed to
   the driver probe. `AdaptationView` has no flat `support` or
   `pureReasoningSupport` field.
 
@@ -173,13 +188,14 @@ sanitized model list is empty are omitted.
 
 ## Driver capability matrix
 
-| Feature | Transport | streaming | cancel | permission_policy | mcp_injection | resume | agentic | pure_reasoning | one_shot | listModels | model_selection |
+| Feature | Transport | streaming | cancel | permission_policy | mcp_injection | resume | agentic | pure_reasoning | structured_shot | listModels | model_selection |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | `acp` | `acp` | yes | yes | yes | yes | yes | yes | no | no | yes | no |
 | `claude` | `native_sdk` | yes | yes | no | yes | yes | yes | no | no | no | no |
 | `codex` | `native_sdk` | yes | yes | yes | yes | yes | yes | no | yes | yes | yes |
 | `dsh` | `native_sdk` | yes | yes | no | no | no | yes | no | no | yes (loopback profile only) | no |
 | `omp-rpc` | `rpc` | yes | yes | no | no | no | no | yes | no | yes | no |
+| `omp-structured-shot` | `headless` | yes | yes | no | no | no | no | no | yes | no | no |
 | `pi-rpc` | `rpc` | yes | yes | no | no | no | yes | no | no | no | no |
 
 ### Driver capability support levels
@@ -194,6 +210,7 @@ These are the same five capabilities expressed as `Driver::support()` levels
 | `codex` | supported | supported | supported | supported | supported |
 | `dsh` | supported | supported | not_implemented | protocol_unsupported | not_implemented |
 | `omp-rpc` | supported | supported | not_implemented | not_implemented | not_implemented |
+| `omp-structured-shot` | supported | supported | protocol_unsupported | protocol_unsupported | protocol_unsupported |
 | `pi-rpc` | supported | supported | protocol_unsupported | protocol_unsupported | protocol_unsupported |
 
 ### PureReasoning profile support
@@ -210,24 +227,27 @@ These two PureReasoning-scoped support levels are reported by
 | `codex` | protocol_unsupported | protocol_unsupported |
 | `dsh` | protocol_unsupported | protocol_unsupported |
 | `omp-rpc` | supported | supported |
+| `omp-structured-shot` | protocol_unsupported | protocol_unsupported |
 | `pi-rpc` | protocol_unsupported | protocol_unsupported |
 
-### OneShot profile support
+### StructuredShot profile support
 
-These two OneShot-scoped support levels are reported by
-`Driver::one_shot_support()` and are not part of `Capabilities` or
-`CapabilitySupportSet`. `OneShotSupport` is also exposed as
-`OneShotSupportView { outputSchema, deadline }` over NSHM and in
-`ProfileBindingView.oneShotSupport` and `ProbeView.oneShotSupport`.
+The StructuredShot-scoped `output_schema` level is reported by
+`Driver::structured_shot_support()` and is not part of `Capabilities` or
+`CapabilitySupportSet`. `StructuredShotSupport` is also exposed as
+`StructuredShotSupportView { outputSchema }` over NSHM and in
+`ProfileBindingView.structuredShotSupport` and `ProbeView.structuredShotSupport`.
+A per-turn deadline is optional and is not a support level.
 
-| Feature | output_schema | deadline |
-|---|---|---|
-| `acp` | protocol_unsupported | protocol_unsupported |
-| `claude` | protocol_unsupported | protocol_unsupported |
-| `codex` | supported | supported |
-| `dsh` | protocol_unsupported | protocol_unsupported |
-| `omp-rpc` | protocol_unsupported | protocol_unsupported |
-| `pi-rpc` | protocol_unsupported | protocol_unsupported |
+| Feature | output_schema |
+|---|---|
+| `acp` | protocol_unsupported |
+| `claude` | not_implemented |
+| `codex` | supported |
+| `dsh` | protocol_unsupported |
+| `omp-rpc` | protocol_unsupported |
+| `omp-structured-shot` | supported |
+| `pi-rpc` | protocol_unsupported |
 
 Column meaning and derivation:
 
@@ -236,8 +256,9 @@ Column meaning and derivation:
   `Driver::support().to_capabilities()`: a bool is `yes` only when the level is
   `supported`. The support-level table above carries the levels for the five
   core capabilities, the PureReasoning profile support table carries the two
-  levels reported by `Driver::pure_reasoning_support()`, and the OneShot profile
-  support table carries the two levels reported by `Driver::one_shot_support()`.
+  levels reported by `Driver::pure_reasoning_support()`, and the StructuredShot
+  profile support table carries the one level reported by
+  `Driver::structured_shot_support()`.
 - Level meanings: `supported` — the driver implements the behavior over its
   runtime protocol today. `not_implemented` — the runtime protocol offers a
   surface, but this driver does not implement it yet (planned).
@@ -256,15 +277,15 @@ Column meaning and derivation:
   from the ACP v1 mandatory stdio baseline; `mcpCapabilities` only gates HTTP/SSE
   transport selection at session mapping (`session/new`/`session/load`), not probe
   narrowing. `ProbeView` and `ProbeReport` carry `profile`, the driver's
-  `supported_profiles`, `pure_reasoning_support` and `one_shot_support` values
-  copied from its declaration without probe narrowing.
+  `supported_profiles`, `pure_reasoning_support` and `structured_shot_support`
+  values copied from its declaration without probe narrowing.
 - `adaptation` status `ready` for a `profileBindings` row means a verified installed
   runtime, a registered driver for the binding transport, and a driver that admits
   that row's profile; it makes no claim about capability levels and never implies
   any capability is `supported`. A host `Adaptation` emits one row per
   `(binding, profile)` pair in manifest order. Each row carries `binding`,
   `profile`, `status`, `reason`, optional `driver`, and the registered driver's
-  `support`, `pure_reasoning_support` and `one_shot_support` levels, or all
+  `support`, `pure_reasoning_support` and `structured_shot_support` levels, or all
   `unobserved` support and profile-scoped levels when no driver is registered for
   the binding transport. `supported_profiles` is the deduplicated union of
   driver-admitted binding profiles in `SessionProfile::ALL` order;
@@ -288,17 +309,20 @@ Column meaning and derivation:
   `driver.supported_profiles().contains(&profile)`. Missing binding, missing
   driver or driver profile refusal returns `UNSUPPORTED` before any spawn. Built-in
   overrides: `acp`, `claude`, `dsh` and `pi-rpc` return `[agentic]`, `codex`
-  returns `[agentic, one_shot]`, and `omp-rpc` returns `[pure_reasoning]`. The
-  trait default derives `agentic` from `AgenticSession::required_capabilities()`,
-  `pure_reasoning` from `PureReasoning::required_capabilities()` together with
-  `pure_reasoning_support().is_supported()`, and `one_shot` from
-  `OneShotTask::required_capabilities()` together with
-  `one_shot_support().is_supported()`.
+  returns `[agentic, structured_shot]`, `omp-rpc` returns `[pure_reasoning]`, and
+  `omp-structured-shot` returns `[structured_shot]`. The trait default derives
+  `agentic` from `AgenticSession::required_capabilities()`, `pure_reasoning` from
+  `PureReasoning::required_capabilities()` together with
+  `pure_reasoning_support().is_supported()`, and `structured_shot` from
+  `StructuredShotTask::required_capabilities()` together with
+  `structured_shot_support().is_supported()`.
 - `AllowAll` on an `agentic` session requires the driver's `declared()`
   `permission_policy` bool to be `true` (`acp` and `codex`); `model` requires
-  `supports_model_selection()` (`codex` only). `one_shot` and `model_selection`
-  follow `Driver::supported_profiles()` and `supports_model_selection()`; only
-  `codex` returns `true` for `supports_model_selection()` and includes `one_shot`.
+  `supports_model_selection()` (`codex` only). `structured_shot` and
+  `model_selection` follow `Driver::supported_profiles()` and
+  `supports_model_selection()`; only `codex` returns `true` for
+  `supports_model_selection()`, while `codex` and `omp-structured-shot` include
+  `structured_shot`.
 - `listModels` is `yes` when the driver overrides `list_models` and
   `supports_catalog` accepts at least one `CatalogSource`; a host catalog read
   resolves only the verified host catalog binding, and a driver returning false
@@ -319,9 +343,10 @@ Column meaning and derivation:
   attestation audits kept `protocol_unsupported`: Codex thread responses echo
   `model`/`modelProvider` labels only (no provider wire API or base URL) and ACP
   initialize advertises no destination attestation.
-- `output_schema` and `deadline` are reported by `Driver::one_shot_support()` and
-  are `supported` for `codex` only; every other built-in driver reports
-  `protocol_unsupported` for both levels.
+- `output_schema` is reported by `Driver::structured_shot_support()` and is
+  `supported` for `codex` and `omp-structured-shot`, `not_implemented` for
+  `claude`, and `protocol_unsupported` for every other built-in driver. A
+  StructuredShot task deadline is optional and is not a support level.
 - `resume` means the driver accepts a caller-supplied runtime-native session or
   thread id (`SessionOptions.resume` / `ContractView.resume`) and resumes it over
   the runtime protocol after validating the token (1 to 512 ASCII graphic bytes,
@@ -391,23 +416,27 @@ Column meaning and derivation:
   or `capabilitySupportFor`; its `ProbeReport.profile` records the requested
   profile when a report is produced.
 - `ProbeView.profile` and `ProbeReport.profile` name the execution profile the
-  driver probe was invoked for, and `ProbeView.oneShotSupport` /
-  `ProbeReport.one_shot_support` copy the driver's `one_shot_support()` values
-  without probe narrowing.
+  driver probe was invoked for, and `ProbeView.structuredShotSupport` /
+  `ProbeReport.structured_shot_support` copy the driver's
+  `structured_shot_support()` values without probe narrowing.
 
 ## Verification tiers
 
 - **Manifest-declared (all 26 hosts):** every host is part of the built-in manifest and
   manifest validation. This says nothing about whether a binary is installed on a host.
 - **Fixture-verified:** deterministic fixture tests under
-  `crates/agents-hub-fixtures/tests/` exercise wire behavior for ACP, Claude, Codex, DSH,
-  `omp-rpc` and `pi-rpc`, including handshakes, streaming frames, cancellation,
-  resume/MCP wire mapping and refusals, reclaim proofs, PureReasoning prelude seals,
-  and a multi-profile host wrapper proving one runtime handle serving ACP `agentic`,
-  `omp-rpc` `pure_reasoning` and a host read-only catalog. Fixture tests use no real
-  harness binaries, credentials or network and never count as real-binary
-  verification; claude resume/MCP is fixture-only because the real binary is absent
-  on this host.
+  `crates/agents-hub-fixtures/tests/` exercise wire behavior for ACP, Claude, Codex,
+  DSH, `omp-rpc`, `omp-structured-shot` and `pi-rpc`, including handshakes,
+  streaming frames, cancellation, resume/MCP wire mapping and refusals, reclaim
+  proofs, PureReasoning prelude seals, isolated omp schema/HOME handling,
+  final-yield framing, exit mapping and deadline reclaim, and a two-profile host
+  wrapper proving one runtime handle serving ACP `agentic`, `omp-rpc`
+  `pure_reasoning` and a host read-only catalog. The omp `structured_shot` route
+  is exercised separately by `omp_structured_shot_driver.rs`. Fixture tests use
+  no real harness binaries, credentials or network and never count as
+  real-binary verification; claude resume/MCP is fixture-only because the real
+  binary is absent on this host. Live authenticated omp yield and auth-environment
+  behavior remain unverified.
 - **Real-binary-verified:** per-host runs use `scripts/real-binary-matrix.sh` in `host`,
   `container` (requires `nix develop`) or `dry-run` mode, driven by pinned rows in
   `scripts/real-binary-matrix.json` and the `agents-hub-conformance` runner with a

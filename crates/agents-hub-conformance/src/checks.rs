@@ -137,6 +137,7 @@ fn driver_name(driver: DriverId) -> &'static str {
         DriverId::Claude => "claude",
         DriverId::Dsh => "dsh",
         DriverId::OmpRpc => "omp_rpc",
+        DriverId::OmpStructuredShot => "omp_structured_shot",
         DriverId::PiRpc => "pi_rpc",
     }
 }
@@ -756,7 +757,7 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
     if report.profile != profile {
         return Err(Refusal::ProtocolError);
     }
-    if report.one_shot_support != suite.driver.one_shot_support() {
+    if report.structured_shot_support != suite.driver.structured_shot_support() {
         return Err(Refusal::ProtocolError);
     }
     if declared.narrow(report.negotiated) != report.negotiated {

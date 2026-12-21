@@ -13,7 +13,7 @@ Declare `agents-hub-nshm` in the Native Shell app's `nsh.json`:
   "dependencies": {
     "agents-hub-nshm": {
       "version": "0.1.0-alpha.0",
-      "features": ["acp", "claude", "codex", "dsh", "omp-rpc", "pi-rpc"]
+      "features": ["acp", "claude", "codex", "dsh", "omp-rpc", "omp-structured-shot", "pi-rpc"]
     }
   }
 }
@@ -44,10 +44,10 @@ import { AgentsHub } from "agents-hub";
 import type {
   CapabilitySupportView,
   FrameView,
-  OneShotSupportView,
   PureReasoningSupportView,
   RuntimeView,
   SessionProfileView,
+  StructuredShotSupportView,
 } from "agents-hub";
 
 const hub = await AgentsHub.open({ cwd: "/path/to/working-dir" });
@@ -63,13 +63,13 @@ try {
   //   status: "ready" | "unadapted" | "probe_failed"
   //   supportedProfiles: SessionProfileView[] (registered+admitted binding profiles only)
   //   profileBindings: ProfileBindingView[] ({ binding, profile, status, reason,
-  //     driver, support, pureReasoningSupport, oneShotSupport })
+  //     driver, support, pureReasoningSupport, structuredShotSupport })
   //   catalogAvailable / catalogSource: host read-only catalog availability and recipe
 
   const runtime: RuntimeView | undefined = discovery.runtimes[0];
   if (runtime) {
     const supportedProfiles: SessionProfileView[] = hub.supportedProfiles(runtime);
-    // supportedProfiles: "agentic" | "pure_reasoning" | "one_shot"
+    // supportedProfiles: "agentic" | "pure_reasoning" | "structured_shot"
     const profile: SessionProfileView = "agentic"; // must be in supportedProfiles
     const capabilities = hub.capabilitiesFor(runtime, profile);
     // capabilities: streaming, cancel, permissionPolicy, mcpInjection, resume (booleans)
@@ -80,8 +80,9 @@ try {
       hub.pureReasoningSupportFor(runtime, profile);
     // pureReasoningSupport: { zeroToolSeal, destinationAttestation }, each a
     //   CapabilitySupportView level
-    const oneShotSupport: OneShotSupportView = hub.oneShotSupportFor(runtime, profile);
-    // oneShotSupport: { outputSchema, deadline }, each a CapabilitySupportView level
+    const structuredShotSupport: StructuredShotSupportView =
+      hub.structuredShotSupportFor(runtime, profile);
+    // structuredShotSupport: { outputSchema }, a CapabilitySupportView level
 
     try {
       const probe = await hub.probeFor(runtime, profile);
@@ -94,7 +95,7 @@ try {
         probe.support,
         probe.supportedProfiles,
         probe.pureReasoningSupport,
-        probe.oneShotSupport,
+        probe.structuredShotSupport,
       );
     } catch (error) {
       const refusal = AgentsHub.parseRefusal(error);
@@ -173,20 +174,23 @@ Call shapes:
   verified installed runtime, a registered driver for the binding transport and a
   driver admitting that profile, not that every capability is supported.
 - `hub.supportedProfiles(runtime)` is synchronous and host-level: it returns the
-  deduplicated `SessionProfileView[]` (`"agentic"`, `"pure_reasoning"`, `"one_shot"`
-  in `SessionProfile::ALL` order) of verified binding profiles whose registered
-  driver admits them. `hub.pureReasoningSupportFor(runtime, profile)` returns
-  `PureReasoningSupportView { zeroToolSeal, destinationAttestation }` and
-  `hub.oneShotSupportFor(runtime, profile)` returns `OneShotSupportView {
-  outputSchema, deadline }`; both mirror profile-query refusals. Built-in drivers
-  report `[agentic]` for `acp`, `claude`, `dsh` and `pi-rpc`, `[agentic, one_shot]`
-  for `codex`, and `[pure_reasoning]` for `omp-rpc`; `omp-rpc` reports both
-  PureReasoning levels `"supported"`, `codex` reports both OneShot levels
-  `"supported"`, and every other built-in driver reports `"protocol_unsupported"`.
+  deduplicated `SessionProfileView[]` (`"agentic"`, `"pure_reasoning"`,
+  `"structured_shot"` in `SessionProfile::ALL` order) of verified binding profiles
+  whose registered driver admits them. `hub.pureReasoningSupportFor(runtime,
+  profile)` returns `PureReasoningSupportView { zeroToolSeal,
+  destinationAttestation }` and `hub.structuredShotSupportFor(runtime, profile)`
+  returns `StructuredShotSupportView { outputSchema }`; both mirror profile-query
+  refusals. Built-in drivers report `[agentic]` for `acp`, `claude`, `dsh` and
+  `pi-rpc`, `[agentic, structured_shot]` for `codex`, `[pure_reasoning]` for
+  `omp-rpc`, and `[structured_shot]` for `omp-structured-shot`. `omp-rpc` reports
+  both PureReasoning levels `"supported"`; `codex` and `omp-structured-shot` report
+  StructuredShot `outputSchema` `"supported"`. The `omp` StructuredShot binding uses
+  `Transport::Headless`; live authenticated yield and auth-environment behavior
+  remain unverified.
 - `hub.probeFor(runtime, profile)` runs a handshake for that profile without a
   model prompt and may reject with a structured refusal. Its `ProbeView` returns
   `runtime`, `driver`, `profile`, `negotiated`, `support` after probe narrowing,
-  `supportedProfiles`, `pureReasoningSupport`, `oneShotSupport` and `handshakeMs`:
+  `supportedProfiles`, `pureReasoningSupport`, `structuredShotSupport` and `handshakeMs`:
   handshake-derived drivers map a `supported` level not confirmed to `unobserved`
   (negotiated false), while ACP narrows only `resume` from `loadSession` to
   `supported`/`protocol_unsupported` (never `unobserved`) and keeps
@@ -197,7 +201,7 @@ Call shapes:
 - `discovery.adaptations` rows carry host `supportedProfiles`, `profileBindings`,
   `catalogAvailable` and `catalogSource`. Each `ProfileBindingView` row has
   `binding`, `profile`, `status`, `reason`, `driver`, `support`,
-  `pureReasoningSupport` and `oneShotSupport`; rows carry the registered driver's
+  `pureReasoningSupport` and `structuredShotSupport`; rows carry the registered driver's
   values for that binding transport, or all `unobserved` levels when no driver is
   registered for it. For a multi-binding host with only one registered binding
   driver, the unregistered rows are `unadapted` / `driver_not_registered`,
@@ -219,16 +223,18 @@ Call shapes:
   `model` requires `supports_model_selection()` (`codex` only), otherwise
   `UNSUPPORTED` is thrown before spawn. `permissionMode` (`"denyAll"` or
   `"allowAll"`), `model` (`{ provider?, modelId }`), `resume` and `mcpServers` are
-  agentic-only overrides: on non-agentic profiles (`pure_reasoning`, `one_shot`)
-  an omitted or explicit `denyAll` is accepted, while `allowAll`, `model`,
+  agentic-only overrides: on non-agentic profiles (`pure_reasoning`,
+  `structured_shot`) an omitted or explicit `denyAll` is accepted, while `allowAll`, `model`,
   `resume` and `mcpServers` return `INVALID_INPUT`. `timeoutMs` is `1` to
   `3_600_000` milliseconds.
 - `session.turn(request, onFrame)` streams sanitized `FrameView` events
   (`text`, `thought`, `tool_call`, `tool_call_update`, `status`) with a per-turn `seq`.
   Call `hub.ack(frame.seq)` for each frame. `TurnRequestView` accepts `{ profile,
   prompt, consent?, outputSchema?, deadlineMs? }`; `pure_reasoning` requires `consent`
-  (`{ provider, modelId, api, baseUrl }`), and `one_shot` requires `outputSchema` and
-  `deadlineMs`. When `hub.pureReasoningSupportFor(runtime, profile)` is not both
+  (`{ provider, modelId, api, baseUrl }`), and `structured_shot` requires
+  `outputSchema`. `deadlineMs` is optional for `structured_shot`; when omitted, the
+  session timeout applies if present, otherwise the turn has no deadline. When
+  `hub.pureReasoningSupportFor(runtime, profile)` is not both
   `"supported"` (every built-in driver except `omp-rpc`), `Session::prepare_turn`
   runs `attest()` then `check_prelude()` and propagates the actual refusal instead
   of a fixed code; the seal and prelude refusal semantics stay unchanged.

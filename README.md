@@ -16,7 +16,7 @@ Apache-2.0 licensed. The workspace uses Rust edition 2024 with MSRV `1.97`.
 - Manifest-driven discovery across login shells with executable trust verification
   and opaque runtime handles.
 - Honest driver capability declarations and handshake probes before any session opens.
-- Three session profiles: `agentic`, `pure_reasoning` and `one_shot`.
+- Three session profiles: `agentic`, `pure_reasoning` and `structured_shot`.
 - Ordered streaming frames (`text`, `thought`, `tool_call`, `tool_call_update`,
   `status`), cooperative cancellation, and supervised process-tree reclaim with a
   `ReclaimProof`.
@@ -51,15 +51,16 @@ explicitly and adds the test-only `fixture` feature; it has no `all-drivers` fea
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|
 | `default = []` | yes (no built-in drivers) | yes (no built-in drivers) |
-| `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc` | yes | forwarded to `agents-hub` |
-| `all-drivers` | yes (all six drivers) | no |
+| `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc` | yes | forwarded to `agents-hub` |
+| `all-drivers` | yes (all seven drivers) | no |
 | `fixture` | no | yes (test-only scripted fixtures) |
 | Native Shell 0.10 (`nsh-core`) | no | yes |
 
 ## Supported harnesses
 
-The built-in manifest declares **26 harnesses**: 21 `acp`, 3 `native_sdk` (`claude`,
-`codex`, `dsh`), and 2 `rpc` (`omp-rpc`, `pi-rpc`). See
+The built-in manifest declares **26 harnesses** with **28 execution-profile bindings**:
+22 `acp`, 3 `native_sdk` (`claude`, `codex`, `dsh`), 2 `rpc` (`omp-rpc`, `pi-rpc`),
+and 1 `headless` (`omp-structured-shot`). See
 [docs/supported-harnesses.md](docs/supported-harnesses.md) for the full manifest table,
 driver capability matrix, verification tiers and custom ACP registration.
 
@@ -68,6 +69,9 @@ tests are **fixture-verified**; **real-binary verification** runs per host throu
 conformance matrix only where binaries are installed. Absent or `unsupported` results
 are never passes, CI does not run real harness binaries, `claude` real conformance
 currently reports `unsupported`, and `pig` is detection-only (not a built-in harness).
+`omp-structured-shot` is **Supported** for schema-constrained output from deterministic
+fixture evidence; live authenticated `omp` yield and authentication-environment behavior
+remain **unverified**.
 
 ## OS, shells and CI
 
@@ -97,9 +101,11 @@ table, platform matrix and workbench details.
 
 [`apps/workbench`](apps/workbench/README.md) is the Native Shell 0.10 desktop app
 `dev.42ch.agents-hub.workbench` for interactive discovery, capability inspection,
-probes and Agentic/PureReasoning/OneShot sessions. Run it from `apps/workbench` with
-`nsh check`, `nsh test --release` and `nsh dev`. Its zero-cost Loopback/Mock mode uses
-the `127.0.0.1`-only helper at `apps/workbench/scripts/loopback-server.ts`.
+probes and Agentic/PureReasoning sessions. StructuredShot support in the Workbench
+is not yet available. The existing build targets the previous structured-output
+API and is not compatible with the new NSHM contract until its migration lands.
+Its zero-cost Loopback/Mock mode uses the `127.0.0.1`-only helper at
+`apps/workbench/scripts/loopback-server.ts`.
 
 ## Documentation
 

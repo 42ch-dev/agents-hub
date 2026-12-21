@@ -535,7 +535,7 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
             &runtime,
             &registry,
             SessionOptions::new(dir.clone())
-                .with_profile(SessionProfile::OneShot)
+                .with_profile(SessionProfile::StructuredShot)
                 .with_resume(Some("valid-resume-token".to_owned())),
         )
         .await

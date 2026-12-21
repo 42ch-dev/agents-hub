@@ -80,7 +80,7 @@ fn declarations_are_opaque_and_forbid_host_control() {
         "capabilitySupportFor(runtime: RuntimeView, profile: SessionProfileView): CapabilitySupportView",
         "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
         "pureReasoningSupportFor(runtime: RuntimeView, profile: SessionProfileView): PureReasoningSupportView",
-        "oneShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): OneShotSupportView",
+        "structuredShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): StructuredShotSupportView",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
     ] {
         assert!(
@@ -156,7 +156,8 @@ async fn probe_reports_the_verified_registry_entry_id() {
         probed.supported_profiles,
         vec![
             SessionProfileView::Agentic,
-            SessionProfileView::PureReasoning
+            SessionProfileView::PureReasoning,
+            SessionProfileView::StructuredShot,
         ]
     );
     assert_eq!(
@@ -168,13 +169,10 @@ async fn probe_reports_the_verified_registry_entry_id() {
         CapabilitySupport::Supported
     );
     assert_eq!(
-        probed.one_shot_support.output_schema,
-        CapabilitySupport::ProtocolUnsupported
+        probed.structured_shot_support.output_schema,
+        CapabilitySupport::Supported
     );
-    assert_eq!(
-        probed.one_shot_support.deadline,
-        CapabilitySupport::ProtocolUnsupported
-    );
+
     let profiles =
         AgentsHub::supported_profiles(instance.clone(), fixture.clone()).expect("profiles");
     assert_eq!(profiles, probed.supported_profiles);
@@ -185,13 +183,13 @@ async fn probe_reports_the_verified_registry_entry_id() {
     )
     .expect("pure reasoning support");
     assert_eq!(pure_reasoning_support, probed.pure_reasoning_support);
-    let one_shot_support = AgentsHub::one_shot_support_for(
+    let structured_shot_support = AgentsHub::structured_shot_support_for(
         instance.clone(),
         fixture.clone(),
         SessionProfileView::Agentic,
     )
     .expect("one shot support");
-    assert_eq!(one_shot_support, probed.one_shot_support);
+    assert_eq!(structured_shot_support, probed.structured_shot_support);
     let support =
         AgentsHub::capability_support_for(instance.clone(), fixture, SessionProfileView::Agentic)
             .expect("capability support");
@@ -234,13 +232,15 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
         scripted.supported_profiles,
         vec![
             SessionProfileView::Agentic,
-            SessionProfileView::PureReasoning
+            SessionProfileView::PureReasoning,
+            SessionProfileView::StructuredShot,
         ]
     );
-    assert_eq!(scripted.profile_bindings.len(), 2);
+    assert_eq!(scripted.profile_bindings.len(), 3);
     for (row, expected_profile) in scripted.profile_bindings.iter().zip([
         SessionProfileView::Agentic,
         SessionProfileView::PureReasoning,
+        SessionProfileView::StructuredShot,
     ]) {
         assert_eq!(row.binding, "fixture");
         assert_eq!(row.profile, expected_profile);
@@ -259,12 +259,8 @@ async fn discover_adaptations_cover_manifest_entries_and_fixture() {
             CapabilitySupport::Supported
         );
         assert_eq!(
-            row.one_shot_support.output_schema,
-            CapabilitySupport::ProtocolUnsupported
-        );
-        assert_eq!(
-            row.one_shot_support.deadline,
-            CapabilitySupport::ProtocolUnsupported
+            row.structured_shot_support.output_schema,
+            CapabilitySupport::Supported
         );
     }
     assert!(scripted.catalog_available);
@@ -384,9 +380,8 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
                     "zeroToolSeal": "unobserved",
                     "destinationAttestation": "unobserved",
                 },
-                "oneShotSupport": {
+                "structuredShotSupport": {
                     "outputSchema": "unobserved",
-                    "deadline": "unobserved",
                 },
             }],
             "catalogAvailable": false,
@@ -456,7 +451,7 @@ fn contract_view_carries_static_permission_mode_without_callbacks() {
 }
 
 #[test]
-fn session_options_and_one_shot_views_parse_strictly() {
+fn session_options_and_structured_shot_views_parse_strictly() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<agents_hub_nshm::ModelSelectionView>();
     assert_send_sync::<agents_hub_nshm::TurnRequestView>();
@@ -479,7 +474,7 @@ fn session_options_and_one_shot_views_parse_strictly() {
     }
     let contract: agents_hub_nshm::ContractView =
         nsh_core::element::from_json(&serde_json::json!({
-            "profile": "one_shot",
+            "profile": "structured_shot",
             "cwd": "/tmp/session",
             "timeoutMs": 1500,
             "model": {"provider": "provider", "modelId": "model"}
@@ -496,7 +491,7 @@ fn session_options_and_one_shot_views_parse_strictly() {
     );
     let request: agents_hub_nshm::TurnRequestView =
         nsh_core::element::from_json(&serde_json::json!({
-            "profile": "one_shot",
+            "profile": "structured_shot",
             "prompt": "task",
             "outputSchema": {"type": "object"},
             "deadlineMs": 900
@@ -514,7 +509,7 @@ fn session_options_and_one_shot_views_parse_strictly() {
     assert!(error.0.contains("timeoutMs"), "unexpected: {}", error.0);
     let error =
         nsh_core::element::from_json::<agents_hub_nshm::TurnRequestView>(&serde_json::json!({
-            "profile": "one_shot",
+            "profile": "structured_shot",
             "prompt": "task",
             "deadlineMs": -1
         }))
@@ -1235,7 +1230,7 @@ async fn register_acp_agent_keeps_unknown_runtime_refusals_stable() {
     )
     .expect_err("unknown runtime pure reasoning support");
     assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
-    let error = AgentsHub::one_shot_support_for(
+    let error = AgentsHub::structured_shot_support_for(
         instance.clone(),
         unknown.clone(),
         SessionProfileView::Agentic,
@@ -1909,7 +1904,7 @@ fn probe_view_serializes_support_levels_without_host_details() {
             agents_hub::CapabilitySupport::Supported,
         )
         .into(),
-        one_shot_support: agents_hub::OneShotSupport::all(
+        structured_shot_support: agents_hub::StructuredShotSupport::all(
             agents_hub::CapabilitySupport::ProtocolUnsupported,
         )
         .into(),
@@ -1952,10 +1947,9 @@ fn probe_view_serializes_support_levels_without_host_details() {
         })
     );
     assert_eq!(
-        json["oneShotSupport"],
+        json["structuredShotSupport"],
         serde_json::json!({
             "outputSchema": "protocol_unsupported",
-            "deadline": "protocol_unsupported",
         })
     );
     assert_eq!(json["handshakeMs"], 12.5);

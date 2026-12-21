@@ -70,7 +70,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
         "capabilitySupportFor(runtime: RuntimeView, profile: SessionProfileView): CapabilitySupportView",
         "supportedProfiles(runtime: RuntimeView): (SessionProfileView)[]",
         "pureReasoningSupportFor(runtime: RuntimeView, profile: SessionProfileView): PureReasoningSupportView",
-        "oneShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): OneShotSupportView",
+        "structuredShotSupportFor(runtime: RuntimeView, profile: SessionProfileView): StructuredShotSupportView",
         "probeFor(runtime: RuntimeView, profile: SessionProfileView): Promise<ProbeView>",
         "listModels(runtime: RuntimeView): Promise<ModelCatalogView>",
         "openSession(runtime: RuntimeView, contract: ContractView): Promise<Session>",
@@ -107,7 +107,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
     );
     assert!(
         dts.contains(
-            "export type SessionProfileView = \"agentic\" | \"pure_reasoning\" | \"one_shot\";"
+            "export type SessionProfileView = \"agentic\" | \"pure_reasoning\" | \"structured_shot\";"
         ),
         "missing SessionProfileView union declaration:\n{dts}"
     );
@@ -171,15 +171,12 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "driver?: string | null;",
                 "support: CapabilitySupportView;",
                 "pureReasoningSupport: PureReasoningSupportView;",
-                "oneShotSupport: OneShotSupportView;",
+                "structuredShotSupport: StructuredShotSupportView;",
             ],
         ),
         (
-            "OneShotSupportView",
-            &[
-                "outputSchema: CapabilitySupport;",
-                "deadline: CapabilitySupport;",
-            ],
+            "StructuredShotSupportView",
+            &["outputSchema: CapabilitySupport;"],
         ),
         (
             "ProbeView",
@@ -191,7 +188,7 @@ fn opaque_declaration_surface_has_only_the_two_classes() {
                 "support: CapabilitySupportView;",
                 "supportedProfiles: (SessionProfileView)[];",
                 "pureReasoningSupport: PureReasoningSupportView;",
-                "oneShotSupport: OneShotSupportView;",
+                "structuredShotSupport: StructuredShotSupportView;",
                 "handshakeMs: number;",
             ],
         ),

@@ -13,8 +13,8 @@ use crate::refusal::{Refusal, Refused};
 use crate::supervise::Supervisor;
 use crate::{
     Attestation, Capabilities, CapabilitySupportSet, Driver, FrameSink, ModelCatalog,
-    OneShotSupport, PermissionMode, ProbeReport, PureReasoningSupport, Session, SessionHandle,
-    SessionOptions, SessionProfile, Transport, TurnOutcome, TurnRequest,
+    PermissionMode, ProbeReport, PureReasoningSupport, Session, SessionHandle, SessionOptions,
+    SessionProfile, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
 };
 
 pub(crate) const MAX_TURN_TIMEOUT: Duration = Duration::from_millis(3_600_000);
@@ -52,6 +52,8 @@ impl AgentsHub {
         hub.register_driver(Arc::new(crate::DshDriver::default()));
         #[cfg(feature = "omp-rpc")]
         hub.register_driver(Arc::new(crate::OmpRpcDriver::new()));
+        #[cfg(feature = "omp-structured-shot")]
+        hub.register_driver(Arc::new(crate::OmpStructuredShotDriver::new()));
         #[cfg(feature = "pi-rpc")]
         hub.register_driver(Arc::new(crate::PiRpcDriver::default()));
         hub
@@ -338,17 +340,19 @@ impl AgentsHub {
             .pure_reasoning_support())
     }
 
-    /// Returns the OneShot-scoped support levels of the driver bound to `profile`.
+    /// Returns the StructuredShot-scoped support of the driver bound to `profile`.
     ///
     /// # Errors
     /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without
     /// a binding owning the profile or a driver admitting it.
-    pub fn one_shot_support_for(
+    pub fn structured_shot_support_for(
         &self,
         runtime: &RuntimeHandle,
         profile: SessionProfile,
-    ) -> Result<OneShotSupport, Refused> {
-        Ok(self.profile_driver(runtime, profile)?.one_shot_support())
+    ) -> Result<StructuredShotSupport, Refused> {
+        Ok(self
+            .profile_driver(runtime, profile)?
+            .structured_shot_support())
     }
 
     /// Performs the driver handshake for the binding owning `profile`.
@@ -465,15 +469,20 @@ impl Session for BoundedSession {
         request: TurnRequest,
         sink: &dyn FrameSink,
     ) -> Result<TurnOutcome, Refused> {
-        if let TurnRequest::OneShot(task) = &request
-            && (task.deadline.is_zero() || task.deadline > MAX_TURN_TIMEOUT)
+        if let TurnRequest::StructuredShot(task) = &request
+            && task
+                .deadline
+                .is_some_and(|deadline| deadline.is_zero() || deadline > MAX_TURN_TIMEOUT)
         {
             return Err(Refusal::InvalidInput.into());
         }
         let bound = match (self.timeout, &request) {
-            (Some(timeout), TurnRequest::OneShot(task)) => Some(timeout.min(task.deadline)),
+            (Some(timeout), TurnRequest::StructuredShot(task)) => Some(
+                task.deadline
+                    .map_or(timeout, |deadline| timeout.min(deadline)),
+            ),
             (Some(timeout), _) => Some(timeout),
-            (None, TurnRequest::OneShot(task)) => Some(task.deadline),
+            (None, TurnRequest::StructuredShot(task)) => task.deadline,
             (None, _) => None,
         };
         let deadline = bound.map(|bound| tokio::time::Instant::now() + bound);
@@ -569,6 +578,9 @@ pub fn same_transport(a: &Transport, b: &Transport) -> bool {
         (Transport::Acp { .. }, Transport::Acp { .. }) => true,
         (Transport::NativeSdk { sdk: x, .. }, Transport::NativeSdk { sdk: y, .. }) => x == y,
         (Transport::Rpc { protocol: x, .. }, Transport::Rpc { protocol: y, .. }) => x == y,
+        (Transport::Headless { protocol: x, .. }, Transport::Headless { protocol: y, .. }) => {
+            x == y
+        }
         _ => false,
     }
 }
@@ -579,8 +591,8 @@ mod tests {
     use crate::manifest::{CatalogBinding, ProfileBinding};
     use crate::refusal::Refused;
     use crate::{
-        CapabilitySupport, CatalogSource, DriverId, ModelCatalog, OneShotSupport,
-        PureReasoningSupport, Refusal, Session, SessionOptions,
+        CapabilitySupport, CatalogSource, DriverId, ModelCatalog, PureReasoningSupport, Refusal,
+        Session, SessionOptions, StructuredShotSupport,
     };
 
     fn acp_transport() -> Transport {
@@ -627,7 +639,7 @@ mod tests {
         profiles: Vec<SessionProfile>,
         declared: Capabilities,
         pure_reasoning: PureReasoningSupport,
-        one_shot: OneShotSupport,
+        structured_shot: StructuredShotSupport,
         catalogs: Vec<CatalogSource>,
         open_code: Option<Refusal>,
     }
@@ -638,6 +650,7 @@ mod tests {
             match self.transport {
                 Transport::Acp { .. } => DriverId::Acp,
                 Transport::Rpc { .. } => DriverId::OmpRpc,
+                Transport::Headless { .. } => DriverId::OmpStructuredShot,
                 Transport::NativeSdk { .. } => DriverId::Codex,
             }
         }
@@ -658,8 +671,8 @@ mod tests {
             self.pure_reasoning
         }
 
-        fn one_shot_support(&self) -> OneShotSupport {
-            self.one_shot
+        fn structured_shot_support(&self) -> StructuredShotSupport {
+            self.structured_shot
         }
 
         fn supports_catalog(&self, source: CatalogSource) -> bool {
@@ -680,7 +693,7 @@ mod tests {
                 support: self.support(),
                 supported_profiles: self.profiles.clone(),
                 pure_reasoning_support: self.pure_reasoning,
-                one_shot_support: self.one_shot,
+                structured_shot_support: self.structured_shot,
                 handshake: Duration::ZERO,
             })
         }
@@ -725,7 +738,7 @@ mod tests {
                 ..Capabilities::default()
             },
             pure_reasoning: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
-            one_shot: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             catalogs: Vec::new(),
             open_code,
         }
@@ -741,7 +754,7 @@ mod tests {
                 ..Capabilities::default()
             },
             pure_reasoning: PureReasoningSupport::all(CapabilitySupport::Supported),
-            one_shot: OneShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             catalogs: vec![CatalogSource::OmpRpcAvailableModels],
             open_code,
         }
@@ -775,9 +788,9 @@ mod tests {
             PureReasoningSupport::all(CapabilitySupport::Supported)
         );
         assert_eq!(
-            hub.one_shot_support_for(&runtime, SessionProfile::Agentic)
+            hub.structured_shot_support_for(&runtime, SessionProfile::Agentic)
                 .expect("one shot support"),
-            OneShotSupport::all(CapabilitySupport::ProtocolUnsupported)
+            StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported)
         );
         assert_eq!(
             hub.supported_profiles(&runtime)
@@ -785,7 +798,7 @@ mod tests {
             vec![SessionProfile::Agentic, SessionProfile::PureReasoning]
         );
         assert_eq!(
-            hub.capabilities_for(&runtime, SessionProfile::OneShot)
+            hub.capabilities_for(&runtime, SessionProfile::StructuredShot)
                 .expect_err("missing binding")
                 .code,
             Refusal::Unsupported
@@ -818,7 +831,7 @@ mod tests {
         assert_eq!(report.profile, SessionProfile::PureReasoning);
         assert_eq!(report.driver, DriverId::OmpRpc);
         assert_eq!(
-            hub.probe_for(&runtime, SessionProfile::OneShot)
+            hub.probe_for(&runtime, SessionProfile::StructuredShot)
                 .await
                 .expect_err("missing binding")
                 .code,
@@ -858,7 +871,7 @@ mod tests {
         let error = hub
             .open_session(
                 &runtime,
-                SessionOptions::new(cwd.path()).with_profile(SessionProfile::OneShot),
+                SessionOptions::new(cwd.path()).with_profile(SessionProfile::StructuredShot),
             )
             .await
             .err()

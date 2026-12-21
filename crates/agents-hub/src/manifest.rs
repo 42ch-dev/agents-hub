@@ -430,7 +430,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing host {id}"))
         };
         let omp = entry("omp");
-        assert_eq!(omp.bindings.len(), 2);
+        assert_eq!(omp.bindings.len(), 3);
         assert_eq!(omp.bindings[0].id, "acp");
         assert_eq!(omp.bindings[0].profiles, vec![SessionProfile::Agentic]);
         assert_eq!(
@@ -451,6 +451,35 @@ mod tests {
                 args: Vec::new(),
             }
         );
+        assert_eq!(omp.bindings[2].id, "structured_shot");
+        assert_eq!(
+            omp.bindings[2].profiles,
+            vec![SessionProfile::StructuredShot]
+        );
+        assert_eq!(
+            omp.bindings[2].transport,
+            Transport::Headless {
+                protocol: "omp-headless".to_owned(),
+                args: [
+                    "-p",
+                    "--mode",
+                    "json",
+                    "--output-schema-mode",
+                    "strict",
+                    "--no-session",
+                    "--no-tools",
+                    "--no-extensions",
+                    "--no-skills",
+                    "--no-rules",
+                    "--no-context-files",
+                    "--no-lsp",
+                    "--no-title",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            }
+        );
         assert_eq!(
             omp.catalog,
             Some(CatalogBinding {
@@ -461,7 +490,7 @@ mod tests {
         let codex = entry("codex");
         assert_eq!(
             codex.bindings[0].profiles,
-            vec![SessionProfile::Agentic, SessionProfile::OneShot]
+            vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
         );
         assert_eq!(
             codex.catalog,
@@ -509,7 +538,7 @@ mod tests {
         for bindings in [
             "[]",
             r#"[{"id":"agentic","profiles":[],"transport":{"acp":{"args":[]}}}]"#,
-            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["one_shot"],"transport":{"acp":{"args":[]}}}]"#,
+            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["structured_shot"],"transport":{"acp":{"args":[]}}}]"#,
             r#"[{"id":"a","profiles":["agentic","agentic"],"transport":{"acp":{"args":[]}}}]"#,
             r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"b","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
             r#"[{"id":" ","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]"#,
@@ -526,7 +555,7 @@ mod tests {
         let empty = Manifest::parse(&entry_json("[]")).expect_err("empty bindings");
         assert!(matches!(empty, ManifestError::EmptyBindings(id) if id == "host"));
         let duplicate = Manifest::parse(&entry_json(
-            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["one_shot"],"transport":{"acp":{"args":[]}}}]"#,
+            r#"[{"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},{"id":"a","profiles":["structured_shot"],"transport":{"acp":{"args":[]}}}]"#,
         ))
         .expect_err("duplicate binding id");
         assert!(matches!(duplicate, ManifestError::DuplicateBindingId(id) if id == "a"));
@@ -578,7 +607,7 @@ mod tests {
         };
         assert_eq!(base.over(&override_).expect("inherit"), base);
 
-        let replacement_binding = acp_binding("other", &[SessionProfile::OneShot]);
+        let replacement_binding = acp_binding("other", &[SessionProfile::StructuredShot]);
         let layered = base
             .over(&Entry {
                 id: "host".to_owned(),
@@ -740,7 +769,7 @@ mod tests {
         let duplicate_binding = Manifest::parse_overrides(
             r#"{"version":2,"entries":[{"id":"host","bindings":[
                 {"id":"a","profiles":["agentic"],"transport":{"acp":{"args":[]}}},
-                {"id":"a","profiles":["one_shot"],"transport":{"acp":{"args":[]}}}
+                {"id":"a","profiles":["structured_shot"],"transport":{"acp":{"args":[]}}}
             ]}]}"#,
         )
         .expect_err("duplicate binding id refused");

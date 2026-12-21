@@ -69,7 +69,7 @@ impl Driver for LatencyDriver {
             support: self.support(),
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
-            one_shot_support: self.one_shot_support(),
+            structured_shot_support: self.structured_shot_support(),
             handshake: Duration::ZERO,
         })
     }

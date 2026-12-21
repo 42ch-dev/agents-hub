@@ -14,16 +14,16 @@ roles, platform support, the desktop workbench, and the workspace crate layout.
 | MSRV (rust-version) | `1.97` |
 | Rust edition | `2024` |
 | agents-hub default features | `none` |
-| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `all-drivers` |
-| agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `fixture` |
+| agents-hub features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
+| agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `fixture` |
 | nsh-core | `0.10.1` |
 
 ## Rust and Native Shell hosts
 
 | Host | Crate | Surface |
 |---|---|---|
-| Rust | `agents-hub` | Kernel contracts, manifest and discovery runtime, executable trust and opaque runtime handles, supervision and reclaim proofs, host traits, and feature-gated drivers (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, `all-drivers`). |
-| Native Shell | `agents-hub-nshm` | Opaque Native Shell 0.10 module exposing only `AgentsHub` and `Session`. It forwards driver features explicitly (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`) and adds the test-only `fixture` feature; there is no `all-drivers` feature. |
+| Rust | `agents-hub` | Kernel contracts, manifest and discovery runtime, executable trust and opaque runtime handles, supervision and reclaim proofs, host traits, and feature-gated drivers (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers`). |
+| Native Shell | `agents-hub-nshm` | Opaque Native Shell 0.10 module exposing only `AgentsHub` and `Session`. It forwards driver features explicitly (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`) and adds the test-only `fixture` feature; there is no `all-drivers` feature. |
 
 Choose the Rust crate `agents-hub` for Rust services, CLIs and applications that embed
 the kernel in-process. Choose `agents-hub-nshm` for Native Shell 0.10 apps that need the
@@ -47,9 +47,11 @@ probing are not fixed in this documentation pass.
 
 [`apps/workbench`](../apps/workbench/README.md) is the Native Shell 0.10 desktop
 acceptance app `dev.42ch.agents-hub.workbench` (manifest name `agents-hub-workbench`).
-It discovers runtimes, inspects capabilities, probes runtimes, and runs Agentic,
-PureReasoning and OneShot sessions with streaming frames, refusal cards and reclaim
-proofs.
+It discovers runtimes, inspects capabilities, probes runtimes, and runs Agentic
+and PureReasoning sessions with streaming frames, refusal cards and reclaim
+proofs. StructuredShot support in the Workbench is not yet available. The
+existing Workbench build targets the previous structured-output API and is not
+compatible with the new NSHM contract until its migration lands.
 
 Key paths:
 
@@ -59,21 +61,17 @@ Key paths:
 - `apps/workbench/src/workbench.tsx` — workbench component and session flows.
 - `apps/workbench/scripts/loopback-server.ts` — standalone loopback helper.
 
-Run from `apps/workbench`:
+The Workbench does not yet provide a StructuredShot workflow. Until its
+migration to the new NSHM contract lands, `nsh check`, `nsh test --release` and
+`nsh dev` are not documented here as a working StructuredShot path.
 
-```sh
-nsh check
-nsh test --release
-nsh dev
-```
-
-`nsh dev` launches the native macOS host with hot reload. The app's zero-cost
-Loopback/Mock mode uses the standalone helper `apps/workbench/scripts/loopback-server.ts`,
-which binds `127.0.0.1` only and speaks deterministic OpenAI/Anthropic frames. The app
-grants only `${dataDir}` filesystem writes plus the optional
-`AGENTS_HUB_LOOPBACK_BASE_URL` and `AGENTS_HUB_LOOPBACK_MODEL` environment variables.
-The app manifest enables `agents-hub-nshm` features `acp`, `claude`, `codex`, `dsh`,
-`omp-rpc`, `pi-rpc` and `fixture`.
+The app's zero-cost Loopback/Mock mode uses the standalone helper
+`apps/workbench/scripts/loopback-server.ts`, which binds `127.0.0.1` only and
+speaks deterministic OpenAI/Anthropic frames. The app grants only `${dataDir}`
+filesystem writes plus the optional `AGENTS_HUB_LOOPBACK_BASE_URL` and
+`AGENTS_HUB_LOOPBACK_MODEL` environment variables. The app manifest enables
+`agents-hub-nshm` features `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc` and
+`fixture`.
 
 ## Workspace crate map
 

@@ -677,7 +677,10 @@ mod tests {
                 .map(|binding| binding.id.as_str()),
             Some("pure_reasoning")
         );
-        assert_eq!(verified.binding_for_profile(SessionProfile::OneShot), None);
+        assert_eq!(
+            verified.binding_for_profile(SessionProfile::StructuredShot),
+            None
+        );
         let resolved_catalog = verified.catalog_binding().expect("catalog binding");
         assert_eq!(resolved_catalog.binding, "pure_reasoning");
         assert_eq!(

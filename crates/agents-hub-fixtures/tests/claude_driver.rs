@@ -794,18 +794,18 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
         Refusal::Unsupported
     );
     // The refusal did not disturb the supervised session.
-    let one_shot = session
+    let structured_shot = session
         .turn(
-            TurnRequest::OneShot(agents_hub::OneShotTask {
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
                 prompt: "still alive".to_owned(),
                 output_schema: json!({"type": "object"}),
-                deadline: Duration::from_secs(5),
+                deadline: Some(Duration::from_secs(5)),
             }),
             &recorder,
         )
         .await
         .expect_err("one-shot is unsupported on claude");
-    assert_eq!(one_shot.code, Refusal::Unsupported);
+    assert_eq!(structured_shot.code, Refusal::Unsupported);
     let outcome = session
         .turn(
             TurnRequest::Agentic {
@@ -1289,7 +1289,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
         (
             "one shot resume",
             SessionOptions::new(PathBuf::new())
-                .with_profile(agents_hub::SessionProfile::OneShot)
+                .with_profile(agents_hub::SessionProfile::StructuredShot)
                 .with_resume(Some("valid-resume-token".to_owned())),
         ),
     ];

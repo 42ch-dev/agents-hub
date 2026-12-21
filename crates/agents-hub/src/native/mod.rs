@@ -6,6 +6,7 @@
         feature = "codex",
         feature = "dsh",
         feature = "omp-rpc",
+        feature = "omp-structured-shot",
         feature = "pi-rpc"
     )),
     allow(dead_code)
@@ -17,6 +18,7 @@ mod agentic;
     feature = "claude",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc"
 ))]
 mod providers;
@@ -35,6 +37,7 @@ pub use providers::dsh::{DshApi, DshDriver, DshModelConfig, DshSession};
     feature = "claude",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc"
 ))]
 #[path = "shared/drivers.rs"]
@@ -50,6 +53,8 @@ mod shared;
 pub use providers::omp_rpc::OmpRpcTimeouts;
 #[cfg(feature = "omp-rpc")]
 pub use providers::omp_rpc::{OmpRpcCatalogDriver, OmpRpcDriver, OmpRpcSession};
+#[cfg(feature = "omp-structured-shot")]
+pub use providers::omp_structured_shot::{OmpStructuredShotDriver, OmpStructuredShotSession};
 #[cfg(feature = "pi-rpc")]
 pub use providers::pi_rpc::PiRpcTimeouts;
 #[cfg(feature = "pi-rpc")]

@@ -175,7 +175,7 @@ fn verify_resolves_bindings_and_catalog_binding() {
     );
     assert!(
         verified
-            .binding_for_profile(SessionProfile::OneShot)
+            .binding_for_profile(SessionProfile::StructuredShot)
             .is_none()
     );
     let bound = verified.catalog_binding().expect("catalog binding");
@@ -210,7 +210,7 @@ fn verify_rejects_invalid_routes_as_invalid_input() {
                 },
                 ProfileBinding {
                     id: "a".to_owned(),
-                    profiles: vec![SessionProfile::OneShot],
+                    profiles: vec![SessionProfile::StructuredShot],
                     transport: rpc(),
                 },
             ],

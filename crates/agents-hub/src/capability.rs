@@ -113,30 +113,26 @@ impl PureReasoningSupport {
     }
 }
 
-/// OneShot-scoped support levels for structured output and deadline bounds.
+/// StructuredShot-scoped support for schema-constrained output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OneShotSupport {
+pub struct StructuredShotSupport {
     /// The session returns a response matching the requested JSON Schema.
     pub output_schema: CapabilitySupport,
-    /// The session enforces the caller-supplied deadline.
-    pub deadline: CapabilitySupport,
 }
 
-impl OneShotSupport {
-    /// Returns a set with both levels set to `level`.
+impl StructuredShotSupport {
+    /// Returns a support set with the output schema level set to `level`.
     #[must_use]
     pub const fn all(level: CapabilitySupport) -> Self {
         Self {
             output_schema: level,
-            deadline: level,
         }
     }
 
-    /// Returns true when both OneShot support levels are `Supported`.
+    /// Returns true when structured output is `Supported`.
     #[must_use]
     pub const fn is_supported(&self) -> bool {
         matches!(self.output_schema, CapabilitySupport::Supported)
-            && matches!(self.deadline, CapabilitySupport::Supported)
     }
 }
 
@@ -306,28 +302,15 @@ mod tests {
     }
 
     #[test]
-    fn one_shot_support_checks_both_levels_and_serializes_snake_case() {
-        let supported = OneShotSupport::all(CapabilitySupport::Supported);
+    fn structured_shot_support_serializes_its_only_field() {
+        let supported = StructuredShotSupport::all(CapabilitySupport::Supported);
         assert!(supported.is_supported());
-        assert!(!OneShotSupport::all(CapabilitySupport::ProtocolUnsupported).is_supported());
-        assert!(
-            !OneShotSupport {
-                output_schema: CapabilitySupport::Supported,
-                deadline: CapabilitySupport::ProtocolUnsupported,
-            }
-            .is_supported()
-        );
-        let encoded = serde_json::to_value(supported).expect("serialize one shot support");
+        assert!(!StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported).is_supported());
+        let encoded = serde_json::to_value(supported).expect("serialize structured shot support");
+        assert_eq!(encoded, serde_json::json!({ "output_schema": "supported" }));
         assert_eq!(
-            encoded,
-            serde_json::json!({
-                "output_schema": "supported",
-                "deadline": "supported",
-            })
-        );
-        assert_eq!(
-            serde_json::from_value::<OneShotSupport>(encoded)
-                .expect("deserialize one shot support"),
+            serde_json::from_value::<StructuredShotSupport>(encoded)
+                .expect("deserialize structured shot support"),
             supported
         );
     }
@@ -418,8 +401,8 @@ mod tests {
         let s = CapabilitySupport::Supported;
         let n = CapabilitySupport::NotImplemented;
         let p = CapabilitySupport::ProtocolUnsupported;
-        let no_shot = OneShotSupport::all(p);
-        let yes_shot = OneShotSupport::all(s);
+        let no_shot = StructuredShotSupport::all(p);
+        let yes_shot = StructuredShotSupport::all(s);
         let row =
             |streaming, cancel, permission_policy, mcp_injection, resume| CapabilitySupportSet {
                 streaming,
@@ -441,7 +424,7 @@ mod tests {
             CapabilitySupportSet,
             Vec<SessionProfile>,
             PureReasoningSupport,
-            OneShotSupport,
+            StructuredShotSupport,
             Vec<CatalogSource>,
             &'a dyn Driver,
         );
@@ -463,14 +446,14 @@ mod tests {
                 row(s, s, n, s, s),
                 vec![SessionProfile::Agentic],
                 none,
-                no_shot,
+                StructuredShotSupport::all(n),
                 Vec::new(),
                 &claude,
             ),
             (
                 "codex",
                 row(s, s, s, s, s),
-                vec![SessionProfile::Agentic, SessionProfile::OneShot],
+                vec![SessionProfile::Agentic, SessionProfile::StructuredShot],
                 none,
                 yes_shot,
                 vec![CatalogSource::CodexModelList],
@@ -504,7 +487,7 @@ mod tests {
                 &pi,
             ),
         ];
-        for (name, expected, profiles, pure_reasoning, one_shot, catalogs, driver) in cases {
+        for (name, expected, profiles, pure_reasoning, structured_shot, catalogs, driver) in cases {
             assert_eq!(driver.support(), expected, "{name} support()");
             assert_eq!(
                 driver.declared(),
@@ -522,9 +505,9 @@ mod tests {
                 "{name} pure_reasoning_support()"
             );
             assert_eq!(
-                driver.one_shot_support(),
-                one_shot,
-                "{name} one_shot_support()"
+                driver.structured_shot_support(),
+                structured_shot,
+                "{name} structured_shot_support()"
             );
             for source in [
                 CatalogSource::CodexModelList,

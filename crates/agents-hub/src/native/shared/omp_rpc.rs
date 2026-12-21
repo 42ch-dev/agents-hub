@@ -23,10 +23,10 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
-    Driver, DriverId, FrameSink, ModelCatalog, ModelInfo, OneShotSupport, ProbeReport,
-    ProviderInfo, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+    Driver, DriverId, FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -727,8 +727,8 @@ impl Driver for OmpRpcCatalogDriver {
         self.base().pure_reasoning_support()
     }
 
-    fn one_shot_support(&self) -> OneShotSupport {
-        self.base().one_shot_support()
+    fn structured_shot_support(&self) -> StructuredShotSupport {
+        self.base().structured_shot_support()
     }
 
     fn supports_catalog(&self, source: CatalogSource) -> bool {

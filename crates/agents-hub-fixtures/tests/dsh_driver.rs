@@ -1476,7 +1476,7 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
         (
             "one shot resume",
             SessionOptions::new(PathBuf::new())
-                .with_profile(SessionProfile::OneShot)
+                .with_profile(SessionProfile::StructuredShot)
                 .with_resume(Some("valid-resume-token".to_owned())),
         ),
         (

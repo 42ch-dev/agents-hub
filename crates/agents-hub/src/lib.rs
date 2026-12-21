@@ -4,9 +4,10 @@
 //! verifies runtime executables, issues opaque runtime handles, runs bounded
 //! sessions with ordered streaming frames, and proves process-tree reclaim on close.
 //! Drivers are feature-gated and disabled by default (`default = []`): `acp`,
-//! `claude`, `codex`, `dsh`, `omp-rpc`, `pi-rpc`, or `all-drivers` for all six. The
-//! built-in manifest declares 26 harness entries; opening a session requires both
-//! the matching driver feature and an installed, trusted executable.
+//! `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, or
+//! `all-drivers` for all seven. The built-in manifest declares 26 harness
+//! entries; opening a session requires both the matching driver feature and an
+//! installed, trusted executable.
 //!
 //! # Example
 //!
@@ -40,14 +41,15 @@ pub use adaptation::{
     collapse_verdicts,
 };
 pub use capability::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, OneShotSupport, PureReasoningSupport,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, PureReasoningSupport,
+    StructuredShotSupport,
 };
 pub use contracts::{
     AgenticSession, Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink,
-    McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, OneShotTask, PermissionMode,
-    ProbeReport, ProviderInfo, PureReasoning, Sdk, Session, SessionBounds, SessionOptions,
-    SessionProfile, SessionSeal, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage,
-    readonly_reason,
+    McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport,
+    ProviderInfo, PureReasoning, Sdk, Session, SessionBounds, SessionOptions, SessionProfile,
+    SessionSeal, StopReason, StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Usage, readonly_reason,
 };
 pub use handles::{
     FileId, RuntimeHandle, RuntimeRegistry, SessionHandle, TurnHandle, VerifiedBinding,
@@ -64,6 +66,7 @@ mod acp;
     feature = "codex",
     feature = "dsh",
     feature = "omp-rpc",
+    feature = "omp-structured-shot",
     feature = "pi-rpc"
 ))]
 mod native;
@@ -83,5 +86,7 @@ pub use native::{CodexCatalogDriver, CodexDriver, CodexSession};
 pub use native::{DshApi, DshDriver, DshModelConfig, DshSession, DshTimeouts};
 #[cfg(feature = "omp-rpc")]
 pub use native::{OmpRpcCatalogDriver, OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
+#[cfg(feature = "omp-structured-shot")]
+pub use native::{OmpStructuredShotDriver, OmpStructuredShotSession};
 #[cfg(feature = "pi-rpc")]
 pub use native::{PiRpcDriver, PiRpcSession, PiRpcTimeouts};

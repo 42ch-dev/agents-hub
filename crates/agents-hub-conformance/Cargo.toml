@@ -16,12 +16,13 @@ tokio.workspace = true
 tempfile.workspace = true
 
 [features]
-default = ["acp", "codex", "dsh", "omp-rpc", "pi-rpc"]
+default = ["acp", "codex", "dsh", "omp-rpc", "omp-structured-shot", "pi-rpc"]
 acp = ["agents-hub/acp"]
 codex = ["agents-hub/codex"]
 claude = ["agents-hub/claude"]
 dsh = ["agents-hub/dsh"]
 omp-rpc = ["agents-hub/omp-rpc"]
+omp-structured-shot = ["agents-hub/omp-structured-shot"]
 pi-rpc = ["agents-hub/pi-rpc"]
 real-binaries = []
 tier2 = ["real-binaries", "dep:agents-hub-loopback"]

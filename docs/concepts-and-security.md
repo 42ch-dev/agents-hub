@@ -18,7 +18,7 @@ permission policy only as the static `permissionMode` field (`"denyAll"` or
 the driver to declare `permission_policy: true` (`acp` and `codex`); requesting it on
 any other driver returns `UNSUPPORTED` before a session process is spawned.
 `permissionMode` and `model` are agentic-only overrides; on non-agentic profiles
-(`pure_reasoning`, `one_shot`) an omitted or explicit `denyAll` is accepted, while
+(`pure_reasoning`, `structured_shot`) an omitted or explicit `denyAll` is accepted, while
 `allowAll` and `model` are rejected with `INVALID_INPUT`.
 
 Driver-specific behavior:
@@ -46,34 +46,35 @@ by `same_transport` (`UNSUPPORTED` when absent), and checks
 absent). A host's `AgentsHub::supported_profiles(runtime)` returns every verified
 binding profile admitted by a registered driver in `SessionProfile::ALL` order. The
 five core capabilities are `streaming`, `cancel`, `permission_policy`,
-`mcp_injection` and `resume`; PureReasoning and OneShot support are separate
+`mcp_injection` and `resume`; PureReasoning and StructuredShot support are separate
 profile-scoped metadata (`PureReasoningSupport` with `zero_tool_seal` and
-`destination_attestation`; `OneShotSupport` with `output_schema` and `deadline`).
+`destination_attestation`; `StructuredShotSupport` with `output_schema`). A StructuredShot
+turn may carry an optional deadline; deadline enforcement is not a support level.
 
 `Driver::supported_profiles()` defaults to deriving each profile from the driver's
 declaration in `SessionProfile::ALL` order: `agentic` when `declared()` covers
 `AgenticSession::required_capabilities()`, `pure_reasoning` when it covers
 `PureReasoning::required_capabilities()` and
-`pure_reasoning_support().is_supported()` (both levels `supported`), and `one_shot`
-when it covers `OneShotTask::required_capabilities()` and
-`one_shot_support().is_supported()` (both levels `supported`). Built-in drivers
+`pure_reasoning_support().is_supported()` (both levels `supported`), and
+`structured_shot` when it covers `StructuredShotTask::required_capabilities()` and
+`structured_shot_support().is_supported()` (`output_schema` is `supported`). Built-in drivers
 override it with their honest profile set:
 
 | Profile | Built-in drivers | Purpose |
 |---|---|---|
 | `agentic` | `acp`, `claude`, `codex`, `dsh`, `pi-rpc` | Resident multi-turn agent session with optional permission mode, timeout and model override (model requires `codex`). |
 | `pure_reasoning` | `omp-rpc` only | Sealed zero-tool, zero-context reasoning turn bound to caller consent. |
-| `one_shot` | `codex` only | Bounded stateless structured-execution task with an output schema and deadline. |
+| `structured_shot` | `codex`, `omp-structured-shot` | Stateless structured-execution task with an output schema and optional per-turn deadline. |
 
 `omp-rpc` declares `supported_profiles() == [pure_reasoning]`, so `agentic` is refused
 for it without any `DriverId` special case. `PureReasoningSupport` reports
 `zero_tool_seal` and `destination_attestation` as `supported` for `omp-rpc` and
 `protocol_unsupported` for every other built-in driver; only `omp-rpc` includes
-`pure_reasoning`. `OneShotSupport` reports `output_schema` and `deadline` as
-`supported` for `codex` and `protocol_unsupported` for every other built-in driver;
-only `codex` includes `one_shot`. `model_selection` is supported only by `codex`.
-`AgentsHub::capabilities_for`, `capability_support_for`,
-`pure_reasoning_support_for`, `one_shot_support_for`, `probe_for` and the host-level
+`pure_reasoning`. `StructuredShotSupport` reports `output_schema` as `supported` for
+`codex` and `omp-structured-shot`; `claude` reports `not_implemented`, and the other
+built-in drivers report `protocol_unsupported`. `model_selection` is supported only by
+`codex`. `AgentsHub::capabilities_for`, `capability_support_for`,
+`pure_reasoning_support_for`, `structured_shot_support_for`, `probe_for` and the host-level
 `supported_profiles` expose the same synchronous metadata (or profile-routed probe)
 with the same refusals as the binding and driver lookup.
 
@@ -111,14 +112,15 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
 - `timeout` / `timeoutMs` must be non-zero and at most `3_600_000` milliseconds
   (one hour). A turn that exceeds its bound refuses `TIMEOUT` after cancel/reclaim.
 - `permission_mode` and `model` are agentic-only overrides: on `pure_reasoning` and
-  `one_shot`, an omitted or explicit `denyAll` is accepted, while `allowAll` or any
+  `structured_shot`, an omitted or explicit `denyAll` is accepted, while `allowAll` or any
   `model` returns `INVALID_INPUT`.
 - `model` (`{ provider?, modelId }`) requires a driver with `supports_model_selection`
   (`codex` only); otherwise `UNSUPPORTED`.
-- `one_shot` turns carry an `outputSchema` and a deadline (the Native Shell boundary
-  accepts `deadlineMs` in `1..=3_600_000`); `OneShotSupport` reports the separate
-  `output_schema` and `deadline` levels (`supported` for `codex` only). For pure
-  reasoning, `consent` is required and `deadlineMs` is rejected.
+- `structured_shot` turns carry an `outputSchema` and an optional deadline (the Native
+  Shell boundary accepts `deadlineMs` in `1..=3_600_000`). A missing task deadline uses
+  the session timeout when present; with neither bound, the turn runs without a
+  deadline. `StructuredShotSupport` reports only `output_schema`. For pure reasoning,
+  `consent` is required and `deadlineMs` is rejected.
 
 ## Loopback zero-cost mode
 
@@ -149,13 +151,27 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
   opaque `RuntimeView { handle, entry }` values. Declarations reject fields such as
   `command`, `shell`, `path`, `exec`, `spawn`, `environ`, `credential` and `pid`;
   runtime tokens are shape-checked 32-hex handles minted by the kernel registry.
-- **Credential zero-touch:** child processes receive only a safe environment
-  allowlist. ACP base allowlist: `PATH`, `HOME`, `USER`, `LANG`, `LC_ALL`, `LC_CTYPE`,
-  `TERM`, `TMPDIR`, `SHELL`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`; custom ACP `env_keys`
-  must be validated variable names, and base names plus `FIXTURE_`, `LD_` and `DYLD_`
-  prefixes are reserved. `agents-hub` does not copy credential files; harnesses own
-  their credentials (Codex credential refresh requests are refused as owned by the
-  harness).
+- **Credential zero-touch:** child processes receive only the shared non-secret
+  environment allowlist declared by `ENV_ALLOWLIST` in
+  `crates/agents-hub/src/supervise/env.rs` (authoritative): `PATH`, `TMPDIR`, `TMP`,
+  `LANG`, `LC_ALL`, `LC_CTYPE`, `HOME`, `USER`, `SHELL`, `TERM`,
+  `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
+  `XDG_RUNTIME_DIR`, `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY`, `https_proxy`,
+  `ALL_PROXY`, `all_proxy`, `NO_PROXY`, `no_proxy`, `SSL_CERT_FILE`,
+  `SSL_CERT_DIR`, `OMP_AGENT_DIR`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `DSH_HOME`
+  and `PI_CODING_AGENT_DIR`. Non-UTF-8 proxy values and values containing `@`,
+  whitespace or control characters are omitted. Custom ACP `env_keys` are limited
+  to explicitly approved non-secret extension names; base names plus `FIXTURE_`,
+  `LD_` and `DYLD_` namespaces are reserved. `agents-hub` does not copy credential
+  files; harnesses own their credentials (Codex credential refresh requests are
+  refused as owned by the harness).
+- **omp StructuredShot isolation:** the `omp` `headless` binding launches one fresh
+  process per turn with a private `0700` guard directory, a `0600` schema file and an
+  isolated `0700` `HOME`. On top of the shared allowlist, host `HOME`, all five XDG
+  entries and `OMP_AGENT_DIR` are removed, and `PI_CODING_AGENT_DIR` is not forwarded;
+  the child instead receives the private `HOME`. The prompt goes only to stdin, and
+  only the final valid `yield` payload becomes a frame. Live authenticated yield and
+  auth-environment behavior remain unverified.
 - **Process supervision and reclaim:** driver child processes run in supervised process
   groups. `cancel` is cooperative; session close runs a bounded termination ladder
   (including escalation to `SIGKILL` when needed) and returns a `ReclaimProof` /

@@ -13,9 +13,10 @@ use agents_hub::supervise::Supervisor;
 use agents_hub::{
     AcpDriver, AgentsHub, Capabilities, CapabilitySupport, CatalogBinding, CatalogSource,
     ClaudeDriver, CodexDriver, Driver, DriverId, DshDriver, FrameSink, McpServer, McpTransport,
-    ModelInfo, ModelSelection, OmpRpcDriver, OneShotTask, PermissionMode, PiRpcDriver,
-    ProfileBinding, ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, readonly_reason,
+    ModelInfo, ModelSelection, OmpRpcDriver, PermissionMode, PiRpcDriver, ProfileBinding,
+    ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
+    SessionProfile, StopReason, StructuredShotTask, Transport, TurnFrame, TurnRequest,
+    readonly_reason,
 };
 use tempfile::TempDir;
 
@@ -24,7 +25,7 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 fn codex_bindings() -> Vec<ProfileBinding> {
     vec![ProfileBinding {
         id: "agentic".to_owned(),
-        profiles: vec![SessionProfile::Agentic, SessionProfile::OneShot],
+        profiles: vec![SessionProfile::Agentic, SessionProfile::StructuredShot],
         transport: Transport::NativeSdk {
             sdk: agents_hub::Sdk::Codex,
             args: Vec::new(),
@@ -117,7 +118,7 @@ impl Fixture {
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> agents_hub::RuntimeHandle {
-        let manifest = Manifest::parse(r#"{"version":2,"entries":[{"id":"codex","command":"codex","bindings":[{"id":"agentic","profiles":["agentic","one_shot"],"transport":{"native_sdk":{"sdk":"codex"}}}],"catalog":{"binding":"agentic","source":"codex_model_list"}}]}"#).expect("fixture manifest");
+        let manifest = Manifest::parse(r#"{"version":2,"entries":[{"id":"codex","command":"codex","bindings":[{"id":"agentic","profiles":["agentic","structured_shot"],"transport":{"native_sdk":{"sdk":"codex"}}}],"catalog":{"binding":"agentic","source":"codex_model_list"}}]}"#).expect("fixture manifest");
         let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
         report
             .candidates
@@ -954,7 +955,7 @@ async fn probe_and_session_capabilities_are_honest() {
     assert_eq!(declared_support.resume, CapabilitySupport::Supported);
     assert_eq!(
         CodexDriver.supported_profiles(),
-        vec![SessionProfile::Agentic, SessionProfile::OneShot]
+        vec![SessionProfile::Agentic, SessionProfile::StructuredShot]
     );
     assert_eq!(
         CodexDriver.pure_reasoning_support(),
@@ -1132,7 +1133,7 @@ async fn codex_validates_transport_before_spawning() {
     let registry = RuntimeRegistry::new();
     let wrong_bindings = vec![ProfileBinding {
         id: "agentic".to_owned(),
-        profiles: vec![SessionProfile::Agentic, SessionProfile::OneShot],
+        profiles: vec![SessionProfile::Agentic, SessionProfile::StructuredShot],
         transport: Transport::NativeSdk {
             sdk: agents_hub::Sdk::Claude,
             args: Vec::new(),
@@ -1642,7 +1643,7 @@ async fn codex_model_mismatch_is_capability_unproven() {
 }
 
 #[tokio::test]
-async fn codex_one_shot_forwards_output_schema() {
+async fn codex_structured_shot_forwards_output_schema() {
     let _lock = lock_env();
     let fixture = Fixture::new("echo 1 1");
     let _env = FixtureEnv::set(&fixture, "echo 1 1");
@@ -1652,7 +1653,7 @@ async fn codex_one_shot_forwards_output_schema() {
         .open_with(
             &registry,
             &runtime,
-            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::OneShot),
+            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::StructuredShot),
         )
         .await
         .expect("open one-shot session");
@@ -1664,10 +1665,10 @@ async fn codex_one_shot_forwards_output_schema() {
     let recorder = Recorder::default();
     let outcome = session
         .turn(
-            TurnRequest::OneShot(OneShotTask {
+            TurnRequest::StructuredShot(StructuredShotTask {
                 prompt: "structured".to_owned(),
                 output_schema: schema.clone(),
-                deadline: Duration::from_secs(5),
+                deadline: Some(Duration::from_secs(5)),
             }),
             &recorder,
         )
@@ -1682,7 +1683,7 @@ async fn codex_one_shot_forwards_output_schema() {
 }
 
 #[tokio::test]
-async fn one_shot_is_unsupported_on_non_codex_drivers() {
+async fn structured_shot_is_unsupported_on_non_codex_drivers() {
     use std::os::unix::fs::PermissionsExt;
 
     let cwd = tempfile::tempdir().expect("cwd");
@@ -1730,18 +1731,18 @@ async fn one_shot_is_unsupported_on_non_codex_drivers() {
     ];
     for (driver, transport, id) in drivers {
         assert_eq!(driver.id(), id);
-        assert!(!driver.one_shot_support().is_supported(), "{id:?}");
+        assert!(!driver.structured_shot_support().is_supported(), "{id:?}");
         assert!(!driver.supports_model_selection(), "{id:?}");
         assert!(
             !driver
                 .supported_profiles()
-                .contains(&SessionProfile::OneShot),
+                .contains(&SessionProfile::StructuredShot),
             "{id:?}"
         );
         let hub = AgentsHub::with_drivers(vec![driver], cwd.path());
         let bindings = vec![ProfileBinding {
             id: "fixture".to_owned(),
-            profiles: vec![SessionProfile::Agentic, SessionProfile::OneShot],
+            profiles: vec![SessionProfile::Agentic, SessionProfile::StructuredShot],
             transport: transport.clone(),
         }];
         let verified = agents_hub::VerifiedRuntime::verify(
@@ -1755,7 +1756,7 @@ async fn one_shot_is_unsupported_on_non_codex_drivers() {
         let error = hub
             .open_session(
                 &handle,
-                SessionOptions::new(cwd.path()).with_profile(SessionProfile::OneShot),
+                SessionOptions::new(cwd.path()).with_profile(SessionProfile::StructuredShot),
             )
             .await
             .err()
@@ -1923,10 +1924,10 @@ async fn queued_turn_deadline_does_not_cancel_active_codex_turn() {
     let started = std::time::Instant::now();
     let error = session
         .turn(
-            TurnRequest::OneShot(OneShotTask {
+            TurnRequest::StructuredShot(StructuredShotTask {
                 prompt: "second".to_owned(),
                 output_schema: serde_json::json!({"type": "object"}),
-                deadline: Duration::from_millis(50),
+                deadline: Some(Duration::from_millis(50)),
             }),
             &second_recorder,
         )
@@ -1954,7 +1955,7 @@ async fn queued_turn_deadline_does_not_cancel_active_codex_turn() {
 }
 
 #[tokio::test]
-async fn invalid_one_shot_deadlines_refuse_in_hub_and_direct_codex_session() {
+async fn invalid_structured_shot_deadlines_refuse_in_hub_and_direct_codex_session() {
     let _lock = lock_env();
     {
         let fixture = Fixture::new("slow 600");
@@ -1987,15 +1988,15 @@ async fn invalid_one_shot_deadlines_refuse_in_hub_and_direct_codex_session() {
             let started = std::time::Instant::now();
             let error = session
                 .turn(
-                    TurnRequest::OneShot(OneShotTask {
+                    TurnRequest::StructuredShot(StructuredShotTask {
                         prompt: "invalid".to_owned(),
                         output_schema: serde_json::json!({"type": "object"}),
-                        deadline,
+                        deadline: Some(deadline),
                     }),
                     &Recorder::default(),
                 )
                 .await
-                .expect_err("invalid OneShot deadline must refuse through the hub");
+                .expect_err("invalid StructuredShot deadline must refuse through the hub");
             assert_eq!(error.code, Refusal::InvalidInput);
             assert!(
                 started.elapsed() < Duration::from_millis(200),
@@ -2023,28 +2024,29 @@ async fn invalid_one_shot_deadlines_refuse_in_hub_and_direct_codex_session() {
             .open_with(
                 &registry,
                 &runtime,
-                SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::OneShot),
+                SessionOptions::new(fixture.home.clone())
+                    .with_profile(SessionProfile::StructuredShot),
             )
             .await
             .expect("open direct one-shot session");
         for deadline in [Duration::ZERO, Duration::from_millis(3_600_001)] {
             let error = session
                 .turn(
-                    TurnRequest::OneShot(OneShotTask {
+                    TurnRequest::StructuredShot(StructuredShotTask {
                         prompt: "invalid".to_owned(),
                         output_schema: serde_json::json!({"type": "object"}),
-                        deadline,
+                        deadline: Some(deadline),
                     }),
                     &Recorder::default(),
                 )
                 .await
-                .expect_err("invalid OneShot deadline must refuse directly");
+                .expect_err("invalid StructuredShot deadline must refuse directly");
             assert_eq!(error.code, Refusal::InvalidInput);
         }
         let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
         assert!(
             !requests.contains("turn/start"),
-            "invalid direct OneShot deadline wrote turn/start: {requests}"
+            "invalid direct StructuredShot deadline wrote turn/start: {requests}"
         );
         session.close().await.expect("close direct session");
         assert_no_group_members(fixture_pid(&fixture)).await;
@@ -2451,7 +2453,7 @@ async fn codex_direct_open_validates_resume_and_mcp_before_spawn() {
         (
             "one shot resume",
             SessionOptions {
-                profile: SessionProfile::OneShot,
+                profile: SessionProfile::StructuredShot,
                 resume: Some("valid-resume-token".to_owned()),
                 ..SessionOptions::new(fixture.home.clone())
             },
