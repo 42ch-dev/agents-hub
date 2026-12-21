@@ -1227,6 +1227,7 @@ impl Session for OmpStructuredShotSession {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::hub::BoundedSession;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     use std::task::Poll;
@@ -1514,25 +1515,23 @@ exec sleep 60
     }
 
     async fn spawn_blocked_turn(
-        deadline: Option<Duration>,
-    ) -> (
-        Arc<OmpStructuredShotSession>,
-        TurnJoin,
-        Arc<Recorder>,
-        TempDir,
-    ) {
+        timeout: Option<Duration>,
+    ) -> (Arc<BoundedSession>, TurnJoin, Arc<Recorder>, TempDir) {
         let root = tempfile::tempdir().expect("fixture root");
         write_executable(root.path(), NON_READING_SCRIPT);
         let barrier = Arc::new(SpawnBarrier::default());
         barrier.release.notify_one();
-        let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
+        let session = Arc::new(BoundedSession::new(
+            Box::new(test_session(root.path(), Some(Arc::clone(&barrier)))),
+            timeout,
+        ));
         let recorder = Arc::new(Recorder::default());
         let turn_session = Arc::clone(&session);
         let turn_recorder = Arc::clone(&recorder);
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(
-                    request_with_prompt("x".repeat(1024 * 1024), deadline),
+                    request_with_prompt("x".repeat(1024 * 1024), None),
                     turn_recorder.as_ref(),
                 )
                 .await
@@ -1544,8 +1543,8 @@ exec sleep 60
         (session, turn, recorder, root)
     }
 
-    async fn assert_blocked_write_survives(deadline: Option<Duration>, elapsed: Duration) {
-        let (session, turn, recorder, _root) = spawn_blocked_turn(deadline).await;
+    async fn assert_blocked_write_survives(timeout: Option<Duration>, elapsed: Duration) {
+        let (session, turn, recorder, _root) = spawn_blocked_turn(timeout).await;
         tokio::time::advance(elapsed).await;
         tokio::task::yield_now().await;
         assert!(
@@ -1787,12 +1786,13 @@ exec sleep 60
     }
 
     #[tokio::test(start_paused = true)]
-    async fn long_blocked_write_uses_the_task_deadline() {
-        assert_blocked_write_survives(Some(Duration::from_secs(61)), Duration::from_secs(60)).await;
+    async fn long_blocked_write_uses_the_session_timeout() {
+        assert_blocked_write_survives(Some(Duration::from_secs(61)), Duration::from_secs(60))
+            .await;
     }
 
     #[tokio::test(start_paused = true)]
-    async fn short_direct_deadline_bounds_blocked_write() {
+    async fn short_session_timeout_bounds_blocked_write() {
         let (session, turn, recorder, _root) =
             spawn_blocked_turn(Some(Duration::from_millis(500))).await;
         for _ in 0..2 {
@@ -1801,7 +1801,7 @@ exec sleep 60
         }
         let error = tokio::time::timeout(WAIT_BUDGET, turn)
             .await
-            .expect("direct deadline did not bound the blocked prompt write")
+            .expect("session timeout did not bound the blocked prompt write")
             .expect("blocked-write turn join")
             .expect_err("blocked write must time out");
         assert_eq!(error.code, Refusal::Timeout);
@@ -1820,10 +1820,17 @@ exec sleep 60
         write_executable(root.path(), NON_READING_SCRIPT);
         let barrier = Arc::new(SpawnBarrier::default());
         barrier.release.notify_one();
-        let session = Arc::new(test_session(root.path(), Some(Arc::clone(&barrier))));
+        let session = Arc::new(BoundedSession::new(
+            Box::new(test_session(root.path(), Some(Arc::clone(&barrier)))),
+            Some(Duration::from_millis(500)),
+        ));
+        let raw = session
+            .as_any()
+            .downcast_ref::<OmpStructuredShotSession>()
+            .expect("bounded omp session inner");
         let recorder = Arc::new(Recorder::default());
 
-        let process = session.process.lock().await;
+        let process = raw.process.lock().await;
         let turn_session = Arc::clone(&session);
         let turn_recorder = Arc::clone(&recorder);
         let cancelled_turn = tokio::spawn(async move {
@@ -1832,12 +1839,12 @@ exec sleep 60
                 .await
         });
         tokio::task::yield_now().await;
-        assert!(session.active.load(Ordering::Acquire));
+        assert!(raw.active.load(Ordering::Acquire));
 
         let cancel_session = Arc::clone(&session);
         let cancel = tokio::spawn(async move { cancel_session.cancel().await });
         tokio::task::yield_now().await;
-        assert!(session.cancel_requested.load(Ordering::Acquire));
+        assert!(raw.cancel_requested.load(Ordering::Acquire));
         drop(process);
         let outcome = tokio::time::timeout(WAIT_BUDGET, cancelled_turn)
             .await
@@ -1856,7 +1863,7 @@ exec sleep 60
         let turn = tokio::spawn(async move {
             turn_session
                 .turn(
-                    request_with_prompt("x".repeat(1024 * 1024), Some(Duration::from_millis(500))),
+                    request_with_prompt("x".repeat(1024 * 1024), None),
                     turn_recorder.as_ref(),
                 )
                 .await
@@ -1881,7 +1888,7 @@ exec sleep 60
         }
         let error = tokio::time::timeout(WAIT_BUDGET, turn)
             .await
-            .expect("stale permit bypassed the reused session deadline")
+            .expect("stale permit bypassed the reused session timeout")
             .expect("reused-session join")
             .expect_err("reused blocked write must time out");
         assert_eq!(error.code, Refusal::Timeout);
