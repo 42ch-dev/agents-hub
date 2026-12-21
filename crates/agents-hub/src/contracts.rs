@@ -1018,8 +1018,6 @@ impl ModelCatalog {
 pub mod readonly_reason {
     /// The runtime owns every destination field (codex).
     pub const RUNTIME_MANAGED_DESTINATION: &str = "runtime_managed_destination";
-    /// The driver injects one pinned profile (DSH loopback).
-    pub const DRIVER_PINNED_DESTINATION: &str = "driver_pinned_destination";
 }
 
 /// A headless driver that probes and opens verified runtimes.

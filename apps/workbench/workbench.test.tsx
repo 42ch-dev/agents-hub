@@ -1569,7 +1569,7 @@ test("structured_shot turns send outputSchema without deadlineMs and agentic sen
   const session = {
     turn: async (request: unknown) => {
       requests.push(request);
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     close: async () => RECLAIM_PROOF,
   };
@@ -1674,7 +1674,7 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   const session = {
     turn: async (request: unknown) => {
       requests.push(request);
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     close: async () => RECLAIM_PROOF,
   };
@@ -2498,7 +2498,7 @@ test("event feed retains a bounded frame window in order and renders inside a Sc
   const session: FakeSession = {
     turn: async (_request, onFrame) => {
       for (const frame of emitted) onFrame?.(frame);
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     close: async () => RECLAIM_PROOF,
   };
@@ -3349,7 +3349,7 @@ test("sendPrompt refuses while a session is closing", async () => {
   const session: FakeSession = {
     turn: async () => {
       turnCalls += 1;
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     close: () => closeGate.promise,
   };
@@ -3460,7 +3460,7 @@ test("stale cancelTurn rejection does not set turnRefusal", async () => {
   const session: FakeSession = {
     turn: async () => {
       turnCalls += 1;
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     cancel: () => cancelGate.promise,
     close: async () => RECLAIM_PROOF,
@@ -3567,7 +3567,7 @@ test("resetTarget clears frames, outcome, reclaim and refusal state", async () =
   const session: FakeSession = {
     turn: async (_request, onFrame) => {
       onFrame?.({ kind: "text", seq: 1, delta: "hello" });
-      return { stop: { reason: "end_turn", code: null }, usage: null };
+      return { stop: { reason: "end_turn" }, usage: null };
     },
     close: async () => RECLAIM_PROOF,
   };

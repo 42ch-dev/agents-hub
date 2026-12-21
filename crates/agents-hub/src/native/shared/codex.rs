@@ -9,7 +9,7 @@ use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_model_id};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
-    TreeGuard,
+    TreeGuard, classify_reclaim, ensure_reclaimed,
 };
 #[cfg(feature = "codex")]
 use crate::{
@@ -661,25 +661,6 @@ async fn reclaim_handshake_failure(
         .await;
     before_drop();
     classify_reclaim(proof, cause)
-}
-
-fn classify_reclaim(proof: ReclaimProof, cause: Refused) -> Refused {
-    match ensure_reclaimed(proof) {
-        Ok(()) => cause,
-        Err(reclaim) => Refused {
-            source: Some(Box::new(cause)),
-            ..reclaim
-        },
-    }
-}
-
-fn ensure_reclaimed(proof: ReclaimProof) -> Result<(), Refused> {
-    use crate::supervise::{Cleanup, TreeExit};
-    match (&proof.tree_exit, &proof.cleanup) {
-        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
-        _ => Err(Refusal::ReclaimUnverified.into()),
-    }
 }
 
 /// A resident Codex thread.

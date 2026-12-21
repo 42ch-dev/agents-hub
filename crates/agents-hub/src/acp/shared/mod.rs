@@ -14,7 +14,7 @@ use tokio::process::ChildStdout;
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest, SpawnSpec,
-    StdioMode, Supervisor, TreeStdio,
+    StdioMode, Supervisor, TreeStdio, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
@@ -1070,15 +1070,6 @@ pub struct AcpSession {
     runtime: RuntimeHandle,
     closed: AtomicBool,
     close_proof: Mutex<Option<ReclaimProof>>,
-}
-
-fn ensure_reclaimed(proof: &ReclaimProof) -> Result<(), Refused> {
-    use crate::supervise::{Cleanup, TreeExit};
-    match (&proof.tree_exit, &proof.cleanup) {
-        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
-        _ => Err(Refusal::ReclaimUnverified.into()),
-    }
 }
 
 impl AcpSession {

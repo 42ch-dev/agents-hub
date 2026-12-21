@@ -256,6 +256,7 @@ async fn run_tier1_with_env(
             agents_hub::Sdk::Claude => {
                 return Err(Refusal::Unsupported);
             }
+            _ => return Err(Refusal::Unsupported),
         },
         Transport::Rpc { protocol, .. } if protocol == "omp-rpc" => {
             active_omp().ok_or(Refusal::Unsupported)?
@@ -266,6 +267,7 @@ async fn run_tier1_with_env(
         Transport::Rpc { .. } | Transport::Headless { .. } => {
             return Err(Refusal::Unsupported);
         }
+        _ => return Err(Refusal::Unsupported),
     };
 
     let registry = agents_hub::RuntimeRegistry::new();
@@ -1628,6 +1630,10 @@ async fn observe_and_reclaim_tree(
                 }
                 let remaining = deadline.saturating_duration_since(now);
                 tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+            }
+            _ => {
+                wait_failed = true;
+                break;
             }
         }
     }

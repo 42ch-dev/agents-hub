@@ -53,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Discovered::NotInstalled => not_installed += 1,
             Discovered::ProbeFailed(_) => probe_failed += 1,
             Discovered::UntrustedFile(_) => untrusted += 1,
+            _ => probe_failed += 1,
         }
     }
     println!(

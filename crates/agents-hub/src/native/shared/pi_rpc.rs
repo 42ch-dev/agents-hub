@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
+    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
@@ -31,7 +31,6 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
-use crate::native::lifecycle::ensure_reclaimed;
 use crate::refusal::host_auth_unavailable;
 
 const PROTOCOL: &str = "pi-rpc";

@@ -1,9 +1,12 @@
-//! Process-tree reclaim checks shared by native drivers.
+//! Process-tree reclaim checks shared by every driver and catalog path.
 
-use crate::supervise::{Cleanup, ReclaimProof, TreeExit};
+use std::borrow::Borrow;
+
+use super::{Cleanup, ReclaimProof, TreeExit};
 use crate::{Refusal, Refused};
 
-pub(crate) fn ensure_reclaimed(proof: &ReclaimProof) -> Result<(), Refused> {
+pub(crate) fn ensure_reclaimed(proof: impl Borrow<ReclaimProof>) -> Result<(), Refused> {
+    let proof = proof.borrow();
     match (&proof.tree_exit, &proof.cleanup) {
         (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
         (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),

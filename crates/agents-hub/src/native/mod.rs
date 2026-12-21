@@ -39,9 +39,6 @@ pub use providers::dsh::{DshDriver, DshSession};
 ))]
 #[path = "shared/drivers.rs"]
 pub(crate) mod drivers;
-#[cfg(any(feature = "codex", feature = "dsh", feature = "pi-rpc"))]
-#[path = "shared/lifecycle.rs"]
-pub(crate) mod lifecycle;
 #[cfg(feature = "codex")]
 #[path = "shared/codex.rs"]
 mod shared;

@@ -690,10 +690,6 @@ fn model_catalog_constructors_keep_the_customizable_invariant() {
         readonly_reason::RUNTIME_MANAGED_DESTINATION,
         "runtime_managed_destination"
     );
-    assert_eq!(
-        readonly_reason::DRIVER_PINNED_DESTINATION,
-        "driver_pinned_destination"
-    );
 }
 
 #[test]

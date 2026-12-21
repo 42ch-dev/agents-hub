@@ -100,7 +100,7 @@ filesystem writes plus the optional `AGENTS_HUB_LOOPBACK_BASE_URL` and
   `cargo run -p agents-hub --example discover_and_run --features all-drivers`).
 - `examples/mind-viewer-pure-reasoning` — Native Shell PureReasoning prototype; see
   [its README](../examples/mind-viewer-pure-reasoning/README.md).
-- `examples/mstar-factory-desktop` — Native Shell probe, AgenticSession and reclaim
+- `examples/mstar-factory-desktop` — Native Shell probe, session and reclaim
   prototype; see [its README](../examples/mstar-factory-desktop/README.md).
 - `fixtures/agents-hub-consumer` — Native Shell boundary and latency tests.
 - `apps/workbench` — Native Shell 0.10 desktop acceptance workbench; see

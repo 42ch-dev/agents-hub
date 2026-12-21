@@ -335,7 +335,7 @@ Column meaning and derivation:
   overrides: `acp`, `claude`, `dsh` and `pi-rpc` return `[agentic]`, `codex`
   returns `[agentic, structured_shot]`, `omp-rpc` returns `[pure_reasoning]`, and
   `omp-structured-shot` returns `[structured_shot]`. The trait default derives
-  `agentic` from `AgenticSession::required_capabilities()`, `pure_reasoning` from
+  `agentic` from `streaming && cancel`, `pure_reasoning` from
   `PureReasoning::required_capabilities()` together with
   `pure_reasoning_support().is_supported()`, and `structured_shot` from
   `StructuredShotTask::required_capabilities()` together with
@@ -353,9 +353,8 @@ Column meaning and derivation:
   resolves only the verified host catalog binding, and a driver returning false
   for the declared source returns `UNSUPPORTED` without spawning. `acp` accepts
   the `kimi_provider_list` and `opencode_models` recipes, `codex` accepts
-  `codex_model_list`, `omp-rpc` accepts `omp_rpc_available_models`, and `dsh`
-  accepts `dsh_driver_profile` only when its configured loopback profile is active
-  (`DshDriver::with_model_config`); otherwise `dsh` refuses `UNSUPPORTED`.
+  `codex_model_list`, and `omp-rpc` accepts `omp_rpc_available_models`. `dsh` has no
+  production catalog source and refuses `UNSUPPORTED`.
 - `permission_policy` means the driver routes harness permission requests and enforces
   `PermissionMode`; `AllowAll` is refused unless it is `supported` (`acp`, `codex`).
   Claude and DSH expose permission settings their drivers do not route

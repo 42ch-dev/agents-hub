@@ -170,8 +170,6 @@ function readonlyReasonCopy(readonlyReason: string | null): string {
       return t("readonly_reason.fixture_managed_destination");
     case "runtime_managed_destination":
       return t("readonly_reason.runtime_managed_destination");
-    case "driver_pinned_destination":
-      return t("readonly_reason.driver_pinned_destination");
     default:
       return readonlyReason;
   }

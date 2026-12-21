@@ -209,11 +209,9 @@ console:
   eventsLabel: "流式事件（无需逐帧确认）"
   noFrames: "暂无帧。"
   stopReason: "stop.reason: %{reason}"
-  stopReasonCode: "stop.reason: %{reason} · code: %{code}"
 readonly_reason:
   fixture_managed_destination: "夹具管理目的地"
   runtime_managed_destination: "运行时管理目的地"
-  driver_pinned_destination: "驱动固定目的地"
 refusal:
   NOT_INSTALLED: "此主机未安装该运行时。"
   PROBE_FAILED: "运行时探测失败。"

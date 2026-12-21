@@ -297,7 +297,7 @@ const DUPLICATE_FRAME_SESSION: FakeSession = {
     onFrame?.({ kind: "text", seq: 1, delta: "first" });
     onFrame?.({ kind: "text", seq: 1, delta: "second" });
     onFrame?.({ kind: "text", seq: 1, delta: "third" });
-    return { stop: { reason: "end_turn", code: null } };
+    return { stop: { reason: "end_turn" } };
   },
   cancel: async () => undefined,
   close: async () => RECLAIM_PROOF,

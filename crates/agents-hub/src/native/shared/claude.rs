@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, Supervisor, TreeExit, TreeGuard,
+    ReclaimRequest, Supervisor, TreeExit, TreeGuard, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
@@ -656,14 +656,6 @@ async fn reclaim_tree(tree: TreeGuard, reason: ReclaimReason) -> ReclaimProof {
                 detail: "reclaim deadline elapsed".to_owned(),
             },
         },
-    }
-}
-
-fn ensure_reclaimed(proof: ReclaimProof) -> Result<(), Refused> {
-    match (&proof.tree_exit, &proof.cleanup) {
-        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
-        _ => Err(Refusal::ReclaimUnverified.into()),
     }
 }
 

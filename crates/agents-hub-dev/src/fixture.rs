@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agents_hub::{
-    AbortObservation, Attestation, Capabilities, CapabilitySupport, Cleanup, Destination, Driver,
-    DriverId, FrameSink, ProbeReport, PureReasoningSupport, Refusal,
+    AbortObservation, Attestation, Capabilities, CapabilitySupport, CatalogSource, Cleanup,
+    Destination, Driver, DriverId, FrameSink, ModelCatalog, ProbeReport, PureReasoningSupport, Refusal,
     Refused, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
     StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
@@ -160,19 +160,28 @@ impl ScriptedDriver {
             Some(Plan::Catalog { customizable }) => customizable,
             _ => false,
         };
-        Ok(agents_hub_nshm::ModelCatalogView {
-            providers: vec![agents_hub_nshm::ProviderView {
-                id: "fixture".to_owned(),
-                models: vec![agents_hub_nshm::ModelView {
-                    model_id: "fixture-model".to_owned(),
-                    api: Some("fixture".to_owned()),
-                    base_url: Some("https://fixture.invalid".to_owned()),
-                }],
+        let providers = vec![agents_hub::ProviderInfo {
+            id: "fixture".to_owned(),
+            models: vec![agents_hub::ModelInfo {
+                model_id: "fixture-model".to_owned(),
+                api: Some("fixture".to_owned()),
+                base_url: Some("https://fixture.invalid".to_owned()),
             }],
-            source: "fixture".to_owned(),
-            customizable,
-            readonly_reason: (!customizable).then(|| "fixture_managed_destination".to_owned()),
-        })
+        }];
+        // The enum selects a manifest dispatch recipe; the dev runtime's public
+        // source label is supplied by ExtraRuntime::catalog_source after sanitization.
+        let catalog = if customizable {
+            ModelCatalog::customizable(CatalogSource::KimiProviderList, providers)
+        } else {
+            ModelCatalog::readonly(
+                CatalogSource::KimiProviderList,
+                providers,
+                "fixture_managed_destination",
+            )
+        };
+        let mut view: agents_hub_nshm::ModelCatalogView = catalog.sanitized().into();
+        view.source = "fixture".to_owned();
+        Ok(view)
     }
 }
 

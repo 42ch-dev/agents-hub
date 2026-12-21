@@ -50,12 +50,12 @@ binding profile admitted by a registered driver in `SessionProfile::ALL` order. 
 five core capabilities are `streaming`, `cancel`, `permission_policy`,
 `mcp_injection` and `resume`; PureReasoning and StructuredShot support are separate
 profile-scoped metadata (`PureReasoningSupport` with `zero_tool_seal` and
-`destination_attestation`; `StructuredShotSupport` with `output_schema`). A StructuredShot
-turn may carry an optional deadline; deadline enforcement is not a support level.
+`destination_attestation`; `StructuredShotSupport` with `output_schema`). StructuredShot
+uses the session timeout; deadline enforcement is not a support level.
 
 `Driver::supported_profiles()` defaults to deriving each profile from the driver's
 declaration in `SessionProfile::ALL` order: `agentic` when `declared()` covers
-`AgenticSession::required_capabilities()`, `pure_reasoning` when it covers
+`streaming && cancel`, `pure_reasoning` when it covers
 `PureReasoning::required_capabilities()` and
 `pure_reasoning_support().is_supported()` (both levels `supported`), and
 `structured_shot` when it covers `StructuredShotTask::required_capabilities()` and
@@ -66,7 +66,7 @@ override it with their honest profile set:
 |---|---|---|
 | `agentic` | `acp`, `claude`, `codex`, `dsh`, `pi-rpc` | Resident multi-turn agent session with optional permission mode, timeout and model override (model requires a driver declaring `supports_model_selection`). |
 | `pure_reasoning` | `omp-rpc` only | Sealed zero-tool, zero-context reasoning turn bound to caller consent. |
-| `structured_shot` | `codex`, `omp-structured-shot` | Stateless structured-execution task with an output schema, optional model override and optional per-turn deadline. |
+| `structured_shot` | `codex`, `omp-structured-shot` | Stateless structured-execution task with an output schema, optional model override and the session timeout. |
 
 `omp-rpc` declares `supported_profiles() == [pure_reasoning]`, so `agentic` is refused
 for it without any `DriverId` special case. `PureReasoningSupport` reports

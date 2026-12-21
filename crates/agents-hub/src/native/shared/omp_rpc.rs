@@ -18,7 +18,7 @@ use crate::catalog::{
 };
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
+    ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
@@ -1583,14 +1583,6 @@ fn render_overlay(consent: &Destination) -> String {
         String::new(),
     ]);
     lines.join("\n")
-}
-
-fn ensure_reclaimed(proof: ReclaimProof) -> Result<(), Refused> {
-    match (&proof.tree_exit, &proof.cleanup) {
-        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refused::from(Refusal::DescendantsAlive)),
-        _ => Err(Refused::from(Refusal::ReclaimUnverified)),
-    }
 }
 
 async fn reclaim_process(

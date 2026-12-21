@@ -84,6 +84,7 @@ fn verify_entry(entry: &Entry, executable: &Path) -> Result<VerifiedRuntime, Ref
 struct DevHub {
     hub: AgentsHub,
     missing_latency: Option<Entry>,
+    scripted_handle: String,
 }
 
 fn build_nshm_hub(
@@ -94,6 +95,7 @@ fn build_nshm_hub(
     let scripted_entry = scripted_entry();
     let scripted_runtime =
         verify_entry(&scripted_entry, executable).map_err(refusal_to_js_error)?;
+    let scripted_handle = scripted_runtime.handle.as_str().to_owned();
     let latency_entry = latency_entry();
     let explicit_fixture = latency_fixture.is_some();
     let helper = latency_fixture.or_else(|| fixture_process::fixture_path(executable));
@@ -123,6 +125,7 @@ fn build_nshm_hub(
     Ok(DevHub {
         hub: AgentsHub::with_extra_runtimes(drivers, cwd, runtimes),
         missing_latency,
+        scripted_handle,
     })
 }
 
@@ -131,6 +134,7 @@ fn build_nshm_hub(
 pub struct DevAgentsHub {
     hub: Instance<AgentsHub>,
     missing_latency: Option<Entry>,
+    scripted_handle: String,
 }
 
 impl DevAgentsHub {
@@ -157,6 +161,7 @@ impl DevAgentsHub {
         Ok(Self {
             hub: Instance::new(dev.hub),
             missing_latency: dev.missing_latency,
+            scripted_handle: dev.scripted_handle,
         })
     }
 }
@@ -259,8 +264,10 @@ impl DevAgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
         }
-        let hub = this.with(|value| value.hub.clone());
-        if runtime.entry == "fixture-scripted" {
+        let (hub, scripted_handle) = this.with(|value| {
+            (value.hub.clone(), value.scripted_handle.clone())
+        });
+        if runtime.handle == scripted_handle && runtime.entry == "fixture-scripted" {
             return ScriptedDriver::catalog_view().map_err(refusal_to_js_error);
         }
         AgentsHub::list_models(hub, runtime).await

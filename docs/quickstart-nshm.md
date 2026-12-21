@@ -133,7 +133,7 @@ try {
           hub.ack(frame.seq);
         },
       );
-      console.log(outcome.stop.reason, outcome.stop.code);
+      console.log(outcome.stop.reason);
     } catch (error) {
       const refusal = AgentsHub.parseRefusal(error);
       if (refusal) console.error(refusal.code, refusal.message);

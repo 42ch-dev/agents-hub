@@ -85,6 +85,7 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
         .iter()
         .find(|adaptation| adaptation.entry == "fixture-scripted")
         .expect("scripted adaptation");
+    assert!(adaptation.catalog_available);
     assert_eq!(adaptation.catalog_source.as_deref(), Some("fixture"));
     assert_eq!(adaptation.supported_profiles.len(), 3);
 
@@ -112,6 +113,16 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
     assert_eq!(catalog.source, "fixture");
     assert_eq!(catalog.providers[0].id, "fixture");
     assert_eq!(catalog.providers[0].models[0].model_id, "fixture-model");
+
+    let forged = RuntimeView {
+        handle: "rt_00000000000000000000000000000000".to_owned(),
+        entry: "fixture-scripted".to_owned(),
+    };
+    let error = DevAgentsHub::list_models(hub.clone(), forged)
+        .await
+        .err()
+        .expect("forged fixture handle must not bypass validation");
+    assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
 
     let mut invalid = agentic_contract();
     invalid.resume = Some("bad token".to_owned());

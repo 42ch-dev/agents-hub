@@ -326,8 +326,8 @@ let options = SessionOptions::new(cwd)
   resume or MCP servers on a non-agentic profile, an invalid token or an invalid
   server list return `INVALID_INPUT`; a driver whose `support().resume` or
   `support().mcp_injection` is not `Supported` returns `UNSUPPORTED`.
-  `AgenticSession::new` stores the requested servers and leaves refusal to hub
-  admission. Refusal chains never retain raw peer/SDK error values that could
+  `SessionOptions.mcp_servers` carries the requested servers and leaves refusal to
+  hub admission. Refusal chains never retain raw peer/SDK error values that could
   echo tokens or MCP config.
 - Support levels and wire limits are listed in
   [supported harnesses](supported-harnesses.md#driver-capability-support-levels).

@@ -10,9 +10,8 @@ use tokio::io::AsyncReadExt;
 use crate::catalog::{CatalogCwd, safe_catalog_base_url, safe_catalog_model_id, safe_catalog_name};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode,
-    Supervisor,
+    Supervisor, classify_reclaim, ensure_reclaimed,
 };
-use crate::native::lifecycle::{classify_reclaim, ensure_reclaimed};
 use crate::{ModelInfo, ProviderInfo, Refusal, Refused, VerifiedRuntime};
 
 const CLI_BUDGET: Duration = Duration::from_secs(10);

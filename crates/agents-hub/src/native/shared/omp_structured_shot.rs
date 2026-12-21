@@ -17,7 +17,7 @@ use crate::refusal::host_auth_unavailable;
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof,
     ReclaimReason, ReclaimRequest, SpawnSpec, SpawnedTree, StdioMode, Supervisor, TreeExit,
-    TreeStdio,
+    TreeStdio, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
@@ -604,14 +604,6 @@ async fn read_transcript(
         None => None,
     };
     Ok((yielded, agent_end))
-}
-
-fn ensure_reclaimed(proof: &ReclaimProof) -> Result<(), Refused> {
-    match (&proof.tree_exit, &proof.cleanup) {
-        (TreeExit::Gone | TreeExit::ZombiesOnly, Cleanup::Done { .. }) => Ok(()),
-        (TreeExit::Alive { .. }, _) => Err(Refusal::DescendantsAlive.into()),
-        _ => Err(Refusal::ReclaimUnverified.into()),
-    }
 }
 
 fn validate_close_proof(proof: &ReclaimProof) -> Result<ReclaimProof, Refused> {

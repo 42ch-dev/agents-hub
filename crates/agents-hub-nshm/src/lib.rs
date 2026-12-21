@@ -263,6 +263,7 @@ impl AgentsHub {
                 agents_hub::classify(&extra.entry, &Discovered::Verified(extra.handle), &hub);
             let mut adaptation = adaptation_view(&extra.entry, adaptation, &hub);
             if let Some(source) = extra.catalog_source {
+                adaptation.catalog_available = true;
                 adaptation.catalog_source = Some(source);
             }
             view.adaptations.push(adaptation);
