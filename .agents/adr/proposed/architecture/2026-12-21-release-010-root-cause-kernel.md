@@ -73,11 +73,17 @@ authenticate is unavailable until the host stores its own credentials.
 
 **2. No production inference, no debug-only behavior; one non-published
 development crate.** Production drivers will contain no loopback base-URL
-inference, no loopback or catalog `HOME` rewrite, no synthetic `models.yml` and
-no `cfg(debug_assertions)` path; `with_catalog_home`, the codex fixture hooks
-and every `AGENTS_HUB_LOOPBACK_*` read are deleted from published code. Two
-`HOME` isolations stay unless separately ruled: the discovery shell probe's and
-the per-turn credential-isolating `HOME` of `omp-structured-shot`. Mock,
+inference, no isolated or rewritten `HOME`, no synthetic `models.yml` and no
+`cfg(debug_assertions)` path — zero isolated-`HOME` branches, no exception;
+`with_catalog_home`, the codex fixture hooks and every `AGENTS_HUB_LOOPBACK_*`
+read are deleted from published code. Every production driver,
+`omp-structured-shot` included, launches with the ambient host `HOME`, which
+reaches it through `non_secret_env` so the host authenticates from its own
+stored configuration; the per-turn `TurnGuard` of `omp-structured-shot`
+overrides no `HOME` and holds only the config overlay, the schema file and a
+temporary working directory. The `HOME` isolation in `discovery/probe.rs` is
+permitted and sits outside the production drivers: it protects dotfiles and
+secrets while probing `PATH`, in line with decision 1. Mock,
 scripted-latency, loopback and fixture-process behavior moves to one dedicated
 `publish = false` crate under `crates/`. That crate reaches the kernel only
 through extension points a consumer may also use — the `Driver` trait,
@@ -319,11 +325,14 @@ tests is the smaller long-term cost.
   with the same message on every run and no secret value, environment value or
   path; before any handshake the auth-dependent level for that runtime is
   `unobserved`.
-- **No inference.** The published crates contain no loopback URL, loopback or
-  catalog `HOME` rewrite, synthetic `models.yml` or `debug_assertions` branch;
-  per-feature builds of both are warning-free; `cargo package --list` for both
-  contains no fixture, latency or mock artifact; the Workbench Mock mode runs
-  on the development crate alone.
+- **No inference.** Production drivers contain no loopback URL, isolated or
+  rewritten `HOME`, synthetic `models.yml` or `debug_assertions` branch;
+  `omp-structured-shot` launches with the ambient host `HOME` reaching it
+  through `non_secret_env`, and its `TurnGuard` holds no `HOME`; the only
+  `HOME` isolation in the published crates is `discovery/probe.rs`. Per-feature
+  builds of both published crates are warning-free; `cargo package --list` for
+  both contains no fixture, latency or mock artifact; the Workbench Mock mode
+  runs on the development crate alone.
 - **Sole deadline.** Neither deadline field compiles. Each of `dsh`, Pi RPC,
   omp RPC and ACP completes a 45-second turn under a 120-second `timeout`; a
   shorter timeout returns `TIMEOUT` with a clean `ReclaimProof`. A direct
