@@ -199,7 +199,10 @@ function makeBinding(
     driver: driverForBinding(entry, profile),
     capabilities: READY_CAPABILITIES,
     supportsModelSelection:
-      entry === "codex" || (entry === "omp" && profile === "structured_shot"),
+      entry === "codex" ||
+      entry === "dsh" ||
+      entry === "claude" ||
+      (entry === "omp" && profile === "structured_shot"),
     support: READY_SUPPORT,
     hostAuth: "unobserved",
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
@@ -1788,6 +1791,170 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   expect(store.selected()?.entry).toBe("omp");
   expect(store.profile()).toBe("pure_reasoning");
   expect(store.effectiveConsent().provider).toBe("loopback");
+  store.dispose();
+});
+
+test("Real mode forwards structured_shot model exactly when the selected binding supports model selection", async () => {
+  const dshRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000011",
+    entry: "dsh",
+  };
+  const claudeRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000012",
+    entry: "claude",
+  };
+  const opencodeRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000013",
+    entry: "opencode",
+  };
+  const acpFlagRuntime: RuntimeView = {
+    handle: "rt_00000000000000000000000000000014",
+    entry: "acp-flag",
+  };
+  const discovery: DiscoveryView = {
+    runtimes: [dshRuntime, claudeRuntime, opencodeRuntime, CODEX_RUNTIME, acpFlagRuntime],
+    notInstalled: [],
+    probeFailed: [],
+    untrusted: [],
+    adaptations: [
+      makeAdaptation("dsh", {
+        supportedProfiles: ["agentic", "structured_shot"],
+        catalogSource: "fixture",
+        profileBindings: [
+          makeBinding("dsh", "agentic", { driver: "dsh" }),
+          makeBinding("dsh", "structured_shot", {
+            driver: "dsh",
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+      }),
+      makeAdaptation("claude", {
+        supportedProfiles: ["agentic", "pure_reasoning", "structured_shot"],
+        catalogSource: "fixture",
+        profileBindings: [
+          makeBinding("claude", "agentic", { driver: "claude" }),
+          makeBinding("claude", "pure_reasoning", {
+            driver: "claude",
+            pureReasoningSupport: READY_PURE_SUPPORT,
+          }),
+          makeBinding("claude", "structured_shot", {
+            driver: "claude",
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+      }),
+      makeAdaptation("opencode", {
+        supportedProfiles: ["agentic", "structured_shot"],
+        catalogSource: "fixture",
+        profileBindings: [
+          makeBinding("opencode", "agentic", { driver: "acp" }),
+          makeBinding("opencode", "structured_shot", {
+            driver: "acp",
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+      }),
+      makeAdaptation("codex", {
+        profileBindings: [
+          makeBinding("codex", "agentic", { driver: "codex" }),
+          makeBinding("codex", "structured_shot", {
+            driver: "codex",
+            supportsModelSelection: false,
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+        catalogSource: "fixture",
+      }),
+      makeAdaptation("acp-flag", {
+        supportedProfiles: ["agentic", "structured_shot"],
+        catalogSource: "fixture",
+        profileBindings: [
+          makeBinding("acp-flag", "agentic", { driver: "acp" }),
+          makeBinding("acp-flag", "structured_shot", {
+            driver: "acp",
+            supportsModelSelection: true,
+            structuredShotSupport: READY_STRUCTURED_SHOT_SUPPORT,
+          }),
+        ],
+      }),
+    ],
+    spellings: [
+      { spelling: "dsh", entry: "dsh" },
+      { spelling: "claude", entry: "claude" },
+      { spelling: "opencode", entry: "opencode" },
+      { spelling: "codex", entry: "codex" },
+      { spelling: "acp-flag", entry: "acp-flag" },
+    ],
+  };
+  const contracts: Record<string, unknown>[] = [];
+  const session = {
+    turn: async () => ({ stop: { reason: "end_turn" }, usage: null }),
+    close: async () => RECLAIM_PROOF,
+  };
+  const store = createStore(async () =>
+    fakeHub(discovery, {
+      openSession: async (_runtime, contract) => {
+        contracts.push(contract as Record<string, unknown>);
+        return session;
+      },
+    }),
+  );
+  await store.discover();
+  await settle();
+  expect(store.selected()?.entry).toBe("dsh");
+
+  const openStructuredShot = async (
+    runtime: RuntimeView,
+    provider: string,
+    modelId: string,
+  ) => {
+    store.selectRuntime(runtime, "real");
+    await settle();
+    store.profile.set("structured_shot");
+    store.selectCatalogDestination({ provider, modelId, api: "", baseUrl: "" });
+    await store.openSession();
+    expect(store.sessionOpen()).toBe(true);
+    await store.closeSession();
+  };
+
+  // dsh and claude bindings report supportsModelSelection: true.
+  await openStructuredShot(dshRuntime, "dsh", "dsh-model");
+  expect(contracts[0]).toEqual({
+    profile: "structured_shot",
+    timeoutMs: 30_000,
+    model: { provider: "dsh", modelId: "dsh-model" },
+  });
+  await openStructuredShot(claudeRuntime, "claude", "claude-model");
+  expect(contracts[1]).toEqual({
+    profile: "structured_shot",
+    timeoutMs: 30_000,
+    model: { provider: "claude", modelId: "claude-model" },
+  });
+
+  // A non-supporting binding (acp driver) reports false: no model is forwarded.
+  await openStructuredShot(opencodeRuntime, "opencode", "opencode-model");
+  expect(contracts[2]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
+
+  // Driver names never decide: codex with the flag off omits the model.
+  await openStructuredShot(CODEX_RUNTIME, "codex", "gpt-6");
+  expect(contracts[3]).toEqual({ profile: "structured_shot", timeoutMs: 30_000 });
+
+  // acp with the flag on forwards the model.
+  await openStructuredShot(acpFlagRuntime, "acp", "acp-model");
+  expect(contracts[4]).toEqual({
+    profile: "structured_shot",
+    timeoutMs: 30_000,
+    model: { provider: "acp", modelId: "acp-model" },
+  });
+
+  // The profile-level model gate stays independent of supportsModelSelection.
+  store.selectRuntime(claudeRuntime, "real");
+  await settle();
+  store.profile.set("pure_reasoning");
+  store.selectCatalogDestination({ provider: "claude", modelId: "claude-model", api: "", baseUrl: "" });
+  await store.openSession();
+  expect(contracts[5]).toEqual({ profile: "pure_reasoning", timeoutMs: 30_000 });
+  await store.closeSession();
   store.dispose();
 });
 

@@ -109,7 +109,10 @@ function makeBinding(
     driver: driverForBinding(entry, profile),
     capabilities: READY_CAPABILITIES,
     supportsModelSelection:
-      entry === "codex" || (entry === "omp" && profile === "structured_shot"),
+      entry === "codex" ||
+      entry === "dsh" ||
+      entry === "claude" ||
+      (entry === "omp" && profile === "structured_shot"),
     support: READY_SUPPORT,
     hostAuth: "unobserved",
     pureReasoningSupport: profile === "pure_reasoning" ? READY_PURE_SUPPORT : UNOBSERVED_PURE_SUPPORT,
