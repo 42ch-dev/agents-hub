@@ -599,6 +599,13 @@ fn dsh_event(out: &mut impl Write, event: Value) {
     );
 }
 
+fn dsh_inbox_receipt(out: &mut impl Write) {
+    dsh_event(
+        out,
+        json!({"type": "agent/inbox/spliced", "data": {"inserted": [{"id": "msg-1"}]}}),
+    );
+}
+
 fn dsh_stream_content(frames: usize) -> Vec<Value> {
     (0..frames)
         .map(|index| match index % 4 {
@@ -715,9 +722,13 @@ fn run_dsh_runtime(args: &[String]) {
             ),
             "session/prompt" => {
                 increment_prompt(Some(&cwd.join("prompt-count")));
+                // Scenario names such as `missing-receipts` describe MCP readiness
+                // files, not DSH no-receipt negatives. Every prompt emits the
+                // durable inbox receipt required by the DSH driver.
                 match scenario.as_str() {
                     "cancel" => {
                         jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
+                        dsh_inbox_receipt(&mut out);
                         dsh_event(
                             &mut out,
                             json!({
@@ -728,9 +739,11 @@ fn run_dsh_runtime(args: &[String]) {
                     }
                     "silent-after-receipt" => {
                         jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
+                        dsh_inbox_receipt(&mut out);
                     }
                     other => {
                         jsonrpc_respond(&mut out, &id, json!({"messageId": "msg-1"}));
+                        dsh_inbox_receipt(&mut out);
                         let content = if other.starts_with("stream-") {
                             let frames = other
                                 .strip_prefix("stream-")
