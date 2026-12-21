@@ -721,31 +721,6 @@ async fn probe_fixture(suite: &Suite) -> Result<Vec<String>, Refusal> {
     let started = Instant::now();
     let declared = suite.driver.declared();
     let profile = fixture_profile(suite.config.fixture);
-    if suite.config.fixture == FixtureKind::OmpRpc {
-        let error = suite
-            .driver
-            .probe(&runtime, &registry, profile)
-            .await
-            .expect_err("omp RPC probe requires a consent destination");
-        if error.code != Refusal::ConsentMissing {
-            return Err(error.code);
-        }
-        let prompts = prompt_count(&temp);
-        if prompts != 0 {
-            return Err(Refusal::ProtocolError);
-        }
-        return Ok(vec![
-            format!("driver={}", driver_name(suite.config.driver)),
-            "probe=CONSENT_MISSING".to_owned(),
-            "handshake=requires_consent".to_owned(),
-            format!(
-                "negotiated={}",
-                capabilities_summary(&Capabilities::default())
-            ),
-            format!("declared={}", capabilities_summary(&declared)),
-            format!("prompt_writes={prompts}"),
-        ]);
-    }
     let report = suite
         .driver
         .probe(&runtime, &registry, profile)
@@ -1900,8 +1875,8 @@ fn fixture_destination() -> Destination {
     Destination {
         provider: "fixture-provider".to_owned(),
         model_id: "fixture-model".to_owned(),
-        api: "fixture-api".to_owned(),
-        base_url: "http://127.0.0.1:9/v1".to_owned(),
+        api: "openai-completions".to_owned(),
+        base_url: "http://127.0.0.1:43117/v1".to_owned(),
     }
 }
 
