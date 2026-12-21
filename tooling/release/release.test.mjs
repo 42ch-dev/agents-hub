@@ -488,6 +488,11 @@ describe("release workflow", () => {
     assert.deepEqual(jobRunCommands(preflight), [
       "./tooling/release/preflight-publish.sh",
     ]);
+    assert.match(
+      preflight,
+      /^ {10}persist-credentials: false$/m,
+      "preflight must not persist checkout credentials",
+    );
 
     const publishJobs = [...jobs.keys()].filter((id) => id.startsWith("publish-"));
     assert.deepEqual(publishJobs.sort(), [
@@ -504,8 +509,14 @@ describe("release workflow", () => {
       "publish-agents-hub",
     ]);
     for (const job of publishJobs) {
+      const block = jobs.get(job);
       assert.ok(transitiveNeeds(job, jobs).has("preflight"), `${job} needs preflight`);
-      assert.match(jobs.get(job), /id-token: write/);
+      assert.match(block, /id-token: write/);
+      assert.match(
+        block,
+        /^ {10}persist-credentials: false$/m,
+        `${job} must not persist checkout credentials`,
+      );
     }
     for (const [id, block] of jobs) {
       if (!id.startsWith("publish-")) {
