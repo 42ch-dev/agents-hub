@@ -62,7 +62,7 @@ pub fn run(args: &[String]) {
     match parsed.protocol.as_str() {
         "acp" => run_acp(&parsed, writer),
         "codex" => run_codex(&parsed, writer),
-        "dsh" => run_dsh_runtime(),
+        "dsh" => run_dsh_runtime(args),
         "omp-rpc" => run_omp_runtime(),
         other => {
             eprintln!("unknown fixture protocol: {other}");
@@ -640,7 +640,15 @@ fn run_dsh_probe_loop() {
     }
 }
 
-fn run_dsh_runtime() {
+fn run_dsh_runtime(args: &[String]) {
+    if args.iter().any(|arg| arg == "--dump-config") {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(
+            b"plugins:\n  - id: agent-default-model\n    name: '@deepseek-ai/dsh-agent-default-model'\n    config:\n      provider: deepseek-official\n      model: deepseek-flash\n",
+        );
+        let _ = out.flush();
+        return;
+    }
     let cwd = std::env::current_dir().expect("fixture cwd");
     let Ok(scenario_text) = fs::read_to_string(cwd.join("fixture-scenario")) else {
         run_dsh_probe_loop();
