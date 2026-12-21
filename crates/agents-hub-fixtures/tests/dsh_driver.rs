@@ -589,6 +589,7 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
     let temp = std::env::temp_dir();
     let scenario = temp.join("fixture-scenario");
     let env_file = temp.join("fixture-env.json");
+    let init_file = temp.join("fixture-init.json");
     fs::write(&scenario, "cancel-waiting").expect("scenario");
     let driver = loopback_driver("http://127.0.0.1:8080/v1");
     let probe_task = tokio::spawn(async move {
@@ -603,6 +604,18 @@ async fn abandoned_loopback_probe_before_initialize_reply_leaves_no_attempt_dir(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(env_file.exists(), "loopback child never started");
+    for _ in 0..1000 {
+        if init_file.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let init: Value = serde_json::from_str(
+        &fs::read_to_string(&init_file).expect("fixture initialize parameters"),
+    )
+    .expect("fixture init json");
+    assert_eq!(init["provider"], "loopback");
+    assert_eq!(init["model"], "loopback-model");
     let env: Value = serde_json::from_str(&fs::read_to_string(&env_file).expect("fixture env"))
         .expect("fixture env json");
     let attempt = attempt_dir(&env);

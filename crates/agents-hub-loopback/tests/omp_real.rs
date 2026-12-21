@@ -468,12 +468,18 @@ async fn run_case(
         api: "openai-completions".to_owned(),
         base_url,
     };
+    let config_base_url = if case == "model-unreadable" {
+        server.base_url()
+    } else {
+        destination.base_url.clone()
+    };
     let driver = OmpRpcLoopbackDriver::new(OmpRpcLoopbackConfig {
         provider: destination.provider.clone(),
         model_id: destination.model_id.clone(),
         api: destination.api.clone(),
-        base_url: destination.base_url.clone(),
-    });
+        base_url: config_base_url,
+    })
+    .expect("valid loopback config");
     let cwd = private_dir(&case_root.join("work")).expect("case cwd");
     let session = driver
         .open(
@@ -576,7 +582,8 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
         model_id: destination.model_id.clone(),
         api: destination.api.clone(),
         base_url: destination.base_url.clone(),
-    });
+    })
+    .expect("valid loopback config");
     let cwd = private_dir(&positive_root.join("work")).expect("positive cwd");
     let session = driver
         .open(

@@ -134,10 +134,19 @@ fn render_profile(config: &DshModelConfig) -> String {
     serde_json::to_string_pretty(&patch).unwrap_or_else(|_| "[]".to_owned())
 }
 
-fn dsh_wrapper_script(real: &std::path::Path, profile: &str) -> String {
-    let real = shell_quote(&real.to_string_lossy());
+fn render_dump_config(config: &DshModelConfig) -> String {
+    let provider = serde_json::to_string(&config.provider).unwrap_or_else(|_| "\"\"".to_owned());
+    let model = serde_json::to_string(&config.model).unwrap_or_else(|_| "\"\"".to_owned());
     format!(
-        "#!/bin/sh\nset -e\npath=\"$PATH\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--dump-config\" ] || [ \"$arg\" = \"--version\" ] || [ \"$arg\" = \"-v\" ]; then\n    exec {real} \"$@\"\n  fi\ndone\ndir=\"$DSH_ATTEMPT_DIR\"\nattempt_id=\"$DSH_ATTEMPT_ID\"\nmkdir -p \"$dir/profiles/sdk\"\nchmod 700 \"$dir/profiles\" \"$dir/profiles/sdk\" 2>/dev/null || true\numask 077\ncat > \"$dir/profiles/sdk/cordis.patch.yml\" <<'__AGENTS_HUB_DEV_PROFILE_EOF__'\n{profile}\n__AGENTS_HUB_DEV_PROFILE_EOF__\nchmod 600 \"$dir/profiles/sdk/cordis.patch.yml\" 2>/dev/null || true\nexec /usr/bin/env -i HOME=\"$dir\" DSH_HOME=\"$dir\" PATH=\"$path\" DSH_ATTEMPT_DIR=\"$dir\" DSH_ATTEMPT_ID=\"$attempt_id\" {real} \"$@\"\n"
+        "- id: agent-default-model\n  name: '@deepseek-ai/dsh-agent-default-model'\n  config:\n    provider: {provider}\n    model: {model}"
+    )
+}
+
+fn dsh_wrapper_script(real: &std::path::Path, profile: &str, dump_config: &str) -> String {
+    let real = shell_quote(&real.to_string_lossy());
+    let dump_config = shell_quote(dump_config);
+    format!(
+        "#!/bin/sh\nset -e\npath=\"$PATH\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--dump-config\" ]; then\n    printf '%s\\n' {dump_config}\n    exit 0\n  fi\n  if [ \"$arg\" = \"--version\" ] || [ \"$arg\" = \"-v\" ]; then\n    exec {real} \"$@\"\n  fi\ndone\ndir=\"$DSH_ATTEMPT_DIR\"\nattempt_id=\"$DSH_ATTEMPT_ID\"\nmkdir -p \"$dir/profiles/sdk\"\nchmod 700 \"$dir/profiles\" \"$dir/profiles/sdk\" 2>/dev/null || true\numask 077\ncat > \"$dir/profiles/sdk/cordis.patch.yml\" <<'__AGENTS_HUB_DEV_PROFILE_EOF__'\n{profile}\n__AGENTS_HUB_DEV_PROFILE_EOF__\nchmod 600 \"$dir/profiles/sdk/cordis.patch.yml\" 2>/dev/null || true\nexec /usr/bin/env -i HOME=\"$dir\" DSH_HOME=\"$dir\" PATH=\"$path\" DSH_ATTEMPT_DIR=\"$dir\" DSH_ATTEMPT_ID=\"$attempt_id\" {real} \"$@\"\n"
     )
 }
 
@@ -240,7 +249,11 @@ impl Driver for DshLoopbackDriver {
     ) -> Result<ProbeReport, Refused> {
         let original = registry.resolve(runtime)?;
         let dir = tempfile::tempdir().map_err(|_| refused("DSH wrapper directory failed"))?;
-        let script = dsh_wrapper_script(&original.canonical, &render_profile(&self.config));
+        let script = dsh_wrapper_script(
+            &original.canonical,
+            &render_profile(&self.config),
+            &render_dump_config(&self.config),
+        );
         let program = write_wrapper(dir.path(), &script)?;
         let (wrapped, handle) = wrapper_registry(&original, &program)?;
         self.driver.probe(&handle, &wrapped, profile).await
@@ -254,7 +267,11 @@ impl Driver for DshLoopbackDriver {
     ) -> Result<Box<dyn Session>, Refused> {
         let original = registry.resolve(runtime)?;
         let dir = tempfile::tempdir().map_err(|_| refused("DSH wrapper directory failed"))?;
-        let script = dsh_wrapper_script(&original.canonical, &render_profile(&self.config));
+        let script = dsh_wrapper_script(
+            &original.canonical,
+            &render_profile(&self.config),
+            &render_dump_config(&self.config),
+        );
         let program = write_wrapper(dir.path(), &script)?;
         let (wrapped, handle) = wrapper_registry(&original, &program)?;
         let mut options = options;

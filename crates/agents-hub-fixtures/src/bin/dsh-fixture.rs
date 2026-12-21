@@ -78,7 +78,19 @@ fn main() {
     drop(child);
 
     if scenario == "cancel-waiting" {
-        wait_on_stdin();
+        let stdin = io::stdin();
+        let mut lines = BufReader::new(stdin.lock()).lines();
+        while let Some(Ok(line)) = lines.next() {
+            let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if request.get("method").and_then(Value::as_str) == Some("initialize") {
+                write_json(
+                    &cwd.join("fixture-init.json"),
+                    request.get("params").unwrap_or(&Value::Null),
+                );
+            }
+        }
         return;
     }
 

@@ -2637,7 +2637,7 @@ mod tests {
             ),
         ];
         let (spawned, stderr) = super::Supervisor::new()
-            .spawn_isolated_with_stderr(super::SpawnSpec {
+            .spawn_with_stderr(super::SpawnSpec {
                 program: verified.canonical.as_path(),
                 args: &args,
                 cwd: &run_dir,

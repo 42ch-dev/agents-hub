@@ -2529,7 +2529,7 @@ fn copy_fixture_bin(dir: &Path, name: &str, src: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn dsh_driver_supports_model_selection_with_zero_secret_ingress() {
+async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
     let _lock = lock_env();
     let _env = EnvGuard::set(&[
         ("DEEPSEEK_API_KEY", "test-deepseek-key"),

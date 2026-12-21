@@ -11,6 +11,58 @@ use async_trait::async_trait;
 
 use crate::launcher::{GuardedSession, refused, shell_quote, wrapper_registry, write_wrapper};
 
+#[cfg(test)]
+mod tests {
+    use super::OmpRpcLoopbackConfig;
+
+    fn config(url: &str) -> OmpRpcLoopbackConfig {
+        OmpRpcLoopbackConfig {
+            provider: "loopback".to_owned(),
+            model_id: "loopback-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: url.to_owned(),
+        }
+    }
+
+    #[test]
+    fn loopback_validation_checks_strict_host_and_port() {
+        for url in [
+            "http://127.0.0.1/v1",
+            "http://127.0.0.1:43117/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+            "https://[::1]:443/v1#frag",
+        ] {
+            config(url).validate().unwrap_or_else(|_| panic!("expected loopback {url:?}"));
+        }
+        for url in [
+            "",
+            "example.com",
+            "ftp://127.0.0.1/v1",
+            "http://127.0.0.1.evil.example/v1",
+            "http://user@127.0.0.1/v1",
+            "http://127.0.0.1:99999/v1",
+            "http://127.0.0.1:0/v1",
+            "http://127.0.0.1:abc/v1",
+            "http://[::2]/v1",
+            " https://127.0.0.1/v1",
+            "https://127.0.0.1/v1\n",
+        ] {
+            assert_eq!(
+                config(url).validate().err().map(|error| error.code),
+                Some(agents_hub::Refusal::InvalidInput),
+                "{url:?}"
+            );
+        }
+        let mut blank = config("http://127.0.0.1/v1");
+        blank.provider = " ".to_owned();
+        assert_eq!(
+            blank.validate().err().map(|error| error.code),
+            Some(agents_hub::Refusal::InvalidInput)
+        );
+    }
+}
+
 /// Explicit provider selection for a loopback-only omp RPC session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OmpRpcLoopbackConfig {
@@ -21,6 +73,28 @@ pub struct OmpRpcLoopbackConfig {
 }
 
 impl OmpRpcLoopbackConfig {
+    /// Validates that the configured destination is a loopback-only endpoint.
+    ///
+    /// # Errors
+    /// Returns [`agents_hub::Refusal::InvalidInput`] for invalid provider fields
+    /// or a non-loopback/invalid base URL.
+    pub fn validate(&self) -> Result<(), Refused> {
+        if self.provider.trim().is_empty()
+            || self.model_id.trim().is_empty()
+            || self.api.trim().is_empty()
+        {
+            return Err(invalid_input(
+                "omp RPC provider, model and API must be nonempty",
+            ));
+        }
+        if !is_loopback_base_url(&self.base_url) {
+            return Err(invalid_input(
+                "omp RPC base URL must be an absolute HTTP(S) loopback URL with no userinfo",
+            ));
+        }
+        Ok(())
+    }
+
     fn destination(&self) -> Destination {
         Destination {
             provider: self.provider.clone(),
@@ -62,18 +136,87 @@ pub struct OmpRpcLoopbackDriver {
 }
 
 impl OmpRpcLoopbackDriver {
-    #[must_use]
-    pub fn new(config: OmpRpcLoopbackConfig) -> Self {
-        Self {
+    /// Creates a driver for one validated loopback destination.
+    ///
+    /// # Errors
+    /// Returns [`agents_hub::Refusal::InvalidInput`] for a non-loopback or invalid URL.
+    pub fn new(config: OmpRpcLoopbackConfig) -> Result<Self, Refused> {
+        config.validate()?;
+        Ok(Self {
             config,
             driver: agents_hub::OmpRpcDriver::new(),
-        }
+        })
     }
 
     #[must_use]
     pub fn with_catalog_timeout(mut self, catalog: Duration) -> Self {
         self.driver = self.driver.with_catalog_timeout(catalog);
         self
+    }
+}
+
+fn is_loopback_base_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.trim() != url
+        || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let valid_port = |port: &str| {
+        !port.is_empty()
+            && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port > 0)
+    };
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(valid_port) {
+            return false;
+        }
+        return host.parse::<std::net::Ipv6Addr>().is_ok_and(|addr| {
+            addr.is_loopback()
+                || addr.is_unspecified()
+                || addr
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        });
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if host.is_empty() || host.contains(':') || host.contains('[') || host.contains(']') {
+        return false;
+    }
+    if let Some(port) = port
+        && !valid_port(port)
+    {
+        return false;
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback() || v4.is_unspecified();
+    }
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .eq_ignore_ascii_case("localhost")
+}
+
+fn invalid_input(message: &str) -> Refused {
+    Refused {
+        code: agents_hub::Refusal::InvalidInput,
+        message: message.to_owned(),
+        source: None,
     }
 }
 

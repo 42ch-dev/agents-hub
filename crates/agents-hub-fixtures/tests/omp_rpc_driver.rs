@@ -366,6 +366,7 @@ fn loopback_driver() -> OmpRpcLoopbackDriver {
         api: destination.api,
         base_url: destination.base_url,
     })
+    .expect("valid loopback config")
 }
 
 fn pure_request(prompt: &str, output_schema: Value) -> PureReasoning {
@@ -1277,21 +1278,22 @@ async fn catalog_stalled_handshake_uses_configured_catalog_budget() {
         "timeout-ready",
     )
     .expect("scenario");
+    let budget = Duration::from_millis(1200);
     let started = Instant::now();
     let error = OmpRpcCatalogDriver::new(catalog_home.path().to_path_buf())
-        .with_catalog_timeout(Duration::from_millis(1200))
+        .with_catalog_timeout(budget)
         .list_models(&runtime, &registry)
         .await
         .expect_err("stalled handshake must time out");
     let elapsed = started.elapsed();
     assert_eq!(error.code, Refusal::Timeout);
     assert!(
-        elapsed >= Duration::from_millis(500),
-        "returned before the catalog budget: {elapsed:?}"
+        elapsed >= budget,
+        "returned before the configured {budget:?} catalog budget: {elapsed:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(5),
-        "stalled handshake waited beyond the catalog budget: {elapsed:?}"
+        elapsed < budget + Duration::from_secs(1),
+        "stalled handshake waited beyond the configured {budget:?} catalog budget: {elapsed:?}"
     );
     let pid: u32 = fs::read_to_string(catalog_home.path().join("fixture-pids"))
         .expect("fixture pid")
@@ -2634,7 +2636,7 @@ done
 }
 
 #[tokio::test]
-async fn isolated_catalog_driver_isolates_non_loopback_destination_without_credentials() {
+async fn catalog_driver_isolates_all_session_destination_without_credentials() {
     let fixture = Fixture::new();
     let _host_env = HostEnv::set(
         fixture.env_guard(),

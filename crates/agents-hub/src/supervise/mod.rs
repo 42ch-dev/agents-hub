@@ -10,6 +10,7 @@ pub use reclaim::{
 };
 pub use spawn::{CREATE_NO_WINDOW, SpawnSpec, StdioMode, detached_command};
 
+#[cfg(test)]
 use std::ffi::OsString;
 use std::process::ExitStatus;
 
@@ -132,14 +133,6 @@ impl Supervisor {
         self.spawn_with_stderr_inner(spec, false).await
     }
 
-    /// Spawns an isolated fixture tree and returns its piped stderr.
-    pub async fn spawn_isolated_with_stderr(
-        &self,
-        spec: SpawnSpec<'_>,
-    ) -> Result<(SpawnedTree, tokio::process::ChildStderr), Refused> {
-        self.spawn_with_stderr_inner(spec, true).await
-    }
-
     async fn spawn_with_stderr_inner(
         &self,
         spec: SpawnSpec<'_>,
@@ -225,18 +218,6 @@ impl Supervisor {
         })
     }
 
-    /// Spawns an SDK command with only the supplied fixture environment.
-    pub async fn spawn_command_isolated(
-        &self,
-        mut command: tokio::process::Command,
-        env: &[(String, OsString)],
-    ) -> Result<SpawnedTree, Refused> {
-        command.env_clear();
-        for (key, value) in env {
-            command.env(key, value);
-        }
-        self.spawn_command(command).await
-    }
 }
 
 impl SpawnedTree {
