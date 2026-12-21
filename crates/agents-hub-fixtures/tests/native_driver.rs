@@ -1895,7 +1895,7 @@ async fn explicit_cancel_overlapping_timeout_settles_both_and_reclaims() {
 }
 
 #[tokio::test]
-async fn queued_turn_deadline_does_not_cancel_active_codex_turn() {
+async fn queued_second_turn_waits_for_active_codex_turn_without_interrupting_it() {
     let _lock = lock_env();
     let fixture = Fixture::new("slow 600");
     let _env = FixtureEnv::set(&fixture, "slow 600");
@@ -1923,35 +1923,41 @@ async fn queued_turn_deadline_does_not_cancel_active_codex_turn() {
             .await
     });
     wait_turn_started(&fixture).await;
-    let second_recorder = Recorder::default();
-    let started = std::time::Instant::now();
-    let error = session
-        .turn(
-            TurnRequest::StructuredShot(StructuredShotTask {
-                prompt: "second".to_owned(),
-                output_schema: serde_json::json!({"type": "object"}),
-            }),
-            &second_recorder,
-        )
-        .await
-        .expect_err("queued turn deadline must time out");
-    assert_eq!(error.code, Refusal::Timeout);
-    assert!(started.elapsed() < Duration::from_millis(400));
-    let outcome = tokio::time::timeout(Duration::from_secs(5), first)
+    let second_recorder = Arc::new(Recorder::default());
+    let second_sink = Arc::clone(&second_recorder);
+    let second_session = Arc::clone(&session);
+    let second = tokio::spawn(async move {
+        second_session
+            .turn(
+                TurnRequest::StructuredShot(StructuredShotTask {
+                    prompt: "second".to_owned(),
+                    output_schema: serde_json::json!({"type": "object"}),
+                }),
+                &*second_sink,
+            )
+            .await
+    });
+    let first_outcome = tokio::time::timeout(Duration::from_secs(5), first)
         .await
         .expect("first turn join budget")
-        .expect("join")
+        .expect("join first turn")
         .expect("first turn");
-    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(first_outcome.stop, StopReason::EndTurn);
+    let second_outcome = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("second turn join budget")
+        .expect("join second turn")
+        .expect("second turn");
+    assert_eq!(second_outcome.stop, StopReason::EndTurn);
     let frames = first_recorder.0.lock().unwrap();
     assert!(matches!(&frames[0], TurnFrame::Text { delta } if delta == "slow-turn"));
     drop(frames);
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     assert!(
         !requests.contains("turn/interrupt"),
-        "queued deadline interrupted active turn: {requests}"
+        "queued second turn interrupted active turn: {requests}"
     );
-    assert_eq!(requests.matches("turn/start").count(), 1);
+    assert_eq!(requests.matches("turn/start").count(), 2);
     session.close().await.expect("close");
     assert_no_group_members(fixture_pid(&fixture)).await;
 }
@@ -2545,7 +2551,7 @@ fn copy_fixture_bin(dir: &Path, name: &str, src: &str) -> PathBuf {
 }
 
 #[tokio::test]
-async fn dsh_driver_supports_model_selection_and_forwards_provider_api_key() {
+async fn dsh_driver_supports_model_selection_with_zero_secret_ingress() {
     let _lock = lock_env();
     let _env = EnvGuard::set(&[
         ("DEEPSEEK_API_KEY", "test-deepseek-key"),
@@ -2573,7 +2579,7 @@ async fn dsh_driver_supports_model_selection_and_forwards_provider_api_key() {
     let driver = DshDriver::new();
     assert!(driver.supports_model_selection());
 
-    // Default (no options.model) uses --dump-config result and forwards DEEPSEEK_API_KEY only.
+    // Default (no options.model) uses --dump-config result and never forwards provider keys.
     let default_dir = root.path().join("default");
     fs::create_dir_all(&default_dir).expect("default dir");
     fs::write(default_dir.join("fixture-scenario"), "positive").expect("scenario");
@@ -2601,12 +2607,12 @@ async fn dsh_driver_supports_model_selection_and_forwards_provider_api_key() {
         &fs::read_to_string(default_dir.join("fixture-env.json")).expect("fixture env"),
     )
     .expect("env json");
-    assert_eq!(env["DEEPSEEK_API_KEY"], "test-deepseek-key");
+    assert!(env.get("DEEPSEEK_API_KEY").is_none());
     assert!(env.get("STEPFUN_CN_API_KEY").is_none());
     assert!(env.get("OPENAI_API_KEY").is_none());
     session.close().await.expect("close default session");
 
-    // Explicit provider+model skips --dump-config and forwards only the selected provider key.
+    // Explicit provider+model skips --dump-config and never forwards provider keys.
     let explicit_dir = root.path().join("explicit");
     fs::create_dir_all(&explicit_dir).expect("explicit dir");
     fs::write(explicit_dir.join("fixture-scenario"), "positive").expect("scenario");
@@ -2641,7 +2647,7 @@ async fn dsh_driver_supports_model_selection_and_forwards_provider_api_key() {
         &fs::read_to_string(explicit_dir.join("fixture-env.json")).expect("fixture env"),
     )
     .expect("env json");
-    assert_eq!(env["STEPFUN_CN_API_KEY"], "test-stepfun-key");
+    assert!(env.get("STEPFUN_CN_API_KEY").is_none());
     assert!(env.get("DEEPSEEK_API_KEY").is_none());
     assert!(env.get("OPENAI_API_KEY").is_none());
     session.close().await.expect("close explicit session");
