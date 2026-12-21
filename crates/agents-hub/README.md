@@ -43,10 +43,12 @@ retry recovery, `result.details` envelope unwrap, and sanitized stderr).
 Real-machine live verification passed for `omp` (`list_models`, host-auth
 `pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP within the
 `30s` session budget) and `dsh` (`agentic` `Official` via `--dump-config`), with
-clean `ReclaimProof`s. `codex` `list_models` passed (`CodexModelList` uses
-`"codex"` as a synthetic bucket; pass `provider: None` when opening a listed
-model), while `codex` turns stalled past `60s` on this host after `thread/start`
-and `turn/start` succeeded. `opencode` `list_models` passed (`opencode acp`
+clean `ReclaimProof`s. `codex` `list_models` passed (`CodexDriver` treats the
+synthetic `"codex"` catalog bucket as the runtime's default `model_provider`,
+omitting `model_provider` on `thread/start` and `thread/resume` so
+`list_models` → `open_session` round-trips cleanly while explicit non-`"codex"`
+providers remain strictly forwarded and attested), while `codex` turns stalled
+past `60s` on this host after `thread/start` and `turn/start` succeeded. `opencode` `list_models` passed (`opencode acp`
 requires provider auth env vars not forwarded by `AcpDriver` for `0.1.0`),
 `kimi` `list_models` passed (upstream `kimi 2.7.2` ACP returned `end_turn` with
 zero message chunks), and `claude`/`pi` are absent on this host (fixture-verified

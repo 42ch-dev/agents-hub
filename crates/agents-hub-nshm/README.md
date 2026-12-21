@@ -80,7 +80,12 @@ driver over `Transport::Headless`. Its `outputSchema` level is `supported`.
 Real-machine live verification passed for `omp` (`list_models`, host-auth
 `pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP within the
 `30s` session budget) and `dsh` (`agentic` `Official` via `--dump-config`).
-`codex` `list_models` passed (turns stalled past `60s` on this host), `opencode`
+`codex` `list_models` passed (`CodexDriver` treats the synthetic `"codex"`
+catalog bucket as the runtime's default `model_provider`, omitting
+`model_provider` on `thread/start` and `thread/resume` so
+`list_models` → `open_session` round-trips cleanly while explicit non-`"codex"`
+providers remain strictly forwarded and attested; turns stalled past `60s` on
+this host), `opencode`
 and `kimi` `list_models` passed (see `docs/supported-harnesses.md` for ACP auth
 and upstream peer limits), and `claude`/`pi` are absent on this host
 (fixture-verified only).

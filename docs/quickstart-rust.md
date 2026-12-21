@@ -256,9 +256,16 @@ profile. The seal steps and refusal semantics of `Attestation::check_prelude` st
 intact. `omp-structured-shot` is `Supported` for schema-constrained output from
 deterministic fixture evidence (with `--model` selection, a no-fallback overlay,
 multi-`agent_end` retry recovery, `result.details` envelope unwrapping, and
-sanitized stderr); real-machine live verification of authenticated `omp` yield,
-model selection, and provider-scoped auth-environment behavior is pending and
-will be recorded at release verification. SDK dependencies in
+sanitized stderr). Real-machine live verification passed for `omp`
+(`list_models`, host-auth `pure_reasoning`, bare unwrapped `structured_shot`, and
+`agentic` ACP within the `30s` session budget) and `dsh` (`agentic` `Official`
+via `--dump-config`), with clean `ReclaimProof`s. `codex` `list_models` passed
+(turns stalled past `60s` on this host after `thread/start` and `turn/start`
+succeeded); `opencode` `list_models` passed (`opencode acp` requires provider
+auth env vars not forwarded by `AcpDriver` for `0.1.0`); `kimi` `list_models`
+passed (upstream `kimi 2.7.2` ACP returned `end_turn` with zero message chunks);
+`claude` and `pi` are absent on this host (fixture-verified only). SDK
+dependencies in
 `crates/agents-hub/Cargo.toml` use SemVer caret ranges rather than exact `=` pins.
 See [concepts and security](concepts-and-security.md) for the admission rules,
 provider-scoped environment forwarding, and seal checks.

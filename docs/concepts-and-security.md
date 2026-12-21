@@ -187,17 +187,24 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
   synthetic `models.yml` generation is restricted to loopback and isolated test
   paths. `get_available_models` uses the catalog timeout and bounded drained stderr.
 - **omp StructuredShot isolation:** the `omp` `headless` binding launches one fresh
-  process per turn with a private `0700` guard directory, a `0600` schema file, an
-  isolated `0700` `HOME`, a no-fallback overlay, optional `--model` selection,
-  multi-`agent_end` retry recovery, and `result.details` envelope unwrapping. On top
-  of the shared allowlist, host `HOME`, all five XDG entries and `OMP_AGENT_DIR` are
-  removed, and `PI_CODING_AGENT_DIR` is not forwarded; the child instead receives
-  the private `HOME`. Only real host-authenticated runs with a known provider
-  receive the single matching `<PROVIDER>_API_KEY` (never isolated tests). The
-  prompt goes only to stdin, only the final valid `yield` payload becomes a frame,
-  and stderr is sanitized. Real-machine live verification of authenticated yield,
-  model selection, and auth-environment behavior is pending and will be recorded at
-  release verification.
+  process per turn with a private `0700` `TurnGuard` directory holding only the
+  `0600` `schema.json`, `0600` `overlay.yml`, and the probe temp `cwd`, plus a
+  no-fallback overlay, optional `--model` selection, multi-`agent_end` retry
+  recovery, and `result.details` envelope unwrapping. Ambient host config env
+  (`HOME`, `XDG_*`, `OMP_AGENT_DIR`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE`,
+  `PI_CONFIG_DIR`) is preserved via `non_secret_env()`, and only the single
+  matching `<PROVIDER>_API_KEY` is forwarded when `options.model.provider` is known
+  (never unrelated credentials and never in isolated tests). The prompt goes only
+  to stdin, only the final valid `yield` payload becomes a frame, and stderr is
+  sanitized. Real-machine live verification passed for `omp` (`list_models`,
+  host-auth `pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP
+  within the `30s` session budget) and `dsh` (`agentic` `Official` via
+  `--dump-config`), with clean `ReclaimProof`s. `codex` `list_models` passed
+  (turns stalled past `60s` on this host after `thread/start` and `turn/start`
+  succeeded); `opencode` `list_models` passed (`opencode acp` requires provider
+  auth env vars not forwarded by `AcpDriver` for `0.1.0`); `kimi` `list_models`
+  passed (upstream `kimi 2.7.2` ACP returned `end_turn` with zero message
+  chunks); `claude` and `pi` are absent on this host (fixture-verified only).
 - **Process supervision and reclaim:** driver child processes run in supervised process
   groups. `cancel` is cooperative; session close runs a bounded termination ladder
   (including escalation to `SIGKILL` when needed) and returns a `ReclaimProof` /

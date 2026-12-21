@@ -130,6 +130,13 @@ Deferred beyond `0.1.0`; `acp` keeps `supports_model_selection() == false`.
 - **Cleaner library packaging.** Downstream Rust consumers resolve compatible SDK
   updates within SemVer caret ranges, guarded by CI rather than exact library
   pins.
-- **Pending live verification.** Deterministic fixtures cover contracts and
-  isolation; real-machine live verification across host-authenticated drivers is
-  recorded separately at release verification.
+- **Live verification outcomes.** Real-machine live verification passed for `omp`
+  (`list_models`, host-auth `pure_reasoning`, bare unwrapped `structured_shot`,
+  and `agentic` ACP within the `30s` session budget) and `dsh` (`agentic`
+  `Official` via `--dump-config`), with clean `ReclaimProof`s. `codex`
+  `list_models` passed (turns stalled past `60s` on this host after
+  `thread/start` and `turn/start` succeeded); `opencode` `list_models` passed
+  (`opencode acp` requires provider auth env vars not forwarded by `AcpDriver`
+  for `0.1.0`); `kimi` `list_models` passed (upstream `kimi 2.7.2` ACP returned
+  `end_turn` with zero message chunks); `claude` and `pi` are absent on this host
+  (fixture-verified only).

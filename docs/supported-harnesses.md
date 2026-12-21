@@ -73,13 +73,16 @@ catalog binding. A verified handle is not a capability or conformance claim.
   `omp` executable once and issues one runtime handle serving all three bindings.
 - The `omp-structured-shot` driver admits only `structured_shot` and supports
   `model_selection`. Each turn spawns one fresh `omp --mode json` process with
-  strict schema output, a private schema file, an isolated `HOME`, a no-fallback
-  config overlay, optional `--model` selection, multi-`agent_end` retry recovery,
-  and `result.details` envelope unwrapping. Host `HOME`/XDG/`OMP_AGENT_DIR` state
-  is removed and `PI_CODING_AGENT_DIR` is not forwarded; on real host-authenticated
-  runs with a known provider, only the single matching `<PROVIDER>_API_KEY` from the
-  host environment is forwarded (never in loopback or isolated test runs, and never
-  exposed in NSHM, logs, argv or refusals). Only the last valid non-error `yield`
+  strict schema output, a private `0700` `TurnGuard` directory (holding only the
+  `0600` `schema.json`, `0600` `overlay.yml`, and the probe temp `cwd`), a
+  no-fallback config overlay, optional `--model` selection, multi-`agent_end` retry
+  recovery, and `result.details` envelope unwrapping. Ambient host config env
+  (`HOME`, `XDG_*`, `OMP_AGENT_DIR`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE`,
+  `PI_CONFIG_DIR`) is preserved via `non_secret_env()`, and only the single
+  matching `<PROVIDER>_API_KEY` from the host environment is forwarded when
+  `options.model.provider` is known (never unrelated credentials, never in
+  loopback or isolated test runs, and never exposed in NSHM, logs, argv or
+  refusals). Only the last valid non-error `yield`
   before `agent_end` becomes a frame, and stderr is sanitized before any error
   reporting. Exit `0` succeeds only with that yield and `agent_end`; exit `2` maps
   to `INVALID_INPUT`, exits `1`/`3`/`4` map to `PROTOCOL_ERROR`, and missing or
@@ -89,9 +92,11 @@ catalog binding. A verified handle is not a capability or conformance claim.
   passed for `omp` (`pure_reasoning` host-auth, `structured_shot` bare unwrapped
   JSON, `agentic` ACP within the `30s` session budget, and `list_models`) and for
   `dsh` (`agentic` `Official` via `--profile sdk --dump-config`). `codex`
-  `list_models` passed; `CodexModelList` uses `"codex"` as a synthetic catalog
-  bucket rather than a `model_provider` id (pass `provider: None` when selecting a
-  listed model), and `codex` turn completion timed out past `60s` on this host
+  `list_models` passed; `CodexDriver` treats the synthetic `"codex"` catalog
+  bucket as the runtime's default `model_provider` (omitting `model_provider` on
+  `thread/start` and `thread/resume` so `list_models` → `open_session` round-trips
+  cleanly while explicit non-`"codex"` providers remain strictly forwarded and
+  attested), and `codex` turn completion timed out past `60s` on this host
   after `thread/start` and `turn/start` succeeded (reclaimed cleanly). `opencode`
   `list_models` passed while `opencode acp` requires provider auth env vars not
   forwarded by `AcpDriver` (`supports_model_selection()` is `false` for `0.1.0`).
@@ -453,16 +458,23 @@ Column meaning and derivation:
   `crates/agents-hub-fixtures/tests/` exercise wire behavior for ACP, Claude, Codex,
   DSH, `omp-rpc`, `omp-structured-shot` and `pi-rpc`, including handshakes,
   streaming frames, cancellation, resume/MCP wire mapping and refusals, reclaim
-  proofs, PureReasoning prelude seals, isolated omp schema/HOME handling,
+  proofs, PureReasoning prelude seals, private omp `TurnGuard` schema/overlay handling,
   final-yield framing, exit mapping and deadline reclaim, and a two-profile host
   wrapper proving one runtime handle serving ACP `agentic`, `omp-rpc`
   `pure_reasoning` and a host read-only catalog. The omp `structured_shot` route
   is exercised separately by `omp_structured_shot_driver.rs`. Fixture tests use
   no real harness binaries, credentials or network and never count as
   real-binary verification; claude resume/MCP is fixture-only because the real
-  binary is absent on this host. Real-machine live verification of authenticated
-  `omp`, `dsh`, and other host-authenticated drivers is pending and will be
-  recorded at release verification.
+  binary is absent on this host. Real-machine live verification passed for `omp`
+  (`list_models`, host-auth `pure_reasoning`, bare unwrapped `structured_shot`,
+  and `agentic` ACP within the `30s` session budget) and `dsh` (`agentic`
+  `Official` via `--dump-config`), with clean `ReclaimProof`s. `codex`
+  `list_models` passed (turns stalled past `60s` on this host after
+  `thread/start` and `turn/start` succeeded); `opencode` `list_models` passed
+  (`opencode acp` requires provider auth env vars not forwarded by `AcpDriver`
+  for `0.1.0`); `kimi` `list_models` passed (upstream `kimi 2.7.2` ACP returned
+  `end_turn` with zero message chunks); `claude` and `pi` are absent on this host
+  (fixture-verified only).
 - **Real-binary-verified:** per-host runs use `scripts/real-binary-matrix.sh` in `host`,
   `container` (requires `nix develop`) or `dry-run` mode, driven by pinned rows in
   `scripts/real-binary-matrix.json` and the `agents-hub-conformance` runner with a

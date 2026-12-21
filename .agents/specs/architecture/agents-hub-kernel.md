@@ -100,14 +100,16 @@ fixture test plans and raw measurement logs live with the code or local evidence
   runs without a deadline. Expiry cancels and reclaims the driver turn before
   returning `TIMEOUT`. Deadline enforcement is not a `StructuredShotSupport`
   level.
-- **omp StructuredShot isolation.** Each turn creates a private `0700` guard
-  directory containing a `0600` schema file and an isolated `0700` `HOME`, spawns
-  one fresh `omp --mode json` process with a no-fallback config overlay and
-  optional `--model` selection, writes the prompt only to stdin, and closes stdin.
-  Host `HOME`, XDG and `OMP_AGENT_DIR` state is removed, and
-  `PI_CODING_AGENT_DIR` is not forwarded; only real host-authenticated runs with a
-  known provider receive the single matching `<PROVIDER>_API_KEY` (never in
-  isolated tests). Bounded NDJSON parsing supports multi-`agent_end` retry
+- **omp StructuredShot isolation.** Each turn creates a private `0700`
+  `TurnGuard` directory holding only the `0600` `schema.json`, `0600`
+  `overlay.yml`, and the probe temp `cwd`, spawns one fresh `omp --mode json`
+  process with a no-fallback config overlay and optional `--model` selection,
+  writes the prompt only to stdin, and closes stdin. Ambient host config env
+  (`HOME`, `XDG_*`, `OMP_AGENT_DIR`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE`,
+  `PI_CONFIG_DIR`) is preserved via `non_secret_env()`, and only the single
+  matching `<PROVIDER>_API_KEY` is forwarded when `options.model.provider` is
+  known (never unrelated credentials and never in isolated tests). Bounded
+  NDJSON parsing supports multi-`agent_end` retry
   recovery, accepts only the last non-error `tool_execution_end` record whose
   `toolName` is `yield` before `agent_end`, unwraps `result.details` envelopes,
   and emits the result as exactly one final `TurnFrame::Text`. Stderr is
@@ -142,14 +144,21 @@ fixture test plans and raw measurement logs live with the code or local evidence
   structured report. Its probe check asserts `ProbeReport.profile` and
   `ProbeReport.structured_shot_support` consistency. Real-binary conformance for
   `Transport::Headless` is explicitly `Unsupported`; deterministic fixture tests
-  cover the omp binding, private schema/HOME handling, final-yield framing, exit
-  mapping, cancellation, deadline reclaim and auth-environment isolation.
+  cover the omp binding, private `TurnGuard` schema/overlay handling, final-yield
+  framing, exit mapping, cancellation, deadline reclaim and auth-environment
+  isolation.
 - **Verification boundary.** `omp-structured-shot` is documented as `Supported`
   for schema-constrained output from deterministic fixture evidence. Real-machine
-  live verification of authenticated `omp`, `dsh`, and other host-authenticated
-  drivers (including yield, model selection, and provider-scoped auth-environment
-  behavior) is pending and recorded at release verification; fixture evidence
-  makes no live provider, network or credential claim.
+  live verification passed for `omp` (`list_models`, host-auth `pure_reasoning`,
+  bare unwrapped `structured_shot`, and `agentic` ACP within the `30s` session
+  budget) and `dsh` (`agentic` `Official` via `--dump-config`), with clean
+  `ReclaimProof`s. `codex` `list_models` passed (turns stalled past `60s` on this
+  host after `thread/start` and `turn/start` succeeded); `opencode` `list_models`
+  passed (`opencode acp` requires provider auth env vars not forwarded by
+  `AcpDriver` for `0.1.0`); `kimi` `list_models` passed (upstream `kimi 2.7.2`
+  ACP returned `end_turn` with zero message chunks); `claude` and `pi` are
+  absent on this host (fixture-verified only). Fixture evidence makes no live
+  provider, network or credential claim.
 
 ## Invariants
 
@@ -211,7 +220,8 @@ fixture test plans and raw measurement logs live with the code or local evidence
   destination matching the consumer's consent. Any mismatch refuses before the
   prompt is written with a stable refusal code and zero prompt writes.
 - **StructuredShot isolation.** The omp headless driver owns one process and one
-  private schema/HOME guard per turn, emits only the final valid yield, maps exit
+  private `TurnGuard` directory per turn (`0600` `schema.json`, `0600`
+  `overlay.yml`, and temp `cwd`), emits only the final valid yield, maps exit
   status deterministically, and proves reclaim on success, refusal, cancellation,
   timeout and close.
 - **Cross-mode model selection.** `SessionOptions.model` and NSHM
@@ -332,7 +342,7 @@ fixture test plans and raw measurement logs live with the code or local evidence
   conformance handling, public docs and this page. A `Supported` level requires
   named evidence and an explicit disclosure when live authenticated behavior is
   unverified.
-- Changing `Transport::Headless`, omp argv, schema/HOME isolation, NDJSON bounds,
+- Changing `Transport::Headless`, omp argv, `TurnGuard` schema/overlay isolation, NDJSON bounds,
   final-yield selection, exit mapping or reclaim behavior updates the driver,
   fixture and regression tests, conformance handling, public docs, the ADR and
   this page together.
