@@ -26,8 +26,8 @@ A native module runtime may bind callbacks and promises to the engine thread tha
 - Classify callback and answer values as engine-thread-only. Do not capture them in worker threads, do not send `Rc` across threads, and do not introduce unsafe thread-local or scheduler tricks to simulate a bridge.
 - When a requested feature needs an engine-thread callback on a worker-owned driver session, refuse deterministically before starting external work. Name the runtime limitation in the refusal message and return a stable refusal code such as `UNSUPPORTED`.
 - Keep any scripted fixture that exercises callback behavior entirely on the engine thread, and label it as scripted evidence rather than proof of real-driver callback support.
-- Permission decisions do not need an engine-thread callback at all: expose a closed static `PermissionMode` enum and apply its default (`DenyAll`) when the caller omits a mode, rather than silently widening to `AllowAll`. Distinguish "default mode" from "requested mode unsupported by this driver".
-- Add tests that assert deterministic refusal before spawning, zero callback invocations, honest default-mode behavior, and zero non-`Send` values crossing the boundary. Revisit a callback path only when an upstream public API provides an engine-enqueue path with a guaranteed engine-thread poll and VM-shutdown cancellation.
+- Permission decisions do not need an engine-thread callback at all: expose a closed static `PermissionMode` enum (`DenyAll`, the default when the caller omits a mode; `AllowAll`; and `Default`, which defers to the host's own permission behavior and is accepted for every profile and driver) rather than silently widening to `AllowAll`. There is no separate unsupported requested-mode branch.
+- Add tests that assert deterministic refusal before spawning, zero callback invocations, honest permission-mode admission behavior, and zero non-`Send` values crossing the boundary. Revisit a callback path only when an upstream public API provides an engine-enqueue path with a guaranteed engine-thread poll and VM-shutdown cancellation.
 
 ## Dated note (2026-12-18)
 

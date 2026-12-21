@@ -295,8 +295,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   admission and direct driver opens share one validator before any spawn:
   resume/MCP on non-agentic profiles return `INVALID_INPUT`, resume/MCP return
   `UNSUPPORTED` unless the driver's `support().resume` / `support().mcp_injection`
-  is `Supported`, and `PermissionMode::AllowAll` on an agentic session requires
-  `permission_policy` unless the chosen mode is `Default`; requested servers live
+  is `Supported`; `PermissionMode::AllowAll` on an agentic session requires
+  `permission_policy`, and `PermissionMode::Default` is accepted for every profile
+  and defers to the host's own permission behavior; requested servers live
   only in `SessionOptions.mcp_servers`; there is no second session contract.
   Refusal messages and source chains never retain raw peer or SDK error values
   that could echo tokens or MCP config. MCP specs and NSHM views carry key names
