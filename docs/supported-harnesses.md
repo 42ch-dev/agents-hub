@@ -85,11 +85,20 @@ catalog binding. A verified handle is not a capability or conformance claim.
   to `INVALID_INPUT`, exits `1`/`3`/`4` map to `PROTOCOL_ERROR`, and missing or
   unexpected status is `PROTOCOL_ERROR`.
 - StructuredShot support is `Supported` for `output_schema` on both `codex` and
-  `omp-structured-shot`. The omp classification rests on deterministic fixture
-  evidence; real-machine live verification of authenticated `omp` yield,
-  model selection, and provider-scoped auth-environment behavior is pending and
-  will be recorded at release verification. No real-binary conformance tier is
-  enabled for `Transport::Headless`.
+  `omp-structured-shot`. Real-machine live verification against installed binaries
+  passed for `omp` (`pure_reasoning` host-auth, `structured_shot` bare unwrapped
+  JSON, `agentic` ACP within the `30s` session budget, and `list_models`) and for
+  `dsh` (`agentic` `Official` via `--profile sdk --dump-config`). `codex`
+  `list_models` passed; `CodexModelList` uses `"codex"` as a synthetic catalog
+  bucket rather than a `model_provider` id (pass `provider: None` when selecting a
+  listed model), and `codex` turn completion timed out past `60s` on this host
+  after `thread/start` and `turn/start` succeeded (reclaimed cleanly). `opencode`
+  `list_models` passed while `opencode acp` requires provider auth env vars not
+  forwarded by `AcpDriver` (`supports_model_selection()` is `false` for `0.1.0`).
+  `kimi` `list_models` passed while upstream `kimi 2.7.2` ACP returned `end_turn`
+  with zero message chunks even outside `agents-hub`. `claude` and `pi` are
+  absent on this host and remain fixture-verified only. No real-binary conformance
+  tier is enabled for `Transport::Headless`.
 - `omp --mode acp` completes a promptless ACP v1 `initialize` handshake with
   `loadSession` and HTTP/SSE MCP capabilities, but ACP v1 has no stable model
   listing and exposes no model catalog; ACP `session/new` returns only `mode` and

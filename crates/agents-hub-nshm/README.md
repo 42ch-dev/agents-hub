@@ -76,10 +76,14 @@ inside the kernel for real host-authenticated child processes (`dsh` `Official`,
 `omp-rpc` host-auth, and `omp-structured-shot`) when the provider is known — never in
 loopback or isolated tests, and never exposed across the NSHM boundary, logs, argv,
 or refusals. The `omp` `structured_shot` binding selects the `omp-structured-shot`
-driver over `Transport::Headless`. Its `outputSchema` level is `supported`;
-real-machine live verification of authenticated `omp` yield, model selection, and
-provider-scoped auth-environment behavior is pending and will be recorded at release
-verification.
+driver over `Transport::Headless`. Its `outputSchema` level is `supported`.
+Real-machine live verification passed for `omp` (`list_models`, host-auth
+`pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP within the
+`30s` session budget) and `dsh` (`agentic` `Official` via `--dump-config`).
+`codex` `list_models` passed (turns stalled past `60s` on this host), `opencode`
+and `kimi` `list_models` passed (see `docs/supported-harnesses.md` for ACP auth
+and upstream peer limits), and `claude`/`pi` are absent on this host
+(fixture-verified only).
 
 See the Native Shell quickstart for the complete flow, custom ACP registration and
 local `nsh check` / `nsh test --release` hints.

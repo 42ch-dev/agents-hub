@@ -39,10 +39,18 @@ the driver does not admit, returns `UNSUPPORTED`.
 
 `omp-structured-shot` declares StructuredShot `output_schema` support as `Supported`
 and supports `model_selection` (`--model`, no-fallback overlay, multi-`agent_end`
-retry recovery, `result.details` envelope unwrap, and sanitized stderr). That
-classification is backed by deterministic fixtures; real-machine live verification of
-authenticated `omp` yield, model selection, and provider-scoped auth-environment
-behavior is pending and will be recorded at release verification.
+retry recovery, `result.details` envelope unwrap, and sanitized stderr).
+Real-machine live verification passed for `omp` (`list_models`, host-auth
+`pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP within the
+`30s` session budget) and `dsh` (`agentic` `Official` via `--dump-config`), with
+clean `ReclaimProof`s. `codex` `list_models` passed (`CodexModelList` uses
+`"codex"` as a synthetic bucket; pass `provider: None` when opening a listed
+model), while `codex` turns stalled past `60s` on this host after `thread/start`
+and `turn/start` succeeded. `opencode` `list_models` passed (`opencode acp`
+requires provider auth env vars not forwarded by `AcpDriver` for `0.1.0`),
+`kimi` `list_models` passed (upstream `kimi 2.7.2` ACP returned `end_turn` with
+zero message chunks), and `claude`/`pi` are absent on this host (fixture-verified
+only).
 
 `SessionOptions.model` is admitted on both `Agentic` and `StructuredShot` sessions
 (rejected with `INVALID_INPUT` on `PureReasoning`) and requires
