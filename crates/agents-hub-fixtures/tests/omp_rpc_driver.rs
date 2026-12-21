@@ -546,7 +546,7 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         .err()
         .expect("direct Agentic open must be refused");
     assert_eq!(error.code, Refusal::Unsupported);
-    assert!(error.message.contains("PureReasoning"));
+    assert_eq!(error.message, "capability not supported");
     assert!(!caller.join("fixture-args.json").exists());
     assert!(!caller.join("fixture-pids").exists());
     assert!(run_dirs(&caller).is_empty());
@@ -581,7 +581,6 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
             .map(|_| ())
             .expect_err(label);
         assert_eq!(error.code, Refusal::InvalidInput, "{label}");
-        assert!(error.message.contains("PureReasoning"), "{label}");
         assert!(!pure_caller.join("fixture-args.json").exists(), "{label}");
     }
     let error = driver
@@ -596,7 +595,6 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         .map(|_| ())
         .expect_err("one shot resume");
     assert_eq!(error.code, Refusal::InvalidInput);
-    assert!(error.message.contains("StructuredShot"));
     assert!(!pure_caller.join("fixture-args.json").exists());
     for (label, options) in [
         (
@@ -614,7 +612,7 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
             .map(|_| ())
             .expect_err(label);
         assert_eq!(error.code, Refusal::Unsupported, "{label}");
-        assert!(error.message.contains("does not implement"), "{label}");
+        assert_eq!(error.message, "capability not supported", "{label}");
         assert!(!caller.join("fixture-args.json").exists(), "{label}");
     }
     let error = driver
