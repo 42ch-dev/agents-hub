@@ -4036,6 +4036,22 @@ test("structured_shot support fallbacks expose one field and no deadline capabil
   expect(tableKeys).not.toContain("deadline");
 });
 
+test("dev backend reports the optional latency runtime as not installed when its helper is absent", async () => {
+  const hub = await DevAgentsHub.open();
+  try {
+    const discovery = await hub.discover();
+    expect(discovery.runtimes.some((runtime) => runtime.entry === "fixture-latency-process")).toBe(false);
+    expect(discovery.notInstalled).toContain("fixture-latency-process");
+    const adaptation = discovery.adaptations.find(
+      (item) => item.entry === "fixture-latency-process",
+    );
+    expect(adaptation?.status).toBe("unadapted");
+    expect(adaptation?.reason).toBe("not_installed");
+  } finally {
+    await hub.close();
+  }
+});
+
 test("structured_shot NSHM turn rejects the removed request deadlineMs", async () => {
   const hub = await DevAgentsHub.open();
   try {
