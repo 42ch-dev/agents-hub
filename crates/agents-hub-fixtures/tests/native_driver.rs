@@ -1155,6 +1155,102 @@ async fn codex_validates_transport_before_spawning() {
 }
 
 #[tokio::test]
+async fn claude_binding_extras_and_sealed_collisions_are_refused_before_spawn() {
+    let _lock = lock_env();
+    let root = tempfile::tempdir().expect("temp root");
+    let exe = copy_fixture_bin(root.path(), "claude", env!("CARGO_BIN_EXE_claude-fixture"));
+    let registry = RuntimeRegistry::new();
+    let bindings = |args: Vec<String>| {
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Claude,
+                args,
+            },
+        }]
+    };
+    for (args, expected) in [
+        (vec!["--extra".to_owned()], Refusal::Unsupported),
+        (vec!["--model=sonnet".to_owned()], Refusal::InvalidInput),
+    ] {
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "claude".to_owned(),
+            bindings(args),
+            None,
+            &exe,
+        )
+        .expect("verified claude fixture");
+        let handle = registry.issue(verified);
+        let run_dir = root.path().join(format!("run-{}", expected.as_str()));
+        fs::create_dir_all(&run_dir).expect("run dir");
+        fs::write(run_dir.join("fixture-scenario"), "positive").expect("scenario");
+        let error = ClaudeDriver
+            .open(&handle, &registry, SessionOptions::new(&run_dir))
+            .await
+            .map(|_| ())
+            .expect_err("claude extras must be refused or invalid");
+        assert_eq!(error.code, expected);
+        assert!(!run_dir.join("fixture-args.json").exists());
+    }
+}
+
+#[tokio::test]
+async fn codex_binding_extras_append_after_sealed_args_and_collisions_refuse() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let executable = fixture.home.join("bin/codex");
+    let bindings = |args: Vec<String>| {
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::NativeSdk {
+                sdk: agents_hub::Sdk::Codex,
+                args,
+            },
+        }]
+    };
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "codex".to_owned(),
+        bindings(vec!["--extra".to_owned(), "value".to_owned()]),
+        None,
+        &executable,
+    )
+    .expect("verified codex extras");
+    let runtime = registry.issue(verified);
+    let session = CodexDriver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(fixture.home.clone()),
+        )
+        .await
+        .expect("open codex with extras");
+    session.close().await.expect("close");
+
+    let collision = agents_hub::VerifiedRuntime::verify(
+        "codex".to_owned(),
+        bindings(vec!["--listen=stdio://".to_owned()]),
+        None,
+        &executable,
+    )
+    .expect("verified codex collision");
+    let collision_runtime = registry.issue(collision);
+    let error = CodexDriver
+        .open(
+            &collision_runtime,
+            &registry,
+            SessionOptions::new(fixture.home.clone()),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("sealed option collision must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
+}
+
+#[tokio::test]
 async fn echo_streams_text_thoughts_tools_and_usage() {
     let _lock = lock_env();
     let fixture = Fixture::new("echo 4 3");
@@ -2546,7 +2642,7 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
             profiles: vec![SessionProfile::Agentic],
             transport: Transport::NativeSdk {
                 sdk: agents_hub::Sdk::Dsh,
-                args: vec!["--profile".to_owned(), "sdk".to_owned()],
+                args: Vec::new(),
             },
         }],
         None,

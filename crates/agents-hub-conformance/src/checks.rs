@@ -212,7 +212,7 @@ fn build_runtime(
         },
         FixtureKind::Dsh => Transport::NativeSdk {
             sdk: Sdk::Dsh,
-            args: vec!["--profile".to_owned(), "sdk".to_owned()],
+            args: Vec::new(),
         },
         FixtureKind::OmpRpc => Transport::Rpc {
             protocol: "omp-rpc".to_owned(),

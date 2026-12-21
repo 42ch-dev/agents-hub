@@ -35,9 +35,47 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::native::pure::omp_rpc as pure_omp;
 use crate::refusal::host_auth_unavailable;
 
+const SEALED_ARGS: &[&str] = &[
+    "--mode",
+    "rpc",
+    "--no-session",
+    "--no-tools",
+    "--no-context-files",
+    "--no-rules",
+    "--no-skills",
+    "--no-extensions",
+    "--no-lsp",
+    "--no-pty",
+    "--no-judge",
+    "--no-spotlight",
+    "--no-title",
+    "--no-ui",
+];
+const SEALED_OPTIONS: &[&str] = &[
+    "--mode",
+    "--no-session",
+    "--no-tools",
+    "--no-context-files",
+    "--no-rules",
+    "--no-skills",
+    "--no-extensions",
+    "--no-lsp",
+    "--no-pty",
+    "--no-judge",
+    "--no-spotlight",
+    "--no-title",
+    "--no-ui",
+    "--thinking",
+    "--model",
+    "--config",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--offline",
+];
 const COMMAND_BUDGET: Duration = Duration::from_secs(10);
 const READY_BUDGET: Duration = Duration::from_secs(60);
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
@@ -265,6 +303,12 @@ impl OmpRpcDriver {
                 "runtime transport is not omp RPC",
             ));
         }
+        compose_launch_args(
+            SEALED_ARGS,
+            SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
         let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
             refused(
                 Refusal::InvalidInput,
@@ -292,6 +336,7 @@ impl OmpRpcDriver {
             turning: AsyncMutex::new(()),
             process: AsyncMutex::new(None),
             close_proof: AsyncMutex::new(None),
+            extra_args: binding.transport.args().to_vec(),
         }))
     }
 
@@ -496,26 +541,19 @@ async fn read_catalog(
     write_private_overlay(&overlay_file)?;
     let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
     let overlay_arg = overlay_path.to_string_lossy().into_owned();
-    let raw_args = [
-        "--mode",
-        "rpc",
-        "--no-session",
-        "--no-tools",
-        "--no-context-files",
-        "--no-rules",
-        "--no-skills",
-        "--no-extensions",
-        "--no-lsp",
-        "--no-pty",
-        "--no-judge",
-        "--no-spotlight",
-        "--no-title",
-        "--no-ui",
-        "--config",
-        overlay_arg.as_str(),
-        "--offline",
-    ];
-    let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
+    let sealed_tail = ["--config", overlay_arg.as_str(), "--offline"];
+    let sealed_refs: Vec<&str> = SEALED_ARGS
+        .iter()
+        .copied()
+        .chain(sealed_tail)
+        .collect();
+    let composed = compose_launch_args(
+        &sealed_refs,
+        SEALED_OPTIONS,
+        transport.args(),
+        ExtraArgPolicy::Append,
+    )?;
+    let args: Vec<OsString> = composed.iter().map(OsString::from).collect();
     let spec = SpawnSpec {
         program: verified.canonical.as_path(),
         args: &args,
@@ -1678,6 +1716,7 @@ pub struct OmpRpcSession {
     turning: AsyncMutex<()>,
     process: AsyncMutex<Option<Process>>,
     close_proof: AsyncMutex<Option<ReclaimProof>>,
+    extra_args: Vec<String>,
 }
 
 impl OmpRpcSession {
@@ -1703,7 +1742,8 @@ impl OmpRpcSession {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
         let run_dir = create_run_dir()?;
-        let result = Self::create_process_in(&verified, &run_dir, consent).await;
+        let result =
+            Self::create_process_in(&verified, &run_dir, consent, &self.extra_args).await;
         match result {
             Ok(mut process) => {
                 process.run_dir = Some(run_dir);
@@ -1720,6 +1760,7 @@ impl OmpRpcSession {
         verified: &VerifiedRuntime,
         cwd: &Path,
         consent: &Destination,
+        extra_args: &[String],
     ) -> Result<Process, Refused> {
         let env_file = cwd.join(".env");
         let overlay_file = cwd.join("overlay.yml");
@@ -1735,21 +1776,7 @@ impl OmpRpcSession {
         let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
         let pinned_model = format!("{}/{}", consent.provider, consent.model_id);
         let overlay_arg = overlay_path.to_string_lossy().into_owned();
-        let raw_args = [
-            "--mode",
-            "rpc",
-            "--no-session",
-            "--no-tools",
-            "--no-context-files",
-            "--no-rules",
-            "--no-skills",
-            "--no-extensions",
-            "--no-lsp",
-            "--no-pty",
-            "--no-judge",
-            "--no-spotlight",
-            "--no-title",
-            "--no-ui",
+        let sealed_tail = [
             "--thinking",
             "off",
             "--model",
@@ -1762,7 +1789,18 @@ impl OmpRpcSession {
             "",
             "--offline",
         ];
-        let args: Vec<OsString> = raw_args.iter().map(OsString::from).collect();
+        let sealed_refs: Vec<&str> = SEALED_ARGS
+            .iter()
+            .copied()
+            .chain(sealed_tail)
+            .collect();
+        let composed = compose_launch_args(
+            &sealed_refs,
+            SEALED_OPTIONS,
+            extra_args,
+            ExtraArgPolicy::Append,
+        )?;
+        let args: Vec<OsString> = composed.iter().map(OsString::from).collect();
         let spec = SpawnSpec {
             program: verified.canonical.as_path(),
             args: &args,
@@ -2081,6 +2119,7 @@ mod tests {
             turning: Mutex::new(()),
             process: Mutex::new(None),
             close_proof: Mutex::new(Some(proof)),
+            extra_args: Vec::new(),
         }
     }
 
@@ -2446,8 +2485,9 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "http://127.0.0.1:43117/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent)
-            .await
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
+                .await
             .expect("spawn");
         assert!(
             !run_dir.join("fixture-scenario").exists(),
@@ -2587,8 +2627,9 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "https://api.stepfun.com/v1".to_owned(),
         };
-        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent)
-            .await
+        let process =
+            super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
+                .await
             .expect("spawn");
         assert_eq!(
             std::fs::read_to_string(run_dir.join(".env")).expect(".env"),

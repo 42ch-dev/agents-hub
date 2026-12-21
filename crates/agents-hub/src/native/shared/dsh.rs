@@ -31,9 +31,12 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::native::lifecycle::ensure_reclaimed;
 use crate::refusal::host_auth_unavailable;
 
+const SEALED_ARGS: &[&str] = &["--profile", "sdk"];
+const SEALED_OPTIONS: &[&str] = &["--profile"];
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const DUMP_CONFIG_BUDGET: Duration = Duration::from_secs(10);
 const DUMP_CONFIG_MAX_STDOUT_BYTES: usize = 1024 * 1024;
@@ -979,10 +982,11 @@ async fn spawn_connected(
     session_id: impl Into<String>,
     timeouts: ClientTimeouts,
     resolved: (&str, &str),
+    launch_args: &[String],
 ) -> Result<Connected, Refused> {
     let (resolved_provider, resolved_model) = resolved;
     let attempt_dir = AttemptDir::new()?;
-    let args = [OsString::from("--profile"), OsString::from("sdk")];
+    let args: Vec<OsString> = launch_args.iter().map(OsString::from).collect();
     let env = build_spawn_env(attempt_dir.path(), attempt_id);
     let spec = SpawnSpec {
         program: verified.canonical.as_path(),
@@ -1060,7 +1064,7 @@ impl Driver for DshDriver {
     fn transport(&self) -> Transport {
         Transport::NativeSdk {
             sdk: Sdk::Dsh,
-            args: vec!["--profile".to_owned(), "sdk".to_owned()],
+            args: Vec::new(),
         }
     }
 
@@ -1109,6 +1113,12 @@ impl Driver for DshDriver {
             .binding_for_profile(profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        let launch_args = compose_launch_args(
+            SEALED_ARGS,
+            SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Refuse,
+        )?;
         let cwd = std::env::temp_dir();
         let attempt_id = SessionHandle::mint();
         let (resolved_provider, resolved_model) = resolve_model(&verified, None).await?;
@@ -1119,6 +1129,7 @@ impl Driver for DshDriver {
             SESSION_ID,
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
+            &launch_args,
         )
         .await?;
         let Connected {
@@ -1167,6 +1178,12 @@ impl Driver for DshDriver {
             .binding_for_profile(options.profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        compose_launch_args(
+            SEALED_ARGS,
+            SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Refuse,
+        )?;
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
         if !cwd.is_dir() {
@@ -1196,6 +1213,12 @@ impl DshDriver {
             .binding_for_profile(options.profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        let launch_args = compose_launch_args(
+            SEALED_ARGS,
+            SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Refuse,
+        )?;
         let cwd = std::fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
         if !cwd.is_dir() {
@@ -1214,6 +1237,7 @@ impl DshDriver {
             SESSION_ID,
             client_timeouts(self.timeouts),
             (&resolved_provider, &resolved_model),
+            &launch_args,
         )
         .await?;
         let (closed_tx, closed_rx) = watch::channel(false);
@@ -1638,7 +1662,7 @@ mod tests {
                 profiles: vec![SessionProfile::Agentic],
                 transport: Transport::NativeSdk {
                     sdk: Sdk::Dsh,
-                    args: vec!["--profile".to_owned(), "sdk".to_owned()],
+                    args: Vec::new(),
                 },
             }],
             None,

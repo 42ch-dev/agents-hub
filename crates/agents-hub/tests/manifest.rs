@@ -496,14 +496,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
             "acp",
             &["--mode", "acp", "--no-session"][..],
         ),
-        (
-            "pi",
-            "pi",
-            &[][..],
-            "rpc",
-            "pi-rpc",
-            &["--mode", "rpc", "--no-session"][..],
-        ),
+        ("pi", "pi", &[][..], "rpc", "pi-rpc", &[][..]),
     ];
     let mut canonical = std::collections::BTreeSet::new();
     let mut aliases = std::collections::BTreeSet::<String>::new();
@@ -534,25 +527,7 @@ fn builtin_executable_anchors_match_pinned_recipes() {
                 ProfileBinding {
                     id: "structured_shot".to_owned(),
                     profiles: vec![SessionProfile::StructuredShot],
-                    transport: expected_transport(
-                        "headless",
-                        "omp-headless",
-                        &[
-                            "-p",
-                            "--mode",
-                            "json",
-                            "--output-schema-mode",
-                            "strict",
-                            "--no-session",
-                            "--no-tools",
-                            "--no-extensions",
-                            "--no-skills",
-                            "--no-rules",
-                            "--no-context-files",
-                            "--no-lsp",
-                            "--no-title",
-                        ],
-                    ),
+                    transport: expected_transport("headless", "omp-headless", &[]),
                 },
             ]
         } else {
@@ -636,24 +611,7 @@ fn builtin_manifest_v2_pins_catalogs_and_omp_routes() {
                 profiles: vec![SessionProfile::StructuredShot],
                 transport: Transport::Headless {
                     protocol: "omp-headless".to_owned(),
-                    args: [
-                        "-p",
-                        "--mode",
-                        "json",
-                        "--output-schema-mode",
-                        "strict",
-                        "--no-session",
-                        "--no-tools",
-                        "--no-extensions",
-                        "--no-skills",
-                        "--no-rules",
-                        "--no-context-files",
-                        "--no-lsp",
-                        "--no-title",
-                    ]
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
+                    args: Vec::new(),
                 },
             },
         ]

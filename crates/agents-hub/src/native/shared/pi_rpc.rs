@@ -30,11 +30,13 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::native::lifecycle::ensure_reclaimed;
 use crate::refusal::host_auth_unavailable;
 
 const PROTOCOL: &str = "pi-rpc";
 const RPC_ARGS: &[&str] = &["--mode", "rpc", "--no-session"];
+const RPC_SEALED_OPTIONS: &[&str] = &["--mode", "--no-session"];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const COMMAND_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
@@ -194,7 +196,7 @@ impl Driver for PiRpcDriver {
     fn transport(&self) -> Transport {
         Transport::Rpc {
             protocol: PROTOCOL.to_owned(),
-            args: RPC_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            args: Vec::new(),
         }
     }
 
@@ -227,8 +229,14 @@ impl Driver for PiRpcDriver {
             .binding_for_profile(profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        let launch_args = compose_launch_args(
+            RPC_ARGS,
+            RPC_SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
         let cwd = std::env::temp_dir();
-        let (stdin, process) = spawn_process(&verified, binding.transport.args(), &cwd).await?;
+        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
         let session = PiRpcSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
@@ -306,6 +314,12 @@ impl Driver for PiRpcDriver {
             .binding_for_profile(options.profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        let launch_args = compose_launch_args(
+            RPC_ARGS,
+            RPC_SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
         let cwd = fs::canonicalize(&options.cwd)
             .map_err(|_| refused(Refusal::InvalidInput, "pi RPC working directory is missing"))?;
         if !cwd.is_dir() {
@@ -314,7 +328,7 @@ impl Driver for PiRpcDriver {
                 "pi RPC working directory is not a directory",
             ));
         }
-        let (stdin, process) = spawn_process(&verified, binding.transport.args(), &cwd).await?;
+        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
         let session = PiRpcSession {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),

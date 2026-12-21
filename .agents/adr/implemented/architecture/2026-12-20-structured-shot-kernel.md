@@ -72,6 +72,12 @@ valid yield and `agent_end`; exit `2` maps to `INVALID_INPUT`; exits `1`, `3` an
 The kernel deadline/cancel path and `Supervisor`/`ProcessTree` enforce reclaim.
 The driver does not use `--max-time`, and stderr is discarded at spawn.
 
+**Sealed launch arguments move to the driver.** The headless argv is a
+driver-owned sealed constant; `omp-headless` and `pi-rpc` manifest bindings
+carry no sealed flags, and binding `args` are appended extras. A binding arg
+naming a sealed option is refused with `INVALID_INPUT`. The proposed
+`2026-12-21-release-010-root-cause-kernel.md` ADR owns this policy.
+
 **Docs and drift guards follow the implemented contract.** Public docs, crate
 READMEs, the kernel spec, conformance naming and docs-drift parsers/tests use
 StructuredShot vocabulary, the one-field support shape, the headless transport and

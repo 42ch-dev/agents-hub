@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::ChildStdout;
 
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest, SpawnSpec,
     StdioMode, Supervisor, TreeStdio,
@@ -40,6 +41,8 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use crate::acp::agentic::permission_response;
 use crate::acp_agent::ClientInfo;
 
+const SEALED_ARGS: &[&str] = &[];
+const SEALED_OPTIONS: &[&str] = &[];
 const STARTUP_BUDGET: Duration = Duration::from_secs(10);
 const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const SESSION_BUDGET: Duration = Duration::from_secs(30);
@@ -607,7 +610,9 @@ async fn spawn_acp(
     };
     let program = verified.canonical.clone();
     let client_info = verified.client_info.clone();
-    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let composed =
+        compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, args, ExtraArgPolicy::Append)?;
+    let os_args: Vec<OsString> = composed.iter().map(OsString::from).collect();
     let spec = SpawnSpec {
         program: &program,
         args: &os_args,

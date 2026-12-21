@@ -17,8 +17,9 @@ use agents_hub::supervise::{
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination, Driver,
     DriverId, FrameSink, McpServer, McpTransport, ModelInfo, PermissionMode, ProviderInfo,
-    PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, classify,
+    ProfileBinding, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
+    TurnRequest, classify,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use agents_hub_dev::{OmpRpcCatalogDriver, OmpRpcLoopbackConfig, OmpRpcLoopbackDriver};
@@ -1344,6 +1345,79 @@ async fn catalog_budget_above_command_budget_is_not_clamped() {
     assert_eq!(catalog.providers[0].models[0].model_id, "slow-model");
     assert!(started.elapsed() >= Duration::from_secs(10));
     assert!(started.elapsed() < Duration::from_secs(13));
+}
+
+#[tokio::test]
+async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let verified = registry.resolve(&runtime).expect("verified fixture");
+    let executable = verified.canonical.clone();
+    let bindings = |args: Vec<String>| {
+        vec![ProfileBinding {
+            id: "pure_reasoning".to_owned(),
+            profiles: vec![SessionProfile::PureReasoning],
+            transport: Transport::Rpc {
+                protocol: "omp-rpc".to_owned(),
+                args,
+            },
+        }]
+    };
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "omp".to_owned(),
+        bindings(vec!["--extra".to_owned(), "value".to_owned()]),
+        None,
+        &executable,
+    )
+    .expect("verified omp with extras");
+    let runtime = registry.issue(verified);
+    let (session, dir) = fixture
+        .open_with(loopback_driver(), &registry, &runtime, "positive")
+        .await;
+    let mut recorder = Recorder::default();
+    session
+        .turn(
+            TurnRequest::PureReasoning(pure_request(r#"{"hello":"world"}"#, json!({}))),
+            &mut recorder,
+        )
+        .await
+        .expect("turn with extras");
+    let args: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(private_run_dir(&dir).join("fixture-args.json")).expect("args"),
+    )
+    .expect("args json");
+    assert_eq!(
+        &args[args.len() - 2..],
+        &["--extra".to_owned(), "value".to_owned()],
+        "binding extras must be appended after sealed args"
+    );
+    session.close().await.expect("close");
+
+    let collision = agents_hub::VerifiedRuntime::verify(
+        "omp".to_owned(),
+        bindings(vec!["--mode=rpc".to_owned()]),
+        None,
+        &executable,
+    )
+    .expect("verified omp with collision");
+    let collision_runtime = registry.issue(collision);
+    let collision_dir = fixture.run_dir("positive");
+    let error = OmpRpcDriver::new()
+        .open(
+            &collision_runtime,
+            &registry,
+            SessionOptions {
+                profile: SessionProfile::PureReasoning,
+                permission_mode: PermissionMode::DenyAll,
+                ..SessionOptions::new(collision_dir.clone())
+            },
+        )
+        .await
+        .map(|_| ())
+        .expect_err("sealed option collision must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!collision_dir.join("fixture-args.json").exists());
 }
 
 #[tokio::test]

@@ -612,6 +612,59 @@ impl Transport {
     }
 }
 
+/// Policy for binding-supplied extra launch arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtraArgPolicy {
+    /// Append extras unchanged after driver-owned sealed arguments.
+    Append,
+    /// Refuse any non-empty extras because the driver has no passthrough.
+    Refuse,
+}
+
+/// Validates binding extras against a driver's sealed options and policy.
+pub(crate) fn validate_binding_extras(
+    sealed_options: &[&str],
+    extra_args: &[String],
+    policy: ExtraArgPolicy,
+) -> Result<(), Refused> {
+    for extra in extra_args {
+        for option in sealed_options {
+            if extra
+                .strip_prefix(option)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+            {
+                return Err(Refused {
+                    code: Refusal::InvalidInput,
+                    message: format!("binding argument redefines sealed option {option}"),
+                    source: None,
+                });
+            }
+        }
+    }
+    if policy == ExtraArgPolicy::Refuse && !extra_args.is_empty() {
+        return Err(Refused {
+            code: Refusal::Unsupported,
+            message: "driver does not accept binding arguments".to_owned(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+/// Composes one launch command as sealed arguments followed by binding extras.
+pub(crate) fn compose_launch_args(
+    sealed_args: &[&str],
+    sealed_options: &[&str],
+    extra_args: &[String],
+    policy: ExtraArgPolicy,
+) -> Result<Vec<String>, Refused> {
+    validate_binding_extras(sealed_options, extra_args, policy)?;
+    let mut args = Vec::with_capacity(sealed_args.len() + extra_args.len());
+    args.extend(sealed_args.iter().map(|arg| (*arg).to_owned()));
+    args.extend(extra_args.iter().cloned());
+    Ok(args)
+}
+
 /// Observations produced by a driver handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeReport {
@@ -1080,6 +1133,50 @@ mod tests {
         ) -> Result<Box<dyn Session>, Refused> {
             Err(Refusal::Unsupported.into())
         }
+    }
+
+    #[test]
+    fn compose_launch_args_keeps_sealed_order_and_refuses_sealed_redefinitions() {
+        let sealed = ["--mode", "rpc", "--no-session"];
+        let options = ["--mode", "--no-session"];
+        let extras = vec!["--extra".to_owned(), "value".to_owned()];
+        assert_eq!(
+            compose_launch_args(&sealed, &options, &extras, ExtraArgPolicy::Append)
+                .expect("append extras"),
+            vec![
+                "--mode".to_owned(),
+                "rpc".to_owned(),
+                "--no-session".to_owned(),
+                "--extra".to_owned(),
+                "value".to_owned(),
+            ]
+        );
+        for collision in ["--mode", "--mode=rpc", "--no-session=true"] {
+            let error = compose_launch_args(
+                &sealed,
+                &options,
+                &[collision.to_owned()],
+                ExtraArgPolicy::Append,
+            )
+            .expect_err("sealed option must be refused");
+            assert_eq!(error.code, Refusal::InvalidInput);
+        }
+        let refused = compose_launch_args(
+            &sealed,
+            &options,
+            &["--extra".to_owned()],
+            ExtraArgPolicy::Refuse,
+        )
+        .expect_err("refuse policy rejects extras");
+        assert_eq!(refused.code, Refusal::Unsupported);
+        let collision = compose_launch_args(
+            &sealed,
+            &options,
+            &["--mode=json".to_owned()],
+            ExtraArgPolicy::Refuse,
+        )
+        .expect_err("refuse policy still refuses sealed collisions as invalid input");
+        assert_eq!(collision.code, Refusal::InvalidInput);
     }
 
     #[test]

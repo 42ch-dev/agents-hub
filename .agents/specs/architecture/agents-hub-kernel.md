@@ -44,7 +44,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   compares identity by protocol while ignoring launch args. The built-in manifest
   declares 26 hosts and 28 execution-profile bindings: 22 ACP, 3 native SDK, 2 RPC
   and 1 headless. `omp` has three bindings on one verified handle: ACP `agentic`,
-  `omp-rpc` `pure_reasoning`, and `omp-headless` `structured_shot`.
+  `omp-rpc` `pure_reasoning`, and `omp-headless` `structured_shot`. Driver-owned
+  sealed flags are not carried in manifest bindings; binding `args` are extra
+  arguments appended after sealed args.
 - **Routing and supervision.** `AgentsHub::profile_driver(runtime, profile)`
   resolves the verified binding owning the profile, the registered driver matching
   that binding transport through `same_transport`, and then requires
@@ -266,14 +268,20 @@ fixture test plans and raw measurement logs live with the code or local evidence
   order with monotonically increasing per-turn `seq`; success or error resolves
   only after pending frames drain. `ack(seq)` is a separate consumer clock hook.
   Callback and answer values remain engine-thread-only and non-`Send`.
-- **Driver identity.** The core `AgentsHub` facade matches a manifest transport
+- **Driver identity and launch composition.** The core `AgentsHub` facade matches a manifest transport
   to a registered driver (`same_transport`) by variant plus `sdk` for
   `NativeSdk` or `protocol` for `Rpc` and `Headless`; launch `args` are
   configuration and never identity. First registered match wins, a miss returns
   `Refusal::Unsupported`, and transport identity does not come from launch
-  arguments. Launch arguments for a profile always come from the verified
-  binding's transport (`Transport::args()` for ACP, codex, pi-rpc and the matching
-  binding/catalog transport), never from a flattened manifest field.
+  arguments. Launch arguments are composed once as `sealed_args ++
+  binding_extra_args` through one shared helper. Sealed flags are driver-owned
+  and binding extras are opaque data, never parsed as URL or mode policy;
+  `INVALID_INPUT` rejects any binding arg naming a sealed option in `--flag
+  value` or `--flag=value` form. `codex` appends extras through its SDK
+  passthrough; native SDK drivers without passthrough (`claude`, `dsh`) refuse
+  non-empty extras with `UNSUPPORTED`; ACP has no sealed flags and passes all
+  binding args as data. Sealed args keep their order and never come from a
+  flattened manifest field.
 - **Catalog honesty.** A model catalog is read only through a headless protocol
   or driver-owned configuration selected by the verified host catalog binding
   and `CatalogSource`, with zero prompts and no configured-file writes;

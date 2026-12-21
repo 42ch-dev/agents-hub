@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::env::valid_provider_slug;
 use crate::refusal::host_auth_unavailable;
 use crate::supervise::{
@@ -46,6 +47,22 @@ const HEADLESS_ARGS: &[&str] = &[
     "--no-context-files",
     "--no-lsp",
     "--no-title",
+];
+const HEADLESS_SEALED_OPTIONS: &[&str] = &[
+    "-p",
+    "--mode",
+    "--output-schema-mode",
+    "--no-session",
+    "--no-tools",
+    "--no-extensions",
+    "--no-skills",
+    "--no-rules",
+    "--no-context-files",
+    "--no-lsp",
+    "--no-title",
+    "--config",
+    "--model",
+    "--output-schema",
 ];
 const PROBE_BUDGET: Duration = Duration::from_secs(10);
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
@@ -730,7 +747,7 @@ impl Driver for OmpStructuredShotDriver {
     fn transport(&self) -> Transport {
         Transport::Headless {
             protocol: PROTOCOL.to_owned(),
-            args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            args: Vec::new(),
         }
     }
 
@@ -770,13 +787,14 @@ impl Driver for OmpStructuredShotDriver {
             .binding_for_profile(profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        let launch_args = compose_launch_args(
+            HEADLESS_ARGS,
+            HEADLESS_SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
         let guard = TurnGuard::new(None, None)?;
-        let mut args: Vec<OsString> = binding
-            .transport
-            .args()
-            .iter()
-            .map(OsString::from)
-            .collect();
+        let mut args: Vec<OsString> = launch_args.into_iter().map(OsString::from).collect();
         args.push(OsString::from("--version"));
         let (spawned, stderr) =
             spawn_process(&verified.canonical, &args, &guard.path, &[]).await?;
@@ -843,6 +861,12 @@ impl Driver for OmpStructuredShotDriver {
             .binding_for_profile(options.profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        compose_launch_args(
+            HEADLESS_ARGS,
+            HEADLESS_SEALED_OPTIONS,
+            binding.transport.args(),
+            ExtraArgPolicy::Append,
+        )?;
         let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
             refused(
                 Refusal::InvalidInput,
@@ -862,7 +886,8 @@ impl Driver for OmpStructuredShotDriver {
             handle: SessionHandle::mint(),
             capabilities: declared_capabilities(),
             program: verified.canonical.clone(),
-            args: binding.transport.args().to_vec(),
+            args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            extra_args: binding.transport.args().to_vec(),
             cwd,
             model: options.model,
             closed: AtomicBool::new(false),
@@ -929,6 +954,7 @@ pub struct OmpStructuredShotSession {
     capabilities: Capabilities,
     program: PathBuf,
     args: Vec<String>,
+    extra_args: Vec<String>,
     cwd: PathBuf,
     model: Option<ModelSelection>,
     closed: AtomicBool,
@@ -1033,6 +1059,7 @@ impl OmpStructuredShotSession {
         }
         args.push(OsString::from("--output-schema"));
         args.push(OsString::from(guard.schema_path()));
+        args.extend(self.extra_args.iter().map(OsString::from));
         let (stdio, stderr_state, stderr_task) = {
             let mut process = self.process.lock().await;
             if self.closed.load(Ordering::Acquire) {
@@ -1458,6 +1485,7 @@ exec sleep 60
             capabilities: declared_capabilities(),
             program: root.join("omp"),
             args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+            extra_args: Vec::new(),
             cwd: root.to_path_buf(),
             model: None,
             closed: AtomicBool::new(false),

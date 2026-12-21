@@ -138,7 +138,7 @@ impl Fixture {
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
         let manifest = Manifest::parse(
-            r#"{"version":2,"entries":[{"id":"dsh","command":"dsh","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"dsh","args":["--profile","sdk"]}}}]}]}"#,
+            r#"{"version":2,"entries":[{"id":"dsh","command":"dsh","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"native_sdk":{"sdk":"dsh"}}}]}]}"#,
         ).expect("manifest");
         let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
         report
@@ -477,6 +477,42 @@ async fn default_fixture_does_not_write_a_loopback_profile() {
 }
 
 #[tokio::test]
+async fn native_sdk_dsh_refuses_extras_and_sealed_collisions_before_spawn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let executable = fixture.home.join("bin/dsh");
+    for (args, expected) in [
+        (vec!["--extra".to_owned()], Refusal::Unsupported),
+        (vec!["--profile=sdk".to_owned()], Refusal::InvalidInput),
+    ] {
+        let verified = agents_hub::VerifiedRuntime::verify(
+            "dsh".to_owned(),
+            vec![agents_hub::ProfileBinding {
+                id: "agentic".to_owned(),
+                profiles: vec![SessionProfile::Agentic],
+                transport: Transport::NativeSdk {
+                    sdk: Sdk::Dsh,
+                    args,
+                },
+            }],
+            None,
+            &executable,
+        )
+        .expect("verified dsh");
+        let runtime = registry.issue(verified);
+        let dir = fixture.run_dir("positive");
+        let error = DshDriver::default()
+            .open(&runtime, &registry, SessionOptions::new(dir.clone()))
+            .await
+            .map(|_| ())
+            .expect_err("extras must be refused or invalid");
+        assert_eq!(error.code, expected);
+        assert!(!dir.join("fixture-args.json").exists());
+    }
+}
+
+#[tokio::test]
 async fn declares_honest_capabilities_and_probe_reclaims() {
     let _lock = lock_env();
     let fixture = Fixture::new();
@@ -488,7 +524,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         driver.transport(),
         Transport::NativeSdk {
             sdk: Sdk::Dsh,
-            args: vec!["--profile".into(), "sdk".into()]
+            args: Vec::new()
         }
     );
     let expected = Capabilities {

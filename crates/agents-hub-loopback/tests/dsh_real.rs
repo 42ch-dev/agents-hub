@@ -163,7 +163,7 @@ impl DshRuntime {
                 profiles: vec![SessionProfile::Agentic],
                 transport: Transport::NativeSdk {
                     sdk: Sdk::Dsh,
-                    args: vec!["--profile".into(), "sdk".into()],
+                    args: Vec::new(),
                 },
             }],
             None,

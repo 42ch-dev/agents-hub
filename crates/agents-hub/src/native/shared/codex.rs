@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_model_id};
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
     TreeGuard,
@@ -35,6 +36,8 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 #[cfg(feature = "codex")]
 use crate::native::agentic::respond_request;
 
+const SEALED_ARGS: &[&str] = &["app-server", "--listen", "stdio://"];
+const SEALED_OPTIONS: &[&str] = &["--listen"];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const HANDSHAKE_REQUEST_BUDGET: Duration = Duration::from_secs(5);
 const MAX_MODEL_LIST_PAGES: usize = 16;
@@ -391,10 +394,16 @@ async fn spawn_app_client(
         }
     };
     validate_transport(transport)?;
+    let composed = compose_launch_args(
+        SEALED_ARGS,
+        SEALED_OPTIONS,
+        transport.args(),
+        ExtraArgPolicy::Append,
+    )?;
     let builder = AppServerBuilder::new()
         .command(verified.canonical.clone())
         .working_directory(cwd)
-        .extra_args(transport.args().iter().cloned());
+        .extra_args(composed[SEALED_ARGS.len()..].iter().cloned());
     let command = builder.build_command().map_err(sdk_error)?;
     let spawned = Supervisor::new().spawn_command(command).await?;
 

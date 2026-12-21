@@ -121,7 +121,7 @@ impl Fixture {
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
         let manifest = Manifest::parse(
-            r#"{"version":2,"entries":[{"id":"pi","command":"pi","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"rpc":{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}]}]}"#,
+            r#"{"version":2,"entries":[{"id":"pi","command":"pi","bindings":[{"id":"agentic","profiles":["agentic"],"transport":{"rpc":{"protocol":"pi-rpc"}}}]}]}"#,
         )
         .expect("fixture manifest");
         let report = Discovery::run(&manifest, &self.env(), &Supervisor::new(), registry).await;
@@ -366,11 +366,7 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
         driver.transport(),
         Transport::Rpc {
             protocol: "pi-rpc".to_owned(),
-            args: vec![
-                "--mode".to_owned(),
-                "rpc".to_owned(),
-                "--no-session".to_owned()
-            ],
+            args: Vec::new(),
         }
     );
     assert_eq!(
@@ -519,6 +515,60 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
     assert!(!error.message.contains("bad token"));
     assert!(!dir.join("fixture-args.json").exists());
     assert!(!dir.join("fixture-pids").exists());
+}
+
+#[tokio::test]
+async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
+    let fixture = Fixture::new();
+    let registry = RuntimeRegistry::new();
+    let executable = fixture.home.join("bin/pi");
+    let bindings = |args: Vec<String>| {
+        vec![ProfileBinding {
+            id: "agentic".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::Rpc {
+                protocol: "pi-rpc".to_owned(),
+                args,
+            },
+        }]
+    };
+    let verified = agents_hub::VerifiedRuntime::verify(
+        "pi".to_owned(),
+        bindings(vec!["--extra".to_owned(), "value".to_owned()]),
+        None,
+        &executable,
+    )
+    .expect("verified pi with extras");
+    let runtime = registry.issue(verified);
+    let dir = fixture.run_dir("positive");
+    let session = PiRpcDriver::new()
+        .open(&runtime, &registry, SessionOptions::new(dir.clone()))
+        .await
+        .expect("open pi with extras");
+    session.close().await.expect("close");
+    let args = read_args(&dir);
+    assert_eq!(&args[1..], &["--mode", "rpc", "--no-session", "--extra", "value"]);
+
+    let collision = agents_hub::VerifiedRuntime::verify(
+        "pi".to_owned(),
+        bindings(vec!["--mode=json".to_owned()]),
+        None,
+        &executable,
+    )
+    .expect("verified pi with collision");
+    let collision_runtime = registry.issue(collision);
+    let collision_dir = fixture.run_dir("positive");
+    let error = PiRpcDriver::new()
+        .open(
+            &collision_runtime,
+            &registry,
+            SessionOptions::new(collision_dir.clone()),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("sealed option collision must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!collision_dir.join("fixture-args.json").exists());
 }
 
 #[tokio::test]
@@ -1192,7 +1242,7 @@ async fn live_probe_tool(tool: &str) -> String {
         env: HashMap::new(),
     };
     let manifest = Manifest::parse(&format!(
-        r#"{{"version":2,"entries":[{{"id":"{tool}","command":"{tool}","bindings":[{{"id":"agentic","profiles":["agentic"],"transport":{{"rpc":{{"protocol":"pi-rpc","args":["--mode","rpc","--no-session"]}}}}}}]}}]}}"#
+        r#"{{"version":2,"entries":[{{"id":"{tool}","command":"{tool}","bindings":[{{"id":"agentic","profiles":["agentic"],"transport":{{"rpc":{{"protocol":"pi-rpc"}}}}}}]}}]}}"#
     ))
     .expect("live pi rpc manifest");
     let registry = RuntimeRegistry::new();

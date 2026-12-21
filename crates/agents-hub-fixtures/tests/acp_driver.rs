@@ -299,6 +299,66 @@ fn live_fixture_members(pgids: &HashSet<u32>) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn acp_has_no_sealed_flags_and_passes_binding_args_as_data() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).expect("bin dir");
+    let target = bin.join("acp-peer-fixture");
+    fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
+    set_mode(&target, 0o755);
+    write_rc(&home);
+    let record = root.path().join("args.txt");
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd).expect("cwd");
+    let wrapper = root.path().join("acp-wrapper");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexec '{}' \"$@\"\n",
+            record.display(),
+            target.display()
+        ),
+    )
+    .expect("wrapper script");
+    set_mode(&wrapper, 0o755);
+    let registry = RuntimeRegistry::new();
+    let verified = VerifiedRuntime::verify(
+        "acp-extras".to_owned(),
+        vec![ProfileBinding {
+            id: "acp".to_owned(),
+            profiles: vec![SessionProfile::Agentic],
+            transport: Transport::Acp {
+                args: vec!["--mode".to_owned(), "acp".to_owned(), "--data".to_owned()],
+            },
+        }],
+        None,
+        &wrapper,
+    )
+    .expect("verified acp extras");
+    let runtime = registry.issue(verified);
+    unsafe {
+        std::env::set_var("FIXTURE_PLAN", "echo 1 1");
+    }
+    let session = AcpDriver::new()
+        .open(&runtime, &registry, SessionOptions::new(&cwd))
+        .await;
+    let result = match session {
+        Ok(session) => {
+            let _ = session.close().await;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    };
+    assert!(result.is_ok(), "acp args must remain data: {result:?}");
+    assert_eq!(
+        fs::read_to_string(&record).expect("recorded args"),
+        "--mode\nacp\n--data\n"
+    );
+}
+
+#[tokio::test]
 async fn probe_reports_handshake_latency_and_honest_capabilities() {
     let harness = Harness::new("echo 1 4").await;
     assert_eq!(harness.driver.id(), DriverId::Acp);

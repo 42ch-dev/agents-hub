@@ -533,14 +533,10 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
 
     let headless = Transport::Headless {
         protocol: "omp-headless".to_owned(),
-        args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+        args: Vec::new(),
     };
     assert_eq!(entry.bindings[2].transport, headless);
-    let expected_args = HEADLESS_ARGS
-        .iter()
-        .map(|arg| (*arg).to_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(headless.args(), expected_args.as_slice());
+    assert!(headless.args().is_empty());
     assert!(same_transport(
         &headless,
         &Transport::Headless {
@@ -634,6 +630,87 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
             .output_schema,
         CapabilitySupport::Supported
     );
+}
+
+#[tokio::test]
+async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
+    let fixture = Fixture::new();
+    let manifest = Discovery::builtin_manifest().expect("built-in manifest");
+    let entry = manifest
+        .entries
+        .iter()
+        .find(|entry| entry.id == "omp")
+        .expect("omp manifest entry")
+        .clone();
+    let executable = fixture._root.path().join("bin/omp");
+
+    let mut bindings = entry.bindings.clone();
+    bindings[2].transport = Transport::Headless {
+        protocol: "omp-headless".to_owned(),
+        args: vec!["--extra".to_owned(), "value".to_owned()],
+    };
+    let verified = VerifiedRuntime::verify(
+        entry.id.clone(),
+        bindings,
+        entry.catalog.clone(),
+        &executable,
+    )
+    .expect("verified runtime with extras");
+    let runtime = fixture.hub.registry().issue(verified);
+    let caller = fixture.caller("success");
+    let session = OmpStructuredShotDriver::new()
+        .open(
+            &runtime,
+            fixture.hub.registry(),
+            SessionOptions::new(caller.clone()).with_profile(SessionProfile::StructuredShot),
+        )
+        .await
+        .expect("open structured-shot session");
+    let mut recorder = Recorder::default();
+    session
+        .turn(request(PROMPT, output_schema(), None), &mut recorder)
+        .await
+        .expect("turn with extras");
+    let proof = session.close().await.expect("close");
+    assert_clean_proof(&proof);
+    let args = read_args(&caller);
+    let expected_prefix = HEADLESS_ARGS
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(&args[1..=HEADLESS_ARGS.len()], expected_prefix.as_slice());
+    assert_eq!(
+        &args[args.len() - 2..],
+        &["--extra".to_owned(), "value".to_owned()],
+        "binding extras must be appended after sealed args"
+    );
+
+    let mut collision_bindings = entry.bindings.clone();
+    collision_bindings[2].transport = Transport::Headless {
+        protocol: "omp-headless".to_owned(),
+        args: vec!["--mode=json".to_owned()],
+    };
+    let collision = VerifiedRuntime::verify(
+        entry.id,
+        collision_bindings,
+        entry.catalog,
+        &executable,
+    )
+    .expect("verified runtime with collision");
+    let collision_runtime = fixture.hub.registry().issue(collision);
+    let collision_caller = fixture.caller("success");
+    let error = OmpStructuredShotDriver::new()
+        .open(
+            &collision_runtime,
+            fixture.hub.registry(),
+            SessionOptions::new(collision_caller.clone())
+                .with_profile(SessionProfile::StructuredShot),
+        )
+        .await
+        .err()
+        .expect("sealed option collision must refuse");
+    assert_eq!(error.code, Refusal::InvalidInput);
+    assert!(!collision_caller.join("fixture-args.json").exists());
 }
 
 #[tokio::test]

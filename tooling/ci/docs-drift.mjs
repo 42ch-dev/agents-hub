@@ -818,7 +818,7 @@ function parseAdmissionRules(source) {
     ],
     [
       'driver.open call',
-      /let session = driver\.open_raw\(runtime, &self\.registry, options\)\.await\.map_err\(/,
+      /let session = driver\.open\(runtime, &self\.registry, options\)\.await\.map_err\(/,
     ],
   ];
   const positions = {};
@@ -838,7 +838,7 @@ function parseAdmissionRules(source) {
       return { error: `open_session: ${before} must run before ${after}` };
     }
   }
-  const openCalls = [...openCode.matchAll(/\bdriver\.open_raw\s*\(/g)];
+  const openCalls = [...openCode.matchAll(/\bdriver\.open\s*\(/g)];
   if (openCalls.length !== 1) {
     return { error: 'open_session: expected one driver.open call' };
   }

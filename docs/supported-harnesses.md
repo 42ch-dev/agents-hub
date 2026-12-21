@@ -15,9 +15,11 @@ that the executable is installed, adapted, or real-binary verified.
   executable.
 - `native_sdk` — in-process native SDK adapters (`claude`, `codex`, `dsh`).
 - `rpc` — versioned JSONL RPC protocols (`omp-rpc` for `omp --mode rpc`, `pi-rpc` for
-  `pi --mode rpc --no-session`).
+  `pi --mode rpc --no-session`). The driver owns those sealed flags; binding `args`
+  are appended extras.
 - `headless` — one-process structured-output protocols; `omp-headless` runs
-  `omp --mode json` with strict schema output and isolated per-turn state.
+  `omp --mode json` with strict schema output and isolated per-turn state. The
+  headless flags are driver-owned sealed args; binding `args` are appended extras.
 
 Each host is declared once with an ordered `bindings: Vec<ProfileBinding>` where
 `ProfileBinding { id, profiles, transport }` binds one transport recipe to one or
@@ -40,7 +42,7 @@ catalog binding. A verified handle is not a capability or conformance claim.
 | `claude` | `claude` | `claude-code` | `agentic`: `agentic` → `native_sdk` (`claude`) | — |
 | `codex` | `codex` | — | `agentic`: `agentic`, `structured_shot` → `native_sdk` (`codex`) | `agentic` → `codex_model_list` |
 | `dsh` | `dsh` | — | `agentic`: `agentic` → `native_sdk` (`dsh`) | `agentic` → `dsh_driver_profile` |
-| `omp` | `omp` | `oh-my-pi` | `acp`: `agentic` → `acp` args `--mode acp`; `pure_reasoning`: `pure_reasoning` → `rpc` (`omp-rpc`); `structured_shot`: `structured_shot` → `headless` (`omp-headless`) args `-p --mode json --output-schema-mode strict --no-session --no-tools --no-extensions --no-skills --no-rules --no-context-files --no-lsp --no-title` | `pure_reasoning` → `omp_rpc_available_models` |
+| `omp` | `omp` | `oh-my-pi` | `acp`: `agentic` → `acp` args `--mode acp`; `pure_reasoning`: `pure_reasoning` → `rpc` (`omp-rpc`); `structured_shot`: `structured_shot` → `headless` (`omp-headless`) | `pure_reasoning` → `omp_rpc_available_models` |
 | `hermes` | `hermes` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `devin` | `devin` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `opencode` | `opencode` | `opencode-v2` | `agentic`: `agentic` → `acp` args `acp` | `agentic` → `opencode_models` |
@@ -56,7 +58,7 @@ catalog binding. A verified handle is not a capability or conformance claim.
 | `vibe-acp` | `vibe-acp` | `vibe`, `mistral-vibe` | `agentic`: `agentic` → `acp` args `acp` | — |
 | `agy` | `agy` | `antigravity` | `agentic`: `agentic` → `acp` args `acp --process-per-session` | — |
 | `codebuddy` | `codebuddy` | `codebuddy-code` | `agentic`: `agentic` → `acp` args `--acp` | — |
-| `pi` | `pi` | — | `agentic`: `agentic` → `rpc` (`pi-rpc`) args `--mode rpc --no-session` | — |
+| `pi` | `pi` | — | `agentic`: `agentic` → `rpc` (`pi-rpc`) | — |
 | `goose` | `goose` | — | `agentic`: `agentic` → `acp` args `acp` | — |
 | `gemini` | `gemini` | — | `agentic`: `agentic` → `acp` args `--acp` | — |
 | `mastracode` | `mastracode` | — | `agentic`: `agentic` → `acp` args `--acp` | — |

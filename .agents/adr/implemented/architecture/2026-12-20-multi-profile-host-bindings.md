@@ -95,6 +95,11 @@ levels, registered rows remain `Ready` when verified with driver metadata, host
 discovery is `Verified`, the catalog binding resolves to a registered driver, and
 `driver.supports_catalog(source)` holds; `catalog_source` is `Some(source)` exactly then.
 
+**Sealed launch arguments belong to the driver.** Binding `args` are extra data
+composed after driver-owned sealed args; sealed options cannot be redefined. The
+proposed `2026-12-21-release-010-root-cause-kernel.md` ADR owns this policy and
+removes sealed flags from manifest bindings.
+
 **Built-in manifest declarations and omp handling.** `omp` declares one `acp` binding for
 `agentic` with `args: ["--mode", "acp"]` and one `pure_reasoning` binding over `omp-rpc`,
 with host catalog `omp_rpc_available_models` on the `pure_reasoning` binding. `codex`

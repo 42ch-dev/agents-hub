@@ -87,7 +87,7 @@ async fn dsh_catalog_refuses_without_spawning() {
         profiles: vec![SessionProfile::Agentic],
         transport: Transport::NativeSdk {
             sdk: Sdk::Dsh,
-            args: vec!["--profile".to_owned(), "sdk".to_owned()],
+            args: Vec::new(),
         },
     }];
     let catalog = Some(CatalogBinding {

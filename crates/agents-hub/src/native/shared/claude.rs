@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimProof, ReclaimReason,
     ReclaimRequest, Supervisor, TreeExit, TreeGuard,
@@ -32,6 +33,24 @@ use claude_codes::{
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
+const SEALED_ARGS: &[&str] = &[
+    "--print",
+    "--verbose",
+    "--output-format",
+    "stream-json",
+    "--input-format",
+    "stream-json",
+];
+const SEALED_OPTIONS: &[&str] = &[
+    "--print",
+    "--verbose",
+    "--output-format",
+    "--input-format",
+    "--mcp-config",
+    "--resume",
+    "--model",
+    "--session-id",
+];
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CLOSE_LOCK_BUDGET: Duration = Duration::from_secs(5);
 const RECLAIM_DEADLINE: Duration = Duration::from_secs(2);
@@ -233,6 +252,11 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
     }
 }
 
+fn validate_binding_args(transport: &Transport) -> Result<(), Refused> {
+    compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, transport.args(), ExtraArgPolicy::Refuse)
+        .map(|_| ())
+}
+
 struct Connected {
     client: AsyncClient,
     tree: TreeGuard,
@@ -360,6 +384,7 @@ impl Driver for ClaudeDriver {
             .binding_for_profile(profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        validate_binding_args(&binding.transport)?;
         let mut connected =
             spawn_connected(&verified, &std::env::temp_dir(), None, None, None, None).await?;
         let evidence = tokio::time::timeout(
@@ -408,6 +433,7 @@ impl Driver for ClaudeDriver {
             .binding_for_profile(options.profile)
             .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
         validate_transport(&binding.transport)?;
+        validate_binding_args(&binding.transport)?;
         let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
             Some(config) => Some(write_private_mcp_config(&config)?),
             None => None,

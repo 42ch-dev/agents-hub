@@ -460,24 +460,7 @@ mod tests {
             omp.bindings[2].transport,
             Transport::Headless {
                 protocol: "omp-headless".to_owned(),
-                args: [
-                    "-p",
-                    "--mode",
-                    "json",
-                    "--output-schema-mode",
-                    "strict",
-                    "--no-session",
-                    "--no-tools",
-                    "--no-extensions",
-                    "--no-skills",
-                    "--no-rules",
-                    "--no-context-files",
-                    "--no-lsp",
-                    "--no-title",
-                ]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+                args: Vec::new(),
             }
         );
         assert_eq!(
@@ -518,11 +501,7 @@ mod tests {
             entry("pi").bindings[0].transport,
             Transport::Rpc {
                 protocol: "pi-rpc".to_owned(),
-                args: vec![
-                    "--mode".to_owned(),
-                    "rpc".to_owned(),
-                    "--no-session".to_owned(),
-                ],
+                args: Vec::new(),
             }
         );
     }
