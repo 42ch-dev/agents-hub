@@ -1,6 +1,6 @@
-# ADR: Pre-0.1.0 root-cause kernel contract: zero secret ingress, one turn deadline, explicit wire handling and an honest public API
+# ADR: Pre-0.1.0 root-cause kernel contract: zero kernel credential handling, one turn deadline, explicit wire handling and an honest public API
 
-Status: proposed — the decisions are locked by Owner ruling and recorded before the kernel cutover they govern; the record becomes implemented only once every criterion below is evidenced on the integrated kernel branch
+Status: proposed — the decisions are locked by Owner ruling and recorded before the kernel cutover they govern, and decision 1 is amended to Owner Ruling 1 Model 2 (OS parent-environment inheritance) under Goal Contract r2; the record becomes implemented only once every criterion below is evidenced on the integrated kernel branch
 
 Date: 2026-12-21
 
@@ -18,7 +18,12 @@ each one is patched at a caller:
    no key arrives the failure surfaces later as a misleading upstream error
    (`omp-rpc` reports "no default model selected" for a login failure).
    Capability views claim `Supported` for auth-dependent profiles before
-   anything has proven the host can authenticate.
+   anything has proven the host can authenticate. Scrubbing each child down
+   to a non-secret allowlist is the same mapping by another name: the kernel
+   still decides which names matter, a host that authenticates only from a
+   variable the caller already exports (`pi`, `dsh` `deepseek-official`)
+   refuses although the caller supplied valid auth, and the refusal surfaces
+   as a generic protocol error — a live `pi` probe showed exactly that.
 2. **Production drivers infer their environment.** `omp-rpc` and `dsh` derive a
    loopback mode from a base URL, rewrite `HOME` and synthesize a `models.yml`;
    `codex` gates fixture hooks on `debug_assertions`; the published NSHM crate
@@ -50,26 +55,46 @@ contributor reintroduces the same bypass for the same local reason.
 
 ## Proposal
 
-**1. Zero provider-secret ingress; authentication is proven by the host alone.**
+**1. Zero kernel credential handling; the caller's environment reaches the
+child; authentication is proven by the host alone.**
 The kernel deletes `provider_api_key_env_name`, `append_provider_api_key_env`,
 `append_provider_api_key_env_with`, the `deepseek-official` alias and the
-`minimax-code-cn` fallback. Every driver child receives exactly
-`non_secret_env()` — the non-secret allowlist, credential-shaped names rejected
-— and nothing else. The kernel never reads a credential file, never selects a
-key and never accepts one from a caller. A host's authentication availability is
-evidenced only by a host-owned probe or handshake: the harness process
-authenticates from its own stored configuration and the kernel observes the
-outcome. Reported per runtime, an auth-dependent support level is `Unobserved`
-until a successful handshake and `Supported` after it; the driver's
-protocol-level declaration is unchanged. A handshake that fails for an
-authentication reason returns one new stable code, `Refusal::HostAuthUnavailable`
-(wire `HOST_AUTH_UNAVAILABLE`), with a constant per-host message that names the
-host's own login or configuration step. The message embeds nothing from child
-stderr, argv, environment or paths; a driver may read child output to classify a
-failure but copies none of it. This reverses the provider-scoped key forwarding
-recorded in `2026-12-21-host-auth-model-selection-and-caret-ranges.md`.
-Accepted trade-off: a `dsh` provider that only an environment key could
-authenticate is unavailable until the host stores its own credentials.
+`minimax-code-cn` fallback. A production driver child — open, probe, turn and
+model listing alike — inherits the caller process environment unchanged: no
+spawn calls `env_clear()` and no `ENV_ALLOWLIST` filters a name. The kernel
+never reads, parses, maps, selects, injects, accepts (in DTOs and NSHM) or
+logs a secret value: it never reads a credential file, never selects a key and
+never accepts one from a caller. A host's authentication availability is
+evidenced only by a host-owned probe, handshake or turn outcome: the harness
+process authenticates from its own stored configuration or from the
+environment it inherited, and the kernel observes the outcome. Reported per
+runtime, an auth-dependent support level is `Unobserved` until a successful
+probe, handshake or turn and `Supported` after it; the driver's protocol-level
+declaration is unchanged. An authentication failure — neither a stored login
+nor the caller environment provides valid auth — returns one new stable code,
+`Refusal::HostAuthUnavailable` (wire `HOST_AUTH_UNAVAILABLE`), with a constant
+per-host message that names the host's own login step or the caller
+environment. The message embeds nothing from child stderr, argv, environment or
+paths; a driver may read child output to classify a failure but copies none of
+it. This reverses the provider-scoped key forwarding recorded in
+`2026-12-21-host-auth-model-selection-and-caret-ranges.md`.
+
+*Security disclosure.* `agents-hub` inherits the caller's process environment
+on every driver spawn and does not isolate unrelated environment secrets from
+the spawned agentic harnesses and tools: a child sees every variable the
+caller holds, secrets included. In Native Shell apps this native child
+inheritance is not filtered by the `nsh.json` JavaScript `process.env`
+allowlist. Callers own process-environment hygiene; the crate READMEs, the
+kernel spec and the release notes state this.
+
+*Pi RPC.* The Pi RPC driver is bound by the same rule and must classify a
+`prompt` rejected for a missing login — the RPC `error` frame — as
+`HOST_AUTH_UNAVAILABLE`, never as `PROTOCOL_ERROR`; must report `host_auth`
+`Unobserved` until its own probe, handshake or turn proves otherwise, and
+record that success like every other auth-dependent driver; and must drain
+the child `stderr` it pipes, keeping only what classification needs and
+copying nothing into a message. An undrained pipe can stall the child, and
+that output is where the host's login hint appears.
 
 **2. No production inference, no debug-only behavior; one non-published
 development crate.** Production drivers will contain no loopback base-URL
@@ -78,13 +103,16 @@ inference, no isolated or rewritten `HOME`, no synthetic `models.yml` and no
 `with_catalog_home`, the codex fixture hooks and every `AGENTS_HUB_LOOPBACK_*`
 read are deleted from published code. Every production driver,
 `omp-structured-shot` included, launches with the ambient host `HOME`, which
-reaches it through `non_secret_env` so the host authenticates from its own
-stored configuration; the per-turn `TurnGuard` of `omp-structured-shot`
-overrides no `HOME` and holds only the config overlay, the schema file and a
-temporary working directory. The `HOME` isolation in `discovery/probe.rs` is
-permitted and sits outside the production drivers: it protects dotfiles and
-secrets while probing `PATH`, in line with decision 1. Mock,
-scripted-latency, loopback and fixture-process behavior moves to one dedicated
+reaches it through the inherited caller environment, so the host authenticates
+from its own stored configuration or from the caller's variables; the per-turn
+`TurnGuard` of `omp-structured-shot` overrides no `HOME` and holds only the
+config overlay, the schema file and a temporary working directory. Two
+isolations stay, both outside the production drivers: the `HOME` isolation in
+`discovery/probe.rs`, which protects dotfiles and secrets while a login shell
+is probed for `PATH`, and the explicit isolation each test and loopback
+fixture applies to its own child. No production driver selects between an
+isolated and an ambient environment. Mock, scripted-latency, loopback and
+fixture-process behavior moves to one dedicated
 `publish = false` crate under `crates/`. That crate reaches the kernel only
 through extension points a consumer may also use — the `Driver` trait,
 `AgentsHub::with_drivers`/`register_driver`, manifest `Entry` and
@@ -142,15 +170,17 @@ ACP agents have no sealed flags, so their whole binding `args` list stays data.
 One shared helper composes and validates for all drivers, and the kernel spec
 matches it.
 
-**6. No custom ACP `env_keys`; no published test seams.** For this release a
-custom ACP agent receives `non_secret_env()` only: `AcpAgentSpec.env_keys`,
-`VerifiedRuntime.env_keys`, the launch-time env parameter, the production
-allowlist entry `AGENTS_HUB_TEST_FORWARD` and the `debug_assertions`-gated
-fixture allowlist are deleted. The MCP stdio `env_keys` contract stays: it is
-caller-named, never provider-inferred, and already rejects credential-shaped
-and reserved names. Also removed from published packages: the NSHM `fixture`
-feature, `nshm-latency-fixture` binary, `ScriptedDriver`, the magic `"latency"`
-profile and `rpc_writes`; `CatalogSource::{Fixture, DshDriverProfile}`;
+**6. No custom ACP `env_keys`; no published test seams.** A custom ACP agent
+child is a production driver child and inherits the caller environment whole
+(decision 1); the list that existed to add one named variable to it is
+deleted: `AcpAgentSpec.env_keys`, `VerifiedRuntime.env_keys`, the launch-time
+env parameter, the production allowlist entry `AGENTS_HUB_TEST_FORWARD` and
+the `debug_assertions`-gated fixture allowlist. The MCP stdio `env_keys`
+contract stays: it is caller-named, never provider-inferred, and already
+rejects credential-shaped and reserved names. Also removed from published
+packages: the NSHM `fixture` feature, `nshm-latency-fixture` binary,
+`ScriptedDriver`, the magic `"latency"` profile and `rpc_writes`;
+`CatalogSource::{Fixture, DshDriverProfile}`;
 `readonly_reason::FIXTURE_MANAGED_DESTINATION`; `RpcWriteObservation` and
 `RpcWriteView`; the `dsh_monotonic_ns` re-export; and `DshTimeouts.admission`.
 Fixture scenarios reach test peers through files, the working directory or the
@@ -203,6 +233,12 @@ public item is labelled on docs.rs while stable local rustdoc still builds.
 **Pre-0.1.0 breaking changes this contract carries.** The release notes'
 breaking-change section names:
 
+- Driver children inherit the whole caller process environment. Versus the
+  previous alpha pre-release, which scrubbed every driver child to a
+  non-secret allowlist (`env_clear()` plus `ENV_ALLOWLIST`), a variable the
+  caller exports now reaches the child — secrets of unrelated tools included.
+  Callers own process-environment hygiene; the crate READMEs and the kernel
+  spec disclose it.
 - `StructuredShotTask.deadline`, NSHM `TurnRequestView.deadlineMs` and the
   `1..=3_600_000` range; a direct `Driver::open` now validates and enforces
   `timeout` instead of ignoring it.
@@ -214,8 +250,12 @@ breaking-change section names:
   `Supported` to `Unobserved` before any handshake, in the kernel and in the
   NSHM views with parity.
 - Provider aliases, the `minimax-code-cn` fallback and all kernel key
-  forwarding; env-key-only `dsh` providers refuse until the host stores
-  credentials.
+  forwarding. A `dsh` provider that authenticates from an environment key,
+  `deepseek-official` included, and `pi` work whenever the caller's
+  environment or the host's stored login provides auth.
+- Pi RPC: a missing host login is `HOST_AUTH_UNAVAILABLE`, not
+  `PROTOCOL_ERROR`; `host_auth` is reported per runtime and moves to
+  `Supported` after a successful turn; the child `stderr` is drained.
 - Status-less omp yield details no longer pass through; a `dsh` turn without a
   matching receipt no longer completes.
 - Binding `args` that carry sealed flags, and manifests relying on extras
@@ -234,13 +274,25 @@ breaking-change section names:
 - The synthetic `"codex"` provider, and silent provider ignore on `claude`.
 - `#[non_exhaustive]` on the evolving public types (external struct literals
   and exhaustive matches), and every item moved to `pub(crate)`.
+- Documentation: the crate READMEs and the kernel spec now state the
+  caller-environment inheritance and its security disclosure, including that
+  a Native Shell native child is not filtered by the `nsh.json` JavaScript
+  `process.env` allowlist, and correct the notes that call `pi` absent on
+  this host.
 
 ## Alternatives considered
 
-**1. Authenticate.**
-*Keep forwarding one matched key but validate it first.* Validating means
-reading it, which is the ingress the ruling removes; a validated wrong key still
-reaches the child. *Read the host's stored credential file to predict
+**1. Credential handling.**
+*Scrub every driver child to a non-secret allowlist (`env_clear()` plus
+`ENV_ALLOWLIST`), the first form of this decision.* It removes the forwarded
+key but keeps the kernel deciding which environment names matter, it breaks
+every host that authenticates from a variable the caller already exports — a
+live `pi` run failed exactly this way — and each such host then needs its own
+allowlist entry, a provider mapping again. The Owner replaced it with OS
+parent-environment inheritance and accepted the disclosure cost. *Keep
+forwarding one matched key but validate it first.* Validating means reading
+it, which is the credential handling the ruling removes; a validated wrong key
+still reaches the child. *Read the host's stored credential file to predict
 availability.* Credential inspection by another name, and it couples the kernel
 to every host's storage format. *Reuse `CAPABILITY_UNPROVEN` or `PROBE_FAILED`
 for the auth refusal.* Both avoid a new code, but neither tells the caller to
@@ -296,12 +348,14 @@ only behavior that is identical across drivers and SDKs.
 
 **6. Test seams.**
 *Keep ACP `env_keys` with the test name removed.* The only name it ever
-forwarded was a test variable; a contract with no consumer is surface to
-maintain and a path back to ingress. *Also remove MCP `env_keys`.* Not ruled on,
-and MCP stdio servers are the caller's own tools whose variables the caller
-names explicitly; it stays with its existing validation. *Keep
-`CatalogSource::DshDriverProfile` with a real implementation.* No production
-source exists for it, so the variant promises a capability nothing provides.
+forwarded was a test variable, and once the child inherits the caller
+environment whole there is nothing left for a name-and-forward list to add; a
+contract with no consumer is surface to maintain. *Also remove MCP
+`env_keys`.* Not ruled on: MCP stdio servers are the caller's own tools whose
+variables the caller names explicitly, and the contract stays with its
+existing validation. *Keep `CatalogSource::DshDriverProfile` with a real
+implementation.* No production source exists for it, so the variant promises a
+capability nothing provides.
 
 **7. Public API.**
 *Report failed turns as `Ok(TurnOutcome { stop: Refused })` and convert the
@@ -319,22 +373,41 @@ tests is the smaller long-term cost.
 
 ## Acceptance criteria
 
-- **Secret ingress.** A source scan of `crates/agents-hub/src` and
+- **Kernel credential handling.** A source scan of `crates/agents-hub/src` and
   `crates/agents-hub-nshm/src` finds no provider key env name, alias or
-  fallback. With decoy `*_API_KEY` variables for every provider in the parent
-  environment, none reaches a `dsh`, `omp-rpc` or `omp-structured-shot` child.
-  With no stored host credential the handshake returns `HOST_AUTH_UNAVAILABLE`
-  with the same message on every run and no secret value, environment value or
-  path; before any handshake the auth-dependent level for that runtime is
-  `unobserved`.
+  fallback, and no path that reads, parses, maps, injects, accepts or logs a
+  secret value. A variable set only in the caller environment is never
+  inspected: no refusal message, log line or NSHM view carries an environment
+  value.
+- **Caller-environment inheritance.** No production driver spawn — `dsh`,
+  `pi-rpc`, `omp-rpc`, `omp-structured-shot`, `codex`, `claude`, ACP and model
+  listing — calls `env_clear()` or filters names through `ENV_ALLOWLIST`; a
+  variable set only in the parent environment, a decoy provider key included,
+  reaches every child unchanged. The `discovery/probe.rs` login-shell probe
+  and the test and loopback fixtures keep their explicit isolation.
+- **Host-auth proof and refusal.** With neither a stored host credential nor
+  a caller environment that provides auth, the probe, handshake or turn
+  returns `HOST_AUTH_UNAVAILABLE` with the same message on every run, naming
+  host login or caller environment, and with no secret value, environment
+  value or path; before any evidence the auth-dependent level for that
+  runtime is `unobserved`. A Pi RPC `prompt` rejected for a missing login
+  returns that code, never `PROTOCOL_ERROR`; a successful Pi RPC turn moves
+  its `host_auth` to `Supported`; a Pi child that writes more than a pipe
+  buffer to `stderr` never stalls.
+- **Disclosure.** The crate READMEs, the kernel spec and the release notes
+  state that driver children inherit the caller environment, that unrelated
+  environment secrets are not isolated from spawned harnesses, that a Native
+  Shell native child is not filtered by the `nsh.json` JavaScript
+  `process.env` allowlist, and that callers own process-environment hygiene.
 - **No inference.** Production drivers contain no loopback URL, isolated or
   rewritten `HOME`, synthetic `models.yml` or `debug_assertions` branch;
   `omp-structured-shot` launches with the ambient host `HOME` reaching it
-  through `non_secret_env`, and its `TurnGuard` holds no `HOME`; the only
-  `HOME` isolation in the published crates is `discovery/probe.rs`. Per-feature
-  builds of both published crates are warning-free; `cargo package --list` for
-  both contains no fixture, latency or mock artifact; the Workbench Mock mode
-  runs on the development crate alone.
+  through the inherited caller environment, and its `TurnGuard` holds no
+  `HOME`; the only `HOME` isolation in the published crates is
+  `discovery/probe.rs`. Per-feature builds of both published crates are
+  warning-free; `cargo package --list` for both contains no fixture, latency
+  or mock artifact; the Workbench Mock mode runs on the development crate
+  alone.
 - **Sole deadline.** Neither deadline field compiles. Each of `dsh`, Pi RPC,
   omp RPC and ACP completes a 45-second turn under a 120-second `timeout`; a
   shorter timeout returns `TIMEOUT` with a clean `ReclaimProof`. A direct
@@ -372,18 +445,30 @@ tests is the smaller long-term cost.
   crates under the `docsrs` cfg.
 
 Installed-host behavior is not a criterion here: the separately authorized
-live run owns that evidence, including honest refusals and absent hosts.
+live run owns that evidence, including honest refusals and absent hosts, and
+states for each host whether the caller environment or a stored login
+provided the authentication — without a secret value or the name of an
+unrelated key.
 
 ## Risks
 
-- **Hosts that authenticate only by environment key become unavailable.** A
-  `dsh` provider of that kind refuses until the operator stores credentials in
-  the host's own configuration; the refusal message says so. This is the
-  accepted cost of zero ingress.
+- **Driver children inherit every caller environment variable.** A spawned
+  harness, and every tool it runs, sees unrelated secrets the caller holds;
+  in Native Shell apps the `nsh.json` JavaScript `process.env` allowlist does
+  not filter what a native child inherits. Callers own process-environment
+  hygiene; the READMEs, the kernel spec and the release notes say so. This is
+  the accepted cost of keeping the kernel out of credential handling.
+- **Two auth sources can be present and disagree.** When the caller exports a
+  key and the host also stores a login, the host decides which one it uses;
+  the kernel observes only the outcome, so the refusal names both sources
+  instead of guessing the one that failed.
 - **Auth classification depends on host behavior.** A host that changes its
   login-failure exit or output could be misclassified as a generic protocol
-  error. Classification lives in one place per driver, is covered by fixture
-  cases per host, and never widens into forwarding a key.
+  error — the Pi RPC driver did exactly that before this amendment.
+  Classification lives in one place per driver, is covered by fixture cases
+  per host, and never widens into handling a key. A piped child `stderr`
+  that nobody drains can stall the child, so every driver that pipes it
+  drains it.
 - **`Unobserved` before handshake can be read as unsupported.** It is a
   per-runtime, pre-evidence state; the protocol-level declaration and
   `supported_profiles()` are unchanged, and the views document the difference.
