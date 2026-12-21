@@ -4037,6 +4037,10 @@ test("structured_shot support fallbacks expose one field and no deadline capabil
 });
 
 test("dev backend reports the optional latency runtime as not installed when its helper is absent", async () => {
+  // DevAgentsHub.open() resolves the optional helper beside the running headless-runner
+  // executable; the explicit-path Rust hook open_with_host_executable is not exposed to JS.
+  // nsh test does not build the helper next to the runner, so the absent-helper path is
+  // exercised here and this assertion holds for standard worktrees.
   const hub = await DevAgentsHub.open();
   try {
     const discovery = await hub.discover();
