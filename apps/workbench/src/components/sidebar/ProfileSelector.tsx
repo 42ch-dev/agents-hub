@@ -4,7 +4,7 @@ import { styles } from "../../theme/styles";
 import { ToggleButton } from "../common/ToggleButton";
 import { profileLabel } from "./ProfileGroup";
 
-const PROFILE_FILTERS: ProfileFilter[] = ["all", "agentic", "one_shot", "pure_reasoning"];
+const PROFILE_FILTERS: ProfileFilter[] = ["all", "agentic", "structured_shot", "pure_reasoning"];
 
 export function ProfileSelector(props: {
   value: () => ProfileFilter;

@@ -12,12 +12,12 @@ import type {
 import { t } from "nsh/i18n";
 
 export type ExecutionMode = "real" | "loopback";
-export type Profile = "agentic" | "pure_reasoning" | "one_shot";
+export type Profile = "agentic" | "pure_reasoning" | "structured_shot";
 export type ProfileFilter = "all" | Profile;
 export type PolicyChoice = "none" | "allowAll" | "denyAll";
 export type BucketName = "runtimes" | "notInstalled" | "untrusted" | "probeFailed" | "attention";
 
-export const ONE_SHOT_DEADLINE_MS = 30_000;
+export const STRUCTURED_SHOT_DEADLINE_MS = 30_000;
 export const MAX_FRAMES = 500;
 
 export type SessionInfo = {
@@ -71,7 +71,7 @@ export const CATALOG_UNSUPPORTED_COPY =
 export const NOT_PROVIDED_DESTINATION = "Not provided / runtime-managed";
 
 export const ZERO_COST_GUARD_COPY =
-  "Zero-cost mode only runs fixture-scripted agentic or pure_reasoning demos and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for one_shot or real agentic sessions.";
+  "Zero-cost mode only runs fixture-scripted agentic or pure_reasoning demos and local omp pure_reasoning with a 127.0.0.1/localhost loopback destination. Switch to Real (default) for structured_shot or real agentic sessions.";
 
 export function destinationDisplay(value: string, editable: boolean): string {
   if (!editable && value === "") return t("catalog.notProvided");

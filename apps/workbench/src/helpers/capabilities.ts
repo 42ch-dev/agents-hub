@@ -3,21 +3,20 @@ import type {
   CapabilitySupport,
   CapabilitySupportView,
   DiscoveryView,
-  OneShotSupportView,
   ProfileBindingView,
   PureReasoningSupportView,
+  StructuredShotSupportView,
 } from "agents-hub";
 import { t } from "nsh/i18n";
 import { styles } from "../theme/styles";
 import type { Profile, ProfileFilter, Selection } from "./format";
 
 export const ADAPTATION_ORDER: AdaptationStatus[] = ["ready", "unadapted", "probe_failed"];
-export const PROFILE_ORDER: Profile[] = ["agentic", "one_shot", "pure_reasoning"];
+export const PROFILE_ORDER: Profile[] = ["agentic", "structured_shot", "pure_reasoning"];
 export type TaskKey =
   | keyof CapabilitySupportView
   | keyof PureReasoningSupportView
-  | "outputSchema"
-  | "deadline";
+  | keyof StructuredShotSupportView;
 export const AGENTIC_CORE_KEYS: TaskKey[] = [
   "streaming",
   "cancel",
@@ -30,11 +29,11 @@ export const PURE_REASONING_TASK_KEYS: TaskKey[] = [
   "zeroToolSeal",
   "destinationAttestation",
 ];
-export const ONE_SHOT_TASK_KEYS: TaskKey[] = ["streaming", "outputSchema", "deadline"];
+export const STRUCTURED_SHOT_TASK_KEYS: TaskKey[] = ["streaming", "cancel", "outputSchema"];
 export const PROFILE_TASK_KEYS: Record<Profile, readonly TaskKey[]> = {
   agentic: AGENTIC_CORE_KEYS,
   pure_reasoning: PURE_REASONING_TASK_KEYS,
-  one_shot: ONE_SHOT_TASK_KEYS,
+  structured_shot: STRUCTURED_SHOT_TASK_KEYS,
 };
 
 export type AdaptationStatus = "ready" | "unadapted" | "probe_failed";
@@ -141,10 +140,9 @@ export function unobservedPureReasoningSupport(): PureReasoningSupportView {
   };
 }
 
-export function unobservedOneShotSupport(): OneShotSupportView {
+export function unobservedStructuredShotSupport(): StructuredShotSupportView {
   return {
     outputSchema: "unobserved",
-    deadline: "unobserved",
   };
 }
 
@@ -385,7 +383,7 @@ export type UserTaskRow = {
   category: ReasonCategory;
 };
 
-export type TaskSupport = CapabilitySupportView & PureReasoningSupportView & OneShotSupportView;
+export type TaskSupport = CapabilitySupportView & PureReasoningSupportView & StructuredShotSupportView;
 
 export function taskReasonCategory(support: CapabilitySupport | null | undefined): ReasonCategory {
   switch (support) {
@@ -420,8 +418,6 @@ function taskLabel(key: TaskKey): string {
       return t("inspector.tasks.resume");
     case "outputSchema":
       return t("inspector.tasks.outputSchema");
-    case "deadline":
-      return t("inspector.tasks.deadline");
   }
 }
 
@@ -459,18 +455,17 @@ export function categoryTextStyle(category: ReasonCategory) {
 export function combineSupport(
   support: CapabilitySupportView | TaskSupport | null | undefined,
   pureSupport?: PureReasoningSupportView | null,
-  oneShotSupport?: OneShotSupportView | null,
+  structuredShotSupport?: StructuredShotSupportView | null,
 ): TaskSupport | null {
-  if (!support && !pureSupport && !oneShotSupport) return null;
+  if (!support && !pureSupport && !structuredShotSupport) return null;
   const base = support ?? unobservedSupport();
   const candidate = support as Partial<TaskSupport> | null | undefined;
   const pure = pureSupport ?? {
     zeroToolSeal: candidate?.zeroToolSeal ?? "unobserved",
     destinationAttestation: candidate?.destinationAttestation ?? "unobserved",
   };
-  const oneShot = oneShotSupport ?? {
+  const structuredShot = structuredShotSupport ?? {
     outputSchema: candidate?.outputSchema ?? "unobserved",
-    deadline: candidate?.deadline ?? "unobserved",
   };
   return {
     streaming: base.streaming,
@@ -480,8 +475,7 @@ export function combineSupport(
     permissionPolicy: base.permissionPolicy,
     mcpInjection: base.mcpInjection,
     resume: base.resume,
-    outputSchema: oneShot.outputSchema,
-    deadline: oneShot.deadline,
+    outputSchema: structuredShot.outputSchema,
   };
 }
 
@@ -490,9 +484,9 @@ export function capabilityTasks(
   profile: Profile = "agentic",
   overrideCategory: ReasonCategory | null = null,
   pureSupport?: PureReasoningSupportView | null,
-  oneShotSupport?: OneShotSupportView | null,
+  structuredShotSupport?: StructuredShotSupportView | null,
 ): UserTaskRow[] {
-  const combined = combineSupport(support, pureSupport, oneShotSupport);
+  const combined = combineSupport(support, pureSupport, structuredShotSupport);
   return PROFILE_TASK_KEYS[profile].map((key) => {
     const category =
       overrideCategory ?? taskReasonCategory(combined ? combined[key] : null);
@@ -511,14 +505,14 @@ export function capabilitySummary(
   profile: Profile = "agentic",
   overrideCategory: ReasonCategory | null = null,
   pureSupport?: PureReasoningSupportView | null,
-  oneShotSupport?: OneShotSupportView | null,
+  structuredShotSupport?: StructuredShotSupportView | null,
 ): { ready: boolean; supported: number; total: number } {
-  const rows = capabilityTasks(support, profile, null, pureSupport, oneShotSupport);
+  const rows = capabilityTasks(support, profile, null, pureSupport, structuredShotSupport);
   const total = rows.length;
   if (overrideCategory) {
     return { ready: false, supported: 0, total };
   }
-  const combined = combineSupport(support, pureSupport, oneShotSupport);
+  const combined = combineSupport(support, pureSupport, structuredShotSupport);
   if (!combined) return { ready: false, supported: 0, total };
   const supported = rows.filter((row) => row.category === "supported").length;
   return {
@@ -601,14 +595,6 @@ function capabilityTableRow(key: TaskKey): CapabilityTableRow {
         label: t("capabilities.outputSchema.label"),
         onText: t("capabilities.outputSchema.on"),
         offText: t("capabilities.outputSchema.off"),
-      };
-    case "deadline":
-      return {
-        key,
-        technicalId: key,
-        label: t("capabilities.deadline.label"),
-        onText: t("capabilities.deadline.on"),
-        offText: t("capabilities.deadline.off"),
       };
   }
 }

@@ -144,17 +144,17 @@ export function Console(props: { store: WorkbenchStore }) {
             onPress={() => store.setProfile("pure_reasoning")}
           />
           <ToggleButton
-            testID="profile-one_shot"
-            label="one_shot"
-            selected={store.profile() === "one_shot"}
+            testID="profile-structured_shot"
+            label="structured_shot"
+            selected={store.profile() === "structured_shot"}
             disabled={
               consoleDisabled() ||
               store.sessionOpen() ||
               store.opening() ||
               store.closing() ||
-              zeroCostProfileLocked("one_shot")
+              zeroCostProfileLocked("structured_shot")
             }
-            onPress={() => store.setProfile("one_shot")}
+            onPress={() => store.setProfile("structured_shot")}
           />
         </View>
       </View>

@@ -10,8 +10,8 @@ export function profileLabel(profile: ProfileFilter): string {
       return t("profile.all");
     case "agentic":
       return t("profile.agentic");
-    case "one_shot":
-      return t("profile.one_shot");
+    case "structured_shot":
+      return t("profile.structured_shot");
     case "pure_reasoning":
       return t("profile.pure_reasoning");
   }

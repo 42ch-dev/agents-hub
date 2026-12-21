@@ -64,8 +64,8 @@ export {
   resolveSpelling,
   runtimeProfileGroups,
   taskReasonCategory,
-  unobservedOneShotSupport,
   unobservedPureReasoningSupport,
+  unobservedStructuredShotSupport,
   unobservedSupport,
 } from "./helpers/capabilities";
 export type { UserTaskRow } from "./helpers/capabilities";

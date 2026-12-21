@@ -7,7 +7,6 @@ import type {
   DiscoveryView,
   FrameView,
   ModelCatalogView,
-  OneShotSupportView,
   PermissionMode,
   ProbeView,
   PureReasoningSupportView,
@@ -15,6 +14,7 @@ import type {
   RefusalView,
   RuntimeView,
   Session,
+  StructuredShotSupportView,
   TurnOutcomeView,
   TurnRequestView,
 } from "agents-hub";
@@ -33,7 +33,7 @@ import {
 } from "../helpers/capabilities";
 import {
   MAX_FRAMES,
-  ONE_SHOT_DEADLINE_MS,
+  STRUCTURED_SHOT_DEADLINE_MS,
   allowedRuntimes,
   catalogDestinations,
   entryProfiles,
@@ -63,7 +63,7 @@ export interface WorkbenchStore {
   consoleCapabilities: Signal<CapabilityView | null>;
   capabilitySupport: Signal<CapabilitySupportView | null>;
   pureReasoningSupport: Signal<PureReasoningSupportView | null>;
-  oneShotSupport: Signal<OneShotSupportView | null>;
+  structuredShotSupport: Signal<StructuredShotSupportView | null>;
   supportedProfiles: Signal<Profile[] | null>;
   capabilityError: Signal<RefusalView | null>;
   probing: Signal<boolean>;
@@ -115,8 +115,8 @@ export interface WorkbenchStore {
   dispose: () => void;
 }
 
-const PROFILE_PREFERENCE: Profile[] = ["agentic", "pure_reasoning", "one_shot"];
-const LOOPBACK_PROFILE_PREFERENCE: Profile[] = ["pure_reasoning", "agentic", "one_shot"];
+const PROFILE_PREFERENCE: Profile[] = ["agentic", "pure_reasoning", "structured_shot"];
+const LOOPBACK_PROFILE_PREFERENCE: Profile[] = ["pure_reasoning", "agentic", "structured_shot"];
 
 function toRefusal(error: unknown): RefusalView {
   const refusal = AgentsHub.parseRefusal(error);
@@ -135,7 +135,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const consoleCapabilities = signal<CapabilityView | null>(null);
   const capabilitySupport = signal<CapabilitySupportView | null>(null);
   const pureReasoningSupport = signal<PureReasoningSupportView | null>(null);
-  const oneShotSupport = signal<OneShotSupportView | null>(null);
+  const structuredShotSupport = signal<StructuredShotSupportView | null>(null);
   const supportedProfiles = signal<Profile[] | null>(null);
   const capabilityError = signal<RefusalView | null>(null);
   const probing = signal(false);
@@ -169,7 +169,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
   const setConsoleCapabilities = consoleCapabilities.set;
   const setCapabilitySupport = capabilitySupport.set;
   const setPureReasoningSupport = pureReasoningSupport.set;
-  const setOneShotSupport = oneShotSupport.set;
+  const setStructuredShotSupport = structuredShotSupport.set;
   const setSupportedProfiles = supportedProfiles.set;
   const setCapabilityError = capabilityError.set;
   const setProbe = probe.set;
@@ -247,7 +247,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     setConsoleCapabilities(null);
     setCapabilitySupport(null);
     setPureReasoningSupport(null);
-    setOneShotSupport(null);
+    setStructuredShotSupport(null);
     setSupportedProfiles(null);
     setCapabilityError(null);
     setConsent(nextMode === "loopback" ? loopbackDefaults() : realDefaults());
@@ -283,7 +283,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       setCapabilities(null);
       setCapabilitySupport(null);
       setPureReasoningSupport(null);
-      setOneShotSupport(null);
+      setStructuredShotSupport(null);
       setSupportedProfiles(null);
       setCapabilityError(toRefusal(error));
       return;
@@ -294,11 +294,11 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
       const nextCapabilities = hub.capabilitiesFor(runtime, targetProfile);
       const nextSupport = hub.capabilitySupportFor(runtime, targetProfile);
       const nextPureSupport = hub.pureReasoningSupportFor(runtime, targetProfile);
-      const nextOneShotSupport = hub.oneShotSupportFor(runtime, targetProfile);
+      const nextStructuredShotSupport = hub.structuredShotSupportFor(runtime, targetProfile);
       setCapabilities(nextCapabilities);
       setCapabilitySupport(nextSupport);
       setPureReasoningSupport(nextPureSupport);
-      setOneShotSupport(nextOneShotSupport);
+      setStructuredShotSupport(nextStructuredShotSupport);
       setCapabilityError(null);
     } catch (error) {
       const refusal = toRefusal(error);
@@ -307,13 +307,13 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
         setCapabilities(null);
         setCapabilitySupport(binding.support);
         setPureReasoningSupport(binding.pureReasoningSupport);
-        setOneShotSupport(binding.oneShotSupport);
+        setStructuredShotSupport(binding.structuredShotSupport);
         setCapabilityError(null);
       } else {
         setCapabilities(null);
         setCapabilitySupport(null);
         setPureReasoningSupport(null);
-        setOneShotSupport(null);
+        setStructuredShotSupport(null);
         setSupportedProfiles(null);
         setCapabilityError(refusal);
       }
@@ -703,9 +703,9 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     if (requestedProfile === "pure_reasoning") {
       request.consent = effectiveConsent();
       request.outputSchema = { type: "object" };
-    } else if (requestedProfile === "one_shot") {
+    } else if (requestedProfile === "structured_shot") {
       request.outputSchema = { type: "object" };
-      request.deadlineMs = ONE_SHOT_DEADLINE_MS;
+      request.deadlineMs = STRUCTURED_SHOT_DEADLINE_MS;
     }
     const token = ++turnToken;
     setSending(true);
@@ -810,7 +810,7 @@ export function createStore(openHub?: () => Promise<AgentsHub>): WorkbenchStore 
     consoleCapabilities,
     capabilitySupport,
     pureReasoningSupport,
-    oneShotSupport,
+    structuredShotSupport,
     supportedProfiles,
     capabilityError,
     probing,
