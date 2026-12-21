@@ -198,7 +198,7 @@ test("discovered real drivers report honest MCP and PureReasoning support and re
   }
 });
 
-test("installed codex SDK completes real probe AgenticSession and close without a model prompt", async () => {
+test("installed codex SDK completes real probe agentic session and close without a model prompt", async () => {
   await open("./App.tsx");
   const { hub, discovery } = await openForemanHub();
   const runtime = discovery.runtimes.find((candidate) => candidate.entry === "codex");

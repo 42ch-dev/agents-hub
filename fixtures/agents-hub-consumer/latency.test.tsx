@@ -1,6 +1,7 @@
 import { expect, open, test } from "nsh/test";
-import { AgentsHub } from "agents-hub";
-import type { FrameView, Session, TurnOutcomeView } from "agents-hub";
+import type { FrameView, TurnOutcomeView } from "agents-hub";
+import { DevAgentsHub } from "agents-hub-dev";
+import type { DevSession } from "agents-hub-dev";
 
 const SAMPLES = 30;
 const FRAMES = 20;
@@ -36,7 +37,7 @@ function emit(kind: LatencyKind, index: number, frames: number, elapsed: number[
   console.log(`LATENCY run=${RUN_ID} ${kind} ${index} ${frames} ${elapsed.join(",")} ${stats.p50} ${stats.p95} ${stats.p99} ${stats.max}`);
 }
 
-async function measuredTurn(session: Session, prompt: string, hang: boolean): Promise<{ outcome: TurnOutcomeView; report: LatencyReport }> {
+async function measuredTurn(session: DevSession, prompt: string, hang: boolean): Promise<{ outcome: TurnOutcomeView; report: LatencyReport }> {
   expect(session.beginLatencyTurn()).toBe(0);
   const gate = Promise.withResolvers<void>();
   let frames = 0;
@@ -60,7 +61,7 @@ async function measuredTurn(session: Session, prompt: string, hang: boolean): Pr
 
 test("real process driver stream/cancel latency", async () => {
   await open("./App.tsx");
-  const hub = await AgentsHub.open();
+  const hub = await DevAgentsHub.open();
   const discovery = await hub.discover();
   const runtime = discovery.runtimes.find((candidate) => candidate.entry === "fixture-latency-process");
   expect(runtime).toBeDefined();
