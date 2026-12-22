@@ -7,11 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2026-12-22
 
-Release notes prepared 2026-12-22 for the `0.1.0` release. `0.1.0` is not tagged or
-published by this changelog change. Notes are organized by published crate
-(`agents-hub`, `agents-hub-nshm`); Workbench, example and development-only changes are
-kept separate from library consumer changes. The dated verification log and known
-issues follow the crate notes.
+Release notes prepared 2026-12-22 for the `0.1.0` release. Notes are organized by
+published crate (`agents-hub`, `agents-hub-nshm`); Workbench, example and
+development-only changes are kept separate from library consumer changes. The dated
+verification log and known issues follow the crate notes.
 
 Permanent priority: minimize third-party library adopter friction; never burden
 integrators for internal ceremony or speculative defensive rules. This is why
@@ -474,7 +473,7 @@ Retest aggregate: 4 scenarios, 4 passed, 0 failed, 0 not-run, 0 blocked.
 The `omp` and `codex` rows pass the retest criterion by recording exact evidence gaps;
 they do not claim deterministic `HOST_AUTH_UNAVAILABLE`.
 
-#### Structured-evidence-only `HOST_AUTH_UNAVAILABLE` ruling
+#### Structured-evidence-only `HOST_AUTH_UNAVAILABLE` classification
 
 - Classify authentication failure only from structured upstream auth signals: ACP
   `ErrorCode::AUTH_REQUIRED` (`-32000`), Codex structured `codexErrorInfo: unauthorized`
@@ -675,7 +674,7 @@ published in this release.
 
 - **loopback:** Add mind-viewer nsh launcher and harden omp matrix
 
-- **loopback:** Fix isolation, sandbox and cleanup findings
+- **loopback:** Fix plan QC isolation, sandbox and cleanup findings
 
 - **loopback:** Fail ACP turn stops after clean close proof
 
@@ -705,7 +704,7 @@ published in this release.
 
 - Add Killing Experiment report and README workspace pointer
 
-- Refresh shared driver ratio after review fixes
+- Refresh shared driver ratio after QC fixes
 
 - Restore raw LOC output block in KE report
 
@@ -719,7 +718,7 @@ published in this release.
 
 - **specs:** Correct conformance test locations and matrix symlink path
 
-- **harness:** Update harness agent guidance ([#17](https://github.com/42ch-dev/agents-hub/issues/17))
+- **harness:** Update harness agent guidance for mstar 6.0.0-rc.2 ([#17](https://github.com/42ch-dev/agents-hub/issues/17))
 
 - **knowledge:** Capture transport identity and adaptation status pattern
 
@@ -733,11 +732,11 @@ published in this release.
 
 - **step0:** Record unstable latency verdict
 
-- **step0:** Close kernel review findings
+- **step0:** Close Track A QC findings F-001..F-007
 
-- **kernel:** Close boundary review findings
+- **kernel:** Close Track B QC findings
 
-- **step0:** Address PR #1 review findings
+- **step0:** Close PR #1 bot findings BUG-01..03 and DOCS-01..03
 
 - **core:** Keep leader unreaped during reclaim
 
@@ -757,13 +756,13 @@ published in this release.
 
 - **nshm:** Resolve aliases and measure scripted cancellation
 
-- Close kernel experiment review findings
+- Close kernel experiment QC findings
 
 - **native:** Widen post-close turn join budget
 
-- Address PR #3 round-1 review findings
+- Address PR #3 round-1 bot review findings
 
-- Address PR #3 round-2 review findings
+- Address PR #3 round-2 bot review findings
 
 - Keep PR #3 consumer refusal tests host-independent
 
@@ -789,7 +788,7 @@ published in this release.
 
 - **acp:** Close probe trust and lifecycle gaps
 
-- **acp:** Include complete review fix round
+- **acp:** Include complete QC fix round
 
 - **acp:** Close remaining probe lifecycle gaps
 
@@ -801,9 +800,9 @@ published in this release.
 
 - **native:** Bound codex handshake requests
 
-- **native:** Close native driver review round 1 findings
+- **native:** Close native driver QC round 1 findings
 
-- **native:** Close review round 2 findings and activate omp-rpc manifest
+- **native:** Close QC round 2 findings and activate omp-rpc manifest
 
 - **dsh:** Require current-turn evidence before idle completion
 
@@ -819,11 +818,11 @@ published in this release.
 
 - **omp:** Write consent-bound model catalog
 
-- **nshm:** Close event discovery and latency review findings
+- **nshm:** Close event discovery and latency QC findings
 
 - **conformance:** Exercise real driver protocols in checks
 
-- **nshm:** Close review round two event and cancel findings
+- **nshm:** Close QC round two event and cancel findings
 
 - **conformance:** Require returned driver refusal in DSH receipts
 
@@ -837,11 +836,11 @@ published in this release.
 
 - **omp:** Preserve early-exit refusal and clean reclaim proof
 
-- **core:** Close reclaim review findings and record last-frame ordering
+- **core:** Close reclaim QC findings and record last-frame ordering
 
 - **tests:** Address PR 10 inspector round-1 findings
 
-- **herdr:** Close lifecycle, validation and evidence findings
+- **herdr:** Close plan QC lifecycle, validation and evidence findings
 
 - **native:** Preserve late abort correlation across cancels
 
@@ -879,7 +878,7 @@ published in this release.
 
 - **loopback:** Collapse nested if into let-chain in acp_real
 
-- **ci:** Close review findings for crate CI
+- **ci:** Close QC wave-1 findings for crate CI
 
 - **nshm:** Match driver transports by identity and wire pi-rpc
 
@@ -907,7 +906,7 @@ published in this release.
 
 - **ci:** Mask unterminated quoted credentials before later keys
 
-- **workbench:** Close Workbench review findings
+- **workbench:** Close Track C QC findings
 
 - **workbench:** Compact adaptation legend and tooltip declutter
 
@@ -929,7 +928,7 @@ published in this release.
 
 ### Internal
 
-- Initialize repository harness files
+- Initialize Morning Star harness files
 
 - **fixture:** Pin agents-hub consumer nshm dependency
 
