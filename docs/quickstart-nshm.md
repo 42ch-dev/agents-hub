@@ -173,6 +173,9 @@ try {
   booleans), `supportsModelSelection`, `support` (`CapabilitySupportView`),
   `pureReasoningSupport` (`{ zeroToolSeal, destinationAttestation }`),
   `structuredShotSupport` (`{ outputSchema }`) and `hostAuth`.
+- Only a selected profile with no binding row throws `UNSUPPORTED`. A missing or
+  non-admitting driver returns an unadapted `ProfileBindingView` with `driver: null`
+  and all-unobserved support instead of throwing.
 - `CapabilitySupport` wire levels are `"supported"`, `"not_implemented"`,
   `"protocol_unsupported"` and `"unobserved"`; capability support levels are separate
   from `HostAuthStatus` (`"unobserved"`, `"ready"`, `"unavailable"`). `hostAuth` is
