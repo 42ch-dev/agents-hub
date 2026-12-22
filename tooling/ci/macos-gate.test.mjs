@@ -71,28 +71,33 @@ function withTrustedBase(t) {
   return { ...s, base: s.commit('base carries the gate') };
 }
 
+const RELEVANT_PATHS = [
+  'crates/agents-hub/src/lib.rs',
+  'crates/agents-hub/src/handles.rs',
+  'crates/agents-hub/src/discovery/path_enrichment.rs',
+  'crates/agents-hub/src/supervise/mod.rs',
+  'crates/agents-hub/Cargo.toml',
+  'Cargo.toml',
+  'Cargo.lock',
+  '.github/workflows/ci.yml',
+  'tooling/ci/affected.mjs',
+];
+const IRRELEVANT_PATHS = [
+  'crates/agents-hub-nshm/src/lib.rs',
+  'apps/workbench/package.json',
+  'README.md',
+  '.github/workflows/sdk-updates.yml',
+  'tooling/release/release.mjs',
+];
+
 test('relevant paths run macOS', () => {
-  for (const path of [
-    'crates/agents-hub/src/supervise/mod.rs',
-    'crates/agents-hub/Cargo.toml',
-    'Cargo.toml',
-    'Cargo.lock',
-    '.github/workflows/ci.yml',
-    'tooling/ci/affected.mjs',
-  ]) {
+  for (const path of RELEVANT_PATHS) {
     assert.equal(isRelevant(path), true, path);
   }
 });
 
 test('irrelevant paths skip macOS', () => {
-  for (const path of [
-    'crates/agents-hub/src/lib.rs',
-    'crates/agents-hub-nshm/src/lib.rs',
-    'apps/workbench/package.json',
-    'README.md',
-    '.github/workflows/sdk-updates.yml',
-    'tooling/release/release.mjs',
-  ]) {
+  for (const path of IRRELEVANT_PATHS) {
     assert.equal(isRelevant(path), false, path);
   }
 });
@@ -109,12 +114,22 @@ test('a relevant change runs macOS', (t) => {
 
 test('an irrelevant code change skips macOS', (t) => {
   const s = withTrustedBase(t);
-  s.write('crates/agents-hub/src/lib.rs', 'pub fn b() {}\n');
-  const head = s.commit('lib');
+  s.write('crates/agents-hub-nshm/src/lib.rs', 'pub fn b() {}\n');
+  const head = s.commit('nshm lib');
 
   const result = s.runGate([s.base, head]);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'false\n');
+});
+
+test('a compile-relevant agents-hub library change runs macOS', (t) => {
+  const s = withTrustedBase(t);
+  s.write('crates/agents-hub/src/handles.rs', 'pub fn b() {}\n');
+  const head = s.commit('handles');
+
+  const result = s.runGate([s.base, head]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, 'true\n');
 });
 
 test('a documentation change skips macOS', (t) => {
@@ -177,29 +192,30 @@ test('a missing base helper is handled by the inline fallback', (t) => {
   const program = join(dir, 'fallback.sh');
   writeFileSync(program, `${lines.slice(start, end + 1).join('\n')}\n`);
 
-  // A base without the helper: fallback classifies relevant and irrelevant.
-  s.write('crates/agents-hub/src/supervise/mod.rs');
-  const relevant = s.commit('supervise');
-  let result = spawnSync('/bin/bash', [program], {
-    cwd: s.root,
-    encoding: 'utf8',
-    env: { ...process.env, ...GIT_ENV, BASE_SHA: s.base, HEAD_SHA: relevant },
-  });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'true\n');
-
-  s.git('checkout', '--quiet', '--force', s.base);
-  s.write('crates/agents-hub/src/lib.rs', 'pub fn b() {}\n');
-  const irrelevant = s.commit('lib');
-  result = spawnSync('/bin/bash', [program], {
-    cwd: s.root,
-    encoding: 'utf8',
-    env: { ...process.env, ...GIT_ENV, BASE_SHA: s.base, HEAD_SHA: irrelevant },
-  });
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, 'false\n');
+  // A base without the helper: fallback classifies the same paths as the
+  // helper, for every representative relevant and irrelevant fixture.
+  const classifyBoth = (path) => {
+    s.git('checkout', '--quiet', '--force', s.base);
+    s.write(path);
+    const head = s.commit(path);
+    const fallback = spawnSync('/bin/bash', [program], {
+      cwd: s.root,
+      encoding: 'utf8',
+      env: { ...process.env, ...GIT_ENV, BASE_SHA: s.base, HEAD_SHA: head },
+    });
+    assert.equal(fallback.status, 0, fallback.stderr);
+    const helper = s.runGate([s.base, head]);
+    assert.equal(helper.status, 0, helper.stderr);
+    assert.equal(fallback.stdout, helper.stdout, `${path}: helper ${helper.stdout} fallback ${fallback.stdout}`);
+    assert.equal(fallback.stdout, `${isRelevant(path)}\n`, path);
+    return head;
+  };
+  for (const path of RELEVANT_PATHS) classifyBoth(path);
+  for (const path of IRRELEVANT_PATHS) classifyBoth(path);
+  const irrelevant = classifyBoth('README.md');
 
   // Missing SHA, empty diff and Git failure all fail closed.
+  let result;
   for (const [base, head] of [
     ['', irrelevant],
     [s.base, ''],
@@ -220,8 +236,13 @@ test('the workflow evaluates the gate from BASE and fails closed', () => {
   const workflow = readFileSync(WORKFLOW, 'utf8');
   assert.match(
     workflow,
-    /^concurrency:\n {2}group: ci-\$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m,
+    /^concurrency:\n {2}group: ci-\$\{\{ github\.workflow \}\}-\$\{\{ github\.event\.pull_request\.number \|\| github\.event_name \}\}-\$\{\{ github\.ref \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m,
   );
+  // Non-PR events are separated by event name: a push and a schedule on the
+  // same ref resolve to different groups and cancel-in-progress stays PR-only.
+  const group = workflow.match(/^ {2}group: (.+)$/m)[1];
+  assert.ok(group.includes('github.event.pull_request.number || github.event_name'));
+  assert.ok(workflow.includes("cancel-in-progress: ${{ github.event_name == 'pull_request' }}"));
 
   const gateStart = workflow.indexOf('\n  macos-gate:');
   const gateEnd = workflow.indexOf('\n  lint:');
@@ -251,14 +272,21 @@ test('the workflow evaluates the gate from BASE and fails closed', () => {
   assert.ok(
     rust.includes('if [ "$lane" = macos ] && [ "$MACOS_GATE_RESULT" = success ] && [ "$MACOS_RUN" = false ]; then'),
   );
+  // A failed gate on a non-docs-only PR is visible in the aggregate.
+  assert.ok(rust.includes('EVENT_NAME: ${{ github.event_name }}'));
+  assert.ok(
+    rust.includes('if [ "$EVENT_NAME" = pull_request ] && [ "$proven_docs_only" = false ] && [ "$MACOS_GATE_RESULT" != success ]; then'),
+  );
+  assert.ok(rust.includes("printf '::warning::macos-gate result=%s; macOS ran ungated\\n' \"$MACOS_GATE_RESULT\""));
 });
 
-test('pushes, schedules and merge queues run macOS without the PR gate', () => {
+test('the macOS gate and lane conditions are gated on pull_request', () => {
   const workflow = readFileSync(WORKFLOW, 'utf8');
   const gateStart = workflow.indexOf('\n  macos-gate:');
   const gate = workflow.slice(gateStart, workflow.indexOf('\n  lint:'));
   assert.ok(gate.includes("github.event_name == 'pull_request'"));
-  // No event check in the macOS lane skips push, schedule or merge_group.
+  // The macOS lane's skip is conditioned on pull_request, so push, schedule
+  // and merge_group have no skipping branch.
   const macosStart = workflow.indexOf('\n  macos:');
   const macos = workflow.slice(macosStart, workflow.indexOf('\n  clippy-features:'));
   assert.ok(macos.includes("github.event_name == 'pull_request' &&"));

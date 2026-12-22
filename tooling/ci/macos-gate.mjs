@@ -13,15 +13,16 @@
 // turn into a skip.
 import { spawnSync } from 'node:child_process';
 
-// The approved Unix/supervision/platform/manifest/workflow surfaces. A change
-// anywhere else cannot alter macOS-specific behavior.
+// The approved manifest/workflow/tooling surfaces and the whole agents-hub
+// library, which the macOS lane compiles and tests. A change anywhere else
+// cannot alter macOS-specific behavior.
 const RELEVANT_FILES = new Set([
   '.github/workflows/ci.yml',
   'Cargo.lock',
   'Cargo.toml',
   'crates/agents-hub/Cargo.toml',
 ]);
-const RELEVANT_PREFIXES = ['crates/agents-hub/src/supervise/', 'tooling/ci/'];
+const RELEVANT_PREFIXES = ['crates/agents-hub/src/', 'tooling/ci/'];
 const MAX_OUTPUT = 64 * 1024 * 1024;
 
 export const isRelevant = (path) =>

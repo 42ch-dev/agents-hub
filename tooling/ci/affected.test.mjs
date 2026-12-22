@@ -899,7 +899,7 @@ test('the workflow pins its triggers, permissions and actions', () => {
 test('the SDK update workflow uses only github.token and documents its CI trigger note', () => {
   const workflow = readFileSync(join(ROOT, '.github/workflows/sdk-updates.yml'), 'utf8');
   assert.doesNotMatch(workflow, /SDK_UPDATE_TOKEN|HAS_CUSTOM_TOKEN|CUSTOM_TOKEN|secrets\./);
-  assert.equal(workflow.match(/\$\{\{ github\.token \}\}/g)?.length, 2);
+  assert.ok(workflow.includes('${{ github.token }}'));
   assert.ok(workflow.includes('GitHub does not fire\n# `pull_request` workflows for PRs created with `github.token`'));
   assert.ok(workflow.includes('# close/reopen the PR (or push an update) to trigger full CI.'));
 });

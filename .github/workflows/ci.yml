@@ -21,9 +21,11 @@ permissions:
   contents: read
 
 # A superseded pull-request run has no value once a newer head exists. Main
-# pushes, schedules and merge-queue runs are never cancelled in progress.
+# pushes, schedules and merge-queue runs are never cancelled in progress, and
+# each event name gets its own group so a push to main cannot replace a pending
+# schedule (or vice versa).
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -218,7 +220,7 @@ jobs:
                   count=$((count + 1))
                   case "$path" in
                     .github/workflows/ci.yml | Cargo.lock | Cargo.toml | crates/agents-hub/Cargo.toml) relevant=true ;;
-                    crates/agents-hub/src/supervise/* | tooling/ci/*) relevant=true ;;
+                    crates/agents-hub/src/* | tooling/ci/*) relevant=true ;;
                   esac
                 done <"$paths"
                 [ "$count" -gt 0 ] || exit 0
@@ -991,6 +993,7 @@ jobs:
     steps:
       - name: Require every lane
         env:
+          EVENT_NAME: ${{ github.event_name }}
           DOCS_ONLY_RESULT: ${{ needs.docs-only.result }}
           DOCS_ONLY: ${{ needs.docs-only.outputs.is-docs-only }}
           MACOS_GATE_RESULT: ${{ needs.macos-gate.result }}
@@ -1012,6 +1015,11 @@ jobs:
           proven_docs_only=false
           if [ "$DOCS_ONLY_RESULT" = success ] && [ "$DOCS_ONLY" = true ]; then
             proven_docs_only=true
+          fi
+          # A gate that did not succeed on a non-docs-only pull request means
+          # macOS ran without its relevance verdict; surface that degradation.
+          if [ "$EVENT_NAME" = pull_request ] && [ "$proven_docs_only" = false ] && [ "$MACOS_GATE_RESULT" != success ]; then
+            printf '::warning::macos-gate result=%s; macOS ran ungated\n' "$MACOS_GATE_RESULT"
           fi
           failed=0
           require_lane() {
