@@ -78,13 +78,12 @@ catalog binding. A verified handle is not a capability or conformance claim.
   strict schema output, a private `0700` `TurnGuard` directory (holding only the
   `0600` `schema.json`, `0600` `overlay.yml`, and the probe temp `cwd`), a
   no-fallback config overlay, optional `--model` selection, multi-`agent_end` retry
-  recovery, and `result.details` envelope unwrapping. Ambient host config env
-  (`HOME`, `XDG_*`, `OMP_AGENT_DIR`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE`,
-  `PI_CONFIG_DIR`) is preserved via `non_secret_env()`, and only the single
-  matching `<PROVIDER>_API_KEY` from the host environment is forwarded when
-  `options.model.provider` is known (never unrelated credentials, never in
-  loopback or isolated test runs, and never exposed in NSHM, logs, argv or
-  refusals). Only the last valid non-error `yield`
+  recovery, explicit outer `result.details.status` / terminal `details.data`
+  yield handling, and no fallback. The child inherits the caller process
+  environment (including ambient host `HOME`) unchanged; the kernel does not
+  inspect, map, inject or log provider secrets, and callers own
+  process-environment hygiene. Discovery and test/loopback fixtures keep their
+  own explicit isolation. Only the final valid non-error `yield`
   before `agent_end` becomes a frame, and stderr is sanitized before any error
   reporting. Exit `0` succeeds only with that yield and `agent_end`; exit `2` maps
   to `INVALID_INPUT`, exits `1`/`3`/`4` map to `PROTOCOL_ERROR`, and missing or

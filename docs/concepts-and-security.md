@@ -160,43 +160,45 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
   opaque `RuntimeView { handle, entry }` values. Declarations reject fields such as
   `command`, `shell`, `path`, `exec`, `spawn`, `environ`, `credential` and `pid`;
   runtime tokens are shape-checked 32-hex handles minted by the kernel registry.
-- **Credential zero-touch and provider-scoped forwarding:** child processes receive
-  only the shared non-secret environment allowlist declared by `ENV_ALLOWLIST` in
-  `crates/agents-hub/src/supervise/env.rs` (authoritative, 32 entries): `PATH`,
-  `TMPDIR`, `TMP`, `LANG`, `LC_ALL`, `LC_CTYPE`, `HOME`, `USER`, `SHELL`, `TERM`,
-  `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
-  `XDG_RUNTIME_DIR`, `HTTP_PROXY`, `http_proxy`, `HTTPS_PROXY`, `https_proxy`,
-  `ALL_PROXY`, `all_proxy`, `NO_PROXY`, `no_proxy`, `SSL_CERT_FILE`,
-  `SSL_CERT_DIR`, `OMP_AGENT_DIR`, `OMP_PROFILE`, `CODEX_HOME`,
-  `CLAUDE_CONFIG_DIR`, `DSH_HOME`, `PI_CODING_AGENT_DIR`, and `PI_CONFIG_DIR`.
-  Non-UTF-8 proxy values and values containing `@`, whitespace or control characters
-  are omitted. Separately from `ENV_ALLOWLIST`, `provider_api_key_env_name` and
-  `append_provider_api_key_env` map a validated ASCII `[a-zA-Z0-9_-]+` provider slug
-  to its single matching `<PROVIDER>_API_KEY` (`deepseek-official` maps to
-  `DEEPSEEK_API_KEY`; `minimax-code-cn` falls back to `MINIMAX_API_KEY` only when
-  `MINIMAX_CODE_CN_API_KEY` is unset or empty and not already present). That single
-  key is forwarded only to real host-authenticated child processes in `dsh`
-  (`ModelConfig::Official`), `omp-rpc` host-auth, and `omp-structured-shot` when
-  the provider is known — never in loopback mode, never in isolated tests, and
-  never exposed in NSHM views, logs, argv, or refusals. Custom ACP `env_keys` are
-  limited to explicitly approved non-secret extension names; base names plus
-  `FIXTURE_`, `LD_` and `DYLD_` namespaces are reserved. `agents-hub` does not copy
-  credential files; harnesses own their credentials (Codex credential refresh
-  requests are refused as owned by the harness).
-- **omp host-auth vs loopback coexistence (`omp-rpc`):** `omp-rpc` preserves the
-  8-step prelude seal in both modes. In host-auth mode it uses real host model
-  metadata and forwards only the single matching provider API key when known;
-  synthetic `models.yml` generation is restricted to loopback and isolated test
-  paths. `get_available_models` uses the catalog timeout and bounded drained stderr.
+- **Credential zero-touch and caller-environment inheritance:** production driver
+  children inherit the caller process environment unchanged. The kernel never
+  inspects, maps, selects, injects, accepts or logs provider secrets, never reads
+  a credential file and never copies credential files; harnesses own their
+  credentials and authenticate from their own stored configuration or from the
+  inherited caller environment. Callers own process-environment hygiene: a child
+  sees every variable the caller holds, secrets included, and in Native Shell apps
+  this native child inheritance is not filtered by the `nsh.json` JavaScript
+  `process.env` allowlist. Security disclosure is stated in the crate READMEs and
+  kernel spec. Discovery and test/loopback isolation remains explicit: test and
+  loopback fixtures isolate their own children, and an opt-in login-shell probe
+  uses an isolated temporary `HOME`; production drivers launch with the ambient
+  host `HOME` inherited from the caller. Custom ACP registration has no `env_keys`
+  list; MCP stdio `env_keys` are caller-named, names-only, reject reserved base,
+  loader and fixture names, accept credential-shaped names by name, read values
+  from the hub process at spawn, and never log values.
+- **Host-auth evidence and refusal:** authentication availability is proven only by
+  a host-owned probe, handshake or turn outcome. The kernel records `host_auth`
+  per runtime binding (`Unobserved`, `Supported`, or `ProtocolUnsupported` for an
+  observed unavailable state), and NSHM projects it as `HostAuthStatus`
+  (`unobserved` / `ready` / `unavailable`). An unavailable authentication path
+  returns `HOST_AUTH_UNAVAILABLE` with a constant per-host message naming the
+  host's own login step or the caller environment; no child stderr, argv,
+  environment value or path enters the message. Pi RPC classifies a missing-login
+  `prompt` rejection as `HOST_AUTH_UNAVAILABLE` and drains piped child stderr.
+- **omp-rpc host-auth and catalog:** `omp-rpc` preserves the 8-step prelude seal,
+  launches over the ambient host `HOME` and inherited caller environment, and has
+  a prompt-free auth probe so `PureReasoning` probes reach an auth verdict. Its
+  read-only catalog uses a private temporary working directory with an offline
+  `--config` overlay, bounded time and drained stderr; production code writes no
+  synthetic `models.yml` and has no loopback base-URL branch.
 - **omp StructuredShot isolation:** the `omp` `headless` binding launches one fresh
   process per turn with a private `0700` `TurnGuard` directory holding only the
   `0600` `schema.json`, `0600` `overlay.yml`, and the probe temp `cwd`, plus a
   no-fallback overlay, optional `--model` selection, multi-`agent_end` retry
-  recovery, and `result.details` envelope unwrapping. Ambient host config env
-  (`HOME`, `XDG_*`, `OMP_AGENT_DIR`, `PI_CODING_AGENT_DIR`, `OMP_PROFILE`,
-  `PI_CONFIG_DIR`) is preserved via `non_secret_env()`, and only the single
-  matching `<PROVIDER>_API_KEY` is forwarded when `options.model.provider` is known
-  (never unrelated credentials and never in isolated tests). The prompt goes only
+  recovery, and explicit outer `result.details.status: "success"` with terminal
+  `details.data` yield handling. It launches over the ambient host `HOME`
+  inherited from the caller environment, never rewrites `HOME` and never maps or
+  forwards a provider key. The prompt goes only
   to stdin, only the final valid `yield` payload becomes a frame, and stderr is
   sanitized. Real-machine live verification passed for `omp` (`list_models`,
   host-auth `pure_reasoning`, bare unwrapped `structured_shot`, and `agentic` ACP
