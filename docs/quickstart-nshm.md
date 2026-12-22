@@ -38,11 +38,18 @@ For an in-repo app, add `"path": "../../crates/agents-hub-nshm"` alongside `"ver
   environment unchanged by default, with no `env_clear()` or allowlist secret isolation;
   this native inheritance is **not** filtered by the `nsh.json` JavaScript `process.env`
   allowlist. Callers own environment hygiene. Environment-key-only providers such as
-  `pi` and `dsh deepseek-official` work when the caller environment supplies auth; when
-  neither caller environment nor stored login supplies auth, the boundary rejects with
-  sanitized `HOST_AUTH_UNAVAILABLE` and an actionable per-host hint. This changes
-  `0.1.0-alpha.0` behavior (`env_clear()` plus a non-secret allowlist). Keep manifest
-  grants minimal.
+  `pi` and `dsh deepseek-official` work when the caller environment supplies auth.
+  Recognized authentication failures reject with sanitized `HOST_AUTH_UNAVAILABLE` and
+  a constant per-host hint, with no child output copied into `Refused.message`. `acp`
+  and `codex` classify only structured codes; `pi-rpc`, `dsh` and `omp-rpc` classify
+  explicit auth-rejection RPC error frames, and `dsh`, `omp-rpc` and
+  `omp-structured-shot` also classify bounded drained-stderr auth-failure diagnostics.
+  `claude` has no auth-specific classifier yet. Installed `omp` ACP can remain
+  `PROTOCOL_ERROR` and installed `codex` can remain `TIMEOUT`; these are host
+  limitations, not passes. No driver inspects credential or host config files to guess
+  auth, reclassifies `TIMEOUT`, or echoes child stderr, peer text, argv, environment
+  values or host paths into `Refused.message`. This changes `0.1.0-alpha.0` behavior
+  (`env_clear()` plus a non-secret allowlist). Keep manifest grants minimal.
 - Keep host-specific grants minimal. The workbench grants only `${dataDir}` filesystem
   writes plus the optional development environment variables
   `AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and dev-only
@@ -179,10 +186,18 @@ try {
 - `CapabilitySupport` wire levels are `"supported"`, `"not_implemented"`,
   `"protocol_unsupported"` and `"unobserved"`; capability support levels are separate
   from `HostAuthStatus` (`"unobserved"`, `"ready"`, `"unavailable"`). `hostAuth` is
-  `unobserved` before any probe, handshake or turn evidence, `ready` after a successful
-  one, and `unavailable` once host authentication is proven to fail. Unavailable
-  authentication rejects with `HOST_AUTH_UNAVAILABLE` and a constant per-host hint;
-  no secret, environment value or path is copied into a view or error.
+  `unobserved` before any probe, handshake or turn evidence. A probe records the
+  `host_auth` status carried by its report: built-in `dsh` and `omp-rpc` probes report
+  `ready`; `acp`, `codex`, `claude`, `pi-rpc` and `omp-structured-shot` probes report
+  `unobserved`. Successful auth-dependent `EndTurn` or attestation records `ready`;
+  successful `open_session` records no auth state. `unavailable` means host
+  authentication is proven to fail, and `unobserved` never overwrites recorded
+  `ready` or `unavailable`. Authentication
+  unavailability is never `CapabilitySupport::ProtocolUnsupported`; the Rust kernel
+  exposes the same status through `AgentsHub::host_auth_status_for`. Recognized
+  authentication failures reject with `HOST_AUTH_UNAVAILABLE` and a constant per-host
+  hint; no child output, secret, environment value or path is copied into a view or
+  error.
 - Profile admission resolves the verified binding owning `profile`, then the driver
   matching that binding's transport by the same identity (ignoring launch `args`), and
   requires that driver's supported profiles to contain `profile`; a missing binding,
@@ -206,11 +221,12 @@ try {
   (required), optional `permissionMode` (`"denyAll"` when omitted, `"allowAll"`,
   `"default"`), `cwd` (omitted means hub cwd), `timeoutMs`, `model`, `resume` and
   `mcpServers`.
-  - `permissionMode: "default"` defers to the host's own permission behavior and is
-    accepted by every driver. `allowAll` on an `agentic` session requires the driver's
-    `permissionPolicy` capability (`acp`, `codex`), otherwise it throws `UNSUPPORTED`.
-    On non-agentic profiles `allowAll`, `resume` and `mcpServers` throw
-    `INVALID_INPUT`; `denyAll` and `default` are accepted.
+  - `permissionMode: "default"` is accepted by every driver. ACP fails closed by
+    selecting a reject option, or cancelling when no reject option is offered; native
+    drivers preserve host/SDK default behavior. `allowAll` on an `agentic` session
+    requires the driver's `permissionPolicy` capability (`acp`, `codex`), otherwise it
+    throws `UNSUPPORTED`. On non-agentic profiles `allowAll`, `resume` and `mcpServers`
+    throw `INVALID_INPUT`; `denyAll` and `default` are accepted.
   - `timeoutMs` is the sole overall turn deadline. It must be positive and
     representable; zero or unrepresentable values throw `INVALID_INPUT`. There is no
     fixed upper cap and no per-request deadline field.
@@ -220,7 +236,10 @@ try {
     on `pure_reasoning`, and requires the binding's `supportsModelSelection`
     (`codex`, `omp-structured-shot`, `dsh` and `claude`; `acp`, `omp-rpc` and `pi-rpc`
     report `false` for `0.1.0`). A provider override additionally requires the driver's
-    `supports_model_provider()` (`codex`, `omp-structured-shot`, `dsh`).
+    `supports_model_provider()` (`codex`, `omp-structured-shot`, `dsh`). Codex catalogs
+    read real host provider IDs through `modelProvider/list` plus paginated
+    `model/list`, with a `-32601` fallback to `config/read`; no synthetic `codex`
+    provider is emitted.
   - `resume` is a runtime-native session/thread id (1 to 512 ASCII graphic bytes),
     agentic only, and requires driver resume support. `mcpServers` is agentic only;
     `McpServerView` is `{ name, transport: "stdio" | "http" | "sse", program?, args?,

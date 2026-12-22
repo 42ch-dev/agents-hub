@@ -30,7 +30,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   ships a `NOTICE` carrying the cleaned release notice text.
 - **Core contracts.** `PermissionMode` is closed to `DenyAll` (default),
   `AllowAll` and `Default`; NSHM literals are `denyAll`, `allowAll` and `default`,
-  with no JavaScript permission callback. `SessionProfile` is closed to `Agentic`,
+  with no JavaScript permission callback. `Default` is accepted by every driver:
+  ACP fails closed by selecting a reject option, or cancelling when no reject option
+  is offered; native drivers preserve host/SDK default behavior. `SessionProfile` is
+  closed to `Agentic`,
   `PureReasoning` and `StructuredShot`, with `SessionProfile::ALL` in that
   order and stable snake_case literals `agentic`, `pure_reasoning` and
   `structured_shot`. `ModelSelection` carries an optional exact catalog `provider`
@@ -129,33 +132,33 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `agents-hub` with. The kernel never reads, parses, maps, selects, injects,
   accepts (in DTOs or NSHM) or logs a secret value; it never reads a credential
   file. Host authentication availability is evidenced only by a host-owned probe,
-  handshake or turn outcome: per runtime binding, `host_auth` starts `Unobserved`,
-  records `Supported` after a successful outcome and `ProtocolUnsupported` when
-  authentication is proven unavailable; NSHM maps those to `HostAuthStatus`
-  `unobserved`, `ready` and `unavailable`. An authentication failure returns
-  `Refusal::HostAuthUnavailable` (wire `HOST_AUTH_UNAVAILABLE`) with a constant
-  per-host message naming host login or the caller environment, embedding nothing
-  from child stderr, argv, environment or paths. The Pi RPC driver classifies a
-  missing-login `prompt` rejection as `HOST_AUTH_UNAVAILABLE` rather than
-  `PROTOCOL_ERROR`, records ready after a successful turn, and drains piped child
-  `stderr` without copying it into messages. ACP maps only the structured
-  `-32000 AuthRequired` error to `HOST_AUTH_UNAVAILABLE`; Codex maps only
-  `codexErrorInfo: unauthorized` carried by a terminal turn error, a non-retrying
-  error notification, or JSON-RPC error data. The covered structured/documented
-  paths remain ACP `-32000 AuthRequired`, Codex `codexErrorInfo: unauthorized`,
-  and Pi RPC's explicit missing-login `prompt` error frame; outside those paths,
-  arbitrary peer text, process-exit text and timeouts remain protocol/timeout
-  outcomes because they do not prove authentication failure, and the kernel
-  never inspects credential files. Observed installed-host limitations are disclosed: `omp` ACP
-  returns generic `PROTOCOL_ERROR` in about 2 ms with no structured auth code,
-  `codex` returns `TIMEOUT` after 80–90 s with no structured unauthorized event,
-  `pi` returns deterministic `HOST_AUTH_UNAVAILABLE`, and installed `dsh` probes
-  report `host_auth=supported` while an agentic turn returns `PROTOCOL_ERROR` with
-  0 frames (identical at Base `485e23d`, pre-existing, with clean reclaim);
-  classification is structured-evidence-only with no auth-text guessing, timeout
-  reclassification or credential-file inspection. Successful turns update readiness for every
-  auth-dependent driver; a non-auth-dependent success and `Unobserved` evidence
-  never overwrite recorded state. Security disclosure: `agents-hub`
+  handshake or turn outcome. Rust `ProbeReport.host_auth` and
+  `ProfileBindingAdaptation.host_auth`, and the Native Shell projection, use
+  `HostAuthStatus::{Unobserved, Ready, Unavailable}`. Rust exposes
+  `AgentsHub::host_auth_status_for(runtime, profile)`. Authentication unavailability
+  is never `CapabilitySupport::ProtocolUnsupported`. A classified authentication
+  failure returns `Refusal::HostAuthUnavailable` (wire `HOST_AUTH_UNAVAILABLE`) with
+  a constant per-host message naming host login or the caller environment and zero
+  child output copied into `Refused.message`. Classification has two tiers:
+  strictly structured-code-only drivers (`acp`, `codex`) map only ACP JSON-RPC
+  `-32000 AuthRequired` and Codex structured `codexErrorInfo: unauthorized` from a
+  terminal turn error, non-retrying error notification or JSON-RPC error `data`;
+  sanitized error-frame / drained-stderr drivers (`pi-rpc`, `dsh`, `omp-rpc`,
+  `omp-structured-shot`) map explicit auth-rejection RPC error frames (`pi-rpc`,
+  `dsh`, `omp-rpc`) and bounded drained-stderr auth-failure diagnostics (`dsh`,
+  `omp-rpc`, `omp-structured-shot`) to sanitized `HOST_AUTH_UNAVAILABLE`. `claude`
+  has no auth-specific classifier yet and can surface `PROTOCOL_ERROR` or `TIMEOUT`.
+  Installed `omp` ACP can remain generic `PROTOCOL_ERROR` in about 2 ms with no
+  `-32000`, and installed `codex` can remain `TIMEOUT` after 80–90 s with no
+  `unauthorized` event; these are host limitations, not passes. Installed `pi`
+  returns deterministic `HOST_AUTH_UNAVAILABLE`, while installed `dsh` probes report
+  `HostAuthStatus::Ready` and an agentic turn can still return `PROTOCOL_ERROR` with
+  0 frames and clean reclaim. Across all drivers, the kernel never inspects
+  credential files or host config files to guess auth, never reclassifies `TIMEOUT`
+  as `HOST_AUTH_UNAVAILABLE`, and never echoes child stderr, peer text, argv,
+  environment values or host paths into `Refused.message`. Successful turns update
+  readiness for every auth-dependent driver; `Unobserved` evidence never overwrites
+  recorded state. Security disclosure: `agents-hub`
   inherits the caller process environment on every driver spawn and does not
   isolate unrelated environment secrets from spawned harnesses and tools; a child
   sees every variable the caller holds, secrets included. In Native Shell apps this
@@ -292,14 +295,14 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `Driver::supports_model_provider()` are the sources of truth for binding-view
   model selection, and host authentication is reported separately through
   `host_auth`/`HostAuthStatus` after probe, handshake or turn evidence.
-  `HOST_AUTH_UNAVAILABLE` classification stays structured-evidence-only (ACP
-  `-32000 AuthRequired`, Codex `codexErrorInfo: unauthorized`, Pi RPC explicit
-  missing-login `prompt` error frame); observed hosts that return generic
-  `PROTOCOL_ERROR` (`omp` ACP, about 2 ms), `TIMEOUT` (`codex`, 80–90 s), or
-  deterministic `HOST_AUTH_UNAVAILABLE` (`pi`), plus `dsh` probing `host_auth=supported`
-  while an agentic turn returns `PROTOCOL_ERROR` with 0 frames (identical at Base
-  `485e23d`, pre-existing, with clean reclaim), remain honestly classified without
-  auth-text guessing, timeout reclassification or credential-file inspection.
+  `HOST_AUTH_UNAVAILABLE` classification has two tiers: strictly structured-code-only
+  `acp`/`codex`, and sanitized error-frame / drained-stderr `pi-rpc`/`dsh`/`omp-rpc`/
+  `omp-structured-shot`. `claude` has no auth-specific classifier yet. Observed hosts
+  that return generic `PROTOCOL_ERROR` (`omp` ACP, about 2 ms), `TIMEOUT` (`codex`,
+  80–90 s), or deterministic `HOST_AUTH_UNAVAILABLE` (`pi`), plus `dsh` probing
+  `HostAuthStatus::Ready` while an agentic turn returns `PROTOCOL_ERROR` with 0 frames,
+  remain honestly classified without auth-text guessing, timeout reclassification or
+  credential-file inspection.
   `Driver::structured_shot_support()` has exactly one field. No `DriverId` branch
   or per-profile `required_capabilities()` comparison may replace binding and
   driver admission.
@@ -324,8 +327,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   resume/MCP on non-agentic profiles return `INVALID_INPUT`, resume/MCP return
   `UNSUPPORTED` unless the driver's `support().resume` / `support().mcp_injection`
   is `Supported`; `PermissionMode::AllowAll` on an agentic session requires
-  `permission_policy`, and `PermissionMode::Default` is accepted for every profile
-  and defers to the host's own permission behavior; requested servers live
+  `permission_policy`, and `PermissionMode::Default` is accepted for every profile;
+  ACP fails closed by rejecting or cancelling, while native drivers preserve host/SDK
+  default behavior; requested servers live
   only in `SessionOptions.mcp_servers`; there is no second session contract.
   Refusal messages and source chains never retain raw peer or SDK error values
   that could echo tokens or MCP config. MCP specs and NSHM views carry key names
@@ -372,9 +376,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   child unchanged, and the test/loopback fixtures plus the opt-in login-shell probe
   keep explicit isolation. No provider key env-name mapping, alias, fallback or
   secret logging exists. Authentication is proven only by host-owned probe,
-  handshake or turn outcomes; unavailable auth returns `HOST_AUTH_UNAVAILABLE`
-  with a constant message naming host login or the caller environment and zero
-  secret/environment/path values. Callers own process-environment hygiene and the
+  handshake or turn outcomes; a classified authentication failure returns
+  `HOST_AUTH_UNAVAILABLE` with a constant message naming host login or the caller
+  environment and zero child output, secret, environment or path values. Callers own
+  process-environment hygiene and the
   READMEs state that Native Shell `nsh.json` JavaScript `process.env` allowlists
   do not filter native child inheritance.
 - **No hardcoded runtime model ids.** `dsh` derives its default model from
@@ -435,8 +440,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   carry no credentials, headers or host paths and are filtered for unsafe
   provider, model, API and URL strings before entering NSHM through the single
   documented `ModelCatalog::sanitized` boundary (keeping a valid gateway path and
-  query in a safe base URL); `safe_catalog_*` helpers are crate-private. A
-  provider whose sanitized model list is empty is omitted from the catalog view.
+  query in a safe base URL); `safe_catalog_*` helpers are crate-private. Codex
+  `codex_model_list` reads `modelProvider/list` plus paginated `model/list`, with a
+  `-32601` fallback to `config/read`; provider IDs come from the host and no synthetic
+  `codex` provider is emitted. A provider whose sanitized model list is empty is
+  omitted from the catalog view.
 - **Adaptation status honesty.** `AdaptationView` rows are one per manifest entry
   in manifest order, each with `profileBindings` rows in `(binding, profile)`
   manifest order, `supportedProfiles`, `catalogAvailable` and `catalogSource`;
@@ -501,8 +509,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
 - Shared convenience APIs include `ProbeEnv::current()`, `discover_default()`,
   `Destination::from_model_info`, `FrameSink` implementations for closures, `()`,
   `Vec`, `Mutex<Vec<_>>` and `Arc<Mutex<Vec<_>>>`, optional `onFrame` and
-  `profile` on NSHM turn requests, `TurnOutcomeView.usage`, and
-  `PermissionMode::Default` enforced by every driver.
+  `profile` on NSHM turn requests, `TurnOutcomeView.usage`,
+  `AgentsHub::host_auth_status_for`, and `PermissionMode::Default` enforced by every
+  driver.
 
 ## Where it lives
 

@@ -61,8 +61,6 @@ pub enum CapabilitySupport {
     /// The runtime protocol offers a surface this driver does not implement yet.
     NotImplemented,
     /// The runtime protocol cannot prove or carry the capability.
-    ///
-    /// For `host_auth`, this records an observed authentication-unavailable state.
     ProtocolUnsupported,
     /// Declared by the driver but not confirmed on this host.
     Unobserved,
@@ -85,6 +83,35 @@ impl CapabilitySupport {
             Self::NotImplemented => "not_implemented",
             Self::ProtocolUnsupported => "protocol_unsupported",
             Self::Unobserved => "unobserved",
+        }
+    }
+}
+
+/// Host authentication readiness observed for a runtime binding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum HostAuthStatus {
+    /// No host authentication evidence has been observed.
+    #[default]
+    Unobserved,
+    /// The host authentication path is ready.
+    Ready,
+    /// Host authentication was observed and is unavailable.
+    Unavailable,
+}
+
+impl HostAuthStatus {
+    /// Every host authentication status in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Unobserved, Self::Ready, Self::Unavailable];
+
+    /// Returns the stable snake_case literal for this status.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unobserved => "unobserved",
+            Self::Ready => "ready",
+            Self::Unavailable => "unavailable",
         }
     }
 }

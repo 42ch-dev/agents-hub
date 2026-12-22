@@ -12,8 +12,8 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    FrameSink, HostAuthStatus, McpServer, McpTransport, PermissionMode, ProfileBinding,
+    PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
@@ -398,6 +398,7 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
     );
     assert_eq!(report.driver, DriverId::PiRpc);
     assert_eq!(report.runtime, runtime);
+    assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
     assert_eq!(report.negotiated, driver.declared());
     assert_eq!(report.support, driver.support());
     assert_eq!(report.supported_profiles, driver.supported_profiles());

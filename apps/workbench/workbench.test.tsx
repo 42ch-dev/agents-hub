@@ -1256,7 +1256,7 @@ test("null catalog fields display not provided and loopback preset stays concret
     ],
   };
   const catalog: ModelCatalogView = {
-    providers: [{ id: "codex", models: [{ modelId: "gpt-5", api: null, baseUrl: null }] }],
+    providers: [{ id: "openai", models: [{ modelId: "gpt-5", api: null, baseUrl: null }] }],
     source: "codex_model_list",
     customizable: false,
     readonlyReason: "runtime_managed_destination",
@@ -1702,9 +1702,20 @@ test("Real mode passes selected catalog model to structured_shot on model-select
     customizable: false,
     readonlyReason: "runtime_managed_destination",
   };
+  const codexCatalog: ModelCatalogView = {
+    providers: [
+      {
+        id: "openai",
+        models: [{ modelId: "gpt-6.3-astra", api: null, baseUrl: null }],
+      },
+    ],
+    source: "codex_model_list",
+    customizable: false,
+    readonlyReason: "runtime_managed_destination",
+  };
   const store = createStore(async () =>
     fakeHub(ompDiscovery, {
-      catalog: hostCatalog,
+      listModels: async (runtime) => runtime.entry === "codex" ? codexCatalog : hostCatalog,
       capabilities: READY_CAPABILITIES,
       openSession: async (_runtime, contract) => {
         contracts.push(contract);
@@ -1767,21 +1778,17 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   });
   await store.closeSession();
 
-  // Switching to codex structured_shot also forwards model.
+  // Switching to codex structured_shot forwards the real host catalog provider.
   store.selectRuntime(CODEX_RUNTIME, "real");
   await settle();
-  store.selectCatalogDestination({
-    provider: "codex",
-    modelId: "gpt-6.3-astra",
-    api: "",
-    baseUrl: "",
-  });
+  expect(store.catalog()).toEqual(codexCatalog);
+  expect(store.effectiveConsent().provider).toBe("openai");
   store.profile.set("structured_shot");
   await store.openSession();
   expect(contracts[3]).toEqual({
     profile: "structured_shot",
     timeoutMs: 30_000,
-    model: { provider: "codex", modelId: "gpt-6.3-astra" },
+    model: { provider: "openai", modelId: "gpt-6.3-astra" },
   });
   await store.closeSession();
 
@@ -1792,6 +1799,19 @@ test("Real mode passes selected catalog model to structured_shot on model-select
   expect(store.profile()).toBe("pure_reasoning");
   expect(store.effectiveConsent().provider).toBe("loopback");
   store.dispose();
+});
+
+test("Real Codex structured_shot opens with the host catalog provider", async () => {
+  const app = await launchHarness("codex-catalog-structured-shot");
+  await app.waitFor("id:catalog-source", { timeout: 15_000 });
+  const destination = app.accessibility("id:catalog-destination-info")?.name ?? "";
+  expect(destination).toContain("provider openai");
+  expect(destination).not.toContain("provider codex");
+  await app.press("id:profile-structured_shot");
+  await app.press("id:open-session");
+  await app.waitFor("id:session-open-badge", { timeout: 15_000 });
+  await app.press("id:close-session");
+  await app.waitFor("id:session-open-badge", { state: "gone", timeout: 15_000 });
 });
 
 test("Real mode forwards structured_shot model exactly when the selected binding supports model selection", async () => {

@@ -18,7 +18,9 @@ use agents_hub::{
     Destination, FrameSink, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry, Session,
     StopReason, TurnFrame, TurnRequest,
 };
-use agents_hub::{PermissionMode, Refusal, SessionOptions, SessionProfile, Transport};
+use agents_hub::{
+    HostAuthStatus, PermissionMode, Refusal, SessionOptions, SessionProfile, Transport,
+};
 use agents_hub_dev::supervise::Supervisor;
 #[cfg(feature = "tier2")]
 use agents_hub_dev::supervise::{
@@ -368,7 +370,10 @@ async fn run_tier1_with_env(
             };
             let mut evidence = vec![format!("failure={}", error.code.as_str())];
             if error.code == Refusal::HostAuthUnavailable {
-                evidence.push("host_auth=protocol_unsupported".to_owned());
+                evidence.push(format!(
+                    "host_auth={}",
+                    HostAuthStatus::Unavailable.as_str()
+                ));
             }
             if error.code == Refusal::ConsentMissing {
                 evidence.push("process_launched=false".to_owned());
@@ -433,7 +438,10 @@ async fn run_tier1_with_env(
             let mut evidence = vec![format!("failure={}", error.code.as_str())];
             let status = match error.code {
                 Refusal::HostAuthUnavailable => {
-                    evidence.push("host_auth=protocol_unsupported".to_owned());
+                    evidence.push(format!(
+                        "host_auth={}",
+                        HostAuthStatus::Unavailable.as_str()
+                    ));
                     RealStatus::VendorAuthLocked
                 }
                 Refusal::ProtocolError | Refusal::Unsupported => RealStatus::Unsupported,
@@ -2364,6 +2372,52 @@ mod tests {
         assert!(!text.contains("5678"), "{text}");
         assert!(!text.contains("2468"), "{text}");
         assert!(!text.contains("9001"), "{text}");
+    }
+
+    #[cfg(all(feature = "real-binaries", feature = "dsh", unix))]
+    #[tokio::test]
+    async fn auth_refusal_evidence_reports_host_auth_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temporary conformance fixture");
+        let home = root.path().join("home");
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).expect("fixture bin");
+        let executable = bin.join("dsh");
+        fs::write(
+            &executable,
+            "#!/bin/sh\nprintf '401 Unauthorized\\n' >&2\nexit 1\n",
+        )
+        .expect("auth launcher");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).expect("launcher mode");
+        let env = ProbeEnv::new(
+            PathBuf::from("/bin/sh"),
+            home,
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+        );
+
+        let report = run_with_env(
+            request("dsh", ConformanceTier::Tier1),
+            env,
+            root.path().to_path_buf(),
+        )
+        .await;
+        assert_eq!(report.status, RealStatus::VendorAuthLocked, "{report:?}");
+        let probe = report
+            .checks
+            .iter()
+            .find(|check| check.name == "probe")
+            .expect("probe check");
+        assert_eq!(probe.status, RealStatus::VendorAuthLocked);
+        assert!(
+            probe
+                .evidence
+                .iter()
+                .any(|item| item == "host_auth=unavailable"),
+            "{probe:?}"
+        );
     }
 
     #[test]

@@ -11,10 +11,10 @@ use crate::supervise::{
     SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use agents_hub::{
-    Capabilities, CapabilitySupport, Driver, DriverId, FrameSink, ProbeReport, ProfileBinding,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    VerifiedRuntime,
+    Capabilities, CapabilitySupport, Driver, DriverId, FrameSink, HostAuthStatus, ProbeReport,
+    ProfileBinding, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
+    Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -93,7 +93,7 @@ impl Driver for LatencyDriver {
             self.supported_profiles(),
             self.pure_reasoning_support(),
             self.structured_shot_support(),
-            CapabilitySupport::Unobserved,
+            HostAuthStatus::Unobserved,
             Duration::ZERO,
         ))
     }

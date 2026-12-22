@@ -8,10 +8,10 @@ use agents_hub::discovery::Discovered;
 use agents_hub::manifest::Entry;
 use agents_hub::{
     AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport, Cleanup, Driver,
-    DriverId, FrameSink, LeaderExit, ProbeReport, ProfileBinding, ReclaimProof, ReclaimReason,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TreeExit,
-    TurnOutcome, TurnRequest, VerifiedRuntime, classify,
+    DriverId, FrameSink, HostAuthStatus, LeaderExit, ProbeReport, ProfileBinding, ReclaimProof,
+    ReclaimReason, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask,
+    Transport, TreeExit, TurnOutcome, TurnRequest, VerifiedRuntime, classify,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -88,7 +88,7 @@ impl Driver for ContractDriver {
             self.supported_profiles(),
             self.pure_reasoning_support(),
             self.structured_shot_support,
-            agents_hub::CapabilitySupport::Unobserved,
+            HostAuthStatus::Unobserved,
             Duration::ZERO,
         ))
     }

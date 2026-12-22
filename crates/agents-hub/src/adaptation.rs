@@ -8,8 +8,8 @@ use crate::discovery::Discovered;
 use crate::hub::AgentsHub;
 use crate::manifest::{Entry, Manifest};
 use crate::{
-    CapabilitySupport, CapabilitySupportSet, CatalogSource, DriverId, PureReasoningSupport,
-    SessionProfile, StructuredShotSupport,
+    CapabilitySupport, CapabilitySupportSet, CatalogSource, DriverId, HostAuthStatus,
+    PureReasoningSupport, SessionProfile, StructuredShotSupport,
 };
 
 /// How far a manifest entry can be adapted on this host.
@@ -104,9 +104,7 @@ pub struct ProfileBindingAdaptation {
     /// StructuredShot-scoped support, or all `Unobserved` when no driver is registered.
     pub structured_shot_support: StructuredShotSupport,
     /// Host authentication observed for this runtime binding.
-    ///
-    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
-    pub host_auth: CapabilitySupport,
+    pub host_auth: HostAuthStatus,
 }
 
 /// The adaptation verdict for one manifest entry.
@@ -146,7 +144,7 @@ impl ProfileBindingAdaptation {
         supports_model_selection: bool,
         pure_reasoning_support: PureReasoningSupport,
         structured_shot_support: StructuredShotSupport,
-        host_auth: CapabilitySupport,
+        host_auth: HostAuthStatus,
     ) -> Self {
         Self {
             binding,
@@ -273,9 +271,9 @@ pub fn classify(entry: &Entry, discovered: &Discovered, hub: &AgentsHub) -> Adap
         for profile in &binding.profiles {
             let host_auth = match discovered {
                 Discovered::Verified(runtime) => hub
-                    .host_auth_support_for(runtime, *profile)
-                    .unwrap_or(CapabilitySupport::Unobserved),
-                _ => CapabilitySupport::Unobserved,
+                    .host_auth_status_for(runtime, *profile)
+                    .unwrap_or(HostAuthStatus::Unobserved),
+                _ => HostAuthStatus::Unobserved,
             };
             let (status, reason) = binding_verdict(
                 discovered,

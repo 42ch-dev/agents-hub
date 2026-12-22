@@ -7,11 +7,11 @@ use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport,
     CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, Driver, DriverId, FrameSink,
-    LeaderExit, McpServer, McpTransport, ModelCatalog, ModelSelection, PermissionMode, ProbeReport,
-    ProfileBinding, PureReasoningSupport, ReclaimProof, ReclaimReason, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome, TurnRequest,
-    VerifiedRuntime, same_transport,
+    HostAuthStatus, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelSelection,
+    PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, ReclaimProof, ReclaimReason,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome,
+    TurnRequest, VerifiedRuntime, same_transport,
 };
 
 struct StubDriver {
@@ -683,7 +683,7 @@ impl Driver for SupportProbeDriver {
             self.supported_profiles(),
             self.pure_reasoning_support(),
             self.structured_shot_support(),
-            agents_hub::CapabilitySupport::Unobserved,
+            HostAuthStatus::Unobserved,
             Duration::ZERO,
         ))
     }
@@ -699,7 +699,7 @@ impl Driver for SupportProbeDriver {
 }
 
 #[tokio::test]
-async fn probe_narrowing_marks_unobserved_and_protocol_unsupported_unavailable() {
+async fn probe_narrowing_marks_unobserved_and_host_auth_unavailable() {
     let transport = Transport::Acp { args: Vec::new() };
     let hub = AgentsHub::with_drivers(
         vec![Arc::new(SupportProbeDriver {
@@ -708,6 +708,11 @@ async fn probe_narrowing_marks_unobserved_and_protocol_unsupported_unavailable()
         std::env::temp_dir(),
     );
     let handle = issued_handle(&hub, transport);
+    assert_eq!(
+        hub.host_auth_status_for(&handle, SessionProfile::Agentic)
+            .expect("initial host auth"),
+        HostAuthStatus::Unobserved
+    );
     assert_eq!(
         hub.capability_support_for(&handle, SessionProfile::Agentic)
             .expect("declared driver support"),
@@ -2143,7 +2148,7 @@ impl Driver for RoutingDriver {
             self.profiles.clone(),
             self.pure_reasoning_support,
             self.structured_shot_support,
-            agents_hub::CapabilitySupport::Unobserved,
+            HostAuthStatus::Unobserved,
             Duration::ZERO,
         ))
     }

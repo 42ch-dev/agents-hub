@@ -28,11 +28,22 @@ MSRV `1.97`（其 `nsh-core` 0.10.1 下限）。
   调用方负责环境清洁，并通过启动 `agents-hub` 时的环境控制隔离。在 Native Shell 应用中，
   这种原生驱动子进程继承**不会**被 `nsh.json` 的 JavaScript `process.env` allowlist 过滤。
 - **宿主负责认证。** harness 使用自己的已存储登录或继承的调用方环境完成认证。仅依赖环境
-  变量的 provider（如 `pi` 与 `dsh deepseek-official`）在调用方环境提供认证时即可工作；
-  当调用方环境与已存储登录都未提供认证时，内核返回经过脱敏的 `HOST_AUTH_UNAVAILABLE`
-  拒绝，并带每宿主可执行的提示（登录或配置宿主/调用方环境），绝不回显秘密、路径或对端错误
-  文本。按运行时绑定，认证证据通过 `host_auth` 报告（Rust `CapabilitySupport`；Native
-  Shell `HostAuthStatus`：`"unobserved"`、`"ready"`、`"unavailable"`）。
+  变量的 provider（如 `pi` 与 `dsh deepseek-official`）在调用方环境提供认证时即可工作。
+  被识别为认证失败的请求返回经过脱敏的 `HOST_AUTH_UNAVAILABLE` 拒绝，使用每宿主固定的
+  消息，并且不会把子进程输出复制到 `Refused.message`。分类分为两层：`acp` 与 `codex`
+  只使用结构化错误码——ACP 的 `-32000 AuthRequired`，以及 Codex 在终止性 turn 错误、
+  不重试的错误通知或 JSON-RPC 错误 `data` 中携带的 `codexErrorInfo: unauthorized`；
+  `pi-rpc`、`dsh` 与 `omp-rpc` 对显式认证拒绝 RPC 错误帧分类，`dsh`、`omp-rpc` 与
+  `omp-structured-shot` 还会对有界读取并排空的 stderr 认证失败诊断分类。`claude` 尚未
+  提供认证专用分类器，可能返回 `PROTOCOL_ERROR` 或 `TIMEOUT`。已安装的 `omp` ACP 仍可能
+  返回通用 `PROTOCOL_ERROR`（约 2 ms，无 `-32000`），已安装的 `codex` 仍可能返回
+  `TIMEOUT`（80–90 s，无 `unauthorized` 事件）；这些是宿主限制，不算通过。所有驱动都
+  不会为猜测认证状态读取凭据文件或宿主配置文件，不会把 `TIMEOUT` 重新分类为
+  `HOST_AUTH_UNAVAILABLE`，也不会把子进程 stderr、对端文本、argv、环境变量值或宿主路径
+  回显到 `Refused.message`。Rust 与 Native Shell 按运行时绑定报告
+  `HostAuthStatus::{Unobserved, Ready, Unavailable}`；Rust 公开
+  `AgentsHub::host_auth_status_for`。认证不可用绝不等于
+  `CapabilitySupport::ProtocolUnsupported`。
 - **alpha 行为变更。** 这与 `0.1.0-alpha.0` 不同：旧版使用 `env_clear()` 加非秘密
   allowlist 清洗驱动子进程。MCP stdio 的 `env_keys` 仍是面向调用方自有 MCP 服务器的独立
   具名契约。
@@ -52,7 +63,7 @@ MSRV `1.97`（其 `nsh-core` 0.10.1 下限）。
   协作式取消、带 `ReclaimProof` 的受监督进程树回收，以及针对未回收进程树的同步 `Drop`
   安全网。
 - 封闭的 `PermissionMode`（默认 `DenyAll`；驱动路由权限策略时可用 `AllowAll`；`Default`
-  交由宿主处理）、确定性拒绝码、单一失败通道（`Result::Err(Refused)` / Promise 拒绝）、
+  保留宿主/SDK 默认行为，ACP 通过拒绝或取消失败关闭）、确定性拒绝码、单一失败通道（`Result::Err(Refused)` / Promise 拒绝）、
   只读模型目录、显式模型选择、resume 与 MCP 注入，以及自定义 ACP agent 注册。
 - 低样板 Rust 入口：`ProbeEnv::current()`、`hub.discover_default()`、可构造请求 builder，
   以及为闭包、`()`、`Vec<TurnFrame>` 和 `Mutex`/`Arc<Mutex<Vec<TurnFrame>>>` 实现的

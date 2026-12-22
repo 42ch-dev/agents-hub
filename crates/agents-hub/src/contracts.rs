@@ -7,7 +7,9 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use super::acp_agent::{validate_mcp_servers, validate_resume};
-use super::capability::{CapabilitySupport, PureReasoningSupport, StructuredShotSupport};
+use super::capability::{
+    CapabilitySupport, HostAuthStatus, PureReasoningSupport, StructuredShotSupport,
+};
 use super::handles::{RuntimeHandle, RuntimeRegistry, SessionHandle};
 use super::refusal::{Refusal, Refused};
 
@@ -803,9 +805,7 @@ pub struct ProbeReport {
     /// StructuredShot-scoped structured output support.
     pub structured_shot_support: StructuredShotSupport,
     /// Host authentication observed by the probe or handshake.
-    ///
-    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
-    pub host_auth: CapabilitySupport,
+    pub host_auth: HostAuthStatus,
     /// Time spent completing the handshake.
     pub handshake: Duration,
 }
@@ -826,7 +826,7 @@ impl ProbeReport {
         supported_profiles: Vec<SessionProfile>,
         pure_reasoning_support: PureReasoningSupport,
         structured_shot_support: StructuredShotSupport,
-        host_auth: CapabilitySupport,
+        host_auth: HostAuthStatus,
         handshake: Duration,
     ) -> Self {
         Self {
@@ -905,9 +905,9 @@ impl ProbeReport {
         self
     }
 
-    /// Replaces the observed host authentication support.
+    /// Replaces the observed host authentication status.
     #[must_use]
-    pub fn with_host_auth(mut self, host_auth: CapabilitySupport) -> Self {
+    pub fn with_host_auth(mut self, host_auth: HostAuthStatus) -> Self {
         self.host_auth = host_auth;
         self
     }

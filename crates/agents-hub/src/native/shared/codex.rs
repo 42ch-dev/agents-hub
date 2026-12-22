@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::catalog::{CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_model_id};
+use crate::catalog::{
+    CatalogCwd, DEFAULT_CATALOG_BUDGET, safe_catalog_model_id, safe_catalog_name,
+};
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
     AbortObservation, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest, Supervisor,
@@ -14,18 +16,19 @@ use crate::supervise::{
 #[cfg(feature = "codex")]
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection,
-    PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, Usage, readonly_reason,
+    DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelCatalog, ModelInfo,
+    ModelSelection, PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
 #[cfg(feature = "codex")]
 use codex_codes::{
-    AppServerBuilder, AsyncClient, ClientInfo, InitializeParams, ModelListParams,
-    ModelListResponse, Notification, ServerMessage, ThreadResumeParams, ThreadStartParams,
+    AppServerBuilder, AsyncClient, ClientInfo, ConfigReadParams, ConfigReadResponse,
+    InitializeParams, ModelListParams, ModelListResponse, ModelProviderListParams,
+    ModelProviderListResponse, Notification, ServerMessage, ThreadResumeParams, ThreadStartParams,
     TurnInterruptParams, TurnStartParams, TurnStatus, UserInput,
 };
 #[cfg(feature = "codex")]
@@ -40,6 +43,7 @@ const SEALED_ARGS: &[&str] = &["app-server", "--listen", "stdio://"];
 const SEALED_OPTIONS: &[&str] = &["--listen"];
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(10);
 const HANDSHAKE_REQUEST_BUDGET: Duration = Duration::from_secs(5);
+const MAX_CATALOG_PROVIDERS: usize = 16;
 const MAX_MODEL_LIST_PAGES: usize = 16;
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
@@ -269,7 +273,7 @@ impl Driver for CodexDriver {
                     supported_profiles: self.supported_profiles(),
                     pure_reasoning_support: self.pure_reasoning_support(),
                     structured_shot_support: self.structured_shot_support(),
-                    host_auth: CapabilitySupport::Unobserved,
+                    host_auth: HostAuthStatus::Unobserved,
                     handshake: started.elapsed(),
                 })
             }
@@ -545,64 +549,150 @@ async fn list_codex_models(
         .map_err(|_| Refused::from(Refusal::Timeout))?
         .map_err(sdk_error)?;
 
-        let mut models: Vec<ModelInfo> = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut pages = 0_usize;
-        loop {
-            if pages == MAX_MODEL_LIST_PAGES {
-                return Err(Refused {
-                    code: Refusal::ProtocolError,
-                    message: "Codex model/list exceeded the page bound".to_owned(),
-                    source: None,
-                });
-            }
-            pages += 1;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(Refused::from(Refusal::Timeout));
-            }
-            let page_budget = HANDSHAKE_REQUEST_BUDGET.min(remaining);
-            let response = tokio::time::timeout(
-                page_budget,
-                client.request::<_, ModelListResponse>(
-                    codex_codes::protocol::methods::MODEL_LIST,
-                    &ModelListParams {
-                        cursor: cursor.clone(),
-                        ..ModelListParams::default()
-                    },
-                ),
-            )
-            .await
-            .map_err(|_| Refused::from(Refusal::Timeout))?
-            .map_err(sdk_error)?;
-            let ModelListResponse { data, next_cursor } = response;
-            models.extend(
-                data.into_iter()
-                    .filter(|model| !model.hidden && safe_catalog_model_id(&model.id))
-                    .map(|model| ModelInfo {
-                        model_id: model.id,
-                        api: None,
-                        base_url: None,
-                    }),
-            );
-            let Some(next) = next_cursor.filter(|value| !value.is_empty()) else {
-                break;
-            };
-            if cursor.as_deref() == Some(next.as_str()) {
-                return Err(Refused {
-                    code: Refusal::ProtocolError,
-                    message: "Codex model/list repeated its cursor".to_owned(),
-                    source: None,
-                });
-            }
-            cursor = Some(next);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Refused::from(Refusal::Timeout));
         }
-        Ok(models)
+        let provider_response = tokio::time::timeout(
+            HANDSHAKE_REQUEST_BUDGET.min(remaining),
+            client.request::<_, ModelProviderListResponse>(
+                codex_codes::protocol::methods::MODELPROVIDER_LIST,
+                &ModelProviderListParams::default(),
+            ),
+        )
+        .await
+        .map_err(|_| Refused::from(Refusal::Timeout))?;
+        let (providers, default_provider) = match provider_response {
+            Ok(response) => {
+                let ModelProviderListResponse {
+                    data,
+                    default_provider_id,
+                    ..
+                } = response;
+                let mut providers = Vec::with_capacity(MAX_CATALOG_PROVIDERS);
+                if safe_catalog_name(&default_provider_id) {
+                    providers.push(default_provider_id.clone());
+                }
+                for provider in data {
+                    if providers.len() == MAX_CATALOG_PROVIDERS {
+                        break;
+                    }
+                    if safe_catalog_name(&provider.id) && !providers.contains(&provider.id) {
+                        providers.push(provider.id);
+                    }
+                }
+                if providers.is_empty() {
+                    return Err(Refused {
+                        code: Refusal::ProtocolError,
+                        message: "Codex modelProvider/list returned no safe providers".to_owned(),
+                        source: None,
+                    });
+                }
+                (providers, default_provider_id)
+            }
+            Err(codex_codes::Error::JsonRpc { code: -32601, .. }) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Refused::from(Refusal::Timeout));
+                }
+                let response = tokio::time::timeout(
+                    HANDSHAKE_REQUEST_BUDGET.min(remaining),
+                    client.request::<_, ConfigReadResponse>(
+                        codex_codes::protocol::methods::CONFIG_READ,
+                        &ConfigReadParams::default(),
+                    ),
+                )
+                .await
+                .map_err(|_| Refused::from(Refusal::Timeout))?
+                .map_err(sdk_error)?;
+                let provider = response
+                    .config
+                    .model_provider
+                    .filter(|provider| safe_catalog_name(provider))
+                    .unwrap_or_else(|| "openai".to_owned());
+                (vec![provider.clone()], provider)
+            }
+            Err(error) => return Err(sdk_error(error)),
+        };
+
+        let mut catalog_providers = Vec::with_capacity(providers.len());
+        let mut pages = 0_usize;
+        for provider in providers {
+            let is_default = provider == default_provider;
+            let mut models: Vec<ModelInfo> = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                if pages == MAX_MODEL_LIST_PAGES {
+                    return Err(Refused {
+                        code: Refusal::ProtocolError,
+                        message: "Codex model/list exceeded the page bound".to_owned(),
+                        source: None,
+                    });
+                }
+                pages += 1;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(Refused::from(Refusal::Timeout));
+                }
+                let page_budget = HANDSHAKE_REQUEST_BUDGET.min(remaining);
+                let response = tokio::time::timeout(
+                    page_budget,
+                    client.request::<_, ModelListResponse>(
+                        codex_codes::protocol::methods::MODEL_LIST,
+                        &ModelListParams {
+                            cursor: cursor.clone(),
+                            model_provider: (!is_default).then(|| provider.clone()),
+                            ..ModelListParams::default()
+                        },
+                    ),
+                )
+                .await;
+                let response = match response {
+                    Ok(Ok(response)) => response,
+                    Ok(Err(error)) => {
+                        if !is_default && matches!(&error, codex_codes::Error::JsonRpc { .. }) {
+                            models.clear();
+                            break;
+                        }
+                        return Err(sdk_error(error));
+                    }
+                    Err(_) => return Err(Refused::from(Refusal::Timeout)),
+                };
+                let ModelListResponse { data, next_cursor } = response;
+                models.extend(
+                    data.into_iter()
+                        .filter(|model| !model.hidden && safe_catalog_model_id(&model.id))
+                        .map(|model| ModelInfo {
+                            model_id: model.id,
+                            api: None,
+                            base_url: None,
+                        }),
+                );
+                let Some(next) = next_cursor.filter(|value| !value.is_empty()) else {
+                    break;
+                };
+                if cursor.as_deref() == Some(next.as_str()) {
+                    return Err(Refused {
+                        code: Refusal::ProtocolError,
+                        message: "Codex model/list repeated its cursor".to_owned(),
+                        source: None,
+                    });
+                }
+                cursor = Some(next);
+            }
+            if !models.is_empty() {
+                catalog_providers.push(ProviderInfo {
+                    id: provider,
+                    models,
+                });
+            }
+        }
+        Ok(catalog_providers)
     })
     .await;
 
-    let models = match result {
-        Ok(Ok(models)) => models,
+    let providers = match result {
+        Ok(Ok(providers)) => providers,
         Ok(Err(error)) => {
             return Err(reclaim_handshake_failure(tree, error, || drop(client)).await);
         }
@@ -623,10 +713,7 @@ async fn list_codex_models(
     ensure_reclaimed(proof)?;
     Ok(ModelCatalog::readonly(
         CatalogSource::CodexModelList,
-        vec![ProviderInfo {
-            id: "codex".to_owned(),
-            models,
-        }],
+        providers,
         readonly_reason::RUNTIME_MANAGED_DESTINATION,
     ))
 }
@@ -1287,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn model_provider_is_passed_through_as_an_exact_catalog_id() {
+    fn model_provider_matching_never_aliases_the_synthetic_codex_id() {
         let selection = ModelSelection {
             provider: Some("codex".to_owned()),
             model_id: "gpt-5".to_owned(),
@@ -1305,12 +1392,16 @@ mod tests {
             .code,
             Refusal::CapabilityUnproven
         );
+        let selection = ModelSelection {
+            provider: Some("openai".to_owned()),
+            model_id: "gpt-5".to_owned(),
+        };
         assert!(
             checked_thread(
                 "thread/start",
                 "thread-1".to_owned(),
                 "gpt-5",
-                "codex",
+                "openai",
                 Some(&selection),
                 None,
             )

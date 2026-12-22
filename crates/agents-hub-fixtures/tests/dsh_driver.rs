@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink, McpServer,
-    McpTransport, PermissionMode, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
+    HostAuthStatus, McpServer, McpTransport, PermissionMode, PureReasoningSupport, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionOptions, SessionProfile,
+    StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{DshDriver, DshTimeouts};
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, ReclaimReason, TreeExit};
@@ -627,7 +627,7 @@ async fn declares_honest_capabilities_and_probe_reclaims() {
         }
     );
     assert_eq!(report.support, support);
-    assert_eq!(report.host_auth, CapabilitySupport::Supported);
+    assert_eq!(report.host_auth, HostAuthStatus::Ready);
     assert_eq!(report.supported_profiles, driver.supported_profiles());
     assert_eq!(
         report.pure_reasoning_support,

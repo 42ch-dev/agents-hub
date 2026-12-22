@@ -20,12 +20,20 @@ Callers own environment hygiene. In Native Shell apps this native driver-child
 inheritance is **not** filtered by the `nsh.json` JavaScript `process.env` allowlist.
 This changes `0.1.0-alpha.0` behavior, which used `env_clear()` plus a non-secret
 allowlist. Environment-key-only providers such as `pi` and `dsh deepseek-official` work
-when the caller environment supplies auth; when neither caller environment nor stored
-login supplies auth, the kernel returns sanitized `HOST_AUTH_UNAVAILABLE` with an
-actionable per-host hint naming the host login step or the caller environment. Per
-runtime binding, auth evidence is `host_auth` in Rust (`ProbeReport` /
-`ProfileBindingAdaptation`) and `HostAuthStatus` (`"unobserved"`, `"ready"`,
-`"unavailable"`) in Native Shell. See
+when the caller environment supplies auth. Recognized authentication failures return
+sanitized `HOST_AUTH_UNAVAILABLE` with a constant per-host message and no child output
+copied into `Refused.message`. `acp` and `codex` classify only structured codes
+(`-32000 AuthRequired` and `codexErrorInfo: unauthorized`, respectively); `pi-rpc`,
+`dsh` and `omp-rpc` classify explicit auth-rejection RPC error frames, while `dsh`,
+`omp-rpc` and `omp-structured-shot` also classify bounded drained-stderr auth-failure
+diagnostics. `claude` has no auth-specific classifier yet. Installed `omp` ACP can
+remain `PROTOCOL_ERROR` and installed `codex` can remain `TIMEOUT`; these are host
+limitations, not passes. No driver inspects credential or host config files to guess
+auth, reclassifies `TIMEOUT`, or echoes child stderr, peer text, argv, environment
+values or host paths into `Refused.message`. Rust and Native Shell use
+`HostAuthStatus::{Unobserved, Ready, Unavailable}` per runtime binding, and Rust exposes
+`AgentsHub::host_auth_status_for`. Authentication unavailability is never
+`CapabilitySupport::ProtocolUnsupported`. See
 [concepts and security](concepts-and-security.md#credentials-and-process-environment).
 
 ## Transport kinds
@@ -153,8 +161,9 @@ constructible public data or builders (`Manifest`, `Entry`, `ProfileBinding`,
 - Rust hub methods: `AgentsHub::{new, with_drivers, with_cwd, register_driver, cwd,
   registry, driver, runtime_handle, manifest, discover, discover_default,
   register_acp_agent, capabilities_for, capability_support_for, supported_profiles,
-  pure_reasoning_support_for, structured_shot_support_for, probe_for, list_models,
-  open_session}`. Profile-scoped queries and `open_session` resolve the verified binding
+  pure_reasoning_support_for, structured_shot_support_for, probe_for,
+  host_auth_status_for, list_models, open_session}`. Profile-scoped queries and
+  `open_session` resolve the verified binding
   that owns the requested profile (`UNSUPPORTED` when absent), resolve the driver for
   that binding's transport by `same_transport` (`UNSUPPORTED` when absent, naming the
   Cargo feature when the driver is not enabled), and require
@@ -201,10 +210,16 @@ binding selects one binding on the same host and one source literal:
 
 | Source | Recipe | Binding driver | Notes |
 |---|---|---|---|
-| `codex_model_list` | Codex app-server `model/list` after `initialize` | `codex` | Read-only, runtime-managed destination; no thread start or prompt. |
+| `codex_model_list` | Codex app-server `modelProvider/list` plus paginated `model/list` after `initialize` | `codex` | Read-only, runtime-managed destination; no thread start or prompt. |
 | `omp_rpc_available_models` | `omp --mode rpc` `get_available_models` | `omp-rpc` | Read-only; ambient `HOME`; offline `--config` overlay; no configured-file write or prompt. |
 | `kimi_provider_list` | `kimi provider list --json` | `acp` | Read-only ACP host catalog recipe selected by `CatalogSource`. |
 | `opencode_models` | `opencode models` | `acp` | Read-only ACP host catalog recipe selected by `CatalogSource`. |
+
+Codex catalogs use provider IDs reported by the host. `modelProvider/list` supplies the
+default and additional configured providers; paginated `model/list` reads the default
+provider without an override and additional providers with `model_provider`. A
+`-32601` response falls back once to `config/read`, using `config.model_provider` or
+`openai`. No synthetic `codex` provider is emitted.
 
 `Driver::supports_catalog(source)` is the driver-side declaration of accepted recipes
 (`acp`: `kimi_provider_list` and `opencode_models`; `codex`: `codex_model_list`;
@@ -323,7 +338,7 @@ Column meaning and derivation:
   one row per `(binding, profile)` pair in manifest order. Each row carries `binding`,
   `profile`, `status`, `reason`, optional `driver`, the registered driver's `support`,
   `supports_model_selection`, `pure_reasoning_support`, `structured_shot_support` and
-  `host_auth` levels, or all-`unobserved` support/profile-scoped levels when no driver is
+  `host_auth` status, or all-`unobserved` support/profile-scoped levels when no driver is
   registered for the binding transport. `supported_profiles` is the deduplicated union
   of driver-admitted binding profiles in `SessionProfile::ALL` order;
   `catalog_available` is true only when discovery is `verified`, the catalog binding
@@ -353,8 +368,9 @@ Column meaning and derivation:
   `StructuredShotTask::required_capabilities()` together with
   `structured_shot_support().is_supported()`.
 - `AllowAll` on an `agentic` session requires the driver's declared `permission_policy`
-  bool to be `true` (`acp` and `codex`); `Default` defers to host behavior and is
-  accepted by every driver. `model` is admitted on both `agentic` and `structured_shot`
+  bool to be `true` (`acp` and `codex`); `Default` is accepted by every driver. ACP
+  fails closed by rejecting or cancelling, while native drivers preserve host/SDK
+  default behavior. `model` is admitted on both `agentic` and `structured_shot`
   sessions (rejected with `INVALID_INPUT` on `pure_reasoning`) and requires
   `supports_model_selection()` (`codex`, `omp-structured-shot`, `dsh`, and `claude`);
   `acp`, `omp-rpc`, and `pi-rpc` report `false` for `0.1.0`. A `Some(provider)` model
@@ -434,7 +450,9 @@ Column meaning and derivation:
   probe was invoked for, and `ProbeView.structuredShotSupport` /
   `ProbeReport.structured_shot_support` copy the driver's
   `structured_shot_support()` values without probe narrowing. `host_auth` is recorded
-  separately from `support` and mapped to `HostAuthStatus` at the Native Shell boundary.
+  separately from `support`; Rust and Native Shell both use
+  `HostAuthStatus::{Unobserved, Ready, Unavailable}`, and Rust exposes
+  `AgentsHub::host_auth_status_for`.
 
 ## Verification tiers
 

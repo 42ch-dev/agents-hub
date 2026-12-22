@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use agents_hub::{
     AbortObservation, Attestation, Capabilities, CapabilitySupport, CatalogSource, Cleanup,
-    Destination, Driver, DriverId, FrameSink, ModelCatalog, ProbeReport, PureReasoningSupport,
-    Refusal, Refused, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
-    SessionSeal, StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Destination, Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ProbeReport,
+    PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session, SessionHandle,
+    SessionOptions, SessionProfile, SessionSeal, StopReason, StructuredShotSupport, Transport,
+    TurnFrame, TurnOutcome, TurnRequest,
 };
 use async_trait::async_trait;
 use nsh_core::fake::Fake;
@@ -238,7 +239,7 @@ impl Driver for ScriptedDriver {
             self.supported_profiles(),
             self.pure_reasoning_support(),
             self.structured_shot_support(),
-            agents_hub::CapabilitySupport::Unobserved,
+            HostAuthStatus::Unobserved,
             Duration::ZERO,
         ))
     }

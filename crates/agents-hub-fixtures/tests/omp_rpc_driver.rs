@@ -13,10 +13,10 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
-    Driver, DriverId, FrameSink, McpServer, McpTransport, ModelInfo, PermissionMode,
-    ProfileBinding, ProviderInfo, PureReasoning, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason, Transport,
-    TurnFrame, TurnRequest, classify,
+    Driver, DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelInfo,
+    PermissionMode, ProfileBinding, ProviderInfo, PureReasoning, PureReasoningSupport, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StopReason,
+    Transport, TurnFrame, TurnRequest, classify,
 };
 use agents_hub::{OmpRpcDriver, OmpRpcSession, OmpRpcTimeouts};
 use agents_hub_dev::supervise::{
@@ -494,7 +494,7 @@ async fn driver_declares_honest_omp_rpc_capabilities_and_probe_refuses_consent()
         .expect("prompt-free auth probe");
     assert_eq!(report.profile, SessionProfile::PureReasoning);
     assert_eq!(report.driver, DriverId::OmpRpc);
-    assert_eq!(report.host_auth, CapabilitySupport::Supported);
+    assert_eq!(report.host_auth, HostAuthStatus::Ready);
 
     let caller = fixture.home.join("agentic-caller");
     fs::create_dir_all(&caller).expect("caller");
@@ -1234,7 +1234,7 @@ async fn host_auth_cache_tracks_successful_turn() {
             .expect("PureReasoning binding")
             .host_auth
     };
-    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
 
     let caller = fixture.run_dir("positive");
     let session = hub
@@ -1246,7 +1246,7 @@ async fn host_auth_cache_tracks_successful_turn() {
         )
         .await
         .expect("open RPC session");
-    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
 
     let mut recorder = Recorder::default();
     let outcome = session
@@ -1257,7 +1257,7 @@ async fn host_auth_cache_tracks_successful_turn() {
         .await
         .expect("successful RPC turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    assert_eq!(host_auth(), HostAuthStatus::Ready);
     assert_clean_proof(&session.close().await.expect("close RPC session"));
 }
 

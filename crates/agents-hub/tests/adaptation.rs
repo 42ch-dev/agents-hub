@@ -4,10 +4,10 @@ use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     Adaptation, AdaptationReason, AdaptationStatus, AgentsHub, Capabilities, CapabilitySupport,
-    CapabilitySupportSet, CatalogSource, Driver, DriverId, ProbeReport, ProfileBinding,
-    ProfileBindingAdaptation, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
-    RuntimeRegistry, Session, SessionOptions, SessionProfile, StructuredShotSupport, Transport,
-    classify, collapse_verdicts,
+    CapabilitySupportSet, CatalogSource, Driver, DriverId, HostAuthStatus, ProbeReport,
+    ProfileBinding, ProfileBindingAdaptation, PureReasoningSupport, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile, StructuredShotSupport,
+    Transport, classify, collapse_verdicts,
 };
 
 struct StubDriver {
@@ -144,7 +144,7 @@ fn adaptation_classify_precedence_covers_five_rows() {
                     supports_model_selection,
                     pure_reasoning_support,
                     structured_shot_support,
-                    CapabilitySupport::Unobserved
+                    HostAuthStatus::Unobserved
                 )],
                 false,
                 None
@@ -374,7 +374,7 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             false,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
-            CapabilitySupport::Unobserved
+            HostAuthStatus::Unobserved
         )
     );
     assert_eq!(
@@ -389,7 +389,7 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             false,
             PureReasoningSupport::all(CapabilitySupport::Supported),
             StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
-            CapabilitySupport::Unobserved
+            HostAuthStatus::Unobserved
         )
     );
     assert_eq!(
@@ -404,7 +404,7 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
             false,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
-            CapabilitySupport::Unobserved
+            HostAuthStatus::Unobserved
         )
     );
     assert!(adaptation.catalog_available);

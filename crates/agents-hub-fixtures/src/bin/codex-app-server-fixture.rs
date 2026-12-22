@@ -107,8 +107,113 @@ async fn run() {
             _ => continue,
         };
         match request.method.as_str() {
+            methods::MODELPROVIDER_LIST => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                tokio::time::sleep(handshake_delay(&plan, methods::MODELPROVIDER_LIST)).await;
+                if plan == "provider-list-timeout" {
+                    continue;
+                }
+                if plan == "provider-list-error" {
+                    error_response(
+                        &writer,
+                        &request.id,
+                        -32603,
+                        "fixture provider/list failure",
+                    )
+                    .await;
+                    continue;
+                }
+                if matches!(
+                    plan.as_str(),
+                    "models-legacy-custom"
+                        | "models-legacy-default"
+                        | "models-legacy-unsafe"
+                        | "config-read-error"
+                        | "config-read-timeout"
+                ) {
+                    error_response(&writer, &request.id, -32601, "method not supported").await;
+                    continue;
+                }
+                let (default_provider, providers) = match plan.as_str() {
+                    "models-no-providers" => ("", vec!["", "../../unsafe", "bad secret"]),
+                    "models-multi-provider" => (
+                        "custom-gw",
+                        vec![
+                            "openai",
+                            "custom-gw",
+                            "custom-gw",
+                            "empty-provider",
+                            "bad-provider",
+                            "../../unsafe",
+                        ],
+                    ),
+                    "models-many-providers" => (
+                        "provider-0",
+                        vec![
+                            "provider-0",
+                            "provider-1",
+                            "provider-2",
+                            "provider-3",
+                            "provider-4",
+                            "provider-5",
+                            "provider-6",
+                            "provider-7",
+                            "provider-8",
+                            "provider-9",
+                            "provider-10",
+                            "provider-11",
+                            "provider-12",
+                            "provider-13",
+                            "provider-14",
+                            "provider-15",
+                            "provider-16",
+                            "provider-17",
+                            "provider-18",
+                            "provider-19",
+                            "provider-20",
+                        ],
+                    ),
+                    "models-secondary-error" => {
+                        ("openai", vec!["bad-provider", "secondary-provider"])
+                    }
+                    "models-secondary-timeout" => ("openai", vec!["slow-provider"]),
+                    "models-secondary-io" => ("openai", vec!["closed-provider"]),
+                    "models-shared-page-budget" => ("custom-gw", vec!["openai", "third"]),
+                    _ => ("openai", vec!["openai"]),
+                };
+                let response = serde_json::from_value::<codex_codes::ModelProviderListResponse>(
+                    provider_list(default_provider, &providers),
+                )
+                .expect("provider/list response");
+                respond(&writer, &request.id, &response).await;
+            }
+            methods::CONFIG_READ => {
+                record_request(requests_file.as_deref(), &request.method, &request.id);
+                tokio::time::sleep(handshake_delay(&plan, methods::CONFIG_READ)).await;
+                if plan == "config-read-timeout" {
+                    continue;
+                }
+                if plan == "config-read-error" {
+                    error_response(&writer, &request.id, -32603, "fixture config/read failure")
+                        .await;
+                    continue;
+                }
+                let provider = match plan.as_str() {
+                    "models-legacy-custom" => Some("custom-gw"),
+                    "models-legacy-unsafe" => Some("../../unsafe"),
+                    _ => None,
+                };
+                let response = serde_json::from_value::<codex_codes::ConfigReadResponse>(
+                    serde_json::json!({"config": {"model_provider": provider}}),
+                )
+                .expect("config/read response");
+                respond(&writer, &request.id, &response).await;
+            }
             methods::MODEL_LIST => {
                 record_request(requests_file.as_deref(), &request.method, &request.id);
+                if let (Some(path), Some(params)) = (&requests_file, &request.params) {
+                    record_model_list_params(path, params);
+                }
                 tokio::time::sleep(handshake_delay(&plan, methods::MODEL_LIST)).await;
                 let cursor = request
                     .params
@@ -116,6 +221,124 @@ async fn run() {
                     .and_then(|params| params.get("cursor"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned);
+                let provider = request
+                    .params
+                    .as_ref()
+                    .and_then(|params| params.get("modelProvider"))
+                    .and_then(serde_json::Value::as_str);
+                if plan == "models-secondary-timeout" && provider == Some("slow-provider") {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    continue;
+                }
+                if plan == "models-secondary-io" && provider == Some("closed-provider") {
+                    std::process::exit(0);
+                }
+                if plan == "models-secondary-error" && provider == Some("bad-provider") {
+                    error_response(
+                        &writer,
+                        &request.id,
+                        -32600,
+                        "fixture secondary provider failure",
+                    )
+                    .await;
+                    continue;
+                }
+                if plan == "models-multi-provider" {
+                    let data = match provider {
+                        None => vec![model_entry("custom-default-model", false)],
+                        Some("openai") => vec![model_entry("openai-model", false)],
+                        Some("empty-provider") => vec![model_entry("hidden-model", true)],
+                        Some("secondary-provider") => {
+                            vec![model_entry("secondary-model", false)]
+                        }
+                        _ => Vec::new(),
+                    };
+                    respond(
+                        &writer,
+                        &request.id,
+                        &serde_json::json!({"data": data, "nextCursor": null}),
+                    )
+                    .await;
+                    continue;
+                }
+                if plan == "models-empty-provider" {
+                    respond(
+                        &writer,
+                        &request.id,
+                        &serde_json::json!({
+                            "data": [
+                                model_entry("hidden-model", true),
+                                model_entry("../../unsafe-model", false),
+                                model_entry("", false)
+                            ],
+                            "nextCursor": null
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                if plan == "models-many-providers" {
+                    let provider = provider.unwrap_or("provider-0");
+                    respond(
+                        &writer,
+                        &request.id,
+                        &serde_json::json!({
+                            "data": [model_entry(&format!("{provider}-model"), false)],
+                            "nextCursor": null
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                if matches!(
+                    plan.as_str(),
+                    "models-legacy-custom" | "models-legacy-default" | "models-legacy-unsafe"
+                ) && provider.is_none()
+                {
+                    respond(
+                        &writer,
+                        &request.id,
+                        &serde_json::json!({
+                            "data": [model_entry("fixture-visible", false)],
+                            "nextCursor": null
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                if plan == "models-secondary-error" {
+                    let data = match provider {
+                        None => vec![model_entry("fixture-visible", false)],
+                        Some("secondary-provider") => vec![model_entry("secondary-model", false)],
+                        _ => Vec::new(),
+                    };
+                    respond(
+                        &writer,
+                        &request.id,
+                        &serde_json::json!({"data": data, "nextCursor": null}),
+                    )
+                    .await;
+                    continue;
+                }
+                if plan == "models-shared-page-budget" {
+                    let provider = provider.unwrap_or("custom-gw");
+                    let page = cursor
+                        .as_deref()
+                        .and_then(|value| value.strip_prefix("page-"))
+                        .and_then(|value| value.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let next = (page < 8).then(|| format!("page-{}", page + 1));
+                    respond(
+                        &writer,
+                        &request.id,
+                        &serde_json::json!({
+                            "data": [model_entry(&format!("{provider}-page-{page}"), false)],
+                            "nextCursor": next
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
                 if plan == "model-list-error" {
                     error_response(&writer, &request.id, -32603, "fixture model/list failure")
                         .await;
@@ -476,6 +699,34 @@ fn model_entry(id: &str, hidden: bool) -> serde_json::Value {
     })
 }
 
+fn provider_list(default_provider: &str, providers: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "data": providers
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "name": id,
+                    "canEdit": false,
+                    "baseUrl": null,
+                    "settings": {"type": "openai"}
+                })
+            })
+            .collect::<Vec<_>>(),
+        "defaultProviderId": default_provider,
+        "canChangeDefault": true
+    })
+}
+
+fn record_model_list_params(path: &str, params: &serde_json::Value) {
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{path}.model-list"))
+        .expect("open fixture model/list params");
+    writeln!(file, "{params}").expect("record fixture model/list params");
+}
+
 fn record_request(path: Option<&str>, method: &str, id: &RequestId) {
     let Some(path) = path else {
         return;
@@ -504,7 +755,9 @@ fn handshake_delay(plan: &str, method: &str) -> Duration {
     let delayed = (plan == "delayed-handshake" && method == methods::MODEL_LIST)
         || (plan == "delayed-thread-start" && method == methods::THREAD_START);
     let timeout = (plan == "model-list-timeout" && method == methods::MODEL_LIST)
-        || (plan == "thread-start-timeout" && method == methods::THREAD_START);
+        || (plan == "thread-start-timeout" && method == methods::THREAD_START)
+        || (plan == "provider-list-timeout" && method == methods::MODELPROVIDER_LIST)
+        || (plan == "config-read-timeout" && method == methods::CONFIG_READ);
     if timeout {
         Duration::from_secs(6)
     } else if delayed {

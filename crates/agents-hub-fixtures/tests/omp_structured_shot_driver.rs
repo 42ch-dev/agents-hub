@@ -12,10 +12,10 @@ use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::CatalogBinding;
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
-    FrameSink, ModelSelection, OmpStructuredShotDriver, PureReasoning, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, Session, SessionOptions, SessionProfile, StopReason,
-    StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
-    classify, same_transport,
+    FrameSink, HostAuthStatus, ModelSelection, OmpStructuredShotDriver, PureReasoning,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, Session, SessionOptions, SessionProfile,
+    StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnRequest,
+    VerifiedRuntime, classify, same_transport,
 };
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde::Deserialize;
@@ -770,7 +770,7 @@ async fn probe_appends_binding_extras_after_sealed_args() {
     )
     .expect("verified runtime with extras");
     let runtime = fixture.hub.registry().issue(verified);
-    OmpStructuredShotDriver::new()
+    let report = OmpStructuredShotDriver::new()
         .probe(
             &runtime,
             fixture.hub.registry(),
@@ -778,6 +778,7 @@ async fn probe_appends_binding_extras_after_sealed_args() {
         )
         .await
         .expect("probe with extras");
+    assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
     let _ = executable;
     let expected_prefix = HEADLESS_ARGS
         .iter()
@@ -975,10 +976,10 @@ async fn host_auth_cache_tracks_successful_turn() {
         .expect("StructuredShot binding")
         .host_auth
     };
-    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
 
     let session = fixture.open(&caller, None).await;
-    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
 
     let mut recorder = Recorder::default();
     let outcome = session
@@ -986,7 +987,7 @@ async fn host_auth_cache_tracks_successful_turn() {
         .await
         .expect("successful StructuredShot turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    assert_eq!(host_auth(), HostAuthStatus::Ready);
     assert_clean_proof(&session.close().await.expect("close StructuredShot session"));
 }
 

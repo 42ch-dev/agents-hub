@@ -8,11 +8,35 @@ use agents_hub::discovery::ProbeEnv;
 use agents_hub::manifest::{Entry, Manifest};
 use agents_hub::{
     AcpAgentSpec, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogBinding,
-    CatalogSource, ClientInfo, Destination, Driver, DriverId, McpServer, McpTransport,
-    ModelSelection, PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile,
-    StructuredShotSupport, StructuredShotTask, Transport,
+    CatalogSource, ClientInfo, Destination, Driver, DriverId, HostAuthStatus, McpServer,
+    McpTransport, ModelSelection, PermissionMode, ProbeReport, ProfileBinding,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionOptions, SessionProfile, StructuredShotSupport, StructuredShotTask, Transport,
 };
+
+#[test]
+fn host_auth_status_is_public_and_stable() {
+    assert_eq!(HostAuthStatus::default(), HostAuthStatus::Unobserved);
+    let literals: Vec<&str> = HostAuthStatus::ALL
+        .iter()
+        .map(HostAuthStatus::as_str)
+        .collect();
+    assert_eq!(literals, ["unobserved", "ready", "unavailable"]);
+    for status in HostAuthStatus::ALL {
+        let json = serde_json::to_value(status).expect("serialize host auth status");
+        assert_eq!(json, serde_json::Value::String(status.as_str().to_owned()));
+        assert_eq!(
+            serde_json::from_value::<HostAuthStatus>(json).expect("deserialize host auth status"),
+            *status
+        );
+    }
+    let report = fixture_report(&RuntimeHandle::mint());
+    assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
+    assert_eq!(
+        report.with_host_auth(HostAuthStatus::Ready).host_auth,
+        HostAuthStatus::Ready
+    );
+}
 
 fn fixture_report(runtime: &RuntimeHandle) -> ProbeReport {
     ProbeReport::new(
@@ -24,7 +48,7 @@ fn fixture_report(runtime: &RuntimeHandle) -> ProbeReport {
         vec![SessionProfile::Agentic],
         PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
         StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
-        CapabilitySupport::Unobserved,
+        HostAuthStatus::Unobserved,
         Duration::ZERO,
     )
 }

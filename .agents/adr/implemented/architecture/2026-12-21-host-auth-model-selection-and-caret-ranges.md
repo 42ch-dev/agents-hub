@@ -48,13 +48,19 @@ process environment unchanged: no production spawn calls `env_clear()`, no
 `ENV_ALLOWLIST` filters names, and no provider key env-name mapping, alias or
 fallback exists. A harness authenticates from its own stored configuration or
 from the caller environment, and the kernel observes only host-owned probe,
-handshake or turn outcomes. Per runtime binding, `host_auth` stays `Unobserved`
-until a successful outcome, becomes `Supported` when ready, and becomes
-`ProtocolUnsupported` when authentication is proven unavailable; NSHM projects
-it as `HostAuthStatus::{Unobserved, Ready, Unavailable}`. An unavailable
-authentication path returns `HOST_AUTH_UNAVAILABLE` with a constant sanitized
-message naming host login or the caller environment. Because a child sees every
-variable the caller holds, callers own process-environment hygiene, and the
+handshake or turn outcomes. Rust `ProbeReport.host_auth` and
+`ProfileBindingAdaptation.host_auth`, and the NSHM projection, use
+`HostAuthStatus::{Unobserved, Ready, Unavailable}`; Rust exposes
+`AgentsHub::host_auth_status_for`. Authentication unavailability is never
+`CapabilitySupport::ProtocolUnsupported`. A classified authentication failure
+returns `HOST_AUTH_UNAVAILABLE` with a constant sanitized per-host message and
+zero child output copied into `Refused.message`. Strictly structured-code-only
+`acp`/`codex` and sanitized error-frame / drained-stderr `pi-rpc`/`dsh`/`omp-rpc`/
+`omp-structured-shot` provide the recognized evidence; `claude` has no
+auth-specific classifier yet. No driver guesses auth from credential or host
+config files, reclassifies `TIMEOUT`, or echoes child stderr, peer text, argv,
+environment values or host paths into `Refused.message`. Because a child sees
+every variable the caller holds, callers own process-environment hygiene, and the
 READMEs and kernel spec disclose that a Native Shell `nsh.json` JavaScript
 `process.env` allowlist does not filter native child inheritance. This replaces
 the provider-scoped forwarding originally recorded here.
@@ -94,8 +100,10 @@ ignoring it.
 returns `true` for `codex`, `omp-structured-shot`, `dsh`, and `claude`, and
 `false` for `acp`, `omp-rpc`, and `pi-rpc` (`opencode`/`kimi` ACP `configOptions`
 selection is deferred). `provider` is an optional exact catalog provider id;
-`None` means the runtime default, and the synthetic `"codex"` provider is gone.
-`ProfileBindingAdaptation` and NSHM `ProfileBindingView` carry
+`None` means the runtime default. Codex catalogs obtain real host provider IDs
+from `modelProvider/list` plus paginated `model/list`, with a `-32601` fallback to
+`config/read`; no synthetic `codex` provider is emitted. `ProfileBindingAdaptation`
+and NSHM `ProfileBindingView` carry
 `supports_model_selection`/`supportsModelSelection`, and the Workbench reads that
 flag instead of a hardcoded driver set.
 
@@ -140,7 +148,7 @@ Deferred beyond this release; `acp` keeps `supports_model_selection() == false`.
 
 - **Zero kernel credential handling.** Caller-environment inheritance replaces
   provider-scoped forwarding; the kernel never reads, maps, selects or logs a
-  secret value, and unavailable host auth is a deterministic
+  secret value, and a classified authentication failure is a sanitized
   `HOST_AUTH_UNAVAILABLE` refusal. Callers own process-environment hygiene, with
   the Native Shell disclosure stated in the READMEs and kernel spec.
 - **Honest cross-mode capability reporting.** `SessionOptions.model` /

@@ -13,9 +13,9 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, Usage,
+    FrameSink, HostAuthStatus, McpServer, McpTransport, PermissionMode, ProfileBinding,
+    PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
+    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, Usage,
     VerifiedRuntime,
 };
 use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
@@ -356,6 +356,7 @@ async fn declares_honest_capabilities_and_probe_reclaims_cleanly() {
         .await
         .expect("probe");
     assert_eq!(report.driver, DriverId::Claude);
+    assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
     assert_eq!(
         report.support,
         CapabilitySupportSet {

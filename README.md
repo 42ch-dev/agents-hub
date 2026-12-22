@@ -36,13 +36,24 @@ works without naming every driver feature.
   **not** filtered by the `nsh.json` JavaScript `process.env` allowlist.
 - **Host-owned authentication.** A harness authenticates from its own stored login or
   from the inherited caller environment. Environment-key-only providers such as `pi` and
-  `dsh deepseek-official` work when the caller environment supplies auth; when neither
-  caller environment nor stored login provides auth, the kernel returns a sanitized
-  `HOST_AUTH_UNAVAILABLE` refusal with an actionable per-host hint (log in or configure
-  the host or caller environment) and never echoes secrets, paths or peer error text.
-  Per runtime binding, authentication evidence is reported as `host_auth` (Rust
-  `CapabilitySupport`; Native Shell `HostAuthStatus`: `"unobserved"`, `"ready"`,
-  `"unavailable"`).
+  `dsh deepseek-official` work when the caller environment supplies auth. Recognized
+  authentication failures return a sanitized `HOST_AUTH_UNAVAILABLE` refusal with a
+  constant per-host message and no child output copied into `Refused.message`.
+  Classification has two tiers: `acp` and `codex` use only structured codes — ACP
+  `-32000 AuthRequired`, and Codex `codexErrorInfo: unauthorized` from a terminal turn
+  error, non-retrying error notification or JSON-RPC error `data`; `pi-rpc`, `dsh` and
+  `omp-rpc` classify explicit auth-rejection RPC error frames, while `dsh`, `omp-rpc`
+  and `omp-structured-shot` also classify bounded drained-stderr auth-failure
+  diagnostics. `claude` has no auth-specific classifier and can surface
+  `PROTOCOL_ERROR` or `TIMEOUT`. Installed `omp` ACP can remain a generic
+  `PROTOCOL_ERROR` (about 2 ms, no `-32000`) and installed `codex` can remain `TIMEOUT`
+  (80–90 s, no `unauthorized` event); these are host limitations, not passes. Across all
+  drivers, the kernel never inspects credential or host config files to guess auth,
+  never reclassifies `TIMEOUT` as `HOST_AUTH_UNAVAILABLE`, and never echoes child
+  stderr, peer text, argv, environment values or host paths into `Refused.message`.
+  Rust and Native Shell report `HostAuthStatus::{Unobserved, Ready, Unavailable}` per
+  runtime binding; Rust exposes `AgentsHub::host_auth_status_for`. Authentication
+  unavailability is never `CapabilitySupport::ProtocolUnsupported`.
 - **Alpha behavior change.** This differs from `0.1.0-alpha.0`, which used `env_clear()`
   plus a non-secret allowlist to scrub driver children. MCP stdio `env_keys` remains a
   separate, caller-named contract for the caller's own MCP servers.
@@ -65,7 +76,8 @@ See [Concepts and security](docs/concepts-and-security.md) for the full contract
   cooperative cancellation, and supervised process-tree reclaim with a `ReclaimProof`
   plus a synchronous `Drop` safety net for unreclaimed trees.
 - Closed `PermissionMode` (`DenyAll` default, `AllowAll` when the driver routes
-  permission policy, and `Default` to defer to the host), deterministic refusal codes,
+  permission policy, and `Default` to preserve host/SDK defaults; ACP fails closed by
+  rejecting or cancelling), deterministic refusal codes,
   single failure channel (`Result::Err(Refused)` / rejected Promise), read-only model
   catalogs, explicit model selection, resume and MCP injection, and custom ACP agent
   registration.

@@ -203,7 +203,7 @@ type FakeHubOptions = {
   listModels?: (runtime: RuntimeView) => Promise<ModelCatalogView>;
   discover?: () => Promise<DiscoveryView>;
   probeFor?: (runtime: RuntimeView, profile: SessionProfileView) => Promise<ProbeView>;
-  openSession?: () => Promise<FakeSession>;
+  openSession?: (runtime: RuntimeView, contract: unknown) => Promise<FakeSession>;
 };
 
 function fakeHub(discovery: DiscoveryView, options: FakeHubOptions = {}): AgentsHub {
@@ -868,6 +868,35 @@ function createScenarioHub(): AgentsHub {
           (runtime.entry === "codex" || runtime.entry === "omp")
             ? READY_STRUCTURED_SHOT_SUPPORT
             : UNOBSERVED_STRUCTURED_SHOT_SUPPORT,
+      });
+    case "codex-catalog-structured-shot":
+      return fakeHub(readyDiscovery(CODEX_RUNTIME), {
+        catalog: {
+          providers: [
+            {
+              id: "openai",
+              models: [{ modelId: "gpt-5", api: null, baseUrl: null }],
+            },
+          ],
+          source: "codex_model_list",
+          customizable: false,
+          readonlyReason: "runtime_managed_destination",
+        },
+        openSession: async (_runtime, contract) => {
+          let provider: string | undefined;
+          let modelId: string | undefined;
+          if (contract && typeof contract === "object" && "model" in contract) {
+            const model = contract.model;
+            if (model && typeof model === "object") {
+              if ("provider" in model && typeof model.provider === "string") provider = model.provider;
+              if ("modelId" in model && typeof model.modelId === "string") modelId = model.modelId;
+            }
+          }
+          if (provider !== "openai" || modelId !== "gpt-5") {
+            throw new Error("Real Codex structured_shot did not use the host catalog provider");
+          }
+          return DUPLICATE_FRAME_SESSION;
+        },
       });
     case "codex-structured-shot-partial":
       return fakeHub(readyDiscovery(CODEX_RUNTIME), {

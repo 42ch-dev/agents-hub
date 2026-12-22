@@ -83,12 +83,21 @@ workspace tests passed, 0 failed, 4 expected ignored; 11/11 per-feature clippy
 configurations for each published crate; warning-free rustdoc; measured MSRVs `1.89`
 and `1.97`), and the explicit gaps.
 
-Authentication failure classification is structured-evidence-only: `HOST_AUTH_UNAVAILABLE`
-is emitted only from structured upstream auth signals, never from credential files,
-host-config inspection, generic error text or `TIMEOUT`. Host-specific installed
-observations and limits live in the dated changelog log rather than being generalized
-here. The Windows live-descendant `Drop` test was not run on macOS; cross-platform
-decision logic and the Unix reap-aware regressions passed.
+Authentication classification has two tiers. `acp` and `codex` use only structured
+codes: ACP `-32000 AuthRequired`, and Codex `codexErrorInfo: unauthorized` from a
+terminal turn error, non-retrying error notification or JSON-RPC error `data`.
+`pi-rpc`, `dsh` and `omp-rpc` classify explicit auth-rejection RPC error frames, while
+`dsh`, `omp-rpc` and `omp-structured-shot` also classify bounded drained-stderr
+auth-failure diagnostics. `claude` has no auth-specific classifier yet. Installed
+`omp` ACP can remain `PROTOCOL_ERROR` and installed `codex` can remain `TIMEOUT`; these
+are host limitations, not passes. Every driver refuses to guess auth from credential
+files or host config files, reclassify `TIMEOUT`, or echo child stderr, peer text,
+argv, environment values or host paths into `Refused.message`. Rust and Native Shell
+use `HostAuthStatus::{Unobserved, Ready, Unavailable}`, and Rust exposes
+`AgentsHub::host_auth_status_for`. Host-specific installed observations and limits live
+in the dated changelog log rather than being generalized here. The Windows
+live-descendant `Drop` test was not run on macOS; cross-platform decision logic and the
+Unix reap-aware regressions passed.
 
 ## Desktop workbench
 
