@@ -10,12 +10,10 @@ name: SDK updates
 # use `X.Y.Z`, and `codex-codes` uses `X.Y`. In-range updates advance
 # `Cargo.lock` only; out-of-range releases bump the manifest lower bound.
 #
-# Optional secret: `SDK_UPDATE_TOKEN` (fine-grained PAT or GitHub App token
-# with `contents: write`, `pull-requests: write`, and `issues: write`). When configured, opened
-# PRs trigger the `CI` workflow automatically. Without it, the workflow falls
-# back to `github.token` — GitHub does not fire `pull_request` workflows for
-# PRs created with `github.token`, so the in-job verification report is copied
-# into the PR body and maintainers can close/reopen the PR to trigger full CI.
+# This workflow authenticates with `github.token`. GitHub does not fire
+# `pull_request` workflows for PRs created with `github.token`, so the in-job
+# verification report is copied into the PR body and maintainers can
+# close/reopen the PR (or push an update) to trigger full CI.
 on:
   schedule:
     - cron: '23 1 * * *'
@@ -112,14 +110,6 @@ jobs:
       matrix:
         sdk: ${{ fromJson(needs.scan.outputs.updates) }}
     steps:
-      - name: Select PR token source
-        id: token-info
-        env:
-          HAS_CUSTOM_TOKEN: ${{ secrets.SDK_UPDATE_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          echo "custom=${HAS_CUSTOM_TOKEN}" >> "$GITHUB_OUTPUT"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
@@ -128,7 +118,7 @@ jobs:
       - name: Check for existing open PR
         id: existing
         env:
-          GH_TOKEN: ${{ secrets.SDK_UPDATE_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           CRATE: ${{ matrix.sdk.crate }}
           LATEST: ${{ matrix.sdk.latest }}
         run: |
@@ -277,7 +267,6 @@ jobs:
           FIXTURES_OK: ${{ steps.verify.outputs.fixtures_ok }}
           TEST_OK: ${{ steps.verify.outputs.test_ok }}
           ALL_OK: ${{ steps.verify.outputs.all_ok }}
-          CUSTOM_TOKEN: ${{ steps.token-info.outputs.custom }}
         run: |
           set -euo pipefail
           BODY_FILE="${RUNNER_TEMP}/sdk-pr-body.md"
@@ -326,15 +315,13 @@ jobs:
             fi
             echo "### Review checklist"
             printf '%s' "$NOTES_JSON" | jq -r '.[] | "- \(.)"'
-            if [ "$CUSTOM_TOKEN" != "true" ]; then
-              echo "- This PR was opened with \`GITHUB_TOKEN\`, so GitHub Actions does not automatically trigger \`CI\`. Close and reopen the PR (or push an update) to trigger the full CI matrix, or configure the \`SDK_UPDATE_TOKEN\` repository secret."
-            fi
+            echo "- This PR was opened with \`GITHUB_TOKEN\`, so GitHub Actions does not automatically trigger \`CI\`. Review the in-job verification report above, or close and reopen the PR (or push an update) to trigger the full CI matrix."
           } > "$BODY_FILE"
 
       - name: Commit, push, and open or refresh pull request
         if: steps.existing.outputs.skip != 'true' && inputs.dry_run != true
         env:
-          GH_TOKEN: ${{ secrets.SDK_UPDATE_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
           CRATE: ${{ matrix.sdk.crate }}
           CURRENT: ${{ matrix.sdk.current }}
           LATEST: ${{ matrix.sdk.latest }}
