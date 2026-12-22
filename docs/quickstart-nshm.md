@@ -2,146 +2,156 @@
 
 `agents-hub-nshm` is the opaque Native Shell 0.10 boundary over `agents-hub`. It
 exposes only two classes to TypeScript (`AgentsHub` and `Session`) and never exposes
-host details such as commands, paths, process ids, environment or credentials.
+host details such as commands, paths, process ids, environment values or credentials.
 
 ## Add the dependency
 
-Declare `agents-hub-nshm` in the Native Shell app's `nsh.json`:
+Declare `agents-hub-nshm` in the Native Shell app's `nsh.json`. `agents-hub-nshm`
+defaults to `[]` (slim build); `all-drivers` enables every built-in driver, or list the
+driver features explicitly:
 
 ```json
 {
   "dependencies": {
     "agents-hub-nshm": {
       "version": "0.1.0-alpha.0",
-      "features": ["acp", "claude", "codex", "dsh", "omp-rpc", "omp-structured-shot", "pi-rpc"]
+      "features": ["all-drivers"]
     }
   }
 }
 ```
 
-For an in-repo app, add `"path": "../../crates/agents-hub-nshm"` alongside `version`
+For an in-repo app, add `"path": "../../crates/agents-hub-nshm"` alongside `"version"`
 (see `apps/workbench/nsh.json`).
 
 - The `nsh.json` dependency key is `agents-hub-nshm` (the crate name), while the
   registered Native Shell module name is `agents-hub`
   (`#[native_module("agents-hub")]` in `crates/agents-hub-nshm/src/lib.rs`); TypeScript
-  therefore imports from `"agents-hub"`.
-- `all-drivers` enables every built-in driver feature; `agents-hub-nshm` defaults to
-  `default = []` (slim) and accepts explicit driver features or `all-drivers`.
-- There is no `fixture` feature in the published crate; development Mock and latency
-  fixtures live in the non-published `crates/agents-hub-dev` crate.
-- Keep manifest grants minimal. The workbench grants only `${dataDir}` filesystem
-  writes and the optional `AGENTS_HUB_LOOPBACK_BASE_URL`,
-  `AGENTS_HUB_LOOPBACK_MODEL`, and dev-only `AGENTS_HUB_LOOPBACK_PROGRAM`
-  environment variables.
+  imports from `"agents-hub"`.
+- Driver features are `acp`, `claude`, `codex`, `dsh`, `omp-rpc`,
+  `omp-structured-shot` (**Experimental**) and `pi-rpc`; `all-drivers` enables all
+  seven. Published crates ship no test-seam or test-only Cargo features; Mock/fixture
+  development behavior lives in the non-published `crates/agents-hub-dev` crate.
+- **Credentials and environment:** the kernel handles zero provider secrets and never
+  reads, parses, maps, selects, injects, forwards or logs provider API keys or
+  credential environment values. Native driver children inherit the caller process
+  environment unchanged by default, with no `env_clear()` or allowlist secret isolation;
+  this native inheritance is **not** filtered by the `nsh.json` JavaScript `process.env`
+  allowlist. Callers own environment hygiene. Environment-key-only providers such as
+  `pi` and `dsh deepseek-official` work when the caller environment supplies auth; when
+  neither caller environment nor stored login supplies auth, the boundary rejects with
+  sanitized `HOST_AUTH_UNAVAILABLE` and an actionable per-host hint. This changes
+  `0.1.0-alpha.0` behavior (`env_clear()` plus a non-secret allowlist). Keep manifest
+  grants minimal.
+- Keep host-specific grants minimal. The workbench grants only `${dataDir}` filesystem
+  writes plus the optional development environment variables
+  `AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and dev-only
+  `AGENTS_HUB_LOOPBACK_PROGRAM`.
 
-## Discover, probe and run a session
+## Discover, inspect and run a session
 
-This flow matches `crates/agents-hub-nshm/src/{lib.rs,views.rs}` and
-`fixtures/agents-hub-consumer/agents-hub.test.tsx`:
+This flow matches the opaque views in `crates/agents-hub-nshm/src/{lib.rs,views.rs}`:
 
 ```ts
 import { AgentsHub } from "agents-hub";
 import type {
-  CapabilitySupportView,
   FrameView,
-  PureReasoningSupportView,
+  ProfileBindingView,
   RuntimeView,
   SessionProfileView,
-  StructuredShotSupportView,
+  TurnOutcomeView,
 } from "agents-hub";
 
 const hub = await AgentsHub.open({ cwd: "/path/to/working-dir" });
 try {
   const discovery = await hub.discover();
-  // discovery.runtimes: RuntimeView[]  ({ handle, entry })
-  // discovery.notInstalled: string[]
-  // discovery.untrusted: string[]
-  // discovery.probeFailed: string[]
-  // discovery.spellings: { spelling, entry }[]  (command/alias -> manifest entry)
-  // discovery.adaptations: { entry, status, reason, supportedProfiles,
-  //   profileBindings, catalogAvailable, catalogSource }[]
-  //   status: "ready" | "unadapted" | "probe_failed"
-  //   supportedProfiles: SessionProfileView[] (registered+admitted binding profiles only)
-  //   profileBindings: ProfileBindingView[] ({ binding, profile, status, reason,
-  //     driver, support, pureReasoningSupport, structuredShotSupport })
-  //   catalogAvailable / catalogSource: host read-only catalog availability and recipe
+  // discovery: {
+  //   runtimes: RuntimeView[]            ({ handle, entry })
+  //   notInstalled: string[]
+  //   probeFailed: string[]
+  //   untrusted: string[]
+  //   adaptations: AdaptationView[]      ({ entry, status, reason,
+  //     supportedProfiles, profileBindings, catalogAvailable, catalogSource? })
+  //   spellings: SpellingView[]          ({ spelling, entry })
+  // }
+  // Adaptation status: "ready" | "unadapted" | "probe_failed"
 
   const runtime: RuntimeView | undefined = discovery.runtimes[0];
   if (runtime) {
-    // discovery.adaptations[].supportedProfiles lists host-supported profiles
-    const profile: SessionProfileView = "agentic"; // must be supported
-    const inspection = hub.inspectProfile(runtime, profile);
-    const capabilities = inspection.capabilities;
-    // capabilities: streaming, cancel, permissionPolicy, mcpInjection, resume (booleans)
-    const support: CapabilitySupportView = inspection.support;
-    // support: same five fields, each
-    //   "supported" | "not_implemented" | "protocol_unsupported" | "unobserved"
-    const pureReasoningSupport: PureReasoningSupportView = inspection.pureReasoningSupport;
-    // pureReasoningSupport: { zeroToolSeal, destinationAttestation }, each a
-    //   CapabilitySupportView level
-    const structuredShotSupport: StructuredShotSupportView = inspection.structuredShotSupport;
-    // structuredShotSupport: { outputSchema }, a CapabilitySupportView level;
-    // inspection also carries supportsModelSelection and hostAuth ("unobserved" | "ready" | "unavailable")
-
+    const adaptation = discovery.adaptations.find((row) => row.entry === runtime.entry);
+    const profile: SessionProfileView = adaptation?.supportedProfiles[0] ?? "agentic";
     try {
-      const probe = await hub.probeFor(runtime, profile);
+      // Unified single source for capabilities, support levels, model selection
+      // capability and host authentication readiness.
+      const inspection: ProfileBindingView = hub.inspectProfile(runtime, profile);
       console.log(
         runtime.entry,
-        probe.profile,
+        inspection.status,
+        inspection.capabilities.streaming,
+        inspection.support.streaming,
+        inspection.pureReasoningSupport.zeroToolSeal,
+        inspection.structuredShotSupport.outputSchema,
+        inspection.supportsModelSelection,
+        inspection.hostAuth, // "unobserved" | "ready" | "unavailable"
+      );
+
+      // Probe performs the driver handshake for this profile without a model prompt.
+      const probe = await hub.probeFor(runtime, profile);
+      console.log(
         probe.driver,
-        probe.handshakeMs,
+        probe.profile,
         probe.negotiated,
         probe.support,
-        probe.supportedProfiles,
-        probe.pureReasoningSupport,
-        probe.structuredShotSupport,
+        probe.hostAuth,
+        probe.handshakeMs,
       );
+
+      // Host read-only model catalog, resolved independently of the active profile:
+      // const catalog = await hub.listModels(runtime);
+
+      const session = await hub.openSession(runtime, {
+        profile,
+        permissionMode: "default", // "denyAll" (default when omitted) | "allowAll" | "default"
+        cwd: "/path/to/working-dir", // omitted -> hub cwd
+        timeoutMs: 30_000, // sole overall turn deadline; omit for no deadline
+        // model: { modelId: "model-id", provider: "exact-catalog-provider" }, // agentic/structured_shot only
+        // resume: "runtime-session-or-thread-id", // agentic only
+        // mcpServers: [
+        //   {
+        //     name: "files",
+        //     transport: "stdio",
+        //     program: "mcp-server-files", // bare name or trusted absolute path
+        //     args: ["--read-only"],
+        //     envKeys: ["MCP_WORKSPACE"], // variable names only
+        //   },
+        //   { name: "docs", transport: "http", url: "http://127.0.0.1:8080/mcp" },
+        // ],
+      });
+
+      const frames: FrameView[] = [];
+      try {
+        // Omit request.profile to inherit the session's bound profile.
+        // onFrame is optional; frames need no acknowledgement.
+        const outcome: TurnOutcomeView = await session.turn(
+          { prompt: "Summarize the repository" },
+          (frame) => {
+            frames.push(frame);
+          },
+        );
+        console.log(outcome.stop.reason, outcome.usage?.inputTokens, frames.length);
+      } catch (error) {
+        const refusal = AgentsHub.parseRefusal(error);
+        if (refusal) console.error(refusal.code, refusal.message);
+      } finally {
+        // During an active turn: await session.cancel();
+        const proof = await session.close();
+        // proof: ReclaimProofView { reason, leaderExit, treeExit, survivors,
+        //   abort, cleanup, escalatedToKill, class }
+        console.log(proof.class, proof.survivors);
+      }
     } catch (error) {
       const refusal = AgentsHub.parseRefusal(error);
       if (refusal) console.error(refusal.code, refusal.message);
-    }
-
-    // Host read-only model catalog, resolved from the host catalog binding:
-    // const catalog = await hub.listModels(runtime);
-
-    const session = await hub.openSession(runtime, {
-      profile, // must be in the discovery adaptation's supportedProfiles
-      permissionMode: "allowAll", // requires capabilities.permissionPolicy; default is "denyAll"
-      cwd: "/path/to/working-dir",
-      timeoutMs: 30_000,
-      // model: { provider: "openai", modelId: "..." }, // agentic or structured_shot + model-selection drivers only
-      // resume: "runtime-session-or-thread-id", // agentic + resume-supported drivers only
-      // mcpServers: [
-      //   {
-      //     name: "files",
-      //     transport: "stdio",
-      //     program: "mcp-server-files",
-      //     args: ["--read-only"],
-      //     envKeys: ["MCP_WORKSPACE"], // variable names only; values stay in the kernel
-      //   },
-      //   { name: "docs", transport: "http", url: "http://127.0.0.1:8080/mcp" },
-      // ],
-    });
-
-    const frames: FrameView[] = [];
-    try {
-      const outcome = await session.turn(
-        { profile: "agentic", prompt: "Summarize the repository" },
-        (frame) => {
-          frames.push(frame);
-        },
-      );
-      console.log(outcome.stop.reason);
-    } catch (error) {
-      const refusal = AgentsHub.parseRefusal(error);
-      if (refusal) console.error(refusal.code, refusal.message);
-    } finally {
-      // During an active turn: await session.cancel();
-      const proof = await session.close();
-      // proof: ReclaimProofView with reason, leaderExit, treeExit, survivors,
-      //   abort, cleanup, escalatedToKill, class
-      console.log(proof.class, proof.survivors);
     }
   }
 } finally {
@@ -149,111 +159,121 @@ try {
 }
 ```
 
-Call shapes:
+## API call shapes
 
-- `AgentsHub.open({ cwd })` opens the hub boundary; `cwd` defaults to the temp
-  directory and supplies the default session working directory (a session contract
-  may override `cwd`).
-- `hub.discover()` returns opaque runtime handles plus `notInstalled`, `untrusted`,
-  `probeFailed`, `spellings` and `adaptations`; it never returns executables or paths.
-- `hub.inspectProfile(runtime, profile)` is synchronous and returns one unified
-  `ProfileBindingView` row carrying `capabilities` (the five declared core
-  capability booleans: `streaming`, `cancel`, `permissionPolicy`, `mcpInjection`,
-  `resume`; a bool is `true` only when its level is `"supported"`),
-  `supportsModelSelection`, `support` (`CapabilitySupportView` levels:
-  `"supported"`, `"not_implemented"`, `"protocol_unsupported"` or `"unobserved"`
-  per capability), `pureReasoningSupport` (`PureReasoningSupportView { zeroToolSeal,
-  destinationAttestation }`), `structuredShotSupport` (`StructuredShotSupportView
-  { outputSchema }`) and `hostAuth` (`"unobserved" | "ready" | "unavailable"`).
-  Profile-scoped inspection resolves the verified binding owning `profile`; only a
-  profile with no binding row throws `UNSUPPORTED` (an unissued handle throws
-  `UNKNOWN_RUNTIME`). A missing or non-admitting driver returns an `unadapted`
-  row with `driver: null` and all-`unobserved` support. `unobserved` means declared
-  by the driver but not confirmed on this host, not a failure; hard probe failures or
-  untrusted files remain `probe_failed` adaptations or probe refusals. A `ready`
-  `ProfileBindingView` row means a verified installed runtime, a registered driver
-  for the binding transport and a driver admitting that profile, not that every
-  capability is supported. Separate capability/support query helpers are removed.
-  Host-level `supportedProfiles` come from `DiscoveryView.adaptations[].supportedProfiles`
-  (`"agentic"`, `"pure_reasoning"`, `"structured_shot"` in `SessionProfile::ALL`
-  order). Built-in drivers report `[agentic]` for `acp`, `claude`, `dsh` and
-  `pi-rpc`, `[agentic, structured_shot]` for `codex`, `[pure_reasoning]` for
-  `omp-rpc`, and `[structured_shot]` for `omp-structured-shot`. `omp-rpc` reports
-  both PureReasoning levels `"supported"`; `codex` and `omp-structured-shot` report
-  StructuredShot `outputSchema` `"supported"`. The `omp` StructuredShot binding uses
-  `Transport::Headless`. Real-machine live verification passed for `omp`
-  (`list_models`, host-auth `pure_reasoning`, bare unwrapped `structured_shot`,
-  and `agentic` ACP within the `30s` session budget) and `dsh` (`agentic`
-  `Official` via `--dump-config`), with clean `ReclaimProof`s. `codex`
-  `list_models` passed (turns stalled past `60s` on this host after
-  `thread/start` and `turn/start` succeeded); `opencode` `list_models` passed
-  (`opencode acp` requires provider auth env vars not forwarded by `AcpDriver`
-  for `0.1.0`); `kimi` `list_models` passed (upstream `kimi 2.7.2` ACP returned
-  `end_turn` with zero message chunks); `claude` and `pi` are absent on this host
-  (fixture-verified only).
-- `hub.probeFor(runtime, profile)` runs a handshake for that profile without a
-  model prompt and may reject with a structured refusal. Its `ProbeView` returns
-  `runtime`, `driver`, `profile`, `negotiated`, `support` after probe narrowing,
-  `supportedProfiles`, `pureReasoningSupport`, `structuredShotSupport` and `handshakeMs`:
-  handshake-derived drivers map a `supported` level not confirmed to `unobserved`
-  (negotiated false), while ACP narrows only `resume` from `loadSession` to
-  `supported`/`protocol_unsupported` (never `unobserved`) and keeps
-  `mcp_injection` `supported` from the ACP v1 mandatory stdio baseline;
-  `mcpCapabilities` gates only HTTP/SSE transport at session mapping. `negotiated`
-  equals the supported projection; profile-scoped levels are copied from the
-  driver declaration without probe narrowing.
-- `discovery.adaptations` rows carry host `supportedProfiles`, `profileBindings`,
-  `catalogAvailable` and `catalogSource`. Each `ProfileBindingView` row has
-  `binding`, `profile`, `status`, `reason`, `driver`, `support`,
-  `pureReasoningSupport` and `structuredShotSupport`; rows carry the registered driver's
-  values for that binding transport, or all `unobserved` levels when no driver is
-  registered for it. For a multi-binding host with only one registered binding
-  driver, the unregistered rows are `unadapted` / `driver_not_registered`,
-  `supportedProfiles` contains only registered+admitted profiles, and host status
-  is `ready` when at least one binding row is `ready`.
-- `hub.listModels(runtime)` returns the host-level read-only model catalog resolved
-  from the verified host catalog binding, independent of the active execution
-  profile. A host without a catalog binding, without a registered driver for the
-  catalog binding transport, or whose driver `supports_catalog(source)` refuses the
-  declared recipe throws `UNSUPPORTED` without spawning.
-- `hub.openSession(runtime, contract)` accepts `{ profile, permissionMode, cwd,
-  timeoutMs, model, resume, mcpServers }`. `openSession` resolves the verified
-  binding owning `profile`, the driver for that binding transport by
-  `same_transport`, and requires that driver's `supported_profiles()` to contain
-  the profile, otherwise `UNSUPPORTED` is thrown before any spawn;
-  `PureReasoning::required_capabilities()` returns only the core requirement and
-  profile admission never compares that literal alone. On `agentic`, `allowAll`
-  requires the driver's `permissionPolicy` bool to be `true` (`acp`, `codex`).
-  `model` (`{ provider?, modelId }`) is admitted on both `agentic` and
-  `structured_shot` (rejected with `INVALID_INPUT` on `pure_reasoning` and on
-  fixture `latency` sessions) and requires `supports_model_selection()` (`codex`,
-  `omp-structured-shot`, `dsh`, and `claude`; `acp`, `omp-rpc`, and `pi-rpc` report
-  `false` for `0.1.0`), otherwise `UNSUPPORTED` is thrown before spawn.
-  `permissionMode` (`"denyAll"` or `"allowAll"`), `resume` and `mcpServers` are
-  agentic-only overrides: on non-agentic profiles (`pure_reasoning`,
-  `structured_shot`) an omitted or explicit `denyAll` is accepted, while `allowAll`,
-  `resume` and `mcpServers` return `INVALID_INPUT`. `timeoutMs` is `1` to
-  `3_600_000` milliseconds.
-- `session.turn(request, onFrame)` streams sanitized `FrameView` events
-  (`text`, `thought`, `tool_call`, `tool_call_update`, `status`) with a per-turn `seq`.
-  No acknowledgement call is used. `TurnRequestView` accepts `{ profile?, prompt,
-  consent?, outputSchema? }`; an omitted `profile` means the session's bound
-  profile; `pure_reasoning` requires `consent` (`{ provider, modelId, api,
-  baseUrl }`), and `structured_shot` requires `outputSchema`; the session's
-  `timeoutMs` is the sole overall turn bound. When the inspected
-  `pureReasoningSupport` is not both `"supported"` (every built-in driver except
-  `omp-rpc`), `Session::prepare_turn` runs `attest()` then `check_prelude()` and
-  propagates the actual refusal instead of a fixed code; the seal and prelude
-  refusal semantics stay unchanged.
-- `session.cancel()` requests cancellation during an active turn; `session.close()`
-  returns a `ReclaimProofView` with `reason`, `leaderExit`, `treeExit`, `survivors`,
-  `abort`, `cleanup`, `escalatedToKill` and `class`.
-- `AgentsHub.parseRefusal(error)` extracts `{ code, message }` from a thrown refusal,
-  or `null` for non-refusal errors.
+- `await AgentsHub.open(options?)` opens the hub boundary; `OpenOptions` has optional
+  `cwd`, which defaults to the temporary directory. `await hub.close()` disposes the
+  hub.
+- `await hub.discover()` returns opaque `RuntimeView` values plus `notInstalled`,
+  `probeFailed`, `untrusted`, `adaptations` and `spellings`; it never returns
+  executables or paths.
+- `hub.inspectProfile(runtime, profile)` is synchronous and returns one
+  `ProfileBindingView`: `binding`, `profile`, `status`, `reason`, optional `driver`,
+  `capabilities` (`streaming`, `cancel`, `permissionPolicy`, `mcpInjection`, `resume`
+  booleans), `supportsModelSelection`, `support` (`CapabilitySupportView`),
+  `pureReasoningSupport` (`{ zeroToolSeal, destinationAttestation }`),
+  `structuredShotSupport` (`{ outputSchema }`) and `hostAuth`.
+- `CapabilitySupport` wire levels are `"supported"`, `"not_implemented"`,
+  `"protocol_unsupported"` and `"unobserved"`; capability support levels are separate
+  from `HostAuthStatus` (`"unobserved"`, `"ready"`, `"unavailable"`). `hostAuth` is
+  `unobserved` before any probe, handshake or turn evidence, `ready` after a successful
+  one, and `unavailable` once host authentication is proven to fail. Unavailable
+  authentication rejects with `HOST_AUTH_UNAVAILABLE` and a constant per-host hint;
+  no secret, environment value or path is copied into a view or error.
+- Profile admission resolves the verified binding owning `profile`, then the driver
+  matching that binding's transport by the same identity (ignoring launch `args`), and
+  requires that driver's supported profiles to contain `profile`; a missing binding,
+  missing driver (including a disabled Cargo feature, named in the refusal) or driver
+  refusal throws `UNSUPPORTED` before any spawn. An unissued runtime token throws
+  `UNKNOWN_RUNTIME`.
+- `await hub.probeFor(runtime, profile)` runs a handshake for that profile and returns
+  `ProbeView`: `runtime`, `driver`, `profile`, `negotiated`, `support`,
+  `supportedProfiles`, `pureReasoningSupport`, `structuredShotSupport`, `hostAuth` and
+  `handshakeMs`. Handshake-derived drivers report an unconfirmed `supported` level as
+  `unobserved` (with the negotiated bool `false`); ACP narrows only `resume` from
+  `loadSession` (`"supported"` or `"protocol_unsupported"`, never `"unobserved"`) and
+  keeps `mcp_injection` `"supported"` from the ACP v1 mandatory stdio baseline.
+  `mcpCapabilities` only gates HTTP/SSE transport selection at session mapping.
+- `await hub.listModels(runtime)` returns the host-level read-only `ModelCatalogView`
+  (`providers`, `source`, `customizable`, optional `readonlyReason`) resolved only
+  from the verified host catalog binding, independent of the active execution profile.
+  A missing binding/driver/unsupported source rejects with `UNSUPPORTED` without
+  spawning.
+- `await hub.openSession(runtime, contract)` accepts `ContractView`: `profile`
+  (required), optional `permissionMode` (`"denyAll"` when omitted, `"allowAll"`,
+  `"default"`), `cwd` (omitted means hub cwd), `timeoutMs`, `model`, `resume` and
+  `mcpServers`.
+  - `permissionMode: "default"` defers to the host's own permission behavior and is
+    accepted by every driver. `allowAll` on an `agentic` session requires the driver's
+    `permissionPolicy` capability (`acp`, `codex`), otherwise it throws `UNSUPPORTED`.
+    On non-agentic profiles `allowAll`, `resume` and `mcpServers` throw
+    `INVALID_INPUT`; `denyAll` and `default` are accepted.
+  - `timeoutMs` is the sole overall turn deadline. It must be positive and
+    representable; zero or unrepresentable values throw `INVALID_INPUT`. There is no
+    fixed upper cap and no per-request deadline field.
+  - `model` is `{ modelId, provider? }` where an omitted provider means the runtime
+    default and a supplied provider must be an exact catalog provider id. It is
+    admitted on `agentic` and `structured_shot` sessions, rejected with `INVALID_INPUT`
+    on `pure_reasoning`, and requires the binding's `supportsModelSelection`
+    (`codex`, `omp-structured-shot`, `dsh` and `claude`; `acp`, `omp-rpc` and `pi-rpc`
+    report `false` for `0.1.0`). A provider override additionally requires the driver's
+    `supports_model_provider()` (`codex`, `omp-structured-shot`, `dsh`).
+  - `resume` is a runtime-native session/thread id (1 to 512 ASCII graphic bytes),
+    agentic only, and requires driver resume support. `mcpServers` is agentic only;
+    `McpServerView` is `{ name, transport: "stdio" | "http" | "sse", program?, args?,
+    envKeys?, url? }`. `envKeys` carries caller-chosen environment variable names only
+    (values stay in the host process and are supplied only to that MCP child at spawn);
+    reserved loader, fixture and base host names are rejected while credential-shaped
+    names are allowed under the name-only contract. Limits match the Rust contract:
+    at most 16 servers, unique names matching `[a-z0-9][a-z0-9-_]*`, bounded args,
+    bare or trust-verified absolute stdio `program`, http/https URLs without userinfo,
+    whitespace, control characters or fragments.
+- `AgentsHub.parseRefusal(error)` decodes a thrown value as `{ code, message } |
+  null` and is tolerant: a plain JS `Error`, `TypeError`, `null`, non-object, missing
+  string `code`/`message` or an unrecognized code returns `null` and never throws a
+  `TypeError`. `AgentsHub.refusalCodes()`, `AgentsHub.capabilityNames()` and
+  `AgentsHub.parseRuntime(token)` expose the stable vocabularies and opaque runtime
+  token shape check.
+
+## Turn requests, frames and outcomes
+
+`session.turn(request, onFrame?)` accepts `TurnRequestView`:
+
+- `prompt: string` (required); `profile?: SessionProfileView` (omitted inherits the
+  session's bound profile; a value different from the bound profile throws
+  `INVALID_INPUT`); `consent?: DestinationView` (`{ provider, modelId, api, baseUrl }`);
+  `outputSchema?: unknown`.
+- On an `agentic` session, `consent` and `outputSchema` are rejected with
+  `INVALID_INPUT`. On `structured_shot`, `outputSchema` is required and no
+  request-level deadline field exists; the session's `timeoutMs` is the only deadline.
+  On `pure_reasoning`, `consent` is required (blank or missing consent returns
+  `CONSENT_MISSING`; a `scheme://host` base URL is required), and the sealed 8-step
+  prelude check plus `@` escaping stay enforced with zero prompt writes on mismatch.
+- `onFrame` is optional: `onFrame?: ((onFrame: FrameView) => void) | null`. Frames are
+  delivered in order with a monotonic per-turn `seq`, under bounded per-turn frame and
+  byte budgets. No acknowledgement method is required or exposed.
+- `FrameView` is a tagged union with `kind` = `"text"` (`seq`, `delta`), `"thought"`
+  (`seq`, `delta`), `"tool_call"` (`seq`, `id`, `name`, `input`), `"tool_call_update"`
+  (`seq`, `id`, `output`) or `"status"` (`seq`, `message` in the fixed vocabulary
+  `"starting" | "running" | "cancelling" | "completed" | "failed"`). Model text,
+  reasoning, structured-shot data, tool names and tool input/output payloads pass
+  through faithfully; only opaque metadata is validated and tool names are never
+  collapsed to a placeholder.
+- `TurnOutcomeView` is `{ stop: { reason: "end_turn" | "max_turns" | "cancelled" },
+  usage?: { inputTokens, outputTokens } }`. A failed turn rejects the Promise with a
+  structured error carrying `code` and `message` (`AgentsHub.parseRefusal(error)`); it
+  never resolves with a `"refused"` stop reason.
+- `await session.cancel()` requests cooperative cancellation during an active turn.
+  `await session.close()` returns `ReclaimProofView` (`reason`, `leaderExit`,
+  `treeExit`, `survivors`, `abort`, `cleanup`, `escalatedToKill`, `class`). Inspect the
+  proof rather than assuming cleanup succeeded. The primary contract is awaiting
+  `close()`; the kernel also has a synchronous `Drop` safety net on the process tree so
+  early returns, cancellation, panics or disposal paths do not leave orphaned
+  process trees.
 
 ## Resume and MCP servers
 
-`ContractView` has optional `resume` and `mcpServers` fields for an agentic session:
+`ContractView` accepts optional `resume` and `mcpServers` for an agentic session:
 
 ```ts
 import type { McpServerView } from "agents-hub";
@@ -276,79 +296,49 @@ const session = await hub.openSession(runtime, {
 });
 ```
 
-- `resume` is a runtime-native session or thread id supplied by the caller and
-  validated as 1 to 512 ASCII graphic bytes (`0x21..=0x7e`).
-- `McpServerView` is `{ name, transport, program?, args?, envKeys?, url? }`:
-  `transport` is `"stdio" | "http" | "sse"`; stdio uses `program` (a bare program
-  name), `args` and `envKeys`; http/sse use `url`. `envKeys` carries environment
-  variable names only; values are read inside the kernel from the hub process
-  environment at spawn, missing names are skipped, and no secret value or host path
-  crosses the NSHM boundary or appears in refusals or DTOs. The views follow the same
-  validation rules as the Rust `McpServer` spec (at most 16 servers, unique
-  `[a-z0-9][a-z0-9-_]*` names, bare program, bounded args, credential-shaped,
-  reserved or duplicate env keys rejected, http/https URL without userinfo,
-  fragment, whitespace or control characters).
-- The hub validates the views on `openSession` before any spawn: invalid input or a
-  misplaced resume/MCP field on a non-agentic profile throws `INVALID_INPUT`; a
-  driver whose support level for `resume` or `mcp_injection` is not `"supported"`
-  throws `UNSUPPORTED`.
-- Driver support is shown in
-  [supported harnesses](supported-harnesses.md#driver-capability-support-levels).
-  `capabilities` bools equal `support` as the conservative projection. ACP resume
-  and MCP are `supported`: the probe narrows only `resume` from the peer's
-  `loadSession` advertisement (unadvertised/false → `protocol_unsupported`, not
-  `unobserved`) and keeps `mcp_injection` `supported` from the ACP v1 mandatory
-  stdio baseline; `mcpCapabilities` gates only HTTP/SSE transport at session
-  mapping (stdio always allowed; an unadvertised `loadSession` or transport
-  throws `UNSUPPORTED` before any session request; a `session/load` (resume) peer
-  rejection maps to `CAPABILITY_UNPROVEN`, while a `session/new` rejection
-  (including when it carries MCP servers) maps to the classified protocol refusal
-  (`PROTOCOL_ERROR` or `CANCELLED`)). Codex resume and stdio MCP config are
-  `supported`.
-  Claude resume/MCP is fixture-only here because the `claude` binary is absent on
-  this host. DSH resume is `not_implemented` by the shipped driver
-  (attempt-scoped storage cannot recall a prior session; throws `UNSUPPORTED`
-  before spawn) and DSH MCP is `protocol_unsupported`. `omp-rpc` resume/MCP are
-  `not_implemented` by its sealed PureReasoning driver profile, and `pi-rpc` is
-  `protocol_unsupported` (the `pi` binary is absent on this host); both refuse
-  before spawning. `PureReasoningSupport` (`pureReasoningSupport`) reports
-  `zeroToolSeal` and `destinationAttestation` as `"supported"` for `omp-rpc` and
-  `"protocol_unsupported"` for every other built-in driver. Probes for claude,
-  codex and DSH confirm only the handshake
-  stack: claude/codex report resume/MCP as `unobserved` while
-  `capabilitySupport` stays `supported`, and DSH reports its honest
-  `not_implemented`/`protocol_unsupported` levels; for those handshake-derived
-  probes `unobserved` means implemented/declared but not exercised by the
-  handshake.
+`resume` is a runtime-native session or thread id validated as 1 to 512 ASCII graphic
+bytes (`0x21..=0x7e`). `McpServerView` carries stdin/server program, args and
+environment variable names (`envKeys`) or an http/sse URL; values for `envKeys` are
+supplied only to that MCP stdio child at spawn from the hub process environment and
+never cross the Native Shell boundary or appear in refusals. The hub validates the
+views before any spawn: invalid input or misplaced resume/MCP fields on a non-agentic
+profile throw `INVALID_INPUT`; a driver whose support level for `resume` or
+`mcp_injection` is not `"supported"` throws `UNSUPPORTED`. Driver support is shown in
+[supported harnesses](supported-harnesses.md#driver-capability-support-levels).
 
 ## Custom ACP agent
 
 ```ts
-const custom = await hub.registerAcpAgent({
+import type { RuntimeView } from "agents-hub";
+
+const custom: RuntimeView = await hub.registerAcpAgent({
   id: "my-agent",
-  program: "my-agent",
+  program: "my-agent", // bare name or trust-chain-verified absolute path
   argv: ["acp"],
   clientInfo: { name: "my-app", version: "0.1.0" }, // optional
-  envKeys: [], // validated host environment names; base allowlist and FIXTURE_/LD_/DYLD_ rejected
 });
 ```
 
-`registerAcpAgent` resolves the bare `program` on the login PATH, verifies executable
-trust in the kernel, and returns an opaque `RuntimeView`. The id must not collide with
-a built-in manifest entry or spelling.
+`AcpAgentSpecView` has `id`, `program`, `argv` and optional `clientInfo`.
+`registerAcpAgent` resolves a bare `program` on the caller `PATH` (or
+accepts a trust-chain-verified absolute path), verifies executable trust, and returns an
+opaque `RuntimeView`. The id must not collide with a built-in manifest entry or
+spelling. The custom ACP child inherits the caller process environment like every
+other driver child; no environment allowlist is applied.
 
-## Local verification
+## Local verification and testing
 
-From an app or fixture directory:
+From an app or example directory:
 
 ```sh
 nsh check
 nsh test --release
 ```
 
-`nsh test --release` installs fixture script plans with
-`await app.fake("agents-hub", "script", ["permission"])` (and similar plans) for the
-`fixture-scripted` runtime. `nsh dev` launches the native macOS host with hot reload and
-does not install headless fakes; use the loopback helper for interactive zero-cost
-turns. See [hosts and platforms](hosts-and-platforms.md) and
+Development Mock, loopback and fixture behavior is supplied by the non-published
+`crates/agents-hub-dev` crate (`DevAgentsHub`/`DevSession`) through public extension
+points; it is not part of the published `agents-hub-nshm` boundary and published
+packages contain no test-seam feature or artifact. A standalone published
+`agents-hub-nshm-testing` crate for Native Shell apps is planned for `0.2.0` and is not
+part of `0.1.0`. See [hosts and platforms](hosts-and-platforms.md) and
 [concepts and security](concepts-and-security.md).
