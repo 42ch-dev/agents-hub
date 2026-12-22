@@ -25,6 +25,7 @@ const SCRIPT = join(HERE, 'docs-drift.mjs');
 
 const FIXTURE_FILES = [
   'Cargo.toml',
+  'CHANGELOG.md',
   'README.md',
   'README.zh-CN.md',
   'LICENSE',
