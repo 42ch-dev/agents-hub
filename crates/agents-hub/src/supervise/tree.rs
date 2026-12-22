@@ -421,6 +421,133 @@ mod drop_tests {
         assert!(!drop_should_kill(true, false, false));
         assert!(!drop_should_kill(true, true, false));
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn drop_kills_descendant_after_leader_is_reaped() {
+        use std::ffi::OsString;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        use super::spawn::{SpawnSpec, StdioMode};
+        use super::{LeaderState, Supervisor};
+
+        let dir = tempfile::tempdir().unwrap();
+        let system_root = PathBuf::from(
+            std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+        );
+        let powershell = system_root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let tasklist = system_root.join("System32").join("tasklist.exe");
+        assert!(powershell.exists(), "missing {}", powershell.display());
+
+        let pid_path = dir.path().join("child.pid");
+        let child_script = dir.path().join("child.ps1");
+        let quoted_pid_path = pid_path.display().to_string().replace('\'', "''");
+        fs::write(
+            &child_script,
+            format!(
+                "Set-Content -LiteralPath '{quoted_pid_path}' -Value $PID\nStart-Sleep -Seconds 10\n"
+            ),
+        )
+        .unwrap();
+
+        let quoted_powershell = powershell.display().to_string().replace('\'', "''");
+        let quoted_child_script = child_script.display().to_string().replace('\'', "''");
+        let leader_script = dir.path().join("leader.ps1");
+        fs::write(
+            &leader_script,
+            format!(
+                "$startInfo = New-Object System.Diagnostics.ProcessStartInfo\n$startInfo.FileName = '{quoted_powershell}'\n$startInfo.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{quoted_child_script}\"'\n$startInfo.UseShellExecute = $false\n[void][System.Diagnostics.Process]::Start($startInfo)\n"
+            ),
+        )
+        .unwrap();
+
+        let args = vec![
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-ExecutionPolicy"),
+            OsString::from("Bypass"),
+            OsString::from("-File"),
+            leader_script.into_os_string(),
+        ];
+        let env = [("SystemRoot".to_owned(), system_root.into_os_string())];
+        let spawned = Supervisor::new()
+            .spawn_isolated(SpawnSpec {
+                program: Path::new(&powershell),
+                args: &args,
+                cwd: dir.path(),
+                env: &env,
+                stdin: StdioMode::Piped,
+                stdout: StdioMode::Piped,
+                stderr: StdioMode::Null,
+            })
+            .await
+            .unwrap();
+        let (mut tree, _stdio) = spawned.into_parts();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let child_pid = loop {
+            if let Ok(text) = fs::read_to_string(&pid_path)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "descendant did not report its pid");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match tree.leader() {
+                LeaderState::Exited(status) => {
+                    assert!(status.success(), "leader failed: {status}");
+                    break;
+                }
+                LeaderState::Alive => {}
+                other => panic!("unexpected leader state: {other:?}"),
+            }
+            assert!(Instant::now() < deadline, "leader did not exit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(tree.leader_reaped, "leader was not reaped before drop");
+
+        let running = |pid: u32| {
+            let output = Command::new(&tasklist)
+                .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "tasklist failed: {output:?}");
+            String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                line.split(',')
+                    .nth(1)
+                    .and_then(|field| field.trim_matches('"').parse::<u32>().ok())
+                    == Some(pid)
+            })
+        };
+        assert!(
+            running(child_pid),
+            "descendant {child_pid} was not live before drop"
+        );
+
+        drop(tree);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running(child_pid) {
+            if Instant::now() >= deadline {
+                let _ = Command::new(&tasklist)
+                    .args(["/PID", &child_pid.to_string(), "/T", "/F"])
+                    .status();
+                panic!("drop left descendant {child_pid} alive");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
