@@ -714,7 +714,7 @@ test('A3 fails when version, MSRV, features or nsh-core drift', async (t) => {
       file: 'Cargo.toml',
       transform: (text) =>
         text.replace(
-          /(\[workspace\.package\][\s\S]*?version = ")0\.1\.0-alpha\.0(")/,
+          /(\[workspace\.package\][\s\S]*?version = ")[^"]+(")/,
           '$19.9.9$2',
         ),
     },
