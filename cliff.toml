@@ -59,7 +59,8 @@ commit_parsers = [
   { message = "^(test|style)(\\(|:)", group = "Internal" },
   # Release, CI, tooling and dependency-maintenance scopes
   { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(release|ci|tooling|clippy|tests?|deps)\\b[^)]*\\)", group = "Internal" },
-  # Public documentation changes
+  # Public documentation changes; internal ADR/knowledge/design/spec notes stay Internal
+  { message = "^docs\\((adr|knowledge|design|specs?)\\)", group = "Internal" },
   { message = "^[A-Za-z0-9_-]+\\(docs?\\)", group = "Documentation" },
   { message = "^docs?(\\(|:)", group = "Documentation" },
   # Native Shell boundary changes

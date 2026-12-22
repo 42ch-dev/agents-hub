@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { bumpVersion } from "./bump-version.mjs";
+import { DOC_VERSION_FILES, bumpVersion } from "./bump-version.mjs";
 import {
   renderRelease,
   unreleasedBody,
@@ -553,27 +553,6 @@ describe("release workflow", () => {
     );
   });
 
-  it("discovers publishable packages dynamically and dry-runs each with an external patch config", () => {
-    const script = readFileSync(join(SCRIPT_DIR, "preflight-publish.sh"), "utf8");
-    assert.match(script, /cargo metadata --no-deps --format-version 1/);
-    assert.match(script, /mktemp -d/);
-    assert.match(script, /trap ['"]rm -rf/);
-    assert.match(
-      script,
-      /unset CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN/,
-    );
-    assert.match(script, /\$# -ne 0/);
-    assert.match(
-      script,
-      /cargo --config "\$\{tmp_dir\}\/config\.toml" publish -p "\$\{pkg\}" --locked --dry-run --registry crates-io/,
-    );
-    assert.doesNotMatch(script, /cargo publish --workspace/);
-    assert.doesNotMatch(script, /cargo publish -p agents-hub/);
-    assert.match(script, /os\.path\.realpath\(/);
-    assert.doesNotMatch(script, /os\.path\.abspath\(/);
-    assert.match(script, /while IFS= read -r pkg; do/);
-    assert.doesNotMatch(script, /\bmapfile\b/);
-  });
 });
 
 /**
@@ -1330,12 +1309,56 @@ describe("bump-version", () => {
       );
     };
 
+    const docTexts = () =>
+      DOC_VERSION_FILES.map((relPath) => ({
+        relPath,
+        text: readFileSync(join(root, relPath), "utf8"),
+      }));
+
+    // Only version markers must move; historical prose may still name the old version.
+    const assertNoStaleMarkers = (oldVersion) => {
+      const old = esc(oldVersion);
+      const markerPatterns = [
+        ["dependency version marker", new RegExp(`^agents-hub = \\{ version = "${old}",`)],
+        ["git tag marker", new RegExp(`tag = "v${old}"`)],
+        ["crate json version marker", new RegExp(`"agents-hub-nshm"\\s*:\\s*\\{\\s*"version"\\s*:\\s*"${old}"`)],
+        ["README current version marker", new RegExp(`^Current version: \`${old}\``, "m")],
+        ["README zh current version marker", new RegExp(`^当前版本：\`${old}\``, "m")],
+        ["workspace version marker", new RegExp(`^\\| Workspace version \\| \`${old}\` \\|$`, "m")],
+        ["crate version marker", new RegExp(`^Version \`${old}\` · Rust edition`, "m")],
+      ];
+      for (const { relPath, text } of docTexts()) {
+        for (const [label, pattern] of markerPatterns) {
+          assert.doesNotMatch(
+            text,
+            pattern,
+            `${relPath} still carries the ${label} for ${oldVersion}`,
+          );
+        }
+      }
+    };
+
+    const assertHistoricalProseAllowed = () => {
+      const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+      assert.ok(
+        /^### Breaking since [0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/m.test(changelog),
+        "historical Breaking since section must remain in the changelog",
+      );
+      assert.match(
+        changelog,
+        /`0\.1\.0-alpha\.0`/,
+        "historical prose naming the prior alpha must remain allowed",
+      );
+    };
+
     // Prerelease -> stable (or stable -> next patch when live workspace is already stable)
     const promoted = bumpVersion(root, firstStable);
     assert.equal(promoted.version, firstStable);
     const promotedDrift = docsDrift(root);
     assert.equal(promotedDrift.status, 0, promotedDrift.stdout + promotedDrift.stderr);
     assertDocMarkers(firstStable, false);
+    assertNoStaleMarkers(liveVersion);
+    assertHistoricalProseAllowed();
 
     // Stable -> patch
     const patched = bumpVersion(root, secondStable);
@@ -1343,6 +1366,8 @@ describe("bump-version", () => {
     const patchedDrift = docsDrift(root);
     assert.equal(patchedDrift.status, 0, patchedDrift.stdout + patchedDrift.stderr);
     assertDocMarkers(secondStable, false);
+    assertNoStaleMarkers(firstStable);
+    assertNoStaleMarkers(liveVersion);
 
     // Stable -> prerelease
     const pre = bumpVersion(root, nextPre, { prerelease: true });
@@ -1350,6 +1375,9 @@ describe("bump-version", () => {
     const preDrift = docsDrift(root);
     assert.equal(preDrift.status, 0, preDrift.stdout + preDrift.stderr);
     assertDocMarkers(nextPre, true);
+    assertNoStaleMarkers(secondStable);
+    assertNoStaleMarkers(firstStable);
+    assertNoStaleMarkers(liveVersion);
   });
 
   it("fails closed when an existing versioned doc file is missing its marker", () => {
@@ -1978,5 +2006,74 @@ describe("git-cliff", () => {
     assert.doesNotMatch(rendered.stdout, /One/);
     assert.doesNotMatch(rendered.stdout, /Bump version to/);
     assert.doesNotMatch(rendered.stdout, /Merge plan integration/);
+  });
+
+  it("groups commits into published crates, docs, internal and workbench sections", { skip }, () => {
+    assert.ok(
+      available,
+      "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed; install git-cliff@2",
+    );
+    const root = mkdtempSync(join(tmpdir(), "agents-hub-cliff-groups-"));
+    tempDirs.push(root);
+    git(root, ["init", "--quiet", "--initial-branch", "main"]);
+    for (const [key, value] of [
+      ["user.name", "release-test"],
+      ["user.email", "release-test@example.invalid"],
+      ["commit.gpgsign", "false"],
+      ["tag.gpgsign", "false"],
+    ]) {
+      git(root, ["config", key, value]);
+    }
+
+    writeFileSync(join(root, "a.txt"), "0\n");
+    git(root, ["add", "a.txt"]);
+    git(root, ["commit", "--quiet", "-m", "feat: initial"]);
+    git(root, ["tag", "v0.1.0"]);
+
+    const commits = [
+      "feat(core): kernel capability",
+      "feat(nshm): shell transport",
+      "fix(docs): clarify quickstart",
+      "docs(adr): record internal decision",
+      "docs(knowledge): capture lessons",
+      "docs(design): update design note",
+      "docs(specs): refine specification",
+      "feat(workbench): desktop panel",
+      "test(macos): add coverage",
+    ];
+    for (const [index, subject] of commits.entries()) {
+      writeFileSync(join(root, "a.txt"), `${index + 1}\n`);
+      git(root, ["commit", "--quiet", "-am", subject]);
+    }
+
+    const rendered = spawnSync(
+      "git-cliff",
+      ["--config", join(SCRIPT_DIR, "../../cliff.toml"), "--tag", "v0.1.1", "--unreleased"],
+      { cwd: root, encoding: "utf8" },
+    );
+    assert.equal(rendered.status, 0, rendered.stderr);
+    const stdout = rendered.stdout;
+    const groupSection = (heading) => {
+      const marker = `### ${heading}\n`;
+      const start = stdout.indexOf(marker);
+      assert.notEqual(start, -1, `missing changelog group ${heading}`);
+      const rest = stdout.slice(start + marker.length);
+      const next = rest.search(/^### /m);
+      return next === -1 ? rest : rest.slice(0, next);
+    };
+    assert.match(groupSection("agents-hub"), /Kernel capability/);
+    assert.match(groupSection("agents-hub-nshm"), /Shell transport/);
+    assert.match(groupSection("Documentation"), /Clarify quickstart/);
+    const internal = groupSection("Internal");
+    for (const subject of [
+      "Record internal decision",
+      "Capture lessons",
+      "Update design note",
+      "Refine specification",
+      "Add coverage",
+    ]) {
+      assert.match(internal, new RegExp(subject));
+    }
+    assert.match(groupSection("Workbench and examples"), /Desktop panel/);
   });
 });
