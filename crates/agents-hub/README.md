@@ -80,7 +80,10 @@ timeouts are not reclassified, and the kernel never inspects credential files.
 Observed installed-host limitations
 are disclosed: `omp` ACP returns a generic `PROTOCOL_ERROR` in about 2 ms with no
 structured auth code, `codex` returns `TIMEOUT` after 80–90 s with no structured
-unauthorized event, and `pi` returns deterministic `HOST_AUTH_UNAVAILABLE`.
+unauthorized event, `pi` returns deterministic `HOST_AUTH_UNAVAILABLE`, and
+installed `dsh` probes report `host_auth=supported` while an agentic turn returns
+`PROTOCOL_ERROR` with 0 frames (identical at Base `485e23d`, pre-existing, with
+clean reclaim).
 Successful turns move every auth-dependent driver to ready; non-auth-dependent
 successes and `Unobserved` evidence leave the recorded state unchanged.
 

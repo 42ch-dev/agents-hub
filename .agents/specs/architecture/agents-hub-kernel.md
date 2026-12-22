@@ -146,9 +146,11 @@ fixture test plans and raw measurement logs live with the code or local evidence
   never inspects credential files. Observed installed-host limitations are disclosed: `omp` ACP
   returns generic `PROTOCOL_ERROR` in about 2 ms with no structured auth code,
   `codex` returns `TIMEOUT` after 80–90 s with no structured unauthorized event,
-  and `pi` returns deterministic `HOST_AUTH_UNAVAILABLE`; classification is
-  structured-evidence-only with no auth-text guessing, timeout reclassification
-  or credential-file inspection. Successful turns update readiness for every
+  `pi` returns deterministic `HOST_AUTH_UNAVAILABLE`, and installed `dsh` probes
+  report `host_auth=supported` while an agentic turn returns `PROTOCOL_ERROR` with
+  0 frames (identical at Base `485e23d`, pre-existing, with clean reclaim);
+  classification is structured-evidence-only with no auth-text guessing, timeout
+  reclassification or credential-file inspection. Successful turns update readiness for every
   auth-dependent driver; a non-auth-dependent success and `Unobserved` evidence
   never overwrite recorded state. Security disclosure: `agents-hub`
   inherits the caller process environment on every driver spawn and does not
@@ -291,7 +293,9 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `-32000 AuthRequired`, Codex `codexErrorInfo: unauthorized`, Pi RPC explicit
   missing-login `prompt` error frame); observed hosts that return generic
   `PROTOCOL_ERROR` (`omp` ACP, about 2 ms), `TIMEOUT` (`codex`, 80–90 s), or
-  deterministic `HOST_AUTH_UNAVAILABLE` (`pi`) remain honestly classified without
+  deterministic `HOST_AUTH_UNAVAILABLE` (`pi`), plus `dsh` probing `host_auth=supported`
+  while an agentic turn returns `PROTOCOL_ERROR` with 0 frames (identical at Base
+  `485e23d`, pre-existing, with clean reclaim), remain honestly classified without
   auth-text guessing, timeout reclassification or credential-file inspection.
   `Driver::structured_shot_support()` has exactly one field. No `DriverId` branch
   or per-profile `required_capabilities()` comparison may replace binding and
