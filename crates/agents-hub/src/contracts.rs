@@ -813,6 +813,7 @@ pub struct ProbeReport {
 impl ProbeReport {
     /// Creates one driver handshake report.
     #[must_use]
+    #[allow(clippy::too_many_arguments, reason = "mirrors the locked public record")]
     pub fn new(
         runtime: RuntimeHandle,
         driver: DriverId,

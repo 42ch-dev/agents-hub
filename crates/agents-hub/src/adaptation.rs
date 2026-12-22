@@ -132,6 +132,7 @@ pub struct Adaptation {
 impl ProfileBindingAdaptation {
     /// Creates one binding adaptation verdict.
     #[must_use]
+    #[allow(clippy::too_many_arguments, reason = "mirrors the locked public record")]
     pub fn new(
         binding: String,
         profile: SessionProfile,

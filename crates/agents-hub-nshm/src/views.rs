@@ -135,6 +135,7 @@ pub struct ProfileBindingView {
 impl ProbeView {
     /// Creates one negotiated handshake view.
     #[must_use]
+    #[allow(clippy::too_many_arguments, reason = "mirrors the locked public record")]
     pub fn new(
         runtime: RuntimeView,
         driver: String,
