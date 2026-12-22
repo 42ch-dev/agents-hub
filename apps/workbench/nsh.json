@@ -4,7 +4,10 @@
   "version": "1.0.0",
   "build": 1,
   "appearance": "light",
-  "locales": ["en", "zh-CN"],
+  "locales": [
+    "en",
+    "zh-CN"
+  ],
   "theme": {
     "cssVars": {
       "light": {
@@ -67,7 +70,9 @@
   },
   "capabilities": {
     "fs": {
-      "write": ["${dataDir}"]
+      "write": [
+        "${dataDir}"
+      ]
     },
     "process": {
       "env": [
@@ -80,7 +85,7 @@
   "dependencies": {
     "agents-hub-nshm": {
       "path": "../../crates/agents-hub-nshm",
-      "version": "0.1.0-alpha.0",
+      "version": "0.1.0",
       "features": [
         "all-drivers"
       ]
