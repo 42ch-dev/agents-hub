@@ -119,7 +119,19 @@ fn codex_mcp_config(servers: &[McpServer]) -> Result<Option<serde_json::Value>, 
     })))
 }
 
+fn is_unauthorized_error(error: &codex_codes::Error) -> bool {
+    matches!(
+        error,
+        codex_codes::Error::JsonRpc { data: Some(data), .. }
+            if data.get("codexErrorInfo").and_then(serde_json::Value::as_str)
+                == Some("unauthorized")
+    )
+}
+
 fn thread_error(stage: &str, error: codex_codes::Error) -> Refused {
+    if is_unauthorized_error(&error) {
+        return host_auth_unavailable();
+    }
     let code = match error {
         codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
         _ if stage == "thread/resume" => Refusal::CapabilityUnproven,
@@ -1175,12 +1187,7 @@ fn error_notification_refusal(error: &codex_codes::ErrorNotification) -> Option<
 }
 
 pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
-    if matches!(
-        &error,
-        codex_codes::Error::JsonRpc { data: Some(data), .. }
-            if data.get("codexErrorInfo").and_then(serde_json::Value::as_str)
-                == Some("unauthorized")
-    ) {
+    if is_unauthorized_error(&error) {
         return host_auth_unavailable();
     }
     let code = match error {
@@ -1228,6 +1235,58 @@ mod tests {
             "Unauthorized",
         ] {
             assert!(!refusal.message.contains(forbidden), "leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn thread_error_maps_only_structured_unauthorized_without_retaining_secrets() {
+        for stage in ["thread/start", "thread/resume"] {
+            let refusal = thread_error(
+                stage,
+                codex_codes::Error::JsonRpc {
+                    code: -32603,
+                    message: "Unauthorized: API_KEY=sentinel-codex-key".to_owned(),
+                    data: Some(serde_json::json!({
+                        "codexErrorInfo": "unauthorized",
+                        "token": "sentinel-codex-token"
+                    })),
+                },
+            );
+            assert_eq!(refusal.code, Refusal::HostAuthUnavailable, "{stage}");
+            assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE, "{stage}");
+            assert!(refusal.source.is_none(), "{stage} retained a source");
+            for forbidden in [
+                "sentinel-codex-key",
+                "sentinel-codex-token",
+                "API_KEY",
+                "Unauthorized",
+            ] {
+                assert!(
+                    !refusal.message.contains(forbidden),
+                    "{stage} leaked {forbidden}"
+                );
+            }
+        }
+
+        for (stage, expected) in [
+            ("thread/start", Refusal::ProtocolError),
+            ("thread/resume", Refusal::CapabilityUnproven),
+        ] {
+            let refusal = thread_error(
+                stage,
+                codex_codes::Error::JsonRpc {
+                    code: -32603,
+                    message: "Unauthorized: API_KEY=sentinel-codex-key".to_owned(),
+                    data: None,
+                },
+            );
+            assert_eq!(refusal.code, expected, "{stage}");
+            assert_eq!(refusal.message, format!("Codex {stage} failed"));
+            assert!(refusal.source.is_none(), "{stage} retained a source");
+            assert!(
+                !refusal.message.contains("sentinel-codex-key"),
+                "{stage} leaked a secret"
+            );
         }
     }
 

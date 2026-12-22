@@ -357,14 +357,23 @@ fn sanitize_stderr_summary(raw: &str) -> Option<String> {
 }
 
 fn append_stderr_diagnostic(mut error: Refused, stderr: &StderrTail) -> Refused {
-    if error.code == Refusal::HostAuthUnavailable {
+    if matches!(
+        error.code,
+        Refusal::HostAuthUnavailable
+            | Refusal::Cancelled
+            | Refusal::DescendantsAlive
+            | Refusal::ReclaimUnverified
+    ) {
         return error;
     }
-    if stderr.bytes > 0 && !matches!(error.code, Refusal::Cancelled | Refusal::DescendantsAlive) {
-        if stderr.summary().as_deref() == Some("auth_error") {
+    if stderr.bytes > 0 {
+        let summary = stderr.summary();
+        if matches!(error.code, Refusal::ProtocolError | Refusal::ProbeFailed)
+            && summary.as_deref() == Some("auth_error")
+        {
             return host_auth_unavailable(DriverId::OmpStructuredShot);
         }
-        error.message = match stderr.summary() {
+        error.message = match summary {
             Some(reason) => format!(
                 "{} (reason: {reason}; stderr: {} bytes)",
                 error.message, stderr.bytes
@@ -1107,12 +1116,13 @@ impl OmpStructuredShotSession {
         finish_stderr(stderr_task.into_inner()).await;
         #[cfg(test)]
         let proof = self.reclaim_proof_override.clone().unwrap_or(proof);
-        let result = with_reclaim_verdict(result, &proof).map_err(|error| {
+        let result = result.map_err(|error| {
             let tail = stderr_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             append_stderr_diagnostic(error, &tail)
         });
+        let result = with_reclaim_verdict(result, &proof);
         let cancelled = self.cancel_requested.load(Ordering::Acquire);
         let delta = match result {
             Ok(delta) if !cancelled => delta,
@@ -1434,6 +1444,12 @@ exec sleep 60
             "{case}: unexpected refusal {error:?}"
         );
         assert!(frames.is_empty(), "{case}: emitted frames {frames:?}");
+    }
+
+    fn auth_stderr() -> StderrTail {
+        let mut tail = StderrTail::default();
+        tail.push(b"401 Unauthorized: API_KEY=sentinel-structured-shot-key /private/path\n");
+        tail
     }
 
     fn line_bound_transcript(line_bytes: usize) -> Vec<u8> {
@@ -2248,6 +2264,151 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         ] {
             assert!(!error.message.contains(forbidden));
         }
+    }
+
+    #[test]
+    fn append_stderr_diagnostic_auth_stderr_preserves_terminal_refusals() {
+        let auth = auth_stderr();
+        for code in [
+            Refusal::HostAuthUnavailable,
+            Refusal::Cancelled,
+            Refusal::DescendantsAlive,
+            Refusal::ReclaimUnverified,
+        ] {
+            let original = refused(code, "primary refusal");
+            let mapped = append_stderr_diagnostic(original, &auth);
+            assert_eq!(mapped.code, code, "{code:?} must not be reclassified");
+            assert_eq!(
+                mapped.message, "primary refusal",
+                "{code:?} must stay unchanged"
+            );
+            assert!(mapped.source.is_none(), "{code:?} gained a source");
+        }
+    }
+
+    #[test]
+    fn append_stderr_diagnostic_auth_stderr_preserves_timeout_and_invalid_input() {
+        let auth = auth_stderr();
+        for code in [Refusal::Timeout, Refusal::InvalidInput] {
+            let mapped = append_stderr_diagnostic(refused(code, "primary refusal"), &auth);
+            assert_eq!(mapped.code, code, "{code:?} must not be reclassified");
+            assert!(mapped.source.is_none(), "{code:?} gained a source");
+        }
+    }
+
+    #[test]
+    fn append_stderr_diagnostic_auth_stderr_reclassifies_only_protocol_and_probe() {
+        let auth = auth_stderr();
+        for code in [Refusal::ProtocolError, Refusal::ProbeFailed] {
+            let mapped = append_stderr_diagnostic(refused(code, "primary refusal"), &auth);
+            assert_eq!(mapped.code, Refusal::HostAuthUnavailable, "{code:?}");
+            assert!(mapped.source.is_none(), "{code:?} retained a source");
+            for forbidden in [
+                "sentinel-structured-shot-key",
+                "/private/path",
+                "API_KEY",
+                "Unauthorized",
+                "stderr:",
+            ] {
+                assert!(
+                    !mapped.message.contains(forbidden),
+                    "{code:?} leaked {forbidden}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn run_turn_invalid_input_with_auth_stderr_stays_invalid_input() {
+        let script = protocol_script(
+            "cat >/dev/null\nprintf '%s\\n' '401 Unauthorized: API_KEY=sentinel-structured-shot-key /private/path' >&2\nexit 2\n",
+        );
+        let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
+        let error = result.expect_err("invalid input must stay invalid input");
+        assert_eq!(error.code, Refusal::InvalidInput);
+        assert!(error.source.is_none());
+        assert!(
+            frames.is_empty(),
+            "invalid input emitted frames: {frames:?}"
+        );
+        for forbidden in ["sentinel-structured-shot-key", "/private/path", "API_KEY"] {
+            assert!(!error.message.contains(forbidden), "leaked {forbidden}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_turn_protocol_error_with_auth_stderr_maps_to_sanitized_host_auth() {
+        let script = protocol_script(
+            "cat >/dev/null\nprintf '%s\\n' '401 Unauthorized: API_KEY=sentinel-structured-shot-key /private/path' >&2\nexit 1\n",
+        );
+        let (result, frames, _) = run_fixture(&script, "deterministic prompt").await;
+        let error = result.expect_err("protocol auth failure must refuse");
+        assert_eq!(error.code, Refusal::HostAuthUnavailable);
+        assert!(error.source.is_none());
+        assert!(frames.is_empty(), "auth failure emitted frames: {frames:?}");
+        for forbidden in [
+            "sentinel-structured-shot-key",
+            "/private/path",
+            "API_KEY",
+            "Unauthorized",
+            "stderr:",
+        ] {
+            assert!(!error.message.contains(forbidden), "leaked {forbidden}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_turn_failed_reclaim_with_auth_stderr_preserves_source() {
+        let root = tempfile::tempdir().expect("fixture root");
+        let script = protocol_script(
+            "cat >/dev/null\nprintf '%s\\n' '401 Unauthorized: API_KEY=sentinel-structured-shot-key /private/path' >&2\nexit 1\n",
+        );
+        write_executable(root.path(), &script);
+        let mut session = test_session(root.path(), None);
+        session.reclaim_proof_override = Some(ReclaimProof {
+            pgid: Some(123),
+            reason: ReclaimReason::Shutdown,
+            leader_exit: LeaderExit::Gone,
+            tree_exit: TreeExit::Gone,
+            abort: AbortObservation::NotRequested,
+            cleanup: Cleanup::Failed {
+                detail: "deterministic reclaim failure".to_owned(),
+            },
+        });
+        let mut recorder = Recorder::default();
+
+        let error = session
+            .turn(request(None), &mut recorder)
+            .await
+            .expect_err("failed reclaim must win over auth stderr");
+        assert_eq!(error.code, Refusal::ReclaimUnverified);
+        let source = error
+            .source
+            .as_ref()
+            .and_then(|source| source.downcast_ref::<Refused>())
+            .expect("primary auth refusal must remain the reclaim source");
+        assert_eq!(source.code, Refusal::HostAuthUnavailable);
+        assert!(source.source.is_none());
+        assert_eq!(
+            source.message,
+            "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
+        );
+        for forbidden in [
+            "sentinel-structured-shot-key",
+            "/private/path",
+            "API_KEY",
+            "Unauthorized",
+            "stderr:",
+        ] {
+            assert!(!source.message.contains(forbidden), "leaked {forbidden}");
+        }
+        assert!(
+            recorder.frames().is_empty(),
+            "failed reclaim emitted frames: {:?}",
+            recorder.frames()
+        );
+        let proof = session.close().await.expect("close failed-reclaim session");
+        assert_clean_proof(&proof);
     }
 
     #[tokio::test]
