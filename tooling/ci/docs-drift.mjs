@@ -628,14 +628,16 @@ function parseSupportsCatalog(impl, label) {
     `${label}: supports_catalog`,
   );
   if (block.error) return { error: block.error };
-  const body = stripRustComments(block.block.slice(1, -1)).replace(/\s+/g, ' ').trim();
-  if (body === 'let _ = source; false') return { sources: [] };
+  const body = stripRustComments(block.block.slice(1, -1));
+  const tokens = body.match(/[A-Za-z_][A-Za-z0-9_]*|::|=|;|\(|\)|&&|\|/g) || [];
+  if (tokens.join(' ') === 'let _ = source ; false') return { sources: [] };
+  const normalized = body.replace(/\s+/g, ' ').trim();
   const sourcesPattern = /CatalogSource::[A-Za-z]+(?:\s*\|\s*CatalogSource::[A-Za-z]+)*/;
   const list = sourcesPattern.exec(body);
   if (
     !list ||
     !/^(?:matches!\(\s*source\s*,\s*CatalogSource::[A-Za-z]+(?:\s*\|\s*CatalogSource::[A-Za-z]+)*\s*\)|matches!\(\s*source\s*,\s*CatalogSource::[A-Za-z]+(?:\s*\|\s*CatalogSource::[A-Za-z]+)*\s*\)\s*&&\s*matches!\(\s*self\.model_config\s*,\s*ModelConfig::Loopback\(_\)\s*\))$/.test(
-      body,
+      normalized,
     )
   ) {
     return { error: `${label}: unrecognized supports_catalog override` };
@@ -704,6 +706,18 @@ function parseContractRequiredCapabilities(source, contract) {
   );
   if (block.error) return { error: block.error };
   return parseCapabilities(block.block, `${contract}::required_capabilities`);
+}
+
+function parseAgenticRequiredCapabilities(source) {
+  const impl = extractBlock(source, /impl\s+SessionProfile\s*\{/, 'impl SessionProfile');
+  if (impl.error) return { error: impl.error };
+  const block = extractBlock(
+    impl.block,
+    /fn\s+agentic_capabilities\s*\(\s*\)\s*->\s*super::Capabilities\s*\{/,
+    'SessionProfile::agentic_capabilities',
+  );
+  if (block.error) return { error: block.error };
+  return parseCapabilities(block.block, 'SessionProfile::agentic_capabilities');
 }
 
 function admissionRuleDepth(code, index) {
@@ -935,6 +949,9 @@ function checkCapabilityMatrix(root) {
       if (parsed.error) errors.push(`${CONTRACTS_SOURCE}: ${parsed.error}`);
       else requiredCapabilities[contract] = parsed.capabilities;
     }
+    const agentic = parseAgenticRequiredCapabilities(contractsSource);
+    if (agentic.error) errors.push(`${CONTRACTS_SOURCE}: ${agentic.error}`);
+    else requiredCapabilities.Agentic = agentic.capabilities;
   }
   let admission;
   if (hubSource !== undefined) {
@@ -1096,9 +1113,9 @@ function checkCapabilityMatrix(root) {
       CAPABILITY_FIELDS.every((field) => !required[field] || declaredCaps[field]);
     const profileErrors = [];
     for (const profile of profiles) {
-      if (profile === 'Agentic' && !(caps.streaming && caps.cancel)) {
+      if (profile === 'Agentic' && !covers(caps, requiredCapabilities.Agentic)) {
         profileErrors.push(
-          `${spec.feature} supported_profiles includes Agentic but declared() does not cover streaming and cancel`,
+          `${spec.feature} supported_profiles includes Agentic but declared() does not cover SessionProfile::agentic_capabilities()`,
         );
       }
       if (

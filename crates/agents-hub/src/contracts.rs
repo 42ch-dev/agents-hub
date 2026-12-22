@@ -258,7 +258,12 @@ pub enum PermissionMode {
     DenyAll,
     /// Accept every permission request the driver routes.
     AllowAll,
-    /// Defer to the host's own permission behavior.
+    /// Use the driver family's default permission behavior.
+    ///
+    /// ACP fails closed by selecting a reject option, or cancelling when no
+    /// reject option is offered. Native drivers do not reinterpret this mode;
+    /// their SDK/headless launch behavior and host configuration remain
+    /// authoritative.
     Default,
 }
 
