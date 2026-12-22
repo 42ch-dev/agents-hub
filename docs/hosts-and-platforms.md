@@ -47,18 +47,13 @@ authoritative credential, environment, and host-auth policy.
 
 | Platform | Status | Details |
 |---|---|---|
-| Linux (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. CI runs Linux jobs on `ubuntu-latest`. |
-| macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. CI includes a `macos-latest` lane for macOS process and reclaim paths, gated as described below. |
+| Linux (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. Pull-request CI runs Linux jobs on `ubuntu-latest`. |
+| macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. A dedicated macOS workflow runs on `macos-latest` for main pushes, the daily schedule, and manual dispatch. |
 | Windows | Not supported, does not compile today | Process identity and process-group reclaim paths are Unix-only. There is no Windows CI lane or shell probe. |
 
-The `macos` lane runs on pushes to `main`, on the daily `schedule`, on `merge_group`,
-and on `pull_request` whose base-evaluated changed paths touch Unix, supervision,
-platform, manifest, or CI workflow surfaces. These paths include
-`crates/agents-hub/src/supervise/**`, `crates/agents-hub/Cargo.toml`, `Cargo.toml`,
-`Cargo.lock`, `.github/workflows/ci.yml`, and `tooling/ci/**`. The gate evaluates the
-path detector from the base commit and fails closed to running `macos` when the
-detector errors, lacks a SHA, or sees an empty diff. Routine pull requests outside
-these surfaces skip `macos` cleanly.
+The dedicated `.github/workflows/macos.yml` workflow runs on pushes to `main`, on
+the daily `schedule`, and on `workflow_dispatch`. Pull-request CI runs on Ubuntu
+Linux and does not run the macOS lane.
 
 Discovery scans the merged caller `PATH` (or an explicit `ProbeEnv` `PATH` override)
 in pure Rust and applies cross-platform `PathEnrichment`. Login-shell probing through
