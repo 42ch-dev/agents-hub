@@ -45,7 +45,7 @@ pub use adaptation::{
     collapse_verdicts,
 };
 pub use capability::{
-    Capabilities, CapabilitySupport, CapabilitySupportSet, PureReasoningSupport,
+    Capabilities, CapabilitySupport, CapabilitySupportSet, HostAuthStatus, PureReasoningSupport,
     StructuredShotSupport,
 };
 pub use contracts::{

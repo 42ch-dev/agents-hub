@@ -828,6 +828,12 @@ const CAPABILITY_SUPPORT_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::CapabilitySupport, Unobserved, "unobserved"),
 ];
 
+const HOST_AUTH_STATUS_MEMBERS: &[FieldPair] = &[
+    string_member!(agents_hub::HostAuthStatus, Unobserved, "unobserved"),
+    string_member!(agents_hub::HostAuthStatus, Ready, "ready"),
+    string_member!(agents_hub::HostAuthStatus, Unavailable, "unavailable"),
+];
+
 const SESSION_PROFILE_MEMBERS: &[FieldPair] = &[
     string_member!(agents_hub::SessionProfile, Agentic, "agentic"),
     string_member!(agents_hub::SessionProfile, PureReasoning, "pure_reasoning"),
@@ -937,6 +943,7 @@ const PAIRS: &[Pair] = &[
         "CapabilitySupport",
         CAPABILITY_SUPPORT_MEMBERS,
     ),
+    Pair::string_union("HostAuthStatus", "HostAuthStatus", HOST_AUTH_STATUS_MEMBERS),
     Pair::string_union(
         "SessionProfile",
         "SessionProfileView",
@@ -1634,6 +1641,10 @@ const RUST_ONLY: &[(&str, &str)] = &[
         "core profile query composed by NSHM inspectProfile; no direct JS export",
     ),
     (
+        "AgentsHub::host_auth_status_for",
+        "core profile query projected through NSHM discovery adaptations; no direct JS export",
+    ),
+    (
         "ProfileBinding",
         "Rust-only manifest profile binding declaration",
     ),
@@ -1698,10 +1709,6 @@ const NSHM_ONLY: &[(&str, &str)] = &[
     (
         "RefusalView",
         "NSHM thrown-error view for stable refusal codes",
-    ),
-    (
-        "HostAuthStatus",
-        "NSHM dedicated host-auth wire status; not a kernel capability",
     ),
     (
         "McpServerView",
@@ -1994,6 +2001,7 @@ fn rust_names_exist() {
     let _ = TypeId::of::<agents_hub::CatalogSource>();
     let _ = TypeId::of::<agents_hub::Destination>();
     let _ = TypeId::of::<agents_hub::DriverId>();
+    let _ = TypeId::of::<agents_hub::HostAuthStatus>();
     let _ = TypeId::of::<agents_hub::McpServer>();
     let _ = TypeId::of::<agents_hub::McpTransport>();
     let _ = TypeId::of::<agents_hub::ModelCatalog>();
@@ -2154,6 +2162,8 @@ fn rust_projection_sources_are_anchored() {
     // CapabilitySupport/CapabilitySupportSet -> CapabilitySupport union/CapabilitySupportView
     let _ = agents_hub::CapabilitySupport::ALL;
     let _ = agents_hub::CapabilitySupport::as_str;
+    let _ = agents_hub::HostAuthStatus::ALL;
+    let _ = agents_hub::HostAuthStatus::as_str;
     let _ = |support: &agents_hub::CapabilitySupportSet| {
         let _: agents_hub::CapabilitySupport = support.streaming;
         let _: agents_hub::CapabilitySupport = support.cancel;
@@ -2176,6 +2186,7 @@ fn rust_projection_sources_are_anchored() {
         let _: &Vec<agents_hub::SessionProfile> = &report.supported_profiles;
         let _: agents_hub::PureReasoningSupport = report.pure_reasoning_support;
         let _: agents_hub::StructuredShotSupport = report.structured_shot_support;
+        let _: agents_hub::HostAuthStatus = report.host_auth;
         let _: std::time::Duration = report.handshake;
     };
 
@@ -2234,6 +2245,7 @@ fn rust_projection_sources_are_anchored() {
         let _: bool = row.supports_model_selection;
         let _: agents_hub::PureReasoningSupport = row.pure_reasoning_support;
         let _: agents_hub::StructuredShotSupport = row.structured_shot_support;
+        let _: agents_hub::HostAuthStatus = row.host_auth;
     };
     let _ = |support: &agents_hub::StructuredShotSupport| {
         let _: agents_hub::CapabilitySupport = support.output_schema;

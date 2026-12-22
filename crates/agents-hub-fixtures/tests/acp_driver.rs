@@ -13,9 +13,9 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoningSupport,
-    Refusal, Refused, RuntimeHandle, RuntimeRegistry, SessionOptions, SessionProfile, StopReason,
-    Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify,
+    FrameSink, HostAuthStatus, McpServer, McpTransport, PermissionMode, ProfileBinding,
+    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, SessionOptions,
+    SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime, classify,
 };
 use agents_hub_dev::supervise::{Cleanup, LeaderExit, ReclaimClass, ReclaimReason, TreeExit};
 use tempfile::TempDir;
@@ -323,7 +323,7 @@ async fn host_auth_cache_tracks_successful_turn() {
             .expect("Agentic binding")
             .host_auth
     };
-    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
 
     let session = hub
         .open_session(
@@ -334,7 +334,7 @@ async fn host_auth_cache_tracks_successful_turn() {
         )
         .await
         .expect("open ACP session");
-    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
     let mut collector = Collector::default();
     let outcome = session
         .turn(
@@ -346,7 +346,7 @@ async fn host_auth_cache_tracks_successful_turn() {
         .await
         .expect("successful ACP turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    assert_eq!(host_auth(), HostAuthStatus::Ready);
     session.close().await.expect("close ACP session");
 }
 
@@ -437,6 +437,7 @@ async fn probe_reports_handshake_latency_and_honest_capabilities() {
     );
     assert_eq!(report.driver, DriverId::Acp);
     assert_eq!(report.runtime, harness.runtime);
+    assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
     let expected_support = harness
         .driver
         .support()

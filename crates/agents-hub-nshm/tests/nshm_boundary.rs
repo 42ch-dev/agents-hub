@@ -173,7 +173,8 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
 fn binding_view_projects_model_selection_capability() {
     use agents_hub::{
         AdaptationReason, AdaptationStatus, CapabilitySupport, CapabilitySupportSet,
-        ProfileBindingAdaptation, PureReasoningSupport, SessionProfile, StructuredShotSupport,
+        HostAuthStatus as CoreHostAuthStatus, ProfileBindingAdaptation, PureReasoningSupport,
+        SessionProfile, StructuredShotSupport,
     };
 
     for supported in [false, true] {
@@ -187,7 +188,7 @@ fn binding_view_projects_model_selection_capability() {
             supported,
             PureReasoningSupport::all(CapabilitySupport::Unobserved),
             StructuredShotSupport::all(CapabilitySupport::Unobserved),
-            CapabilitySupport::Unobserved,
+            CoreHostAuthStatus::Unobserved,
         );
         let json = to_json(&agents_hub_nshm::ProfileBindingView::from(adaptation));
         assert_eq!(json["supportsModelSelection"], supported);
@@ -910,20 +911,20 @@ fn refusal_probes_require_a_known_code_and_message() {
 
 #[test]
 fn host_auth_status_has_its_own_wire_literals() {
-    use agents_hub::CapabilitySupport;
+    use agents_hub::HostAuthStatus as CoreHostAuthStatus;
     use agents_hub_nshm::HostAuthStatus;
     use nsh_core::element::PropEnum;
 
     assert_eq!(
-        HostAuthStatus::from(CapabilitySupport::Unobserved),
+        HostAuthStatus::from(CoreHostAuthStatus::Unobserved),
         HostAuthStatus::Unobserved
     );
     assert_eq!(
-        HostAuthStatus::from(CapabilitySupport::Supported),
+        HostAuthStatus::from(CoreHostAuthStatus::Ready),
         HostAuthStatus::Ready
     );
     assert_eq!(
-        HostAuthStatus::from(CapabilitySupport::ProtocolUnsupported),
+        HostAuthStatus::from(CoreHostAuthStatus::Unavailable),
         HostAuthStatus::Unavailable
     );
     assert_eq!(HostAuthStatus::Unobserved.js_name(), "unobserved");

@@ -11,8 +11,8 @@ use std::time::Duration;
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
     AcpAgentSpec, AgentsHub, Capabilities, CapabilitySupport, ClientInfo, Driver, DriverId,
-    ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
-    SessionProfile, Transport, VerifiedBinding,
+    HostAuthStatus, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session,
+    SessionOptions, SessionProfile, Transport, VerifiedBinding,
 };
 
 fn current_uid() -> u32 {
@@ -113,7 +113,7 @@ impl Driver for RecordingDriver {
             self.supported_profiles(),
             self.pure_reasoning_support(),
             self.structured_shot_support(),
-            agents_hub::CapabilitySupport::Unobserved,
+            HostAuthStatus::Unobserved,
             Duration::ZERO,
         ))
     }

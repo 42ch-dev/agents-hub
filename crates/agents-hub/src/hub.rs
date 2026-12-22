@@ -11,7 +11,7 @@ use crate::handles::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
 use crate::manifest::{Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, FrameSink,
+    Attestation, Capabilities, CapabilitySupportSet, Driver, FrameSink, HostAuthStatus,
     ModelCatalog, ProbeReport, PureReasoningSupport, Sdk, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
 };
@@ -19,7 +19,7 @@ use crate::{
 const CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(5);
 
 type DriverEntries = Arc<Mutex<Vec<(Transport, Arc<dyn Driver>)>>>;
-type HostAuthStates = Arc<Mutex<HashMap<(RuntimeHandle, String), CapabilitySupport>>>;
+type HostAuthStates = Arc<Mutex<HashMap<(RuntimeHandle, String), HostAuthStatus>>>;
 
 /// One hub over a runtime registry and an ordered driver set.
 #[derive(Clone)]
@@ -404,7 +404,7 @@ impl AgentsHub {
         match &result {
             Ok(report) => self.record_host_auth(runtime, &binding, report.host_auth),
             Err(error) if error.code == Refusal::HostAuthUnavailable => {
-                self.record_host_auth(runtime, &binding, CapabilitySupport::ProtocolUnsupported);
+                self.record_host_auth(runtime, &binding, HostAuthStatus::Unavailable);
             }
             Err(_) => {}
         }
@@ -413,16 +413,14 @@ impl AgentsHub {
 
     /// Returns the host authentication observed for the binding owning `profile`.
     ///
-    /// `ProtocolUnsupported` records an observed authentication-unavailable state.
-    ///
     /// # Errors
     /// Returns `UNKNOWN_RUNTIME` for an unregistered token or `UNSUPPORTED` without
     /// a binding owning the profile or a driver admitting it.
-    pub(crate) fn host_auth_support_for(
+    pub fn host_auth_status_for(
         &self,
         runtime: &RuntimeHandle,
         profile: SessionProfile,
-    ) -> Result<CapabilitySupport, Refused> {
+    ) -> Result<HostAuthStatus, Refused> {
         self.profile_driver(runtime, profile)?;
         let verified = self.registry.resolve(runtime)?;
         let binding = verified
@@ -434,17 +432,17 @@ impl AgentsHub {
             .expect("host auth registry poisoned")
             .get(&(runtime.clone(), binding.id.clone()))
             .copied()
-            .unwrap_or(CapabilitySupport::Unobserved))
+            .unwrap_or(HostAuthStatus::Unobserved))
     }
 
-    fn record_host_auth(&self, runtime: &RuntimeHandle, binding: &str, support: CapabilitySupport) {
-        if support == CapabilitySupport::Unobserved {
+    fn record_host_auth(&self, runtime: &RuntimeHandle, binding: &str, status: HostAuthStatus) {
+        if status == HostAuthStatus::Unobserved {
             return;
         }
         self.host_auth
             .lock()
             .expect("host auth registry poisoned")
-            .insert((runtime.clone(), binding.to_owned()), support);
+            .insert((runtime.clone(), binding.to_owned()), status);
     }
 
     fn record_open_auth_failure(
@@ -459,7 +457,7 @@ impl AgentsHub {
         if let Ok(verified) = self.registry.resolve(runtime)
             && let Some(binding) = verified.binding_for_profile(profile)
         {
-            self.record_host_auth(runtime, &binding.id, CapabilitySupport::ProtocolUnsupported);
+            self.record_host_auth(runtime, &binding.id, HostAuthStatus::Unavailable);
         }
     }
 
@@ -536,7 +534,7 @@ impl AuthRecorder {
                 .expect("host auth registry poisoned")
                 .insert(
                     (self.runtime.clone(), self.binding.clone()),
-                    CapabilitySupport::ProtocolUnsupported,
+                    HostAuthStatus::Unavailable,
                 );
         }
     }
@@ -547,7 +545,7 @@ impl AuthRecorder {
             .expect("host auth registry poisoned")
             .insert(
                 (self.runtime.clone(), self.binding.clone()),
-                CapabilitySupport::Supported,
+                HostAuthStatus::Ready,
             );
     }
 }
@@ -787,8 +785,8 @@ mod tests {
     use crate::manifest::{CatalogBinding, ProfileBinding};
     use crate::refusal::Refused;
     use crate::{
-        CapabilitySupport, CatalogSource, DriverId, ModelCatalog, PureReasoningSupport, Refusal,
-        Session, SessionOptions, StructuredShotSupport,
+        CapabilitySupport, CatalogSource, DriverId, HostAuthStatus, ModelCatalog,
+        PureReasoningSupport, Refusal, Session, SessionOptions, StructuredShotSupport,
     };
 
     fn acp_transport() -> Transport {
@@ -838,7 +836,7 @@ mod tests {
         structured_shot: StructuredShotSupport,
         catalogs: Vec<CatalogSource>,
         open_code: Option<Refusal>,
-        probe_auth: CapabilitySupport,
+        probe_auth: HostAuthStatus,
         probe_error: Option<Refusal>,
     }
 
@@ -1033,7 +1031,7 @@ mod tests {
             structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             catalogs: Vec::new(),
             open_code,
-            probe_auth: CapabilitySupport::Unobserved,
+            probe_auth: HostAuthStatus::Unobserved,
             probe_error: None,
         }
     }
@@ -1051,7 +1049,7 @@ mod tests {
             structured_shot: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
             catalogs: vec![CatalogSource::OmpRpcAvailableModels],
             open_code,
-            probe_auth: CapabilitySupport::Unobserved,
+            probe_auth: HostAuthStatus::Unobserved,
             probe_error: None,
         }
     }
@@ -1209,9 +1207,9 @@ mod tests {
                 .await
                 .expect("open ready session");
             assert_eq!(
-                hub.host_auth_support_for(&runtime, SessionProfile::Agentic)
+                hub.host_auth_status_for(&runtime, SessionProfile::Agentic)
                     .expect("initial auth state"),
-                CapabilitySupport::Unobserved,
+                HostAuthStatus::Unobserved,
                 "{id:?}"
             );
             let mut sink = Vec::new();
@@ -1226,9 +1224,9 @@ mod tests {
                 .expect("successful ready turn");
             assert_eq!(outcome.stop, StopReason::EndTurn, "{id:?}");
             assert_eq!(
-                hub.host_auth_support_for(&runtime, SessionProfile::Agentic)
+                hub.host_auth_status_for(&runtime, SessionProfile::Agentic)
                     .expect("ready auth state"),
-                CapabilitySupport::Supported,
+                HostAuthStatus::Ready,
                 "{id:?}"
             );
         }
@@ -1241,19 +1239,26 @@ mod tests {
             std::env::temp_dir(),
         );
         let runtime = issue(&hub.registry, bindings(), None);
-        hub.record_host_auth(&runtime, "pure_reasoning", CapabilitySupport::Supported);
-        hub.record_host_auth(&runtime, "pure_reasoning", CapabilitySupport::Unobserved);
+        for observed in [HostAuthStatus::Ready, HostAuthStatus::Unavailable] {
+            hub.record_host_auth(&runtime, "pure_reasoning", observed);
+            hub.record_host_auth(&runtime, "pure_reasoning", HostAuthStatus::Unobserved);
+            assert_eq!(
+                hub.host_auth_status_for(&runtime, SessionProfile::PureReasoning)
+                    .expect("cached auth"),
+                observed
+            );
+        }
         assert_eq!(
-            hub.host_auth_support_for(&runtime, SessionProfile::PureReasoning)
-                .expect("cached auth"),
-            CapabilitySupport::Supported
+            hub.host_auth_status_for(&runtime, SessionProfile::Agentic)
+                .expect("other binding auth"),
+            HostAuthStatus::Unobserved
         );
     }
 
     #[tokio::test]
     async fn host_auth_cache_defaults_unobserved_and_tracks_probe_evidence_per_runtime() {
         let mut driver = rpc_driver(None);
-        driver.probe_auth = CapabilitySupport::Supported;
+        driver.probe_auth = HostAuthStatus::Ready;
         let hub = AgentsHub::with_drivers(vec![Arc::new(driver)], std::env::temp_dir());
         let runtime = issue(&hub.registry, bindings(), None);
         let other_runtime = issue(&hub.registry, bindings(), None);
@@ -1273,7 +1278,7 @@ mod tests {
         let before = classify(&entry, &Discovered::Verified(runtime.clone()), &hub);
         assert_eq!(
             before.profile_bindings[0].host_auth,
-            CapabilitySupport::Unobserved
+            HostAuthStatus::Unobserved
         );
         assert_eq!(
             hub.supported_profiles(&runtime).expect("profiles"),
@@ -1289,22 +1294,19 @@ mod tests {
             .probe_for(&runtime, SessionProfile::PureReasoning)
             .await
             .expect("authenticated probe");
-        assert_eq!(report.host_auth, CapabilitySupport::Supported);
+        assert_eq!(report.host_auth, HostAuthStatus::Ready);
         assert_eq!(
-            hub.host_auth_support_for(&runtime, SessionProfile::PureReasoning)
+            hub.host_auth_status_for(&runtime, SessionProfile::PureReasoning)
                 .expect("cached auth"),
-            CapabilitySupport::Supported
+            HostAuthStatus::Ready
         );
         assert_eq!(
-            hub.host_auth_support_for(&other_runtime, SessionProfile::PureReasoning)
+            hub.host_auth_status_for(&other_runtime, SessionProfile::PureReasoning)
                 .expect("other runtime auth"),
-            CapabilitySupport::Unobserved
+            HostAuthStatus::Unobserved
         );
         let after = classify(&entry, &Discovered::Verified(runtime.clone()), &hub);
-        assert_eq!(
-            after.profile_bindings[0].host_auth,
-            CapabilitySupport::Supported
-        );
+        assert_eq!(after.profile_bindings[0].host_auth, HostAuthStatus::Ready);
     }
 
     #[tokio::test]
@@ -1323,9 +1325,9 @@ mod tests {
         );
         assert_eq!(
             auth_hub
-                .host_auth_support_for(&auth_runtime, SessionProfile::PureReasoning)
+                .host_auth_status_for(&auth_runtime, SessionProfile::PureReasoning)
                 .expect("auth state"),
-            CapabilitySupport::ProtocolUnsupported
+            HostAuthStatus::Unavailable
         );
 
         let mut generic_driver = rpc_driver(None);
@@ -1343,9 +1345,9 @@ mod tests {
         );
         assert_eq!(
             generic_hub
-                .host_auth_support_for(&generic_runtime, SessionProfile::PureReasoning)
+                .host_auth_status_for(&generic_runtime, SessionProfile::PureReasoning)
                 .expect("generic auth state"),
-            CapabilitySupport::Unobserved
+            HostAuthStatus::Unobserved
         );
 
         let open_hub = AgentsHub::with_drivers(
@@ -1368,9 +1370,9 @@ mod tests {
         );
         assert_eq!(
             open_hub
-                .host_auth_support_for(&open_runtime, SessionProfile::PureReasoning)
+                .host_auth_status_for(&open_runtime, SessionProfile::PureReasoning)
                 .expect("open auth state"),
-            CapabilitySupport::ProtocolUnsupported
+            HostAuthStatus::Unavailable
         );
     }
 

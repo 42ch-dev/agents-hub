@@ -1188,7 +1188,7 @@ mod tests {
                 true,
                 agents_hub::PureReasoningSupport::all(agents_hub::CapabilitySupport::Unobserved),
                 agents_hub::StructuredShotSupport::all(agents_hub::CapabilitySupport::Unobserved),
-                agents_hub::CapabilitySupport::Unobserved,
+                agents_hub::HostAuthStatus::Unobserved,
             )],
             false,
             None,
@@ -1793,7 +1793,7 @@ mod tests {
                 self.supported_profiles(),
                 self.pure_reasoning_support(),
                 self.structured_shot_support(),
-                agents_hub::CapabilitySupport::Unobserved,
+                agents_hub::HostAuthStatus::Unobserved,
                 Duration::ZERO,
             ))
         }

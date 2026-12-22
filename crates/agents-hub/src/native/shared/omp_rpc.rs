@@ -22,10 +22,10 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
-    Driver, DriverId, FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning,
-    PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
-    VerifiedRuntime,
+    Driver, DriverId, FrameSink, HostAuthStatus, ModelCatalog, ModelInfo, ProbeReport,
+    ProviderInfo, PureReasoning, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -726,7 +726,7 @@ impl Driver for OmpRpcDriver {
             supported_profiles: vec![SessionProfile::PureReasoning],
             pure_reasoning_support: pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
-            host_auth: CapabilitySupport::Supported,
+            host_auth: HostAuthStatus::Ready,
             handshake: started.elapsed(),
         })
     }

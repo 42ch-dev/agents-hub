@@ -10,9 +10,10 @@ use std::time::Duration;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
-    AcpDriver, AgentsHub, CapabilitySupport, CatalogSource, Driver, DriverId, FrameSink, ModelInfo,
-    PermissionMode, ProviderInfo, PureReasoningSupport, Refusal, SessionOptions, SessionProfile,
-    StopReason, StructuredShotSupport, Transport, TurnFrame, TurnRequest,
+    AcpDriver, AgentsHub, CapabilitySupport, CatalogSource, Driver, DriverId, FrameSink,
+    HostAuthStatus, ModelInfo, PermissionMode, ProviderInfo, PureReasoningSupport, Refusal,
+    SessionOptions, SessionProfile, StopReason, StructuredShotSupport, Transport, TurnFrame,
+    TurnRequest,
 };
 use agents_hub_dev::OmpRpcCatalogDriver;
 use agents_hub_dev::supervise::{Cleanup, TreeExit};
@@ -262,7 +263,7 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         .expect("prompt-free omp RPC probe");
     assert_eq!(pure_probe.profile, SessionProfile::PureReasoning);
     assert_eq!(pure_probe.driver, DriverId::OmpRpc);
-    assert_eq!(pure_probe.host_auth, CapabilitySupport::Supported);
+    assert_eq!(pure_probe.host_auth, HostAuthStatus::Ready);
 
     let catalog = host
         .hub

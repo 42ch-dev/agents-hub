@@ -11,11 +11,11 @@ use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
 use agents_hub::{
     AcpDriver, AgentsHub, Capabilities, CapabilitySupport, CatalogBinding, CatalogSource,
-    ClaudeDriver, CodexDriver, Driver, DriverId, DshDriver, FrameSink, McpServer, McpTransport,
-    ModelInfo, ModelSelection, OmpRpcDriver, PermissionMode, PiRpcDriver, ProfileBinding,
-    ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
-    SessionProfile, StopReason, StructuredShotTask, Transport, TurnFrame, TurnRequest, classify,
-    readonly_reason,
+    ClaudeDriver, CodexDriver, Driver, DriverId, DshDriver, FrameSink, HostAuthStatus, McpServer,
+    McpTransport, ModelInfo, ModelSelection, OmpRpcDriver, PermissionMode, PiRpcDriver,
+    ProfileBinding, ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session,
+    SessionOptions, SessionProfile, StopReason, StructuredShotTask, Transport, TurnFrame,
+    TurnRequest, classify, readonly_reason,
 };
 use agents_hub_dev::CodexCatalogDriver;
 use tempfile::TempDir;
@@ -465,7 +465,7 @@ async fn host_auth_cache_tracks_successful_turn() {
             .expect("Agentic binding")
             .host_auth
     };
-    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
 
     let session = hub
         .open_session(
@@ -476,7 +476,7 @@ async fn host_auth_cache_tracks_successful_turn() {
         )
         .await
         .expect("open Codex session");
-    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    assert_eq!(host_auth(), HostAuthStatus::Unobserved);
     let mut recorder = Recorder::default();
     let outcome = session
         .turn(
@@ -488,7 +488,7 @@ async fn host_auth_cache_tracks_successful_turn() {
         .await
         .expect("successful Codex turn");
     assert_eq!(outcome.stop, StopReason::EndTurn);
-    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    assert_eq!(host_auth(), HostAuthStatus::Ready);
     session.close().await.expect("close Codex session");
 }
 
@@ -1255,6 +1255,7 @@ async fn probe_and_session_capabilities_are_honest() {
         .await
         .expect("probe");
     assert_eq!(report.driver, DriverId::Codex);
+    assert_eq!(report.host_auth, HostAuthStatus::Unobserved);
     let probe_requests =
         fs::read_to_string(fixture.home.join("requests")).expect("fixture requests");
     let probe_methods: Vec<&str> = probe_requests

@@ -1122,13 +1122,12 @@ pub enum HostAuthStatus {
     Unavailable,
 }
 
-impl From<agents_hub::CapabilitySupport> for HostAuthStatus {
-    fn from(support: agents_hub::CapabilitySupport) -> Self {
-        match support {
-            agents_hub::CapabilitySupport::Supported => Self::Ready,
-            agents_hub::CapabilitySupport::ProtocolUnsupported => Self::Unavailable,
-            agents_hub::CapabilitySupport::NotImplemented
-            | agents_hub::CapabilitySupport::Unobserved => Self::Unobserved,
+impl From<agents_hub::HostAuthStatus> for HostAuthStatus {
+    fn from(status: agents_hub::HostAuthStatus) -> Self {
+        match status {
+            agents_hub::HostAuthStatus::Unobserved => Self::Unobserved,
+            agents_hub::HostAuthStatus::Ready => Self::Ready,
+            agents_hub::HostAuthStatus::Unavailable => Self::Unavailable,
             _ => Self::Unobserved,
         }
     }

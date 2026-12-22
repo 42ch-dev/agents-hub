@@ -18,9 +18,9 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, ProbeReport, PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, VerifiedRuntime,
+    FrameSink, HostAuthStatus, ProbeReport, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason, Transport,
+    TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -306,7 +306,7 @@ impl Driver for PiRpcDriver {
                     supported_profiles: self.supported_profiles(),
                     pure_reasoning_support: self.pure_reasoning_support(),
                     structured_shot_support: self.structured_shot_support(),
-                    host_auth: CapabilitySupport::Unobserved,
+                    host_auth: HostAuthStatus::Unobserved,
                     handshake: elapsed,
                 })
             }
@@ -1233,7 +1233,7 @@ done
             .probe(&runtime, &registry, SessionProfile::Agentic)
             .await
             .expect("probe must drain stderr and handshake");
-        assert_eq!(probe.host_auth, CapabilitySupport::Unobserved);
+        assert_eq!(probe.host_auth, HostAuthStatus::Unobserved);
         let session = driver
             .open(
                 &runtime,

@@ -21,9 +21,9 @@ use crate::supervise::{
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId,
-    FrameSink, ModelSelection, ProbeReport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
-    Transport, TurnFrame, TurnOutcome, TurnRequest,
+    FrameSink, HostAuthStatus, ModelSelection, ProbeReport, Refusal, Refused, RuntimeHandle,
+    RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, StopReason,
+    StructuredShotSupport, Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -835,7 +835,7 @@ impl Driver for OmpStructuredShotDriver {
             supported_profiles: self.supported_profiles(),
             pure_reasoning_support: self.pure_reasoning_support(),
             structured_shot_support: self.structured_shot_support(),
-            host_auth: CapabilitySupport::Unobserved,
+            host_auth: HostAuthStatus::Unobserved,
             handshake: started.elapsed(),
         })
     }

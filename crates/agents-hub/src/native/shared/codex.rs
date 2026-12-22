@@ -16,11 +16,11 @@ use crate::supervise::{
 #[cfg(feature = "codex")]
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
-    DriverId, FrameSink, McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection,
-    PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
-    StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnOutcome,
-    TurnRequest, Usage, readonly_reason,
+    DriverId, FrameSink, HostAuthStatus, McpServer, McpTransport, ModelCatalog, ModelInfo,
+    ModelSelection, PermissionMode, ProbeReport, ProviderInfo, PureReasoningSupport, Refusal,
+    Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TurnFrame,
+    TurnOutcome, TurnRequest, Usage, readonly_reason,
 };
 #[cfg(feature = "codex")]
 use async_trait::async_trait;
@@ -273,7 +273,7 @@ impl Driver for CodexDriver {
                     supported_profiles: self.supported_profiles(),
                     pure_reasoning_support: self.pure_reasoning_support(),
                     structured_shot_support: self.structured_shot_support(),
-                    host_auth: CapabilitySupport::Unobserved,
+                    host_auth: HostAuthStatus::Unobserved,
                     handshake: started.elapsed(),
                 })
             }

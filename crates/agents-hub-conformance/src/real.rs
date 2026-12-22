@@ -18,7 +18,9 @@ use agents_hub::{
     Destination, FrameSink, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry, Session,
     StopReason, TurnFrame, TurnRequest,
 };
-use agents_hub::{PermissionMode, Refusal, SessionOptions, SessionProfile, Transport};
+use agents_hub::{
+    HostAuthStatus, PermissionMode, Refusal, SessionOptions, SessionProfile, Transport,
+};
 use agents_hub_dev::supervise::Supervisor;
 #[cfg(feature = "tier2")]
 use agents_hub_dev::supervise::{
@@ -368,7 +370,10 @@ async fn run_tier1_with_env(
             };
             let mut evidence = vec![format!("failure={}", error.code.as_str())];
             if error.code == Refusal::HostAuthUnavailable {
-                evidence.push("host_auth=protocol_unsupported".to_owned());
+                evidence.push(format!(
+                    "host_auth={}",
+                    HostAuthStatus::Unavailable.as_str()
+                ));
             }
             if error.code == Refusal::ConsentMissing {
                 evidence.push("process_launched=false".to_owned());
@@ -433,7 +438,10 @@ async fn run_tier1_with_env(
             let mut evidence = vec![format!("failure={}", error.code.as_str())];
             let status = match error.code {
                 Refusal::HostAuthUnavailable => {
-                    evidence.push("host_auth=protocol_unsupported".to_owned());
+                    evidence.push(format!(
+                        "host_auth={}",
+                        HostAuthStatus::Unavailable.as_str()
+                    ));
                     RealStatus::VendorAuthLocked
                 }
                 Refusal::ProtocolError | Refusal::Unsupported => RealStatus::Unsupported,
