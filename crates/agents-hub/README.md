@@ -1,184 +1,95 @@
 # agents-hub
 
-`agents-hub` is the capability-typed local harness kernel: declarative manifest
-discovery over the caller `PATH` in pure Rust (with an explicit opt-in isolated
-login-shell probe), executable trust verification, opaque runtime handles,
-feature-gated headless drivers, sessions bounded by one caller-owned
-`SessionOptions.timeout`, ordered streaming frames, cooperative cancellation,
-and verified process-tree reclaim. It has no PTY or TUI layer.
+`agents-hub` is the local harness kernel for Rust. It discovers verified coding-agent harnesses on your `PATH`, opens bounded headless sessions, streams ordered frames, and proves process-tree reclaim on close.
 
-The kernel never reads, parses, maps, selects, injects, accepts or logs provider
-credentials, and never reads a credential file. Driver children inherit the
-caller process environment unchanged; callers own process-environment hygiene.
+Run `cargo add agents-hub` to install the crate with its default `all-drivers` feature set. You can also declare `agents-hub = "<version>"` with the version published on crates.io. The crate uses Rust edition 2024 and has MSRV `1.89`. For a slim kernel-only build, use `agents-hub = { version = "<version>", default-features = false }`.
 
-Version `0.1.0-alpha.0` · Rust edition 2024 · measured MSRV 1.89 (independent of `agents-hub-nshm`'s `nsh-core` floor) · Apache-2.0.
+## Minimal example
+
+This example discovers installed harnesses, opens the first runtime that admits an `agentic` profile, runs one turn, and closes the session with a reclaim proof. Add `tokio` with the `macros` and `rt-multi-thread` features to your binary.
+
+```rust
+use std::time::Duration;
+
+use agents_hub::{AgentsHub, Discovered, SessionOptions, TurnFrame, TurnRequest};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let hub = AgentsHub::new().with_cwd(std::env::current_dir()?);
+    let report = hub.discover_default().await?;
+
+    for (_, verdict) in report.candidates {
+        let Discovered::Verified(runtime) = verdict else { continue };
+        let options = SessionOptions::new(hub.cwd())
+            .with_timeout(Some(Duration::from_secs(60)));
+        let session = match hub.open_session(&runtime, options).await {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("open refused: {}", error.code.as_str());
+                continue;
+            }
+        };
+        let mut frames = Vec::<TurnFrame>::new();
+        let result = session
+            .turn(TurnRequest::Agentic { prompt: "Reply with OK".to_owned() }, &mut frames)
+            .await;
+        let proof = session.close().await?;
+        let outcome = result?;
+        println!("stop={:?} frames={} reclaim={:?}", outcome.stop, frames.len(), proof.class());
+        break;
+    }
+    Ok(())
+}
+```
+
+`SessionOptions::new` defaults to `SessionProfile::Agentic` and `PermissionMode::DenyAll`. An empty `cwd` passed to `open_session` uses `hub.cwd()`. See the [Rust quickstart](https://github.com/42ch-dev/agents-hub/blob/main/docs/quickstart-rust.md) for a walkthrough that checks `supported_profiles` and handles turn refusals explicitly.
 
 ## Features
 
-`default = ["all-drivers"]` enables every built-in driver out of the box. Use
-`default-features = false` for the slim kernel-only build, or enable the drivers you
-need individually:
+`default` enables `all-drivers`. Use `default-features = false` to build only the kernel, then enable the drivers you need.
 
-| Feature | Description |
+| Feature | Driver |
 |---|---|
-| `default = ["all-drivers"]` | Every built-in driver: `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot` and `pi-rpc`. |
-| `acp` | Agent Client Protocol over stdio driver. |
-| `claude` | Native Claude Code SDK driver. |
-| `codex` | Native Codex app-server driver. |
-| `dsh` | Native DeepSeek Harness SDK driver. |
-| `omp-rpc` | `omp --mode rpc` PureReasoning driver. |
-| `omp-structured-shot` | **Experimental.** `omp --mode json` StructuredShot driver over the `headless` transport. |
-| `pi-rpc` | Pi JSONL RPC driver. |
-| `all-drivers` | Enables `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot` and `pi-rpc`. |
+| `acp` | ACP over stdio. |
+| `claude` | Claude Code SDK. |
+| `codex` | Codex app-server. |
+| `dsh` | DeepSeek Harness SDK. |
+| `omp-rpc` | `omp --mode rpc` PureReasoning. |
+| `omp-structured-shot` | Experimental. `omp --mode json` StructuredShot over the `headless` transport. |
+| `pi-rpc` | Pi JSONL RPC. |
+| `all-drivers` | Enables all seven drivers above. |
 
-`agents-hub-nshm` exposes the same `all-drivers` feature, forwarding each driver
-feature to `agents-hub`, while keeping `default = []` for a slim build.
+The embedded `harnesses.json` manifest uses schema version 2 and declares 26 hosts with 28 execution-profile bindings. Opening a profile whose driver feature is disabled returns `UNSUPPORTED`, and the refusal names the Cargo feature that supplies the driver.
 
-The crate embeds `harnesses.json` (schema version 2), which declares 26 built-in
-hosts with 28 ordered profile bindings and optional host-level read-only catalog
-bindings: 22 bindings use `acp`, 3 use `native_sdk` (`claude`, `codex`, `dsh`), 2 use
-`rpc` (`omp`, `pi`), and 1 uses `headless` (`omp-structured-shot`). Discovery verifies
-one executable per host and issues one runtime handle; `omp` exposes `agentic` (ACP),
-`pure_reasoning` (`omp-rpc`) and `structured_shot` (`omp-structured-shot`) from one
-handle. Production driver launches use the ambient host `HOME` inherited from the
-caller; there is no loopback URL inference, isolated `HOME`, synthetic `models.yml`
-or `debug_assertions` behavior in published drivers. Opening a session for a profile
-whose binding transport has no enabled driver, or that the driver does not admit,
-returns `UNSUPPORTED`; a missing-driver refusal names the Cargo feature that supplies
-the driver.
+## Session profiles and options
 
-## Credentials, host authentication and process-environment disclosure
+Sessions run under one of three profiles:
 
-`agents-hub` inherits the caller process environment on every driver spawn and does
-not isolate unrelated environment secrets from the spawned agentic harnesses and
-tools: a child sees every variable the caller holds, secrets included. In Native
-Shell apps this native child inheritance is not filtered by the `nsh.json` JavaScript
-`process.env` allowlist. Callers own process-environment hygiene, and a caller who
-wants isolation controls the environment it launches `agents-hub` with.
+- `agentic`: multi-turn tool sessions on `acp`, `claude`, `codex`, `dsh`, and `pi-rpc`. Requests use `TurnRequest::Agentic { prompt }`.
+- `pure_reasoning`: sealed single-turn reasoning on `omp-rpc`. Requests use `TurnRequest::PureReasoning(PureReasoning)` with an explicit consent `Destination` and output schema. A prelude seal checks the destination and session state before sending any prompt.
+- `structured_shot`: structured-output tasks on `codex` and `omp-structured-shot` (Experimental). Requests use `TurnRequest::StructuredShot(StructuredShotTask::new(prompt, output_schema))`.
 
-Authentication is proven by the host alone. A harness authenticates from its own
-stored configuration or from the inherited caller environment, and the kernel
-observes only host-owned probe, handshake or turn outcomes. Rust
-`ProbeReport.host_auth` and `ProfileBindingAdaptation.host_auth`, and the Native Shell
-projection, use `HostAuthStatus::{Unobserved, Ready, Unavailable}`. Rust exposes
-`AgentsHub::host_auth_status_for(runtime, profile)` for the binding's recorded state.
-Authentication unavailability is never `CapabilitySupport::ProtocolUnsupported`.
+`SessionOptions.timeout` is the only overall turn deadline. Zero or unrepresentable values return `INVALID_INPUT`, and any positive `Duration` is accepted with no fixed upper cap. `SessionOptions.model` is admitted on `agentic` and `structured_shot` when the driver supports model selection, and is rejected with `INVALID_INPUT` on `pure_reasoning`.
 
-Recognized authentication failures return `HOST_AUTH_UNAVAILABLE` with a constant
-per-host message naming the host's own login step or the caller environment; no child
-output is copied into `Refused.message`. Classification has two tiers:
+`Session::turn` accepts any `FrameSink`, including `()`, `Vec<TurnFrame>`, closures `FnMut(TurnFrame) -> Result<(), Refused> + Send`, and mutex-wrapped frame vectors. Failed turns return `Err(Refused)` and never use a special stop variant. Always await `session.close()` and inspect its `ReclaimProof`. If an unreclaimed process tree is dropped, the kernel's `Drop` guard kills the process group as a fallback.
 
-- Strictly structured-code-only drivers: `acp` maps only JSON-RPC `-32000
-  AuthRequired`; `codex` maps only structured `codexErrorInfo: unauthorized` from a
-  terminal turn error, non-retrying error notification or JSON-RPC error `data`.
-  Neither reclassifies arbitrary peer text or `TIMEOUT`.
-- Sanitized error-frame / drained-stderr drivers: `pi-rpc`, `dsh` and `omp-rpc`
-  classify explicit auth-rejection RPC error frames; `dsh`, `omp-rpc` and
-  `omp-structured-shot` also classify bounded drained-stderr auth-failure diagnostics.
-  The result is a sanitized `HOST_AUTH_UNAVAILABLE` with a constant per-host message
-  and zero child output copied into `Refused.message`.
+## Permission modes
 
-`claude` has no auth-specific classifier yet; authentication failure can surface as
-`PROTOCOL_ERROR` or `TIMEOUT`. Installed `omp` ACP can remain a generic
-`PROTOCOL_ERROR` (about 2 ms, no `-32000`) and installed `codex` can remain `TIMEOUT`
-(80–90 s, no `unauthorized` event); these are host limitations, not passes. Installed
-`pi` returns deterministic `HOST_AUTH_UNAVAILABLE`, while installed `dsh` probes report
-`HostAuthStatus::Ready` and an agentic turn can still return `PROTOCOL_ERROR` with 0
-frames and clean reclaim.
+`PermissionMode` is closed to three values:
 
-Across all drivers, the kernel never inspects credential files or host config files to
-guess auth, never reclassifies `TIMEOUT` as `HOST_AUTH_UNAVAILABLE`, and never echoes
-child stderr, peer text, argv, environment values or host paths into `Refused.message`.
-Successful turns move auth-dependent drivers to ready; `Unobserved` evidence never
-overwrites a recorded ready or unavailable state.
+- `DenyAll` (default) rejects every permission request the driver routes.
+- `AllowAll` accepts permission requests the driver routes. On an `agentic` session, `AllowAll` requires `permission_policy` support (`acp` or `codex`) and otherwise returns `UNSUPPORTED` before spawn.
+- `Default` fails closed on ACP by selecting a reject option, or cancelling when no reject option is offered. Codex sets `approval_policy: OnRequest` and declines or denies requests under both `DenyAll` and `Default`. Only `AllowAll` accepts Codex permission requests. Drivers without permission routing (`claude`, `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc`) preserve host or SDK defaults.
 
-## Sessions, timeouts and model selection
+On non-agentic profiles, `AllowAll`, `resume`, and MCP servers return `INVALID_INPUT`. Read the [permission mode rules](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#permission-modes) for the full policy.
 
-`SessionOptions.timeout` is the sole overall turn deadline for hub, NSHM and direct
-`Driver::open` calls. One shared admission validator checks profile, permission
-mode, model, resume, MCP servers and timeout before any spawn: zero timeout is
-rejected with `INVALID_INPUT`, any positive `Duration` is accepted with checked
-deadline arithmetic and no upper cap, and the bound is enforced exactly once.
-There is no per-task deadline field on `StructuredShotTask` or NSHM
-`TurnRequestView`; drivers keep only protocol-step budgets (handshake,
-acknowledgement, cancel, reclaim, close). Custom drivers use the public
-`open_bounded` helper; no public `open_raw` exists.
+## Security and credentials
 
-`PermissionMode` is closed to `DenyAll` (default), `AllowAll` and `Default` (NSHM
-`"default"`). ACP fails closed for `Default` by selecting a reject option, or cancelling
-when no reject option is offered. Native drivers preserve host/SDK default behavior.
-There are no JavaScript permission callbacks.
+- The kernel never reads, maps, injects, or logs provider credentials or credential files.
+- Driver children inherit the caller process environment unchanged. You own environment hygiene before launching your process.
+- Hosts own authentication through their stored login or inherited environment. Recognized authentication failures return `HOST_AUTH_UNAVAILABLE` with a constant per-host message and no child output in `Refused.message`. `AgentsHub::host_auth_status_for` reports the recorded `HostAuthStatus`.
 
-`SessionOptions.model` (and NSHM `ContractView.model`) is admitted on both `Agentic`
-and `StructuredShot` sessions and rejected with `INVALID_INPUT` on `PureReasoning`.
-It requires the driver's `supports_model_selection()`: `codex`,
-`omp-structured-shot`, `dsh` and `claude` report `true`, while `acp`, `omp-rpc` and
-`pi-rpc` report `false`. `ModelSelection.provider` is an optional exact catalog
-provider identifier; `None` means the runtime default. One shared admission rule
-rejects `provider: Some(_)` on a driver whose protocol cannot carry it instead of
-ignoring it, and no synthetic provider alias exists. Codex's `codex_model_list`
-catalog queries `modelProvider/list` after `initialize`, then paginated `model/list`
-for the default and additional configured providers. A `-32601` response falls back
-once to `config/read`, using `config.model_provider` or `openai`; catalog provider IDs
-come from the host, never a synthetic `codex` provider. `ProfileBindingAdaptation`
-carries the driver result as `supports_model_selection`, and NSHM projects it as
-`ProfileBindingView.supportsModelSelection`. `dsh` resolves its default model
-dynamically via `dsh --profile sdk --dump-config` with sanitized `PROBE_FAILED` on
-failure; `omp-rpc` keeps the 8-step prelude seal and has a prompt-free auth probe.
-ACP keeps `30s` session-new and `45s` handshake protocol-step budgets. External SDK
-dependencies use SemVer caret ranges rather than exact `=` pins.
-
-## omp StructuredShot (Experimental)
-
-`omp-structured-shot` is **Experimental** in every kernel-owned surface. Its
-`output_schema` support level remains `Supported` because the driver implements
-schema-constrained output; Experimental is a documentation label and not a support
-level. The driver supports model selection (`--model`, no-fallback overlay,
-multi-`agent_end` retry recovery, sanitized drained stderr) over the ambient host
-`HOME`; each turn's private `TurnGuard` holds only the schema file, config overlay
-and a temporary working directory. Only an outer `result.details.status` of
-`"success"` with terminal `details.data` completes a turn; that data is returned
-verbatim without reclassifying an inner `status`. Missing data, non-terminal section
-yields, `aborted`, malformed status, `isError: true` and exit `4` without a valid
-yield are sanitized `PROTOCOL_ERROR` refusals; key count is never used. The yield
-contract is proven by deterministic fixtures until the separately authorized live
-run.
-
-## Minimal usage
-
-```rust
-use agents_hub::discovery::Discovery;
-use agents_hub::{AgentsHub, PermissionMode, SessionOptions};
-
-let manifest = Discovery::builtin_manifest().expect("built-in manifest parses");
-assert_eq!(manifest.version, 2);
-assert!(!manifest.entries.is_empty());
-
-let hub = AgentsHub::new().with_cwd(std::env::temp_dir());
-let options = SessionOptions::new(hub.cwd());
-assert_eq!(options.permission_mode, PermissionMode::DenyAll);
-```
-
-Discovery and manifest inspection work in both full and slim builds; capability,
-profile, probe and catalog queries resolve through host bindings and registered
-drivers. `ProbeEnv::current()` and `hub.discover_default()` supply the default
-caller discovery environment; `open_session` defaults an empty working directory to
-`hub.cwd()`. Public input and extension types that carry `#[non_exhaustive]`
-provide `::new()` and `with_*()` builders or remain constructible plain-data structs.
-The kernel never reads or logs an environment value from a secret; tool input
-payloads, tool names and model text frames pass through faithfully, with only
-opaque metadata validated at the NSHM boundary.
-
-## Development-only Mock and fixtures
-
-Mock, scripted-latency, loopback and fixture-process behavior lives in the
-non-published `crates/agents-hub-dev` crate (`publish = false`), which reaches the
-kernel only through the public `Driver` trait, `AgentsHub::with_drivers` /
-`register_driver`, manifest `Entry` and `VerifiedRuntime::verify`, plus the
-Rust-only NSHM extra-driver constructor. Published crates and packages contain no
-`fixture` feature, latency binary, `ScriptedDriver`, magic latency profile or test
-seams; the Workbench uses the development crate for its Mock backend in development
-and test builds.
+Read [credentials and process environment](https://github.com/42ch-dev/agents-hub/blob/main/docs/concepts-and-security.md#credentials-and-process-environment) for the authoritative security policy.
 
 ## Documentation
 
@@ -191,6 +102,4 @@ and test builds.
 
 ## License
 
-Apache-2.0. See the repository
-[LICENSE](https://github.com/42ch-dev/agents-hub/blob/main/LICENSE) and
-[NOTICE](https://github.com/42ch-dev/agents-hub/blob/main/NOTICE).
+Apache-2.0. See the repository [LICENSE](https://github.com/42ch-dev/agents-hub/blob/main/LICENSE) and [NOTICE](https://github.com/42ch-dev/agents-hub/blob/main/NOTICE).

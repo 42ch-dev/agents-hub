@@ -1,6 +1,9 @@
 # agents-hub desktop acceptance workbench
 
-Interactive Native Shell 0.10 desktop workbench for the `agents-hub` opaque runtime boundary. It discovers runtimes, inspects negotiated capabilities, probes runtimes, and runs interactive Agentic, PureReasoning and Structured Schema Shot sessions with live streaming frames, structured refusals, and full reclaim proofs.
+This Native Shell 0.10 desktop app exercises the `agents-hub` opaque runtime boundary.
+It discovers runtimes, inspects profile bindings, probes runtimes, and runs Agentic,
+PureReasoning, and Structured Schema Shot sessions with streaming frames, structured
+refusals, and reclaim proofs.
 
 ## Run
 
@@ -11,15 +14,25 @@ nsh test --release
 nsh dev
 ```
 
-`nsh dev` launches the native macOS host with hot reload.
+`nsh dev` launches the native desktop host with hot reload on macOS and Linux.
 
-## Design baseline and theme
+## Design and theme
 
-`DESIGN.md` (Light) and `DESIGN.dark.md` (Dark) at the repository root define the shared token contract; `apps/workbench/nsh.json` mirrors both palettes under `"theme"."cssVars"`. Components read token names through `token()` in `src/theme/tokens.ts` (no raw hex literals in `src/components/**` or `src/theme/**`), and the localized header toggles `id:theme-light` and `id:theme-dark` call `setColorScheme()` so every panel repaints. The tracked `design/prototype-r3.html` and its derived `design/design-fixture.json` are the design source; `node apps/workbench/scripts/derive-design-fixture.mjs --check` verifies the fixture has not drifted.
+The repository-root `DESIGN.md` (Light) and `DESIGN.dark.md` (Dark) files define the
+shared token contract. `nsh.json` mirrors both palettes under `theme.cssVars`.
+Components read tokens through `token()` in `src/theme/tokens.ts` instead of raw hex
+literals in `src/components/**` or `src/theme/**`. The header buttons
+`id:theme-light` and `id:theme-dark` call `setColorScheme()` so every panel repaints.
 
-## Zero-cost loopback helper
+`design/prototype-r3.html` and its derived `design/design-fixture.json` are the design
+source. From the repository root, run
+`node apps/workbench/scripts/derive-design-fixture.mjs --check` to check for drift.
 
-`scripts/loopback-server.ts` is a standalone `127.0.0.1`-only SSE helper that speaks the deterministic OpenAI/Anthropic frames used by `crates/agents-hub-loopback`. It is not linked into any crate.
+## Loopback helper and zero-cost mode
+
+`scripts/loopback-server.ts` is a standalone `127.0.0.1`-only SSE helper. It speaks
+the deterministic OpenAI and Anthropic frames used by `crates/agents-hub-loopback` and
+is not linked into any crate.
 
 ```sh
 cd apps/workbench
@@ -27,60 +40,196 @@ bun scripts/loopback-server.ts
 # LOOPBACK_READY http://127.0.0.1:43117/v1 model=synthetic-model
 ```
 
-In the workbench, choose **Loopback / Mock (zero-cost)**, select the dev `omp-loopback` runtime (registered when `AGENTS_HUB_LOOPBACK_PROGRAM` is set), choose `pure_reasoning`, and keep the pre-filled consent (`provider=loopback`, `modelId=synthetic-model`, `api=openai-completions`, `baseUrl=http://127.0.0.1:43117/v1`). The Provider & Models catalog may show the runtime's configured models, but loopback prefill stays active unless you explicitly choose another entry. No credentials or external network calls are used.
+To run a local turn against the helper:
 
-The app grants only `${dataDir}` filesystem writes and the optional `AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and `AGENTS_HUB_LOOPBACK_PROGRAM` environment variables. The first two pre-fill the loopback base URL and model. `AGENTS_HUB_LOOPBACK_PROGRAM` is dev-only: it points at the loopback wrapper executable so `DevAgentsHub` can register the non-published `omp-loopback` runtime through the existing extra-runtime path.
+1. Start the helper and open the workbench.
+2. Choose **Loopback / Mock (zero-cost)** and select the `omp-loopback` development
+   runtime. The workbench registers this runtime when `AGENTS_HUB_LOOPBACK_PROGRAM`
+   is set.
+3. Choose `pure_reasoning` and keep the pre-filled consent values
+   (`provider=loopback`, `modelId=synthetic-model`, `api=openai-completions`,
+   `baseUrl=http://127.0.0.1:43117/v1`).
 
-## Manifest
+The catalog may list other models, but the loopback prefill stays active unless you
+choose another entry. This flow makes no external network calls and uses no
+credentials.
 
-`nsh.json` enables `all-drivers` in `agents-hub-nshm`, with the minimal capabilities above, and declares `locales: ["en", "zh-CN"]`. The manifest also lists the non-published `agents-hub-dev` crate (`publish = false`) as an unconditional dependency bundled in every Workbench build, so its Native Shell module (`DevAgentsHub`/`DevSession`, scripted dev runtime, script plan fake, and optional latency runtime) is linked into all builds. At runtime, production builds open only the published `agents-hub-nshm` `AgentsHub.open(...)` boundary; the store selects `DevAgentsHub.open(...)` only when `appInfo().development` is true or the host passes `devBackend: true`.
+The app grants only `${dataDir}` filesystem writes and three optional environment
+variables. `AGENTS_HUB_LOOPBACK_BASE_URL` and `AGENTS_HUB_LOOPBACK_MODEL` prefill the
+loopback destination. `AGENTS_HUB_LOOPBACK_PROGRAM` points to the loopback wrapper
+executable so `DevAgentsHub` can register `omp-loopback` through the extra-runtime
+path.
 
-`omp-structured-shot` forwards the headless `omp` StructuredShot driver (`omp_structured_shot`), which declares `outputSchema` as `Supported` and supports `model_selection`. That support is backed by deterministic fixture evidence (with `--model` selection, no-fallback overlay, multi-`agent_end` retry recovery, `result.details` envelope unwrapping, and sanitized stderr). Codex `list_models` discovers real host provider IDs through `modelProvider/list` plus paginated `model/list`, with a `-32601` fallback to `config/read`; the Workbench forwards the selected catalog provider and model without a synthetic `codex` provider. Installed-host evidence and limits are recorded in the changelog rather than asserted here.
+## Manifest and backend selection
 
-In **Real (default)** mode, opening a `structured_shot` session forwards the selected catalog model (`contract.model = { provider?, modelId }`) when the matched `ProfileBindingView.supportsModelSelection` is `true` and a model ID is selected.
+`nsh.json` enables `all-drivers` on `agents-hub-nshm` and declares
+`locales: ["en", "zh-CN"]`. It also depends on the non-published `agents-hub-dev`
+crate (`publish = false`), which bundles `DevAgentsHub`, `DevSession`, and the
+scripted development fixtures into every Workbench build.
 
-## Source layout
+At runtime, the store opens sessions through the published `agents-hub-nshm`
+`AgentsHub.open(...)` boundary by default. It selects `DevAgentsHub.open(...)` only
+when `appInfo().development` is `true` or `host.params.devBackend` is `true`.
 
-`App.tsx` mounts `src/workbench.tsx`, which composes `src/store/create-store.ts`, `src/helpers/{capabilities,format}.ts`, `src/theme/{tokens,styles}.ts`, and `src/components/{sidebar,catalog,inspector,console,common}/`.
+`omp-structured-shot` drives the headless `omp` StructuredShot profile. It is an
+**Experimental** driver and reports `outputSchema` as `Supported` and model selection
+as supported, backed by deterministic fixture tests. Codex `listModels` reads real
+provider IDs through `modelProvider/list` and paginated `model/list`, with a `-32601`
+fallback to `config/read`. The workbench forwards the selected catalog provider and
+model without inventing a synthetic `codex` provider.
+
+In **Real (default)** mode, opening a `structured_shot` session forwards the selected
+catalog `model` when `ProfileBindingView.supportsModelSelection` is `true` and you
+selected a model ID. StructuredShot sessions pass `timeoutMs: 30_000`, and turns have
+no separate request-level deadline field.
+
+## How the UI works
+
+### Profile filter and sidebar
+
+The `id:profile-selector` control filters the sidebar by `All`, `Agentic`,
+`Structured Schema Shot`, or `Pure Reasoning` through buttons named
+`id:profile-filter-<filter>`. In `All`, `runtimeProfileGroups` lists each discovered
+runtime once under its first declared profile. A specific profile tab shows only
+runtimes whose `AdaptationView.supportedProfiles` includes that profile. Selecting a
+filter calls `store.setProfileFilter(next)` without changing the Console session
+profile or the model catalog.
+
+### Discovery and adaptation states
+
+Discovery runs on launch, and Refresh runs it again. `Runtimes` starts expanded with
+canonical entry names, `rt_` handle prefixes, and adaptation tags. `Not installed`
+starts collapsed under `id:bucket-notInstalled-toggle`. The sidebar merges `untrusted`
+and `probeFailed` rows into one conditional `Needs attention` group
+(`id:bucket-attention`) that appears only when matching rows exist. Each attention row
+shows a localized cause and next action, and Retry re-runs discovery.
+
+`DiscoveryView.adaptations` supplies the `Ready`, `Unadapted`, and `Probe failed` tags
+and the three-item legend `id:adaptation-legend`. Selecting an unverified row clears
+any prior runtime handle, session results, catalog target, and loopback autofill.
+
+- `Ready` keeps all controls available, but individual capabilities still follow
+  their reported support levels.
+- `Unadapted` disables Probe.
+- `Probe failed` offers `Retry Probe` for `discovery_probe_failed` and keeps Probe
+  disabled for `untrusted_file`.
+- `notInstalled` and `Needs attention` selections disable the Interactive Session
+  Console card and the Permission mode selector.
+- The Permission mode selector is also disabled outside the `agentic` profile.
+- When `catalogRefusal.code` is `"UNSUPPORTED"`, the Provider and Model card is
+  disabled and shows an `Unsupported` tag.
+
+### Runtime inspector and probe
+
+The Inspector reads `hub.inspectProfile(runtime, profile)` and
+`AdaptationView.profileBindings` for the selected binding and profile. It renders
+per-profile capability rows from `capabilities` and `support` plus the profile-scoped
+`pureReasoningSupport` or `structuredShotSupport` metadata. You can still inspect an
+`unadapted` binding on a multi-binding host through the binding selector without
+losing `supportedProfiles`.
+
+- Agentic shows `streaming`, `cancel`, `permissionPolicy`, `mcpInjection`, and `resume`.
+- Pure Reasoning shows `streaming`, `zeroToolSeal`, and `destinationAttestation`.
+- Structured Schema Shot shows `streaming`, `cancel`, and `outputSchema`.
+
+Deadline enforcement belongs to the session `timeoutMs` setting and is not a
+capability row. Each row shows a localized category tag and keeps technical capability
+IDs in its tooltip. `unobserved` means the driver declares the capability, but the
+current runtime has not confirmed it. Probe calls `hub.probeFor(runtime, profile)` and
+renders a `ProbeView` or `RefusalView` card with its own profile-scoped task rows. The
+collapsed `id:capability-table-toggle` expands a four-column explanation table built
+by `capabilityTableRows(profile)`.
+
+### Execution modes
+
+**Real (default)** uses discovered runtimes. **Loopback / Mock (zero-cost)** allows the
+built-in `fixture-scripted` runtime and any discovered runtime whose
+`supportedProfiles` includes `pure_reasoning`. For non-fixture runtimes in loopback
+mode, `LOOPBACK_PROFILE_PREFERENCE` selects and locks `pure_reasoning` with a
+`127.0.0.1` or `localhost` destination. Runtimes that are neither scripted nor
+`pure_reasoning`-capable cannot open a session or send a turn in zero-cost mode.
+
+### Provider and model catalog
+
+Provider and Models loads `hub.listModels(runtime)` independently of the active
+execution profile. When `AdaptationView.catalogAvailable` is `false`, loading skips
+spawning and reports `UNSUPPORTED`. When a catalog source is known, `id:catalog-source`
+displays it.
+
+The `id:catalog-picker` master-detail picker has a provider rail on the left and model
+rows (`id:catalog-model-<provider>-<modelId>`) on the right. `id:catalog-search`
+searches provider and model IDs across all providers without discarding your committed
+selection. `id:catalog-target-summary` always shows the selected target, and
+`id:catalog-destination-info` shows the read-only destination fields.
+
+The four `consent-*` inputs appear only in Customize mode for a customizable,
+catalog-available host. Read-only catalogs show `catalog-readonly` instead.
+
+### Permission modes and session console
+
+For `agentic` sessions, `none`, `allowAll`, and `denyAll` map to
+`ContractView.permissionMode`. Choosing `none` omits the field so the kernel applies
+its default `DenyAll` policy. Read the [permission mode
+rules](../../docs/concepts-and-security.md#permission-modes) for driver behavior.
+
+`allowAll` is enabled only when the Console profile is `agentic` and
+`consoleCapabilities.permissionPolicy` from `hub.inspectProfile` is `true`. Switching
+the Console profile through `store.setProfile(next)` reloads `consoleCapabilities`
+and resets `allowAll` to `none` if the new profile lacks `permissionPolicy`.
+
+The Interactive Session Console provides a profile selector, Open and Close Session
+buttons, prompt input, Send, Cancel, a frame feed, and refusal cards. The feed inside
+`id:event-feed-scroll` preserves frame order and retains up to `MAX_FRAMES = 500`
+frames. The console displays the `TurnOutcomeView` stop reason, the full
+`ReclaimProofView` on close, and localized `RefusalView` cards. The open-session badge
+shows the opened profile and effective permission mode. `structured_shot` turns send
+`outputSchema` and use the session `timeoutMs: 30_000` deadline.
 
 ## Localization
 
-`locales/en.yml` and `locales/zh-CN.yml` (`_version: 1`) provide the English and Simplified Chinese dictionaries; `nsh check` generates typed `t()` keys in `.nsh/types/nsh/translations.d.ts`. The header exposes `id:language-en` and `id:language-zh-CN` toggles that call `setLocale` reactively while keeping every `testID` and protocol literal (`agentic`, `pure_reasoning`, `structured_shot`, `none`, `allowAll`, `denyAll`, `UNSUPPORTED`, `ReclaimProofView`, `TurnOutcomeView`, `ProbeView`, etc.) untranslated. `RefusalCode`, `readonly_reason`, `AdaptationReason`, Inspector task labels, reason categories, header status and capability-table copy are localized in both locales.
+`locales/en.yml` and `locales/zh-CN.yml` (`_version: 1`) provide the English and
+Simplified Chinese dictionaries. `nsh check` generates typed `t()` keys in
+`.nsh/types/nsh/translations.d.ts`. The header buttons `id:language-en` and
+`id:language-zh-CN` call `setLocale`. Test IDs and protocol literals such as
+`agentic`, `pure_reasoning`, `structured_shot`, `allowAll`, `denyAll`, `UNSUPPORTED`,
+and `RefusalCode` values stay untranslated.
 
-## What the UI covers
+## Source layout
 
-- **Profile selector and grouped sidebar**: the sidebar opens with a top-level `id:profile-selector` (`All` | `Agentic` | `Structured Schema Shot` | `Pure Reasoning`, buttons `id:profile-filter-<filter>`) that filters hosts from the merged DTO (`AdaptationView.supportedProfiles`). In `All`, `runtimeProfileGroups` renders each discovered runtime once under its primary (first declared) Profile without secondary Profile pills; a specific Profile tab filters strictly to hosts whose `supportedProfiles` includes that Profile (for example `omp` appears in `Agentic`, `Pure Reasoning`, and `Structured Schema Shot`). The Inspector keeps its own supported-Profile badges for the selected host. Changing the sidebar filter calls `store.setProfileFilter(next)` so the Inspector reloads per-profile data immediately without disturbing the Console session profile or host catalog. Grouping, counts, `Not installed`, and conditional `Needs attention` all follow the active Profile.
-- **Discovery panel**: auto-discovers on launch; Refresh re-runs discovery; renders localized `Runtimes` grouped by Profile, `Not installed` and conditional `Needs attention` groups with canonical entry names, opaque handle prefixes (`rt_xxxxxxxx…`), and per-entry adaptation tags. `Runtimes` stays expanded; `Not installed` is a `nsh/base` `Collapsible` collapsed by default (`id:bucket-notInstalled-toggle` with accessible expanded state and count) whose rows appear only after expanding. `untrusted` and `probeFailed` are not top-level labels: `attentionRows` merges and deduplicates them into one `Needs attention` group (`id:bucket-attention`) shown only when the filtered rows are non-empty. Each attention row shows the entry, aliases, localized plain-language cause and remediation (unsafe file permissions -> fix permissions and Refresh with no Retry; startup handshake failed -> Retry re-runs discovery).
-- **Adaptation status and disabled matrix**: each discovery item and the selected runtime inspector show an adaptation tag from `DiscoveryView.adaptations` (`Ready`, `Unadapted`, `Probe failed`) with user-facing reason copy in the tag's tooltip/selected inspector panel and a compact single-row `id:adaptation-legend` of the three tags with `!` hint tooltips. Every sidebar row is selectable into an inspection state that carries only the entry/spelling and adaptation facts, clears any prior runtime handle, capabilities, capability support, probe result, catalog target, frames, outcome, reclaim proof and refusals, and never autofills a loopback destination. `Ready` disables nothing. Ready reason copy means the driver is registered and the runtime was discovered; it does not imply every capability is available, and per-capability support is shown in the Inspector task list. For `notInstalled` and `Needs attention` (`untrusted_file` / `discovery_probe_failed`) inspection selections the complete Interactive Session Console card (profile selector, Open/Close Session, prompt input, Send, Cancel), the Permission mode selector, and the Provider & Model availability-gated controls are disabled; Permission mode is also disabled whenever the profile is not `agentic`. `Unadapted` disables Probe. `Probe failed` keeps Probe enabled as `Retry Probe` only for `discovery_probe_failed`; an `untrusted_file` probe failure keeps Probe disabled and never offers `Retry Probe`. A `catalogRefusal.code === "UNSUPPORTED"` disables the entire Provider & Model card (Refresh, Customize, the four destination inputs and search) and shows an `Unsupported` status tag; unavailable inspection selections show `Unavailable`. A `Ready` selection shows `Ready`.
-- **Runtime inspector and probe**: the Inspector consumes the v2 per-binding and per-profile contract (`AdaptationView.profileBindings`, `ProfileBindingView`, `StructuredShotSupportView`, `PureReasoningSupportView`, `CapabilitySupportView`, `SessionProfileView`, `ProbeView.profile` / `support` / `pureReasoningSupport` / `structuredShotSupport`, `hub.inspectProfile(runtime, profile)`, `discovery.adaptations[].supportedProfiles`, `hub.probeFor(runtime, profile)`). Its header shows `Supported profiles` badges (`id:inspector-profile-badges`, `id:inspector-profile-badge-<profile>`) for the host's DTO `supportedProfiles`; the binding selector resolves the active Profile via `resolveInspectorProfile(profileFilter, supportedProfiles, adaptation)` so partial-driver multi-binding hosts can still inspect an `unadapted` binding row without blanking `supportedProfiles` or showing a red `capabilityError` card. Inside `selected-adaptation-box`, `id:inspector-binding-meta` renders the matched binding, profile, and driver (or `driver: none`), and reflects that binding row's status and reason honestly. Agentic renders exactly the five core rows (`streaming`, `cancel`, `permissionPolicy`, `mcpInjection`, `resume`), Pure Reasoning renders `streaming` + `zeroToolSeal` + `destinationAttestation`, and Structured Schema Shot (`structured_shot`) renders `streaming` + `cancel` + `outputSchema` directly from `StructuredShotSupportView` (no synthesized `structured_shot` assumptions and no `deadline` capability row; deadline enforcement lives in the session-level `timeoutMs: 30_000` contract, not as a support-capability row). Each row (`id:cap-<key>`) shows a category tag (`id:cap-reason-<key>`): Supported is a green check; `Not implemented yet (planned)` and `Not possible with this runtime's protocol` are neutral grey; `Not confirmed on this machine — click Probe` (`unobserved`) is amber; `Not installed` is grey for non-installed inspection rows; red `Failed on this machine` is reserved for actual failures (with localized cause under `id:inspector-task-cause`). `driver_not_registered` rows (inspection or partial-binding) render neutral `Not implemented yet (planned)` tasks and a not-ready 0 of 5 (Agentic) status. For selected runtimes, `id:inspector-status` shows `Ready to chat · N of M capabilities` only when streaming support is `supported` (otherwise the localized not-ready copy), where M is the active Profile's row count; failed and not-installed overrides force `Not ready to chat · 0 of M capabilities`. Technical capability ids appear only in row tooltips. Probe shows a live `ProbeView` or structured `RefusalView` card, displays `id:probe-profile` from `ProbeView.profile`, and renders its own Profile-scoped task list (`id:probe-cap-<key>` / `id:probe-cap-reason-<key>`) from `ProbeView.support`, `ProbeView.pureReasoningSupport` and `ProbeView.structuredShotSupport` regardless of subsequent sidebar filter changes. The default-collapsed `nsh/base` `Collapsible` (`id:capability-table-toggle` / `id:capability-table`) expands a four-column user-language table (`Task`, `Current state`, `What you can do`, `What you cannot do`) for the active Profile's rows from `capabilityTableRows(profile)` with the same support categories and technical ids in tooltips only.
-- **Execution mode**: **Real (default)** uses real discovered runtimes; **Loopback / Mock (zero-cost)** allows the built-in `fixture-scripted` runtime and any discovered runtime whose DTO `supportedProfiles` includes `pure_reasoning` (such as local `omp`, which binds `agentic`, `pure_reasoning` and `structured_shot` through ACP, RPC and headless bindings) with a `127.0.0.1`/`localhost` loopback destination for non-fixture `pure_reasoning`. Switching to zero-cost clears a non-loopback-eligible real runtime selection; for non-fixture runtimes in loopback mode, `LOOPBACK_PROFILE_PREFERENCE` prefers and locks `pure_reasoning` (so `agentic` and `structured_shot` stay disabled on `omp` in loopback mode). Real runtimes that are neither fixture-scripted nor `pure_reasoning`-capable cannot open a session or send a turn in zero-cost mode (guarded in state transitions and at Open Session/Send, with explicit copy); fixture-scripted `agentic` permission-mode demos, `pure_reasoning`, and loopback pure-reasoning-capable runtimes remain available.
-- **Provider & Models**: populated from host-level `hub.listModels(runtime)` independent of the active execution profile, with a Refresh button. When `AdaptationView.catalogAvailable` is `false`, loading skips spawning and reports `UNSUPPORTED` cleanly; when `AdaptationView.catalogSource` or `ModelCatalogView.source` is known, `id:catalog-source` displays the host read-only catalog source (`Host read-only catalog · source: <source>` / `主机只读目录 · 来源：<source>`). The picker is a fixed 300-point `minHeight` left-right Master-Detail (`id:catalog-picker`): a bounded 30%-wide (minimum 132-point) left provider rail (`id:catalog-provider-rail`, `id:catalog-provider-scroll`) lists providers with their model counts and active highlight (`id:catalog-provider-<id>`), while the bounded right model list (`id:catalog-scroll`) renders only the active provider's full-width `id:catalog-model-row` rows (`id:catalog-model-<provider>-<modelId>`) with selected style and a `✓` marker; choosing a provider then a model selects the destination in two clicks even for the 381-model catalog. Browsing providers keeps the committed selection and switching providers never changes card height. `id:catalog-search` above the picker searches provider ids and model ids across all providers, narrowing the rail to matching providers and showing the active provider's matching models; clearing it restores the full rail and browsing provider. A persistent `id:catalog-target-summary` always shows `Selected: <provider> / <modelId> · <source>`. A compact read-only `id:catalog-destination-info` line shows provider, model ID, API and Base URL (`Not provided / runtime-managed` for empty values). The four `consent-*` inputs render only inside Customize mode on a customizable, catalog-available host; read-only catalogs show `catalog-readonly` and never render inputs.
-- **Permission mode demo**: `none`, `allowAll` and `denyAll` map to the closed `ContractView.permissionMode` input for `agentic` sessions (`none` omits the field and the kernel applies `DenyAll`). `allowAll` accepts every permission request the driver routes and is enabled strictly when `hub.inspectProfile(runtime, store.profile()).capabilities.permissionPolicy` (stored in `store.consoleCapabilities`) is `true` and the Console profile is `agentic`, independent of the sidebar `profileFilter`; switching the Console profile via `store.setProfile(next)` reloads `consoleCapabilities` and resets `allowAll` to `none` if the new profile lacks `permissionPolicy`.
-- **Interactive session console**: profile selector (`agentic` / `pure_reasoning` / `structured_shot`), Open/Close Session, prompt input, Send, Cancel during an active turn, a live frame feed inside a bounded `id:event-feed-scroll` `Scroll` (frame order preserved, capped at `MAX_FRAMES = 500` retained frames, `seq`/`kind`/detail with `!disposed` guards per frame and no acknowledgement call), `TurnOutcomeView` stop reason, full `ReclaimProofView` on close, and formatted localized `RefusalView` cards. The open-session badge shows the opened profile and effective permission mode (`allowAll` or `denyAll` for `agentic`), and `structured_shot` turns send `outputSchema`, while deadline enforcement uses the session-level `timeoutMs: 30_000` contract without presenting deadline as a support capability.
+- `App.tsx`: mounts `src/workbench.tsx`.
+- `src/workbench.tsx`: composes the workbench panels and session flows.
+- `src/store/create-store.ts`: owns runtime selection, discovery, and session state.
+- `src/helpers/capabilities.ts` and `src/helpers/format.ts`: map support levels and format values.
+- `src/theme/tokens.ts` and `src/theme/styles.ts`: apply theme tokens.
+- `src/components/`: implements the sidebar, catalog, inspector, console, and shared controls.
+- `scripts/loopback-server.ts`: provides the standalone development loopback server.
 
 ## Dev fixture backend and plans
 
-The `fixture-scripted`, `fixture-latency-process`, and script-plan fake live in the non-published `agents-hub-dev` crate (`DevAgentsHub`/`DevSession`). The dev module registers its fake under `"agents-hub"`, and its scripted driver consumes a plan installed by the headless test harness. `nsh test` sets it with:
+The `fixture-scripted` and `fixture-latency-process` runtimes live in the
+non-published `agents-hub-dev` crate, which registers its test driver under
+`"agents-hub"`. The headless test harness installs a script plan with:
 
 ```ts
 await app.fake("agents-hub", "script", ["permission"]);
 ```
 
-Without a script plan, a `fixture-scripted` turn returns an `UNSUPPORTED` refusal card; a no-plan `structured_shot` turn also returns `UNSUPPORTED` (never `end_turn` or `INTERNAL`). The tests in `workbench.test.tsx` exercise the complete fixture paths (`permission` with `allowAll`/`denyAll`, `structured-events`, `attest state`, `catalog customizable`, `catalog unsupported`) through the UI. The optional `fixture-latency-process` runtime appears only when its helper binary is available; otherwise discovery reports it as not installed, and the Workbench keeps its row disabled in Runtimes. For interactive zero-cost turns in `nsh dev`, use the loopback helper with real `omp` and `pure_reasoning`.
+Without a script plan, a `fixture-scripted` turn returns an `UNSUPPORTED` refusal
+card. The tests in `workbench.test.tsx` cover the `permission`, `structured-events`,
+`attest state`, `catalog customizable`, and `catalog unsupported` plans through the
+UI. The `fixture-latency-process` runtime is enabled only when its helper binary is
+installed. For interactive zero-cost turns in `nsh dev`, use the loopback helper with
+real `omp` and `pure_reasoning`.
 
 ## Tests
 
 `workbench.test.tsx` runs under `nsh test --release` and covers:
 
-- Light/Dark theme toggle reactivity (`theme-light` / `theme-dark`) and token-driven panel colors;
-- profile selector/grouping driven by `supportedProfiles` (All | Agentic | Structured Schema Shot | Pure Reasoning, single `codex` row in All without secondary sidebar pills, strict filtering in specific Profile tabs, `omp` under Pure Reasoning, filtered counts, collapsed Not installed and conditional Needs attention);
-- all discovery sidebar states (Runtimes, collapsed Not installed, conditional Needs attention), opaque handle prefixes, compact single-row three-tag legend with grouped tooltip copy, selected-panel copy, disabled-action/hint tooltips, loopback helper inline-only behavior, three Console profile selectors, fixture `ProbeView`, and the support-driven Inspector task list with reason category tags/styles, header status and technical-id tooltips;
-- canonical sidebar helpers and UI for raw and deduplicated `DiscoveryView` payloads (attention merging and untrusted priority, alias aggregation, verified-entry suppression, no `Ready` in non-verified groups, localized labels/cause/remediation, conditional attention group, Retry re-running discovery, canonical counts, alias sub-lines);
-- whole-card disables for inspection selection, `UNSUPPORTED` catalog status tag and disabled card, untrusted Probe never shown as `Retry Probe`, and destination URL validation;
-- `fixture-scripted` permission mode demo for `allowAll` (`end_turn`) and `denyAll` (`cancelled`) with the full `ReclaimProofView`, plus `allowAll` gating by the runtime `permissionPolicy` capability;
-- structured streaming frames from the `fixture-scripted` `structured-events` plan in a bounded `Scroll` with preserved order and `TurnOutcomeView`, the `attest state` `PRELUDE_STATE_MISSING` refusal card, and the 500-frame retained window;
-- model catalog load and Refresh, read-only default vs. `catalog customizable` gating with draft revert paths, fixed 300-point left-right Master-Detail picker with provider rail counts/active highlight and full-width model rows with selected `✓`/style reactivity, global search across providers/models, bounded provider and model scrolls with stable card height on provider switches, persistent `Selected:` summary, read-only destination info line, Customize-only inputs, duplicate provider/model and destination fixtures, a 381-model multi-provider catalog fixture, and clicking a second discovered model;
-- `readonlyReason` copy, `catalog unsupported` full-card disables with unchanged task categories, loopback defaults and fixture-scripted `pure_reasoning` flow, catalog destination mapping and null display, zero-cost blocking, alias spelling mapping and bucket-row inspection states;
-- support DTO category mapping (`taskReasonCategory`, `capabilityTasks`, `capabilitySummary`), Profile-scoped Inspector rendering (5/5 Agentic, 3/3 PureReasoning, 3/3 Structured Schema Shot with no `deadline` capability row), header supported-Profile badges, `inspectorProfile`/`resolveInspectorProfile` filter/fallback rules, zero cross-profile `protocol_unsupported` noise, ProbeResult parity, non-installed/failed inspection overrides with cause, and the default-collapsed Profile-scoped capability explanation table with user-language rows and technical-id tooltips;
-- deferred-promise race/state tests for stale discovery, discovery during opening, `sendPrompt` during closing, stale `loadCatalog` against a newer selection or open session, stale `cancelTurn` rejection, selection/mode guards during open/close transitions, `resetTarget` state clearing, `structured_shot` loopback profile reset, `notInstalled` loopback no-autofill, and Customize URL validation;
-- locale switching `en -> zh-CN -> en` with localized headings, Profile selector/group labels, sidebar labels/cause/remediation, Inspector task labels/categories/status, capability-table copy, `readonly_reason`, `AdaptationReason` and `RefusalCode` copy while testIDs and protocol literals stay unchanged.
+- theme switching, token colors, locale switching, and untranslated test IDs.
+- profile filtering, grouping, collapsed buckets, and adaptation tags.
+- sidebar states, Retry behavior, disabled controls, and destination validation.
+- `allowAll` and `denyAll` permission demos, `permissionPolicy` gating, and reclaim proofs.
+- structured streaming frames, the 500-frame window, and `PRELUDE_STATE_MISSING` refusals.
+- catalog selection, global search, Customize inputs, read-only and unsupported states, and 381-model fixtures.
+- support-level category mapping, inspector badges and rows, and probe result parity.
+- stale discovery, open, close, catalog, and cancel race conditions.

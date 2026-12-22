@@ -23,7 +23,7 @@
  * @module tooling/release/bump-version
  */
 
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -191,149 +191,6 @@ export function canonicalVersion(text) {
 const NSH_DEPENDENCY = "agents-hub-nshm";
 const NSH_SKIP_DIRS = new Set([".git", "target", ".nsh", "node_modules", ".mstar"]);
 
-const DOC_VERSION_SPECS = [
-  {
-    path: "docs/hosts-and-platforms.md",
-    rules: [
-      {
-        label: "workspace version row",
-        pattern: /^(\| Workspace version \| `)[^`]+(` \|)$/m,
-        replace: (version, prefix, suffix) => `${prefix}${version}${suffix}`,
-      },
-    ],
-  },
-  {
-    path: "README.md",
-    rules: [
-      {
-        label: "current version line",
-        pattern: /^(Current version: `)[^`]+(` \(GitHub (?:pre-)?release \/ tag `v)[^`]+(`\)\.)$/m,
-        replace: (version, prefix, _mid, suffix) => {
-          const kind = version.includes("-") ? "pre-release" : "release";
-          return `${prefix}${version}\` (GitHub ${kind} / tag \`v${version}${suffix}`;
-        },
-      },
-    ],
-  },
-  {
-    path: "README.zh-CN.md",
-    rules: [
-      {
-        label: "current version line",
-        pattern: /^(当前版本：`)[^`]+(`（GitHub (?:预)?发布 \/ 标签 `v)[^`]+(`）。)/m,
-        replace: (version, prefix, _mid, suffix) => {
-          const kind = version.includes("-") ? "预发布" : "发布";
-          return `${prefix}${version}\`（GitHub ${kind} / 标签 \`v${version}${suffix}`;
-        },
-      },
-    ],
-  },
-  {
-    path: "docs/quickstart-rust.md",
-    rules: [
-      {
-        label: "dependency version snippet",
-        pattern: /^(agents-hub = \{ version = ")[^"]+(",)/m,
-        replace: (version, prefix, suffix) => `${prefix}${version}${suffix}`,
-      },
-      {
-        label: "git tag snippet",
-        pattern: /^(agents-hub = \{ git = "https:\/\/github\.com\/42ch-dev\/agents-hub", tag = "v)[^"]+(",)/m,
-        replace: (version, prefix, suffix) => `${prefix}${version}${suffix}`,
-      },
-    ],
-  },
-  {
-    path: "docs/quickstart-nshm.md",
-    rules: [
-      {
-        label: "nsh.json dependency version snippet",
-        pattern: /("agents-hub-nshm"\s*:\s*\{\s*"version"\s*:\s*")[^"]+(")/,
-        replace: (version, prefix, suffix) => `${prefix}${version}${suffix}`,
-      },
-    ],
-  },
-  {
-    path: "crates/agents-hub/README.md",
-    rules: [
-      {
-        label: "crate version line",
-        pattern: /^(Version `)[^`]+(` · Rust edition )/m,
-        replace: (version, prefix, suffix) => `${prefix}${version}${suffix}`,
-      },
-    ],
-  },
-  {
-    path: "crates/agents-hub-nshm/README.md",
-    rules: [
-      {
-        label: "crate version line",
-        pattern: /^(Version `)[^`]+(` · Rust edition )/m,
-        replace: (version, prefix, suffix) => `${prefix}${version}${suffix}`,
-      },
-      {
-        label: "nsh.json dependency version snippet",
-        pattern: /("agents-hub-nshm"\s*:\s*\{\s*"version"\s*:\s*")[^"]+(")/,
-        replace: (version, prefix, suffix) => `${prefix}${version}${suffix}`,
-      },
-    ],
-  },
-];
-
-export const DOC_VERSION_FILES = DOC_VERSION_SPECS.map((spec) => spec.path);
-
-/**
- * Rewrite version strings inside one tracked documentation file, failing closed
- * if any expected version marker is missing.
- *
- * @param {string} relPath
- * @param {string} contents
- * @param {string} version
- * @returns {string}
- */
-export function replaceDocVersions(relPath, contents, version) {
-  const spec = DOC_VERSION_SPECS.find((entry) => entry.path === relPath);
-  if (!spec) {
-    throw new Error(`Unknown doc version file: ${relPath}`);
-  }
-  let updated = contents;
-  for (const rule of spec.rules) {
-    if (!rule.pattern.test(updated)) {
-      throw new Error(`${relPath}: missing ${rule.label}`);
-    }
-    updated = updated.replace(rule.pattern, (_match, ...args) => {
-      // Strip trailing (offset, wholeString) arguments supplied by String.replace.
-      const groups = args.slice(0, -2);
-      return rule.replace(version, ...groups);
-    });
-  }
-  return updated;
-}
-
-/**
- * Compute documentation version rewrites for files present in `root` before any
- * file is written, keeping bumps atomic and allowing minimal fixture workspaces.
- *
- * @param {string} root
- * @param {string} version
- * @returns {{ path: string; contents: string }[]}
- */
-function collectDocUpdates(root, version) {
-  const updates = [];
-  for (const spec of DOC_VERSION_SPECS) {
-    const absPath = join(root, spec.path);
-    if (!existsSync(absPath)) {
-      continue;
-    }
-    const original = readFileSync(absPath, "utf8");
-    const contents = replaceDocVersions(spec.path, original, version);
-    if (contents !== original) {
-      updates.push({ path: absPath, contents });
-    }
-  }
-  return updates;
-}
-
 /**
  * Collect every `nsh.json` and `nsh.lock` under `root`, skipping build and VCS trees.
  *
@@ -484,7 +341,6 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
     version,
   );
   const nshUpdates = collectNshUpdates(root, version);
-  const docUpdates = collectDocUpdates(root, version);
 
   for (const manifest of updatedManifests) {
     if (manifest.contents !== manifest.original) {
@@ -494,9 +350,6 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
   writeFileSync(cargoPath, updatedCargo, "utf8");
   writeFileSync(lockPath, lock, "utf8");
   for (const update of nshUpdates) {
-    writeFileSync(update.path, update.contents, "utf8");
-  }
-  for (const update of docUpdates) {
     writeFileSync(update.path, update.contents, "utf8");
   }
   return { current, members, version };

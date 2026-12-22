@@ -1406,14 +1406,12 @@ function checkVersionFacts(root) {
   const nshmPackage = nshm.get('package') ?? [];
   const hubFeatures = hub.get('features') ?? [];
   const nshmFeatures = nshm.get('features') ?? [];
-  const version = tomlString(workspacePackage, 'version');
   const hubRustVersion = effectiveTomlString(hubPackage, workspacePackage, 'rust-version');
   const nshmRustVersion = effectiveTomlString(nshmPackage, workspacePackage, 'rust-version');
   const edition = tomlString(workspacePackage, 'edition');
   const hubDefault = tomlArray(hubFeatures, 'default');
   const nshmDefault = tomlArray(nshmFeatures, 'default');
   const nshCore = dependencyVersion(nshm.get('dependencies') ?? [], 'nsh-core');
-  if (version === null) errors.push('Cargo.toml [workspace.package] version missing');
   if (hubRustVersion === null) errors.push('crates/agents-hub/Cargo.toml package.rust-version missing');
   if (nshmRustVersion === null) errors.push('crates/agents-hub-nshm/Cargo.toml package.rust-version missing');
   if (edition === null) errors.push('Cargo.toml [workspace.package] edition missing');
@@ -1464,7 +1462,6 @@ function checkVersionFacts(root) {
     }
   };
 
-  checkRow('Workspace version', `\`${version}\``);
   checkRow('Rust edition', `\`${edition}\``);
   checkRow('agents-hub features', formatList(featureKeys(hubFeatures)));
   checkRow('agents-hub-nshm features', formatList(featureKeys(nshmFeatures)));
@@ -1604,6 +1601,7 @@ function publicDocFiles(root) {
       if (existsSync(join(root, relPath))) files.add(relPath);
     }
   }
+  if (existsSync(join(root, 'apps/workbench/README.md'))) files.add('apps/workbench/README.md');
   return [...files].sort();
 }
 
@@ -1722,22 +1720,48 @@ function checkPublicLinks(root) {
 function checkPublicHygiene(root) {
   const errors = [];
   const pattern = /\.agents\/|\.mstar\/|\bI-\d{6}\b/g;
-  for (const file of publicDocFiles(root)) {
-    let text;
-    try {
-      text = read(root, file);
-    } catch (error) {
-      errors.push(`${file}: cannot read: ${error.message}`);
-      continue;
-    }
-    const lines = text.split(/\r?\n/);
-    for (let index = 0; index < lines.length; index += 1) {
-      pattern.lastIndex = 0;
-      let match;
-      while ((match = pattern.exec(lines[index])) !== null) {
-        errors.push(`${file}:${index + 1}: forbidden public docs reference ${JSON.stringify(match[0])}`);
+  let version = null;
+  try {
+    const workspacePackage = parseTomlSections(read(root, 'Cargo.toml')).get('workspace.package') ?? [];
+    version = tomlString(workspacePackage, 'version');
+  } catch (error) {
+    errors.push(`Cargo.toml: cannot read: ${error.message}`);
+  }
+  if (version === null) {
+    errors.push('Cargo.toml [workspace.package] version missing');
+  } else {
+    const escaped = escapeRegExp(version);
+    pattern.lastIndex = 0;
+    const versionPatterns = [
+      new RegExp(`(?<![0-9A-Za-z-])${escaped}(?![0-9A-Za-z-])`, 'g'),
+      new RegExp(`(?<![0-9A-Za-z-])v${escaped}(?![0-9A-Za-z-])`, 'g'),
+    ];
+    for (const file of publicDocFiles(root)) {
+      let text;
+      try {
+        text = read(root, file);
+      } catch (error) {
+        errors.push(`${file}: cannot read: ${error.message}`);
+        continue;
+      }
+      const lines = text.split(/\r?\n/);
+      for (let index = 0; index < lines.length; index += 1) {
+        pattern.lastIndex = 0;
+        let match;
+        while ((match = pattern.exec(lines[index])) !== null) {
+          errors.push(`${file}:${index + 1}: forbidden public docs reference ${JSON.stringify(match[0])}`);
+        }
+        for (const versionPattern of versionPatterns) {
+          versionPattern.lastIndex = 0;
+          while ((match = versionPattern.exec(lines[index])) !== null) {
+            errors.push(
+              `${file}:${index + 1}: forbidden release version literal ${JSON.stringify(match[0])}`,
+            );
+          }
+        }
       }
     }
+    return errors;
   }
   return errors;
 }

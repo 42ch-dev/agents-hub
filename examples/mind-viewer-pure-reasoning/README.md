@@ -1,6 +1,8 @@
 # mind-viewer PureReasoning prototype
 
-Minimal Native Shell consumer of the `agents-hub` NSHM contract. `App.tsx` only mounts the app; the consumer-owned flow is `src/pure-reasoning.tsx`.
+This Native Shell example shows a minimal consumer of the `agents-hub` PureReasoning
+contract. `App.tsx` mounts the app, and `src/pure-reasoning.tsx` implements the
+consumer flow.
 
 ## Run
 
@@ -10,17 +12,62 @@ nsh check
 nsh test --release
 ```
 
-The app pins `agents-hub-nshm` by path with `all-drivers` and uses the non-published `agents-hub-dev` module for scripted test runtimes. Its only filesystem grant is its own data directory; NSHM owns session state and driver launches.
+The `nsh.json` manifest declares `agents-hub-nshm` by local path with `all-drivers`
+and uses the non-published `agents-hub-dev` module for scripted test runtimes. Its
+only filesystem grant is `${dataDir}`. NSHM owns session state and driver launches.
 
 ## Contract
 
-`openPureReasoning(hub, runtime, cwd?)` accepts the `AgentsHub` that discovered the opaque runtime handle, opens a `pure_reasoning` session on it with an optional `cwd` contract override, and returns `{ hub, session }`. `turnPureReasoning()` submits consent, a JSON-object prompt and an output schema while collecting structured frames. The app never reconstructs session state, tools or history.
+`openPureReasoning(hub, runtime, cwd?)` opens a `pure_reasoning` session on a runtime
+handle that `hub` discovered. It accepts an optional `cwd` override and returns
+`{ hub, session }`.
 
-The tests cover:
+`turnPureReasoning(session, prompt, onFrame, consent?)` submits a `pure_reasoning`
+turn with your consent destination, prompt, and a fixed `{ type: "object" }` output
+schema while streaming frames to `onFrame`. It uses `syntheticConsent` when you omit
+`consent`. The prompt accepts any non-blank plain text, not only a JSON-object prompt.
+The kernel rejects an empty or whitespace-only prompt with `INVALID_INPUT`. The app
+never reconstructs session state, tools, or history.
 
-- discovered ACP and native runtimes refusing PureReasoning with `UNSUPPORTED`, with observed entries logged;
-- the scripted engine-thread fixture's eight prelude refusals and matching turn (kept as engine-thread-only coverage; not real omp acceptance);
-- the installed `omp --mode rpc` loopback matrix through real discovery, sealed launch, the consent-bound `models.yml` catalog, RPC protocol-2 negotiation and prelude attestation. With `AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and the dev-only `AGENTS_HUB_LOOPBACK_PROGRAM` set (the `loopbackConsent()` hook plus wrapper executable path) **and** the loopback test runtime wrapper installed as `omp` in the private `HOME/bin`, one positive sealed turn emits the loopback text frame, and all eight refusal states refuse with zero frames while reclaiming cleanly on close. The seven wrapper-driven refusal states require that wrapper because production sealed launch otherwise accepts the prelude; the loopback Rust crate's `real-binaries` launcher test (`real_mind_viewer_nsh_loopback_matrix_uses_private_home`) starts the loopback server, prepares a private 0700 HOME/XDG/TMPDIR with the compiled test-only wrapper and build-cache hints, sets the three dev loopback variables, runs `nsh test --release`, and asserts all positive/refusal markers and loopback captures. Without the hook the test logs `OMP_LOOPBACK SKIPPED_NO_LOOPBACK_HOOK`; missing `omp` logs `OMP_LOOPBACK SKIPPED_NO_RUNTIME classification=NOT_INSTALLED`.
-- the installed `omp` early-exit launch path: a consent API rejected by omp's models schema makes the runtime exit before the RPC `ready` frame. The test asserts the original `PROTOCOL_ERROR` refusal with zero frames and verified clean reclaim (`Cleanup::Done` + `TreeExit::Gone`/`TreeExit::ZombiesOnly`, either clean tree-exit state) on turn and close, logging `OMP_EARLY_EXIT`. Missing `omp` logs `SKIPPED_NO_RUNTIME`.
+`pureRefusal(error)` parses a thrown value with `AgentsHub.parseRefusal(error)` and
+rethrows errors that are not kernel refusals.
 
-Running `nsh test --release` directly against host `omp` with the hook variables but without the wrapper/private-HOME launcher will not reproduce the seven wrapper-injected refusal states; use the launcher test or provision the equivalent wrapper and set `AGENTS_HUB_LOOPBACK_PROGRAM` to its executable path. No live provider, credential or external network call is made: the loopback server binds `127.0.0.1` only, the test wrapper confines omp to localhost via macOS `sandbox-exec`, and the launcher runs cargo offline with cached toolchain hints. See `crates/agents-hub-loopback/tests/omp_real.rs` for the exact eight states, the wrapper-drift injection, and the two RPC-response fault injections. This covers the real omp positive turn and refusal matrix in the launcher and loopback crate tests. The early-exit test above preserves the original launch refusal and records a clean reclaim proof rather than `RECLAIM_UNVERIFIED`.
+## Tests
+
+`pure-reasoning.test.tsx` runs with `nsh test --release` and covers:
+
+- discovered runtimes without a PureReasoning binding refusing `pure_reasoning` with `UNSUPPORTED`.
+- the scripted fixture's eight prelude refusals and one matching sealed turn. This is engine-thread fixture coverage, not acceptance of a real `omp` binary.
+- an installed `omp --mode rpc` positive loopback turn and the eight refusal states.
+- an installed `omp` early-exit path when its models schema rejects the consent API. The runtime exits before the RPC `ready` frame, and the test asserts `PROTOCOL_ERROR` with zero frames plus a clean reclaim proof, logging `OMP_EARLY_EXIT`. When `omp` is absent, it logs `SKIPPED_NO_RUNTIME`.
+
+### Running the loopback matrix
+
+To exercise the real `omp` positive and refusal matrix together, run the launcher
+test in `crates/agents-hub-loopback/tests/omp_real.rs`. The test binary is
+`omp_real` with Cargo feature `real-binaries`:
+
+```sh
+cargo test -p agents-hub-loopback --features real-binaries --test omp_real \
+  real_mind_viewer_nsh_loopback_matrix_uses_private_home
+```
+
+The launcher test `real_mind_viewer_nsh_loopback_matrix_uses_private_home` is gated to
+macOS because it confines `omp` network access with `/usr/bin/sandbox-exec`. It builds
+a private `0700` `HOME` and matching XDG and temporary directories, installs a
+test-only wrapper executable named `omp` in that private `HOME/bin`, sets
+`AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and
+`AGENTS_HUB_LOOPBACK_PROGRAM`, and runs `nsh test --release` inside that environment.
+It asserts the positive text frame and all eight zero-frame refusal states, and it
+runs Cargo offline.
+
+Without the wrapper or private-`HOME` launcher, running `nsh test --release` directly
+cannot reproduce the seven wrapper-driven refusal states. Production sealed launch
+accepts those preludes, so the wrapper is what injects the mismatch. Without the
+loopback hook, the test logs `OMP_LOOPBACK SKIPPED_NO_LOOPBACK_HOOK`. When `omp` is
+missing, it logs `OMP_LOOPBACK SKIPPED_NO_RUNTIME classification=NOT_INSTALLED`.
+
+The loopback server binds `127.0.0.1` only, and the launcher runs Cargo offline. No
+live provider, credential, or external network call is made. See
+`crates/agents-hub-loopback/tests/omp_real.rs` for the eight case names, the
+wrapper-drift injection, and the two RPC-response fault injections.

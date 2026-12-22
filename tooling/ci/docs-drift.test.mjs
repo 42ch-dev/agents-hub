@@ -707,17 +707,8 @@ test('A2 fails when profile metadata, StructuredShot or PureReasoning tables dri
   );
 });
 
-test('A3 fails when version, MSRV, features or nsh-core drift', async (t) => {
+test('A3 fails when MSRV, features or nsh-core drift', async (t) => {
   const cases = [
-    {
-      name: 'workspace version',
-      file: 'Cargo.toml',
-      transform: (text) =>
-        text.replace(
-          /(\[workspace\.package\][\s\S]*?version = ")[^"]+(")/,
-          '$19.9.9$2',
-        ),
-    },
     {
       name: 'MSRV',
       file: 'Cargo.toml',
@@ -957,6 +948,53 @@ test('A5 parses multiline Markdown links with source line numbers', async (t) =>
         assertFailsOn(result, 'A5');
         assert.match(result.stdout, pattern);
         assert.match(result.stdout, new RegExp(`docs/supported-harnesses\\.md:${line}: `));
+      });
+    }),
+  );
+});
+
+test('A6 rejects the workspace version literal and v-prefixed form in public docs', async (t) => {
+  const cases = [
+    {
+      name: 'root README exact literal',
+      file: 'README.md',
+      suffix: (version) => `\nRelease ${version}.\n`,
+    },
+    {
+      name: 'root README v-prefixed literal',
+      file: 'README.md',
+      suffix: (version) => `\nTag v${version}.\n`,
+    },
+    {
+      name: 'crate README exact literal',
+      file: 'crates/agents-hub/README.md',
+      suffix: (version) => `\nRelease ${version}.\n`,
+    },
+    {
+      name: 'crate README v-prefixed literal',
+      file: 'crates/agents-hub/README.md',
+      suffix: (version) => `\nTag v${version}.\n`,
+    },
+    {
+      name: 'Workbench README exact literal',
+      file: 'apps/workbench/README.md',
+      suffix: (version) => `\nRelease ${version}.\n`,
+    },
+    {
+      name: 'Workbench README v-prefixed literal',
+      file: 'apps/workbench/README.md',
+      suffix: (version) => `\nTag v${version}.\n`,
+    },
+  ];
+  await Promise.all(
+    cases.map(async ({ name, file, suffix }) => {
+      await t.test(name, (subtest) => {
+        const root = makeFixture(subtest);
+        const version = readFileSync(join(root, 'Cargo.toml'), 'utf8').match(
+          /\[workspace\.package\][\s\S]*?^version = "([^"]+)"/m,
+        )[1];
+        mutate(root, file, (text) => `${text}${suffix(version)}`);
+        assertFailsOn(runDrift(root), 'A6');
       });
     }),
   );
