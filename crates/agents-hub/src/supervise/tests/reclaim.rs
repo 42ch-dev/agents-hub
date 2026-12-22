@@ -607,7 +607,7 @@ async fn process_tree_drop_kills_unreclaimed_group() {
 }
 
 #[tokio::test]
-async fn tree_guard_drop_does_not_signal_unix_group() {
+async fn tree_guard_drop_kills_unreclaimed_group() {
     let dir = tempfile::tempdir().unwrap();
     let script = stage(&dir, "drop-guard.sh", TERM_IGNORING_LEADER);
     let spawned = spawn_script(&dir, &script).await;
@@ -616,14 +616,80 @@ async fn tree_guard_drop_does_not_signal_unix_group() {
     wait_ready(&dir).await;
 
     drop(guard);
-    let waited = tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
-    assert!(
-        waited.is_err(),
-        "Unix TreeGuard drop must leave the SDK-owned leader unsignaled"
-    );
+    let waited = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+    if waited.is_err() {
+        child.kill().await.expect("clean up unsignaled leader");
+        let _ = child.wait().await.expect("reap cleaned-up leader");
+        panic!("Unix TreeGuard drop did not kill the unreclaimed leader");
+    }
+    let _ = waited.unwrap().expect("owned handle still waits leader");
 
-    child.kill().await.expect("kill SDK-owned leader");
-    let _ = child.wait().await.expect("reap SDK-owned leader");
+    wait_for_group_gone(id.pgid).await;
+}
+
+#[tokio::test]
+async fn tree_guard_drop_skips_group_signal_when_leader_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "drop-reaped-guard.sh", LEADER_EXITS_CHILD_IGNORES_TERM);
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (mut child, guard) = spawned.hand_over();
+    wait_ready(&dir).await;
+
+    let status = child.wait().await.expect("reap SDK-owned leader");
+    assert!(status.success(), "leader failed: {status}");
+    let before = live_group_members(id.pgid);
+    assert_eq!(before.len(), 1, "descendant missing before drop: {before:?}");
+
+    drop(guard);
+    let after = live_group_members(id.pgid);
+    if let Some(survivor) = after.first() {
+        let pid = survivor
+            .split_whitespace()
+            .nth(2)
+            .and_then(|field| field.parse::<u32>().ok())
+            .expect("survivor pid");
+        let _ = rustix::process::kill_process(
+            rustix::process::Pid::from_raw(pid as i32).expect("valid survivor pid"),
+            rustix::process::Signal::KILL,
+        );
+    }
+    assert_eq!(
+        after.len(),
+        1,
+        "reaped leader must suppress the group signal: {after:?}"
+    );
+}
+
+#[tokio::test]
+async fn tree_guard_drop_kills_group_with_unreaped_zombie_leader() {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = stage(&dir, "drop-zombie-guard.sh", LEADER_EXITS_CHILD_IGNORES_TERM);
+    let spawned = spawn_script(&dir, &script).await;
+    let id = spawned.id();
+    let (mut child, guard) = spawned.hand_over();
+    wait_ready(&dir).await;
+
+    let pid = Pid::from_raw(id.pid as i32).expect("valid leader pid");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT | WaitIdOptions::EXITED,
+        ) {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(error) => panic!("leader observation failed: {error}"),
+        }
+        assert!(Instant::now() < deadline, "leader did not become a zombie");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    drop(guard);
+    let status = child.wait().await.expect("reap zombie leader");
+    assert!(status.success(), "leader failed: {status}");
     wait_for_group_gone(id.pgid).await;
 }
 

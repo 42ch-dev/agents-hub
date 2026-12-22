@@ -47,8 +47,10 @@ pub struct ProcessTree {
 /// The SDK keeps the leader while the supervisor keeps the identity.
 ///
 /// On Unix the driver must keep the leader unreaped until `reclaim` returns, so its
-/// process-group id cannot be recycled while the ladder sends group signals. The
-/// guard does not signal the group on drop on Unix; explicit reclaim owns cleanup.
+/// process-group id cannot be recycled while the ladder sends group signals. Drop
+/// probes the leader without reaping it: a live or zombie leader keeps the group
+/// identity valid and is killed, while `ECHILD` means the SDK already reaped it and
+/// suppresses signaling. Other observation errors preserve the kill safety net.
 /// On non-Unix, dropping an unreclaimed guard runs the available tree-kill safety net.
 pub struct TreeGuard {
     id: TreeId,
@@ -375,16 +377,33 @@ fn drop_should_kill(reclaimed: bool, leader_reaped: bool, unix: bool) -> bool {
     !reclaimed && (!leader_reaped || !unix)
 }
 
+#[cfg(unix)]
+fn unix_leader_reaped(pid: u32) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+    let Some(pid) = Pid::from_raw(pid as i32) else {
+        return false;
+    };
+    loop {
+        match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT | WaitIdOptions::EXITED,
+        ) {
+            Ok(_) => return false,
+            Err(Errno::CHILD) => return true,
+            Err(Errno::INTR) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         if drop_should_kill(self.reclaimed, self.leader_reaped, cfg!(unix)) {
             reclaim::kill_now(self.id);
         }
     }
-}
-
-fn guard_drop_should_kill(reclaimed: bool, unix: bool) -> bool {
-    !reclaimed && !unix
 }
 
 impl TreeGuard {
@@ -405,7 +424,16 @@ impl TreeGuard {
 
 impl Drop for TreeGuard {
     fn drop(&mut self) {
-        if guard_drop_should_kill(self.reclaimed, cfg!(unix)) {
+        let leader_reaped = if self.reclaimed {
+            false
+        } else {
+            #[cfg(unix)]
+            let reaped = unix_leader_reaped(self.id.pid);
+            #[cfg(not(unix))]
+            let reaped = false;
+            reaped
+        };
+        if drop_should_kill(self.reclaimed, leader_reaped, cfg!(unix)) {
             reclaim::kill_now(self.id);
         }
     }
@@ -413,7 +441,7 @@ impl Drop for TreeGuard {
 
 #[cfg(test)]
 mod drop_tests {
-    use super::{drop_should_kill, guard_drop_should_kill};
+    use super::drop_should_kill;
 
     #[test]
     fn drop_cleanup_decision_preserves_unix_pgid_reuse_guard() {
@@ -432,11 +460,11 @@ mod drop_tests {
     }
 
     #[test]
-    fn tree_guard_drop_cleanup_is_non_unix_only() {
-        assert!(!guard_drop_should_kill(false, true));
-        assert!(guard_drop_should_kill(false, false));
-        assert!(!guard_drop_should_kill(true, true));
-        assert!(!guard_drop_should_kill(true, false));
+    fn tree_guard_drop_cleanup_uses_leader_reap_guard() {
+        assert!(!drop_should_kill(false, true, true));
+        assert!(drop_should_kill(false, true, false));
+        assert!(!drop_should_kill(true, false, true));
+        assert!(!drop_should_kill(true, true, false));
     }
 
     #[cfg(windows)]
