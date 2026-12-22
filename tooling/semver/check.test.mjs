@@ -325,6 +325,12 @@ test('rejects a growable public-field struct without non_exhaustive', () => {
   assert.match(checkPublicApiEvolution(root)[0], /public struct Request must be #\[non_exhaustive\]/);
 });
 
+test('rejects a public tuple struct field without non_exhaustive', () => {
+  const root = fixture(cleanFixture);
+  apiSource(root, 'agents-hub', 'handles.rs', 'pub struct PublicTuple(pub String);\n');
+  assert.match(checkPublicApiEvolution(root)[0], /public struct PublicTuple must be #\[non_exhaustive\]/);
+});
+
 test('accepts annotated enums and structs, opaque structs and closed data shapes', () => {
   const root = fixture(cleanFixture);
   apiSource(root, 'agents-hub', 'capability.rs', `

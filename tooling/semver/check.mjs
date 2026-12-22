@@ -235,17 +235,21 @@ function maskNonCode(source) {
     .replace(/"(?:\\.|[^"\\])*"/g, (literal) => literal.replace(/[^\n]/g, ' '));
 }
 
-function declarationBody(source, start) {
+function declarationParts(source, start) {
   let depth = 0;
   for (let index = start; index < source.length; index += 1) {
-    if (source[index] === ';' && depth === 0) return '';
+    if (source[index] === ';' && depth === 0) {
+      return { body: '', prefix: source.slice(start, index) };
+    }
     if (source[index] === '{') depth += 1;
     if (source[index] === '}') {
       depth -= 1;
-      if (depth === 0) return source.slice(start, index);
+      if (depth === 0) {
+        return { body: source.slice(start, index), prefix: source.slice(start, index) };
+      }
     }
   }
-  return '';
+  return { body: '', prefix: '' };
 }
 
 // Every public enum evolves. A public-field struct evolves unless it is one of
@@ -261,9 +265,11 @@ export function checkPublicApiEvolution(rootDir) {
       const declarations = /(?:^|\n)[ \t]*pub[ \t]+(enum|struct)[ \t]+([A-Za-z_]\w*)/g;
       for (const match of source.matchAll(declarations)) {
         const [, kind, name] = match;
-        const body = declarationBody(source, match.index + match[0].length);
+        const { body, prefix } = declarationParts(source, match.index + match[0].length);
         if (kind === 'struct') {
-          if (!body || !/(?:^|[\n{;])[ \t]*pub[ \t]+[A-Za-z_]/.test(`\n${body}`)) continue;
+          const namedFields = body && /(?:^|[\n{;])[ \t]*pub[ \t]+[A-Za-z_]/.test(`\n${body}`);
+          const tupleFields = /\([^)]*\)\s*$/.test(prefix) && /(?:^|[,(])[ \t]*pub[ \t]+/.test(prefix);
+          if (!namedFields && !tupleFields) continue;
           if (CLOSED_DATA_STRUCTS.has(`${crate}:${name}`)) continue;
         }
         const attributes = source.slice(0, match.index).match(/(?:#\[[^\]]*\]\s*)+$/)?.[0] ?? '';
