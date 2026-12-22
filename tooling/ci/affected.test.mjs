@@ -517,11 +517,11 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   const save = withBlock(saveStep, 'save');
   const cargoSave = withBlock(cargoSaveStep, 'Cargo save');
 
-  // The mode is its own segment of the primary key, ahead of the shared inputs
-  // the old single-lane key carried.
+  // The debug-zero schema and mode lead the primary key, ahead of the shared
+  // inputs and the isolation segments (version, digest, compiler, locks).
   assert.match(
     restore,
-    /^ {10}key: \$\{\{ runner\.os \}\}-nsh-\$\{\{ matrix\.mode \}\}-\$\{\{ env\.NSH_VERSION \}\}-/m,
+    /^ {10}key: \$\{\{ runner\.os \}\}-nsh2-\$\{\{ matrix\.mode \}\}-debug0-\$\{\{ env\.NSH_VERSION \}\}-\$\{\{ env\.NSH_ARCHIVE_SHA256 \}\}-\$\{\{ env\.NSH_RUSTC \}\}-\$\{\{ hashFiles\('fixtures\/agents-hub-consumer\/nsh\.json', 'fixtures\/agents-hub-consumer\/nsh\.lock', 'Cargo\.lock'\) \}\}$/m,
   );
   // And of every restore prefix: one line without it would bridge the two
   // namespaces, letting `test` restore the target `check` saved.
@@ -534,8 +534,22 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
     .filter((line) => line.trim() !== '');
   assert.ok(prefixLines.length > 0, 'at least one restore prefix');
   for (const line of prefixLines) {
-    assert.match(line, /nsh-\$\{\{ matrix\.mode \}\}-\$\{\{ env\.NSH_VERSION \}\}-/, line);
+    assert.match(
+      line,
+      /^ {12}\$\{\{ runner\.os \}\}-nsh2-\$\{\{ matrix\.mode \}\}-debug0-\$\{\{ env\.NSH_VERSION \}\}-\$\{\{ env\.NSH_ARCHIVE_SHA256 \}\}-\$\{\{ env\.NSH_RUSTC \}\}-$/,
+      line,
+    );
   }
+  // Slim debug-zero mold builds: the envs, the linker flag, and mold installed
+  // before any cache restore.
+  assert.ok(job.includes('CARGO_PROFILE_DEV_DEBUG: "0"'));
+  assert.ok(job.includes('CARGO_PROFILE_TEST_DEBUG: "0"'));
+  assert.ok(job.includes('RUSTFLAGS: "-C link-arg=-fuse-ld=mold"'));
+  const installMold = job.indexOf('      - name: Install mold');
+  assert.ok(
+    installMold > verifyVersion && installMold < job.indexOf(cargoRestoreStep),
+    'mold installs after the archive verification and before cache restore',
+  );
 
   // Build and Cargo entries own disjoint paths, and each save writes back the
   // exact key its own restore computed.
@@ -599,13 +613,18 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   assert.equal(run.match(/nsh check/g).length, 1);
   const initial = run.indexOf('nsh test agents-hub.test.tsx');
   const build = run.indexOf(
-    'cargo build --locked -p agents-hub-dev --bin nshm-latency-fixture',
+    'cargo build --locked -p agents-hub-dev --bin nshm-latency-fixture \\\n                --target-dir fixtures/agents-hub-consumer/target',
   );
-  const install = run.indexOf('install -m 755 target/debug/nshm-latency-fixture');
+  const install = run.indexOf('install -m 755 "$helper" \\\n                  fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture');
   const full = run.lastIndexOf('nsh test\n');
   assert.ok(initial > 0 && build > initial, 'fresh target initialized before helper build');
-  assert.ok(install > build, 'helper built before install');
-  assert.ok(full > install, 'full suite runs after helper install');
+  assert.ok(install > build, 'helper built before legacy install');
+  // The helper builds into the cached fixture target (never the workspace
+  // root target) and is installed into every discovered runner directory.
+  assert.ok(!run.includes('target/debug/nshm-latency-fixture \\\n'), 'no root-target build');
+  assert.ok(run.includes('install -m 755 "$helper" "$dest"'));
+  assert.ok(run.includes("-name 'nsh-app-agents-hub-nshm-*'"));
+  assert.ok(full > run.indexOf('for runner in "${runners[@]}"'), 'full suite after runner install');
   assert.equal(run.match(/nsh test/g).length, 2);
   assert.ok(!job.includes('Build the latency fixture helper'), 'no separate helper step');
 
@@ -686,6 +705,12 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
         rustToolchain,
         'toolchain: stable',
         'components: clippy',
+        'RUSTFLAGS: "-C link-arg=-fuse-ld=mold"',
+        'tool: mold',
+        'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
+        "shared-key: clippy-features-${{ hashFiles('Cargo.lock') }}",
+        "save-if: ${{ github.ref == 'refs/heads/main' }}",
+        'cache-on-failure: true',
         'tool: cargo-hack@0.6.48',
         'cargo hack --each-feature clippy --locked -p agents-hub -p agents-hub-nshm --all-targets -- -D warnings',
       ],
@@ -697,14 +722,18 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
       expected: [
         rustToolchain,
         'toolchain: stable',
+        'CARGO_INCREMENTAL: "0"',
+        'CARGO_PROFILE_DEV_DEBUG: "0"',
+        'RUSTFLAGS: "-C link-arg=-fuse-ld=mold"',
+        'tool: mold',
         'NSH_VERSION: "v0.10.1"',
         'NSH_ARCHIVE_SHA256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6"',
         'https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset',
         "printf '%s  %s\\n' \"$NSH_ARCHIVE_SHA256\" \"$archive\" | sha256sum -c -",
         '[ "$actual" = "${NSH_VERSION#v}" ]',
-        'consumer: [apps/workbench, examples/mind-viewer-pure-reasoning, examples/mstar-factory-desktop]',
-        'working-directory: ${{ matrix.consumer }}',
-        'run: nsh check',
+        '- name: Check apps/workbench\n        working-directory: apps/workbench\n        run: nsh check',
+        '- name: Check examples/mind-viewer-pure-reasoning\n        working-directory: examples/mind-viewer-pure-reasoning\n        run: nsh check',
+        '- name: Check examples/mstar-factory-desktop\n        working-directory: examples/mstar-factory-desktop\n        run: nsh check',
       ],
     },
     {
@@ -770,6 +799,19 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
     digest > 0 && extract > digest && version > extract && check > version,
     'nsh bytes are verified before extraction, then the installed version, then consumers',
   );
+  // One runner: no matrix, all three consumers sequentially, shared Cargo cache
+  // with isolated key and main-only save.
+  assert.doesNotMatch(nsh, /strategy:/m, 'nsh-consumers is a single runner');
+  assert.match(
+    nsh,
+    /key: \$\{\{ runner\.os \}\}-nsh-consumers-\$\{\{ env\.NSH_VERSION \}\}-\$\{\{ env\.NSH_ARCHIVE_SHA256 \}\}-\$\{\{ env\.NSH_RUSTC \}\}-\$\{\{ hashFiles\('Cargo\.lock'\) \}\}/,
+  );
+  assert.ok(nsh.includes("if: github.ref == 'refs/heads/main' && steps.nsh-consumers-cache.outputs.cache-hit != 'true'"));
+  const workbench = nsh.indexOf('working-directory: apps/workbench');
+  const mind = nsh.indexOf('working-directory: examples/mind-viewer-pure-reasoning');
+  const factory = nsh.indexOf('working-directory: examples/mstar-factory-desktop');
+  assert.ok(workbench > 0 && mind > workbench && factory > mind, 'consumers run sequentially');
+  assert.ok(nsh.indexOf('~/.cargo/registry') < workbench, 'cache restores before consumers');
 });
 
 test('the lint lane runs the semver and core-only gates without sqlx', () => {
