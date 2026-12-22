@@ -38,7 +38,13 @@ const HEADLESS_ARGS: &[&str] = &[
     "--no-title",
 ];
 const WAIT_BUDGET: Duration = Duration::from_secs(10);
-const TURN_DEADLINE: Duration = Duration::from_secs(2);
+// Full-workspace parallelism can delay fixture fork/exec well beyond the
+// operational wait budget. Keep a separate firm readiness deadline so scheduler
+// latency is not misreported as a driver timeout or reclaim failure.
+const READY_BUDGET: Duration = Duration::from_secs(15);
+// The session deadline includes fixture process startup. Keep enough margin
+// that this test exercises the hung-turn timeout rather than scheduler latency.
+const TURN_DEADLINE: Duration = Duration::from_secs(10);
 const PROMPT: &str = "stdin-prompt-canary: keep this out of argv and frames";
 const RAW_ENV_CANARY: &str = "raw-env-canary";
 const RAW_STDERR_CANARY: &str = "raw-stderr-canary";
@@ -397,14 +403,29 @@ fn group_members(pgid: u32) -> Vec<u32> {
 }
 
 async fn wait_for_file(path: &Path) {
-    tokio::time::timeout(WAIT_BUDGET, async {
+    tokio::time::timeout(READY_BUDGET, async {
         while !path.exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap_or_else(|error| {
-        panic!("fixture never wrote {}: {error}", path.display());
+        let entries = path
+            .parent()
+            .map(|parent| {
+                fs::read_dir(parent)
+                    .map(|entries| {
+                        entries
+                            .map(|entry| entry.map(|entry| entry.path()).unwrap_or_default())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        panic!(
+            "fixture never wrote {} within {READY_BUDGET:?}: {error}; entries={entries:?}",
+            path.display()
+        );
     });
 }
 
@@ -475,6 +496,13 @@ impl Drop for HangTeardown {
                 .arg("-KILL")
                 .arg(format!("-{pgid}"))
                 .status();
+        }
+
+        // During unwinding the original Tokio runtime is already gone. The
+        // process group is killed above; do not mask the primary failure with
+        // a secondary reactor panic from best-effort async close.
+        if std::thread::panicking() {
+            return;
         }
 
         // Drop cannot await on the test runtime, so close on a separately bounded runtime.
