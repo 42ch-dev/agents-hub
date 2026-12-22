@@ -139,13 +139,7 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home: self.home.clone(),
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        }
+        ProbeEnv::new(PathBuf::from("/bin/zsh"), self.home.clone(), current_uid(), Duration::from_secs(5), HashMap::new())
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
@@ -188,10 +182,7 @@ impl Fixture {
             .open(
                 runtime,
                 registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open claude session");
@@ -310,12 +301,7 @@ fn assert_clean_proof(proof: &ReclaimProof) {
 }
 
 fn destination() -> Destination {
-    Destination {
-        provider: "loopback".to_owned(),
-        model_id: "fixture-model".to_owned(),
-        api: "openai-completions".to_owned(),
-        base_url: "http://127.0.0.1:43117/v1".to_owned(),
-    }
+    Destination::new("loopback".to_owned(), "fixture-model".to_owned(), "openai-completions".to_owned(), "http://127.0.0.1:43117/v1".to_owned())
 }
 
 #[tokio::test]
@@ -746,10 +732,10 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
     // The refusal did not disturb the supervised session.
     let structured_shot = session
         .turn(
-            TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
-                prompt: "still alive".to_owned(),
-                output_schema: json!({"type": "object"}),
-            }),
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "still alive".to_owned(),
+                json!({"type": "object"}),
+            )),
             &mut recorder,
         )
         .await
@@ -773,10 +759,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             .open(
                 &missing_handle,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(fixture.home.clone())
-                },
+                SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .err()
@@ -794,10 +777,7 @@ async fn refusal_paths_are_deterministic_for_consent_and_missing_binary() {
             .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(fixture.home.clone())
-                },
+                SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .err()
@@ -964,29 +944,20 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
             SessionOptions::new(dir.clone())
                 .with_resume(Some("resume-token-1".to_owned()))
                 .with_mcp_servers(vec![
-                    McpServer {
-                        name: "local-probe".to_owned(),
-                        transport: McpTransport::Stdio {
+                    McpServer::new("local-probe".to_owned(), McpTransport::Stdio {
                             command: "python3".to_owned(),
                             args: vec!["probe.py".to_owned(), "--flag".to_owned()],
                             env_keys: vec![
                                 "MCP_FIXTURE_VALUE".to_owned(),
                                 "MCP_ABSENT_FIXTURE_KEY".to_owned(),
                             ],
-                        },
-                    },
-                    McpServer {
-                        name: "remote-http".to_owned(),
-                        transport: McpTransport::Http {
+                        }),
+                    McpServer::new("remote-http".to_owned(), McpTransport::Http {
                             url: "https://http.example.test/mcp".to_owned(),
-                        },
-                    },
-                    McpServer {
-                        name: "remote-sse".to_owned(),
-                        transport: McpTransport::Sse {
+                        }),
+                    McpServer::new("remote-sse".to_owned(), McpTransport::Sse {
                             url: "https://sse.example.test/mcp".to_owned(),
-                        },
-                    },
+                        }),
                 ]),
         )
         .await
@@ -1084,14 +1055,11 @@ async fn resume_and_mcp_config_map_to_cli_argv() {
 async fn mcp_config_is_removed_on_early_error_and_turn_error() {
     let _lock = lock_env();
     let _host_env = HostEnv::set(&[("MCP_FIXTURE_VALUE", "sentinel-mcp-value")]);
-    let mcp = McpServer {
-        name: "local-probe".to_owned(),
-        transport: McpTransport::Stdio {
+    let mcp = McpServer::new("local-probe".to_owned(), McpTransport::Stdio {
             command: "python3".to_owned(),
             args: vec!["probe.py".to_owned()],
             env_keys: vec!["MCP_FIXTURE_VALUE".to_owned()],
-        },
-    };
+        });
 
     let fixture = Fixture::new();
     let registry = RuntimeRegistry::new();
@@ -1173,56 +1141,41 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
         ),
         (
             "mcp name",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "Bad".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new("Bad".to_owned(), McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
-                },
-            }]),
+                })]),
         ),
         (
             "mcp program",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "probe".to_owned(),
-                transport: McpTransport::Stdio {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new("probe".to_owned(), McpTransport::Stdio {
                     command: "dir/prog".to_owned(),
                     args: Vec::new(),
                     env_keys: Vec::new(),
-                },
-            }]),
+                })]),
         ),
         (
             "mcp env key",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "probe".to_owned(),
-                transport: McpTransport::Stdio {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new("probe".to_owned(), McpTransport::Stdio {
                     command: "python3".to_owned(),
                     args: Vec::new(),
                     env_keys: vec!["PATH".to_owned()],
-                },
-            }]),
+                })]),
         ),
         (
             "mcp url userinfo",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "remote".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new("remote".to_owned(), McpTransport::Http {
                     url: "https://user:secret@example.test/mcp".to_owned(),
-                },
-            }]),
+                })]),
         ),
         (
             "pure reasoning mcp",
             SessionOptions::new(PathBuf::new())
                 .with_profile(agents_hub::SessionProfile::PureReasoning)
-                .with_mcp_servers(vec![McpServer {
-                    name: "local".to_owned(),
-                    transport: McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new("local".to_owned(), McpTransport::Stdio {
                         command: "fixture-mcp".to_owned(),
                         args: Vec::new(),
                         env_keys: Vec::new(),
-                    },
-                }]),
+                    })]),
         ),
         (
             "one shot resume",
@@ -1237,10 +1190,7 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
             .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    cwd: dir.clone(),
-                    ..options
-                },
+                options.with_cwd(dir.clone()),
             )
             .await
             .map(|_| ())
@@ -1283,14 +1233,10 @@ async fn probe_requires_protocol_evidence_for_silent_executable() {
     )
     .expect("silent script");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("script mode");
-    let bindings = vec![ProfileBinding {
-        id: "agentic".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::NativeSdk {
+    let bindings = vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::NativeSdk {
             sdk: Sdk::Claude,
             args: Vec::new(),
-        },
-    }];
+        })];
     let runtime = VerifiedRuntime::verify("claude".to_owned(), bindings, None, &script)
         .expect("verified script runtime");
     let handle = registry.issue(runtime);

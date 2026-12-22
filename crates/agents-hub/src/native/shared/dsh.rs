@@ -127,6 +127,7 @@ fn client_timeouts(timeouts: Timeouts) -> ClientTimeouts {
 
 /// Explicit request deadline budgets.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct DshTimeouts {
     /// Bound for one SDK request.
     pub request: Duration,

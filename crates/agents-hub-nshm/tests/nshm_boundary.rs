@@ -111,19 +111,19 @@ fn adaptation_without_driver_serializes_unobserved_profile_metadata() {
         protocol: "unregistered-nshm-boundary".to_owned(),
         args: Vec::new(),
     };
-    let entry = agents_hub::manifest::Entry {
-        id: "no-driver".to_owned(),
-        display_name: None,
-        command: None,
-        aliases: Vec::new(),
-        bindings: vec![agents_hub::ProfileBinding {
-            id: "agentic-binding".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
+    let entry = agents_hub::manifest::Entry::new(
+        "no-driver".to_owned(),
+        None,
+        None,
+        Vec::new(),
+        vec![agents_hub::ProfileBinding::new(
+            "agentic-binding".to_owned(),
+            vec![SessionProfile::Agentic],
             transport,
-        }],
-        catalog: None,
-        probe: None,
-    };
+        )],
+        None,
+        None,
+    );
     let adaptation = agents_hub::classify(&entry, &Discovered::NotInstalled, &hub);
     let json = to_json(&agents_hub_nshm::AdaptationView::from(adaptation));
     assert_eq!(
@@ -177,18 +177,7 @@ fn binding_view_projects_model_selection_capability() {
     };
 
     for supported in [false, true] {
-        let adaptation = ProfileBindingAdaptation {
-            binding: "binding".to_owned(),
-            profile: SessionProfile::Agentic,
-            status: AdaptationStatus::Ready,
-            reason: AdaptationReason::None,
-            driver: None,
-            support: CapabilitySupportSet::all(CapabilitySupport::Unobserved),
-            supports_model_selection: supported,
-            pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::Unobserved),
-            structured_shot_support: StructuredShotSupport::all(CapabilitySupport::Unobserved),
-            host_auth: CapabilitySupport::Unobserved,
-        };
+        let adaptation = ProfileBindingAdaptation::new("binding".to_owned(), SessionProfile::Agentic, AdaptationStatus::Ready, AdaptationReason::None, None, CapabilitySupportSet::all(CapabilitySupport::Unobserved), supported, PureReasoningSupport::all(CapabilitySupport::Unobserved), StructuredShotSupport::all(CapabilitySupport::Unobserved), CapabilitySupport::Unobserved);
         let json = to_json(&agents_hub_nshm::ProfileBindingView::from(adaptation));
         assert_eq!(json["supportsModelSelection"], supported);
     }
@@ -290,10 +279,7 @@ fn session_options_and_structured_shot_views_parse_strictly() {
     assert_eq!(contract.timeout_ms, Some(1500));
     assert_eq!(
         contract.model,
-        Some(agents_hub_nshm::ModelSelectionView {
-            provider: Some("provider".to_owned()),
-            model_id: "model".to_owned(),
-        })
+        Some(agents_hub_nshm::ModelSelectionView::new("model".to_owned()).with_provider(Some("provider".to_owned())))
     );
     let request: agents_hub_nshm::TurnRequestView =
         nsh_core::element::from_json(&serde_json::json!({
@@ -377,14 +363,14 @@ fn contract_view_parses_resume_and_mcp_servers_strictly() {
     let converted: Vec<agents_hub::McpServer> = views.into_iter().map(Into::into).collect();
     assert_eq!(
         converted[0],
-        agents_hub::McpServer {
-            name: "stdio".into(),
-            transport: agents_hub::McpTransport::Stdio {
-                command: "fixture-mcp".into(),
-                args: vec!["--stdio".into()],
-                env_keys: vec!["CUSTOM_MODE".into()],
+        agents_hub::McpServer::new(
+            "stdio".to_owned(),
+            agents_hub::McpTransport::Stdio {
+                command: "fixture-mcp".to_owned(),
+                args: vec!["--stdio".to_owned()],
+                env_keys: vec!["CUSTOM_MODE".to_owned()],
             },
-        }
+        )
     );
     assert_eq!(
         converted[1].transport,
@@ -427,24 +413,14 @@ async fn register_acp_agent_accepts_and_returns_an_opaque_runtime_view() {
     use nsh_core::prelude::Instance;
 
     let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
+    let hub = AgentsHub::open(Some(OpenOptions::new().with_cwd(Some(root.path().display().to_string()))))
     .await
     .expect("open hub");
     let instance = Instance::new(hub);
-    let spec = AcpAgentSpecView {
-        id: "custom-acp-nshm".to_owned(),
-        program: "ls".to_owned(),
-        argv: vec![
+    let spec = AcpAgentSpecView::new("custom-acp-nshm".to_owned(), "ls".to_owned()).with_argv(vec![
             "--nshm-argv-marker".to_owned(),
             "arg-value-marker".to_owned(),
-        ],
-        client_info: Some(ClientInfoView {
-            name: "nshm-client-marker".to_owned(),
-            version: "9.9.9".to_owned(),
-        }),
-    };
+        ]).with_client_info(Some(ClientInfoView::new("nshm-client-marker".to_owned(), "9.9.9".to_owned())));
     let view = AgentsHub::register_acp_agent(instance.clone(), spec.clone())
         .await
         .expect("register custom agent");
@@ -510,21 +486,11 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
     use nsh_core::prelude::Instance;
 
     let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
+    let hub = AgentsHub::open(Some(OpenOptions::new().with_cwd(Some(root.path().display().to_string()))))
     .await
     .expect("open hub");
     let instance = Instance::new(hub);
-    let base = AcpAgentSpecView {
-        id: "custom-acp-nshm".to_owned(),
-        program: "ls".to_owned(),
-        argv: vec!["--secret-argv-marker".to_owned()],
-        client_info: Some(ClientInfoView {
-            name: "client-marker".to_owned(),
-            version: "1.0".to_owned(),
-        }),
-    };
+    let base = AcpAgentSpecView::new("custom-acp-nshm".to_owned(), "ls".to_owned()).with_argv(vec!["--secret-argv-marker".to_owned()]).with_client_info(Some(ClientInfoView::new("client-marker".to_owned(), "1.0".to_owned())));
     let mut cases = Vec::new();
     let mut push = |label: &'static str, mutate: fn(&mut AcpAgentSpecView)| {
         let mut spec = base.clone();
@@ -559,40 +525,22 @@ async fn register_acp_agent_mirrors_the_invalid_spec_matrix() {
         spec.argv = vec!["safe-arg".to_owned(), "bad\0argv-marker".to_owned()]
     });
     push("empty client name", |spec| {
-        spec.client_info = Some(ClientInfoView {
-            name: String::new(),
-            version: "1".to_owned(),
-        });
+        spec.client_info = Some(ClientInfoView::new(String::new(), "1".to_owned()));
     });
     push("long client name", |spec| {
-        spec.client_info = Some(ClientInfoView {
-            name: "n".repeat(129),
-            version: "1".to_owned(),
-        });
+        spec.client_info = Some(ClientInfoView::new("n".repeat(129), "1".to_owned()));
     });
     push("control client name", |spec| {
-        spec.client_info = Some(ClientInfoView {
-            name: "bad\nname".to_owned(),
-            version: "1".to_owned(),
-        });
+        spec.client_info = Some(ClientInfoView::new("bad\nname".to_owned(), "1".to_owned()));
     });
     push("empty client version", |spec| {
-        spec.client_info = Some(ClientInfoView {
-            name: "client".to_owned(),
-            version: String::new(),
-        });
+        spec.client_info = Some(ClientInfoView::new("client".to_owned(), String::new()));
     });
     push("long client version", |spec| {
-        spec.client_info = Some(ClientInfoView {
-            name: "client".to_owned(),
-            version: "v".repeat(129),
-        });
+        spec.client_info = Some(ClientInfoView::new("client".to_owned(), "v".repeat(129)));
     });
     push("control client version", |spec| {
-        spec.client_info = Some(ClientInfoView {
-            name: "client".to_owned(),
-            version: "1\u{7}".to_owned(),
-        });
+        spec.client_info = Some(ClientInfoView::new("client".to_owned(), "1\u{7}".to_owned()));
     });
     let invalid_id_cases = [
         "empty id",
@@ -638,21 +586,11 @@ async fn register_acp_agent_refuses_missing_and_failed_probes() {
     use nsh_core::prelude::Instance;
 
     let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
+    let hub = AgentsHub::open(Some(OpenOptions::new().with_cwd(Some(root.path().display().to_string()))))
     .await
     .expect("open hub");
     let instance = Instance::new(hub);
-    let spec = |program: &str, argv: &str| AcpAgentSpecView {
-        id: "custom-acp-nshm".to_owned(),
-        program: program.to_owned(),
-        argv: vec![argv.to_owned()],
-        client_info: Some(ClientInfoView {
-            name: "client-marker".to_owned(),
-            version: "1.0".to_owned(),
-        }),
-    };
+    let spec = |program: &str, argv: &str| AcpAgentSpecView::new("custom-acp-nshm".to_owned(), program.to_owned()).with_argv(vec![argv.to_owned()]).with_client_info(Some(ClientInfoView::new("client-marker".to_owned(), "1.0".to_owned())));
     let error = AgentsHub::register_acp_agent(
         instance.clone(),
         spec("missing-nshm-custom-acp-program", "--missing-argv-marker"),
@@ -692,18 +630,11 @@ async fn register_acp_agent_refuses_an_untrusted_program_without_host_details() 
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777))
         .expect("program mode");
     let program_text = program.display().to_string();
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
+    let hub = AgentsHub::open(Some(OpenOptions::new().with_cwd(Some(root.path().display().to_string()))))
     .await
     .expect("open hub");
     let instance = Instance::new(hub);
-    let spec = AcpAgentSpecView {
-        id: "custom-acp-nshm".to_owned(),
-        program: program_text.clone(),
-        argv: vec!["--untrusted-argv-marker".to_owned()],
-        client_info: None,
-    };
+    let spec = AcpAgentSpecView::new("custom-acp-nshm".to_owned(), program_text.clone()).with_argv(vec!["--untrusted-argv-marker".to_owned()]).with_client_info(None);
     let error = AgentsHub::register_acp_agent(instance.clone(), spec)
         .await
         .expect_err("untrusted program");
@@ -749,21 +680,11 @@ async fn register_acp_agent_fixture_round_trip() {
     unsafe {
         std::env::set_var("HOME", &home);
     }
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(cwd.display().to_string()),
-    }))
+    let hub = AgentsHub::open(Some(OpenOptions::new().with_cwd(Some(cwd.display().to_string()))))
     .await
     .expect("open hub");
     let instance = Instance::new(hub);
-    let spec = AcpAgentSpecView {
-        id: "nshm-acp-roundtrip".to_owned(),
-        program: "acp-peer-fixture".to_owned(),
-        argv: Vec::new(),
-        client_info: Some(ClientInfoView {
-            name: "nshm-client-marker".to_owned(),
-            version: "1.0.0".to_owned(),
-        }),
-    };
+    let spec = AcpAgentSpecView::new("nshm-acp-roundtrip".to_owned(), "acp-peer-fixture".to_owned()).with_argv(Vec::new()).with_client_info(Some(ClientInfoView::new("nshm-client-marker".to_owned(), "1.0.0".to_owned())));
     let registered = AgentsHub::register_acp_agent(instance.clone(), spec.clone()).await;
     // SAFETY: restore the process environment under the same lock.
     unsafe {
@@ -821,15 +742,7 @@ async fn register_acp_agent_fixture_round_trip() {
     let session = AgentsHub::open_session(
         instance.clone(),
         view,
-        ContractView {
-            profile: SessionProfileView::Agentic,
-            permission_mode: None,
-            cwd: None,
-            timeout_ms: None,
-            model: None,
-            resume: None,
-            mcp_servers: None,
-        },
+        ContractView::new(SessionProfileView::Agentic).with_permission_mode(None).with_cwd(None).with_timeout_ms(None).with_model(None).with_resume(None).with_mcp_servers(None),
     )
     .await
     .expect("open fixture session");
@@ -857,9 +770,7 @@ async fn register_acp_agent_keeps_unknown_runtime_refusals_stable() {
     use nsh_core::prelude::Instance;
 
     let root = tempfile::tempdir().expect("temporary directory");
-    let hub = AgentsHub::open(Some(OpenOptions {
-        cwd: Some(root.path().display().to_string()),
-    }))
+    let hub = AgentsHub::open(Some(OpenOptions::new().with_cwd(Some(root.path().display().to_string()))))
     .await
     .expect("open hub");
     let instance = Instance::new(hub);
@@ -1209,30 +1120,25 @@ fn probe_view_serializes_support_levels_without_host_details() {
         mcp_injection: agents_hub::CapabilitySupport::NotImplemented,
         resume: agents_hub::CapabilitySupport::Unobserved,
     };
-    let view = ProbeView {
-        runtime: RuntimeView {
+    let view = ProbeView::new(
+        RuntimeView {
             handle: "rt_0123456789abcdef0123456789abcdef".to_owned(),
             entry: "test-runtime".to_owned(),
         },
-        driver: "acp".to_owned(),
-        profile: SessionProfileView::PureReasoning,
-        negotiated: negotiated.into(),
-        support: CapabilitySupportView::from(support),
-        supported_profiles: vec![
+        "acp".to_owned(),
+        SessionProfileView::PureReasoning,
+        negotiated.into(),
+        CapabilitySupportView::from(support),
+        vec![
             SessionProfileView::Agentic,
             SessionProfileView::PureReasoning,
         ],
-        pure_reasoning_support: agents_hub::PureReasoningSupport::all(
-            agents_hub::CapabilitySupport::Supported,
-        )
-        .into(),
-        structured_shot_support: agents_hub::StructuredShotSupport::all(
-            agents_hub::CapabilitySupport::ProtocolUnsupported,
-        )
-        .into(),
-        host_auth: agents_hub_nshm::HostAuthStatus::Unobserved,
-        handshake_ms: 12.5,
-    };
+        agents_hub::PureReasoningSupport::all(agents_hub::CapabilitySupport::Supported).into(),
+        agents_hub::StructuredShotSupport::all(agents_hub::CapabilitySupport::ProtocolUnsupported)
+            .into(),
+        agents_hub_nshm::HostAuthStatus::Unobserved,
+        12.5,
+    );
     let json = to_json(&view);
     assert_eq!(json["runtime"]["entry"], "test-runtime");
     assert_eq!(json["driver"], "acp");
@@ -1301,19 +1207,19 @@ fn probe_view_serializes_support_levels_without_host_details() {
 fn model_catalog_view_serializes_without_host_details() {
     use agents_hub_nshm::{ModelCatalogView, ModelView, ProviderView};
 
-    let view = ModelCatalogView {
-        providers: vec![ProviderView {
-            id: "test".to_owned(),
-            models: vec![ModelView {
-                model_id: "test-model".to_owned(),
-                api: Some("test".to_owned()),
-                base_url: Some("https://test.invalid".to_owned()),
-            }],
-        }],
-        source: "test".to_owned(),
-        customizable: false,
-        readonly_reason: Some("test_managed_destination".to_owned()),
-    };
+    let view = ModelCatalogView::new(
+        vec![ProviderView::new(
+            "test".to_owned(),
+            vec![ModelView::new(
+                "test-model".to_owned(),
+                Some("test".to_owned()),
+                Some("https://test.invalid".to_owned()),
+            )],
+        )],
+        "test".to_owned(),
+        false,
+        Some("test_managed_destination".to_owned()),
+    );
     let json = to_json(&view);
     assert_eq!(json["providers"][0]["id"], "test");
     assert_eq!(json["providers"][0]["models"][0]["modelId"], "test-model");
@@ -1350,198 +1256,43 @@ fn model_catalog_conversion_filters_unsafe_values() {
     let catalog = ModelCatalog::customizable(
         CatalogSource::OmpRpcAvailableModels,
         vec![
-            ProviderInfo {
-                id: "safe".to_owned(),
-                models: vec![
-                    ModelInfo {
-                        model_id: "safe-model".to_owned(),
-                        api: Some("openai-completions".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "openai/gpt-5".to_owned(),
-                        api: Some("openai-completions".to_owned()),
-                        base_url: Some("https://models.example/api/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "query".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://gateway.example/v1?api_key=secret".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "fragment".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://gateway.example/v1#token=secret".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "file".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("file://localhost/Users/alice/models".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "userinfo".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://user:pass@gateway.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "/Users/alice/private-model".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "credential-api".to_owned(),
-                        api: Some("api_key=secret".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "traversal".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/../v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "key-path".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some(format!("https://gateway.example/api_key/{KEY_48}/v1")),
-                    },
-                    ModelInfo {
-                        model_id: "secret-path".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://gateway.example/secret/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "password-path".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://gateway.example/v1/password".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "token-path".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://gateway.example/v1/token".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "auth-path".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://gateway.example/auth/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "bearer-path".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://gateway.example/v1/bearer".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "private-key-path".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://gateway.example/private_key/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: KEY_48.to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: format!("sk-proj-{KEY_48}"),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "prefixed-api".to_owned(),
-                        api: Some(format!("sk-proj-{KEY_48}")),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "credential-word-api".to_owned(),
-                        api: Some("secret".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "sk-ant-api03-test".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "ghp_test".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "gho_test".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "ghu_test".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "github_pat_test".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "xoxb-test".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "AKIASyntheticKey".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "ASIASyntheticKey".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "AIzaSyntheticKey".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "ya29.synthetic".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.payload".to_owned(),
-                        api: Some("responses".to_owned()),
-                        base_url: Some("https://alpha.example/v1".to_owned()),
-                    },
-                ],
-            },
-            ProviderInfo {
-                id: "empty-after-filter".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "/Users/alice/private-model".to_owned(),
-                    api: Some("responses".to_owned()),
-                    base_url: Some("https://alpha.example/v1".to_owned()),
-                }],
-            },
-            ProviderInfo {
-                id: "/Users/alice".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "safe-model".to_owned(),
-                    api: Some("openai-completions".to_owned()),
-                    base_url: Some("https://alpha.example/v1".to_owned()),
-                }],
-            },
-            ProviderInfo {
-                id: KEY_48.to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "safe-model".to_owned(),
-                    api: Some("openai-completions".to_owned()),
-                    base_url: Some("https://alpha.example/v1".to_owned()),
-                }],
-            },
-            ProviderInfo {
-                id: "api-key".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "safe-model".to_owned(),
-                    api: Some("openai-completions".to_owned()),
-                    base_url: Some("https://alpha.example/v1".to_owned()),
-                }],
-            },
+            ProviderInfo::new("safe".to_owned(), vec![
+                    ModelInfo::new("safe-model".to_owned(), Some("openai-completions".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("openai/gpt-5".to_owned(), Some("openai-completions".to_owned()), Some("https://models.example/api/v1".to_owned())),
+                    ModelInfo::new("query".to_owned(), Some("responses".to_owned()), Some("https://gateway.example/v1?api_key=secret".to_owned())),
+                    ModelInfo::new("fragment".to_owned(), Some("responses".to_owned()), Some("https://gateway.example/v1#token=secret".to_owned())),
+                    ModelInfo::new("file".to_owned(), Some("responses".to_owned()), Some("file://localhost/Users/alice/models".to_owned())),
+                    ModelInfo::new("userinfo".to_owned(), Some("responses".to_owned()), Some("https://user:pass@gateway.example/v1".to_owned())),
+                    ModelInfo::new("/Users/alice/private-model".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("credential-api".to_owned(), Some("api_key=secret".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("traversal".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/../v1".to_owned())),
+                    ModelInfo::new("key-path".to_owned(), Some("responses".to_owned()), Some(format!("https://gateway.example/api_key/{KEY_48}/v1"))),
+                    ModelInfo::new("secret-path".to_owned(), Some("responses".to_owned()), Some("https://gateway.example/secret/v1".to_owned())),
+                    ModelInfo::new("password-path".to_owned(), Some("responses".to_owned()), Some("https://gateway.example/v1/password".to_owned())),
+                    ModelInfo::new("token-path".to_owned(), Some("responses".to_owned()), Some("https://gateway.example/v1/token".to_owned())),
+                    ModelInfo::new("auth-path".to_owned(), Some("responses".to_owned()), Some("https://gateway.example/auth/v1".to_owned())),
+                    ModelInfo::new("bearer-path".to_owned(), Some("responses".to_owned()), Some("https://gateway.example/v1/bearer".to_owned())),
+                    ModelInfo::new("private-key-path".to_owned(), Some("responses".to_owned()), Some("https://gateway.example/private_key/v1".to_owned())),
+                    ModelInfo::new(KEY_48.to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new(format!("sk-proj-{KEY_48}"), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("prefixed-api".to_owned(), Some(format!("sk-proj-{KEY_48}")), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("credential-word-api".to_owned(), Some("secret".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("sk-ant-api03-test".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("ghp_test".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("gho_test".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("ghu_test".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("github_pat_test".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("xoxb-test".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("AKIASyntheticKey".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("ASIASyntheticKey".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("AIzaSyntheticKey".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("ya29.synthetic".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                    ModelInfo::new("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.payload".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned())),
+                ]),
+            ProviderInfo::new("empty-after-filter".to_owned(), vec![ModelInfo::new("/Users/alice/private-model".to_owned(), Some("responses".to_owned()), Some("https://alpha.example/v1".to_owned()))]),
+            ProviderInfo::new("/Users/alice".to_owned(), vec![ModelInfo::new("safe-model".to_owned(), Some("openai-completions".to_owned()), Some("https://alpha.example/v1".to_owned()))]),
+            ProviderInfo::new(KEY_48.to_owned(), vec![ModelInfo::new("safe-model".to_owned(), Some("openai-completions".to_owned()), Some("https://alpha.example/v1".to_owned()))]),
+            ProviderInfo::new("api-key".to_owned(), vec![ModelInfo::new("safe-model".to_owned(), Some("openai-completions".to_owned()), Some("https://alpha.example/v1".to_owned()))]),
         ],
     );
     let view: ModelCatalogView = catalog.into();
@@ -1550,16 +1301,16 @@ fn model_catalog_conversion_filters_unsafe_values() {
     assert_eq!(
         view.providers[0].models,
         [
-            ModelView {
-                model_id: "safe-model".to_owned(),
-                api: Some("openai-completions".to_owned()),
-                base_url: Some("https://alpha.example/v1".to_owned()),
-            },
-            ModelView {
-                model_id: "openai/gpt-5".to_owned(),
-                api: Some("openai-completions".to_owned()),
-                base_url: Some("https://models.example/api/v1".to_owned()),
-            },
+            ModelView::new(
+                "safe-model".to_owned(),
+                Some("openai-completions".to_owned()),
+                Some("https://alpha.example/v1".to_owned()),
+            ),
+            ModelView::new(
+                "openai/gpt-5".to_owned(),
+                Some("openai-completions".to_owned()),
+                Some("https://models.example/api/v1".to_owned()),
+            ),
         ]
     );
     let text = to_json(&view).to_string();

@@ -337,13 +337,9 @@ fn manifest_args(peer: &str) -> Result<Vec<String>, String> {
 fn runtime(program: &Path, args: &[String]) -> Result<(RuntimeRegistry, RuntimeHandle), String> {
     let verified = VerifiedRuntime::verify(
         "loopback-acp".to_owned(),
-        vec![ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::Acp {
+        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::Acp {
                 args: args.to_vec(),
-            },
-        }],
+            })],
         None,
         program,
     )
@@ -400,10 +396,7 @@ async fn open_session(
         driver.open(
             &handle,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(home.root.clone())
-            },
+            SessionOptions::new(home.root.clone()).with_permission_mode(PermissionMode::DenyAll),
         ),
     )
     .await

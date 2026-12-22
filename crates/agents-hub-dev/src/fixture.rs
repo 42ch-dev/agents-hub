@@ -160,14 +160,14 @@ impl ScriptedDriver {
             Some(Plan::Catalog { customizable }) => customizable,
             _ => false,
         };
-        let providers = vec![agents_hub::ProviderInfo {
-            id: "fixture".to_owned(),
-            models: vec![agents_hub::ModelInfo {
-                model_id: "fixture-model".to_owned(),
-                api: Some("fixture".to_owned()),
-                base_url: Some("https://fixture.invalid".to_owned()),
-            }],
-        }];
+        let providers = vec![agents_hub::ProviderInfo::new(
+            "fixture".to_owned(),
+            vec![agents_hub::ModelInfo::new(
+                "fixture-model".to_owned(),
+                Some("fixture".to_owned()),
+                Some("https://fixture.invalid".to_owned()),
+            )],
+        )];
         // The enum selects a manifest dispatch recipe; the dev runtime's public
         // source label is supplied by ExtraRuntime::catalog_source after sanitization.
         let catalog = if customizable {
@@ -229,18 +229,7 @@ impl Driver for ScriptedDriver {
         _registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: DriverId::Acp,
-            profile,
-            negotiated: self.declared(),
-            support: self.support(),
-            supported_profiles: self.supported_profiles(),
-            pure_reasoning_support: self.pure_reasoning_support(),
-            structured_shot_support: self.structured_shot_support(),
-            host_auth: agents_hub::CapabilitySupport::Unobserved,
-            handshake: Duration::ZERO,
-        })
+        Ok(ProbeReport::new(runtime.clone(), DriverId::Acp, profile, self.declared(), self.support(), self.supported_profiles(), self.pure_reasoning_support(), self.structured_shot_support(), agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
     }
 
     async fn open(
@@ -287,12 +276,7 @@ impl Session for ScriptedSession {
             Some(Plan::Attest(field)) => field,
             _ => AttestField::Ok,
         };
-        let consent = Destination {
-            provider: "fixture".to_owned(),
-            model_id: "fixture-model".to_owned(),
-            api: "fixture".to_owned(),
-            base_url: "https://fixture.invalid".to_owned(),
-        };
+        let consent = Destination::new("fixture".to_owned(), "fixture-model".to_owned(), "fixture".to_owned(), "https://fixture.invalid".to_owned());
         let mut attestation = Attestation {
             session: Some(SessionSeal {
                 system_prompt_len: Some(0),
@@ -479,14 +463,14 @@ impl Session for ScriptedSession {
     }
 
     async fn close(&self) -> Result<agents_hub::ReclaimProof, Refused> {
-        Ok(agents_hub::ReclaimProof {
-            pgid: None,
-            reason: agents_hub::ReclaimReason::Shutdown,
-            leader_exit: agents_hub::LeaderExit::Gone,
-            tree_exit: agents_hub::TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Skipped,
-        })
+        Ok(agents_hub::ReclaimProof::new(
+            None,
+            agents_hub::ReclaimReason::Shutdown,
+            agents_hub::LeaderExit::Gone,
+            agents_hub::TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Skipped,
+        ))
     }
 }
 
@@ -515,11 +499,7 @@ mod tests {
         std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write runtime");
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
             .expect("chmod runtime");
-        let bindings = vec![ProfileBinding {
-            id: "scripted".to_owned(),
-            profiles: ScriptedDriver.supported_profiles(),
-            transport: ScriptedDriver.transport(),
-        }];
+        let bindings = vec![ProfileBinding::new("scripted".to_owned(), ScriptedDriver.supported_profiles(), ScriptedDriver.transport())];
         let catalog = None;
         let verified = agents_hub::VerifiedRuntime::verify(
             "scripted-dev".to_owned(),
@@ -597,11 +577,13 @@ mod tests {
             std::env::temp_dir(),
         );
         let (runtime, directory) = verified_runtime(&hub);
-        let server = |name: &str| agents_hub::McpServer {
-            name: name.to_owned(),
-            transport: agents_hub::McpTransport::Http {
-                url: "https://fixture.invalid/mcp".to_owned(),
-            },
+        let server = |name: &str| {
+            agents_hub::McpServer::new(
+                name.to_owned(),
+                agents_hub::McpTransport::Http {
+                    url: "https://fixture.invalid/mcp".to_owned(),
+                },
+            )
         };
         let cases = [
             (

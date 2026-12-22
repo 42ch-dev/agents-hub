@@ -82,6 +82,7 @@ impl AdaptationReason {
 
 /// The adaptation verdict for one `(binding, profile)` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProfileBindingAdaptation {
     /// Binding identifier.
     pub binding: String,
@@ -110,6 +111,7 @@ pub struct ProfileBindingAdaptation {
 
 /// The adaptation verdict for one manifest entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Adaptation {
     /// Manifest entry identifier.
     pub entry: String,
@@ -125,6 +127,60 @@ pub struct Adaptation {
     pub catalog_available: bool,
     /// Catalog recipe vocabulary when available; `None` otherwise.
     pub catalog_source: Option<CatalogSource>,
+}
+
+impl ProfileBindingAdaptation {
+    /// Creates one binding adaptation verdict.
+    #[must_use]
+    pub fn new(
+        binding: String,
+        profile: SessionProfile,
+        status: AdaptationStatus,
+        reason: AdaptationReason,
+        driver: Option<DriverId>,
+        support: CapabilitySupportSet,
+        supports_model_selection: bool,
+        pure_reasoning_support: PureReasoningSupport,
+        structured_shot_support: StructuredShotSupport,
+        host_auth: CapabilitySupport,
+    ) -> Self {
+        Self {
+            binding,
+            profile,
+            status,
+            reason,
+            driver,
+            support,
+            supports_model_selection,
+            pure_reasoning_support,
+            structured_shot_support,
+            host_auth,
+        }
+    }
+}
+
+impl Adaptation {
+    /// Creates one manifest-entry adaptation verdict.
+    #[must_use]
+    pub fn new(
+        entry: String,
+        status: AdaptationStatus,
+        reason: AdaptationReason,
+        supported_profiles: Vec<SessionProfile>,
+        profile_bindings: Vec<ProfileBindingAdaptation>,
+        catalog_available: bool,
+        catalog_source: Option<CatalogSource>,
+    ) -> Self {
+        Self {
+            entry,
+            status,
+            reason,
+            supported_profiles,
+            profile_bindings,
+            catalog_available,
+            catalog_source,
+        }
+    }
 }
 
 fn verdict_rank(discovered: &Discovered) -> u8 {

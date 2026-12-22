@@ -23,21 +23,14 @@ use tempfile::TempDir;
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn codex_bindings() -> Vec<ProfileBinding> {
-    vec![ProfileBinding {
-        id: "agentic".to_owned(),
-        profiles: vec![SessionProfile::Agentic, SessionProfile::StructuredShot],
-        transport: Transport::NativeSdk {
+    vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic, SessionProfile::StructuredShot], Transport::NativeSdk {
             sdk: agents_hub::Sdk::Codex,
             args: Vec::new(),
-        },
-    }]
+        })]
 }
 
 fn codex_catalog() -> Option<CatalogBinding> {
-    Some(CatalogBinding {
-        binding: "agentic".to_owned(),
-        source: CatalogSource::CodexModelList,
-    })
+    Some(CatalogBinding::new("agentic".to_owned(), CatalogSource::CodexModelList))
 }
 
 fn lock_env() -> MutexGuard<'static, ()> {
@@ -108,13 +101,7 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home: self.home.clone(),
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: std::collections::HashMap::new(),
-        }
+        ProbeEnv::new(PathBuf::from("/bin/zsh"), self.home.clone(), current_uid(), Duration::from_secs(5), std::collections::HashMap::new())
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> agents_hub::RuntimeHandle {
@@ -140,10 +127,7 @@ impl Fixture {
         self.open_with(
             registry,
             runtime,
-            SessionOptions {
-                permission_mode: mode.unwrap_or(PermissionMode::DenyAll),
-                ..SessionOptions::new(self.home.clone())
-            },
+            SessionOptions::new(self.home.clone()).with_permission_mode(mode.unwrap_or(PermissionMode::DenyAll)),
         )
         .await
         .expect("open native session")
@@ -171,14 +155,11 @@ impl Fixture {
 }
 
 fn stdio_server(name: &str, command: &str, args: &[&str], env_keys: &[&str]) -> McpServer {
-    McpServer {
-        name: name.to_owned(),
-        transport: McpTransport::Stdio {
+    McpServer::new(name.to_owned(), McpTransport::Stdio {
             command: command.to_owned(),
             args: args.iter().map(|value| (*value).to_owned()).collect(),
             env_keys: env_keys.iter().map(|value| (*value).to_owned()).collect(),
-        },
-    }
+        })
 }
 
 async fn open_hub_session(fixture: &Fixture, options: SessionOptions) -> Box<dyn Session> {
@@ -404,10 +385,7 @@ async fn open_handshake(fixture: &Fixture) -> Result<Box<dyn Session>, Refused> 
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
 }
@@ -469,14 +447,7 @@ async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
     );
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo {
-            id: "codex".to_owned(),
-            models: vec![ModelInfo {
-                model_id: "fixture-visible".to_owned(),
-                api: None,
-                base_url: None,
-            }],
-        }]
+        vec![ProviderInfo::new("codex".to_owned(), vec![ModelInfo::new("fixture-visible".to_owned(), None, None)])]
     );
     assert_catalog_home_witness(catalog_home.path());
     let requests =
@@ -535,21 +506,10 @@ async fn catalog_model_list_follows_next_cursor_pages() {
         .expect("paginated codex catalog");
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo {
-            id: "codex".to_owned(),
-            models: vec![
-                ModelInfo {
-                    model_id: "fixture-page-1".to_owned(),
-                    api: None,
-                    base_url: None,
-                },
-                ModelInfo {
-                    model_id: "fixture-page-2".to_owned(),
-                    api: None,
-                    base_url: None,
-                },
-            ],
-        }]
+        vec![ProviderInfo::new("codex".to_owned(), vec![
+                ModelInfo::new("fixture-page-1".to_owned(), None, None),
+                ModelInfo::new("fixture-page-2".to_owned(), None, None),
+            ])]
     );
     assert_catalog_home_witness(catalog_home.path());
     assert_eq!(
@@ -582,21 +542,10 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
         .expect("sanitized codex catalog");
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo {
-            id: "codex".to_owned(),
-            models: vec![
-                ModelInfo {
-                    model_id: "fixture-visible".to_owned(),
-                    api: None,
-                    base_url: None,
-                },
-                ModelInfo {
-                    model_id: "openai/gpt-5".to_owned(),
-                    api: None,
-                    base_url: None,
-                },
-            ],
-        }]
+        vec![ProviderInfo::new("codex".to_owned(), vec![
+                ModelInfo::new("fixture-visible".to_owned(), None, None),
+                ModelInfo::new("openai/gpt-5".to_owned(), None, None),
+            ])]
     );
     let text = serde_json::to_string(&catalog).expect("catalog json");
     for marker in [
@@ -1059,10 +1008,7 @@ async fn open_inherits_caller_environment() {
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open codex wrapper session");
@@ -1122,18 +1068,11 @@ async fn codex_validates_transport_before_spawning() {
     .expect("wrong transport peer");
     fs::set_permissions(&peer, fs::Permissions::from_mode(0o755)).expect("peer mode");
     let registry = RuntimeRegistry::new();
-    let wrong_bindings = vec![ProfileBinding {
-        id: "agentic".to_owned(),
-        profiles: vec![SessionProfile::Agentic, SessionProfile::StructuredShot],
-        transport: Transport::NativeSdk {
+    let wrong_bindings = vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic, SessionProfile::StructuredShot], Transport::NativeSdk {
             sdk: agents_hub::Sdk::Claude,
             args: Vec::new(),
-        },
-    }];
-    let wrong_catalog = Some(CatalogBinding {
-        binding: "agentic".to_owned(),
-        source: CatalogSource::CodexModelList,
-    });
+        })];
+    let wrong_catalog = Some(CatalogBinding::new("agentic".to_owned(), CatalogSource::CodexModelList));
     let runtime = registry.issue(
         agents_hub::VerifiedRuntime::verify(
             "codex".to_owned(),
@@ -1174,14 +1113,10 @@ async fn claude_binding_extras_and_sealed_collisions_are_refused_before_spawn() 
     let fixture_exe = copy_fixture_bin(root.path(), "claude-fixture", env!("CARGO_BIN_EXE_claude-fixture"));
     let registry = RuntimeRegistry::new();
     let bindings = |args: Vec<String>| {
-        vec![ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::NativeSdk {
+        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::NativeSdk {
                 sdk: agents_hub::Sdk::Claude,
                 args,
-            },
-        }]
+            })]
     };
     for (args, expected) in [
         (vec!["--extra".to_owned()], Refusal::Unsupported),
@@ -1235,14 +1170,10 @@ async fn codex_binding_extras_append_after_sealed_args_and_collisions_refuse() {
     let registry = RuntimeRegistry::new();
     let executable = fixture.home.join("bin/codex");
     let bindings = |args: Vec<String>| {
-        vec![ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::NativeSdk {
+        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::NativeSdk {
                 sdk: agents_hub::Sdk::Codex,
                 args,
-            },
-        }]
+            })]
     };
     let argv_record = fixture.home.join("codex-argv.txt");
     use std::os::unix::fs::PermissionsExt;
@@ -1746,13 +1677,7 @@ async fn codex_model_selection_is_echoed() {
             .open_with(
                 &registry,
                 &runtime,
-                SessionOptions {
-                    model: Some(ModelSelection {
-                        provider,
-                        model_id: "requested-model".to_owned(),
-                    }),
-                    ..SessionOptions::new(fixture.home.clone())
-                },
+                SessionOptions::new(fixture.home.clone()).with_model(Some(ModelSelection::new("requested-model".to_owned()).with_provider(provider))),
             )
             .await
             .expect("model selection echoed");
@@ -1772,13 +1697,7 @@ async fn codex_model_mismatch_is_capability_unproven() {
             .open_with(
                 &registry,
                 &runtime,
-                SessionOptions {
-                    model: Some(ModelSelection {
-                        provider: Some("requested-provider".to_owned()),
-                        model_id: "requested-model".to_owned(),
-                    }),
-                    ..SessionOptions::new(fixture.home.clone())
-                },
+                SessionOptions::new(fixture.home.clone()).with_model(Some(ModelSelection::new("requested-model".to_owned()).with_provider(Some("requested-provider".to_owned())))),
             )
             .await
             .err()
@@ -1811,10 +1730,7 @@ async fn codex_structured_shot_forwards_output_schema() {
     let mut recorder = Recorder::default();
     let outcome = session
         .turn(
-            TurnRequest::StructuredShot(StructuredShotTask {
-                prompt: "structured".to_owned(),
-                output_schema: schema.clone(),
-            }),
+            TurnRequest::StructuredShot(StructuredShotTask::new("structured".to_owned(), schema.clone())),
             &mut recorder,
         )
         .await
@@ -1889,11 +1805,7 @@ async fn structured_shot_is_unsupported_on_non_codex_drivers() {
             "{id:?}"
         );
         let hub = AgentsHub::with_drivers(vec![driver], cwd.path());
-        let bindings = vec![ProfileBinding {
-            id: "fixture".to_owned(),
-            profiles: vec![SessionProfile::Agentic, SessionProfile::StructuredShot],
-            transport: transport.clone(),
-        }];
+        let bindings = vec![ProfileBinding::new("fixture".to_owned(), vec![SessionProfile::Agentic, SessionProfile::StructuredShot], transport.clone())];
         let verified = agents_hub::VerifiedRuntime::verify(
             "fixture".to_owned(),
             bindings,
@@ -1921,10 +1833,7 @@ async fn timeout_during_turn_start_reclaims_submitted_turn() {
     let _env = FixtureEnv::set(&fixture, "withhold-turn-start");
     let session = open_hub_session(
         &fixture,
-        SessionOptions {
-            timeout: Some(Duration::from_millis(400)),
-            ..SessionOptions::new(fixture.home.clone())
-        },
+        SessionOptions::new(fixture.home.clone()).with_timeout(Some(Duration::from_millis(400))),
     )
     .await;
     let mut recorder = Recorder::default();
@@ -1968,10 +1877,7 @@ async fn explicit_cancel_overlapping_timeout_settles_both_and_reclaims() {
     let session = Arc::new(
         open_hub_session(
             &fixture,
-            SessionOptions {
-                timeout: Some(Duration::from_millis(400)),
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_timeout(Some(Duration::from_millis(400))),
         )
         .await,
     );
@@ -2048,10 +1954,7 @@ async fn queued_second_turn_waits_for_active_codex_turn_without_interrupting_it(
     let session = Arc::new(
         open_hub_session(
             &fixture,
-            SessionOptions {
-                timeout: Some(Duration::from_secs(5)),
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_timeout(Some(Duration::from_secs(5))),
         )
         .await,
     );
@@ -2075,10 +1978,7 @@ async fn queued_second_turn_waits_for_active_codex_turn_without_interrupting_it(
     let second = tokio::spawn(async move {
         second_session
             .turn(
-                TurnRequest::StructuredShot(StructuredShotTask {
-                    prompt: "second".to_owned(),
-                    output_schema: serde_json::json!({"type": "object"}),
-                }),
+                TurnRequest::StructuredShot(StructuredShotTask::new("second".to_owned(), serde_json::json!({"type": "object"}))),
                 &mut second_sink,
             )
             .await
@@ -2117,10 +2017,7 @@ async fn invalid_session_timeouts_refuse_in_hub_and_direct_codex_session() {
         let session = Arc::new(
             open_hub_session(
                 &fixture,
-                SessionOptions {
-                    timeout: Some(Duration::from_secs(5)),
-                    ..SessionOptions::new(fixture.home.clone())
-                },
+                SessionOptions::new(fixture.home.clone()).with_timeout(Some(Duration::from_secs(5))),
             )
             .await,
         );
@@ -2181,12 +2078,12 @@ async fn pure_reasoning_is_refused_before_prompt() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let session = fixture.open(&registry, &runtime, None).await;
-    let destination = agents_hub::Destination {
-        provider: "fixture".to_owned(),
-        model_id: "fixture-model".to_owned(),
-        api: "responses".to_owned(),
-        base_url: "https://example.invalid/v1".to_owned(),
-    };
+    let destination = agents_hub::Destination::new(
+        "fixture".to_owned(),
+        "fixture-model".to_owned(),
+        "responses".to_owned(),
+        "https://example.invalid/v1".to_owned(),
+    );
     let request = agents_hub::PureReasoning::new(
         destination,
         r#"{"prompt":"hello"}"#.to_owned(),
@@ -2219,14 +2116,7 @@ async fn resume_uses_thread_resume_with_token_and_skips_thread_start() {
         .open_with(
             &registry,
             &runtime,
-            SessionOptions {
-                resume: Some(token.to_owned()),
-                model: Some(ModelSelection {
-                    provider: Some("requested-provider".to_owned()),
-                    model_id: "requested-model".to_owned(),
-                }),
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_resume(Some(token.to_owned())).with_model(Some(ModelSelection::new("requested-model".to_owned()).with_provider(Some("requested-provider".to_owned())))),
         )
         .await
         .expect("resumed session");
@@ -2268,16 +2158,12 @@ async fn resume_rejection_maps_to_capability_unproven_and_reclaims() {
         .open_with(
             &registry,
             &runtime,
-            SessionOptions {
-                resume: Some(token.to_owned()),
-                mcp_servers: vec![stdio_server(
+            SessionOptions::new(fixture.home.clone()).with_resume(Some(token.to_owned())).with_mcp_servers(vec![stdio_server(
                     "probe",
                     "python3",
                     &["server.py"],
                     &["MCP_EXTRA_VALUE"],
-                )],
-                ..SessionOptions::new(fixture.home.clone())
-            },
+                )]),
         )
         .await
         .map(|_| ())
@@ -2302,15 +2188,12 @@ async fn thread_start_rejection_redacts_echoed_config_and_reclaims() {
         .open_with(
             &registry,
             &runtime,
-            SessionOptions {
-                mcp_servers: vec![stdio_server(
+            SessionOptions::new(fixture.home.clone()).with_mcp_servers(vec![stdio_server(
                     "probe",
                     "python3",
                     &["mcp-arg-sentinel"],
                     &["MCP_EXTRA_VALUE"],
-                )],
-                ..SessionOptions::new(fixture.home.clone())
-            },
+                )]),
         )
         .await
         .map(|_| ())
@@ -2334,10 +2217,7 @@ async fn resume_empty_thread_id_is_protocol_error_and_reclaims() {
         .open_with(
             &registry,
             &runtime,
-            SessionOptions {
-                resume: Some("thread-token".to_owned()),
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_resume(Some("thread-token".to_owned())),
         )
         .await
         .map(|_| ())
@@ -2357,14 +2237,7 @@ async fn resume_model_mismatch_is_capability_unproven_and_reclaims() {
         .open_with(
             &registry,
             &runtime,
-            SessionOptions {
-                resume: Some("thread-token".to_owned()),
-                model: Some(ModelSelection {
-                    provider: Some("requested-provider".to_owned()),
-                    model_id: "requested-model".to_owned(),
-                }),
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_resume(Some("thread-token".to_owned())).with_model(Some(ModelSelection::new("requested-model".to_owned()).with_provider(Some("requested-provider".to_owned())))),
         )
         .await
         .map(|_| ())
@@ -2385,8 +2258,7 @@ async fn codex_open_sends_stdio_mcp_config_and_resolves_env_keys_only() {
         .open_with(
             &registry,
             &runtime,
-            SessionOptions {
-                mcp_servers: vec![
+            SessionOptions::new(fixture.home.clone()).with_mcp_servers(vec![
                     stdio_server(
                         "probe",
                         "python3",
@@ -2394,9 +2266,7 @@ async fn codex_open_sends_stdio_mcp_config_and_resolves_env_keys_only() {
                         &["MCP_EXTRA_VALUE", "MCP_MISSING_VALUE"],
                     ),
                     stdio_server("other", "node", &[], &[]),
-                ],
-                ..SessionOptions::new(fixture.home.clone())
-            },
+                ]),
         )
         .await
         .expect("session with MCP config");
@@ -2446,11 +2316,7 @@ async fn codex_resume_with_mcp_sends_config_on_thread_resume() {
         .open_with(
             &registry,
             &runtime,
-            SessionOptions {
-                resume: Some("thread-resume-token".to_owned()),
-                mcp_servers: vec![stdio_server("probe", "python3", &["server.py"], &[])],
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_resume(Some("thread-resume-token".to_owned())).with_mcp_servers(vec![stdio_server("probe", "python3", &["server.py"], &[])]),
         )
         .await
         .expect("resumed session with MCP config");
@@ -2494,13 +2360,7 @@ async fn codex_http_and_sse_mcp_are_refused_before_spawn() {
             .open_with(
                 &registry,
                 &runtime,
-                SessionOptions {
-                    mcp_servers: vec![McpServer {
-                        name: "remote".to_owned(),
-                        transport,
-                    }],
-                    ..SessionOptions::new(fixture.home.clone())
-                },
+                SessionOptions::new(fixture.home.clone()).with_mcp_servers(vec![McpServer::new("remote".to_owned(), transport)]),
             )
             .await
             .map(|_| ())
@@ -2524,59 +2384,33 @@ async fn codex_direct_open_validates_resume_and_mcp_before_spawn() {
     let cases = [
         (
             "resume space",
-            SessionOptions {
-                resume: Some("bad token".to_owned()),
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_resume(Some("bad token".to_owned())),
         ),
         (
             "resume empty",
-            SessionOptions {
-                resume: Some(String::new()),
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_resume(Some(String::new())),
         ),
         (
             "mcp name",
-            SessionOptions {
-                mcp_servers: vec![McpServer {
-                    name: "Bad".to_owned(),
-                    transport: McpTransport::Http {
+            SessionOptions::new(fixture.home.clone()).with_mcp_servers(vec![McpServer::new("Bad".to_owned(), McpTransport::Http {
                         url: "https://example.test/mcp".to_owned(),
-                    },
-                }],
-                ..SessionOptions::new(fixture.home.clone())
-            },
+                    })]),
         ),
         (
             "mcp program",
-            SessionOptions {
-                mcp_servers: vec![stdio_server("probe", "dir/prog", &[], &[])],
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_mcp_servers(vec![stdio_server("probe", "dir/prog", &[], &[])]),
         ),
         (
             "mcp env key",
-            SessionOptions {
-                mcp_servers: vec![stdio_server("probe", "python3", &[], &["PATH"])],
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_mcp_servers(vec![stdio_server("probe", "python3", &[], &["PATH"])]),
         ),
         (
             "pure reasoning mcp",
-            SessionOptions {
-                profile: SessionProfile::PureReasoning,
-                mcp_servers: vec![stdio_server("probe", "python3", &[], &[])],
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::PureReasoning).with_mcp_servers(vec![stdio_server("probe", "python3", &[], &[])]),
         ),
         (
             "one shot resume",
-            SessionOptions {
-                profile: SessionProfile::StructuredShot,
-                resume: Some("valid-resume-token".to_owned()),
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_profile(SessionProfile::StructuredShot).with_resume(Some("valid-resume-token".to_owned())),
         ),
     ];
     for (label, options) in cases {
@@ -2602,11 +2436,7 @@ async fn hub_admits_codex_resume_and_mcp() {
     let _env = FixtureEnv::set(&fixture, "echo 1 1");
     let session = open_hub_session(
         &fixture,
-        SessionOptions {
-            resume: Some("hub-thread-token".to_owned()),
-            mcp_servers: vec![stdio_server("probe", "python3", &["server.py"], &[])],
-            ..SessionOptions::new(fixture.home.clone())
-        },
+        SessionOptions::new(fixture.home.clone()).with_resume(Some("hub-thread-token".to_owned())).with_mcp_servers(vec![stdio_server("probe", "python3", &["server.py"], &[])]),
     )
     .await;
     let requests = fs::read_to_string(fixture.home.join("requests")).expect("requests");
@@ -2709,14 +2539,10 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
     let registry = RuntimeRegistry::new();
     let verified = agents_hub::VerifiedRuntime::verify(
         "dsh".to_owned(),
-        vec![ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::NativeSdk {
+        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::NativeSdk {
                 sdk: agents_hub::Sdk::Dsh,
                 args: Vec::new(),
-            },
-        }],
+            })],
         None,
         &exe,
     )
@@ -2762,13 +2588,7 @@ async fn dsh_driver_supports_model_selection_with_inherited_caller_env() {
     let explicit_dir = root.path().join("explicit");
     fs::create_dir_all(&explicit_dir).expect("explicit dir");
     fs::write(explicit_dir.join("fixture-scenario"), "positive").expect("scenario");
-    let options = SessionOptions {
-        model: Some(ModelSelection {
-            provider: Some("stepfun-cn".to_owned()),
-            model_id: "step-3.5-flash".to_owned(),
-        }),
-        ..SessionOptions::new(&explicit_dir)
-    };
+    let options = SessionOptions::new(&explicit_dir).with_model(Some(ModelSelection::new("step-3.5-flash".to_owned()).with_provider(Some("stepfun-cn".to_owned()))));
     let session = driver
         .open(&handle, &registry, options)
         .await
@@ -2807,14 +2627,10 @@ async fn claude_driver_supports_model_selection_and_passes_model_flag() {
     let registry = RuntimeRegistry::new();
     let verified = agents_hub::VerifiedRuntime::verify(
         "claude".to_owned(),
-        vec![ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::NativeSdk {
+        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::NativeSdk {
                 sdk: agents_hub::Sdk::Claude,
                 args: Vec::new(),
-            },
-        }],
+            })],
         None,
         &exe,
     )
@@ -2825,13 +2641,7 @@ async fn claude_driver_supports_model_selection_and_passes_model_flag() {
     let run_dir = root.path().join("run");
     fs::create_dir_all(&run_dir).expect("run dir");
     fs::write(run_dir.join("fixture-scenario"), "positive").expect("scenario");
-    let options = SessionOptions {
-        model: Some(ModelSelection {
-            provider: None,
-            model_id: "claude-sonnet-4-20250514".to_owned(),
-        }),
-        ..SessionOptions::new(&run_dir)
-    };
+    let options = SessionOptions::new(&run_dir).with_model(Some(ModelSelection::new("claude-sonnet-4-20250514".to_owned()).with_provider(None)));
     let session = ClaudeDriver
         .open(&handle, &registry, options)
         .await

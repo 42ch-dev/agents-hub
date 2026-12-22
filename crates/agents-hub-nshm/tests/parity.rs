@@ -2330,6 +2330,7 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::StopReason::EndTurn
         | agents_hub::StopReason::MaxTurns
         | agents_hub::StopReason::Cancelled => {}
+        _ => {}
     };
     let _ = |outcome: &agents_hub::TurnOutcome| {
         let _: agents_hub::StopReason = outcome.stop;
@@ -2392,6 +2393,7 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::SessionProfile::Agentic => "agentic",
         agents_hub::SessionProfile::PureReasoning => "pure_reasoning",
         agents_hub::SessionProfile::StructuredShot => "structured_shot",
+        _ => "unknown",
     };
     assert_eq!(agents_hub::SessionProfile::Agentic.as_str(), "agentic");
     assert_eq!(
@@ -2531,28 +2533,28 @@ fn refusal_and_adaptation_literals_match_core() {
         );
     }
     for status in agents_hub::AdaptationStatus::ALL {
-        let view: agents_hub_nshm::AdaptationView = agents_hub::Adaptation {
-            entry: "test".to_owned(),
-            status: *status,
-            reason: agents_hub::AdaptationReason::None,
-            supported_profiles: Vec::new(),
-            profile_bindings: Vec::new(),
-            catalog_available: false,
-            catalog_source: None,
-        }
+        let view: agents_hub_nshm::AdaptationView = agents_hub::Adaptation::new(
+            "test".to_owned(),
+            *status,
+            agents_hub::AdaptationReason::None,
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+        )
         .into();
         assert_eq!(view.status, status.as_str());
     }
     for reason in agents_hub::AdaptationReason::ALL {
-        let view: agents_hub_nshm::AdaptationView = agents_hub::Adaptation {
-            entry: "test".to_owned(),
-            status: agents_hub::AdaptationStatus::Ready,
-            reason: *reason,
-            supported_profiles: Vec::new(),
-            profile_bindings: Vec::new(),
-            catalog_available: false,
-            catalog_source: None,
-        }
+        let view: agents_hub_nshm::AdaptationView = agents_hub::Adaptation::new(
+            "test".to_owned(),
+            agents_hub::AdaptationStatus::Ready,
+            *reason,
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+        )
         .into();
         assert_eq!(view.reason, reason.as_str());
     }

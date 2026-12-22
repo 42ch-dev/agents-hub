@@ -13,6 +13,7 @@ use super::refusal::{Refusal, Refused};
 
 /// The consent-bound destination of a pure reasoning turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Destination {
     /// Provider identifier supplied by the caller.
     pub provider: String,
@@ -174,6 +175,7 @@ impl Attestation {
 
 /// A sealed zero-tool, zero-context reasoning turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PureReasoning {
     /// The destination explicitly authorized by the caller.
     pub destination: Destination,
@@ -208,6 +210,27 @@ impl PureReasoning {
         })
     }
 
+    /// Replaces the consent-bound destination.
+    #[must_use]
+    pub fn with_destination(mut self, destination: Destination) -> Self {
+        self.destination = destination;
+        self
+    }
+
+    /// Replaces the prompt text.
+    #[must_use]
+    pub fn with_prompt(mut self, prompt: String) -> Self {
+        self.prompt = prompt;
+        self
+    }
+
+    /// Replaces the required output schema.
+    #[must_use]
+    pub fn with_output_schema(mut self, output_schema: serde_json::Value) -> Self {
+        self.output_schema = output_schema;
+        self
+    }
+
     /// Returns the core capabilities required to prove this contract.
     ///
     /// This is not a complete profile-admission check: PureReasoning session
@@ -228,6 +251,7 @@ impl PureReasoning {
 /// Static permission mode for a driver session.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum PermissionMode {
     /// Reject every permission request the driver routes; never widens what the harness already allows.
     #[default]
@@ -241,6 +265,7 @@ pub enum PermissionMode {
 /// The calling mode a session is admitted for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum SessionProfile {
     /// A resident multi-turn agent session.
     Agentic,
@@ -317,6 +342,7 @@ impl From<SessionProfile> for String {
 
 /// A model and optional provider override for an agentic or structured-shot session.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ModelSelection {
     /// Provider identifier; the runtime default applies when absent.
     pub provider: Option<String>,
@@ -367,6 +393,7 @@ pub enum McpTransport {
 
 /// One MCP server requested for an agentic session.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct McpServer {
     /// Caller-visible server name.
     pub name: String,
@@ -401,6 +428,7 @@ impl McpServer {
 
 /// A bounded stateless structured-execution request.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StructuredShotTask {
     /// Prompt supplied to the task.
     pub prompt: String,
@@ -489,6 +517,7 @@ pub enum TurnFrame {
 /// The reason a turn stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum StopReason {
     /// The model finished its turn normally.
     EndTurn,
@@ -750,6 +779,7 @@ pub(crate) fn compose_launch_args(
 
 /// Observations produced by a driver handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ProbeReport {
     /// Runtime that completed the handshake.
     pub runtime: RuntimeHandle,
@@ -775,7 +805,114 @@ pub struct ProbeReport {
     pub handshake: Duration,
 }
 
+impl ProbeReport {
+    /// Creates one driver handshake report.
+    #[must_use]
+    pub fn new(
+        runtime: RuntimeHandle,
+        driver: DriverId,
+        profile: SessionProfile,
+        negotiated: super::Capabilities,
+        support: super::CapabilitySupportSet,
+        supported_profiles: Vec<SessionProfile>,
+        pure_reasoning_support: PureReasoningSupport,
+        structured_shot_support: StructuredShotSupport,
+        host_auth: CapabilitySupport,
+        handshake: Duration,
+    ) -> Self {
+        Self {
+            runtime,
+            driver,
+            profile,
+            negotiated,
+            support,
+            supported_profiles,
+            pure_reasoning_support,
+            structured_shot_support,
+            host_auth,
+            handshake,
+        }
+    }
+
+    /// Replaces the verified runtime handle.
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: RuntimeHandle) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Replaces the driver identifier.
+    #[must_use]
+    pub fn with_driver(mut self, driver: DriverId) -> Self {
+        self.driver = driver;
+        self
+    }
+
+    /// Replaces the probed session profile.
+    #[must_use]
+    pub fn with_profile(mut self, profile: SessionProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Replaces the negotiated capabilities.
+    #[must_use]
+    pub fn with_negotiated(mut self, negotiated: super::Capabilities) -> Self {
+        self.negotiated = negotiated;
+        self
+    }
+
+    /// Replaces the driver support levels.
+    #[must_use]
+    pub fn with_support(mut self, support: super::CapabilitySupportSet) -> Self {
+        self.support = support;
+        self
+    }
+
+    /// Replaces the supported session profiles.
+    #[must_use]
+    pub fn with_supported_profiles(mut self, supported_profiles: Vec<SessionProfile>) -> Self {
+        self.supported_profiles = supported_profiles;
+        self
+    }
+
+    /// Replaces the PureReasoning support levels.
+    #[must_use]
+    pub fn with_pure_reasoning_support(
+        mut self,
+        pure_reasoning_support: PureReasoningSupport,
+    ) -> Self {
+        self.pure_reasoning_support = pure_reasoning_support;
+        self
+    }
+
+    /// Replaces the StructuredShot support level.
+    #[must_use]
+    pub fn with_structured_shot_support(
+        mut self,
+        structured_shot_support: StructuredShotSupport,
+    ) -> Self {
+        self.structured_shot_support = structured_shot_support;
+        self
+    }
+
+    /// Replaces the observed host authentication support.
+    #[must_use]
+    pub fn with_host_auth(mut self, host_auth: CapabilitySupport) -> Self {
+        self.host_auth = host_auth;
+        self
+    }
+
+    /// Replaces the handshake duration.
+    #[must_use]
+    pub fn with_handshake(mut self, handshake: Duration) -> Self {
+        self.handshake = handshake;
+        self
+    }
+}
+
 /// Caller-owned options used to open a driver session.
+#[non_exhaustive]
 pub struct SessionOptions {
     /// Execution profile admitted when the session opens.
     pub profile: SessionProfile,
@@ -991,6 +1128,7 @@ impl CatalogSource {
 
 /// One provider and the models it serves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ProviderInfo {
     /// Provider identifier as reported by the runtime.
     pub id: String,
@@ -998,8 +1136,20 @@ pub struct ProviderInfo {
     pub models: Vec<ModelInfo>,
 }
 
+impl ProviderInfo {
+    /// Creates one provider and its models.
+    #[must_use]
+    pub fn new(id: impl Into<String>, models: Vec<ModelInfo>) -> Self {
+        Self {
+            id: id.into(),
+            models,
+        }
+    }
+}
+
 /// One model a runtime reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelInfo {
     /// Exact model identifier.
     pub model_id: String,
@@ -1009,8 +1159,25 @@ pub struct ModelInfo {
     pub base_url: Option<String>,
 }
 
+impl ModelInfo {
+    /// Creates one runtime model entry.
+    #[must_use]
+    pub fn new(
+        model_id: impl Into<String>,
+        api: Option<String>,
+        base_url: Option<String>,
+    ) -> Self {
+        Self {
+            model_id: model_id.into(),
+            api,
+            base_url,
+        }
+    }
+}
+
 /// A read-only provider/model catalog for one runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelCatalog {
     /// Providers in runtime order.
     pub providers: Vec<ProviderInfo>,
@@ -1023,6 +1190,22 @@ pub struct ModelCatalog {
 }
 
 impl ModelCatalog {
+    /// Creates a complete runtime catalog.
+    #[must_use]
+    pub fn new(
+        providers: Vec<ProviderInfo>,
+        source: CatalogSource,
+        customizable: bool,
+        readonly_reason: Option<String>,
+    ) -> Self {
+        Self {
+            providers,
+            source,
+            customizable,
+            readonly_reason,
+        }
+    }
+
     /// Removes providers and models that cross the kernel's credential/host-detail boundary.
     #[must_use]
     pub fn sanitized(self) -> Self {

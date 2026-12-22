@@ -27,13 +27,7 @@ fn probe_env() -> ProbeEnv {
     let uid = rustix::process::geteuid().as_raw();
     #[cfg(not(unix))]
     let uid = 0;
-    ProbeEnv {
-        shell,
-        home,
-        uid,
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    }
+    ProbeEnv::new(shell, home, uid, Duration::from_secs(5), HashMap::new())
 }
 
 #[tokio::main]

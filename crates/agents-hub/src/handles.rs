@@ -102,6 +102,7 @@ impl FileId {
 
 /// One verified execution-profile binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifiedBinding {
     /// Binding identifier.
     pub id: String,
@@ -111,8 +112,21 @@ pub struct VerifiedBinding {
     pub transport: Transport,
 }
 
+impl VerifiedBinding {
+    /// Creates one verified execution-profile binding.
+    #[must_use]
+    pub fn new(id: String, profiles: Vec<SessionProfile>, transport: Transport) -> Self {
+        Self {
+            id,
+            profiles,
+            transport,
+        }
+    }
+}
+
 /// One verified host-level read-only catalog binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct VerifiedCatalogBinding {
     /// Binding identifier whose transport launches the catalog recipe.
     pub binding: String,
@@ -120,6 +134,18 @@ pub struct VerifiedCatalogBinding {
     pub source: CatalogSource,
     /// Transport copied from the matching host binding.
     pub transport: Transport,
+}
+
+impl VerifiedCatalogBinding {
+    /// Creates one verified catalog binding.
+    #[must_use]
+    pub fn new(binding: String, source: CatalogSource, transport: Transport) -> Self {
+        Self {
+            binding,
+            source,
+            transport,
+        }
+    }
 }
 
 /// A verified executable with metadata readable by the Rust driver boundary.

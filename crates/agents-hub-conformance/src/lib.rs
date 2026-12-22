@@ -459,9 +459,7 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                     Ok(binary) => Prepared::Ready(Suite {
                         config,
                         driver: ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
-                            agents_hub::DshTimeouts {
-                                request: Duration::from_secs(10),
-                            },
+                            agents_hub::DshTimeouts::new(Duration::from_secs(10)),
                         )),
                         binary,
                     }),
@@ -483,10 +481,10 @@ fn prepare(config: ConformanceConfig) -> Prepared {
                     Ok(binary) => Prepared::Ready(Suite {
                         config,
                         driver: ActiveDriver::OmpRpc(agents_hub::OmpRpcDriver::with_timeouts(
-                            agents_hub::OmpRpcTimeouts {
-                                command: Duration::from_secs(5),
-                                ready: Duration::from_secs(5),
-                            },
+                            agents_hub::OmpRpcTimeouts::new(
+                                Duration::from_secs(5),
+                                Duration::from_secs(5),
+                            ),
                         )),
                         binary,
                     }),

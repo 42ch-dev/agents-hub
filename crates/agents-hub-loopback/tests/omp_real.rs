@@ -444,14 +444,10 @@ async fn run_case(
     let runtime = registry.issue(
         VerifiedRuntime::verify(
             "omp".to_owned(),
-            vec![ProfileBinding {
-                id: "pure_reasoning".to_owned(),
-                profiles: vec![SessionProfile::PureReasoning],
-                transport: Transport::Rpc {
+            vec![ProfileBinding::new("pure_reasoning".to_owned(), vec![SessionProfile::PureReasoning], Transport::Rpc {
                     protocol: "omp-rpc".to_owned(),
                     args: Vec::new(),
-                },
-            }],
+                })],
             None,
             &executable,
         )
@@ -462,12 +458,7 @@ async fn run_case(
     } else {
         format!("{}/__omp_case__/{case}", server.base_url())
     };
-    let destination = Destination {
-        provider: "loopback".to_owned(),
-        model_id: "loopback-model".to_owned(),
-        api: "openai-completions".to_owned(),
-        base_url,
-    };
+    let destination = Destination::new("loopback".to_owned(), "loopback-model".to_owned(), "openai-completions".to_owned(), base_url);
     let config_base_url = if case == "model-unreadable" {
         server.base_url()
     } else {
@@ -550,25 +541,16 @@ async fn run_positive(server: &LoopbackServer, real_omp: &Path, scratch: &Path) 
     let runtime = registry.issue(
         VerifiedRuntime::verify(
             "omp".to_owned(),
-            vec![ProfileBinding {
-                id: "pure_reasoning".to_owned(),
-                profiles: vec![SessionProfile::PureReasoning],
-                transport: Transport::Rpc {
+            vec![ProfileBinding::new("pure_reasoning".to_owned(), vec![SessionProfile::PureReasoning], Transport::Rpc {
                     protocol: "omp-rpc".to_owned(),
                     args: Vec::new(),
-                },
-            }],
+                })],
             None,
             &executable,
         )
         .expect("verified omp wrapper"),
     );
-    let destination = Destination {
-        provider: "loopback".to_owned(),
-        model_id: "loopback-model".to_owned(),
-        api: "openai-completions".to_owned(),
-        base_url: server.base_url(),
-    };
+    let destination = Destination::new("loopback".to_owned(), "loopback-model".to_owned(), "openai-completions".to_owned(), server.base_url());
     let driver = OmpRpcLoopbackDriver::new(OmpRpcLoopbackConfig {
         provider: destination.provider.clone(),
         model_id: destination.model_id.clone(),
@@ -694,14 +676,10 @@ async fn run_boundary_refusals(real_omp: &Path, scratch: &Path) {
     let runtime = registry.issue(
         VerifiedRuntime::verify(
             "omp".to_owned(),
-            vec![ProfileBinding {
-                id: "pure_reasoning".to_owned(),
-                profiles: vec![SessionProfile::PureReasoning],
-                transport: Transport::Rpc {
+            vec![ProfileBinding::new("pure_reasoning".to_owned(), vec![SessionProfile::PureReasoning], Transport::Rpc {
                     protocol: "omp-rpc".to_owned(),
                     args: Vec::new(),
-                },
-            }],
+                })],
             None,
             &executable,
         )
@@ -712,14 +690,11 @@ async fn run_boundary_refusals(real_omp: &Path, scratch: &Path) {
     assert_eq!(support.resume, CapabilitySupport::NotImplemented);
     assert_eq!(support.mcp_injection, CapabilitySupport::NotImplemented);
     let cwd = private_dir(&root.join("work")).expect("boundary cwd");
-    let mcp = vec![McpServer {
-        name: "probe".to_owned(),
-        transport: McpTransport::Stdio {
+    let mcp = vec![McpServer::new("probe".to_owned(), McpTransport::Stdio {
             command: "python3".to_owned(),
             args: Vec::new(),
             env_keys: Vec::new(),
-        },
-    }];
+        })];
     for (label, options, expected) in [
         (
             "agentic-resume",

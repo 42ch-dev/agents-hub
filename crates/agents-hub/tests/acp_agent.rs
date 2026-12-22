@@ -47,13 +47,7 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home: self.home.clone(),
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        }
+        ProbeEnv::new(PathBuf::from("/bin/zsh"), self.home.clone(), current_uid(), Duration::from_secs(5), HashMap::new())
     }
 
     fn root_path(&self) -> String {
@@ -66,15 +60,7 @@ impl Fixture {
 }
 
 fn baseline_spec(program: &str) -> AcpAgentSpec {
-    AcpAgentSpec {
-        id: "custom-agent".to_owned(),
-        program: program.to_owned(),
-        argv: vec!["acp".to_owned()],
-        client_info: Some(ClientInfo {
-            name: "test-client".to_owned(),
-            version: "1.0".to_owned(),
-        }),
-    }
+    AcpAgentSpec::new("custom-agent".to_owned(), program.to_owned()).with_argv(vec!["acp".to_owned()]).with_client_info(Some(ClientInfo::new("test-client".to_owned(), "1.0".to_owned())))
 }
 
 struct RecordingDriver {
@@ -107,18 +93,7 @@ impl Driver for RecordingDriver {
         self.probe_calls.fetch_add(1, Ordering::SeqCst);
         registry.resolve(runtime)?;
         let support = self.support();
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: DriverId::Acp,
-            profile,
-            negotiated: support.to_capabilities(),
-            support,
-            supported_profiles: self.supported_profiles(),
-            pure_reasoning_support: self.pure_reasoning_support(),
-            structured_shot_support: self.structured_shot_support(),
-            host_auth: agents_hub::CapabilitySupport::Unobserved,
-            handshake: Duration::ZERO,
-        })
+        Ok(ProbeReport::new(runtime.clone(), DriverId::Acp, profile, support.to_capabilities(), support, self.supported_profiles(), self.pure_reasoning_support(), self.structured_shot_support(), agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
     }
 
     async fn open(
@@ -194,40 +169,22 @@ fn invalid_specs(valid_program: &str) -> Vec<(&'static str, AcpAgentSpec)> {
         spec.argv = vec!["bad\0argv-marker".to_owned()]
     });
     push("empty client name", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: String::new(),
-            version: "1".to_owned(),
-        });
+        spec.client_info = Some(ClientInfo::new(String::new(), "1".to_owned()));
     });
     push("long client name", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: "n".repeat(129),
-            version: "1".to_owned(),
-        });
+        spec.client_info = Some(ClientInfo::new("n".repeat(129), "1".to_owned()));
     });
     push("control client name", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: "bad\nname".to_owned(),
-            version: "1".to_owned(),
-        });
+        spec.client_info = Some(ClientInfo::new("bad\nname".to_owned(), "1".to_owned()));
     });
     push("empty client version", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: "client".to_owned(),
-            version: String::new(),
-        });
+        spec.client_info = Some(ClientInfo::new("client".to_owned(), String::new()));
     });
     push("long client version", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: "client".to_owned(),
-            version: "v".repeat(129),
-        });
+        spec.client_info = Some(ClientInfo::new("client".to_owned(), "v".repeat(129)));
     });
     push("control client version", |spec| {
-        spec.client_info = Some(ClientInfo {
-            name: "client".to_owned(),
-            version: "1\u{7}".to_owned(),
-        });
+        spec.client_info = Some(ClientInfo::new("client".to_owned(), "1\u{7}".to_owned()));
     });
     cases
 }
@@ -282,10 +239,7 @@ async fn registration_accepts_a_trusted_absolute_program_path() {
     fs::set_permissions(&program, fs::Permissions::from_mode(0o777)).expect("world-writable");
     let error = hub
         .register_acp_agent(
-            AcpAgentSpec {
-                id: "absolute-untrusted".to_owned(),
-                ..spec
-            },
+            spec.with_id("absolute-untrusted".to_owned()),
             &fixture.env(),
         )
         .await
@@ -318,13 +272,9 @@ async fn registration_is_idempotent_for_an_identical_spec() {
     assert_eq!(verified.entry_id, "custom-agent");
     assert_eq!(
         verified.bindings,
-        vec![VerifiedBinding {
-            id: "acp".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::Acp {
+        vec![VerifiedBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], Transport::Acp {
                 args: vec!["acp".to_owned()]
-            },
-        }]
+            })]
     );
     assert_eq!(verified.client_info, spec.client_info);
     assert_eq!(
@@ -609,10 +559,7 @@ async fn argv_with_nul_is_invalid_input_without_echo_and_allows_retry() {
         error.message
     );
     assert!(hub.registry().list().is_empty());
-    let fixed = AcpAgentSpec {
-        argv: vec![String::new(), "with space".to_owned()],
-        ..spec
-    };
+    let fixed = spec.with_argv(vec![String::new(), "with space".to_owned()]);
     let handle = hub
         .register_acp_agent(fixed, &fixture.env())
         .await
@@ -666,15 +613,7 @@ async fn registered_runtime_forwards_client_info_and_inherits_caller_env() {
         std::env::set_var("AGENTS_HUB_TEST_HIDDEN", "hidden");
         std::env::set_var("FIXTURE_PLAN", "fixture-plan");
     }
-    let spec = AcpAgentSpec {
-        id: "env-custom-agent".to_owned(),
-        program: "capture-acp".to_owned(),
-        argv: vec![capture_path.clone()],
-        client_info: Some(ClientInfo {
-            name: "capture-client".to_owned(),
-            version: "9.9".to_owned(),
-        }),
-    };
+    let spec = AcpAgentSpec::new("env-custom-agent".to_owned(), "capture-acp".to_owned()).with_argv(vec![capture_path.clone()]).with_client_info(Some(ClientInfo::new("capture-client".to_owned(), "9.9".to_owned())));
     let hub = AgentsHub::with_drivers(vec![Arc::new(AcpDriver::new())], fixture.cwd.clone());
     let registered = hub
         .register_acp_agent(spec, &fixture.env())
@@ -716,9 +655,9 @@ async fn registered_runtime_forwards_client_info_and_inherits_caller_env() {
         .expect("registered runtime resolves");
     assert_eq!(
         verified.client_info,
-        Some(ClientInfo {
-            name: "capture-client".to_owned(),
-            version: "9.9".to_owned(),
-        })
+        Some(ClientInfo::new(
+            "capture-client".to_owned(),
+            "9.9".to_owned(),
+        ))
     );
 }

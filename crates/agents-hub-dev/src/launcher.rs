@@ -42,11 +42,7 @@ pub(crate) fn wrapper_registry(
     let bindings = original
         .bindings
         .iter()
-        .map(|binding| ProfileBinding {
-            id: binding.id.clone(),
-            profiles: binding.profiles.clone(),
-            transport: binding.transport.clone(),
-        })
+        .map(|binding| ProfileBinding::new(binding.id.clone(), binding.profiles.clone(), binding.transport.clone()))
         .collect();
     wrapper_registry_with_bindings(original, program, bindings)
 }
@@ -56,10 +52,7 @@ pub(crate) fn wrapper_registry_with_bindings(
     program: &Path,
     bindings: Vec<ProfileBinding>,
 ) -> Result<(RuntimeRegistry, RuntimeHandle), Refused> {
-    let catalog = original.catalog.as_ref().map(|catalog| CatalogBinding {
-        binding: catalog.binding.clone(),
-        source: catalog.source,
-    });
+    let catalog = original.catalog.as_ref().map(|catalog| CatalogBinding::new(catalog.binding.clone(), catalog.source));
     let verified =
         VerifiedRuntime::verify(original.entry_id.clone(), bindings, catalog, program)?;
     let registry = RuntimeRegistry::new();

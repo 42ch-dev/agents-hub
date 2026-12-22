@@ -384,16 +384,9 @@ mod tests {
         async fn close(&self) -> Result<ReclaimProof, Refused> {
             self.close_entered.notify_one();
             self.release_close.notified().await;
-            Ok(ReclaimProof {
-                pgid: None,
-                reason: ReclaimReason::Shutdown,
-                leader_exit: LeaderExit::Gone,
-                tree_exit: TreeExit::Gone,
-                abort: AbortObservation::NotRequested,
-                cleanup: Cleanup::Done {
+            Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, TreeExit::Gone, AbortObservation::NotRequested, Cleanup::Done {
                     escalated_to_kill: false,
-                },
-            })
+                }))
         }
     }
 

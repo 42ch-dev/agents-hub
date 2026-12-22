@@ -108,6 +108,7 @@ fn value_bytes(value: &Value) -> usize {
 
 /// Fixed status vocabulary permitted to cross the boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StatusMessage {
     /// The turn is starting.
     Starting,

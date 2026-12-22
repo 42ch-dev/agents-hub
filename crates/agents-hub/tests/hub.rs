@@ -89,11 +89,7 @@ fn counting_stub(
 }
 
 fn binding(id: &str, profiles: &[SessionProfile], transport: Transport) -> ProfileBinding {
-    ProfileBinding {
-        id: id.to_owned(),
-        profiles: profiles.to_vec(),
-        transport,
-    }
+    ProfileBinding::new(id.to_owned(), profiles.to_vec(), transport)
 }
 
 fn issued_runtime(
@@ -678,18 +674,7 @@ impl Driver for SupportProbeDriver {
                 ..Capabilities::default()
             })
             .with("cancel", CapabilitySupport::ProtocolUnsupported);
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: self.id(),
-            profile,
-            negotiated: support.to_capabilities(),
-            support,
-            supported_profiles: self.supported_profiles(),
-            pure_reasoning_support: self.pure_reasoning_support(),
-            structured_shot_support: self.structured_shot_support(),
-            host_auth: agents_hub::CapabilitySupport::Unobserved,
-            handshake: Duration::ZERO,
-        })
+        Ok(ProbeReport::new(runtime.clone(), self.id(), profile, support.to_capabilities(), support, self.supported_profiles(), self.pure_reasoning_support(), self.structured_shot_support(), agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
     }
 
     async fn open(
@@ -832,14 +817,7 @@ impl Session for UnmanagedSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        Ok(ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: LeaderExit::Gone,
-            tree_exit: TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Skipped,
-        })
+        Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, TreeExit::Gone, AbortObservation::NotRequested, Cleanup::Skipped))
     }
 }
 
@@ -870,10 +848,7 @@ async fn allow_all_requires_permission_policy() {
     let refused = hub
         .open_session(
             &handle,
-            SessionOptions {
-                permission_mode: PermissionMode::AllowAll,
-                ..SessionOptions::new(hub.cwd())
-            },
+            SessionOptions::new(hub.cwd()).with_permission_mode(PermissionMode::AllowAll),
         )
         .await
         .err()
@@ -1163,14 +1138,7 @@ impl Session for MatrixSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        Ok(ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: LeaderExit::Gone,
-            tree_exit: TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Skipped,
-        })
+        Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, TreeExit::Gone, AbortObservation::NotRequested, Cleanup::Skipped))
     }
 }
 
@@ -1327,10 +1295,7 @@ async fn open_session_defaults_to_hub_cwd_and_admits_permission_mode_default() {
     let session = hub
         .open_session(
             &fixture.handle,
-            SessionOptions {
-                permission_mode: PermissionMode::Default,
-                ..SessionOptions::default()
-            },
+            SessionOptions::default().with_permission_mode(PermissionMode::Default),
         )
         .await
         .expect("default cwd and host-default permission mode open");
@@ -1480,19 +1445,13 @@ async fn agentic_admission_uses_declared_profile_metadata() {
 
 #[tokio::test]
 async fn model_refuses_before_spawn_without_support() {
-    let selection = ModelSelection {
-        provider: Some("provider".to_owned()),
-        model_id: "model".to_owned(),
-    };
+    let selection = ModelSelection::new("model".to_owned()).with_provider(Some("provider".to_owned()));
     let refused = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, false, false);
     let error = refused
         .hub
         .open_session(
             &refused.handle,
-            SessionOptions {
-                model: Some(selection.clone()),
-                ..SessionOptions::new(refused.hub.cwd())
-            },
+            SessionOptions::new(refused.hub.cwd()).with_model(Some(selection.clone())),
         )
         .await
         .err()
@@ -1504,11 +1463,7 @@ async fn model_refuses_before_spawn_without_support() {
         .hub
         .open_session(
             &refused.handle,
-            SessionOptions {
-                profile: SessionProfile::StructuredShot,
-                model: Some(selection.clone()),
-                ..SessionOptions::new(refused.hub.cwd())
-            },
+            SessionOptions::new(refused.hub.cwd()).with_profile(SessionProfile::StructuredShot).with_model(Some(selection.clone())),
         )
         .await
         .err()
@@ -1522,12 +1477,7 @@ async fn model_refuses_before_spawn_without_support() {
         .hub
         .open_session(
             &supported.handle,
-            SessionOptions {
-                cwd: session_dir.path().to_path_buf(),
-                timeout: Some(Duration::from_millis(250)),
-                model: Some(selection.clone()),
-                ..SessionOptions::new(supported.hub.cwd())
-            },
+            SessionOptions::new(supported.hub.cwd()).with_cwd(session_dir.path().to_path_buf()).with_timeout(Some(Duration::from_millis(250))).with_model(Some(selection.clone())),
         )
         .await
         .expect("supported model override opens");
@@ -1550,11 +1500,7 @@ async fn model_refuses_before_spawn_without_support() {
         .hub
         .open_session(
             &supported.handle,
-            SessionOptions {
-                profile: SessionProfile::StructuredShot,
-                model: Some(selection.clone()),
-                ..SessionOptions::new(supported.hub.cwd())
-            },
+            SessionOptions::new(supported.hub.cwd()).with_profile(SessionProfile::StructuredShot).with_model(Some(selection.clone())),
         )
         .await
         .expect("supported structured-shot model override opens");
@@ -1570,32 +1516,23 @@ async fn model_refuses_before_spawn_without_support() {
 }
 
 fn mcp_http(name: &str) -> McpServer {
-    McpServer {
-        name: name.to_owned(),
-        transport: McpTransport::Http {
+    McpServer::new(name.to_owned(), McpTransport::Http {
             url: "https://fixture.invalid/mcp".to_owned(),
-        },
-    }
+        })
 }
 
 fn mcp_stdio(name: &str) -> McpServer {
-    McpServer {
-        name: name.to_owned(),
-        transport: McpTransport::Stdio {
+    McpServer::new(name.to_owned(), McpTransport::Stdio {
             command: "fixture-mcp".to_owned(),
             args: vec!["--stdio".to_owned()],
             env_keys: vec!["CUSTOM_MODE".to_owned()],
-        },
-    }
+        })
 }
 
 fn mcp_sse(name: &str) -> McpServer {
-    McpServer {
-        name: name.to_owned(),
-        transport: McpTransport::Sse {
+    McpServer::new(name.to_owned(), McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
-        },
-    }
+        })
 }
 
 #[tokio::test]
@@ -1632,20 +1569,14 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
         .map(|index| mcp_http(&format!("server-{index}")))
         .collect();
     let duplicate = vec![mcp_http("dup"), mcp_http("dup")];
-    let bad_url = McpServer {
-        name: "bad-url".to_owned(),
-        transport: McpTransport::Http {
+    let bad_url = McpServer::new("bad-url".to_owned(), McpTransport::Http {
             url: "ftp://fixture.invalid/mcp".to_owned(),
-        },
-    };
-    let bad_env_key = McpServer {
-        name: "bad-env-key".to_owned(),
-        transport: McpTransport::Stdio {
+        });
+    let bad_env_key = McpServer::new("bad-env-key".to_owned(), McpTransport::Stdio {
             command: "fixture-mcp".to_owned(),
             args: Vec::new(),
             env_keys: vec!["PATH".to_owned()],
-        },
-    };
+        });
     for (label, servers) in [
         ("too many", too_many),
         ("duplicate", duplicate),
@@ -1845,22 +1776,11 @@ async fn bad_cwd_is_invalid_input() {
 
 #[tokio::test]
 async fn misplaced_mode_model_and_duration_are_invalid_input() {
-    let selection = ModelSelection {
-        provider: None,
-        model_id: "model".to_owned(),
-    };
+    let selection = ModelSelection::new("model".to_owned()).with_provider(None);
     let pure = pure_reasoning_fixture(DriverId::OmpRpc, streaming_and_cancel());
     for options in [
-        SessionOptions {
-            profile: SessionProfile::PureReasoning,
-            permission_mode: PermissionMode::AllowAll,
-            ..SessionOptions::new(pure.hub.cwd())
-        },
-        SessionOptions {
-            profile: SessionProfile::PureReasoning,
-            model: Some(selection),
-            ..SessionOptions::new(pure.hub.cwd())
-        },
+        SessionOptions::new(pure.hub.cwd()).with_profile(SessionProfile::PureReasoning).with_permission_mode(PermissionMode::AllowAll),
+        SessionOptions::new(pure.hub.cwd()).with_profile(SessionProfile::PureReasoning).with_model(Some(selection)),
     ] {
         let error = pure
             .hub
@@ -1873,10 +1793,7 @@ async fn misplaced_mode_model_and_duration_are_invalid_input() {
     assert_eq!(pure.opened.load(Ordering::SeqCst), 0);
 
     let fixture = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, true, false);
-    for options in [SessionOptions {
-        timeout: Some(Duration::ZERO),
-        ..SessionOptions::new(fixture.hub.cwd())
-    }] {
+    for options in [SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::ZERO))] {
         let error = fixture
             .hub
             .open_session(&fixture.handle, options)
@@ -1895,10 +1812,7 @@ async fn bounded_session_returns_timeout_and_cancels() {
         .hub
         .open_session(
             &fixture.handle,
-            SessionOptions {
-                timeout: Some(Duration::from_millis(20)),
-                ..SessionOptions::new(fixture.hub.cwd())
-            },
+            SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::from_millis(20))),
         )
         .await
         .expect("open bounded session");
@@ -1933,10 +1847,7 @@ async fn bounded_session_times_out_cancel_join_when_cancel_never_settles() {
         .hub
         .open_session(
             &fixture.handle,
-            SessionOptions {
-                timeout: Some(Duration::from_millis(20)),
-                ..SessionOptions::new(fixture.hub.cwd())
-            },
+            SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::from_millis(20))),
         )
         .await
         .expect("open bounded session");
@@ -1992,10 +1903,7 @@ async fn direct_open_validates_and_enforces_session_timeout() {
         .open(
             &fixture.handle,
             fixture.hub.registry(),
-            SessionOptions {
-                timeout: Some(Duration::ZERO),
-                ..SessionOptions::new(fixture.hub.cwd())
-            },
+            SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::ZERO)),
         )
         .await
         .err()
@@ -2005,10 +1913,7 @@ async fn direct_open_validates_and_enforces_session_timeout() {
         .open(
             &fixture.handle,
             fixture.hub.registry(),
-            SessionOptions {
-                timeout: Some(Duration::from_secs(86_400)),
-                ..SessionOptions::new(fixture.hub.cwd())
-            },
+            SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::from_secs(86_400))),
         )
         .await
         .expect("positive timeout above former cap must be accepted");
@@ -2017,10 +1922,7 @@ async fn direct_open_validates_and_enforces_session_timeout() {
         .open(
             &fixture.handle,
             fixture.hub.registry(),
-            SessionOptions {
-                timeout: Some(Duration::from_millis(20)),
-                ..SessionOptions::new(fixture.hub.cwd())
-            },
+            SessionOptions::new(fixture.hub.cwd()).with_timeout(Some(Duration::from_millis(20))),
         )
         .await
         .expect("short timeout opens");
@@ -2179,18 +2081,7 @@ impl Driver for RoutingDriver {
             .lock()
             .expect("probe profiles lock")
             .push(profile);
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: self.id,
-            profile,
-            negotiated: self.declared,
-            support: self.support(),
-            supported_profiles: self.profiles.clone(),
-            pure_reasoning_support: self.pure_reasoning_support,
-            structured_shot_support: self.structured_shot_support,
-            host_auth: agents_hub::CapabilitySupport::Unobserved,
-            handshake: Duration::ZERO,
-        })
+        Ok(ProbeReport::new(runtime.clone(), self.id, profile, self.declared, self.support(), self.profiles.clone(), self.pure_reasoning_support, self.structured_shot_support, agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
     }
 
     async fn list_models(
@@ -2711,10 +2602,7 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     let runtime = issued_runtime(
         &hub,
         bindings(),
-        Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        }),
+        Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::OmpRpcAvailableModels)),
     );
     let models = hub.list_models(&runtime).await.expect("host catalog");
     assert_eq!(models.source, CatalogSource::OmpRpcAvailableModels);
@@ -2740,10 +2628,7 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     let acp_catalog = issued_runtime(
         &hub,
         bindings(),
-        Some(CatalogBinding {
-            binding: "acp".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        }),
+        Some(CatalogBinding::new("acp".to_owned(), CatalogSource::OmpRpcAvailableModels)),
     );
     assert_eq!(
         hub.list_models(&acp_catalog)
@@ -2755,10 +2640,7 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     let rpc_unsupported_recipe = issued_runtime(
         &hub,
         bindings(),
-        Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::CodexModelList,
-        }),
+        Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::CodexModelList)),
     );
     assert_eq!(
         hub.list_models(&rpc_unsupported_recipe)
@@ -2777,10 +2659,7 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
                 args: Vec::new(),
             },
         )],
-        Some(CatalogBinding {
-            binding: "catalog_only".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        }),
+        Some(CatalogBinding::new("catalog_only".to_owned(), CatalogSource::OmpRpcAvailableModels)),
     );
     assert_eq!(
         hub.list_models(&driverless_catalog)

@@ -116,10 +116,7 @@ impl FrameSink for Recorder {
 }
 
 fn request(_deadline: Option<Duration>) -> TurnRequest {
-    TurnRequest::StructuredShot(StructuredShotTask {
-        prompt: "deterministic prompt".to_owned(),
-        output_schema: json!({"type": "object"}),
-    })
+    TurnRequest::StructuredShot(StructuredShotTask::new("deterministic prompt".to_owned(), json!({"type": "object"})))
 }
 
 fn sidecar(executable: &Path, suffix: &str) -> PathBuf {
@@ -230,11 +227,8 @@ async fn direct_sessions_reject_zero_session_timeout_before_spawn() {
         .open(
             &fixture.runtime,
             &fixture.registry,
-            SessionOptions {
-                timeout: Some(Duration::ZERO),
-                ..SessionOptions::new(fixture.caller.clone())
-                    .with_profile(SessionProfile::StructuredShot)
-            },
+            SessionOptions::new(fixture.caller.clone())
+                    .with_profile(SessionProfile::StructuredShot).with_timeout(Some(Duration::ZERO)),
         )
         .await
         .err()

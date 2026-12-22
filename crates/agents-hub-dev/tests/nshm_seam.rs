@@ -11,53 +11,23 @@ use serde_json::json;
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn agentic_contract() -> ContractView {
-    ContractView {
-        profile: SessionProfileView::Agentic,
-        permission_mode: None,
-        cwd: None,
-        timeout_ms: None,
-        model: None,
-        resume: None,
-        mcp_servers: None,
-    }
+    ContractView::new(SessionProfileView::Agentic).with_permission_mode(None).with_cwd(None).with_timeout_ms(None).with_model(None).with_resume(None).with_mcp_servers(None)
 }
 
 fn pure_reasoning_contract() -> ContractView {
-    ContractView {
-        profile: SessionProfileView::PureReasoning,
-        ..agentic_contract()
-    }
+    agentic_contract().with_profile(SessionProfileView::PureReasoning)
 }
 
 fn structured_shot_contract(timeout_ms: u64) -> ContractView {
-    ContractView {
-        profile: SessionProfileView::StructuredShot,
-        timeout_ms: Some(timeout_ms),
-        ..agentic_contract()
-    }
+    agentic_contract().with_profile(SessionProfileView::StructuredShot).with_timeout_ms(Some(timeout_ms))
 }
 
 fn pure_reasoning_request() -> TurnRequestView {
-    TurnRequestView {
-        profile: Some(SessionProfileView::PureReasoning),
-        consent: Some(DestinationView {
-            provider: "fixture".to_owned(),
-            model_id: "fixture-model".to_owned(),
-            api: "fixture".to_owned(),
-            base_url: "https://fixture.invalid".to_owned(),
-        }),
-        prompt: r#"{"ok":true}"#.to_owned(),
-        output_schema: None,
-    }
+    TurnRequestView::new(r#"{"ok":true}"#.to_owned()).with_profile(Some(SessionProfileView::PureReasoning)).with_consent(Some(DestinationView::new("fixture".to_owned(), "fixture-model".to_owned(), "fixture".to_owned(), "https://fixture.invalid".to_owned()))).with_output_schema(None)
 }
 
 fn structured_shot_request() -> TurnRequestView {
-    TurnRequestView {
-        profile: Some(SessionProfileView::StructuredShot),
-        consent: None,
-        prompt: "{}".to_owned(),
-        output_schema: Some(json!({"type": "object"})),
-    }
+    TurnRequestView::new("{}".to_owned()).with_profile(Some(SessionProfileView::StructuredShot)).with_consent(None).with_output_schema(Some(json!({"type": "object"})))
 }
 
 fn runtime(view: &DiscoveryView, entry: &str) -> RuntimeView {
@@ -139,12 +109,7 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
     );
     let outcome = DevSession::turn(
         session.clone(),
-        TurnRequestView {
-            profile: Some(SessionProfileView::Agentic),
-            consent: None,
-            prompt: "events".to_owned(),
-            output_schema: None,
-        },
+        TurnRequestView::new("events".to_owned()).with_profile(Some(SessionProfileView::Agentic)).with_consent(None).with_output_schema(None),
         None,
     )
     .await
@@ -296,12 +261,7 @@ async fn latency_driver_reports_measured_frames_through_the_dev_session() {
     DevSession::begin_latency_turn(session.clone()).expect("begin latency");
     let outcome = DevSession::turn(
         session.clone(),
-        TurnRequestView {
-            profile: Some(SessionProfileView::Agentic),
-            consent: None,
-            prompt: r#"{"frames":2}"#.to_owned(),
-            output_schema: None,
-        },
+        TurnRequestView::new(r#"{"frames":2}"#.to_owned()).with_profile(Some(SessionProfileView::Agentic)).with_consent(None).with_output_schema(None),
         None,
     )
     .await

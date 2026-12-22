@@ -91,11 +91,7 @@ mod unix {
         let live: Vec<Survivor> = entries
             .iter()
             .filter(|entry| !entry.zombie)
-            .map(|entry| Survivor {
-                pid: entry.pid,
-                ppid: entry.ppid,
-                comm: entry.comm.clone(),
-            })
+            .map(|entry| Survivor::new(entry.pid, entry.ppid, entry.comm.clone()))
             .collect();
         match probe_group(pgid) {
             Probe::Present => {
@@ -283,14 +279,14 @@ mod unix {
                         escalated_to_kill: false,
                     }
                 };
-                return ReclaimProof {
-                    pgid: Some(id.pgid),
-                    reason: request.reason,
+                return ReclaimProof::new(
+                    Some(id.pgid),
+                    request.reason,
                     leader_exit,
                     tree_exit,
-                    abort: request.abort,
+                    request.abort,
                     cleanup,
-                };
+                );
             }
 
             if let Err(error) = send(id.pgid, Signal::TERM) {
@@ -372,14 +368,14 @@ mod unix {
             }
         };
 
-        ReclaimProof {
-            pgid: Some(id.pgid),
-            reason: request.reason,
+        ReclaimProof::new(
+            Some(id.pgid),
+            request.reason,
             leader_exit,
             tree_exit,
-            abort: request.abort,
+            request.abort,
             cleanup,
-        }
+        )
     }
 
     #[cfg(target_os = "macos")]

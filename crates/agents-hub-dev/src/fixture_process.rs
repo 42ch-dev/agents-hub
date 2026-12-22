@@ -84,18 +84,7 @@ impl Driver for LatencyDriver {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         registry.revalidate(runtime)?;
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: self.id(),
-            profile,
-            negotiated: self.declared(),
-            support: self.support(),
-            supported_profiles: self.supported_profiles(),
-            pure_reasoning_support: self.pure_reasoning_support(),
-            structured_shot_support: self.structured_shot_support(),
-            host_auth: CapabilitySupport::Unobserved,
-            handshake: Duration::ZERO,
-        })
+        Ok(ProbeReport::new(runtime.clone(), self.id(), profile, self.declared(), self.support(), self.supported_profiles(), self.pure_reasoning_support(), self.structured_shot_support(), CapabilitySupport::Unobserved, Duration::ZERO))
     }
 
     async fn open(
@@ -330,14 +319,7 @@ impl Session for LatencySession {
 
 async fn reclaim(session: &LatencySession) -> ReclaimProof {
     let Some(tree) = session.process.lock().await.take() else {
-        return ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: agents_hub::LeaderExit::NotObserved,
-            tree_exit: TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: agents_hub::Cleanup::Skipped,
-        };
+        return ReclaimProof::new(None, ReclaimReason::Shutdown, agents_hub::LeaderExit::NotObserved, TreeExit::Gone, AbortObservation::NotRequested, agents_hub::Cleanup::Skipped);
     };
     tree.reclaim(ReclaimRequest {
         reason: ReclaimReason::Shutdown,
@@ -358,11 +340,7 @@ fn current_fixture(fixture: Option<&Path>) -> Result<VerifiedRuntime, Refused> {
 fn verify_fixture(fixture: &Path) -> Result<VerifiedRuntime, Refused> {
     VerifiedRuntime::verify(
         "fixture-latency-process".to_owned(),
-        vec![ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: LatencyDriver::new().transport(),
-        }],
+        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], LatencyDriver::new().transport())],
         None,
         fixture,
     )
@@ -402,11 +380,7 @@ mod tests {
         assert!(optional_fixture(&executable).is_none());
         let error = VerifiedRuntime::verify(
             "fixture-latency-process".to_owned(),
-            vec![ProfileBinding {
-                id: "agentic".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: LatencyDriver::new().transport(),
-            }],
+            vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], LatencyDriver::new().transport())],
             None,
             &helper,
         )

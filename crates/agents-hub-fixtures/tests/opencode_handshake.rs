@@ -91,13 +91,7 @@ impl Harness {
         )
         .expect("manifest");
         let registry = RuntimeRegistry::new();
-        let env = ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home,
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        };
+        let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, current_uid(), Duration::from_secs(5), HashMap::new());
         let report = Discovery::run(&manifest, &env, &registry).await;
         let discovered = report
             .candidates
@@ -113,16 +107,9 @@ impl Harness {
         let bindings = verified
             .bindings
             .iter()
-            .map(|binding| ProfileBinding {
-                id: binding.id.clone(),
-                profiles: binding.profiles.clone(),
-                transport: binding.transport.clone(),
-            })
+            .map(|binding| ProfileBinding::new(binding.id.clone(), binding.profiles.clone(), binding.transport.clone()))
             .collect();
-        let catalog = verified.catalog.as_ref().map(|catalog| CatalogBinding {
-            binding: catalog.binding.clone(),
-            source: catalog.source,
-        });
+        let catalog = verified.catalog.as_ref().map(|catalog| CatalogBinding::new(catalog.binding.clone(), catalog.source));
         let runtime = registry.issue(
             VerifiedRuntime::verify(
                 verified.entry_id.clone(),
@@ -144,10 +131,7 @@ impl Harness {
     }
 
     fn options(&self) -> SessionOptions {
-        SessionOptions {
-            permission_mode: PermissionMode::DenyAll,
-            ..SessionOptions::new(self.cwd.clone())
-        }
+        SessionOptions::new(self.cwd.clone()).with_permission_mode(PermissionMode::DenyAll)
     }
 }
 
@@ -545,13 +529,7 @@ async fn discover_diagnosis_target(
     args: &[&str],
     home: &Path,
 ) -> Result<DiagnosisTarget, DiagnosisFailure> {
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home: home.to_path_buf(),
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home.to_path_buf(), current_uid(), Duration::from_secs(5), HashMap::new());
     let registry = RuntimeRegistry::new();
     let args_json = args
         .iter()
@@ -986,10 +964,7 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
         .open(
             &target.runtime,
             &target.registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(std::env::temp_dir())
-            },
+            SessionOptions::new(std::env::temp_dir()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await;
     let handshake_ms = started.elapsed().as_millis();
@@ -1080,13 +1055,7 @@ async fn diagnosis_rejects_untrusted_candidate() {
         0o777,
     );
     let manifest = Manifest::parse(r#"{"version":2,"entries":[{"id":"diagnosis-peer","command":"diagnosis-peer","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#).expect("manifest");
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, current_uid(), Duration::from_secs(5), HashMap::new());
     let registry = RuntimeRegistry::new();
     let report = Discovery::run(&manifest, &env, &registry).await;
     assert!(matches!(
@@ -1122,13 +1091,7 @@ async fn diagnosis_classifies_failed_and_absent_discovery_without_launch() {
             .is_some_and(|command| command.ends_with('\0')),
         "embedded NUL survives manifest parsing"
     );
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home: home.clone(),
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home.clone(), current_uid(), Duration::from_secs(5), HashMap::new());
     let registry = RuntimeRegistry::new();
     let report = Discovery::run(&failing, &env, &registry).await;
     assert_eq!(report.candidates.len(), 1, "{report:#?}");

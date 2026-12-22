@@ -157,13 +157,7 @@ impl Harness {
         )
         .expect("manifest");
         let registry = RuntimeRegistry::new();
-        let env = ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home,
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: std::collections::HashMap::new(),
-        };
+        let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, current_uid(), Duration::from_secs(5), std::collections::HashMap::new());
         let report = Discovery::run(&manifest, &env, &registry).await;
         let discovered = report
             .candidates
@@ -196,10 +190,7 @@ impl Harness {
     }
 
     fn options(&self, mode: PermissionMode) -> SessionOptions {
-        SessionOptions {
-            permission_mode: mode,
-            ..SessionOptions::new(self.cwd.clone())
-        }
+        SessionOptions::new(self.cwd.clone()).with_permission_mode(mode)
     }
 
     fn set_plan(&self, plan: &str) {
@@ -326,13 +317,9 @@ async fn acp_has_no_sealed_flags_and_passes_binding_args_as_data() {
     let registry = RuntimeRegistry::new();
     let verified = VerifiedRuntime::verify(
         "acp-extras".to_owned(),
-        vec![ProfileBinding {
-            id: "acp".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::Acp {
+        vec![ProfileBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], Transport::Acp {
                 args: vec!["--mode".to_owned(), "acp".to_owned(), "--data".to_owned()],
-            },
-        }],
+            })],
         None,
         &wrapper,
     )
@@ -1065,11 +1052,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         .open(
             &harness.runtime,
             &harness.registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                timeout: Some(Duration::from_secs(120)),
-                ..harness.options(PermissionMode::DenyAll)
-            },
+            harness.options(PermissionMode::DenyAll).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_secs(120))),
         )
         .await
         .expect("open slow ACP session");
@@ -1095,11 +1078,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
             .open(
                 &harness.runtime,
                 &harness.registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    timeout: Some(Duration::from_millis(200)),
-                    ..harness.options(PermissionMode::DenyAll)
-                },
+                harness.options(PermissionMode::DenyAll).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_millis(200))),
             )
             .await
             .expect("open short ACP session"),
@@ -1142,10 +1121,10 @@ async fn structured_shot_turn_is_unsupported() {
     let mut sink = Collector::default();
     let error = session
         .turn(
-            TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
-                prompt: "task".to_owned(),
-                output_schema: serde_json::json!({"type": "object"}),
-            }),
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                "task".to_owned(),
+                serde_json::json!({"type": "object"}),
+            )),
             &mut sink,
         )
         .await
@@ -1233,26 +1212,17 @@ async fn open_session_sends_new_session_with_mcp_servers_and_stdio_env() {
     let options = harness
         .options(PermissionMode::DenyAll)
         .with_mcp_servers(vec![
-            McpServer {
-                name: "local-tools".to_owned(),
-                transport: McpTransport::Stdio {
+            McpServer::new("local-tools".to_owned(), McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: vec!["--stdio".to_owned(), "serve".to_owned()],
                     env_keys: vec!["MCP_EXTRA_VALUE".to_owned(), "MCP_ABSENT_VALUE".to_owned()],
-                },
-            },
-            McpServer {
-                name: "remote-http".to_owned(),
-                transport: McpTransport::Http {
+                }),
+            McpServer::new("remote-http".to_owned(), McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
-                },
-            },
-            McpServer {
-                name: "remote-sse".to_owned(),
-                transport: McpTransport::Sse {
+                }),
+            McpServer::new("remote-sse".to_owned(), McpTransport::Sse {
                     url: "https://fixture.invalid/sse".to_owned(),
-                },
-            },
+                }),
         ]);
     let session = harness
         .driver
@@ -1298,20 +1268,14 @@ async fn resume_sends_session_load_with_token_cwd_and_mcp_servers() {
         .options(PermissionMode::DenyAll)
         .with_resume(Some("prior-session-token".to_owned()))
         .with_mcp_servers(vec![
-            McpServer {
-                name: "local-tools".to_owned(),
-                transport: McpTransport::Stdio {
+            McpServer::new("local-tools".to_owned(), McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: vec!["--stdio".to_owned()],
                     env_keys: Vec::new(),
-                },
-            },
-            McpServer {
-                name: "remote-http".to_owned(),
-                transport: McpTransport::Http {
+                }),
+            McpServer::new("remote-http".to_owned(), McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
-                },
-            },
+                }),
         ]);
     let session = harness
         .driver
@@ -1386,12 +1350,9 @@ async fn resume_is_refused_before_session_request_without_load_session_advertise
 #[tokio::test]
 async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
     let harness = Harness::new("caps http load-session").await;
-    let sse = McpServer {
-        name: "remote-sse".to_owned(),
-        transport: McpTransport::Sse {
+    let sse = McpServer::new("remote-sse".to_owned(), McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
-        },
-    };
+        });
     let error = harness
         .driver
         .open(
@@ -1424,10 +1385,7 @@ async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
                 &harness.registry,
                 harness
                     .options(PermissionMode::DenyAll)
-                    .with_mcp_servers(vec![McpServer {
-                        name: "remote".to_owned(),
-                        transport,
-                    }]),
+                    .with_mcp_servers(vec![McpServer::new("remote".to_owned(), transport)]),
             )
             .await
             .err()
@@ -1443,14 +1401,11 @@ async fn mcp_transport_is_refused_before_session_request_when_unadvertised() {
             &harness.registry,
             harness
                 .options(PermissionMode::DenyAll)
-                .with_mcp_servers(vec![McpServer {
-                    name: "local-tools".to_owned(),
-                    transport: McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new("local-tools".to_owned(), McpTransport::Stdio {
                         command: "fixture-mcp".to_owned(),
                         args: Vec::new(),
                         env_keys: Vec::new(),
-                    },
-                }]),
+                    })]),
         )
         .await
         .expect("stdio MCP transport is always supported");
@@ -1498,14 +1453,11 @@ async fn session_new_peer_error_chain_redacts_request_values() {
             &harness.registry,
             harness
                 .options(PermissionMode::DenyAll)
-                .with_mcp_servers(vec![McpServer {
-                    name: "probe".to_owned(),
-                    transport: McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new("probe".to_owned(), McpTransport::Stdio {
                         command: "fixture-mcp".to_owned(),
                         args: vec!["mcp-arg-sentinel".to_owned()],
                         env_keys: Vec::new(),
-                    },
-                }]),
+                    })]),
         )
         .await
         .map(|_| ())
@@ -1524,11 +1476,7 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
         .join("home")
         .join("bin")
         .join("acp-peer-fixture");
-    let bindings = vec![ProfileBinding {
-        id: "acp".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::Acp { args: Vec::new() },
-    }];
+    let bindings = vec![ProfileBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], Transport::Acp { args: Vec::new() })];
     let verified = VerifiedRuntime::verify("acp-fixture".to_owned(), bindings, None, &fixture)
         .expect("verify fixture");
     let hub = AgentsHub::new().with_cwd(&harness.cwd);
@@ -1541,23 +1489,17 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
         ),
         (
             "invalid mcp name",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "Bad".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new("Bad".to_owned(), McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
-                },
-            }]),
+                })]),
         ),
         (
             "credential mcp env key",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "bad-env-key".to_owned(),
-                transport: McpTransport::Stdio {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new("bad-env-key".to_owned(), McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: Vec::new(),
                     env_keys: vec!["PATH".to_owned()],
-                },
-            }]),
+                })]),
         ),
     ] {
         let error = hub
@@ -1581,12 +1523,9 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
     let http = hub
         .open_session(
             &handle,
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "remote-http".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new("remote-http".to_owned(), McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
-                },
-            }]),
+                })]),
         )
         .await
         .err()
@@ -1599,14 +1538,14 @@ async fn hub_admission_and_driver_refuse_invalid_or_unsupported_before_session_r
 async fn direct_open_rejects_zero_and_misplaced_options_and_enforces_timeout() {
     let harness = Harness::new("caps").await;
     for options in [
-        SessionOptions { timeout: Some(Duration::ZERO), ..harness.options(PermissionMode::DenyAll) },
-        SessionOptions { profile: SessionProfile::PureReasoning, permission_mode: PermissionMode::AllowAll, ..harness.options(PermissionMode::DenyAll) },
+        harness.options(PermissionMode::DenyAll).with_timeout(Some(Duration::ZERO)),
+        harness.options(PermissionMode::DenyAll).with_profile(SessionProfile::PureReasoning).with_permission_mode(PermissionMode::AllowAll),
     ] {
         let error = harness.driver.open(&harness.runtime, &harness.registry, options).await.map(|_| ()).expect_err("invalid direct ACP option");
         assert_eq!(error.code, Refusal::InvalidInput);
     }
     harness.set_plan("slow 45");
-    let session = harness.driver.open(&harness.runtime, &harness.registry, SessionOptions { timeout: Some(Duration::from_millis(200)), ..harness.options(PermissionMode::DenyAll) }).await.expect("bounded ACP session");
+    let session = harness.driver.open(&harness.runtime, &harness.registry, harness.options(PermissionMode::DenyAll).with_timeout(Some(Duration::from_millis(200)))).await.expect("bounded ACP session");
     let error = session.turn(TurnRequest::Agentic { prompt: "slow".to_owned() }, &mut Collector::default()).await.expect_err("short ACP timeout");
     assert_eq!(error.code, Refusal::Timeout);
     assert!(matches!(session.close().await.expect("close").cleanup, Cleanup::Done { .. }));
@@ -1622,45 +1561,33 @@ async fn direct_open_validates_resume_and_mcp_before_spawn() {
         ),
         (
             "mcp name",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "Bad".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new("Bad".to_owned(), McpTransport::Http {
                     url: "https://fixture.invalid/mcp".to_owned(),
-                },
-            }]),
+                })]),
         ),
         (
             "credential env key",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "bad-env-key".to_owned(),
-                transport: McpTransport::Stdio {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new("bad-env-key".to_owned(), McpTransport::Stdio {
                     command: "fixture-mcp".to_owned(),
                     args: Vec::new(),
                     env_keys: vec!["PATH".to_owned()],
-                },
-            }]),
+                })]),
         ),
         (
             "mcp url userinfo",
-            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer {
-                name: "remote".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(&harness.cwd).with_mcp_servers(vec![McpServer::new("remote".to_owned(), McpTransport::Http {
                     url: "https://user:secret@fixture.invalid/mcp".to_owned(),
-                },
-            }]),
+                })]),
         ),
         (
             "pure reasoning mcp",
             SessionOptions::new(&harness.cwd)
                 .with_profile(agents_hub::SessionProfile::PureReasoning)
-                .with_mcp_servers(vec![McpServer {
-                    name: "local".to_owned(),
-                    transport: McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new("local".to_owned(), McpTransport::Stdio {
                         command: "fixture-mcp".to_owned(),
                         args: Vec::new(),
                         env_keys: Vec::new(),
-                    },
-                }]),
+                    })]),
         ),
         (
             "one shot resume",
@@ -1713,16 +1640,12 @@ async fn spawn_env_inherits_caller_environment_unchanged() {
     ]);
     let _host_env = HostEnv::set(&vars);
     let registry = RuntimeRegistry::new();
-    let bindings = vec![ProfileBinding {
-        id: "acp".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::Acp {
+    let bindings = vec![ProfileBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], Transport::Acp {
             args: vec![
                 env_out.to_string_lossy().into_owned(),
                 fixture_path.to_string_lossy().into_owned(),
             ],
-        },
-    }];
+        })];
     let verified =
         agents_hub::VerifiedRuntime::verify("env-check".to_owned(), bindings, None, &wrapper)
             .expect("verify env wrapper");
@@ -1842,16 +1765,12 @@ async fn authenticated_proxy_values_are_inherited_for_acp_spawn() {
     ];
     let _host_env = HostEnv::set(&unsafe_proxies);
     let registry = RuntimeRegistry::new();
-    let bindings = vec![ProfileBinding {
-        id: "acp".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::Acp {
+    let bindings = vec![ProfileBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], Transport::Acp {
             args: vec![
                 env_out.to_string_lossy().into_owned(),
                 fixture_path.to_string_lossy().into_owned(),
             ],
-        },
-    }];
+        })];
     let verified =
         agents_hub::VerifiedRuntime::verify("proxy-env".to_owned(), bindings, None, &wrapper)
             .expect("verify env wrapper");
@@ -1888,23 +1807,9 @@ async fn register_acp_fixture_round_trip_leaves_no_orphans() {
     fs::copy(env!("CARGO_BIN_EXE_acp-peer-fixture"), &target).expect("copy fixture");
     set_mode(&target, 0o755);
     write_rc(&home);
-    let probe_env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: std::collections::HashMap::new(),
-    };
+    let probe_env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, current_uid(), Duration::from_secs(5), std::collections::HashMap::new());
     let hub = AgentsHub::new().with_cwd(&cwd);
-    let spec = AcpAgentSpec {
-        id: "custom-acp-fixture".to_owned(),
-        program: "acp-peer-fixture".to_owned(),
-        argv: Vec::new(),
-        client_info: Some(ClientInfo {
-            name: "fixture-client".to_owned(),
-            version: "1.2.3".to_owned(),
-        }),
-    };
+    let spec = AcpAgentSpec::new("custom-acp-fixture".to_owned(), "acp-peer-fixture".to_owned()).with_argv(Vec::new()).with_client_info(Some(ClientInfo::new("fixture-client".to_owned(), "1.2.3".to_owned())));
     let handle = hub
         .register_acp_agent(spec.clone(), &probe_env)
         .await
@@ -1978,17 +1883,10 @@ async fn register_acp_fixture_delivers_client_info_to_the_handshake() {
         std::env::set_var("FIXTURE_PLAN", "echo 1 4");
         std::env::set_var("FIXTURE_PID_FILE", &pid_file);
     }
-    let bindings = vec![ProfileBinding {
-        id: "acp".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::Acp { args: Vec::new() },
-    }];
+    let bindings = vec![ProfileBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], Transport::Acp { args: Vec::new() })];
     let verified = VerifiedRuntime::verify("acp-client-info".to_owned(), bindings, None, &fixture)
         .expect("verify fixture")
-        .with_launch(Some(ClientInfo {
-            name: "fixture-client".to_owned(),
-            version: "2.5.1".to_owned(),
-        }));
+        .with_launch(Some(ClientInfo::new("fixture-client".to_owned(), "2.5.1".to_owned())));
     let hub = AgentsHub::new().with_cwd(root.path());
     let handle = hub.registry().issue(verified);
     let result = hub.probe_for(&handle, SessionProfile::Agentic).await;
@@ -2031,20 +1929,9 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
     )
     .expect("write wrapper");
     set_mode(&wrapper, 0o777);
-    let probe_env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: std::collections::HashMap::new(),
-    };
+    let probe_env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, current_uid(), Duration::from_secs(5), std::collections::HashMap::new());
     let hub = AgentsHub::new().with_cwd(&cwd);
-    let base = AcpAgentSpec {
-        id: "custom-acp-matrix".to_owned(),
-        program: "acp-peer-fixture".to_owned(),
-        argv: Vec::new(),
-        client_info: None,
-    };
+    let base = AcpAgentSpec::new("custom-acp-matrix".to_owned(), "acp-peer-fixture".to_owned()).with_argv(Vec::new()).with_client_info(None);
     let mut cases = Vec::new();
     let mut push = |label: &'static str, mutate: fn(&mut AcpAgentSpec)| {
         let mut spec = base.clone();
@@ -2065,11 +1952,7 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
     }
     let error = hub
         .register_acp_agent(
-            AcpAgentSpec {
-                id: "custom-acp-untrusted".to_owned(),
-                program: "untrusted-acp-peer".to_owned(),
-                ..base.clone()
-            },
+            base.clone().with_id("custom-acp-untrusted".to_owned()).with_program("untrusted-acp-peer".to_owned()),
             &probe_env,
         )
         .await
@@ -2078,11 +1961,7 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
     assert!(!marker.exists(), "untrusted candidate must not execute");
     let error = hub
         .register_acp_agent(
-            AcpAgentSpec {
-                id: "custom-acp-missing".to_owned(),
-                program: "missing-acp-peer".to_owned(),
-                ..base.clone()
-            },
+            base.clone().with_id("custom-acp-missing".to_owned()).with_program("missing-acp-peer".to_owned()),
             &probe_env,
         )
         .await
@@ -2101,10 +1980,7 @@ async fn register_acp_agent_refusal_matrix_and_idempotency() {
         .await
         .expect("identical registration");
     assert_eq!(repeated, handle);
-    let conflict = AcpAgentSpec {
-        argv: vec!["--different".to_owned()],
-        ..base
-    };
+    let conflict = base.with_argv(vec!["--different".to_owned()]);
     let error = hub
         .register_acp_agent(conflict, &probe_env)
         .await

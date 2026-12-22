@@ -14,6 +14,7 @@ const MAX_MCP_URL_BYTES: usize = 2048;
 
 /// Optional ACP client identity sent in the `initialize` handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ClientInfo {
     /// Client implementation name.
     pub name: String,
@@ -48,6 +49,7 @@ impl ClientInfo {
 
 /// A custom ACP agent subprocess registration request.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AcpAgentSpec {
     /// Entry identifier; unique within one hub.
     pub id: String,
@@ -69,6 +71,20 @@ impl AcpAgentSpec {
             argv: Vec::new(),
             client_info: None,
         }
+    }
+
+    /// Replaces the stable entry identifier.
+    #[must_use]
+    pub fn with_id(mut self, id: String) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Replaces the agent program.
+    #[must_use]
+    pub fn with_program(mut self, program: String) -> Self {
+        self.program = program;
+        self
     }
 
     /// Replaces the argument vector.

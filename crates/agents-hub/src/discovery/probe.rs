@@ -36,6 +36,7 @@ pub enum ProbeShell {
 
 /// Caller-owned identity and timing for a discovery batch.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ProbeEnv {
     /// Login-shell executable used only by explicit shell probing.
     pub shell: PathBuf,
@@ -134,6 +135,7 @@ pub enum ShellAnswer {
 
 /// Verified candidates from one batch.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct BatchProbe {
     /// Shell dialect used by the batch; `Sh` also identifies a pure-Rust PATH scan.
     pub shell: ProbeShell,
@@ -145,13 +147,43 @@ pub struct BatchProbe {
     pub found: Vec<(String, PathBuf)>,
 }
 
+impl BatchProbe {
+    /// Creates one verified discovery batch.
+    #[must_use]
+    pub fn new(
+        shell: ProbeShell,
+        fallback: bool,
+        elapsed: Duration,
+        found: Vec<(String, PathBuf)>,
+    ) -> Self {
+        Self {
+            shell,
+            fallback,
+            elapsed,
+            found,
+        }
+    }
+}
+
 /// A diagnostic that prevents treating absence as `NOT_INSTALLED`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ProbeFailure {
     /// Requested shell dialect.
     pub shell: ProbeShell,
     /// Human-readable failure detail.
     pub detail: String,
+}
+
+impl ProbeFailure {
+    /// Creates one discovery probe failure.
+    #[must_use]
+    pub fn new(shell: ProbeShell, detail: impl Into<String>) -> Self {
+        Self {
+            shell,
+            detail: detail.into(),
+        }
+    }
 }
 
 impl ProbeShell {

@@ -158,14 +158,10 @@ impl DshRuntime {
         let registry = RuntimeRegistry::new();
         let runtime = VerifiedRuntime::verify(
             "dsh".to_owned(),
-            vec![ProfileBinding {
-                id: "agentic".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: Transport::NativeSdk {
+            vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::NativeSdk {
                     sdk: Sdk::Dsh,
                     args: Vec::new(),
-                },
-            }],
+                })],
             None,
             &program,
         )
@@ -338,10 +334,7 @@ async fn runtime_open(
         .open(
             &runtime.handle,
             &runtime.registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("real DSH open");

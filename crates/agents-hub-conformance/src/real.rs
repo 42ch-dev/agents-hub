@@ -214,13 +214,7 @@ async fn run_tier1(
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))
             .map_err(|_| Refusal::Internal)?;
     }
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home,
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, current_uid(), Duration::from_secs(5), HashMap::new());
     run_tier1_with_env(entry, checks, reclaim, env, temp.path().to_path_buf()).await
 }
 
@@ -418,11 +412,7 @@ async fn run_tier1_with_env(
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                profile,
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(cwd)
-            },
+            SessionOptions::new(cwd).with_profile(profile).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
     {
@@ -984,13 +974,7 @@ async fn run_tier2_child(
         return finish_report(entry, RealStatus::Unsupported, checks, reclaim, started);
     }
     let home = dirs.home.clone();
-    let probe_env = ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
-        home: home.clone(),
-        uid: current_uid(),
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+    let probe_env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home.clone(), current_uid(), Duration::from_secs(5), HashMap::new());
     let registry = RuntimeRegistry::new();
     let discovery = Discovery::run(&manifest, &probe_env, &registry).await;
     if !discovery
@@ -1673,12 +1657,7 @@ fn expected_loopback_path(entry: &str) -> &'static str {
 #[cfg(feature = "tier2")]
 fn turn_request(entry: &str, base_url: &str) -> Result<TurnRequest, Refusal> {
     if entry == "omp" {
-        let destination = Destination {
-            provider: "loopback".to_owned(),
-            model_id: "loopback-model".to_owned(),
-            api: "openai-completions".to_owned(),
-            base_url: base_url.to_owned(),
-        };
+        let destination = Destination::new("loopback".to_owned(), "loopback-model".to_owned(), "openai-completions".to_owned(), base_url.to_owned());
         PureReasoning::new(
             destination,
             r#"{"ok":true,"at":"@safe"}"#.to_owned(),
@@ -1778,15 +1757,11 @@ async fn run_positive_phase(
         driver.open(
             runtime,
             registry,
-            SessionOptions {
-                profile: if entry == "omp" {
+            SessionOptions::new(cwd.to_path_buf()).with_profile(if entry == "omp" {
                     SessionProfile::PureReasoning
                 } else {
                     SessionProfile::Agentic
-                },
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(cwd.to_path_buf())
-            },
+                }).with_permission_mode(PermissionMode::DenyAll),
         ),
     )
     .await
@@ -1962,15 +1937,11 @@ async fn run_cancel_phase(
         driver.open(
             runtime,
             registry,
-            SessionOptions {
-                profile: if entry == "omp" {
+            SessionOptions::new(cwd.to_path_buf()).with_profile(if entry == "omp" {
                     SessionProfile::PureReasoning
                 } else {
                     SessionProfile::Agentic
-                },
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(cwd.to_path_buf())
-            },
+                }).with_permission_mode(PermissionMode::DenyAll),
         ),
     )
     .await
@@ -2233,9 +2204,7 @@ fn active_codex() -> Option<ActiveDriver> {
 #[cfg(feature = "dsh")]
 fn active_dsh() -> Option<ActiveDriver> {
     Some(ActiveDriver::Dsh(agents_hub::DshDriver::with_timeouts(
-        agents_hub::DshTimeouts {
-            request: Duration::from_secs(10),
-        },
+        agents_hub::DshTimeouts::new(Duration::from_secs(10)),
     )))
 }
 
@@ -2247,10 +2216,10 @@ fn active_dsh() -> Option<ActiveDriver> {
 #[cfg(feature = "omp-rpc")]
 fn active_omp() -> Option<ActiveDriver> {
     Some(ActiveDriver::OmpRpc(
-        agents_hub::OmpRpcDriver::with_timeouts(agents_hub::OmpRpcTimeouts {
-            command: Duration::from_secs(5),
-            ready: Duration::from_secs(5),
-        }),
+        agents_hub::OmpRpcDriver::with_timeouts(agents_hub::OmpRpcTimeouts::new(
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )),
     ))
 }
 

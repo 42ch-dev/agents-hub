@@ -31,11 +31,23 @@ pub enum Discovered {
 
 /// Discovery batches and per-command results from one discovery run.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct DiscoveryReport {
     /// One answer per discovery source, including opt-in shell fallbacks.
     pub answers: Vec<ShellAnswer>,
     /// Verdicts in manifest command/alias order.
     pub candidates: Vec<(String, Discovered)>,
+}
+
+impl DiscoveryReport {
+    /// Creates one discovery report.
+    #[must_use]
+    pub fn new(
+        answers: Vec<ShellAnswer>,
+        candidates: Vec<(String, Discovered)>,
+    ) -> Self {
+        Self { answers, candidates }
+    }
 }
 
 /// The three-layer discovery runtime.

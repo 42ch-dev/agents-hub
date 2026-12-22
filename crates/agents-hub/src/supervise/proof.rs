@@ -43,6 +43,7 @@ pub enum LeaderExit {
 
 /// A live member of the reclaimed process group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Survivor {
     /// Process id of the survivor.
     pub pid: u32,
@@ -103,6 +104,7 @@ pub enum Cleanup {
 
 /// The four separate facts of one reclaim, plus the request identity and group.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReclaimProof {
     /// Process group id targeted by the ladder on Unix; `None` on Windows.
     pub pgid: Option<u32>,

@@ -167,10 +167,7 @@ fn yielded() -> Value {
 }
 
 fn request(prompt: &str, schema: Value, _deadline: Option<Duration>) -> TurnRequest {
-    TurnRequest::StructuredShot(StructuredShotTask {
-        prompt: prompt.to_owned(),
-        output_schema: schema,
-    })
+    TurnRequest::StructuredShot(StructuredShotTask::new(prompt.to_owned(), schema))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> T {
@@ -553,10 +550,7 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
     );
     assert_eq!(
         entry.catalog,
-        Some(CatalogBinding {
-            binding: "pure_reasoning".to_owned(),
-            source: CatalogSource::OmpRpcAvailableModels,
-        })
+        Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::OmpRpcAvailableModels))
     );
 
     let headless = Transport::Headless {
@@ -1034,10 +1028,7 @@ async fn preserves_host_auth_and_inherits_caller_env() {
     let caller = fixture.caller("success");
     let mut options =
         SessionOptions::new(caller.clone()).with_profile(SessionProfile::StructuredShot);
-    options.model = Some(ModelSelection {
-        provider: Some("stepfun-cn".to_owned()),
-        model_id: "step-2-16k".to_owned(),
-    });
+    options.model = Some(ModelSelection::new("step-2-16k".to_owned()).with_provider(Some("stepfun-cn".to_owned())));
     let session = fixture
         .hub
         .open_session(&fixture.runtime, options)
@@ -1170,12 +1161,7 @@ async fn structured_shot_driver_refuses_other_profiles_without_spawning() {
     let session = fixture.open(&caller, None).await;
     let mut recorder = Recorder::default();
     let pure = PureReasoning::new(
-        Destination {
-            provider: "loopback".to_owned(),
-            model_id: "synthetic-model".to_owned(),
-            api: "openai-completions".to_owned(),
-            base_url: "http://127.0.0.1:43117/v1".to_owned(),
-        },
+        Destination::new("loopback".to_owned(), "synthetic-model".to_owned(), "openai-completions".to_owned(), "http://127.0.0.1:43117/v1".to_owned()),
         "{}".to_owned(),
         json!({}),
     )

@@ -255,10 +255,7 @@ impl Driver for DshLoopbackDriver {
         let program = write_wrapper(dir.path(), &script)?;
         let (wrapped, handle) = wrapper_registry(&original, &program)?;
         let mut options = options;
-        options.model = Some(ModelSelection {
-            provider: Some(self.config.provider.clone()),
-            model_id: self.config.model.clone(),
-        });
+        options.model = Some(ModelSelection::new(self.config.model.clone()).with_provider(Some(self.config.provider.clone())));
         let inner = self.driver.open(&handle, &wrapped, options).await?;
         Ok(Box::new(GuardedSession::new(inner, dir)))
     }

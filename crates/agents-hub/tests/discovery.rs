@@ -64,13 +64,7 @@ impl Fixture {
     }
 
     fn env(&self, shell: &str) -> ProbeEnv {
-        ProbeEnv {
-            shell: PathBuf::from(shell),
-            home: self.home.clone(),
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        }
+        ProbeEnv::new(PathBuf::from(shell), self.home.clone(), current_uid(), Duration::from_secs(5), HashMap::new())
     }
 }
 

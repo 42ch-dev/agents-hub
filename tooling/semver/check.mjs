@@ -13,7 +13,7 @@
 // warning. The release gate is where the diff has to block.
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -26,6 +26,54 @@ import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
 // `agents-hub-conformance` and `agents-hub-loopback` are private
 // (`publish = false`) and are not checked here.
 export const PUBLISHABLE = ['agents-hub', 'agents-hub-nshm'];
+
+// Source files that define the published Rust surface. Private modules may
+// contain public implementation types, so only these documented boundaries are
+// audited; new exported types belong in one of these files or this list grows.
+const PUBLIC_API_SOURCES = {
+  'agents-hub': [
+    'src/acp_agent.rs',
+    'src/adaptation.rs',
+    'src/capability.rs',
+    'src/contracts.rs',
+    'src/discovery/mod.rs',
+    'src/discovery/path_enrichment.rs',
+    'src/discovery/probe.rs',
+    'src/handles.rs',
+    'src/hub.rs',
+    'src/lib.rs',
+    'src/manifest.rs',
+    'src/native/shared/dsh.rs',
+    'src/native/shared/omp_rpc.rs',
+    'src/native/shared/pi_rpc.rs',
+    'src/refusal.rs',
+    'src/supervise/proof.rs',
+  ],
+  'agents-hub-nshm': ['src/events.rs', 'src/lib.rs', 'src/views.rs'],
+};
+
+// Closed wire/data shapes whose literals are the contract. They do not evolve
+// by adding fields; capability rows mirror Capabilities::NAMES, seal/usage/stop
+// shapes are fixed observations, and refusals expose exactly code/message.
+const CLOSED_DATA_STRUCTS = new Set([
+  'agents-hub:Attestation',
+  'agents-hub:Capabilities',
+  'agents-hub:CapabilitySupportSet',
+  'agents-hub:FileId',
+  'agents-hub:Refused',
+  'agents-hub:SessionSeal',
+  'agents-hub:TurnOutcome',
+  'agents-hub:Usage',
+  'agents-hub-nshm:CapabilitySupportView',
+  'agents-hub-nshm:CapabilityView',
+  'agents-hub-nshm:RefusalProbe',
+  'agents-hub-nshm:RefusalView',
+  'agents-hub-nshm:RuntimeView',
+  'agents-hub-nshm:SpellingView',
+  'agents-hub-nshm:StopView',
+  'agents-hub-nshm:TurnOutcomeView',
+  'agents-hub-nshm:UsageView',
+]);
 
 // Tables cargo rejects at package time when a path dep has no `version`.
 // dev-dependencies are absent on purpose: see depTables().
@@ -179,6 +227,56 @@ function unquote(value) {
     ? value.slice(1, -1)
     : value;
 }
+function maskNonCode(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, ' '))
+    .replace(/\/\/[^\n]*/g, (comment) => ' '.repeat(comment.length))
+    .replace(/r(#+)?"[\s\S]*?"\1/g, (literal) => literal.replace(/[^\n]/g, ' '))
+    .replace(/"(?:\\.|[^"\\])*"/g, (literal) => literal.replace(/[^\n]/g, ' '));
+}
+
+function declarationBody(source, start) {
+  let depth = 0;
+  for (let index = start; index < source.length; index += 1) {
+    if (source[index] === ';' && depth === 0) return '';
+    if (source[index] === '{') depth += 1;
+    if (source[index] === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, index);
+    }
+  }
+  return '';
+}
+
+// Every public enum evolves. A public-field struct evolves unless it is one of
+// the closed data shapes above; opaque, unit and tuple structs expose no fields
+// to construct and cannot break through field addition.
+export function checkPublicApiEvolution(rootDir) {
+  const errors = [];
+  for (const [crate, files] of Object.entries(PUBLIC_API_SOURCES)) {
+    for (const file of files) {
+      const path = join(rootDir, 'crates', crate, file);
+      if (!existsSync(path)) continue;
+      const source = maskNonCode(readFileSync(path, 'utf8'));
+      const declarations = /(?:^|\n)[ \t]*pub[ \t]+(enum|struct)[ \t]+([A-Za-z_]\w*)/g;
+      for (const match of source.matchAll(declarations)) {
+        const [, kind, name] = match;
+        const body = declarationBody(source, match.index + match[0].length);
+        if (kind === 'struct') {
+          if (!body || !/(?:^|[\n{;])[ \t]*pub[ \t]+[A-Za-z_]/.test(`\n${body}`)) continue;
+          if (CLOSED_DATA_STRUCTS.has(`${crate}:${name}`)) continue;
+        }
+        const attributes = source.slice(0, match.index).match(/(?:#\[[^\]]*\]\s*)+$/)?.[0] ?? '';
+        if (!attributes.includes('#[non_exhaustive]')) {
+          const line = source.slice(0, match.index).split('\n').length;
+          errors.push(`${path}:${line}: public ${kind} ${name} must be #[non_exhaustive]`);
+        }
+      }
+    }
+  }
+  return errors;
+}
+
 // Static lints only — no git, no cargo. Returns the list of violations.
 export function checkManifests(rootDir) {
   const errors = [];
@@ -243,6 +341,7 @@ export function checkManifests(rootDir) {
     }
   }
 
+  errors.push(...checkPublicApiEvolution(rootDir));
   return errors;
 }
 

@@ -21,10 +21,7 @@ fn production_bindings(original: &VerifiedRuntime) -> Vec<ProfileBinding> {
     original
         .bindings
         .iter()
-        .map(|binding| ProfileBinding {
-            id: binding.id.clone(),
-            profiles: binding.profiles.clone(),
-            transport: match &binding.transport {
+        .map(|binding| ProfileBinding::new(binding.id.clone(), binding.profiles.clone(), match &binding.transport {
                 Transport::Rpc { protocol, args } if protocol == LOOPBACK_PROTOCOL => {
                     Transport::Rpc {
                         protocol: "omp-rpc".to_owned(),
@@ -32,8 +29,7 @@ fn production_bindings(original: &VerifiedRuntime) -> Vec<ProfileBinding> {
                     }
                 }
                 other => other.clone(),
-            },
-        })
+            }))
         .collect()
 }
 
@@ -136,12 +132,7 @@ impl OmpRpcLoopbackConfig {
     }
 
     fn destination(&self) -> Destination {
-        Destination {
-            provider: self.provider.clone(),
-            model_id: self.model_id.clone(),
-            api: self.api.clone(),
-            base_url: self.base_url.clone(),
-        }
+        Destination::new(self.provider.clone(), self.model_id.clone(), self.api.clone(), self.base_url.clone())
     }
 }
 

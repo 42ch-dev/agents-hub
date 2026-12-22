@@ -221,6 +221,7 @@ impl Default for Timeouts {
 
 /// Explicit deadline budgets for deterministic timeout tests.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct OmpRpcTimeouts {
     /// Bound for one command response.
     pub command: Duration,

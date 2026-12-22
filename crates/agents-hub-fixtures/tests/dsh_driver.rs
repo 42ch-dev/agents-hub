@@ -127,13 +127,7 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home: self.home.clone(),
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        }
+        ProbeEnv::new(PathBuf::from("/bin/zsh"), self.home.clone(), current_uid(), Duration::from_secs(5), HashMap::new())
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
@@ -175,10 +169,7 @@ impl Fixture {
             .open(
                 runtime,
                 registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open DSH session");
@@ -197,10 +188,7 @@ impl Fixture {
             .open(
                 runtime,
                 registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open DSH session");
@@ -297,9 +285,7 @@ async fn wait_for_pids(dir: &Path) -> Vec<u32> {
 }
 
 fn short_driver(_admission: Duration) -> DshDriver {
-    DshDriver::with_timeouts(DshTimeouts {
-        request: Duration::from_secs(30),
-    })
+    DshDriver::with_timeouts(DshTimeouts::new(Duration::from_secs(30)))
 }
 
 async fn fixture_env(dir: &Path) -> Value {
@@ -501,14 +487,14 @@ async fn native_sdk_dsh_refuses_extras_and_sealed_collisions_before_spawn() {
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
         let verified = agents_hub::VerifiedRuntime::verify(
             "dsh".to_owned(),
-            vec![agents_hub::ProfileBinding {
-                id: "agentic".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: Transport::NativeSdk {
+            vec![agents_hub::ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::NativeSdk {
                     sdk: Sdk::Dsh,
                     args,
                 },
-            }],
+            )],
             None,
             &wrapper,
         )
@@ -554,14 +540,14 @@ async fn dump_config_argv_uses_driver_sealed_args() {
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
     let verified = agents_hub::VerifiedRuntime::verify(
         "dsh".to_owned(),
-        vec![agents_hub::ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::NativeSdk {
+        vec![agents_hub::ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::NativeSdk {
                 sdk: Sdk::Dsh,
                 args: Vec::new(),
             },
-        }],
+        )],
         None,
         &wrapper,
     )
@@ -947,10 +933,7 @@ async fn protocol_and_failure_paths_reclaim_without_orphans() {
             .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open");
@@ -994,10 +977,7 @@ async fn cancel_while_waiting_reclaims_tree_and_can_cancel_stream() {
             .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open");
@@ -1043,10 +1023,7 @@ async fn stalled_read_can_be_cancelled_and_reclaims_tree() {
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open");
@@ -1083,10 +1060,7 @@ async fn repeated_turns_succeed_without_runtime_receipt_files_even_with_short_ad
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open");
@@ -1124,11 +1098,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                timeout: Some(Duration::from_secs(120)),
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_secs(120))),
         )
         .await
         .expect("open bounded session");
@@ -1151,11 +1121,7 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                timeout: Some(Duration::from_millis(200)),
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_millis(200))),
         )
         .await
         .expect("open short bounded session");
@@ -1181,16 +1147,11 @@ async fn non_reading_peer_bounds_write_and_reclaims_tree() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("stalled-write");
-    let session = DshDriver::with_timeouts(DshTimeouts {
-        request: Duration::from_millis(250),
-    })
+    let session = DshDriver::with_timeouts(DshTimeouts::new(Duration::from_millis(250)))
     .open(
         &runtime,
         &registry,
-        SessionOptions {
-            permission_mode: PermissionMode::DenyAll,
-            ..SessionOptions::new(dir.clone())
-        },
+        SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
     )
     .await
     .expect("open");
@@ -1234,10 +1195,7 @@ async fn stalled_write_can_be_cancelled_and_reclaims_tree() {
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open");
@@ -1273,11 +1231,7 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
             .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    timeout: Some(Duration::from_millis(250)),
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_millis(250))),
             )
             .await
             .expect("open bounded session");
@@ -1309,10 +1263,7 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
             .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    permission_mode: PermissionMode::DenyAll,
-                    ..SessionOptions::new(dir.clone())
-                },
+                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
             )
             .await
             .expect("open");
@@ -1351,10 +1302,7 @@ async fn cancel_between_turns_is_invalid_input() {
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open");
@@ -1444,11 +1392,7 @@ async fn mismatched_receipt_cannot_complete_turn() {
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                timeout: Some(Duration::from_millis(250)),
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_millis(250))),
         )
         .await
         .expect("open bounded session");
@@ -1481,10 +1425,7 @@ async fn delayed_prior_turn_idle_cannot_complete_the_next_prompt() {
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(dir.clone())
-            },
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
         .expect("open");
@@ -1649,15 +1590,8 @@ async fn direct_open_rejects_zero_and_misplaced_options_and_enforces_timeout() {
     let runtime = fixture.discover(&registry).await;
     let driver = DshDriver::default();
     for options in [
-        SessionOptions {
-            timeout: Some(Duration::ZERO),
-            ..SessionOptions::new(fixture.run_dir("positive"))
-        },
-        SessionOptions {
-            profile: SessionProfile::PureReasoning,
-            permission_mode: PermissionMode::AllowAll,
-            ..SessionOptions::new(fixture.run_dir("positive"))
-        },
+        SessionOptions::new(fixture.run_dir("positive")).with_timeout(Some(Duration::ZERO)),
+        SessionOptions::new(fixture.run_dir("positive")).with_profile(SessionProfile::PureReasoning).with_permission_mode(PermissionMode::AllowAll),
     ] {
         let error = driver
             .open(&runtime, &registry, options)
@@ -1671,10 +1605,7 @@ async fn direct_open_rejects_zero_and_misplaced_options_and_enforces_timeout() {
         .open(
             &runtime,
             &registry,
-            SessionOptions {
-                timeout: Some(Duration::from_millis(200)),
-                ..SessionOptions::new(dir)
-            },
+            SessionOptions::new(dir).with_timeout(Some(Duration::from_millis(200))),
         )
         .await
         .expect("bounded DSH session");
@@ -1707,14 +1638,11 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
             "pure reasoning mcp",
             SessionOptions::new(PathBuf::new())
                 .with_profile(SessionProfile::PureReasoning)
-                .with_mcp_servers(vec![McpServer {
-                    name: "probe".to_owned(),
-                    transport: McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new("probe".to_owned(), McpTransport::Stdio {
                         command: "python3".to_owned(),
                         args: Vec::new(),
                         env_keys: Vec::new(),
-                    },
-                }]),
+                    })]),
         ),
         (
             "one shot resume",
@@ -1724,23 +1652,17 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
         ),
         (
             "mcp name",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "Bad".to_owned(),
-                transport: McpTransport::Http {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new("Bad".to_owned(), McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
-                },
-            }]),
+                })]),
         ),
         (
             "mcp env key",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer {
-                name: "probe".to_owned(),
-                transport: McpTransport::Stdio {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new("probe".to_owned(), McpTransport::Stdio {
                     command: "python3".to_owned(),
                     args: Vec::new(),
                     env_keys: vec!["PATH".to_owned()],
-                },
-            }]),
+                })]),
         ),
     ];
     for (label, options) in invalid_cases {
@@ -1749,10 +1671,7 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
             .open(
                 &runtime,
                 &registry,
-                SessionOptions {
-                    cwd: dir.clone(),
-                    ..options
-                },
+                options.with_cwd(dir.clone()),
             )
             .await
             .map(|_| ())
@@ -1765,23 +1684,17 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
     for (label, server) in [
         (
             "stdio",
-            McpServer {
-                name: "probe".to_owned(),
-                transport: McpTransport::Stdio {
+            McpServer::new("probe".to_owned(), McpTransport::Stdio {
                     command: "python3".to_owned(),
                     args: Vec::new(),
                     env_keys: Vec::new(),
-                },
-            },
+                }),
         ),
         (
             "http",
-            McpServer {
-                name: "remote".to_owned(),
-                transport: McpTransport::Http {
+            McpServer::new("remote".to_owned(), McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
-                },
-            },
+                }),
         ),
     ] {
         let dir = fixture.run_dir("positive");
@@ -1827,12 +1740,12 @@ async fn pure_reasoning_and_missing_runtime_refuse_without_disturbing_session() 
         Refusal::Unsupported
     );
     let pure = agents_hub::PureReasoning::new(
-        agents_hub::Destination {
-            provider: "p".into(),
-            model_id: "m".into(),
-            api: "openai-completions".into(),
-            base_url: "http://127.0.0.1/v1".into(),
-        },
+        agents_hub::Destination::new(
+            "p".to_owned(),
+            "m".to_owned(),
+            "openai-completions".to_owned(),
+            "http://127.0.0.1/v1".to_owned(),
+        ),
         "{}".into(),
         json!({"type": "object"}),
     )
@@ -1864,10 +1777,7 @@ async fn pure_reasoning_and_missing_runtime_refuse_without_disturbing_session() 
         .open(
             &RuntimeHandle::mint(),
             &registry,
-            SessionOptions {
-                permission_mode: PermissionMode::DenyAll,
-                ..SessionOptions::new(fixture.home.clone())
-            },
+            SessionOptions::new(fixture.home.clone()).with_permission_mode(PermissionMode::DenyAll),
         )
         .await
     {

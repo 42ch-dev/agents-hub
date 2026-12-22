@@ -80,18 +80,7 @@ impl Driver for ContractDriver {
         _registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        Ok(ProbeReport {
-            runtime: runtime.clone(),
-            driver: self.id(),
-            profile,
-            negotiated: self.declared,
-            support: self.support(),
-            supported_profiles: self.supported_profiles(),
-            pure_reasoning_support: self.pure_reasoning_support(),
-            structured_shot_support: self.structured_shot_support,
-            host_auth: agents_hub::CapabilitySupport::Unobserved,
-            handshake: Duration::ZERO,
-        })
+        Ok(ProbeReport::new(runtime.clone(), self.id(), profile, self.declared, self.support(), self.supported_profiles(), self.pure_reasoning_support(), self.structured_shot_support, agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
     }
 
     async fn open(
@@ -160,14 +149,7 @@ impl Session for ContractSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        Ok(ReclaimProof {
-            pgid: None,
-            reason: ReclaimReason::Shutdown,
-            leader_exit: LeaderExit::Gone,
-            tree_exit: TreeExit::Gone,
-            abort: AbortObservation::NotRequested,
-            cleanup: Cleanup::Skipped,
-        })
+        Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, TreeExit::Gone, AbortObservation::NotRequested, Cleanup::Skipped))
     }
 }
 
@@ -187,11 +169,7 @@ fn fixture_transport() -> Transport {
 }
 
 fn fixture_binding() -> ProfileBinding {
-    ProfileBinding {
-        id: "structured-shot".to_owned(),
-        profiles: vec![SessionProfile::StructuredShot],
-        transport: fixture_transport(),
-    }
+    ProfileBinding::new("structured-shot".to_owned(), vec![SessionProfile::StructuredShot], fixture_transport())
 }
 
 fn issue_runtime(hub: &AgentsHub, binding: ProfileBinding) -> RuntimeHandle {
@@ -240,10 +218,7 @@ async fn open_structured_shot(
 }
 
 fn structured_shot_task() -> StructuredShotTask {
-    StructuredShotTask {
-        prompt: r#"{"task":true}"#.to_owned(),
-        output_schema: json!({"type": "object"}),
-    }
+    StructuredShotTask::new(r#"{"task":true}"#.to_owned(), json!({"type": "object"}))
 }
 
 async fn assert_timeout_cancels(
@@ -415,15 +390,7 @@ async fn hub_probe_and_adaptation_expose_structured_shot_support() {
         .await
         .expect("probe structured shot");
     assert_eq!(report.structured_shot_support, support);
-    let entry = Entry {
-        id: "structured-shot-fixture".to_owned(),
-        display_name: None,
-        command: None,
-        aliases: Vec::new(),
-        bindings: vec![binding],
-        catalog: None,
-        probe: None,
-    };
+    let entry = Entry::new("structured-shot-fixture".to_owned(), None, None, Vec::new(), vec![binding], None, None);
     let adaptation = classify(&entry, &Discovered::Verified(RuntimeHandle::mint()), &hub);
     assert_eq!(adaptation.profile_bindings.len(), 1);
     assert_eq!(

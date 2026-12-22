@@ -80,6 +80,7 @@ fn native(registry: &mut Registry) {
 }
 
 /// A verified runtime and its opaque discovery metadata supplied by a Rust host.
+#[non_exhaustive]
 pub struct ExtraRuntime {
     /// Manifest entry used to classify the runtime.
     pub entry: agents_hub::manifest::Entry,
@@ -87,6 +88,39 @@ pub struct ExtraRuntime {
     pub runtime: agents_hub::VerifiedRuntime,
     /// Optional catalog-source label projected to Native Shell consumers.
     pub catalog_source: Option<String>,
+}
+
+impl ExtraRuntime {
+    /// Creates one additional verified runtime.
+    #[must_use]
+    pub fn new(entry: agents_hub::manifest::Entry, runtime: agents_hub::VerifiedRuntime) -> Self {
+        Self {
+            entry,
+            runtime,
+            catalog_source: None,
+        }
+    }
+
+    /// Replaces the manifest entry.
+    #[must_use]
+    pub fn with_entry(mut self, entry: agents_hub::manifest::Entry) -> Self {
+        self.entry = entry;
+        self
+    }
+
+    /// Replaces the verified runtime.
+    #[must_use]
+    pub fn with_runtime(mut self, runtime: agents_hub::VerifiedRuntime) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Replaces the optional catalog-source label.
+    #[must_use]
+    pub fn with_catalog_source(mut self, catalog_source: Option<String>) -> Self {
+        self.catalog_source = catalog_source;
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -318,23 +352,25 @@ impl AgentsHub {
             .registry()
             .resolve(&handle)
             .map_err(refusal_to_js_error)?;
-        let entry = agents_hub::manifest::Entry {
-            id: verified.entry_id.clone(),
-            display_name: None,
-            command: None,
-            aliases: Vec::new(),
-            bindings: verified
+        let entry = agents_hub::manifest::Entry::new(
+            verified.entry_id.clone(),
+            None,
+            None,
+            Vec::new(),
+            verified
                 .bindings
                 .iter()
-                .map(|binding| agents_hub::ProfileBinding {
-                    id: binding.id.clone(),
-                    profiles: binding.profiles.clone(),
-                    transport: binding.transport.clone(),
+                .map(|binding| {
+                    agents_hub::ProfileBinding::new(
+                        binding.id.clone(),
+                        binding.profiles.clone(),
+                        binding.transport.clone(),
+                    )
                 })
                 .collect(),
-            catalog: None,
-            probe: None,
-        };
+            None,
+            None,
+        );
         let adaptation = agents_hub::classify(&entry, &Discovered::Verified(handle), &hub);
         adaptation_view(adaptation)
             .profile_bindings
@@ -598,11 +634,7 @@ mod tests {
             let (tree_exit, cleanup) = if self.state.survivors {
                 (
                     TreeExit::Alive {
-                        survivors: vec![agents_hub::Survivor {
-                            pid: 4242,
-                            ppid: 1,
-                            comm: "stub".to_owned(),
-                        }],
+                        survivors: vec![agents_hub::Survivor::new(4242, 1, "stub".to_owned())],
                     },
                     Cleanup::Failed {
                         detail: "stub survivor".to_owned(),
@@ -616,14 +648,7 @@ mod tests {
                     },
                 )
             };
-            Ok(ReclaimProof {
-                pgid: None,
-                reason: ReclaimReason::Shutdown,
-                leader_exit: LeaderExit::Gone,
-                tree_exit,
-                abort: AbortObservation::NotRequested,
-                cleanup,
-            })
+            Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, tree_exit, AbortObservation::NotRequested, cleanup))
         }
     }
 
@@ -1130,43 +1155,39 @@ mod tests {
 
     #[test]
     fn adaptation_view_preserves_classified_model_selection() {
-        let entry = agents_hub::manifest::Entry {
-            id: "binding-capability".to_owned(),
-            display_name: None,
-            command: None,
-            aliases: Vec::new(),
-            bindings: vec![agents_hub::ProfileBinding {
-                id: "agentic".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: Transport::Acp { args: Vec::new() },
-            }],
-            catalog: None,
-            probe: None,
-        };
-        let adaptation = Adaptation {
-            entry: entry.id.clone(),
-            status: agents_hub::AdaptationStatus::Ready,
-            reason: agents_hub::AdaptationReason::None,
-            supported_profiles: vec![SessionProfile::Agentic],
-            profile_bindings: vec![agents_hub::ProfileBindingAdaptation {
-                binding: "agentic".to_owned(),
-                profile: SessionProfile::Agentic,
-                status: agents_hub::AdaptationStatus::Ready,
-                reason: agents_hub::AdaptationReason::None,
-                driver: Some(DriverId::Acp),
-                support: agents_hub::CapabilitySupportSet::all(agents_hub::CapabilitySupport::Unobserved),
-                supports_model_selection: true,
-                pure_reasoning_support: agents_hub::PureReasoningSupport::all(
-                    agents_hub::CapabilitySupport::Unobserved,
-                ),
-                structured_shot_support: agents_hub::StructuredShotSupport::all(
-                    agents_hub::CapabilitySupport::Unobserved,
-                ),
-                host_auth: agents_hub::CapabilitySupport::Unobserved,
-            }],
-            catalog_available: false,
-            catalog_source: None,
-        };
+        let entry = agents_hub::manifest::Entry::new(
+            "binding-capability".to_owned(),
+            None,
+            None,
+            Vec::new(),
+            vec![agents_hub::ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp { args: Vec::new() },
+            )],
+            None,
+            None,
+        );
+        let adaptation = Adaptation::new(
+            entry.id.clone(),
+            agents_hub::AdaptationStatus::Ready,
+            agents_hub::AdaptationReason::None,
+            vec![SessionProfile::Agentic],
+            vec![agents_hub::ProfileBindingAdaptation::new(
+                "agentic".to_owned(),
+                SessionProfile::Agentic,
+                agents_hub::AdaptationStatus::Ready,
+                agents_hub::AdaptationReason::None,
+                Some(DriverId::Acp),
+                agents_hub::CapabilitySupportSet::all(agents_hub::CapabilitySupport::Unobserved),
+                true,
+                agents_hub::PureReasoningSupport::all(agents_hub::CapabilitySupport::Unobserved),
+                agents_hub::StructuredShotSupport::all(agents_hub::CapabilitySupport::Unobserved),
+                agents_hub::CapabilitySupport::Unobserved,
+            )],
+            false,
+            None,
+        );
 
         let view = super::adaptation_view(adaptation);
         assert!(view.profile_bindings[0].supports_model_selection);
@@ -1758,18 +1779,7 @@ mod tests {
             _registry: &RuntimeRegistry,
             profile: SessionProfile,
         ) -> Result<ProbeReport, Refused> {
-            Ok(ProbeReport {
-                runtime: runtime.clone(),
-                driver: DriverId::Acp,
-                profile,
-                negotiated: self.declared(),
-                support: self.support(),
-                supported_profiles: self.supported_profiles(),
-                pure_reasoning_support: self.pure_reasoning_support(),
-                structured_shot_support: self.structured_shot_support(),
-                host_auth: agents_hub::CapabilitySupport::Unobserved,
-                handshake: Duration::ZERO,
-            })
+            Ok(ProbeReport::new(runtime.clone(), DriverId::Acp, profile, self.declared(), self.support(), self.supported_profiles(), self.pure_reasoning_support(), self.structured_shot_support(), agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
         }
         async fn open(
             &self,
@@ -1854,14 +1864,7 @@ mod tests {
         }
         async fn close(&self) -> Result<ReclaimProof, Refused> {
             self.state.closes.fetch_add(1, Ordering::SeqCst);
-            Ok(ReclaimProof {
-                pgid: None,
-                reason: ReclaimReason::Shutdown,
-                leader_exit: LeaderExit::Gone,
-                tree_exit: TreeExit::Gone,
-                abort: AbortObservation::NotRequested,
-                cleanup: Cleanup::Skipped,
-            })
+            Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, TreeExit::Gone, AbortObservation::NotRequested, Cleanup::Skipped))
         }
     }
 
@@ -1895,11 +1898,11 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("script mode");
         }
-        let bindings = vec![agents_hub::ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: transport.clone(),
-        }];
+        let bindings = vec![agents_hub::ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            transport.clone(),
+        )];
         let verified =
             agents_hub::VerifiedRuntime::verify("boundary".to_owned(), bindings, None, &script)
                 .expect("verified runtime");
@@ -2109,10 +2112,10 @@ mod tests {
         .expect("valid structured-shot request");
         assert_eq!(
             prepared,
-            TurnRequest::StructuredShot(agents_hub::StructuredShotTask {
-                prompt: r#"{"task":true}"#.to_owned(),
-                output_schema: json!({"type": "object"}),
-            })
+            TurnRequest::StructuredShot(agents_hub::StructuredShotTask::new(
+                r#"{"task":true}"#.to_owned(),
+                json!({"type": "object"}),
+            ))
         );
     }
 
@@ -2270,11 +2273,11 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("script mode");
         }
-        let bindings = vec![agents_hub::ProfileBinding {
-            id: "agentic".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: transport.clone(),
-        }];
+        let bindings = vec![agents_hub::ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            transport.clone(),
+        )];
         let verified =
             agents_hub::VerifiedRuntime::verify("boundary".to_owned(), bindings, None, &script)
                 .expect("verified runtime");
@@ -2466,14 +2469,14 @@ mod tests {
         );
         let verified = agents_hub::VerifiedRuntime::verify(
             "dispose-test".to_owned(),
-            vec![agents_hub::ProfileBinding {
-                id: "agentic".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: Transport::Rpc {
+            vec![agents_hub::ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Rpc {
                     protocol: "agents-hub-dispose-test".to_owned(),
                     args: Vec::new(),
                 },
-            }],
+            )],
             None,
             &script,
         )
@@ -2615,20 +2618,20 @@ done
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("script mode");
         let caller = root.join("caller");
         fs::create_dir_all(&caller).expect("caller cwd");
-        let hub = AgentsHub::open(Some(OpenOptions {
-            cwd: Some(caller.to_string_lossy().into_owned()),
-        }))
+        let hub = AgentsHub::open(Some(
+            OpenOptions::new().with_cwd(Some(caller.to_string_lossy().into_owned())),
+        ))
         .await
         .expect("hub");
         let transport = Transport::Rpc {
             protocol: "omp-rpc".to_owned(),
             args: Vec::new(),
         };
-        let bindings = vec![agents_hub::ProfileBinding {
-            id: "pure_reasoning".to_owned(),
-            profiles: vec![SessionProfile::PureReasoning],
-            transport: transport.clone(),
-        }];
+        let bindings = vec![agents_hub::ProfileBinding::new(
+            "pure_reasoning".to_owned(),
+            vec![SessionProfile::PureReasoning],
+            transport.clone(),
+        )];
         let verified = VerifiedRuntime::verify("omp".to_owned(), bindings, None, &script)
             .expect("verified test runtime");
         let handle = hub.hub.registry().issue(verified);

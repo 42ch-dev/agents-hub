@@ -83,13 +83,7 @@ impl FixtureHost {
             r#"{"version":2,"entries":[{"id":"multi-profile-fixture","command":"multi-profile-host","aliases":["multi-profile-host-alias"],"bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":["--mode","acp"]}}},{"id":"pure_reasoning","profiles":["pure_reasoning"],"transport":{"rpc":{"protocol":"omp-rpc","args":[]}}}],"catalog":{"binding":"pure_reasoning","source":"omp_rpc_available_models"}}]}"#,
         )
         .expect("v2 manifest");
-        let env = ProbeEnv {
-            shell: PathBuf::from("/bin/zsh"),
-            home,
-            uid: current_uid(),
-            deadline: Duration::from_secs(5),
-            env: HashMap::new(),
-        };
+        let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, current_uid(), Duration::from_secs(5), HashMap::new());
         let report = Discovery::run(&manifest, &env, hub.registry()).await;
         assert_eq!(
             report.candidates.len(),
@@ -274,14 +268,7 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
     assert_eq!(catalog.readonly_reason, None);
     assert_eq!(
         catalog.providers,
-        vec![ProviderInfo {
-            id: "loopback".to_owned(),
-            models: vec![ModelInfo {
-                model_id: "synthetic-model".to_owned(),
-                api: Some("openai-completions".to_owned()),
-                base_url: Some("http://127.0.0.1:43117/v1".to_owned()),
-            }],
-        }]
+        vec![ProviderInfo::new("loopback".to_owned(), vec![ModelInfo::new("synthetic-model".to_owned(), Some("openai-completions".to_owned()), Some("http://127.0.0.1:43117/v1".to_owned()))])]
     );
     let args: Vec<String> = serde_json::from_str(
         &fs::read_to_string(host._catalog_home.path().join("fixture-args.json"))
@@ -339,11 +326,7 @@ async fn one_wrapper_executable_serves_two_profiles_and_host_catalog() {
         .hub
         .open_session(
             &host.handle,
-            SessionOptions {
-                profile: SessionProfile::PureReasoning,
-                permission_mode: PermissionMode::AllowAll,
-                ..SessionOptions::new(&host.cwd)
-            },
+            SessionOptions::new(&host.cwd).with_profile(SessionProfile::PureReasoning).with_permission_mode(PermissionMode::AllowAll),
         )
         .await
         .map(|_| ())

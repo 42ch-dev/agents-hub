@@ -15,18 +15,7 @@ use agents_hub::{
 };
 
 fn fixture_report(runtime: &RuntimeHandle) -> ProbeReport {
-    ProbeReport {
-        runtime: runtime.clone(),
-        driver: DriverId::Acp,
-        profile: SessionProfile::Agentic,
-        negotiated: Capabilities::default(),
-        support: CapabilitySupportSet::all(CapabilitySupport::Unobserved),
-        supported_profiles: vec![SessionProfile::Agentic],
-        pure_reasoning_support: PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported),
-        structured_shot_support: StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
-        host_auth: CapabilitySupport::Unobserved,
-        handshake: Duration::ZERO,
-    }
+    ProbeReport::new(runtime.clone(), DriverId::Acp, SessionProfile::Agentic, Capabilities::default(), CapabilitySupportSet::all(CapabilitySupport::Unobserved), vec![SessionProfile::Agentic], PureReasoningSupport::all(CapabilitySupport::ProtocolUnsupported), StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported), CapabilitySupport::Unobserved, Duration::ZERO)
 }
 
 struct ExternalDriver;
@@ -66,60 +55,20 @@ impl Driver for ExternalDriver {
 
 #[test]
 fn external_crates_construct_public_inputs_manifests_and_drivers() {
-    let destination = Destination {
-        provider: "external".to_owned(),
-        model_id: "external-model".to_owned(),
-        api: "responses".to_owned(),
-        base_url: "https://external.invalid/v1".to_owned(),
-    };
-    let model = ModelSelection {
-        provider: Some("external".to_owned()),
-        model_id: "external-model".to_owned(),
-    };
-    let mcp = McpServer {
-        name: "external-mcp".to_owned(),
-        transport: McpTransport::Stdio {
+    let destination = Destination::new("external".to_owned(), "external-model".to_owned(), "responses".to_owned(), "https://external.invalid/v1".to_owned());
+    let model = ModelSelection::new("external-model".to_owned()).with_provider(Some("external".to_owned()));
+    let mcp = McpServer::new("external-mcp".to_owned(), McpTransport::Stdio {
             command: "external-mcp".to_owned(),
             args: vec!["--stdio".to_owned()],
             env_keys: vec!["EXTERNAL_TOKEN".to_owned()],
-        },
-    };
-    let task = StructuredShotTask {
-        prompt: "external task".to_owned(),
-        output_schema: serde_json::json!({"type": "object"}),
-    };
-    let client = ClientInfo {
-        name: "external-client".to_owned(),
-        version: "1.0.0".to_owned(),
-    };
-    let spec = AcpAgentSpec {
-        id: "external-agent".to_owned(),
-        program: "external-agent".to_owned(),
-        argv: vec!["--acp".to_owned()],
-        client_info: Some(client),
-    };
-    let binding = ProfileBinding {
-        id: "acp".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: Transport::Acp { args: Vec::new() },
-    };
-    let catalog = CatalogBinding {
-        binding: "acp".to_owned(),
-        source: CatalogSource::CodexModelList,
-    };
-    let entry = Entry {
-        id: spec.id.clone(),
-        display_name: Some("External agent".to_owned()),
-        command: Some(spec.program.clone()),
-        aliases: vec!["external".to_owned()],
-        bindings: vec![binding],
-        catalog: Some(catalog),
-        probe: None,
-    };
-    let manifest = Manifest {
-        version: 2,
-        entries: vec![entry],
-    };
+        });
+    let task = StructuredShotTask::new("external task".to_owned(), serde_json::json!({"type": "object"}));
+    let client = ClientInfo::new("external-client".to_owned(), "1.0.0".to_owned());
+    let spec = AcpAgentSpec::new("external-agent".to_owned(), "external-agent".to_owned()).with_argv(vec!["--acp".to_owned()]).with_client_info(Some(client));
+    let binding = ProfileBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], Transport::Acp { args: Vec::new() });
+    let catalog = CatalogBinding::new("acp".to_owned(), CatalogSource::CodexModelList);
+    let entry = Entry::new(spec.id.clone(), Some("External agent".to_owned()), Some(spec.program.clone()), vec!["external".to_owned()], vec![binding], Some(catalog), None);
+    let manifest = Manifest::new(2, vec![entry]);
     let encoded = serde_json::to_string(&manifest).expect("serialize external manifest");
     assert_eq!(Manifest::parse(&encoded).expect("parse external manifest"), manifest);
 
@@ -128,13 +77,7 @@ fn external_crates_construct_public_inputs_manifests_and_drivers() {
         .with_resume(Some("external-resume".to_owned()))
         .with_mcp_servers(vec![mcp]);
     assert_eq!(options.permission_mode, PermissionMode::DenyAll);
-    let env = ProbeEnv {
-        shell: PathBuf::from("/bin/sh"),
-        home: PathBuf::from("."),
-        uid: 0,
-        deadline: Duration::from_secs(1),
-        env: HashMap::new(),
-    };
+    let env = ProbeEnv::new(PathBuf::from("/bin/sh"), PathBuf::from("."), 0, Duration::from_secs(1), HashMap::new());
     let runtime = RuntimeHandle::mint();
     let report = fixture_report(&runtime);
 

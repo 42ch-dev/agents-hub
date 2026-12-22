@@ -26,11 +26,7 @@ fn rpc() -> Transport {
 }
 
 fn bindings() -> Vec<ProfileBinding> {
-    vec![ProfileBinding {
-        id: "agentic".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport: rpc(),
-    }]
+    vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], rpc())]
 }
 
 fn shebang_chain(root: &Path, interpreter_mode: u32) -> std::path::PathBuf {
@@ -128,10 +124,7 @@ fn revalidate_rejects_a_tampered_shebang_interpreter() {
 fn with_launch_attaches_client_info() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let program = shebang_chain(directory.path(), 0o755);
-    let info = ClientInfo {
-        name: "custom-client".to_owned(),
-        version: "1.0.0".to_owned(),
-    };
+    let info = ClientInfo::new("custom-client".to_owned(), "1.0.0".to_owned());
     let verified = VerifiedRuntime::verify("custom".to_owned(), bindings(), None, &program)
         .expect("trusted shebang chain verifies")
         .with_launch(Some(info.clone()));
@@ -143,23 +136,12 @@ fn verify_resolves_bindings_and_catalog_binding() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let program = shebang_chain(directory.path(), 0o755);
     let bindings = vec![
-        ProfileBinding {
-            id: "acp".to_owned(),
-            profiles: vec![SessionProfile::Agentic],
-            transport: Transport::Acp {
+        ProfileBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], Transport::Acp {
                 args: vec!["--mode".to_owned(), "acp".to_owned()],
-            },
-        },
-        ProfileBinding {
-            id: "pure_reasoning".to_owned(),
-            profiles: vec![SessionProfile::PureReasoning],
-            transport: rpc(),
-        },
+            }),
+        ProfileBinding::new("pure_reasoning".to_owned(), vec![SessionProfile::PureReasoning], rpc()),
     ];
-    let catalog = Some(CatalogBinding {
-        binding: "pure_reasoning".to_owned(),
-        source: CatalogSource::OmpRpcAvailableModels,
-    });
+    let catalog = Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::OmpRpcAvailableModels));
     let verified = VerifiedRuntime::verify("omp".to_owned(), bindings, catalog, &program)
         .expect("trusted shebang chain verifies");
     assert_eq!(verified.bindings.len(), 2);
@@ -193,51 +175,24 @@ fn verify_rejects_invalid_routes_as_invalid_input() {
     let invalid_routes = [
         (Vec::new(), None),
         (
-            vec![ProfileBinding {
-                id: "duplicate".to_owned(),
-                profiles: vec![SessionProfile::Agentic],
-                transport: rpc(),
-            }],
-            Some(CatalogBinding {
-                binding: "missing".to_owned(),
-                source: CatalogSource::CodexModelList,
-            }),
+            vec![ProfileBinding::new("duplicate".to_owned(), vec![SessionProfile::Agentic], rpc())],
+            Some(CatalogBinding::new("missing".to_owned(), CatalogSource::CodexModelList)),
         ),
         (
             vec![
-                ProfileBinding {
-                    id: "a".to_owned(),
-                    profiles: vec![SessionProfile::Agentic],
-                    transport: rpc(),
-                },
-                ProfileBinding {
-                    id: "a".to_owned(),
-                    profiles: vec![SessionProfile::StructuredShot],
-                    transport: rpc(),
-                },
+                ProfileBinding::new("a".to_owned(), vec![SessionProfile::Agentic], rpc()),
+                ProfileBinding::new("a".to_owned(), vec![SessionProfile::StructuredShot], rpc()),
             ],
             None,
         ),
         (
-            vec![ProfileBinding {
-                id: "empty".to_owned(),
-                profiles: Vec::new(),
-                transport: rpc(),
-            }],
+            vec![ProfileBinding::new("empty".to_owned(), Vec::new(), rpc())],
             None,
         ),
         (
             vec![
-                ProfileBinding {
-                    id: "a".to_owned(),
-                    profiles: vec![SessionProfile::Agentic],
-                    transport: rpc(),
-                },
-                ProfileBinding {
-                    id: "b".to_owned(),
-                    profiles: vec![SessionProfile::Agentic],
-                    transport: rpc(),
-                },
+                ProfileBinding::new("a".to_owned(), vec![SessionProfile::Agentic], rpc()),
+                ProfileBinding::new("b".to_owned(), vec![SessionProfile::Agentic], rpc()),
             ],
             None,
         ),

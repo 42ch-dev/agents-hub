@@ -125,15 +125,8 @@ async fn list_models(
     script: &Path,
 ) -> Result<ModelCatalog, Refused> {
     let registry = RuntimeRegistry::new();
-    let bindings = vec![ProfileBinding {
-        id: "catalog".to_owned(),
-        profiles: vec![SessionProfile::Agentic],
-        transport,
-    }];
-    let catalog = Some(CatalogBinding {
-        binding: "catalog".to_owned(),
-        source,
-    });
+    let bindings = vec![ProfileBinding::new("catalog".to_owned(), vec![SessionProfile::Agentic], transport)];
+    let catalog = Some(CatalogBinding::new("catalog".to_owned(), source));
     let verified = VerifiedRuntime::verify(entry_id.to_owned(), bindings, catalog, script)
         .expect("verify fixture script");
     let runtime = registry.issue(verified);
@@ -234,45 +227,13 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
     assert_eq!(
         catalog.providers,
         vec![
-            ProviderInfo {
-                id: "at-path".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "model-p".to_owned(),
-                    api: None,
-                    base_url: None,
-                }],
-            },
-            ProviderInfo {
-                id: "managed:kimi-code".to_owned(),
-                models: vec![
-                    ModelInfo {
-                        model_id: "kimi-k2".to_owned(),
-                        api: None,
-                        base_url: Some("https://api.kimi.example/v1".to_owned()),
-                    },
-                    ModelInfo {
-                        model_id: "kimi-k2.5".to_owned(),
-                        api: None,
-                        base_url: Some("https://api.kimi.example/v1".to_owned()),
-                    },
-                ],
-            },
-            ProviderInfo {
-                id: "other".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "model-x".to_owned(),
-                    api: None,
-                    base_url: None,
-                }],
-            },
-            ProviderInfo {
-                id: "unsafe-query".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "model-q".to_owned(),
-                    api: None,
-                    base_url: None,
-                }],
-            },
+            ProviderInfo::new("at-path".to_owned(), vec![ModelInfo::new("model-p".to_owned(), None, None)]),
+            ProviderInfo::new("managed:kimi-code".to_owned(), vec![
+                    ModelInfo::new("kimi-k2".to_owned(), None, Some("https://api.kimi.example/v1".to_owned())),
+                    ModelInfo::new("kimi-k2.5".to_owned(), None, Some("https://api.kimi.example/v1".to_owned())),
+                ]),
+            ProviderInfo::new("other".to_owned(), vec![ModelInfo::new("model-x".to_owned(), None, None)]),
+            ProviderInfo::new("unsafe-query".to_owned(), vec![ModelInfo::new("model-q".to_owned(), None, None)]),
         ]
     );
     let encoded = serde_json::to_string(&catalog).expect("serialize catalog");
@@ -369,37 +330,12 @@ async fn opencode_adapter_parses_and_sanitizes_lines_without_secrets() {
     assert_eq!(
         catalog.providers,
         vec![
-            ProviderInfo {
-                id: "openai".to_owned(),
-                models: vec![
-                    ModelInfo {
-                        model_id: "openai/gpt-5.4".to_owned(),
-                        api: None,
-                        base_url: None,
-                    },
-                    ModelInfo {
-                        model_id: "openai/gpt-5.4-mini".to_owned(),
-                        api: None,
-                        base_url: None,
-                    },
-                ],
-            },
-            ProviderInfo {
-                id: "alibaba-cn".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "alibaba-cn/antdigital/Ling-3.1-flash".to_owned(),
-                    api: None,
-                    base_url: None,
-                }],
-            },
-            ProviderInfo {
-                id: "provider:scoped".to_owned(),
-                models: vec![ModelInfo {
-                    model_id: "provider:scoped/model@latest".to_owned(),
-                    api: None,
-                    base_url: None,
-                }],
-            },
+            ProviderInfo::new("openai".to_owned(), vec![
+                    ModelInfo::new("openai/gpt-5.4".to_owned(), None, None),
+                    ModelInfo::new("openai/gpt-5.4-mini".to_owned(), None, None),
+                ]),
+            ProviderInfo::new("alibaba-cn".to_owned(), vec![ModelInfo::new("alibaba-cn/antdigital/Ling-3.1-flash".to_owned(), None, None)]),
+            ProviderInfo::new("provider:scoped".to_owned(), vec![ModelInfo::new("provider:scoped/model@latest".to_owned(), None, None)]),
         ]
     );
 

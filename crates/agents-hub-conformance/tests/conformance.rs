@@ -346,13 +346,13 @@ async fn local_acp_process_probe_and_reclaim_pass() {
     let target = bin.join("hermes");
     symlink(binary, &target).expect("link ACP fixture");
     let uid = std::fs::metadata(&home).expect("home metadata").uid();
-    let env = agents_hub::discovery::ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
+    let env = agents_hub::discovery::ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
         home,
         uid,
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let report = agents_hub_conformance::run_real_with_env(
         RealConformanceRequest {
             entry: "hermes".to_owned(),
@@ -432,13 +432,13 @@ int main(void) {{
         String::from_utf8_lossy(&compiled.stderr)
     );
     let uid = std::fs::metadata(&home).expect("home metadata").uid();
-    let env = agents_hub::discovery::ProbeEnv {
-        shell: PathBuf::from("/bin/zsh"),
+    let env = agents_hub::discovery::ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
         home,
         uid,
-        deadline: Duration::from_secs(5),
-        env: HashMap::new(),
-    };
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let report = agents_hub_conformance::run_real_with_env(
         RealConformanceRequest {
             entry: "hermes".to_owned(),

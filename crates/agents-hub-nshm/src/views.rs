@@ -11,6 +11,7 @@ use serde_json::Value;
 
 /// Exact session profile selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum SessionProfileView {
     /// A resident multi-turn agent session.
     #[prop(rename = "agentic")]
@@ -23,12 +24,34 @@ pub enum SessionProfileView {
     StructuredShot,
 }
 
+impl OpenOptions {
+    /// Creates default factory options.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { cwd: None }
+    }
+
+    /// Replaces the isolated working directory.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: Option<String>) -> Self {
+        self.cwd = cwd;
+        self
+    }
+}
+
+impl Default for OpenOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl From<SessionProfile> for SessionProfileView {
     fn from(profile: SessionProfile) -> Self {
         match profile {
             SessionProfile::Agentic => Self::Agentic,
             SessionProfile::PureReasoning => Self::PureReasoning,
             SessionProfile::StructuredShot => Self::StructuredShot,
+            _ => unreachable!("session profile projection must be updated"),
         }
     }
 }
@@ -46,6 +69,7 @@ impl From<SessionProfileView> for SessionProfile {
 /// PureReasoning-scoped support levels for seal and destination attestation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct PureReasoningSupportView {
     /// The session reports an empty tool surface before the prompt.
     pub zero_tool_seal: CapabilitySupport,
@@ -65,6 +89,7 @@ impl From<PureReasoningSupport> for PureReasoningSupportView {
 /// StructuredShot-scoped support for schema-constrained output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct StructuredShotSupportView {
     /// The session returns a response matching the requested JSON Schema.
     pub output_schema: CapabilitySupport,
@@ -81,6 +106,7 @@ impl From<StructuredShotSupport> for StructuredShotSupportView {
 /// Adaptation facts for one `(binding, profile)` row; no host details.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ProfileBindingView {
     /// Binding identifier.
     pub binding: String,
@@ -106,6 +132,36 @@ pub struct ProfileBindingView {
     pub host_auth: HostAuthStatus,
 }
 
+impl ProbeView {
+    /// Creates one negotiated handshake view.
+    #[must_use]
+    pub fn new(
+        runtime: RuntimeView,
+        driver: String,
+        profile: SessionProfileView,
+        negotiated: CapabilityView,
+        support: CapabilitySupportView,
+        supported_profiles: Vec<SessionProfileView>,
+        pure_reasoning_support: PureReasoningSupportView,
+        structured_shot_support: StructuredShotSupportView,
+        host_auth: HostAuthStatus,
+        handshake_ms: f64,
+    ) -> Self {
+        Self {
+            runtime,
+            driver,
+            profile,
+            negotiated,
+            support,
+            supported_profiles,
+            pure_reasoning_support,
+            structured_shot_support,
+            host_auth,
+            handshake_ms,
+        }
+    }
+}
+
 impl From<ProfileBindingAdaptation> for ProfileBindingView {
     fn from(adaptation: ProfileBindingAdaptation) -> Self {
         Self {
@@ -127,6 +183,7 @@ impl From<ProfileBindingAdaptation> for ProfileBindingView {
 /// Adaptation facts for one manifest entry; no host details.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct AdaptationView {
     /// Manifest entry identifier.
     pub entry: String,
@@ -181,6 +238,7 @@ pub struct SpellingView {
 /// Options accepted by the asynchronous factory.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct OpenOptions {
     /// Isolated working location for harness sessions.
     pub cwd: Option<String>,
@@ -189,6 +247,7 @@ pub struct OpenOptions {
 /// Optional ACP client identity supplied for the handshake.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ClientInfoView {
     /// Client implementation name.
     pub name: String,
@@ -199,6 +258,7 @@ pub struct ClientInfoView {
 /// Custom ACP agent registration input; host details stay in the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct AcpAgentSpecView {
     /// Stable entry identifier; unique within the hub.
     pub id: String,
@@ -208,6 +268,69 @@ pub struct AcpAgentSpecView {
     pub argv: Vec<String>,
     /// Optional client identity for the handshake.
     pub client_info: Option<ClientInfoView>,
+}
+
+impl ClientInfoView {
+    /// Creates an ACP client identity view.
+    #[must_use]
+    pub fn new(name: String, version: String) -> Self {
+        Self { name, version }
+    }
+
+    /// Replaces the client implementation name.
+    #[must_use]
+    pub fn with_name(mut self, name: String) -> Self {
+        self.name = name;
+        self
+    }
+
+    /// Replaces the client implementation version.
+    #[must_use]
+    pub fn with_version(mut self, version: String) -> Self {
+        self.version = version;
+        self
+    }
+}
+
+impl AcpAgentSpecView {
+    /// Creates a custom ACP agent registration view.
+    #[must_use]
+    pub fn new(id: String, program: String) -> Self {
+        Self {
+            id,
+            program,
+            argv: Vec::new(),
+            client_info: None,
+        }
+    }
+
+    /// Replaces the stable entry identifier.
+    #[must_use]
+    pub fn with_id(mut self, id: String) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Replaces the agent program.
+    #[must_use]
+    pub fn with_program(mut self, program: String) -> Self {
+        self.program = program;
+        self
+    }
+
+    /// Replaces the argument vector.
+    #[must_use]
+    pub fn with_argv(mut self, argv: Vec<String>) -> Self {
+        self.argv = argv;
+        self
+    }
+
+    /// Replaces the optional client identity.
+    #[must_use]
+    pub fn with_client_info(mut self, client_info: Option<ClientInfoView>) -> Self {
+        self.client_info = client_info;
+        self
+    }
 }
 
 impl From<ClientInfoView> for ClientInfo {
@@ -227,6 +350,7 @@ impl From<AcpAgentSpecView> for AcpAgentSpec {
 /// Opaque discovery facts; host runtime details stay in the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct DiscoveryView {
     /// Verified runtime handles deduplicated by handle, with canonical manifest entry ids.
     pub runtimes: Vec<RuntimeView>,
@@ -245,6 +369,7 @@ pub struct DiscoveryView {
 /// Negotiated handshake facts without host runtime details.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ProbeView {
     /// Runtime that completed the handshake.
     pub runtime: RuntimeView,
@@ -271,6 +396,7 @@ pub struct ProbeView {
 /// Consent-bound destination supplied by the consumer.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct DestinationView {
     /// Provider identifier.
     pub provider: String,
@@ -285,11 +411,78 @@ pub struct DestinationView {
 /// Model and optional provider override for an agentic or structured-shot session.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ModelSelectionView {
     /// Provider identifier; the runtime default applies when absent.
     pub provider: Option<String>,
     /// Exact model identifier.
     pub model_id: String,
+}
+
+impl DestinationView {
+    /// Creates a consent-bound destination view.
+    #[must_use]
+    pub fn new(provider: String, model_id: String, api: String, base_url: String) -> Self {
+        Self {
+            provider,
+            model_id,
+            api,
+            base_url,
+        }
+    }
+
+    /// Replaces the provider identifier.
+    #[must_use]
+    pub fn with_provider(mut self, provider: String) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    /// Replaces the pinned model identifier.
+    #[must_use]
+    pub fn with_model_id(mut self, model_id: String) -> Self {
+        self.model_id = model_id;
+        self
+    }
+
+    /// Replaces the API protocol identifier.
+    #[must_use]
+    pub fn with_api(mut self, api: String) -> Self {
+        self.api = api;
+        self
+    }
+
+    /// Replaces the upstream base URL.
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: String) -> Self {
+        self.base_url = base_url;
+        self
+    }
+}
+
+impl ModelSelectionView {
+    /// Creates a model selection using the runtime default provider.
+    #[must_use]
+    pub fn new(model_id: String) -> Self {
+        Self {
+            provider: None,
+            model_id,
+        }
+    }
+
+    /// Replaces the optional provider identifier.
+    #[must_use]
+    pub fn with_provider(mut self, provider: Option<String>) -> Self {
+        self.provider = provider;
+        self
+    }
+
+    /// Replaces the exact model identifier.
+    #[must_use]
+    pub fn with_model_id(mut self, model_id: String) -> Self {
+        self.model_id = model_id;
+        self
+    }
 }
 
 impl From<ModelSelectionView> for agents_hub::ModelSelection {
@@ -309,6 +502,7 @@ impl From<agents_hub::ModelSelection> for ModelSelectionView {
 
 /// MCP transport kind requested for an agentic session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum McpTransportView {
     /// Local stdio transport.
     #[prop(rename = "stdio")]
@@ -324,6 +518,7 @@ pub enum McpTransportView {
 /// One MCP server requested for an agentic session; secret values stay out of the view.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct McpServerView {
     /// Caller-visible server name.
     pub name: String,
@@ -337,6 +532,63 @@ pub struct McpServerView {
     pub env_keys: Option<Vec<String>>,
     /// Remote endpoint URL when the transport is HTTP or SSE.
     pub url: Option<String>,
+}
+
+impl McpServerView {
+    /// Creates one MCP server view.
+    #[must_use]
+    pub fn new(name: String, transport: McpTransportView) -> Self {
+        Self {
+            name,
+            transport,
+            program: None,
+            args: None,
+            env_keys: None,
+            url: None,
+        }
+    }
+
+    /// Replaces the caller-visible server name.
+    #[must_use]
+    pub fn with_name(mut self, name: String) -> Self {
+        self.name = name;
+        self
+    }
+
+    /// Replaces the transport kind.
+    #[must_use]
+    pub fn with_transport(mut self, transport: McpTransportView) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Replaces the optional stdio program.
+    #[must_use]
+    pub fn with_program(mut self, program: Option<String>) -> Self {
+        self.program = program;
+        self
+    }
+
+    /// Replaces the optional stdio arguments.
+    #[must_use]
+    pub fn with_args(mut self, args: Option<Vec<String>>) -> Self {
+        self.args = args;
+        self
+    }
+
+    /// Replaces the optional stdio environment variable names.
+    #[must_use]
+    pub fn with_env_keys(mut self, env_keys: Option<Vec<String>>) -> Self {
+        self.env_keys = env_keys;
+        self
+    }
+
+    /// Replaces the optional remote endpoint URL.
+    #[must_use]
+    pub fn with_url(mut self, url: Option<String>) -> Self {
+        self.url = url;
+        self
+    }
 }
 
 impl From<McpServerView> for McpServer {
@@ -360,6 +612,7 @@ impl From<McpServerView> for McpServer {
 
 /// Closed permission mode for an agentic session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum PermissionMode {
     /// Reject every permission request the driver routes.
     DenyAll,
@@ -386,6 +639,7 @@ impl From<agents_hub::PermissionMode> for PermissionMode {
             agents_hub::PermissionMode::DenyAll => Self::DenyAll,
             agents_hub::PermissionMode::AllowAll => Self::AllowAll,
             agents_hub::PermissionMode::Default => Self::Default,
+            _ => unreachable!("permission mode projection must be updated"),
         }
     }
 }
@@ -393,6 +647,7 @@ impl From<agents_hub::PermissionMode> for PermissionMode {
 /// Exact session contract selector.
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ContractView {
     /// Requested profile.
     pub profile: SessionProfileView,
@@ -410,9 +665,75 @@ pub struct ContractView {
     pub mcp_servers: Option<Vec<McpServerView>>,
 }
 
+impl ContractView {
+    /// Creates an exact session contract.
+    #[must_use]
+    pub fn new(profile: SessionProfileView) -> Self {
+        Self {
+            profile,
+            permission_mode: None,
+            cwd: None,
+            timeout_ms: None,
+            model: None,
+            resume: None,
+            mcp_servers: None,
+        }
+    }
+
+    /// Replaces the requested profile.
+    #[must_use]
+    pub fn with_profile(mut self, profile: SessionProfileView) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Replaces the optional permission mode.
+    #[must_use]
+    pub fn with_permission_mode(mut self, permission_mode: Option<PermissionMode>) -> Self {
+        self.permission_mode = permission_mode;
+        self
+    }
+
+    /// Replaces the working directory override.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: Option<String>) -> Self {
+        self.cwd = cwd;
+        self
+    }
+
+    /// Replaces the one-turn timeout in milliseconds.
+    #[must_use]
+    pub fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    /// Replaces the optional model selection.
+    #[must_use]
+    pub fn with_model(mut self, model: Option<ModelSelectionView>) -> Self {
+        self.model = model;
+        self
+    }
+
+    /// Replaces the optional resume token.
+    #[must_use]
+    pub fn with_resume(mut self, resume: Option<String>) -> Self {
+        self.resume = resume;
+        self
+    }
+
+    /// Replaces the optional MCP server list.
+    #[must_use]
+    pub fn with_mcp_servers(mut self, mcp_servers: Option<Vec<McpServerView>>) -> Self {
+        self.mcp_servers = mcp_servers;
+        self
+    }
+}
+
 /// Exact turn request union.
 #[derive(Debug, Clone, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct TurnRequestView {
     /// Requested profile; omitted means the session's bound profile.
     pub profile: Option<SessionProfileView>,
@@ -422,6 +743,47 @@ pub struct TurnRequestView {
     pub prompt: String,
     /// Consumer output schema for a sealed or structured-shot turn.
     pub output_schema: Option<Value>,
+}
+
+impl TurnRequestView {
+    /// Creates one turn request.
+    #[must_use]
+    pub fn new(prompt: String) -> Self {
+        Self {
+            profile: None,
+            consent: None,
+            prompt,
+            output_schema: None,
+        }
+    }
+
+    /// Replaces the requested profile.
+    #[must_use]
+    pub fn with_profile(mut self, profile: Option<SessionProfileView>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Replaces the consent destination.
+    #[must_use]
+    pub fn with_consent(mut self, consent: Option<DestinationView>) -> Self {
+        self.consent = consent;
+        self
+    }
+
+    /// Replaces the prompt.
+    #[must_use]
+    pub fn with_prompt(mut self, prompt: String) -> Self {
+        self.prompt = prompt;
+        self
+    }
+
+    /// Replaces the consumer output schema.
+    #[must_use]
+    pub fn with_output_schema(mut self, output_schema: Option<Value>) -> Self {
+        self.output_schema = output_schema;
+        self
+    }
 }
 
 /// Stable final stop information.
@@ -458,6 +820,7 @@ impl From<TurnOutcome> for TurnOutcomeView {
             StopReason::EndTurn => "end_turn",
             StopReason::MaxTurns => "max_turns",
             StopReason::Cancelled => "cancelled",
+            _ => "unknown",
         };
         Self {
             stop: StopView {
@@ -474,6 +837,7 @@ impl From<TurnOutcome> for TurnOutcomeView {
 /// Reclaim facts without process names or identities.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ReclaimProofView {
     /// Why reclaim was requested.
     pub reason: String,
@@ -549,6 +913,7 @@ impl From<ReclaimProof> for ReclaimProofView {
 
 /// A stable refusal code exposed as a string literal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum RefusalCode {
     /// The runtime is not installed.
     #[prop(rename = "NOT_INSTALLED")]
@@ -721,6 +1086,7 @@ impl From<Capabilities> for CapabilityView {
 
 /// What a driver can prove about one capability on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum CapabilitySupport {
     /// The driver implements the behavior over its runtime protocol today.
     #[prop(rename = "supported")]
@@ -738,6 +1104,7 @@ pub enum CapabilitySupport {
 
 /// Host authentication readiness observed for a runtime binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+#[non_exhaustive]
 pub enum HostAuthStatus {
     /// No host authentication evidence has been observed.
     #[prop(rename = "unobserved")]
@@ -757,6 +1124,7 @@ impl From<agents_hub::CapabilitySupport> for HostAuthStatus {
             agents_hub::CapabilitySupport::ProtocolUnsupported => Self::Unavailable,
             agents_hub::CapabilitySupport::NotImplemented
             | agents_hub::CapabilitySupport::Unobserved => Self::Unobserved,
+            _ => Self::Unobserved,
         }
     }
 }
@@ -798,6 +1166,7 @@ pub(crate) fn capability_support(level: agents_hub::CapabilitySupport) -> Capabi
             CapabilitySupport::ProtocolUnsupported
         }
         agents_hub::CapabilitySupport::Unobserved => CapabilitySupport::Unobserved,
+        _ => CapabilitySupport::Unobserved,
     }
 }
 
@@ -825,6 +1194,7 @@ pub struct RuntimeView {
 /// One provider and its models in a runtime catalog.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ProviderView {
     /// Provider identifier.
     pub id: String,
@@ -835,6 +1205,7 @@ pub struct ProviderView {
 /// One model entry in a runtime catalog.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ModelView {
     /// Exact model identifier.
     pub model_id: String,
@@ -847,6 +1218,7 @@ pub struct ModelView {
 /// Opaque provider and model catalog for one runtime.
 #[derive(Debug, Clone, PartialEq, Eq, JsObject)]
 #[prop(exact)]
+#[non_exhaustive]
 pub struct ModelCatalogView {
     /// Providers in runtime order.
     pub providers: Vec<ProviderView>,
@@ -856,6 +1228,44 @@ pub struct ModelCatalogView {
     pub customizable: bool,
     /// Why the catalog is read-only; absent when customizable.
     pub readonly_reason: Option<String>,
+}
+
+impl ProviderView {
+    /// Creates one provider view.
+    #[must_use]
+    pub fn new(id: String, models: Vec<ModelView>) -> Self {
+        Self { id, models }
+    }
+}
+
+impl ModelView {
+    /// Creates one model view.
+    #[must_use]
+    pub fn new(model_id: String, api: Option<String>, base_url: Option<String>) -> Self {
+        Self {
+            model_id,
+            api,
+            base_url,
+        }
+    }
+}
+
+impl ModelCatalogView {
+    /// Creates one opaque catalog view.
+    #[must_use]
+    pub fn new(
+        providers: Vec<ProviderView>,
+        source: String,
+        customizable: bool,
+        readonly_reason: Option<String>,
+    ) -> Self {
+        Self {
+            providers,
+            source,
+            customizable,
+            readonly_reason,
+        }
+    }
 }
 
 impl From<ModelInfo> for ModelView {

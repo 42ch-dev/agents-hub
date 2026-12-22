@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// Existing absolute directories prepended to a caller's `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PathEnrichment {
     /// Directories in deterministic login-equivalent order.
     pub dirs: Vec<PathBuf>,

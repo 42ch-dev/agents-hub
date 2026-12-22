@@ -109,6 +109,7 @@ impl Default for Timeouts {
 
 /// Explicit deadline budgets for deterministic timeout tests.
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct PiRpcTimeouts {
     /// Bound for the get_state handshake.
     pub handshake: Duration,

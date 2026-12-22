@@ -11,6 +11,7 @@ use crate::{CatalogSource, SessionProfile, Transport};
 /// A versioned collection of declarative harness entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Manifest {
     /// Schema version; currently only version 2 is accepted.
     #[serde(default = "version_two")]
@@ -23,6 +24,7 @@ pub struct Manifest {
 /// A declarative harness entry, without terminal or interactive state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Entry {
     /// Stable candidate id.
     pub id: String,
@@ -49,6 +51,7 @@ pub struct Entry {
 /// One ordered profile binding and its transport recipe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ProfileBinding {
     /// Binding identifier, unique within one host entry.
     pub id: String,
@@ -61,6 +64,7 @@ pub struct ProfileBinding {
 /// A host-level read-only catalog recipe bound to one host binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub struct CatalogBinding {
     /// Binding identifier whose transport launches the catalog recipe.
     pub binding: String,
@@ -71,10 +75,81 @@ pub struct CatalogBinding {
 /// Shell selection for discovery; empty means all supported shells.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Probe {
     /// Shells to probe, in order.
     #[serde(default)]
     pub shells: Vec<ProbeShell>,
+}
+
+impl ProfileBinding {
+    /// Creates one ordered profile binding.
+    #[must_use]
+    pub fn new(id: String, profiles: Vec<SessionProfile>, transport: Transport) -> Self {
+        Self {
+            id,
+            profiles,
+            transport,
+        }
+    }
+
+    /// Replaces the binding identifier.
+    #[must_use]
+    pub fn with_id(mut self, id: String) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Replaces the bound execution profiles.
+    #[must_use]
+    pub fn with_profiles(mut self, profiles: Vec<SessionProfile>) -> Self {
+        self.profiles = profiles;
+        self
+    }
+
+    /// Replaces the transport recipe.
+    #[must_use]
+    pub fn with_transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
+    }
+}
+
+impl CatalogBinding {
+    /// Creates one host-level catalog binding.
+    #[must_use]
+    pub fn new(binding: String, source: CatalogSource) -> Self {
+        Self { binding, source }
+    }
+
+    /// Replaces the launch binding identifier.
+    #[must_use]
+    pub fn with_binding(mut self, binding: String) -> Self {
+        self.binding = binding;
+        self
+    }
+
+    /// Replaces the catalog recipe.
+    #[must_use]
+    pub fn with_source(mut self, source: CatalogSource) -> Self {
+        self.source = source;
+        self
+    }
+}
+
+impl Probe {
+    /// Creates explicit discovery shell options.
+    #[must_use]
+    pub fn new(shells: Vec<ProbeShell>) -> Self {
+        Self { shells }
+    }
+
+    /// Replaces the discovery shells.
+    #[must_use]
+    pub fn with_shells(mut self, shells: Vec<ProbeShell>) -> Self {
+        self.shells = shells;
+        self
+    }
 }
 
 /// A shell dialect supported by batch discovery.
@@ -92,11 +167,34 @@ pub enum ProbeShell {
 
 /// User and application manifests layered over built-in entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Overrides {
     /// User-level overrides.
     pub user: Option<Manifest>,
     /// Application-level overrides, which take precedence over user entries.
     pub app: Option<Manifest>,
+}
+
+impl Overrides {
+    /// Creates user and application manifest layers.
+    #[must_use]
+    pub fn new(user: Option<Manifest>, app: Option<Manifest>) -> Self {
+        Self { user, app }
+    }
+
+    /// Replaces the user-level overrides.
+    #[must_use]
+    pub fn with_user(mut self, user: Option<Manifest>) -> Self {
+        self.user = user;
+        self
+    }
+
+    /// Replaces the application-level overrides.
+    #[must_use]
+    pub fn with_app(mut self, app: Option<Manifest>) -> Self {
+        self.app = app;
+        self
+    }
 }
 
 /// A manifest validation or override failure.
@@ -190,6 +288,26 @@ fn validate_routes_with(
 }
 
 impl Manifest {
+    /// Creates a versioned manifest.
+    #[must_use]
+    pub fn new(version: u32, entries: Vec<Entry>) -> Self {
+        Self { version, entries }
+    }
+
+    /// Replaces the schema version.
+    #[must_use]
+    pub fn with_version(mut self, version: u32) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Replaces the manifest entries.
+    #[must_use]
+    pub fn with_entries(mut self, entries: Vec<Entry>) -> Self {
+        self.entries = entries;
+        self
+    }
+
     /// Parses JSON and rejects duplicate ids, ambiguous names and invalid routes.
     ///
     /// # Errors
@@ -303,6 +421,77 @@ impl Manifest {
 }
 
 impl Entry {
+    /// Creates one declarative harness entry.
+    #[must_use]
+    pub fn new(
+        id: String,
+        display_name: Option<String>,
+        command: Option<String>,
+        aliases: Vec<String>,
+        bindings: Vec<ProfileBinding>,
+        catalog: Option<CatalogBinding>,
+        probe: Option<Probe>,
+    ) -> Self {
+        Self {
+            id,
+            display_name,
+            command,
+            aliases,
+            bindings,
+            catalog,
+            probe,
+        }
+    }
+
+    /// Replaces the stable candidate id.
+    #[must_use]
+    pub fn with_id(mut self, id: String) -> Self {
+        self.id = id;
+        self
+    }
+
+    /// Replaces the human-readable name.
+    #[must_use]
+    pub fn with_display_name(mut self, display_name: Option<String>) -> Self {
+        self.display_name = display_name;
+        self
+    }
+
+    /// Replaces the executable name.
+    #[must_use]
+    pub fn with_command(mut self, command: Option<String>) -> Self {
+        self.command = command;
+        self
+    }
+
+    /// Replaces the alternative discovery names.
+    #[must_use]
+    pub fn with_aliases(mut self, aliases: Vec<String>) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    /// Replaces the execution-profile bindings.
+    #[must_use]
+    pub fn with_bindings(mut self, bindings: Vec<ProfileBinding>) -> Self {
+        self.bindings = bindings;
+        self
+    }
+
+    /// Replaces the host-level catalog binding.
+    #[must_use]
+    pub fn with_catalog(mut self, catalog: Option<CatalogBinding>) -> Self {
+        self.catalog = catalog;
+        self
+    }
+
+    /// Replaces the discovery probe options.
+    #[must_use]
+    pub fn with_probe(mut self, probe: Option<Probe>) -> Self {
+        self.probe = probe;
+        self
+    }
+
     /// Layers set fields from `override_` over this entry.
     ///
     /// `None` options and empty vectors inherit the existing value; the override bindings replace
