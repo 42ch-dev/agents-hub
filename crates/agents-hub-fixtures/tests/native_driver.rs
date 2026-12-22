@@ -290,6 +290,20 @@ fn catalog_request_methods(home: &Path) -> Vec<String> {
         .collect()
 }
 
+fn catalog_model_list_params(home: &Path) -> Vec<Option<String>> {
+    fs::read_to_string(home.join("fixture-requests.model-list"))
+        .expect("fixture model/list params")
+        .lines()
+        .map(|line| {
+            let params: serde_json::Value = serde_json::from_str(line).expect("model/list params");
+            params
+                .get("modelProvider")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
 fn catalog_pid(home: &Path) -> u32 {
     fs::read_to_string(home.join("fixture-pids"))
         .expect("fixture pid")
@@ -517,7 +531,7 @@ async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
     assert_eq!(
         catalog.providers,
         vec![ProviderInfo::new(
-            "codex".to_owned(),
+            "openai".to_owned(),
             vec![ModelInfo::new("fixture-visible".to_owned(), None, None)]
         )]
     );
@@ -529,6 +543,7 @@ async fn catalog_model_list_reads_models_without_thread_start_or_prompt() {
         vec![
             "initialize".to_owned(),
             "initialized".to_owned(),
+            "modelProvider/list".to_owned(),
             "model/list".to_owned()
         ]
     );
@@ -558,6 +573,7 @@ async fn catalog_model_list_handshake_failure_reclaims_without_thread_start() {
         vec![
             "initialize".to_owned(),
             "initialized".to_owned(),
+            "modelProvider/list".to_owned(),
             "model/list".to_owned()
         ]
     );
@@ -579,7 +595,7 @@ async fn catalog_model_list_follows_next_cursor_pages() {
     assert_eq!(
         catalog.providers,
         vec![ProviderInfo::new(
-            "codex".to_owned(),
+            "openai".to_owned(),
             vec![
                 ModelInfo::new("fixture-page-1".to_owned(), None, None),
                 ModelInfo::new("fixture-page-2".to_owned(), None, None),
@@ -592,6 +608,7 @@ async fn catalog_model_list_follows_next_cursor_pages() {
         vec![
             "initialize".to_owned(),
             "initialized".to_owned(),
+            "modelProvider/list".to_owned(),
             "model/list".to_owned(),
             "model/list".to_owned()
         ]
@@ -618,7 +635,7 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
     assert_eq!(
         catalog.providers,
         vec![ProviderInfo::new(
-            "codex".to_owned(),
+            "openai".to_owned(),
             vec![
                 ModelInfo::new("fixture-visible".to_owned(), None, None),
                 ModelInfo::new("openai/gpt-5".to_owned(), None, None),
@@ -644,6 +661,306 @@ async fn catalog_model_list_skips_unsafe_model_ids() {
         );
     }
     assert_catalog_home_witness(catalog_home.path());
+    assert_no_group_members(catalog_pid(catalog_home.path())).await;
+}
+
+#[tokio::test]
+async fn catalog_model_selection_round_trips_to_agentic_and_structured_shot() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = catalog_home_for("models");
+    let catalog = CodexCatalogDriver::new(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("codex catalog");
+    let provider = catalog.providers[0].id.clone();
+    assert_eq!(provider, "openai");
+    let selection = ModelSelection::new(catalog.providers[0].models[0].model_id.clone())
+        .with_provider(Some(provider));
+
+    for profile in [SessionProfile::Agentic, SessionProfile::StructuredShot] {
+        let session = fixture
+            .open_with(
+                &registry,
+                &runtime,
+                SessionOptions::new(fixture.home.clone())
+                    .with_profile(profile)
+                    .with_model(Some(selection.clone())),
+            )
+            .await
+            .expect("catalog selection opens session");
+        let params = params_witness(&fixture.home.join("requests.thread-start"));
+        assert_eq!(params["modelProvider"], "openai");
+        assert_eq!(params["model"], "fixture-visible");
+        let mut recorder = Recorder::default();
+        let request = match profile {
+            SessionProfile::Agentic => TurnRequest::Agentic {
+                prompt: "catalog selection".to_owned(),
+            },
+            SessionProfile::StructuredShot => TurnRequest::StructuredShot(StructuredShotTask::new(
+                "catalog selection".to_owned(),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"answer": {"type": "string"}},
+                    "required": ["answer"]
+                }),
+            )),
+            _ => unreachable!("profile loop is bounded"),
+        };
+        let outcome = session
+            .turn(request, &mut recorder)
+            .await
+            .expect("catalog turn");
+        assert_eq!(outcome.stop, StopReason::EndTurn);
+        session.close().await.expect("close");
+        assert_no_group_members(fixture_pid(&fixture)).await;
+    }
+}
+
+#[tokio::test]
+async fn catalog_lists_custom_default_and_secondary_providers_in_order() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("models-multi-provider");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = catalog_home_for("models-multi-provider");
+    let catalog = CodexCatalogDriver::new(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("multi-provider catalog");
+    assert_eq!(
+        catalog.providers,
+        vec![
+            ProviderInfo::new(
+                "custom-gw".to_owned(),
+                vec![ModelInfo::new(
+                    "custom-default-model".to_owned(),
+                    None,
+                    None
+                )]
+            ),
+            ProviderInfo::new(
+                "openai".to_owned(),
+                vec![ModelInfo::new("openai-model".to_owned(), None, None)]
+            ),
+        ]
+    );
+    assert_eq!(
+        catalog_model_list_params(catalog_home.path()),
+        vec![
+            None,
+            Some("openai".to_owned()),
+            Some("empty-provider".to_owned()),
+            Some("bad-provider".to_owned()),
+        ]
+    );
+    assert_eq!(
+        catalog_request_methods(catalog_home.path()),
+        vec![
+            "initialize".to_owned(),
+            "initialized".to_owned(),
+            "modelProvider/list".to_owned(),
+            "model/list".to_owned(),
+            "model/list".to_owned(),
+            "model/list".to_owned(),
+            "model/list".to_owned(),
+        ]
+    );
+    assert_no_group_members(catalog_pid(catalog_home.path())).await;
+}
+
+#[tokio::test]
+async fn catalog_legacy_provider_list_falls_back_once_to_safe_config_provider() {
+    let _lock = lock_env();
+    for (plan, expected_provider) in [
+        ("models-legacy-custom", "custom-gw"),
+        ("models-legacy-default", "openai"),
+        ("models-legacy-unsafe", "openai"),
+    ] {
+        let fixture = Fixture::new(plan);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let catalog_home = catalog_home_for(plan);
+        let catalog = CodexCatalogDriver::new(catalog_home.path())
+            .list_models(&runtime, &registry)
+            .await
+            .expect("legacy catalog fallback");
+        assert_eq!(
+            catalog.providers,
+            vec![ProviderInfo::new(
+                expected_provider.to_owned(),
+                vec![ModelInfo::new("fixture-visible".to_owned(), None, None)]
+            )],
+            "plan {plan}"
+        );
+        assert_eq!(
+            catalog_request_methods(catalog_home.path()),
+            vec![
+                "initialize".to_owned(),
+                "initialized".to_owned(),
+                "modelProvider/list".to_owned(),
+                "config/read".to_owned(),
+                "model/list".to_owned(),
+            ],
+            "plan {plan}"
+        );
+        assert_eq!(catalog_model_list_params(catalog_home.path()), vec![None]);
+        assert_no_group_members(catalog_pid(catalog_home.path())).await;
+    }
+}
+
+#[tokio::test]
+async fn catalog_provider_and_fallback_failures_reclaim_without_unapproved_fallback() {
+    let _lock = lock_env();
+    for (plan, expected) in [
+        ("provider-list-error", Refusal::ProtocolError),
+        ("config-read-error", Refusal::ProtocolError),
+        ("provider-list-timeout", Refusal::Timeout),
+        ("config-read-timeout", Refusal::Timeout),
+    ] {
+        let fixture = Fixture::new(plan);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let catalog_home = catalog_home_for(plan);
+        let error = CodexCatalogDriver::new(catalog_home.path())
+            .list_models(&runtime, &registry)
+            .await
+            .expect_err("provider/fallback failure");
+        assert_eq!(error.code, expected, "plan {plan}");
+        let methods = catalog_request_methods(catalog_home.path());
+        assert_eq!(
+            methods.contains(&"config/read".to_owned()),
+            plan.starts_with("config-read"),
+            "plan {plan}: {methods:?}"
+        );
+        assert!(!methods.contains(&"model/list".to_owned()), "plan {plan}");
+        assert_no_group_members(catalog_pid(catalog_home.path())).await;
+    }
+}
+
+#[tokio::test]
+async fn catalog_secondary_jsonrpc_errors_skip_but_timeouts_and_transport_failures_propagate() {
+    let _lock = lock_env();
+    for plan in [
+        "models-secondary-error",
+        "models-secondary-timeout",
+        "models-secondary-io",
+    ] {
+        let fixture = Fixture::new(plan);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let catalog_home = catalog_home_for(plan);
+        let result = CodexCatalogDriver::new(catalog_home.path())
+            .list_models(&runtime, &registry)
+            .await;
+        match plan {
+            "models-secondary-error" => {
+                let catalog = result.expect("secondary JSON-RPC error is isolated");
+                assert_eq!(
+                    catalog.providers,
+                    vec![
+                        ProviderInfo::new(
+                            "openai".to_owned(),
+                            vec![ModelInfo::new("fixture-visible".to_owned(), None, None)]
+                        ),
+                        ProviderInfo::new(
+                            "secondary-provider".to_owned(),
+                            vec![ModelInfo::new("secondary-model".to_owned(), None, None)]
+                        ),
+                    ]
+                );
+            }
+            "models-secondary-timeout" => {
+                assert_eq!(
+                    result.expect_err("secondary timeout").code,
+                    Refusal::Timeout
+                );
+            }
+            "models-secondary-io" => {
+                assert_eq!(
+                    result.expect_err("secondary transport failure").code,
+                    Refusal::ProtocolError
+                );
+            }
+            _ => unreachable!("plan loop is bounded"),
+        }
+        assert_no_group_members(catalog_pid(catalog_home.path())).await;
+    }
+}
+
+#[tokio::test]
+async fn catalog_omits_empty_providers_and_refuses_an_empty_safe_provider_list() {
+    let _lock = lock_env();
+    for plan in ["models-empty-provider", "models-no-providers"] {
+        let fixture = Fixture::new(plan);
+        let registry = RuntimeRegistry::new();
+        let runtime = fixture.discover(&registry).await;
+        let catalog_home = catalog_home_for(plan);
+        let result = CodexCatalogDriver::new(catalog_home.path())
+            .list_models(&runtime, &registry)
+            .await;
+        if plan == "models-empty-provider" {
+            assert!(
+                result
+                    .expect("empty provider is omitted")
+                    .providers
+                    .is_empty()
+            );
+        } else {
+            assert_eq!(
+                result.expect_err("empty safe provider list").code,
+                Refusal::ProtocolError
+            );
+        }
+        assert_no_group_members(catalog_pid(catalog_home.path())).await;
+    }
+}
+
+#[tokio::test]
+async fn catalog_provider_ids_are_deduplicated_and_bounded() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("models-many-providers");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = catalog_home_for("models-many-providers");
+    let catalog = CodexCatalogDriver::new(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect("bounded provider catalog");
+    let ids: Vec<&str> = catalog
+        .providers
+        .iter()
+        .map(|provider| provider.id.as_str())
+        .collect();
+    assert_eq!(ids.len(), 16);
+    assert_eq!(ids[0], "provider-0");
+    assert_eq!(ids[15], "provider-15");
+    let params = catalog_model_list_params(catalog_home.path());
+    assert_eq!(params.len(), 16);
+    assert_eq!(params[0], None);
+    assert_eq!(params[15], Some("provider-15".to_owned()));
+    assert_no_group_members(catalog_pid(catalog_home.path())).await;
+}
+
+#[tokio::test]
+async fn catalog_model_page_budget_is_shared_across_providers() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("models-shared-page-budget");
+    let registry = RuntimeRegistry::new();
+    let runtime = fixture.discover(&registry).await;
+    let catalog_home = catalog_home_for("models-shared-page-budget");
+    let error = CodexCatalogDriver::new(catalog_home.path())
+        .list_models(&runtime, &registry)
+        .await
+        .expect_err("shared page budget must refuse");
+    assert_eq!(error.code, Refusal::ProtocolError);
+    assert!(error.message.contains("page bound"), "{}", error.message);
+    let params = catalog_model_list_params(catalog_home.path());
+    assert_eq!(params.len(), 16);
+    assert!(!params.contains(&Some("third".to_owned())));
     assert_no_group_members(catalog_pid(catalog_home.path())).await;
 }
 
@@ -677,6 +994,10 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
       printf '{"jsonrpc":"2.0","id":%s,"result":{"codexHome":"/fixture","platformFamily":"unix","platformOs":"macos","userAgent":"codex-fixture"}}\n' "$id"
+      ;;
+    *'"method":"modelProvider/list"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"openai","name":"OpenAI","canEdit":false,"baseUrl":null,"settings":{"type":"openai"}}],"defaultProviderId":"openai","canChangeDefault":true}}\n' "$id"
       ;;
     *'"method":"model/list"'*)
       id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
@@ -715,6 +1036,10 @@ while IFS= read -r line; do
       id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
       printf '{"jsonrpc":"2.0","id":%s,"result":{"codexHome":"/fixture","platformFamily":"unix","platformOs":"macos","userAgent":"codex-fixture"}}\n' "$id"
       ;;
+    *'"method":"modelProvider/list"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"openai","name":"OpenAI","canEdit":false,"baseUrl":null,"settings":{"type":"openai"}}],"defaultProviderId":"openai","canChangeDefault":true}}\n' "$id"
+      ;;
     *'"method":"model/list"'*)
       id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
       page=$((page+1))
@@ -739,6 +1064,10 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
       printf '{"jsonrpc":"2.0","id":%s,"result":{"codexHome":"/fixture","platformFamily":"unix","platformOs":"macos","userAgent":"codex-fixture"}}\n' "$id"
+      ;;
+    *'"method":"modelProvider/list"'*)
+      id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"data":[{"id":"openai","name":"OpenAI","canEdit":false,"baseUrl":null,"settings":{"type":"openai"}}],"defaultProviderId":"openai","canChangeDefault":true}}\n' "$id"
       ;;
     *'"method":"model/list"'*)
       id=$(printf '%s' "$line" | sed -E 's/.*"id":([^,}]+).*/\1/')

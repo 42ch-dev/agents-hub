@@ -634,7 +634,7 @@ fn minted_handles_are_128_bit_lowercase_hex_and_unique() {
 #[test]
 fn model_catalog_constructors_keep_the_customizable_invariant() {
     let providers = vec![ProviderInfo::new(
-        "codex".to_owned(),
+        "openai".to_owned(),
         vec![ModelInfo::new("gpt-fixture".to_owned(), None, None)],
     )];
     let readonly = ModelCatalog::readonly(

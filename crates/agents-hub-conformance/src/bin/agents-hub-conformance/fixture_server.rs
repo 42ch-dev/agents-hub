@@ -225,6 +225,25 @@ fn codex_notification(method: &str, params: Value) -> Value {
     json!({"method": method, "params": params})
 }
 
+fn codex_provider_list(default_provider: &str, providers: &[&str]) -> Value {
+    json!({
+        "data": providers
+            .iter()
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "name": id,
+                    "canEdit": false,
+                    "baseUrl": null,
+                    "settings": {"type": "openai"}
+                })
+            })
+            .collect::<Vec<_>>(),
+        "defaultProviderId": default_provider,
+        "canChangeDefault": true
+    })
+}
+
 fn run_codex(parsed: &FixtureArgs, writer: Writer) {
     let interrupted = Arc::new(AtomicBool::new(false));
     let mut thread_id = String::new();
@@ -244,9 +263,83 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
         let id = message.get("id").cloned();
         let method = message.get("method").and_then(Value::as_str);
         match method {
+            Some("modelProvider/list") => {
+                if let Some(id) = id {
+                    if parsed.plan == "provider-list-error" {
+                        send(
+                            &writer,
+                            &json!({"id": id, "error": {"code": -32603, "message": "fixture provider/list failure"}}),
+                        );
+                    } else if matches!(
+                        parsed.plan.as_str(),
+                        "models-legacy-custom" | "models-legacy-default" | "config-read-error"
+                    ) {
+                        send(
+                            &writer,
+                            &json!({"id": id, "error": {"code": -32601, "message": "method not supported"}}),
+                        );
+                    } else if parsed.plan == "models-multi-provider" {
+                        send(
+                            &writer,
+                            &codex_response(
+                                id,
+                                codex_provider_list("custom-gw", &["openai", "custom-gw"]),
+                            ),
+                        );
+                    } else {
+                        send(
+                            &writer,
+                            &codex_response(id, codex_provider_list("openai", &["openai"])),
+                        );
+                    }
+                }
+            }
+            Some("config/read") => {
+                if let Some(id) = id {
+                    if parsed.plan == "config-read-error" {
+                        send(
+                            &writer,
+                            &json!({"id": id, "error": {"code": -32603, "message": "fixture config/read failure"}}),
+                        );
+                    } else {
+                        let provider =
+                            (parsed.plan == "models-legacy-custom").then(|| "custom-gw".to_owned());
+                        send(
+                            &writer,
+                            &codex_response(id, json!({"config": {"model_provider": provider}})),
+                        );
+                    }
+                }
+            }
             Some("model/list") => {
                 if let Some(id) = id {
-                    send(&writer, &codex_response(id, json!({"data": []})));
+                    let provider = message
+                        .get("params")
+                        .and_then(|params| params.get("modelProvider"))
+                        .and_then(Value::as_str);
+                    if parsed.plan == "models-secondary-error" && provider == Some("bad-provider") {
+                        send(
+                            &writer,
+                            &json!({"id": id, "error": {"code": -32600, "message": "fixture secondary provider failure"}}),
+                        );
+                    } else if parsed.plan == "models-multi-provider" && provider == Some("openai") {
+                        send(
+                            &writer,
+                            &codex_response(
+                                id,
+                                json!({"data": [{
+                                    "id": "openai-model",
+                                    "model": "openai-model",
+                                    "displayName": "openai-model",
+                                    "description": "fixture",
+                                    "defaultReasoningEffort": "medium",
+                                    "hidden": false
+                                }]}),
+                            ),
+                        );
+                    } else {
+                        send(&writer, &codex_response(id, json!({"data": []})));
+                    }
                 }
             }
             Some("initialize") => {
@@ -275,6 +368,12 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
                     .to_owned();
                 let quoted_cwd =
                     serde_json::to_string(&cwd).unwrap_or_else(|_| "\"/tmp\"".to_owned());
+                let model_provider = message
+                    .get("params")
+                    .and_then(|params| params.get("modelProvider"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("openai")
+                    .to_owned();
                 thread_id = "thread-fixture".to_owned();
                 if let Some(id) = id {
                     send(
@@ -287,7 +386,7 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
                                 "cwd": quoted_cwd,
                                 "disabledPluginIds": [],
                                 "model": "fixture-model",
-                                "modelProvider": "fixture",
+                                "modelProvider": model_provider,
                                 "sandbox": {"type": "read-only"},
                                 "thread": {
                                     "cliVersion": "fixture",
@@ -296,7 +395,7 @@ fn run_codex(parsed: &FixtureArgs, writer: Writer) {
                                     "ephemeral": false,
                                     "id": thread_id,
                                     "model": "fixture-model",
-                                    "modelProvider": "fixture",
+                                    "modelProvider": model_provider,
                                     "preview": "",
                                     "sessionId": "",
                                     "source": null,
