@@ -60,9 +60,9 @@ jobs:
         run: node tooling/semver/check.mjs --static
 
   # preflight: `contents: read`, no `id-token`, credentials not persisted — the
-  # workspace-wide dry-run verification build runs dependency build scripts, and
-  # a process (not just its environment) must hold no credential it could read
-  # or mint. It gates every upload below.
+  # all-package check/package-list pass and dependency-free publish dry-run run
+  # dependency build scripts, so a process (not just its environment) must hold
+  # no credential it could read or mint. It gates every upload below.
   #
   # publish-*: `id-token: write` for crates.io Trusted Publishing; the upload
   # runs `--no-verify`, so no dependency build script shares its job.

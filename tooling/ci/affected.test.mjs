@@ -779,6 +779,21 @@ test('the lint lane runs the semver and core-only gates without sqlx', () => {
   );
   assert.ok(job.includes("shared-key: lint-${{ hashFiles('Cargo.lock') }}"));
   assert.ok(job.includes('cache-workspace-crates: true'));
+  const setupNode = job.indexOf(
+    'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce',
+  );
+  const realCargoStep = [
+    '      - name: Release preflight real-Cargo regression',
+    '        run: node --test --test-name-pattern="checks and lists a dependent workspace package with real Cargo offline" tooling/release/release.test.mjs',
+  ].join('\n');
+  assert.ok(
+    job.includes(realCargoStep),
+    'lint lane runs the release preflight real-Cargo regression by exact test name',
+  );
+  assert.ok(
+    job.indexOf(realCargoStep) > setupNode && setupNode > 0,
+    'real-Cargo regression runs after setup-node',
+  );
   assert.doesNotMatch(job, /sqlx|bindings|viewer/i);
   assert.doesNotMatch(job, /--all-features/);
 });

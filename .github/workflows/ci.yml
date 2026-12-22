@@ -199,6 +199,10 @@ jobs:
         with:
           node-version: 24.18.1
           package-manager-cache: false
+      # The corpus job runs the release suite without provisioning Rust, so the
+      # one test that needs real Cargo runs here where the toolchain is present.
+      - name: Release preflight real-Cargo regression
+        run: node --test --test-name-pattern="checks and lists a dependent workspace package with real Cargo offline" tooling/release/release.test.mjs
       # Static manifest rules only: the API diff builds rustdoc JSON for the
       # current and the baseline tree of every published crate, costs minutes
       # per crate on a cold cache, and is non-blocking off a release tag. It
