@@ -991,20 +991,16 @@ async fn unknown_fixture_plan_maps_to_probe_failed() {
 async fn eof_before_exit_classifies_from_observed_exit_status() {
     let root = tempfile::tempdir().expect("temp root");
     let script = root.path().join("eof-before-exit");
-    fs::write(
-        &script,
-        "#!/bin/sh\nexec 1>&-\n/bin/sleep 0.2\nexit 2\n",
-    )
-    .expect("eof-before-exit script");
+    fs::write(&script, "#!/bin/sh\nexec 1>&-\n/bin/sleep 0.2\nexit 2\n")
+        .expect("eof-before-exit script");
     set_mode(&script, 0o755);
     let bindings = vec![ProfileBinding::new(
         "acp".to_owned(),
         vec![SessionProfile::Agentic],
         Transport::Acp { args: Vec::new() },
     )];
-    let verified =
-        VerifiedRuntime::verify("eof-before-exit".to_owned(), bindings, None, &script)
-            .expect("verified eof-before-exit script");
+    let verified = VerifiedRuntime::verify("eof-before-exit".to_owned(), bindings, None, &script)
+        .expect("verified eof-before-exit script");
     let registry = RuntimeRegistry::new();
     let runtime = registry.issue(verified);
     let driver = AcpDriver::new();

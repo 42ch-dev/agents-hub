@@ -885,8 +885,7 @@ impl AcpDriver {
                 close_proof: Mutex::new(None),
             }),
             Err(mut refusal) => {
-                if let Some(exited_successfully) =
-                    observe_leader_exit(&mut tree, &deadlines).await
+                if let Some(exited_successfully) = observe_leader_exit(&mut tree, &deadlines).await
                 {
                     refine_process_exit_refusal(
                         &mut refusal,
