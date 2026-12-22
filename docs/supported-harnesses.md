@@ -417,8 +417,9 @@ Column meaning and derivation:
   non-empty MCP servers with `UNSUPPORTED`. DSH resolves its default model
   dynamically via `dsh --profile sdk --dump-config` (no hardcoded model id),
   returns sanitized `PROBE_FAILED` on resolution failure, supports
-  `model_selection`, and forwards the single matching `<PROVIDER>_API_KEY` only
-  under `ModelConfig::Official` (never in loopback mode).
+  `model_selection`, and launches over the ambient host `HOME` with the caller
+  process environment inherited unchanged; the kernel never maps, injects or
+  logs provider secrets, and callers own environment hygiene.
 - For `omp-rpc`, `mcp_injection` and `resume` are `not_implemented` by the sealed
   PureReasoning driver profile (`--no-session --no-tools`, hub rejects agentic),
   not an omp CLI limit; the omp CLI exposes resume/session flags for its own
