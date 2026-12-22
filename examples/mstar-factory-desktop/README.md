@@ -1,6 +1,8 @@
 # mstar-factory desktop prototype
 
-Minimal Native Shell consumer of the probe, agentic session and reclaim contracts. `App.tsx` only mounts the app; the consumer-owned flow is `src/foreman-turn.tsx`.
+This Native Shell example shows a minimal consumer of the probe, agentic session,
+MCP metadata, and reclaim contracts. `App.tsx` mounts the app, and
+`src/foreman-turn.tsx` implements the consumer flow.
 
 ## Run
 
@@ -10,19 +12,53 @@ nsh check
 nsh test --release
 ```
 
-The app pins `agents-hub-nshm` by path with `all-drivers` and uses the non-published `agents-hub-dev` module for scripted test runtimes.
+The `nsh.json` manifest declares `agents-hub-nshm` by local path with `all-drivers`
+and uses the non-published `agents-hub-dev` module for scripted test runtimes.
 
-## Contract
+## Foreman flow
 
-`openForemanHub()` discovers opaque runtime handles. `runForemanTurn()` probes the runtime, opens an `agentic` session, runs one turn, closes the session and returns the kernel's `ReclaimProofView`. A closed `PermissionMode` is optional: scripted sessions exercise `allowAll` and `denyAll`; omitting it uses the kernel `DenyAll` default, and `allowAll` on a driver with `permissionPolicy: false` refuses `UNSUPPORTED` before spawning.
+`openForemanHub()` opens `DevAgentsHub`, runs discovery, and returns `{ hub, discovery }`.
+You can pass the returned `hub` to `AgentsHub` methods as the flow does in
+`src/foreman-turn.tsx`.
 
-`injectMcp()` checks the runtime capability and refuses `UNSUPPORTED`. The current NSHM `ContractView` has no MCP request field, so no unsupported request is smuggled into `openSession`.
+`runForemanTurn(hub, runtime, mode?, prompt?, onFrame?)` probes the runtime for
+`agentic`, opens an `agentic` session, runs one turn, and closes the session. It
+returns `{ probe, outcome, proof }`, where `proof` is the kernel's `ReclaimProofView`.
+The default prompt is `'{"frames":2}'`. If you omit `mode`, the contract omits
+`permissionMode` and the kernel applies its default `DenyAll` policy. Passing
+`allowAll` to a driver whose `permissionPolicy` capability is `false` refuses with
+`UNSUPPORTED` before spawning.
 
-The tests cover:
+If the turn fails, `runForemanTurn` still calls `session.close()`. A close failure is
+attached to the original error as `closeError`, and the turn error is rethrown.
 
-- scripted allowAll/denyAll permission decisions, turn errors and all reclaim proof fields;
-- discovered real runtimes reporting MCP injection false, refusing `allowAll` where `permissionPolicy` is false, and refusing unsupported contracts;
-- an installed Codex runtime completing its real probe, opening and closing an `allowAll` agentic session without sending a model prompt, with a real `ReclaimProof` and zero survivors;
-- `SKIPPED_NO_RUNTIME` when no installed Codex runtime is discovered.
+## MCP support and the legacy `injectMcp()` stub
 
-No live provider, credential or model call is made. The real Codex test stops after probe/session close; the scripted fixture supplies the turn-completion path.
+`ContractView` supports MCP requests through `mcpServers` in Native Shell
+(`mcp_servers: Option<Vec<McpServerView>>` in the Rust struct). For an `agentic`
+session, pass `mcpServers` when you open the session and use a driver that reports
+`mcpInjection` support. Non-agentic profiles reject MCP servers with `INVALID_INPUT`.
+
+MCP support comes from each driver's `mcp_injection` level. Built-in `acp`, `claude`,
+and `codex` drivers report `capabilities.mcpInjection` as `true`. The `dsh`,
+`omp-rpc`, `omp-structured-shot`, and `pi-rpc` drivers report `false`. The tests check
+this parity with `support.mcpInjection === "supported"`. Codex accepts `stdio` MCP
+servers only and refuses `http` or `sse` entries with `UNSUPPORTED`.
+
+`injectMcp(hub, runtime)` in this example is a legacy stub and is not the way to
+inject MCP servers. It always throws `McpInjectionRefusal` with code `"UNSUPPORTED"`.
+It refuses when `capabilities.mcpInjection` is `false`, and it still refuses even
+when that capability check passes. That stub has not been wired to
+`ContractView.mcpServers`.
+
+## Tests
+
+`foreman-turn.test.tsx` runs with `nsh test --release` and covers:
+
+- scripted `allowAll` and `denyAll` decisions, turn errors, close-failure propagation, and reclaim proof fields.
+- discovered real runtimes reporting `mcpInjection` in parity with their declared support, refusing `allowAll` where `permissionPolicy` is `false`, and refusing unadmitted `pure_reasoning` profiles.
+- an installed Codex runtime completing probe, opening and closing an `allowAll` agentic session without sending a model prompt, and returning a `ReclaimProofView` with zero survivors.
+- logging `SKIPPED_NO_RUNTIME` when no installed Codex runtime is discovered.
+
+No live provider, credential, or model call is made. The scripted fixture supplies
+the completed turn path.

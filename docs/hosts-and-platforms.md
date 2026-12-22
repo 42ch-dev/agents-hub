@@ -2,16 +2,14 @@
 
 <!-- version-pin-exempt: observed-environment -->
 
-`agents-hub` ships a Rust kernel crate (`agents-hub`) and an opaque Native Shell
-boundary crate (`agents-hub-nshm`). This page records version and feature facts, host
-roles, platform support, optional Nix tooling limits, the desktop workbench, the
-workspace crate layout and known limitations.
+`agents-hub` provides a Rust kernel crate (`agents-hub`) and an opaque Native Shell
+boundary crate (`agents-hub-nshm`). This page lists version and feature facts, host
+choices, platform support, CI triggers, development tooling, and workspace layout.
 
 ## Version and feature facts
 
 | Fact | Value |
 |---|---|
-| Workspace version | `0.1.0-alpha.0` |
 | Rust edition | `2024` |
 | agents-hub MSRV (rust-version) | `1.89` |
 | agents-hub-nshm MSRV (rust-version) | `1.97` |
@@ -21,162 +19,131 @@ workspace crate layout and known limitations.
 | agents-hub-nshm features | `acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers` |
 | nsh-core | `0.10.1` |
 
-The MSRVs are intentionally distinct per published crate: `agents-hub` is a pure-Rust
-kernel with measured MSRV `1.89`, while `agents-hub-nshm` requires `1.97` for its
-`nsh-core` 0.10.1 dependency. CI reads each manifest's own `rust-version` rather than
-assuming one workspace floor. `agents-hub` defaults to the working `all-drivers` set;
-`default-features = false` gives the slim kernel-only build. `agents-hub-nshm` keeps
-`default = []` and exposes `all-drivers` alongside the individual forwarded driver
-features. `omp-structured-shot` is **Experimental** wherever tiers are discussed.
+Each crate declares its own `rust-version`, and CI checks each manifest separately.
+`agents-hub` enables `all-drivers` by default. Pass `default-features = false` for a
+kernel-only build and enable individual driver features as needed. `agents-hub-nshm`
+uses an empty default feature set and forwards `all-drivers` or individual driver
+features to `agents-hub`. `omp-structured-shot` carries an **Experimental** tier label,
+which does not change its code-level support levels.
 
 ## Rust and Native Shell hosts
 
 | Host | Crate | Surface |
 |---|---|---|
-| Rust | `agents-hub` | Kernel contracts, manifest and pure-Rust discovery runtime, executable trust and opaque runtime handles, supervision and reclaim proofs, host traits, and feature-gated drivers (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`, `all-drivers`). |
-| Native Shell | `agents-hub-nshm` | Opaque Native Shell 0.10 module exposing only `AgentsHub` and `Session`. It forwards driver features (`acp`, `claude`, `codex`, `dsh`, `omp-rpc`, `omp-structured-shot`, `pi-rpc`) and provides `all-drivers`. |
+| Rust | `agents-hub` | Kernel contracts, manifest, pure-Rust discovery, executable trust, opaque runtime handles, supervision and reclaim proofs, host traits, and feature-gated drivers. |
+| Native Shell | `agents-hub-nshm` | Native Shell 0.10 module exposing only `AgentsHub` and `Session` over the kernel. Forwards individual driver features and `all-drivers`. |
 
-Choose the Rust crate `agents-hub` for Rust services, CLIs and applications that embed
-the kernel in-process. Choose `agents-hub-nshm` for Native Shell 0.10 apps that need the
-opaque JavaScript boundary and must not see host details such as commands, paths,
-processes, environment or credentials. Both hosts wrap the same kernel, manifest,
-discovery and driver implementations, and both publish with docs.rs `all-features`
-metadata and `docsrs` doc-cfg annotations.
+Choose `agents-hub` for Rust services, CLIs, and applications that embed the kernel
+in process. Choose `agents-hub-nshm` for Native Shell 0.10 apps that need a JavaScript
+boundary that hides commands, paths, process handles, and environment details. Both
+crates publish docs.rs metadata with `all-features` and `docsrs` doc-cfg annotations.
 
-Driver children on both hosts inherit the caller process environment unchanged; the
-kernel handles no provider secrets. In Native Shell apps this native inheritance is not
-filtered by the `nsh.json` JavaScript `process.env` allowlist. See
-[Concepts and security](concepts-and-security.md) for the full disclosure and
-caller-owned hygiene contract.
+Driver child processes on both hosts inherit your caller environment unchanged, and
+the kernel handles no provider secrets. Read [Credentials and process
+environment](concepts-and-security.md#credentials-and-process-environment) for the
+authoritative credential, environment, and host-auth policy.
 
 ## OS, architecture, shells and CI
 
 | Platform | Status | Details |
 |---|---|---|
-| Linux (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and process-group enumeration; CI jobs run on `ubuntu-latest` runners. |
-| macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and process-group enumeration; CI includes a `macos-latest` lane covering the macOS process/reclaim path. |
-| Windows | Not supported; does not compile today | Unix-only process identity and process-group reclaim paths are compiled unconditionally on Unix targets; there is no Windows support lane or shell probe. |
+| Linux (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. CI runs Linux jobs on `ubuntu-latest`. |
+| macOS (`x86_64`, `aarch64`) | Supported in code | Unix process-group supervision and enumeration. CI includes a `macos-latest` lane for macOS process and reclaim paths, gated as described below. |
+| Windows | Not supported, does not compile today | Process identity and process-group reclaim paths are Unix-only. There is no Windows CI lane or shell probe. |
+
+The `macos` lane runs on pushes to `main`, on the daily `schedule`, on `merge_group`,
+and on `pull_request` whose base-evaluated changed paths touch Unix, supervision,
+platform, manifest, or CI workflow surfaces. These paths include
+`crates/agents-hub/src/supervise/**`, `crates/agents-hub/Cargo.toml`, `Cargo.toml`,
+`Cargo.lock`, `.github/workflows/ci.yml`, and `tooling/ci/**`. The gate evaluates the
+path detector from the base commit and fails closed to running `macos` when the
+detector errors, lacks a SHA, or sees an empty diff. Routine pull requests outside
+these surfaces skip `macos` cleanly.
 
 Discovery scans the merged caller `PATH` (or an explicit `ProbeEnv` `PATH` override)
-in pure Rust and applies cross-platform `PathEnrichment`. Login-shell probing (`zsh`,
-`bash`, `fish`, with `/bin/sh` fallback) is available only as an explicit opt-in through
-`Discovery::run_with_login_shell`; it uses an isolated temporary `HOME` and runs no
-shell by default. There is no PowerShell or `cmd` probe.
+in pure Rust and applies cross-platform `PathEnrichment`. Login-shell probing through
+`Discovery::run_with_login_shell` is an explicit opt-in. It probes `zsh`, `bash`, and
+`fish` with `/bin/sh` fallback in an isolated temporary `HOME`. Discovery runs no
+login shell by default and has no PowerShell or `cmd` probe.
 
 ### Optional Nix container-mode tooling
 
-`flake.nix` pins a fenix Rust `1.97.0` toolchain source, but **no committed
-`flake.lock` exists and `nix develop` is unvalidated**. This is an explicit post-0.1.0
-deferral for optional container-mode tooling only; it is not a crate-publish
-dependency and must not be described as a locked or validated Nix shell. The
-`container` mode of the real-binary matrix relies on that optional tooling and remains
-a deferred path.
+`flake.nix` pins a fenix Rust `1.97.0` toolchain source, but there is no committed
+`flake.lock`, and `nix develop` is unvalidated. This optional tooling is deferred to a
+future release and is not a crate-publish dependency. The `container` mode of the
+real-binary matrix depends on it and is also deferred.
 
-## Release verification
+## Verification evidence
 
-The dated `0.1.0` verification log and known issues are recorded in
-[CHANGELOG.md](../CHANGELOG.md). The log preserves installed-host evidence on macOS
-`arm64` (8 determinate scenarios: 7 passed, 1 honestly blocked, 0 failed, 0 not-run;
-4 targeted host-auth retest scenarios passed, two recording disclosed evidence gaps),
-workspace verification for commit `11962fa4b2f05a938174fabf7988bfd82f06783d` (733
-workspace tests passed, 0 failed, 4 expected ignored; 11/11 per-feature clippy
-configurations for each published crate; warning-free rustdoc; measured MSRVs `1.89`
-and `1.97`), and the explicit gaps.
-
-Authentication classification has two tiers. `acp` and `codex` use only structured
-codes: ACP `-32000 AuthRequired`, and Codex `codexErrorInfo: unauthorized` from a
-terminal turn error, non-retrying error notification or JSON-RPC error `data`.
-`pi-rpc`, `dsh` and `omp-rpc` classify explicit auth-rejection RPC error frames, while
-`dsh`, `omp-rpc` and `omp-structured-shot` also classify bounded drained-stderr
-auth-failure diagnostics. `claude` has no auth-specific classifier yet. Installed
-`omp` ACP can remain `PROTOCOL_ERROR` and installed `codex` can remain `TIMEOUT`; these
-are host limitations, not passes. Every driver refuses to guess auth from credential
-files or host config files, reclassify `TIMEOUT`, or echo child stderr, peer text,
-argv, environment values or host paths into `Refused.message`. Rust and Native Shell
-use `HostAuthStatus::{Unobserved, Ready, Unavailable}`, and Rust exposes
-`AgentsHub::host_auth_status_for`. Host-specific installed observations and limits live
-in the dated changelog log rather than being generalized here. The Windows
-live-descendant `Drop` test was not run on macOS; cross-platform decision logic and the
-Unix reap-aware regressions passed.
+Dated installed-host and workspace verification records are kept in
+[CHANGELOG.md](../CHANGELOG.md). CI verifies formatting, clippy across feature sets,
+tests, MSRVs, rustdoc, Native Shell consumers, and docs on every run. Driver behavior
+in the support matrix is backed by deterministic fixture tests, not by assuming every
+built-in host binary is installed. For two-tier host-auth classification and
+installed-host auth limits, see [Host-owned authentication and sanitized
+refusal](concepts-and-security.md#host-owned-authentication-and-sanitized-refusal).
 
 ## Desktop workbench
 
 [`apps/workbench`](../apps/workbench/README.md) is the Native Shell 0.10 desktop
 acceptance app `dev.42ch.agents-hub.workbench` (manifest name `agents-hub-workbench`).
-It discovers runtimes, inspects unified profile bindings, probes runtimes, and runs
-Agentic, PureReasoning and StructuredShot sessions with streaming frames, refusal views
-and reclaim proofs. Its manifest enables `agents-hub-nshm` with `all-drivers` and the
-dev-only `agents-hub-dev` crate (`publish = false`) used to supply development Mock and
-fixture behavior through the kernel's public extension points.
+It discovers runtimes, inspects profile bindings, probes runtimes, and runs Agentic,
+PureReasoning, and StructuredShot sessions with streaming frames, refusal views, and
+reclaim proofs. Its manifest enables `agents-hub-nshm` with `all-drivers` and includes
+the non-published `agents-hub-dev` crate for development Mock and fixture behavior.
 
-In **Real (default)** mode the workbench uses the host catalog destination and forwards
-the selected catalog `model` to `StructuredShot` sessions only when the matched
-`ProfileBindingView.supportsModelSelection` is `true`. StructuredShot sessions pass an
-explicit `timeoutMs` (`30_000`) when opened; there is no request-level deadline field.
-Inspection uses `hub.inspectProfile(runtime, profile)` as the single source for
-capabilities, support levels, model-selection capability and `hostAuth`. The app grants
-only `${dataDir}` filesystem writes plus the optional development environment variables
-`AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and the dev-only
-`AGENTS_HUB_LOOPBACK_PROGRAM`.
+In **Real (default)** mode, the workbench forwards the selected catalog `model` to a
+StructuredShot session only when the matched `ProfileBindingView.supportsModelSelection`
+is `true`. StructuredShot sessions pass an explicit `timeoutMs` of `30_000` and have
+no request-level deadline field. Inspection uses `hub.inspectProfile(runtime, profile)`
+for capabilities, support levels, and model-selection support. The workbench does not
+display per-host authentication status.
 
-The workbench's zero-cost **Loopback / Mock** mode is a development-only mechanism. It
-uses the non-published `crates/agents-hub-dev` crate and the standalone `127.0.0.1`-only
-helper `apps/workbench/scripts/loopback-server.ts`, which is not linked into any
-published crate. Production drivers contain no loopback URL inference, isolated `HOME`
-rewriting, synthetic `models.yml`, or `debug_assertions` behavior; local inference
-servers are ordinary host-configured destinations reached through the caller
-environment.
+The workbench grants only `${dataDir}` filesystem writes plus the optional development
+environment variables `AGENTS_HUB_LOOPBACK_BASE_URL`, `AGENTS_HUB_LOOPBACK_MODEL`, and
+`AGENTS_HUB_LOOPBACK_PROGRAM`. Its **Loopback / Mock** mode uses the non-published
+`crates/agents-hub-dev` crate and the `127.0.0.1`-only helper
+`apps/workbench/scripts/loopback-server.ts`. Neither is linked into a published
+kernel or boundary crate. Production drivers have no loopback URL inference or
+isolated-`HOME` rewriting, so local inference servers are ordinary host-configured
+destinations reached through your caller environment.
 
 Key paths:
 
-- `apps/workbench/nsh.json` — Native Shell app manifest with `all-drivers` and optional
-  development environment grants.
-- `apps/workbench/App.tsx` — app entry that mounts the workbench UI.
-- `apps/workbench/src/workbench.tsx` — workbench component and session flows.
-- `apps/workbench/scripts/loopback-server.ts` — standalone development loopback helper.
+- `apps/workbench/nsh.json`: app manifest with features, capabilities, and locales.
+- `apps/workbench/App.tsx`: app entry point.
+- `apps/workbench/src/workbench.tsx`: workbench component and session flows.
+- `apps/workbench/scripts/loopback-server.ts`: development loopback helper.
 
-Run `nsh check`, `nsh test --release` or `nsh dev` from `apps/workbench`.
+Run `nsh check`, `nsh test --release`, or `nsh dev` from `apps/workbench`.
 
 ## Workspace crate map
 
 | Crate | Publishable | Role |
 |---|---|---|
-| `crates/agents-hub` | yes | Kernel contracts, manifest, pure-Rust discovery, trust verification, supervision, reclaim proofs, drivers and examples. |
+| `crates/agents-hub` | yes | Kernel contracts, manifest, pure-Rust discovery, trust verification, supervision, reclaim proofs, drivers, and examples. |
 | `crates/agents-hub-nshm` | yes | Opaque Native Shell 0.10 boundary over `agents-hub`. |
-| `crates/agents-hub-dev` | no (`publish = false`) | Development-only `DevAgentsHub` / `DevSession`, Mock and fixture behavior and optional loopback wrapping; linked only as a dev dependency. |
-| `crates/agents-hub-fixtures` | no (`publish = false`) | Deterministic fixture binaries and fixture-driven driver tests for the built-in drivers. |
+| `crates/agents-hub-dev` | no (`publish = false`) | Development-only `DevAgentsHub` and `DevSession`, Mock fixtures, and optional loopback wrapping. |
+| `crates/agents-hub-fixtures` | no (`publish = false`) | Deterministic fixture binaries and fixture-driven driver tests. |
 | `crates/agents-hub-conformance` | no (`publish = false`) | Black-box conformance suite and real-binary matrix runner. |
-| `crates/agents-hub-loopback` | no (`publish = false`) | Test-only deterministic OpenAI/Anthropic loopback fixture crate. |
+| `crates/agents-hub-loopback` | no (`publish = false`) | Test-only deterministic OpenAI and Anthropic loopback fixture crate. |
 
-Published packages contain no test-only Cargo feature, fixture binary,
-development-driver seam or mock artifact; development-only mechanisms live in the
-non-published crates above and reach the kernel only through public extension points
-(`Driver`, `with_drivers` /
-`register_driver`, manifest types and `VerifiedRuntime::verify`).
+Published packages contain no test-only Cargo feature, fixture binary, or mock
+driver. Development crates reach the kernel only through public extension points
+such as `Driver`, `AgentsHub::with_drivers`, `AgentsHub::register_driver`, manifest
+types, and `VerifiedRuntime::verify`.
 
 ## Examples and fixtures
 
-- `crates/agents-hub/examples/discover_and_run.rs` — minimal Rust discover, profile,
-  support metadata, probe, session open and reclaim proof example; run with
-  `cargo run -p agents-hub --example discover_and_run --features all-drivers`.
-- [`examples/mind-viewer-pure-reasoning`](../examples/mind-viewer-pure-reasoning/README.md)
-  — Native Shell PureReasoning prototype.
-- [`examples/mstar-factory-desktop`](../examples/mstar-factory-desktop/README.md)
-  — Native Shell probe, session and reclaim prototype.
-- `fixtures/agents-hub-consumer` — Native Shell boundary consumer tests.
-- [`apps/workbench`](../apps/workbench/README.md) — Native Shell 0.10 desktop acceptance
-  workbench.
+- `crates/agents-hub/examples/discover_and_run.rs`: minimal Rust discovery, profile support, probe, session, and reclaim example. Run `cargo run -p agents-hub --example discover_and_run --features all-drivers`.
+- [`examples/mind-viewer-pure-reasoning`](../examples/mind-viewer-pure-reasoning/README.md): Native Shell PureReasoning prototype.
+- [`examples/mstar-factory-desktop`](../examples/mstar-factory-desktop/README.md): Native Shell probe, session, and reclaim prototype.
+- `fixtures/agents-hub-consumer`: Native Shell boundary consumer tests.
+- [`apps/workbench`](../apps/workbench/README.md): Native Shell 0.10 desktop workbench.
 
 ## Known limitations and roadmap
 
-- **Standalone testing crate planned for `0.2.0`:** a published
-  `agents-hub-nshm-testing` crate for pure-TypeScript Native Shell apps without a Rust
-  entry point is planned for `0.2.0`. It is not part of `0.1.0` and is not published in
-  this release.
-- **Optional Nix container tooling:** the committed `flake.lock` and `nix develop`
-  validation are deferred to post-0.1.0 as described above; they do not affect crate
-  publishing.
-- **Dated verification:** installed-host evidence and per-host limits from the `0.1.0`
-  verification are recorded in [CHANGELOG.md](../CHANGELOG.md); this page does not
-  generalize those host-specific observations.
-- **Windows and TUI:** Windows is unsupported and there is no PTY/TUI transport.
+- **Standalone testing crate:** a published `agents-hub-nshm-testing` crate for pure-TypeScript Native Shell apps without a Rust entry point is planned for a future release and is not published yet.
+- **Optional Nix container tooling:** the `flake.lock` commit and `nix develop` validation are deferred to a future release. This deferral does not affect crate publishing.
+- **Dated verification:** installed-host observations and limits are recorded per date in [CHANGELOG.md](../CHANGELOG.md) rather than generalized as current guarantees.
+- **Windows and terminal UI:** Windows is unsupported. There is no PTY or TUI transport.
