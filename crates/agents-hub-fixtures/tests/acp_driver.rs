@@ -988,6 +988,42 @@ async fn unknown_fixture_plan_maps_to_probe_failed() {
 }
 
 #[tokio::test]
+async fn eof_before_exit_classifies_from_observed_exit_status() {
+    let _guard = fixture_lock();
+    let root = tempfile::tempdir().expect("temp root");
+    let script = root.path().join("eof-before-exit");
+    fs::write(&script, "#!/bin/sh\nexec 1>&-\n/bin/sleep 0.05\nexit 2\n")
+        .expect("eof-before-exit script");
+    set_mode(&script, 0o755);
+    let bindings = vec![ProfileBinding::new(
+        "acp".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::Acp { args: Vec::new() },
+    )];
+    let verified = VerifiedRuntime::verify("eof-before-exit".to_owned(), bindings, None, &script)
+        .expect("verified eof-before-exit script");
+    let registry = RuntimeRegistry::new();
+    let runtime = registry.issue(verified);
+    let driver = AcpDriver::new();
+    let probe = driver
+        .probe(&runtime, &registry, SessionProfile::Agentic)
+        .await
+        .expect_err("EOF before child exit must fail probe");
+    assert_eq!(probe.code, Refusal::ProbeFailed, "{probe}");
+    let open = driver
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(root.path().to_path_buf())
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("EOF before child exit must fail open");
+    assert_eq!(open.code, Refusal::ProbeFailed, "{open}");
+}
+
+#[tokio::test]
 async fn hundred_cycles_leave_no_live_member_of_any_pgid() {
     let harness = Harness::new("echo 1 4").await;
     let mut pgids = HashSet::new();

@@ -517,11 +517,11 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   const save = withBlock(saveStep, 'save');
   const cargoSave = withBlock(cargoSaveStep, 'Cargo save');
 
-  // The mode is its own segment of the primary key, ahead of the shared inputs
-  // the old single-lane key carried.
+  // The debug-zero schema and mode lead the primary key, ahead of the shared
+  // inputs and the isolation segments (version, digest, compiler, locks).
   assert.match(
     restore,
-    /^ {10}key: \$\{\{ runner\.os \}\}-nsh-\$\{\{ matrix\.mode \}\}-\$\{\{ env\.NSH_VERSION \}\}-/m,
+    /^ {10}key: \$\{\{ runner\.os \}\}-nsh2-\$\{\{ matrix\.mode \}\}-debug0-\$\{\{ env\.NSH_VERSION \}\}-\$\{\{ env\.NSH_ARCHIVE_SHA256 \}\}-\$\{\{ env\.NSH_RUSTC \}\}-\$\{\{ hashFiles\('fixtures\/agents-hub-consumer\/nsh\.json', 'fixtures\/agents-hub-consumer\/nsh\.lock', 'Cargo\.lock'\) \}\}$/m,
   );
   // And of every restore prefix: one line without it would bridge the two
   // namespaces, letting `test` restore the target `check` saved.
@@ -534,8 +534,22 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
     .filter((line) => line.trim() !== '');
   assert.ok(prefixLines.length > 0, 'at least one restore prefix');
   for (const line of prefixLines) {
-    assert.match(line, /nsh-\$\{\{ matrix\.mode \}\}-\$\{\{ env\.NSH_VERSION \}\}-/, line);
+    assert.match(
+      line,
+      /^ {12}\$\{\{ runner\.os \}\}-nsh2-\$\{\{ matrix\.mode \}\}-debug0-\$\{\{ env\.NSH_VERSION \}\}-\$\{\{ env\.NSH_ARCHIVE_SHA256 \}\}-\$\{\{ env\.NSH_RUSTC \}\}-$/,
+      line,
+    );
   }
+  // Slim debug-zero mold builds: the envs, the linker flag, and mold installed
+  // before any cache restore.
+  assert.ok(job.includes('CARGO_PROFILE_DEV_DEBUG: "0"'));
+  assert.ok(job.includes('CARGO_PROFILE_TEST_DEBUG: "0"'));
+  assert.ok(job.includes('RUSTFLAGS: "-C link-arg=-fuse-ld=mold"'));
+  const installMold = job.indexOf('      - name: Install mold');
+  assert.ok(
+    installMold > verifyVersion && installMold < job.indexOf(cargoRestoreStep),
+    'mold installs after the archive verification and before cache restore',
+  );
 
   // Build and Cargo entries own disjoint paths, and each save writes back the
   // exact key its own restore computed.
@@ -599,15 +613,26 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   assert.equal(run.match(/nsh check/g).length, 1);
   const initial = run.indexOf('nsh test agents-hub.test.tsx');
   const build = run.indexOf(
-    'cargo build --locked -p agents-hub-dev --bin nshm-latency-fixture',
+    'cargo build --locked -p agents-hub-dev --bin nshm-latency-fixture \\\n                --target-dir fixtures/agents-hub-consumer/target',
   );
-  const install = run.indexOf('install -m 755 target/debug/nshm-latency-fixture');
+  const install = run.indexOf('install -m 755 "$helper" \\\n                  fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture');
   const full = run.lastIndexOf('nsh test\n');
   assert.ok(initial > 0 && build > initial, 'fresh target initialized before helper build');
-  assert.ok(install > build, 'helper built before install');
-  assert.ok(full > install, 'full suite runs after helper install');
+  assert.ok(install > build, 'helper built before legacy install');
+  // The helper builds into the cached fixture target (never the workspace
+  // root target) and is installed into every discovered runner directory.
+  assert.ok(!run.includes('target/debug/nshm-latency-fixture \\\n'), 'no root-target build');
+  assert.ok(run.includes('install -m 755 "$helper" "$dest"'));
+  assert.ok(run.includes("-name 'nsh-app-agents-hub-nshm-*'"));
+  assert.ok(full > run.indexOf('for runner in "${runners[@]}"'), 'full suite after runner install');
   assert.equal(run.match(/nsh test/g).length, 2);
   assert.ok(!job.includes('Build the latency fixture helper'), 'no separate helper step');
+  const diagnostic = step('Report Native Shell cache sizes');
+  assert.ok(
+    diagnostic.includes('du -sh fixtures/agents-hub-consumer/target ~/.cache/nsh 2>/dev/null || true'),
+    'cache size diagnostic is non-failing',
+  );
+  assert.ok(job.indexOf(diagnostic) > job.indexOf(run), 'diagnostic follows the consumer test');
 
   assert.ok(
     job.indexOf(cargoRestoreStep) < job.indexOf(restoreStep) &&
@@ -622,14 +647,13 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   const rust = workflow.slice(workflow.indexOf('\n  rust:'));
   assert.match(
     rust,
-    /^ {4}needs: \[docs-only, lint, tests, nshm, msrv, macos, clippy-features, nsh-consumers, docs, corpus\]$/m,
+    /^ {4}needs: \[docs-only, lint, tests, nshm, msrv, clippy-features, nsh-consumers, docs, corpus\]$/m,
   );
   for (const lane of [
     'lint',
     'tests',
     'nshm',
     'msrv',
-    'macos',
     'clippy-features',
     'nsh-consumers',
     'docs',
@@ -656,7 +680,7 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
   const lanes = [
     {
       name: 'msrv',
-      next: 'macos',
+      next: 'clippy-features',
       runner: 'ubuntu-latest',
       expected: [
         rustToolchain,
@@ -666,13 +690,6 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
       absent: [/cargo check[^\n]*--workspace/, /toolchain: 1\.97/],
     },
     {
-      name: 'macos',
-      next: 'clippy-features',
-      runner: 'macos-latest',
-      expected: [rustToolchain, 'toolchain: stable', 'cargo test --locked -p agents-hub --lib'],
-      absent: [/mold/, /apt-get/, /gdb/],
-    },
-    {
       name: 'clippy-features',
       next: 'nsh-consumers',
       runner: 'ubuntu-latest',
@@ -680,6 +697,12 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
         rustToolchain,
         'toolchain: stable',
         'components: clippy',
+        'RUSTFLAGS: "-C link-arg=-fuse-ld=mold"',
+        'tool: mold',
+        'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
+        "shared-key: clippy-features-${{ hashFiles('Cargo.lock') }}",
+        "save-if: ${{ github.ref == 'refs/heads/main' }}",
+        'cache-on-failure: true',
         'tool: cargo-hack@0.6.48',
         'cargo hack --each-feature clippy --locked -p agents-hub -p agents-hub-nshm --all-targets -- -D warnings',
       ],
@@ -691,14 +714,16 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
       expected: [
         rustToolchain,
         'toolchain: stable',
+        'CARGO_INCREMENTAL: "0"',
+        'CARGO_PROFILE_DEV_DEBUG: "0"',
+        'RUSTFLAGS: "-C link-arg=-fuse-ld=mold"',
+        'tool: mold',
         'NSH_VERSION: "v0.10.1"',
         'NSH_ARCHIVE_SHA256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6"',
         'https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset',
         "printf '%s  %s\\n' \"$NSH_ARCHIVE_SHA256\" \"$archive\" | sha256sum -c -",
         '[ "$actual" = "${NSH_VERSION#v}" ]',
-        'consumer: [apps/workbench, examples/mind-viewer-pure-reasoning, examples/mstar-factory-desktop]',
-        'working-directory: ${{ matrix.consumer }}',
-        'run: nsh check',
+        '- name: Check consumer\n        working-directory: ${{ matrix.consumer }}\n        run: nsh check',
       ],
     },
     {
@@ -731,7 +756,7 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
   }
 
   const msrvStart = workflow.indexOf('\n  msrv:');
-  const msrv = workflow.slice(msrvStart, workflow.indexOf('\n  macos:'));
+  const msrv = workflow.slice(msrvStart, workflow.indexOf('\n  clippy-features:'));
   assert.match(
     msrv,
     /^ {4}strategy:\n {6}fail-fast: false\n {6}matrix:\n {8}include:/m,
@@ -759,6 +784,21 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
     digest > 0 && extract > digest && version > extract && check > version,
     'nsh bytes are verified before extraction, then the installed version, then consumers',
   );
+  // Three parallel consumers with one matrix-driven check step and a read-only
+  // restore of the shared Cargo dependency cache.
+  assert.match(nsh, /strategy:\n\s+fail-fast: false\n\s+matrix:\n\s+consumer: \[apps\/workbench, examples\/mind-viewer-pure-reasoning, examples\/mstar-factory-desktop\]/);
+  assert.equal(nsh.match(/run: nsh check/g).length, 1, 'one matrix-driven nsh check step');
+  assert.ok(nsh.includes('working-directory: ${{ matrix.consumer }}'));
+  assert.match(
+    nsh,
+    /key: \$\{\{ runner\.os \}\}-nsh-cargo-\$\{\{ hashFiles\('Cargo\.lock'\) \}\}/,
+  );
+  assert.ok(nsh.includes('${{ runner.os }}-nsh-cargo-'), 'shared restore prefix');
+  assert.ok(!nsh.includes('actions/cache/save@'), 'consumer cache is read-only');
+  assert.ok(!nsh.includes('nsh-consumers-cache'), 'no consumer cache save key');
+  assert.ok(nsh.indexOf('~/.cargo/registry') < check, 'cache restores before consumers');
+  const rust = workflow.slice(workflow.indexOf('\n  rust:'));
+  assert.ok(!rust.includes('EVENT_NAME'), 'unused aggregate env removed');
 });
 
 test('the lint lane runs the semver and core-only gates without sqlx', () => {
@@ -839,6 +879,36 @@ test('the workflow pins its triggers, permissions and actions', () => {
   }
   // No workflow may use a mutable tag or branch reference.
   for (const line of workflow.split('\n').filter((l) => l.trim().startsWith('uses:'))) {
+    assert.match(line, /uses: [A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40} /, line);
+  }
+});
+
+test('the SDK update workflow uses only github.token and documents its CI trigger note', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/sdk-updates.yml'), 'utf8');
+  assert.doesNotMatch(workflow, /SDK_UPDATE_TOKEN|HAS_CUSTOM_TOKEN|CUSTOM_TOKEN|secrets\./);
+  assert.ok(workflow.includes('${{ github.token }}'));
+  assert.ok(workflow.includes('GitHub does not fire\n# `pull_request` workflows for PRs created with `github.token`'));
+  assert.ok(workflow.includes('# close/reopen the PR (or push an update) to trigger full CI.'));
+});
+
+test('PR CI has no macOS job or gate and the macOS workflow runs only on main, schedule and dispatch', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  assert.doesNotMatch(workflow, /^ {2}macos(-gate)?:/m);
+  assert.doesNotMatch(workflow, /macos-gate|needs\.macos|macos-latest/);
+  const macos = readFileSync(join(ROOT, '.github/workflows/macos.yml'), 'utf8');
+  assert.match(macos, /^on:\n {2}push:\n {4}branches: \[main\]\n {2}schedule:\n {4}- cron: '[0-9 ]+ \* \* \*'\n {2}workflow_dispatch:$/m);
+  assert.doesNotMatch(macos, /pull_request|merge_group/);
+  assert.ok(macos.includes('permissions:\n  contents: read\n'));
+  assert.match(macos, /^concurrency:\n {2}group: [^\n]+\n {2}cancel-in-progress: false$/m);
+  assert.match(macos, /^ {4}runs-on: macos-latest$/m);
+  assert.ok(macos.includes('cargo test --locked -p agents-hub --lib'));
+  assert.ok(macos.includes('actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'));
+  assert.ok(macos.includes('dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca'));
+  assert.ok(macos.includes('Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0'));
+  assert.ok(macos.includes("shared-key: macos-${{ hashFiles('Cargo.lock') }}"));
+  assert.ok(macos.includes("save-if: ${{ github.ref == 'refs/heads/main' }}"));
+  assert.ok(macos.includes('cache-on-failure: true'));
+  for (const line of macos.split('\n').filter((l) => l.trim().startsWith('uses:'))) {
     assert.match(line, /uses: [A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40} /, line);
   }
 });

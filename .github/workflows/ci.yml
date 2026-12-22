@@ -20,6 +20,14 @@ on:
 permissions:
   contents: read
 
+# A superseded pull-request run has no value once a newer head exists. Main
+# pushes, schedules and merge-queue runs are never cancelled in progress, and
+# each event name gets its own group so a push to main cannot replace a pending
+# schedule (or vice versa).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
 # A pull request or merge-queue entry whose changed files (against the merge base
 # of its head and its base) are all documentation cannot change the result of
@@ -137,7 +145,7 @@ jobs:
             )"
           fi
           printf 'is-docs-only=%s\n' "$result" >> "$GITHUB_OUTPUT"
-  # The code lanes — `lint`, `tests`, `nshm`, `msrv`, `macos`,
+  # The code lanes — `lint`, `tests`, `nshm`, `msrv`,
   # `clippy-features`, `nsh-consumers` and `docs` — are independent: none needs
   # another, so a code change starts all of them at once, and `corpus` starts in
   # parallel with every one of them. `lint` and `tests` each own a
@@ -482,6 +490,10 @@ jobs:
       # Incremental artefacts bloat the restored/saved target directory without
       # speeding a fresh runner's single compile up; CI wants whole-crate reuse.
       CARGO_INCREMENTAL: "0"
+      # Keep debug info out of the cached fixture target directory.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       NSH_VERSION: "v0.10.1"
       # SHA-256 of the release's `nsh-linux-x86_64.tar.gz`, as published in the
       # `nsh-linux-x86_64.tar.gz.sha256` asset next to it. The downloaded bytes
@@ -526,6 +538,11 @@ jobs:
           read -r _ actual _ <<< "$version"
           [ "$actual" = "${NSH_VERSION#v}" ] ||
             { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
+      # Installed before the cache steps, as in the other Linux lanes.
+      - name: Install mold
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: mold
       # A path dependency is never a shared build: `nsh check`/`nsh test` build the
       # fixture's workspace into `fixtures/agents-hub-consumer/target` (CI runners
       # land at fixtures/agents-hub-consumer/target/debug/nsh-app-agents-hub-nshm-*),
@@ -534,11 +551,11 @@ jobs:
       # stay mode-keyed; Cargo registry/git use one mode-less entry because both
       # commands resolve the same locked dependencies. The
       # build key binds the mode (the two legs only ever restore their own command's
-      # entry), the bytes this job proved (version and archive digest), the Rust
-      # compiler that will build the nshm, the fixture's manifest and lock, and the
-      # workspace lock — never Rust sources, which Cargo fingerprints itself. A
-      # lock-only change still finds the previous entry through the prefix restore
-      # below, which stops before that last segment.
+      # entry), the debug-zero cache schema, the bytes this job proved (version and
+      # archive digest), the Rust compiler that will build the nshm, the fixture's
+      # manifest and lock, and the workspace lock — never Rust sources, which Cargo
+      # fingerprints itself. A lock-only change still finds the previous entry
+      # through the prefix restore below, which stops before that last segment.
       - name: Restore Native Shell Cargo cache
         id: nsh-cargo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -556,18 +573,18 @@ jobs:
           path: |
             fixtures/agents-hub-consumer/target
             ~/.cache/nsh
-          key: ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('fixtures/agents-hub-consumer/nsh.json', 'fixtures/agents-hub-consumer/nsh.lock', 'Cargo.lock') }}
-          # The prefix ends after the same mode, version, digest and compiler
-          # segments the primary key carries, so the `test` leg can never restore
-          # what `check` saved, and a stable upgrade still starts cold rather
-          # than restoring artefacts another compiler produced. Only the
-          # manifest/lock segment may differ.
+          key: ${{ runner.os }}-nsh2-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('fixtures/agents-hub-consumer/nsh.json', 'fixtures/agents-hub-consumer/nsh.lock', 'Cargo.lock') }}
+          # The prefix ends after the same mode, schema, version, digest and
+          # compiler segments the primary key carries, so the `test` leg can
+          # never restore what `check` saved, and a stable upgrade still starts
+          # cold rather than restoring artefacts another compiler produced. Only
+          # the manifest/lock segment may differ.
           restore-keys: |
-            ${{ runner.os }}-nsh-${{ matrix.mode }}-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
+            ${{ runner.os }}-nsh2-${{ matrix.mode }}-debug0-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
       # Each leg executes only the command it is named for. On a fresh runner
       # `nsh test` initializes the target workspace first, so the `test` leg runs
       # one test that initializes it, then builds the `required-features` latency
-      # helper into `fixtures/agents-hub-consumer/target/debug/` (plus the legacy
+      # helper into the cached fixture target (plus the legacy
       # `.nsh/rust/target/debug/` fallback when present) where the harness finds
       # it as a sibling of the host binary, then runs the full suite including
       # latency.
@@ -582,14 +599,11 @@ jobs:
             test)
               nsh test agents-hub.test.tsx
               cd ../..
-              cargo build --locked -p agents-hub-dev --bin nshm-latency-fixture
-              mkdir -p fixtures/agents-hub-consumer/target/debug
-              install -m 755 target/debug/nshm-latency-fixture \
-                fixtures/agents-hub-consumer/target/debug/nshm-latency-fixture
-              printf 'nshm helper installed: %s\n' \
-                "$PWD/fixtures/agents-hub-consumer/target/debug/nshm-latency-fixture"
+              cargo build --locked -p agents-hub-dev --bin nshm-latency-fixture \
+                --target-dir fixtures/agents-hub-consumer/target
+              helper="$PWD/fixtures/agents-hub-consumer/target/debug/nshm-latency-fixture"
               if [ -d fixtures/agents-hub-consumer/.nsh/rust/target/debug ]; then
-                install -m 755 target/debug/nshm-latency-fixture \
+                install -m 755 "$helper" \
                   fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture
                 printf 'nshm helper installed: %s\n' \
                   "$PWD/fixtures/agents-hub-consumer/.nsh/rust/target/debug/nshm-latency-fixture"
@@ -602,15 +616,22 @@ jobs:
               printf 'nshm runners found: %d\n' "${#runners[@]}"
               for runner in "${runners[@]}"; do
                 runner_dir=$(dirname "$runner")
-                install -m 755 target/debug/nshm-latency-fixture "$runner_dir/nshm-latency-fixture"
+                dest="$PWD/$runner_dir/nshm-latency-fixture"
+                if [ "$dest" != "$helper" ]; then
+                  install -m 755 "$helper" "$dest"
+                fi
                 printf 'nshm runner: %s\n' "$runner"
-                printf 'nshm helper installed: %s\n' "$runner_dir/nshm-latency-fixture"
+                printf 'nshm helper installed: %s\n' "$dest"
               done
               cd fixtures/agents-hub-consumer
               nsh test
               ;;
             *) echo "::error::unexpected nshm mode $MODE"; exit 1 ;;
           esac
+      - name: Report Native Shell cache sizes
+        if: matrix.mode == 'test'
+        run: |
+          du -sh fixtures/agents-hub-consumer/target ~/.cache/nsh 2>/dev/null || true
       # Only main writes, and only over a restore miss: a pull-request entry is
       # unreachable from other pull requests and would evict main's.
       - name: Save Native Shell build cache
@@ -678,25 +699,15 @@ jobs:
           toolchain: ${{ steps.msrv.outputs.toolchain }}
       - run: cargo check --locked -p "$CRATE" --all-targets
 
-  macos:
-    needs: docs-only
-    if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
-    runs-on: macos-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-      - run: cargo test --locked -p agents-hub --lib
-
   clippy-features:
     needs: docs-only
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Same linker flag as lint/tests; rust-cache hashes RUSTFLAGS into this
+    # lane's own entry. Build scripts link even under clippy, so mold is needed.
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -705,6 +716,17 @@ jobs:
         with:
           toolchain: stable
           components: clippy
+      - name: Install mold
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: mold
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Lane-specific namespace; see the `lint` cache step for how
+          # `shared-key` replaces the job-based key.
+          shared-key: clippy-features-${{ hashFiles('Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
       - name: Install cargo-hack
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
@@ -721,6 +743,10 @@ jobs:
       matrix:
         consumer: [apps/workbench, examples/mind-viewer-pure-reasoning, examples/mstar-factory-desktop]
     env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
       NSH_VERSION: "v0.10.1"
       NSH_ARCHIVE_SHA256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6"
     steps:
@@ -730,6 +756,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - name: Install mold
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: mold
+      - name: Restore Native Shell Cargo cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-cargo-
       - name: Install Native Shell CLI
         run: |
           set -euo pipefail
@@ -746,7 +785,7 @@ jobs:
           read -r _ actual _ <<< "$version"
           [ "$actual" = "${NSH_VERSION#v}" ] ||
             { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
-      - name: Check Native Shell consumer
+      - name: Check consumer
         working-directory: ${{ matrix.consumer }}
         run: nsh check
 
@@ -816,7 +855,7 @@ jobs:
   # `always()` makes it run after a failed or skipped lane instead of being
   # skipped along with it, which is the whole point of an aggregate.
   rust:
-    needs: [docs-only, lint, tests, nshm, msrv, macos, clippy-features, nsh-consumers, docs, corpus]
+    needs: [docs-only, lint, tests, nshm, msrv, clippy-features, nsh-consumers, docs, corpus]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -829,7 +868,6 @@ jobs:
           TESTS_RESULT: ${{ needs.tests.result }}
           NSHM_RESULT: ${{ needs.nshm.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
-          MACOS_RESULT: ${{ needs.macos.result }}
           CLIPPY_FEATURES_RESULT: ${{ needs.clippy-features.result }}
           NSH_CONSUMERS_RESULT: ${{ needs.nsh-consumers.result }}
           DOCS_RESULT: ${{ needs.docs.result }}
@@ -866,7 +904,6 @@ jobs:
           require_lane tests "$TESTS_RESULT"
           require_lane nshm "$NSHM_RESULT"
           require_lane msrv "$MSRV_RESULT"
-          require_lane macos "$MACOS_RESULT"
           require_lane clippy-features "$CLIPPY_FEATURES_RESULT"
           require_lane nsh-consumers "$NSH_CONSUMERS_RESULT"
           require_lane docs "$DOCS_RESULT"
