@@ -1319,7 +1319,7 @@ describe("bump-version", () => {
     const assertNoStaleMarkers = (oldVersion) => {
       const old = esc(oldVersion);
       const markerPatterns = [
-        ["dependency version marker", new RegExp(`^agents-hub = \\{ version = "${old}",`)],
+        ["dependency version marker", new RegExp(`^agents-hub = \\{ version = "${old}",`, "m")],
         ["git tag marker", new RegExp(`tag = "v${old}"`)],
         ["crate json version marker", new RegExp(`"agents-hub-nshm"\\s*:\\s*\\{\\s*"version"\\s*:\\s*"${old}"`)],
         ["README current version marker", new RegExp(`^Current version: \`${old}\``, "m")],
