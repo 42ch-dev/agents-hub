@@ -746,8 +746,14 @@ test('A3 fails when version, MSRV, features or nsh-core drift', async (t) => {
 
 test('A3 requires explicit MSRV rows when crate manifests diverge', (t) => {
   const root = makeFixture(t);
+  mutate(root, 'docs/hosts-and-platforms.md', (text) =>
+    text.replace(
+      /^\| agents-hub MSRV \(rust-version\) \|.*\n\| agents-hub-nshm MSRV \(rust-version\) \|.*$/m,
+      '| MSRV (rust-version) | `1.97` |',
+    ),
+  );
   mutate(root, 'crates/agents-hub/Cargo.toml', (text) =>
-    text.replace('rust-version.workspace = true', 'rust-version = "9.9"'),
+    text.replace('rust-version = "1.89"', 'rust-version = "9.9"'),
   );
   const undocumented = runDrift(root);
   assertFailsOn(undocumented, 'A3');
@@ -755,9 +761,8 @@ test('A3 requires explicit MSRV rows when crate manifests diverge', (t) => {
 
   mutate(root, 'docs/hosts-and-platforms.md', (text) =>
     text.replace(
-      /^\| MSRV \(rust-version\) \| `([^`]+)` \|$/m,
-      (_, nshmVersion) =>
-        `| agents-hub MSRV (rust-version) | \`9.9\` |\n| agents-hub-nshm MSRV (rust-version) | \`${nshmVersion}\` |`,
+      /^\| MSRV \(rust-version\) \| `1\.97` \|$/m,
+      '| agents-hub MSRV (rust-version) | `9.9` |\n| agents-hub-nshm MSRV (rust-version) | `1.97` |',
     ),
   );
   const documented = runDrift(root);
@@ -766,6 +771,9 @@ test('A3 requires explicit MSRV rows when crate manifests diverge', (t) => {
 
 test('A3 requires explicit default-feature rows when crate defaults diverge', (t) => {
   const root = makeFixture(t);
+  mutate(root, 'docs/hosts-and-platforms.md', (text) =>
+    text.replace(/^\| agents-hub-nshm default features \|.*\n/m, ''),
+  );
   mutate(root, 'crates/agents-hub-nshm/Cargo.toml', (text) =>
     text.replace('default = []', 'default = ["acp"]'),
   );
@@ -775,9 +783,8 @@ test('A3 requires explicit default-feature rows when crate defaults diverge', (t
 
   mutate(root, 'docs/hosts-and-platforms.md', (text) =>
     text.replace(
-      /^\| agents-hub default features \| (`[^`]+`) \|$/m,
-      (_, hubDefault) =>
-        `| agents-hub default features | ${hubDefault} |\n| agents-hub-nshm default features | \`acp\` |`,
+      /^(\| agents-hub default features \| .*)$/m,
+      '$1\n| agents-hub-nshm default features | `acp` |',
     ),
   );
   const documented = runDrift(root);
@@ -787,27 +794,20 @@ test('A3 requires explicit default-feature rows when crate defaults diverge', (t
 test('A3 tracks the NSHM all-drivers default contract', (t) => {
   const root = makeFixture(t);
   mutate(root, 'crates/agents-hub-nshm/Cargo.toml', (text) =>
-    text
-      .replace('default = []', 'default = ["all-drivers"]')
-      .replace('fixture = []', 'all-drivers = ["acp"]\nfixture = []'),
+    text.replace('default = []', 'default = ["all-drivers"]'),
   );
+  assertFailsOn(runDrift(root), 'A3');
   mutate(root, 'docs/hosts-and-platforms.md', (text) =>
-    text
-      .replace(
-        /^\| agents-hub default features \| (`[^`]+`) \|$/m,
-        (_, hubDefault) =>
-          `| agents-hub default features | ${hubDefault} |\n| agents-hub-nshm default features | \`all-drivers\` |`,
-      )
-      .replace(
-        /^(\| agents-hub-nshm features \| .*), `fixture` \|$/m,
-        '$1, `all-drivers`, `fixture` |',
-      ),
+    text.replace(
+      /^\| agents-hub-nshm default features \| `none` \|$/m,
+      '| agents-hub-nshm default features | `all-drivers` |',
+    ),
   );
   const documented = runDrift(root);
   assert.equal(documented.status, 0, documented.stdout + documented.stderr);
 
   mutate(root, 'docs/hosts-and-platforms.md', (text) =>
-    text.replace(/(\| agents-hub-nshm features \|.*)`all-drivers`, /, '$1'),
+    text.replace(/^(\| agents-hub-nshm features \|.*), `all-drivers` \|$/m, '$1 |'),
   );
   assertFailsOn(runDrift(root), 'A3');
 });
