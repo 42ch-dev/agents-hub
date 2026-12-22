@@ -65,10 +65,15 @@ proven to fail. NSHM projects the same evidence through its dedicated
 `HostAuthStatus` (`unobserved`, `ready`, `unavailable`). When authentication is
 unavailable, the kernel returns `HOST_AUTH_UNAVAILABLE` with a constant per-host
 message naming the host's own login step or the caller environment; the message
-embeds nothing from child stderr, argv, environment or paths. The Pi RPC driver
-classifies a missing-login `prompt` rejection as `HOST_AUTH_UNAVAILABLE` rather
-than `PROTOCOL_ERROR`, reports its host-auth status per runtime, moves to ready after
-a successful turn, and drains the child `stderr` it pipes.
+embeds nothing from child stderr, argv, environment or paths. ACP classifies the
+structured `-32000 AuthRequired` error as `HOST_AUTH_UNAVAILABLE`; Codex classifies
+structured `codexErrorInfo: unauthorized` evidence from terminal turn errors and
+JSON-RPC error data. Peer text and timeouts alone are not authentication evidence.
+The Pi RPC driver classifies a missing-login `prompt` rejection as
+`HOST_AUTH_UNAVAILABLE` rather than `PROTOCOL_ERROR`, reports its host-auth status
+per runtime, and drains the child `stderr` it pipes. Successful turns move every
+auth-dependent driver to ready; non-auth-dependent successes and `Unobserved`
+evidence leave the recorded state unchanged.
 
 ## Sessions, timeouts and model selection
 

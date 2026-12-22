@@ -15,7 +15,7 @@ use agents_hub::{
     ModelInfo, ModelSelection, OmpRpcDriver, PermissionMode, PiRpcDriver, ProfileBinding,
     ProviderInfo, PureReasoningSupport, Refusal, Refused, RuntimeRegistry, Session, SessionOptions,
     SessionProfile, StopReason, StructuredShotTask, Transport, TurnFrame, TurnRequest,
-    readonly_reason,
+    classify, readonly_reason,
 };
 use agents_hub_dev::CodexCatalogDriver;
 use tempfile::TempDir;
@@ -407,6 +407,57 @@ async fn assert_no_group_members(pgid: u32) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!("fixture process group {pgid} survived handshake failure");
+}
+
+#[tokio::test]
+async fn host_auth_cache_tracks_successful_turn() {
+    let _lock = lock_env();
+    let fixture = Fixture::new("echo 1 1");
+    let _env = FixtureEnv::set(&fixture, "echo 1 1");
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(CodexDriver)],
+        fixture.home.clone(),
+    );
+    let runtime = fixture.discover(hub.registry()).await;
+    let entry = Discovery::builtin_manifest()
+        .expect("builtin manifest")
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == "codex")
+        .expect("codex entry");
+    let host_auth = || {
+        classify(&entry, &Discovered::Verified(runtime.clone()), &hub)
+            .profile_bindings
+            .into_iter()
+            .find(|row| row.profile == SessionProfile::Agentic)
+            .expect("Agentic binding")
+            .host_auth
+    };
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let session = hub
+        .open_session(
+            &runtime,
+            SessionOptions::new(fixture.home.clone())
+                .with_profile(SessionProfile::Agentic)
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open Codex session");
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    let mut recorder = Recorder::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut recorder,
+        )
+        .await
+        .expect("successful Codex turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    session.close().await.expect("close Codex session");
 }
 
 #[tokio::test]

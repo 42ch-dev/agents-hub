@@ -43,6 +43,7 @@ const HANDSHAKE_REQUEST_BUDGET: Duration = Duration::from_secs(5);
 const MAX_MODEL_LIST_PAGES: usize = 16;
 const CANCEL_DRAIN_BUDGET: Duration = Duration::from_secs(1);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
+const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "Codex host authentication is unavailable; run codex login or configure credentials in Codex's own host configuration or the caller environment";
 const RECLAIM_BUDGET: ReclaimBudget = ReclaimBudget {
     term_grace: Duration::from_millis(500),
     kill_grace: Duration::from_millis(500),
@@ -1000,6 +1001,11 @@ async fn stream_turn(
                         output_tokens: u64::try_from(last.output_tokens).unwrap_or(0),
                     });
                 }
+                if let Notification::Error(error) = &notification
+                    && let Some(refusal) = error_notification_refusal(error)
+                {
+                    return Err(refusal);
+                }
                 if let Some(frame) = notification_frame(&notification) {
                     sink.push(frame)?;
                 }
@@ -1008,7 +1014,12 @@ async fn stream_turn(
                         stop: match completed.turn.status {
                             TurnStatus::Completed => StopReason::EndTurn,
                             TurnStatus::Interrupted => StopReason::Cancelled,
-                            TurnStatus::Failed => return Err(Refusal::ProtocolError.into()),
+                            TurnStatus::Failed => {
+                                return Err(completed.turn.error.as_ref().map_or_else(
+                                    || Refusal::ProtocolError.into(),
+                                    turn_error,
+                                ));
+                            }
                             TurnStatus::InProgress => return Err(Refusal::ProtocolError.into()),
                         },
                         usage,
@@ -1061,7 +1072,46 @@ fn item_frame(item: &codex_codes::ThreadItem, started: bool) -> Option<TurnFrame
     }
 }
 
+fn host_auth_unavailable() -> Refused {
+    Refused {
+        code: Refusal::HostAuthUnavailable,
+        message: HOST_AUTH_UNAVAILABLE_MESSAGE.to_owned(),
+        source: None,
+    }
+}
+
+fn is_unauthorized_turn_error(error: &codex_codes::TurnError) -> bool {
+    matches!(
+        &error.codex_error_info,
+        Some(codex_codes::CodexErrorInfo::Unauthorized)
+    )
+}
+
+fn turn_error(error: &codex_codes::TurnError) -> Refused {
+    if is_unauthorized_turn_error(error) {
+        host_auth_unavailable()
+    } else {
+        Refusal::ProtocolError.into()
+    }
+}
+
+fn error_notification_refusal(error: &codex_codes::ErrorNotification) -> Option<Refused> {
+    if !error.will_retry && is_unauthorized_turn_error(&error.error) {
+        Some(host_auth_unavailable())
+    } else {
+        None
+    }
+}
+
 pub(crate) fn sdk_error(error: codex_codes::Error) -> Refused {
+    if matches!(
+        &error,
+        codex_codes::Error::JsonRpc { data: Some(data), .. }
+            if data.get("codexErrorInfo").and_then(serde_json::Value::as_str)
+                == Some("unauthorized")
+    ) {
+        return host_auth_unavailable();
+    }
     let code = match error {
         codex_codes::Error::BinaryNotFound { .. } => Refusal::NotInstalled,
         _ => Refusal::ProtocolError,
@@ -1082,6 +1132,85 @@ mod tests {
 
     fn refusal(code: Refusal) -> Refused {
         code.into()
+    }
+
+    #[test]
+    fn structured_unauthorized_sdk_errors_are_sanitized() {
+        let refusal = sdk_error(codex_codes::Error::JsonRpc {
+            code: -32603,
+            message: "Unauthorized: API_KEY=sentinel-codex-key".to_owned(),
+            data: Some(serde_json::json!({
+                "codexErrorInfo": "unauthorized",
+                "token": "sentinel-codex-token"
+            })),
+        });
+        assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+        assert_eq!(
+            refusal.message,
+            "Codex host authentication is unavailable; run codex login or configure credentials in Codex's own host configuration or the caller environment"
+        );
+        assert!(refusal.source.is_none());
+        for forbidden in [
+            "sentinel-codex-key",
+            "sentinel-codex-token",
+            "API_KEY",
+            "Unauthorized",
+        ] {
+            assert!(!refusal.message.contains(forbidden), "leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn structured_unauthorized_turn_errors_are_sanitized() {
+        let error = codex_codes::TurnError {
+            message: "Unauthorized: API_KEY=sentinel-codex-key".to_owned(),
+            codex_error_info: Some(codex_codes::CodexErrorInfo::Unauthorized),
+            ..codex_codes::TurnError::default()
+        };
+        let refusal = turn_error(&error);
+        assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+        assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+        assert!(refusal.source.is_none());
+
+        let mut notification = codex_codes::ErrorNotification {
+            error,
+            thread_id: String::new(),
+            turn_id: String::new(),
+            will_retry: false,
+        };
+        assert_eq!(
+            error_notification_refusal(&notification)
+                .expect("terminal auth error")
+                .code,
+            Refusal::HostAuthUnavailable
+        );
+        notification.will_retry = true;
+        assert!(error_notification_refusal(&notification).is_none());
+    }
+
+    #[test]
+    fn arbitrary_turn_text_does_not_classify_as_auth() {
+        let refusal = turn_error(&codex_codes::TurnError {
+            message: "Authentication required: API_KEY=sentinel-codex-key".to_owned(),
+            ..codex_codes::TurnError::default()
+        });
+        assert_eq!(refusal.code, Refusal::ProtocolError);
+    }
+
+    #[test]
+    fn peer_text_alone_does_not_classify_as_auth() {
+        for error in [
+            codex_codes::Error::JsonRpc {
+                code: -32603,
+                message: "Unauthorized: API_KEY=sentinel-codex-key".to_owned(),
+                data: None,
+            },
+            codex_codes::Error::ProcessFailed(1, "Not logged in".to_owned()),
+        ] {
+            let refusal = sdk_error(error);
+            assert_eq!(refusal.code, Refusal::ProtocolError);
+            assert_eq!(refusal.message, "codex SDK request failed");
+        }
     }
 
     #[test]

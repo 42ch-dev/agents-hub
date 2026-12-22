@@ -19,6 +19,7 @@ use agents_hub::{
     DriverId, FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
+    classify,
 };
 use tempfile::TempDir;
 
@@ -287,6 +288,69 @@ fn live_fixture_members(pgids: &HashSet<u32>) -> Vec<String> {
         }
     }
     live
+}
+
+#[tokio::test]
+async fn host_auth_cache_tracks_successful_turn() {
+    let harness = Harness::new("echo 1 1").await;
+    let hub = AgentsHub::with_drivers(
+        vec![Arc::new(AcpDriver::new())],
+        harness.cwd.clone(),
+    );
+    let executable = harness
+        ._root
+        .path()
+        .join("home/bin/acp-peer-fixture");
+    let verified = VerifiedRuntime::verify(
+        "acp-fixture".to_owned(),
+        vec![ProfileBinding::new(
+            "acp".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp { args: Vec::new() },
+        )],
+        None,
+        &executable,
+    )
+    .expect("verified fixture runtime");
+    let runtime = hub.registry().issue(verified);
+    let manifest = Manifest::parse(
+        r#"{"version":2,"entries":[{"id":"acp-fixture","command":"acp-peer-fixture","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#,
+    )
+    .expect("fixture manifest");
+    let entry = manifest.entries.into_iter().next().expect("fixture entry");
+    let host_auth = || {
+        classify(&entry, &Discovered::Verified(runtime.clone()), &hub)
+            .profile_bindings
+            .into_iter()
+            .find(|row| row.profile == SessionProfile::Agentic)
+            .expect("Agentic binding")
+            .host_auth
+    };
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+
+    let session = hub
+        .open_session(
+            &runtime,
+            SessionOptions::new(harness.cwd.clone())
+                .with_profile(SessionProfile::Agentic)
+                .with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open ACP session");
+    assert_eq!(host_auth(), CapabilitySupport::Unobserved);
+    let mut collector = Collector::default();
+    let outcome = session
+        .turn(
+            TurnRequest::Agentic {
+                prompt: "hello".to_owned(),
+            },
+            &mut collector,
+        )
+        .await
+        .expect("successful ACP turn");
+    assert_eq!(outcome.stop, StopReason::EndTurn);
+    assert_eq!(host_auth(), CapabilitySupport::Supported);
+    session.close().await.expect("close ACP session");
 }
 
 #[tokio::test]

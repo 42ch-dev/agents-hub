@@ -135,7 +135,14 @@ fixture test plans and raw measurement logs live with the code or local evidence
   from child stderr, argv, environment or paths. The Pi RPC driver classifies a
   missing-login `prompt` rejection as `HOST_AUTH_UNAVAILABLE` rather than
   `PROTOCOL_ERROR`, records ready after a successful turn, and drains piped child
-  `stderr` without copying it into messages. Security disclosure: `agents-hub`
+  `stderr` without copying it into messages. ACP maps only the structured
+  `-32000 AuthRequired` error to `HOST_AUTH_UNAVAILABLE`; Codex maps only
+  `codexErrorInfo: unauthorized` carried by a terminal turn error, a non-retrying
+  error notification, or JSON-RPC error data. Arbitrary peer text, process-exit
+  text and timeouts remain protocol/timeout outcomes because they do not prove
+  authentication failure. Successful turns update readiness for every
+  auth-dependent driver; a non-auth-dependent success and `Unobserved` evidence
+  never overwrite recorded state. Security disclosure: `agents-hub`
   inherits the caller process environment on every driver spawn and does not
   isolate unrelated environment secrets from spawned harnesses and tools; a child
   sees every variable the caller holds, secrets included. In Native Shell apps this

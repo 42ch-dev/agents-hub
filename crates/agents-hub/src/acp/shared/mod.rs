@@ -49,6 +49,7 @@ const SESSION_BUDGET: Duration = Duration::from_secs(30);
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(45);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
 const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
+const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "ACP host authentication is unavailable; log in with the ACP host or configure credentials in the ACP host's own configuration or the caller environment";
 
 #[derive(Clone, Copy)]
 struct Deadlines {
@@ -413,6 +414,9 @@ fn refused(code: Refusal, message: impl Into<String>) -> Refused {
 }
 
 fn map_acp_error(error: AcpError) -> Refused {
+    if error.code == ErrorCode::AUTH_REQUIRED {
+        return refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE);
+    }
     let code = if error.code == ErrorCode::REQUEST_CANCELLED {
         Refusal::Cancelled
     } else {
@@ -423,6 +427,24 @@ fn map_acp_error(error: AcpError) -> Refused {
         // Peer text may echo request or credential material.
         message: "ACP peer returned an error".to_owned(),
         source: None,
+    }
+}
+
+fn refine_process_exit_refusal(
+    refusal: &mut Refused,
+    exited_successfully: bool,
+    startup_timed_out: bool,
+) {
+    if refusal.code == Refusal::HostAuthUnavailable {
+        return;
+    }
+    if !exited_successfully {
+        *refusal = refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
+    } else if refusal.code == Refusal::Timeout && !startup_timed_out {
+        *refusal = refused(
+            Refusal::ProtocolError,
+            "ACP process closed before handshake completed",
+        );
     }
 }
 
@@ -774,11 +796,8 @@ impl AcpDriver {
                         .await
                         {
                             Ok(Ok(_)) => SessionId::new(token),
-                            Ok(Err(_)) => {
-                                let _ = ready_tx.send(Err(refused(
-                                    Refusal::CapabilityUnproven,
-                                    "ACP peer rejected session/load",
-                                )));
+                            Ok(Err(error)) => {
+                                let _ = ready_tx.send(Err(task_trace.classify_error(error)));
                                 return Ok(());
                             }
                             Err(_) => {
@@ -835,16 +854,11 @@ impl AcpDriver {
             }),
             Err(mut refusal) => {
                 if let crate::supervise::LeaderState::Exited(status) = tree.leader() {
-                    if !status.success() {
-                        refusal =
-                            refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
-                    } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out()
-                    {
-                        refusal = refused(
-                            Refusal::ProtocolError,
-                            "ACP process closed before handshake completed",
-                        );
-                    }
+                    refine_process_exit_refusal(
+                        &mut refusal,
+                        status.success(),
+                        trace.startup_timed_out(),
+                    );
                 }
 
                 join.abort();
@@ -959,14 +973,11 @@ impl Driver for AcpDriver {
         if let Err(refusal) = &mut handshake
             && let crate::supervise::LeaderState::Exited(status) = tree.leader()
         {
-            if !status.success() {
-                *refusal = refused(Refusal::ProbeFailed, "ACP process exited unsuccessfully");
-            } else if matches!(refusal.code, Refusal::Timeout) && !trace.startup_timed_out() {
-                *refusal = refused(
-                    Refusal::ProtocolError,
-                    "ACP process closed before handshake completed",
-                );
-            }
+            refine_process_exit_refusal(
+                refusal,
+                status.success(),
+                trace.startup_timed_out(),
+            );
         }
         join.abort();
         let proof = tree.reclaim(deadlines.shutdown_request()).await;
@@ -1266,6 +1277,52 @@ mod tests {
             map_notification(&message, &shared),
             Some(TurnFrame::Text { ref delta }) if delta == "hello"
         ));
+    }
+
+    #[test]
+    fn auth_required_errors_are_sanitized() {
+        let error = AcpError::new(
+            ErrorCode::AUTH_REQUIRED,
+            "401 Unauthorized: API_KEY=sentinel-acp-key /private/acp/config.yml",
+        )
+        .data(serde_json::json!({"token": "sentinel-acp-token"}));
+        let refusal = map_acp_error(error);
+        assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+        assert_eq!(
+            refusal.message,
+            "ACP host authentication is unavailable; log in with the ACP host or configure credentials in the ACP host's own configuration or the caller environment"
+        );
+        assert!(refusal.source.is_none());
+        for forbidden in [
+            "sentinel-acp-key",
+            "sentinel-acp-token",
+            "API_KEY",
+            "/private/acp",
+            "config.yml",
+            "Unauthorized",
+        ] {
+            assert!(!refusal.message.contains(forbidden), "leaked {forbidden}");
+        }
+    }
+
+    #[test]
+    fn process_exit_does_not_overwrite_explicit_auth_refusal() {
+        for exited_successfully in [false, true] {
+            let mut refusal = refused(Refusal::HostAuthUnavailable, HOST_AUTH_UNAVAILABLE_MESSAGE);
+            refine_process_exit_refusal(&mut refusal, exited_successfully, false);
+            assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+            assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
+        }
+    }
+
+    #[test]
+    fn arbitrary_peer_text_does_not_classify_as_auth() {
+        let refusal = map_acp_error(AcpError::new(
+            ErrorCode::INTERNAL_ERROR,
+            "Authentication required: API_KEY=sentinel-acp-key",
+        ));
+        assert_eq!(refusal.code, Refusal::ProtocolError);
+        assert_eq!(refusal.message, "ACP peer returned an error");
     }
 
     #[test]

@@ -529,11 +529,24 @@ impl AgentsHub {
     }
 }
 
+fn host_auth_dependent(driver: DriverId) -> bool {
+    matches!(
+        driver,
+        DriverId::Acp
+            | DriverId::Codex
+            | DriverId::Dsh
+            | DriverId::Claude
+            | DriverId::OmpRpc
+            | DriverId::OmpStructuredShot
+            | DriverId::PiRpc
+    )
+}
+
 struct AuthRecorder {
     host_auth: HostAuthStates,
     runtime: RuntimeHandle,
     binding: String,
-    driver: DriverId,
+    auth_dependent: bool,
 }
 
 impl AuthRecorder {
@@ -550,10 +563,7 @@ impl AuthRecorder {
     }
 
     fn record_success(&self) {
-        if matches!(
-            self.driver,
-            DriverId::OmpRpc | DriverId::OmpStructuredShot | DriverId::PiRpc
-        ) {
+        if self.auth_dependent {
             self.host_auth
                 .lock()
                 .expect("host auth registry poisoned")
@@ -593,7 +603,7 @@ impl BoundedSession {
             host_auth,
             runtime,
             binding,
-            driver,
+            auth_dependent: host_auth_dependent(driver),
         });
         self
     }
@@ -1067,14 +1077,49 @@ mod tests {
     }
 
     #[test]
-    fn pi_turn_success_records_host_auth() {
+    fn auth_dependent_turn_success_records_host_auth() {
+        for driver in [
+            DriverId::Acp,
+            DriverId::Codex,
+            DriverId::Dsh,
+            DriverId::Claude,
+            DriverId::OmpRpc,
+            DriverId::OmpStructuredShot,
+            DriverId::PiRpc,
+        ] {
+            let host_auth = Arc::new(Mutex::new(HashMap::new()));
+            let runtime = RuntimeHandle::mint();
+            let recorder = AuthRecorder {
+                host_auth: Arc::clone(&host_auth),
+                runtime: runtime.clone(),
+                binding: "agentic".to_owned(),
+                auth_dependent: host_auth_dependent(driver),
+            };
+            recorder.record_success();
+            assert_eq!(
+                host_auth
+                    .lock()
+                    .expect("host auth registry")
+                    .get(&(runtime, "agentic".to_owned())),
+                Some(&CapabilitySupport::Supported),
+                "{driver:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_auth_dependent_turn_success_leaves_host_auth_untouched() {
         let host_auth = Arc::new(Mutex::new(HashMap::new()));
         let runtime = RuntimeHandle::mint();
+        host_auth.lock().expect("host auth registry").insert(
+            (runtime.clone(), "agentic".to_owned()),
+            CapabilitySupport::ProtocolUnsupported,
+        );
         let recorder = AuthRecorder {
             host_auth: Arc::clone(&host_auth),
             runtime: runtime.clone(),
             binding: "agentic".to_owned(),
-            driver: DriverId::PiRpc,
+            auth_dependent: false,
         };
         recorder.record_success();
         assert_eq!(
@@ -1082,7 +1127,31 @@ mod tests {
                 .lock()
                 .expect("host auth registry")
                 .get(&(runtime, "agentic".to_owned())),
-            Some(&CapabilitySupport::Supported)
+            Some(&CapabilitySupport::ProtocolUnsupported)
+        );
+    }
+
+    #[test]
+    fn unobserved_host_auth_does_not_overwrite_known_state() {
+        let hub = AgentsHub::with_drivers(
+            vec![Arc::new(acp_driver(None)), Arc::new(rpc_driver(None))],
+            std::env::temp_dir(),
+        );
+        let runtime = issue(&hub.registry, bindings(), None);
+        hub.record_host_auth(
+            &runtime,
+            "pure_reasoning",
+            CapabilitySupport::Supported,
+        );
+        hub.record_host_auth(
+            &runtime,
+            "pure_reasoning",
+            CapabilitySupport::Unobserved,
+        );
+        assert_eq!(
+            hub.host_auth_support_for(&runtime, SessionProfile::PureReasoning)
+                .expect("cached auth"),
+            CapabilitySupport::Supported
         );
     }
 
