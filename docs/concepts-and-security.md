@@ -58,24 +58,36 @@ from the inherited caller environment. The kernel observes only host-owned probe
 handshake or turn outcomes and reports evidence per runtime binding:
 
 - Rust `ProbeReport.host_auth` and `ProfileBindingAdaptation.host_auth` use
-  `CapabilitySupport` (`Unobserved`, `Supported`, or `ProtocolUnsupported` for an
-  observed authentication-unavailable state).
-- Native Shell projects the same evidence as the dedicated `HostAuthStatus`:
-  `"unobserved"` before any evidence, `"ready"` after a successful probe, handshake or
-  turn, and `"unavailable"` once authentication is proven to fail. `HostAuthStatus` is
-  carried on `ProfileBindingView.hostAuth` and `ProbeView.hostAuth`.
-- `CapabilitySupport::ProtocolUnsupported` never means "not logged in" outside the
-  `host_auth` field; host auth has its own status/field.
+  `HostAuthStatus::{Unobserved, Ready, Unavailable}`. Native Shell projects the same
+  evidence into its own `HostAuthStatus` on `ProfileBindingView.hostAuth` and
+  `ProbeView.hostAuth`. Rust exposes `AgentsHub::host_auth_status_for(runtime, profile)`.
+- Authentication unavailability is never `CapabilitySupport::ProtocolUnsupported`.
+- Recognized authentication failures return `HOST_AUTH_UNAVAILABLE` with a constant
+  actionable per-host message and zero child output copied into `Refused.message`.
+- Classification has two tiers:
+  - Strictly structured-code-only drivers (`acp`, `codex`): ACP maps only JSON-RPC
+    `-32000 AuthRequired`; Codex maps only structured `codexErrorInfo: unauthorized`
+    from a terminal turn error, non-retrying error notification or JSON-RPC error
+    `data`. Neither reclassifies arbitrary peer text or `TIMEOUT`.
+  - Sanitized error-frame / drained-stderr drivers (`pi-rpc`, `dsh`, `omp-rpc`,
+    `omp-structured-shot`): explicit auth-rejection RPC error frames (`pi-rpc`, `dsh`,
+    `omp-rpc`) and bounded drained-stderr auth-failure diagnostics (`dsh`, `omp-rpc`,
+    `omp-structured-shot`) map to sanitized `HOST_AUTH_UNAVAILABLE` with a constant
+    per-host message and zero child output copied into `Refused.message`.
+- `claude` has no auth-specific classifier yet; authentication failure can surface as
+  `PROTOCOL_ERROR` or `TIMEOUT`.
+- Installed `omp` ACP can remain a generic `PROTOCOL_ERROR` (about 2 ms, no `-32000`)
+  and installed `codex` can remain `TIMEOUT` (80–90 s, no `unauthorized` event). These
+  are host limitations, not passes.
+- Across all drivers, the kernel never inspects credential files or host config files
+  to guess auth, never reclassifies `TIMEOUT` as `HOST_AUTH_UNAVAILABLE`, and never
+  echoes child stderr, peer text, argv, environment values or host paths into
+  `Refused.message`.
 
 Environment-key-only providers such as `pi` and `dsh deepseek-official` work when the
-caller environment supplies auth. When neither the caller environment nor a stored login
-supplies auth, the refusal is `HOST_AUTH_UNAVAILABLE` with a constant actionable per-host
-message (log in with the host or configure the host/caller environment). The message
-embeds no secret value, child stderr, argv, environment value or path, and driver error
-classification never echoes raw peer text. A successful probe, handshake or turn moves
-the binding toward `"ready"`. The Pi RPC driver classifies a missing-login `prompt`
-rejection as `HOST_AUTH_UNAVAILABLE` rather than `PROTOCOL_ERROR`, reports its host-auth
-status per runtime, and drains piped child `stderr`.
+caller environment supplies auth. A successful probe, handshake or turn moves the
+binding to `Ready`; `Unobserved` never overwrites recorded `Ready` or `Unavailable`
+evidence.
 
 ### MCP `env_keys` is a separate contract
 
@@ -100,8 +112,9 @@ permission callbacks.
 - **`AllowAll`** — accept every permission request the driver routes. On an `agentic`
   session this requires the driver to declare `permission_policy` support (`acp` and
   `codex`); any other driver returns `UNSUPPORTED` before a session process is spawned.
-- **`Default`** — defer to the host's own permission behavior and is accepted by every
-  driver. It never promises to widen permissions.
+- **`Default`** — accepted by every driver and never promises to widen permissions.
+  ACP fails closed by selecting a reject option, or cancelling when no reject option
+  is offered. Native drivers preserve host/SDK default behavior.
 
 `permissionMode` is an agentic-only override: on non-agentic profiles
 (`pure_reasoning`, `structured_shot`) `AllowAll`, `resume` and MCP servers return
@@ -110,9 +123,9 @@ permission callbacks.
 
 Driver-specific permission behavior:
 
-- **ACP** selects an option by kind: `DenyAll` prefers `reject_once` then
+- **ACP** selects an option by kind: `DenyAll` and `Default` prefer `reject_once` then
   `reject_always`; `AllowAll` prefers `allow_once` then `allow_always`. If the harness
-  offers no matching option kind, the response is `Cancelled`.
+  offers no matching option kind, the response is `Cancelled`, so `Default` fails closed.
 - **Codex** sets `approval_policy: on_request` at thread start/resume and answers
   command-execution, file-change, apply-patch and exec-command approval requests:
   `DenyAll` declines/denies and `AllowAll` accepts. This is request-only and does not
@@ -120,7 +133,8 @@ Driver-specific permission behavior:
   receive fixed safe responses or errors.
 - **Claude, DSH, `omp-rpc`, `omp-structured-shot` and `pi-rpc`** do not route permission
   policy (`permission_policy` is unsupported); `AllowAll` is refused and `DenyAll`/
-  `Default` are accepted.
+  `Default` are accepted. Native drivers preserve host/SDK default behavior for
+  `Default`.
 
 ## Session profiles and support levels
 
@@ -171,7 +185,7 @@ driver's `supports_model_provider()` (`codex`, `omp-structured-shot` and `dsh`).
 
 Rust exposes profile-scoped `capabilities_for`, `capability_support_for`,
 `supported_profiles`, `pure_reasoning_support_for`, `structured_shot_support_for`,
-`probe_for` and `list_models`. Native Shell exposes a single unified
+`probe_for`, `host_auth_status_for` and `list_models`. Native Shell exposes a single unified
 `hub.inspectProfile(runtime, profile)` returning one `ProfileBindingView`
 (`binding`, `profile`, `status`, `reason`, optional `driver`, `capabilities`,
 `supportsModelSelection`, `support`, `pureReasoningSupport`, `structuredShotSupport`,
@@ -232,7 +246,11 @@ Rust `SessionOptions` has fields `profile`, `permission_mode`, `cwd`, `timeout`,
   `pure_reasoning`. It requires `supports_model_selection()`; a `Some(provider)` must be
   an exact catalog provider id and requires `supports_model_provider()`, otherwise the
   request returns `UNSUPPORTED` (malformed provider id returns `INVALID_INPUT`). There is
-  no synthetic provider alias.
+  no synthetic provider alias. Codex's `codex_model_list` catalog queries
+  `modelProvider/list` after `initialize`, then paginated `model/list` for the default
+  and additional configured providers. A `-32601` response falls back once to
+  `config/read`, using `config.model_provider` or `openai`; provider IDs come from the
+  host, never a synthetic `codex` provider.
 - **Timeout and failure channel:** a turn that exceeds its bound is cancelled/reclaimed
   and returns `TIMEOUT`. Failed turns use one channel — `Result::Err(Refused)` in Rust
   and a rejected Promise carrying `error.code`/`error.message` in Native Shell.

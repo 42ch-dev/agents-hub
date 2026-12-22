@@ -107,7 +107,7 @@ impl Default for Timeouts {
     }
 }
 
-/// Explicit deadline budgets for deterministic timeout tests.
+/// Explicit protocol-step deadline budgets.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct PiRpcTimeouts {

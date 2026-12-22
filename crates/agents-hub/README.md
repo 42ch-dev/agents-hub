@@ -58,34 +58,39 @@ wants isolation controls the environment it launches `agents-hub` with.
 
 Authentication is proven by the host alone. A harness authenticates from its own
 stored configuration or from the inherited caller environment, and the kernel
-observes only host-owned probe, handshake or turn outcomes. Per runtime binding,
-`host_auth` is `Unobserved` before any evidence, becomes ready after a successful
-probe, handshake or turn, and records an unavailable state once authentication is
-proven to fail. NSHM projects the same evidence through its dedicated
-`HostAuthStatus` (`unobserved`, `ready`, `unavailable`). When authentication is
-unavailable, the kernel returns `HOST_AUTH_UNAVAILABLE` with a constant per-host
-message naming the host's own login step or the caller environment; the message
-embeds nothing from child stderr, argv, environment or paths. ACP classifies the
-structured `-32000 AuthRequired` error as `HOST_AUTH_UNAVAILABLE`; Codex classifies
-structured `codexErrorInfo: unauthorized` evidence from terminal turn errors and
-JSON-RPC error data. Peer text and timeouts alone are not authentication evidence.
-The Pi RPC driver classifies a missing-login `prompt` rejection as
-`HOST_AUTH_UNAVAILABLE` rather than `PROTOCOL_ERROR`, reports its host-auth status
-per runtime, and drains the child `stderr` it pipes. Classification is
-structured-evidence-only: the covered paths are ACP `-32000 AuthRequired`, Codex
-`codexErrorInfo: unauthorized` (terminal turn error, non-retrying error
-notification, or JSON-RPC error data), and Pi RPC's explicit missing-login `prompt`
-error frame; outside those documented paths, peer text, process-exit text and
-timeouts are not reclassified, and the kernel never inspects credential files.
-Observed installed-host limitations
-are disclosed: `omp` ACP returns a generic `PROTOCOL_ERROR` in about 2 ms with no
-structured auth code, `codex` returns `TIMEOUT` after 80–90 s with no structured
-unauthorized event, `pi` returns deterministic `HOST_AUTH_UNAVAILABLE`, and
-installed `dsh` probes report `host_auth=supported` while an agentic turn returns
-`PROTOCOL_ERROR` with 0 frames (identical at Base `485e23d`, pre-existing, with
-clean reclaim).
-Successful turns move every auth-dependent driver to ready; non-auth-dependent
-successes and `Unobserved` evidence leave the recorded state unchanged.
+observes only host-owned probe, handshake or turn outcomes. Rust
+`ProbeReport.host_auth` and `ProfileBindingAdaptation.host_auth`, and the Native Shell
+projection, use `HostAuthStatus::{Unobserved, Ready, Unavailable}`. Rust exposes
+`AgentsHub::host_auth_status_for(runtime, profile)` for the binding's recorded state.
+Authentication unavailability is never `CapabilitySupport::ProtocolUnsupported`.
+
+Recognized authentication failures return `HOST_AUTH_UNAVAILABLE` with a constant
+per-host message naming the host's own login step or the caller environment; no child
+output is copied into `Refused.message`. Classification has two tiers:
+
+- Strictly structured-code-only drivers: `acp` maps only JSON-RPC `-32000
+  AuthRequired`; `codex` maps only structured `codexErrorInfo: unauthorized` from a
+  terminal turn error, non-retrying error notification or JSON-RPC error `data`.
+  Neither reclassifies arbitrary peer text or `TIMEOUT`.
+- Sanitized error-frame / drained-stderr drivers: `pi-rpc`, `dsh` and `omp-rpc`
+  classify explicit auth-rejection RPC error frames; `dsh`, `omp-rpc` and
+  `omp-structured-shot` also classify bounded drained-stderr auth-failure diagnostics.
+  The result is a sanitized `HOST_AUTH_UNAVAILABLE` with a constant per-host message
+  and zero child output copied into `Refused.message`.
+
+`claude` has no auth-specific classifier yet; authentication failure can surface as
+`PROTOCOL_ERROR` or `TIMEOUT`. Installed `omp` ACP can remain a generic
+`PROTOCOL_ERROR` (about 2 ms, no `-32000`) and installed `codex` can remain `TIMEOUT`
+(80–90 s, no `unauthorized` event); these are host limitations, not passes. Installed
+`pi` returns deterministic `HOST_AUTH_UNAVAILABLE`, while installed `dsh` probes report
+`HostAuthStatus::Ready` and an agentic turn can still return `PROTOCOL_ERROR` with 0
+frames and clean reclaim.
+
+Across all drivers, the kernel never inspects credential files or host config files to
+guess auth, never reclassifies `TIMEOUT` as `HOST_AUTH_UNAVAILABLE`, and never echoes
+child stderr, peer text, argv, environment values or host paths into `Refused.message`.
+Successful turns move auth-dependent drivers to ready; `Unobserved` evidence never
+overwrites a recorded ready or unavailable state.
 
 ## Sessions, timeouts and model selection
 
@@ -100,8 +105,9 @@ acknowledgement, cancel, reclaim, close). Custom drivers use the public
 `open_bounded` helper; no public `open_raw` exists.
 
 `PermissionMode` is closed to `DenyAll` (default), `AllowAll` and `Default` (NSHM
-`"default"`), where `Default` defers to the host's own permission behavior. There
-are no JavaScript permission callbacks.
+`"default"`). ACP fails closed for `Default` by selecting a reject option, or cancelling
+when no reject option is offered. Native drivers preserve host/SDK default behavior.
+There are no JavaScript permission callbacks.
 
 `SessionOptions.model` (and NSHM `ContractView.model`) is admitted on both `Agentic`
 and `StructuredShot` sessions and rejected with `INVALID_INPUT` on `PureReasoning`.
@@ -110,7 +116,11 @@ It requires the driver's `supports_model_selection()`: `codex`,
 `pi-rpc` report `false`. `ModelSelection.provider` is an optional exact catalog
 provider identifier; `None` means the runtime default. One shared admission rule
 rejects `provider: Some(_)` on a driver whose protocol cannot carry it instead of
-ignoring it, and no synthetic provider alias exists. `ProfileBindingAdaptation`
+ignoring it, and no synthetic provider alias exists. Codex's `codex_model_list`
+catalog queries `modelProvider/list` after `initialize`, then paginated `model/list`
+for the default and additional configured providers. A `-32601` response falls back
+once to `config/read`, using `config.model_provider` or `openai`; catalog provider IDs
+come from the host, never a synthetic `codex` provider. `ProfileBindingAdaptation`
 carries the driver result as `supports_model_selection`, and NSHM projects it as
 `ProfileBindingView.supportsModelSelection`. `dsh` resolves its default model
 dynamically via `dsh --profile sdk --dump-config` with sanitized `PROBE_FAILED` on

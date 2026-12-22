@@ -76,9 +76,10 @@ and only opaque metadata is validated at the boundary. An omitted `request.profi
 means the session's bound profile. Sessions support `session.cancel()`, return
 `TurnOutcomeView` with optional `usage`, reject a failed turn instead of projecting
 `stop: "refused"`, and return a `ReclaimProofView` from `session.close()`.
-Permission policy is the closed `PermissionMode` (`denyAll`, `allowAll`, `default`);
-`default` defers to the host's own permission behavior and every driver accepts it.
-There are no JavaScript permission callbacks.
+Permission policy is the closed `PermissionMode` (`denyAll`, `allowAll`, `default`).
+For `default`, ACP fails closed by selecting a reject option, or cancelling when no
+reject option is offered; native drivers preserve host/SDK default behavior. Every
+driver accepts the mode. There are no JavaScript permission callbacks.
 
 The `structured_shot` profile uses `StructuredShotSupportView { outputSchema }` and
 `hub.inspectProfile(runtime, profile).structuredShotSupport`. A turn supplies
@@ -89,7 +90,10 @@ is admitted on both `agentic` and `structured_shot` sessions (rejected with
 `supportsModelSelection` (`codex`, `omp-structured-shot`, `dsh` and `claude` report
 true; `acp`, `omp-rpc` and `pi-rpc` report false). `ModelSelectionView.provider` is
 an optional exact catalog provider id and is refused when the driver cannot carry a
-provider override. The `omp` `structured_shot` binding selects the **Experimental**
+provider override. Codex catalogs discover real host provider IDs through
+`modelProvider/list` plus paginated `model/list`, with a `-32601` fallback to
+`config/read`; they never expose a synthetic `codex` provider. The `omp`
+`structured_shot` binding selects the **Experimental**
 `omp-structured-shot` driver over `Transport::Headless`; its `outputSchema` level is
 `supported` and the label adds no support level. Only outer
 `result.details.status: "success"` with terminal `data` completes a turn, and that
@@ -104,12 +108,20 @@ not isolated from spawned harnesses; in Native Shell apps this native child
 inheritance is not filtered by the `nsh.json` JavaScript `process.env` allowlist.
 Callers own process-environment hygiene. Authentication is proven by the host
 through its own stored configuration or the inherited caller environment: the
-kernel reports `HostAuthStatus` per runtime binding as `unobserved` before any
-probe, handshake or turn, `ready` after a successful one and `unavailable` once
-authentication is proven to fail. Unavailable authentication rejects with
-`HOST_AUTH_UNAVAILABLE` and a constant sanitized message naming host login or the
-caller environment; no secret value, environment value or path is copied into a
-view, error or log. Custom ACP registration (`registerAcpAgent`) takes `id`,
+kernel reports `HostAuthStatus::{Unobserved, Ready, Unavailable}` per runtime binding,
+and Rust exposes `AgentsHub::host_auth_status_for`. Authentication unavailability is
+never `CapabilitySupport::ProtocolUnsupported`. Recognized authentication failures
+reject with `HOST_AUTH_UNAVAILABLE` and a constant sanitized per-host message; no child
+output is copied into `Refused.message`. `acp` and `codex` classify only structured
+codes (`-32000 AuthRequired` and `codexErrorInfo: unauthorized`, respectively).
+`pi-rpc`, `dsh` and `omp-rpc` classify explicit auth-rejection RPC error frames, and
+`dsh`, `omp-rpc` and `omp-structured-shot` also classify bounded drained-stderr
+auth-failure diagnostics. `claude` has no auth-specific classifier yet. Installed
+`omp` ACP can remain `PROTOCOL_ERROR` and installed `codex` can remain `TIMEOUT`; these
+are host limitations, not passes. No driver inspects credential or host config files
+to guess auth, reclassifies `TIMEOUT`, or echoes child stderr, peer text, argv,
+environment values or host paths into `Refused.message`. Custom ACP registration
+(`registerAcpAgent`) takes `id`,
 `program`, `argv` and optional `clientInfo` without an `env_keys` field; a custom
 agent child inherits the caller environment like every other driver child.
 

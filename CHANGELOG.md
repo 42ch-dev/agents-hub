@@ -36,26 +36,27 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
   consumers must remove `ack()` calls. Frames are delivered in order with a monotonic
   per-turn `seq` under bounded per-turn frame and byte budgets.
 - **`PermissionMode::Default`.** The closed `PermissionMode` enum adds `Default`
-  (Native Shell `"default"`) to defer to the host's own permission behavior; it is
-  accepted by every driver and never promises to widen permissions. `DenyAll` remains
-  the default. `AllowAll` on an `agentic` session requires the driver's
-  `permission_policy` capability (`acp`, `codex`) and otherwise refuses `UNSUPPORTED`
-  before spawn. On non-agentic profiles `AllowAll`, `resume` and MCP servers return
-  `INVALID_INPUT`; `DenyAll` and `Default` are accepted.
+  (Native Shell `"default"`), accepted by every driver and never promising to widen
+  permissions. ACP fails closed by selecting a reject option, or cancelling when no
+  reject option is offered; native drivers preserve host/SDK default behavior.
+  `DenyAll` remains the default. `AllowAll` on an `agentic` session requires the
+  driver's `permission_policy` capability (`acp`, `codex`) and otherwise refuses
+  `UNSUPPORTED` before spawn. On non-agentic profiles `AllowAll`, `resume` and MCP
+  servers return `INVALID_INPUT`; `DenyAll` and `Default` are accepted.
 - **`HostAuthStatus` and unified `inspectProfile`.** Host authentication has a
   dedicated `HostAuthStatus::{Unobserved, Ready, Unavailable}` (Native Shell
   `"unobserved" | "ready" | "unavailable"`) on `ProfileBindingView.hostAuth` and
-  `ProbeView.hostAuth`; `CapabilitySupport::ProtocolUnsupported` is no longer
-  overloaded to mean a host is not logged in outside the Rust `host_auth` evidence.
-  Rust `ProbeReport.host_auth` and `ProfileBindingAdaptation.host_auth` continue to use
-  `CapabilitySupport` (`Unobserved`, `Supported`, or `ProtocolUnsupported` for an
-  observed authentication-unavailable state). Native Shell consolidates fragmented
-  capability, support, model-selection and host-auth queries into
-  `hub.inspectProfile(runtime, profile) -> ProfileBindingView`; the removed methods are
-  `hub.supportedProfiles`, `capabilitiesFor`, `capabilitySupportFor`,
-  `pureReasoningSupportFor` and `structuredShotSupportFor`. Only a selected profile
-  with no binding row throws `UNSUPPORTED`; a missing or non-admitting driver returns
-  an unadapted `ProfileBindingView` with `driver: null` and all-unobserved support.
+  `ProbeView.hostAuth`; `CapabilitySupport::ProtocolUnsupported` never means a host
+  is not logged in. Rust `ProbeReport.host_auth` and
+  `ProfileBindingAdaptation.host_auth` use the same `HostAuthStatus`, and public
+  `AgentsHub::host_auth_status_for(runtime, profile)` returns the recorded state.
+  Native Shell consolidates fragmented capability, support, model-selection and
+  host-auth queries into `hub.inspectProfile(runtime, profile) -> ProfileBindingView`;
+  the removed methods are `hub.supportedProfiles`, `capabilitiesFor`,
+  `capabilitySupportFor`, `pureReasoningSupportFor` and
+  `structuredShotSupportFor`. Only a selected profile with no binding row throws
+  `UNSUPPORTED`; a missing or non-admitting driver returns an unadapted
+  `ProfileBindingView` with `driver: null` and all-unobserved support.
 - **Pure-Rust `PATH` discovery with login-shell opt-in.** Default discovery no longer
   spawns isolated login shells. `Discovery::run`, `hub.discover(&env)` and
   `hub.discover_default()` scan the merged caller `PATH` (or explicit
@@ -120,8 +121,9 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
   variable the caller holds; callers own environment hygiene. In Native Shell apps this
   native driver-child inheritance is **not** filtered by the `nsh.json` JavaScript
   `process.env` allowlist, which governs JavaScript module environment access only.
-  Missing authentication produces sanitized `HOST_AUTH_UNAVAILABLE` with a constant
-  actionable host-login or caller-environment hint and zero secret values.
+  Recognized authentication failures produce sanitized `HOST_AUTH_UNAVAILABLE` with a
+  constant actionable host-login or caller-environment hint and zero child output
+  copied into `Refused.message`.
 - **Removed public contracts and published test seams.** Removed symbols are absent from
   production code: `open_raw`, `SessionBounds`, `AgenticSession`, `Sdk::OmpRpc`,
   `StopReason::Refused`, `STRUCTURED_SHOT_MODEL_DRIVERS`, `rpcWrites`, write-only
@@ -154,15 +156,23 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
   Host-level `list_models` resolves the verified catalog binding and recipe
   independently of the active profile, with sanitized values and
   `ModelCatalog { providers, source, customizable, readonly_reason }`.
-- **Host-owned authentication evidence.** `ProbeReport.host_auth` and
-  `ProfileBindingAdaptation.host_auth` report per-binding auth evidence; successful
-  probe, handshake or turn outcomes record readiness, and `Unobserved` never overwrites
-  known state. `HOST_AUTH_UNAVAILABLE` is classified only from structured upstream auth
-  signals: ACP `-32000 AuthRequired`, Codex structured `codexErrorInfo: unauthorized` on
-  a terminal turn error, non-retrying error notification or JSON-RPC error data, and
-  explicit `pi` missing-login/auth-rejection frames. Generic peer text, process-exit
-  text, credential files, host-config inspection and `TIMEOUT` are never reclassified
-  as authentication failure. The Pi RPC driver drains piped child `stderr`.
+- **Host-owned authentication evidence.** Rust `ProbeReport.host_auth` and
+  `ProfileBindingAdaptation.host_auth`, and the Native Shell projection, use
+  `HostAuthStatus::{Unobserved, Ready, Unavailable}`; public
+  `AgentsHub::host_auth_status_for(runtime, profile)` returns the recorded state.
+  Successful probe, handshake or turn outcomes record readiness, and `Unobserved`
+  never overwrites known state. Classification has two tiers: strictly
+  structured-code-only `acp`/`codex` map only ACP `-32000 AuthRequired` and Codex
+  structured `codexErrorInfo: unauthorized` from a terminal turn error, non-retrying
+  error notification or JSON-RPC error `data`; sanitized error-frame / drained-stderr
+  `pi-rpc`/`dsh`/`omp-rpc`/`omp-structured-shot` map explicit auth-rejection RPC error
+  frames (`pi-rpc`, `dsh`, `omp-rpc`) and bounded drained-stderr auth-failure
+  diagnostics (`dsh`, `omp-rpc`, `omp-structured-shot`) to sanitized
+  `HOST_AUTH_UNAVAILABLE`. `claude` has no auth-specific classifier yet. Installed
+  `omp` ACP can remain `PROTOCOL_ERROR` and installed `codex` can remain `TIMEOUT`;
+  these are host limitations, not passes. No driver inspects credential or host
+  config files to guess auth, reclassifies `TIMEOUT`, or echoes child stderr, peer
+  text, argv, environment values or host paths into `Refused.message`.
 - **Pure-Rust discovery and executable trust.** `ProbeEnv::current()`,
   `hub.discover_default()`, `Discovery::run`, opt-in
   `Discovery::run_with_login_shell`, `Discovery::builtin_manifest()` and `Discovered`
@@ -226,9 +236,10 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
   profiles from the driver's declaration in `SessionProfile::ALL` order. Handshake
   observations narrow unconfirmed levels to `unobserved`; ACP narrows only `resume`
   from `loadSession`.
-- `CapabilitySupport::ProtocolUnsupported` is no longer overloaded for host
-  authentication outside the Rust `host_auth` field. Native Shell projects host-auth
-  evidence through the dedicated `HostAuthStatus` value.
+- `CapabilitySupport::ProtocolUnsupported` never means host authentication is
+  unavailable. Rust `ProbeReport.host_auth` and `ProfileBindingAdaptation.host_auth`,
+  and the Native Shell projection, use `HostAuthStatus::{Unobserved, Ready,
+  Unavailable}`; Rust exposes `AgentsHub::host_auth_status_for`.
 - Production drivers contain no loopback base-URL inference, isolated-`HOME` rewriting,
   synthetic `models.yml` generation, test-only catalog sources or `debug_assertions`
   behavior. Mock, loopback and fixture behavior live only in the non-published
@@ -244,12 +255,21 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
 
 #### Fixed
 
-- Honest host-auth classification: ACP maps only structured `-32000 AuthRequired` to
-  `HOST_AUTH_UNAVAILABLE`; other peer errors remain sanitized `PROTOCOL_ERROR`, and ACP
-  session-load refusals remain `CapabilityUnproven` except for structured auth failure.
-  Codex maps only structured `codexErrorInfo: unauthorized`; Pi maps only explicit
-  missing-login/auth-rejection frames and drains piped child stderr. Generic errors and
-  timeouts are not reclassified.
+- Codex model catalogs discover real host provider IDs through `modelProvider/list`
+  plus paginated `model/list`, with a `-32601` fallback to `config/read` using
+  `config.model_provider` or `openai`; no synthetic `codex` provider is emitted.
+- Honest host-auth classification: strictly structured-code-only `acp`/`codex` map
+  only ACP `-32000 AuthRequired` and Codex structured `codexErrorInfo: unauthorized`
+  from a terminal turn error, non-retrying error notification or JSON-RPC error `data`.
+  Sanitized error-frame / drained-stderr `pi-rpc`/`dsh`/`omp-rpc`/
+  `omp-structured-shot` map explicit auth-rejection RPC error frames (`pi-rpc`, `dsh`,
+  `omp-rpc`) and bounded drained-stderr auth-failure diagnostics (`dsh`, `omp-rpc`,
+  `omp-structured-shot`) to sanitized `HOST_AUTH_UNAVAILABLE`. `claude` has no
+  auth-specific classifier yet. Installed `omp` ACP can remain `PROTOCOL_ERROR` and
+  installed `codex` can remain `TIMEOUT`; these are host limitations, not passes. No
+  driver guesses auth from credential or host config files, reclassifies `TIMEOUT`, or
+  echoes child stderr, peer text, argv, environment values or host paths into
+  `Refused.message`.
 - DSH turn completion is correlated by the `message_id` inbox receipt rather than a
   50 ms quiet-window heuristic; delayed, mismatched and pre-receipt events cannot
   complete a turn. `omp-structured-shot` uses the explicit outer yield status and
@@ -352,9 +372,12 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
 - `parseRefusal` returns `null` for non-refusal unknowns instead of throwing
   `TypeError`; refusal errors keep stable `code` and sanitized `message` with no peer
   error text echo.
-- Host authentication uses structured-evidence-only classification with
-  `HostAuthStatus`; `CapabilitySupport::ProtocolUnsupported` no longer stands in for an
-  unavailable login. `inspectProfile` returns an unadapted row for a missing or
+- Host authentication uses the dedicated `HostAuthStatus::{Unobserved, Ready,
+  Unavailable}`; `CapabilitySupport::ProtocolUnsupported` never stands in for an
+  unavailable login. The boundary preserves the kernel's two-tier classifier:
+  structured-code-only `acp`/`codex`, and sanitized error-frame / drained-stderr
+  `pi-rpc`/`dsh`/`omp-rpc`/`omp-structured-shot`; `claude` has no auth-specific
+  classifier yet. `inspectProfile` returns an unadapted row for a missing or
   non-admitting driver while throwing `UNSUPPORTED` only when the selected profile has
   no binding row.
 - Session disposal and early-return paths retain the kernel's synchronous `Drop`
@@ -398,7 +421,7 @@ library crates; they are listed apart from the published crate notes.
 - Public documentation aligns with the final contract: zero kernel secret handling,
   caller-process environment inheritance with caller-owned hygiene, Native Shell
   `nsh.json` allowlist non-filtering, host-owned authentication and sanitized
-  `HOST_AUTH_UNAVAILABLE`, structured-evidence-only classification, dev-only loopback,
+  `HOST_AUTH_UNAVAILABLE`, the truthful two-tier classification contract, dev-only loopback,
   unified Supported/Experimental/Detection-only tiers with `omp-structured-shot`
   Experimental, pure-Rust `PATH` discovery with login-shell opt-in, the single deadline,
   payload fidelity, the public adopter-friction API contracts, optional Nix limits and
@@ -448,7 +471,7 @@ generalized into the contract pages above or in `docs/`.
 |---|---|---|
 | `omp` agentic turn over 30s | passed | `EndTurn`, 45,558 ms, 43 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done` without escalation. Auth source: stored login/config; scrubbed-environment short turn also succeeded. |
 | `codex` agentic turn over 30s | passed | `EndTurn`, 163,880 ms, 31 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `NotObserved`, tree `ZombiesOnly`, cleanup `Done` without escalation. Auth source: stored login; `codex login status` reported logged in under caller and scrubbed environments. |
-| `dsh` agentic turn over 30s | blocked | Probe succeeded with `host_auth=supported`; open succeeded; turn refused `PROTOCOL_ERROR: DSH protocol request failed` in 2,349 ms with zero frames. Minimal-prompt retry produced the same refusal. Clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source indeterminate. A separate run against commit `485e23daa24e27d982ef8a9027d6ff5e5c0b99e8` reproduced the same DSH refusal, establishing a pre-existing host/driver limitation. |
+| `dsh` agentic turn over 30s | blocked | Probe succeeded with `HostAuthStatus::Ready`; open succeeded; turn refused `PROTOCOL_ERROR: DSH protocol request failed` in 2,349 ms with zero frames. Minimal-prompt retry produced the same refusal. Clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source indeterminate. A separate run against commit `485e23daa24e27d982ef8a9027d6ff5e5c0b99e8` reproduced the same DSH refusal, establishing a pre-existing host/driver limitation. |
 | `opencode` agentic turn over 30s | passed | `EndTurn`, 48,072 ms, 49 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source: caller environment for the configured ambient-home model; an isolated empty home with scrubbed environment completed a short turn through a host-owned/default path. |
 | `kimi` agentic turn over 30s | passed | `EndTurn`, 69,729 ms, 207 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source: stored login/config; scrubbed-environment short turn succeeded, while isolated empty home open refused. |
 | `pi` agentic turn over 30s | passed | `EndTurn`, 35,634 ms, 31 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source: caller-environment provider credential; scrubbed ambient environment and isolated empty home both returned `HOST_AUTH_UNAVAILABLE` in 13–14 ms. |
@@ -473,20 +496,24 @@ Retest aggregate: 4 scenarios, 4 passed, 0 failed, 0 not-run, 0 blocked.
 The `omp` and `codex` rows pass the retest criterion by recording exact evidence gaps;
 they do not claim deterministic `HOST_AUTH_UNAVAILABLE`.
 
-#### Structured-evidence-only `HOST_AUTH_UNAVAILABLE` classification
+#### Two-tier `HOST_AUTH_UNAVAILABLE` classification
 
-- Classify authentication failure only from structured upstream auth signals: ACP
-  `ErrorCode::AUTH_REQUIRED` (`-32000`), Codex structured `codexErrorInfo: unauthorized`
-  on a terminal turn error, non-retrying error notification, or JSON-RPC error data,
-  and explicit Pi missing-login/auth-rejection frames.
+- Strictly structured-code-only drivers: ACP maps only JSON-RPC `-32000 AuthRequired`;
+  Codex maps only structured `codexErrorInfo: unauthorized` from a terminal turn error,
+  non-retrying error notification or JSON-RPC error `data`. Neither reclassifies
+  arbitrary peer text or `TIMEOUT`.
+- Sanitized error-frame / drained-stderr drivers: explicit auth-rejection RPC error
+  frames (`pi-rpc`, `dsh`, `omp-rpc`) and bounded drained-stderr auth-failure
+  diagnostics (`dsh`, `omp-rpc`, `omp-structured-shot`) map to sanitized
+  `HOST_AUTH_UNAVAILABLE` with a constant per-host message and zero child output copied
+  into `Refused.message`.
+- `claude` has no auth-specific classifier yet; authentication failure can surface as
+  `PROTOCOL_ERROR` or `TIMEOUT`.
 - Never infer authentication failure from credential files, host-config inspection,
-  generic error text, process-exit text, or `TIMEOUT`.
-- ACP maps only structured `-32000 AuthRequired` to `HOST_AUTH_UNAVAILABLE`; other peer
-  errors remain sanitized `PROTOCOL_ERROR`, and ACP session-load refusals remain
-  `CapabilityUnproven` except for structured auth failure.
-- Successful probe, handshake or turn outcomes record readiness; `Unobserved` evidence
-  does not overwrite known state.
-- No credential-file probing or host-config inspection was added.
+  generic peer text, process-exit text or `TIMEOUT`; never echo child stderr, peer text,
+  argv, environment values or host paths into `Refused.message`.
+- Successful probe, handshake or turn outcomes record `HostAuthStatus::Ready`;
+  `Unobserved` evidence does not overwrite known state.
 
 #### Observed live limits and known issues from this log
 
@@ -504,13 +531,13 @@ they do not claim deterministic `HOST_AUTH_UNAVAILABLE`.
   (`NotObserved` / `ZombiesOnly`); the original `codex` turn completed in 163,880 ms.
   Timeouts must not be reclassified as authentication failure.
 - `dsh` remained blocked at the agentic-turn step in the initial installed-host run
-  despite a successful probe (`host_auth=supported`) and open, with
+  despite a successful probe (`HostAuthStatus::Ready`) and open, with
   `PROTOCOL_ERROR: DSH protocol request failed` after 2,349 ms and clean reclaim; the
   same refusal reproduced on commit `485e23daa24e27d982ef8a9027d6ff5e5c0b99e8`. Its
   auth source was indeterminate in that run. Environment-key-only providers such as
-  `pi` and `dsh deepseek-official` work when the caller environment supplies auth; when
-  neither caller environment nor stored login supplies auth, the kernel returns
-  sanitized `HOST_AUTH_UNAVAILABLE` with an actionable hint.
+  `pi` and `dsh deepseek-official` work when the caller environment supplies auth;
+  recognized authentication failures return sanitized `HOST_AUTH_UNAVAILABLE` with an
+  actionable hint.
 - `claude` was absent on the verification workstation (`command -v claude` empty;
   discovery verdict `not_installed`) and is explicitly recorded as absent rather than
   passed or failed.

@@ -213,7 +213,9 @@ closed with zero prompt writes and zero frames.
   `supports_model_selection()` is `true` (`codex`, `omp-structured-shot`, `dsh`,
   `claude`; `acp`, `omp-rpc` and `pi-rpc` report `false` for `0.1.0`). A provider
   override additionally requires `supports_model_provider()` (`codex`,
-  `omp-structured-shot`, `dsh`).
+  `omp-structured-shot`, `dsh`). Codex catalogs read real host provider IDs through
+  `modelProvider/list` plus paginated `model/list`, with a `-32601` fallback to
+  `config/read`; no synthetic `codex` provider is emitted.
 - `SessionOptions::timeout` is the sole overall turn deadline for hub, Native Shell and
   direct `Driver::open` calls. A zero timeout or unrepresentable checked deadline
   returns `INVALID_INPUT`; any positive `Duration` is accepted with no fixed upper cap.
@@ -229,11 +231,12 @@ closed with zero prompt writes and zero frames.
   `cwd` to `hub.open_session` uses `hub.cwd()`; missing or non-directory paths return
   `INVALID_INPUT`.
 - `PermissionMode` is closed: `DenyAll` (default), `AllowAll` and `Default`. `Default`
-  defers to the host's own permission behavior and is accepted by every driver;
-  `AllowAll` on an `agentic` session requires `permission_policy` support (`acp`,
-  `codex`) and otherwise returns `UNSUPPORTED` before spawn. On non-agentic profiles
-  `AllowAll`, `resume` and MCP servers return `INVALID_INPUT`; `DenyAll` and `Default`
-  are accepted.
+  is accepted by every driver. ACP fails closed by selecting a reject option, or
+  cancelling when no reject option is offered; native drivers preserve host/SDK
+  default behavior. `AllowAll` on an `agentic` session requires `permission_policy`
+  support (`acp`, `codex`) and otherwise returns `UNSUPPORTED` before spawn. On
+  non-agentic profiles `AllowAll`, `resume` and MCP servers return `INVALID_INPUT`;
+  `DenyAll` and `Default` are accepted.
 
 ## Frame sinks and outcomes
 
@@ -396,9 +399,19 @@ injects, forwards, accepts through views, or logs provider API keys or credentia
 environment values. Production driver children inherit the caller process environment
 unchanged by default — no `env_clear()` or allowlist isolation — so callers own
 environment hygiene. Environment-key-only providers such as `pi` and
-`dsh deepseek-official` work when the caller environment supplies auth; otherwise the
-kernel returns sanitized `HOST_AUTH_UNAVAILABLE` with an actionable hint. This changes
-`0.1.0-alpha.0` behavior (`env_clear()` plus a non-secret allowlist). See
+`dsh deepseek-official` work when the caller environment supplies auth. Recognized
+authentication failures return sanitized `HOST_AUTH_UNAVAILABLE` with a constant
+per-host message and no child output copied into `Refused.message`. `acp` and `codex`
+classify only structured codes; `pi-rpc`, `dsh` and `omp-rpc` classify explicit
+auth-rejection RPC error frames, and `dsh`, `omp-rpc` and `omp-structured-shot` also
+classify bounded drained-stderr auth-failure diagnostics. `claude` has no auth-specific
+classifier yet. Installed `omp` ACP can remain `PROTOCOL_ERROR` and installed `codex`
+can remain `TIMEOUT`; these are host limitations, not passes. No driver inspects
+credential or host config files to guess auth, reclassifies `TIMEOUT`, or echoes child
+stderr, peer text, argv, environment values or host paths into `Refused.message`. Rust
+and Native Shell use `HostAuthStatus::{Unobserved, Ready, Unavailable}`, and Rust
+exposes `AgentsHub::host_auth_status_for`. This changes `0.1.0-alpha.0` behavior
+(`env_clear()` plus a non-secret allowlist). See
 [concepts and security](concepts-and-security.md#credentials-and-process-environment).
 
 ## Run the repository example
