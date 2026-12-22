@@ -160,8 +160,12 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
   `ProfileBindingAdaptation.host_auth`, and the Native Shell projection, use
   `HostAuthStatus::{Unobserved, Ready, Unavailable}`; public
   `AgentsHub::host_auth_status_for(runtime, profile)` returns the recorded state.
-  Successful probe, handshake or turn outcomes record readiness, and `Unobserved`
-  never overwrites known state. Classification has two tiers: strictly
+  A probe records the `host_auth` status carried by its report: built-in `dsh` and
+  `omp-rpc` probes report `Ready`; `acp`, `codex`, `claude`, `pi-rpc` and
+  `omp-structured-shot` probes report `Unobserved`. A successful auth-dependent
+  `EndTurn` or attestation records `Ready`; successful `open_session` records no auth
+  state. `Unobserved` never overwrites recorded `Ready` or `Unavailable`.
+  Classification has two tiers: strictly
   structured-code-only `acp`/`codex` map only ACP `-32000 AuthRequired` and Codex
   structured `codexErrorInfo: unauthorized` from a terminal turn error, non-retrying
   error notification or JSON-RPC error `data`; sanitized error-frame / drained-stderr
@@ -512,8 +516,13 @@ they do not claim deterministic `HOST_AUTH_UNAVAILABLE`.
 - Never infer authentication failure from credential files, host-config inspection,
   generic peer text, process-exit text or `TIMEOUT`; never echo child stderr, peer text,
   argv, environment values or host paths into `Refused.message`.
-- Successful probe, handshake or turn outcomes record `HostAuthStatus::Ready`;
-  `Unobserved` evidence does not overwrite known state.
+- A probe records the `host_auth` status carried by its report: built-in `dsh` and
+  `omp-rpc` probes report `HostAuthStatus::Ready`; `acp`, `codex`, `claude`,
+  `pi-rpc` and `omp-structured-shot` probes report `HostAuthStatus::Unobserved`. A
+  successful auth-dependent `EndTurn` or attestation records
+  `HostAuthStatus::Ready`; successful `open_session` records no auth state.
+  `HostAuthStatus::Unobserved` never overwrites recorded `HostAuthStatus::Ready` or
+  `HostAuthStatus::Unavailable`.
 
 #### Observed live limits and known issues from this log
 

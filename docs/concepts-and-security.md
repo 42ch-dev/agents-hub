@@ -85,9 +85,12 @@ handshake or turn outcomes and reports evidence per runtime binding:
   `Refused.message`.
 
 Environment-key-only providers such as `pi` and `dsh deepseek-official` work when the
-caller environment supplies auth. A successful probe, handshake or turn moves the
-binding to `Ready`; `Unobserved` never overwrites recorded `Ready` or `Unavailable`
-evidence.
+caller environment supplies auth. A probe records the `host_auth` status carried by
+its report: built-in `dsh` and `omp-rpc` probes report `Ready`; `acp`, `codex`,
+`claude`, `pi-rpc` and `omp-structured-shot` probes report `Unobserved`. A successful
+auth-dependent `EndTurn` or attestation records `Ready`; successful `open_session`
+records no auth state. `Unobserved` never overwrites recorded `Ready` or
+`Unavailable`.
 
 ### MCP `env_keys` is a separate contract
 

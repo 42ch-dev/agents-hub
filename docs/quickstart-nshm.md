@@ -186,8 +186,13 @@ try {
 - `CapabilitySupport` wire levels are `"supported"`, `"not_implemented"`,
   `"protocol_unsupported"` and `"unobserved"`; capability support levels are separate
   from `HostAuthStatus` (`"unobserved"`, `"ready"`, `"unavailable"`). `hostAuth` is
-  `unobserved` before any probe, handshake or turn evidence, `ready` after a successful
-  one, and `unavailable` once host authentication is proven to fail. Authentication
+  `unobserved` before any probe, handshake or turn evidence. A probe records the
+  `host_auth` status carried by its report: built-in `dsh` and `omp-rpc` probes report
+  `ready`; `acp`, `codex`, `claude`, `pi-rpc` and `omp-structured-shot` probes report
+  `unobserved`. Successful auth-dependent `EndTurn` or attestation records `ready`;
+  successful `open_session` records no auth state. `unavailable` means host
+  authentication is proven to fail, and `unobserved` never overwrites recorded
+  `ready` or `unavailable`. Authentication
   unavailability is never `CapabilitySupport::ProtocolUnsupported`; the Rust kernel
   exposes the same status through `AgentsHub::host_auth_status_for`. Recognized
   authentication failures reject with `HOST_AUTH_UNAVAILABLE` and a constant per-host
