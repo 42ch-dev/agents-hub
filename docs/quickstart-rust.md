@@ -123,7 +123,7 @@ On non-agentic profiles, `AllowAll`, `resume`, and MCP servers return `INVALID_I
 - `SessionOptions.timeout` is the sole overall turn deadline for hub, Native Shell, and direct `Driver::open` calls. Use `.with_timeout(Some(Duration::from_secs(120)))`. Zero or unrepresentable durations return `INVALID_INPUT`. Any positive `Duration` is accepted with no fixed upper cap. Drivers keep separate protocol-step budgets for handshake, cancel, and close. `StructuredShotTask` has no per-task deadline field.
 - `SessionOptions.model` is `Option<ModelSelection>`. Build one with `ModelSelection::new(model_id).with_provider(Some("catalog-provider".to_owned()))`. An omitted provider (`None`) selects the runtime default.
 - Model selection is admitted on `agentic` and `structured_shot` and rejected with `INVALID_INPUT` on `pure_reasoning`. It requires `supports_model_selection()` to be true, which holds for `codex`, `omp-structured-shot`, `dsh`, and `claude`. A provider override also requires `supports_model_provider()` (`codex`, `omp-structured-shot`, and `dsh`).
-- A provider override must be an exact catalog provider ID, and an unsafe or unknown catalog name returns `INVALID_INPUT`. Codex catalogs query `modelProvider/list` and paginated `model/list`, falling back once to `config/read` on `-32601`. Provider IDs always come from the host.
+- A provider override must be an exact catalog provider ID. Unsafe or malformed catalog names return `INVALID_INPUT` at admission; unknown provider IDs are deferred to driver-side handling. Codex catalogs query `modelProvider/list` and paginated `model/list`, falling back once to `config/read` on `-32601`. Provider IDs always come from the host.
 
 ## Stream frames and handle refusals
 

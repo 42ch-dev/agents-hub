@@ -167,7 +167,7 @@ const session = await hub.openSession(runtime, {
 - `resume` must be 1 to 512 ASCII graphic bytes (`0x21..=0x7e`) and requires the driver's `resume` support level to be `"supported"`. `acp`, `claude`, and `codex` support resume.
 - `McpServerView.transport` is `"stdio"`, `"http"`, or `"sse"`. Stdio servers use `program`, `args`, and `envKeys`. HTTP and SSE servers use `url`.
 - `envKeys` carries variable names only, and values are read from the hub process for that MCP child at spawn. Values never cross the Native Shell boundary.
-- Limits match the Rust kernel: at most 16 unique lowercase names matching `[a-z0-9][a-z0-9-_]*`, bounded args and URLs, bare program names or trust-verified absolute paths, and URLs without userinfo or fragments. Violations throw `INVALID_INPUT`.
+- Limits match the Rust kernel: at most 16 unique lowercase names matching `[a-z0-9][a-z0-9-_]*`, bounded args and URLs, bare program names or trust-verified absolute paths, and URLs without userinfo or fragments. Format and limit violations throw `INVALID_INPUT`; an absolute program that is not trust-verified throws `UNTRUSTED_FILE`.
 - A driver whose `mcp_injection` support is not `"supported"` throws `UNSUPPORTED` when `mcpServers` is non-empty. Codex accepts stdio MCP only, and `dsh` does not support MCP injection. Check [driver capability support levels](supported-harnesses.md#driver-capability-support-levels) before enabling these options.
 
 ## Register a custom ACP agent
