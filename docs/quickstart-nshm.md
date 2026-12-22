@@ -85,7 +85,7 @@ If `request.profile` is present and differs from the session's bound profile, `s
 
 ## Set permission modes
 
-`permissionMode` is `"denyAll"` (default when omitted), `"allowAll"`, or `"default"`. All three values are accepted by every driver at open time.
+`permissionMode` is `"denyAll"` (default when omitted), `"allowAll"`, or `"default"`. `"denyAll"` and `"default"` are accepted by every driver at open time; `"allowAll"` is accepted at open only for `acp` and `codex` on an `agentic` session, and other drivers return `UNSUPPORTED` before spawn. Behavior differs by driver family.
 
 - `"denyAll"` rejects every permission request the driver routes.
 - `"allowAll"` on an `agentic` session requires `capabilities.permissionPolicy` (`acp` and `codex` support it) and otherwise throws `UNSUPPORTED` before spawn.

@@ -110,7 +110,7 @@ Build a `StructuredShotTask::new(prompt, output_schema)` and pass `TurnRequest::
 
 ## Set permission modes
 
-`PermissionMode` has three variants: `DenyAll` (the default), `AllowAll`, and `Default`. Every driver accepts all three at open time, and behavior differs by driver family.
+`PermissionMode` has three variants: `DenyAll` (the default), `AllowAll`, and `Default`. `DenyAll` and `Default` are accepted by every driver at open time; `AllowAll` is accepted at open only for `acp` and `codex` on an `agentic` session, and other drivers return `UNSUPPORTED` before spawn. Behavior differs by driver family.
 
 - `DenyAll` rejects every permission request the driver routes.
 - `AllowAll` accepts permission requests the driver routes. On an `agentic` session, it requires `driver.declared().permission_policy` (`acp` and `codex` declare it) and otherwise returns `UNSUPPORTED` before spawn.
@@ -182,9 +182,9 @@ let options = SessionOptions::new(cwd)
     ]);
 ```
 
-- `resume` takes 1 to 512 ASCII graphic bytes (`0x21..=0x7e`). It requires `support().resume == CapabilitySupport::Supported`, otherwise admission returns `UNSUPPORTED`. `acp`, `claude`, and `codex` support resume, while `dsh`, `omp-rpc`, and `pi-rpc` do not.
+- `resume` takes 1 to 512 ASCII graphic bytes (`0x21..=0x7e`). It requires `support().resume == CapabilitySupport::Supported`, otherwise admission returns `UNSUPPORTED`. `acp`, `claude`, and `codex` support resume, while `dsh`, `omp-rpc`, `omp-structured-shot`, and `pi-rpc` do not.
 - `McpTransport` is `Stdio { command, args, env_keys }`, `Http { url }`, or `Sse { url }`. `env_keys` lists environment variable names only, and values are read from the hub process for that MCP child at spawn.
-- `validate_mcp_server` enforces at most 16 unique lowercase server names matching `[a-z0-9][a-z0-9-_]*`, bounded `args` and `env_keys`, bare program names or trust-verified absolute paths, and `http` or `https` URLs without userinfo or fragments. Violations return `INVALID_INPUT`.
+- `validate_mcp_server` validates one server: a lowercase name matching `[a-z0-9][a-z0-9-_]*`, bounded `args` and `env_keys`, bare program names or trust-verified absolute paths, and `http` or `https` URLs without userinfo or fragments. Session admission (`validate_mcp_servers`) separately enforces at most 16 servers with unique names. Format violations return `INVALID_INPUT`, while an untrusted absolute `program` returns `UNTRUSTED_FILE`.
 - Non-empty `mcp_servers` requires `support().mcp_injection == CapabilitySupport::Supported`, or admission returns `UNSUPPORTED`. Codex accepts stdio MCP only, and `dsh` does not support MCP injection.
 
 ## Register a custom ACP agent
