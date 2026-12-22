@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agents_hub::supervise::{
     AbortObservation, Cleanup, LeaderExit, LeaderState, ReclaimBudget, ReclaimClass, ReclaimProof,
@@ -19,16 +19,28 @@ const LEADER_EXITS_CHILD_IGNORES_TERM: &str =
     "#!/bin/sh\ntrap '' TERM\n/bin/sleep 30 &\n: > ready\nexit 0\n";
 const TERM_IGNORING_LEADER: &str = "#!/bin/sh\ntrap '' TERM\n: > ready\nexec /bin/sleep 30\n";
 const STDIN_READER: &str = "#!/bin/sh\nread -r line || true\nexec /bin/sleep 30\n";
+// The all-features lib run executes many process fixtures in parallel. Fork/exec
+// scheduling on CI can exceed the old two-second polling budget without any
+// script failure, so keep a firm but realistic readiness deadline.
+const READY_BUDGET: Duration = Duration::from_secs(10);
 
 async fn wait_ready(dir: &TempDir) {
     let marker = dir.path().join("ready");
-    for _ in 0..400 {
+    let deadline = Instant::now() + READY_BUDGET;
+    loop {
         if marker.exists() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
     }
-    panic!("staged script never reached its trap");
+    panic!(
+        "staged script never reached its trap within {READY_BUDGET:?}: {}",
+        marker.display()
+    );
 }
 
 fn stage(dir: &TempDir, name: &str, script: &str) -> PathBuf {
