@@ -165,11 +165,11 @@ Call shapes:
   per capability), `pureReasoningSupport` (`PureReasoningSupportView { zeroToolSeal,
   destinationAttestation }`), `structuredShotSupport` (`StructuredShotSupportView
   { outputSchema }`) and `hostAuth` (`"unobserved" | "ready" | "unavailable"`).
-  Profile-scoped inspection resolves the verified binding owning `profile`, then
-  the driver matching that binding transport by `same_transport`; a missing
-  binding, missing driver or driver profile refusal throws `UNSUPPORTED` (an
-  unissued handle throws `UNKNOWN_RUNTIME`). `unobserved` means declared by the
-  driver but not confirmed on this host, not a failure; hard probe failures or
+  Profile-scoped inspection resolves the verified binding owning `profile`; only a
+  profile with no binding row throws `UNSUPPORTED` (an unissued handle throws
+  `UNKNOWN_RUNTIME`). A missing or non-admitting driver returns an `unadapted`
+  row with `driver: null` and all-`unobserved` support. `unobserved` means declared
+  by the driver but not confirmed on this host, not a failure; hard probe failures or
   untrusted files remain `probe_failed` adaptations or probe refusals. A `ready`
   `ProfileBindingView` row means a verified installed runtime, a registered driver
   for the binding transport and a driver admitting that profile, not that every
