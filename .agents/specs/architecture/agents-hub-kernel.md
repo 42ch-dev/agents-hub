@@ -138,9 +138,17 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `stderr` without copying it into messages. ACP maps only the structured
   `-32000 AuthRequired` error to `HOST_AUTH_UNAVAILABLE`; Codex maps only
   `codexErrorInfo: unauthorized` carried by a terminal turn error, a non-retrying
-  error notification, or JSON-RPC error data. Arbitrary peer text, process-exit
-  text and timeouts remain protocol/timeout outcomes because they do not prove
-  authentication failure. Successful turns update readiness for every
+  error notification, or JSON-RPC error data. The covered structured/documented
+  paths remain ACP `-32000 AuthRequired`, Codex `codexErrorInfo: unauthorized`,
+  and Pi RPC's explicit missing-login `prompt` error frame; outside those paths,
+  arbitrary peer text, process-exit text and timeouts remain protocol/timeout
+  outcomes because they do not prove authentication failure, and the kernel
+  never inspects credential files. Observed installed-host limitations are disclosed: `omp` ACP
+  returns generic `PROTOCOL_ERROR` in about 2 ms with no structured auth code,
+  `codex` returns `TIMEOUT` after 80–90 s with no structured unauthorized event,
+  and `pi` returns deterministic `HOST_AUTH_UNAVAILABLE`; classification is
+  structured-evidence-only with no auth-text guessing, timeout reclassification
+  or credential-file inspection. Successful turns update readiness for every
   auth-dependent driver; a non-auth-dependent success and `Unobserved` evidence
   never overwrite recorded state. Security disclosure: `agents-hub`
   inherits the caller process environment on every driver spawn and does not
@@ -279,6 +287,12 @@ fixture test plans and raw measurement logs live with the code or local evidence
   `Driver::supports_model_provider()` are the sources of truth for binding-view
   model selection, and host authentication is reported separately through
   `host_auth`/`HostAuthStatus` after probe, handshake or turn evidence.
+  `HOST_AUTH_UNAVAILABLE` classification stays structured-evidence-only (ACP
+  `-32000 AuthRequired`, Codex `codexErrorInfo: unauthorized`, Pi RPC explicit
+  missing-login `prompt` error frame); observed hosts that return generic
+  `PROTOCOL_ERROR` (`omp` ACP, about 2 ms), `TIMEOUT` (`codex`, 80–90 s), or
+  deterministic `HOST_AUTH_UNAVAILABLE` (`pi`) remain honestly classified without
+  auth-text guessing, timeout reclassification or credential-file inspection.
   `Driver::structured_shot_support()` has exactly one field. No `DriverId` branch
   or per-profile `required_capabilities()` comparison may replace binding and
   driver admission.

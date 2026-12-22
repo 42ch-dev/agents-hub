@@ -71,9 +71,18 @@ structured `codexErrorInfo: unauthorized` evidence from terminal turn errors and
 JSON-RPC error data. Peer text and timeouts alone are not authentication evidence.
 The Pi RPC driver classifies a missing-login `prompt` rejection as
 `HOST_AUTH_UNAVAILABLE` rather than `PROTOCOL_ERROR`, reports its host-auth status
-per runtime, and drains the child `stderr` it pipes. Successful turns move every
-auth-dependent driver to ready; non-auth-dependent successes and `Unobserved`
-evidence leave the recorded state unchanged.
+per runtime, and drains the child `stderr` it pipes. Classification is
+structured-evidence-only: the covered paths are ACP `-32000 AuthRequired`, Codex
+`codexErrorInfo: unauthorized` (terminal turn error, non-retrying error
+notification, or JSON-RPC error data), and Pi RPC's explicit missing-login `prompt`
+error frame; outside those documented paths, peer text, process-exit text and
+timeouts are not reclassified, and the kernel never inspects credential files.
+Observed installed-host limitations
+are disclosed: `omp` ACP returns a generic `PROTOCOL_ERROR` in about 2 ms with no
+structured auth code, `codex` returns `TIMEOUT` after 80–90 s with no structured
+unauthorized event, and `pi` returns deterministic `HOST_AUTH_UNAVAILABLE`.
+Successful turns move every auth-dependent driver to ready; non-auth-dependent
+successes and `Unobserved` evidence leave the recorded state unchanged.
 
 ## Sessions, timeouts and model selection
 
