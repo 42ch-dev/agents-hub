@@ -147,9 +147,8 @@ the release verification log, not these contract pages.
   PowerShell or `cmd` probe.
 - **Optional Nix container-mode tooling is deferred.** `flake.nix` pins a fenix Rust
   `1.97.0` toolchain source, but no committed `flake.lock` exists and `nix develop` is
-  unvalidated. Under an Owner-delegated ruling this is an explicit post-0.1.0 residual
-  for optional container-mode use only, not a crate-publish dependency; do not rely on
-  a locked or validated Nix shell.
+  unvalidated. This is an explicit post-0.1.0 deferral for optional container-mode use
+  only, not a crate-publish dependency; do not rely on a locked or validated Nix shell.
 
 See [docs/hosts-and-platforms.md](docs/hosts-and-platforms.md) for per-crate
 version/feature facts, platform support, optional Nix limitations and workbench details.

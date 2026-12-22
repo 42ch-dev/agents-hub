@@ -66,22 +66,22 @@ shell by default. There is no PowerShell or `cmd` probe.
 ### Optional Nix container-mode tooling
 
 `flake.nix` pins a fenix Rust `1.97.0` toolchain source, but **no committed
-`flake.lock` exists and `nix develop` is unvalidated**. Under an Owner-delegated ruling
-this is an explicit post-0.1.0 deferred residual for optional container-mode tooling
-only; it is not a crate-publish dependency and must not be described as a locked or
-validated Nix shell. The `container` mode of the real-binary matrix relies on that
-optional tooling and remains a deferred path.
+`flake.lock` exists and `nix develop` is unvalidated**. This is an explicit post-0.1.0
+deferral for optional container-mode tooling only; it is not a crate-publish
+dependency and must not be described as a locked or validated Nix shell. The
+`container` mode of the real-binary matrix relies on that optional tooling and remains
+a deferred path.
 
 ## Release verification
 
 The dated `0.1.0` verification log and known issues are recorded in
-[CHANGELOG.md](../CHANGELOG.md). The log preserves the final installed-host evidence
-on macOS `arm64` (8 determinate scenarios: 7 passed, 1 honestly blocked, 0 failed,
-0 not-run; 4 targeted host-auth retest scenarios passed, two recording disclosed
-evidence gaps), the reused integrated Track A evidence (733 workspace tests passed,
-0 failed, 4 expected ignored; 11/11 per-feature clippy configurations for each
-published crate; warning-free rustdoc; measured MSRVs `1.89` and `1.97`), and the
-explicit gaps.
+[CHANGELOG.md](../CHANGELOG.md). The log preserves installed-host evidence on macOS
+`arm64` (8 determinate scenarios: 7 passed, 1 honestly blocked, 0 failed, 0 not-run;
+4 targeted host-auth retest scenarios passed, two recording disclosed evidence gaps),
+workspace verification for commit `11962fa4b2f05a938174fabf7988bfd82f06783d` (733
+workspace tests passed, 0 failed, 4 expected ignored; 11/11 per-feature clippy
+configurations for each published crate; warning-free rustdoc; measured MSRVs `1.89`
+and `1.97`), and the explicit gaps.
 
 Authentication failure classification is structured-evidence-only: `HOST_AUTH_UNAVAILABLE`
 is emitted only from structured upstream auth signals, never from credential files,

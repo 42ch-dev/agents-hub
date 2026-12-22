@@ -122,9 +122,8 @@ CI 不运行真实 harness 二进制。带日期的实机验证结果属于发�
 - Shell 发现使用纯 Rust 扫描调用方 `PATH`。可选登录 shell 探测仅在显式主动选择时覆盖
   `zsh`、`bash`、`fish`，并以 `/bin/sh` 作为回退；不探测 PowerShell 或 `cmd`。
 - **可选 Nix 容器模式工具已推迟。** `flake.nix` 固定了 fenix Rust `1.97.0` 工具链源，
-  但没有提交 `flake.lock`，且 `nix develop` 未经验证。在 Owner 委托裁决下，这是仅影响
-  可选容器模式工具、不影响 crate 发布的显式 post-0.1.0 残留；不要依赖已锁定或已验证的
-  Nix shell。
+  但没有提交 `flake.lock`，且 `nix develop` 未经验证。这是仅影响可选容器模式工具、
+  不影响 crate 发布的显式 post-0.1.0 延期；不要依赖已锁定或已验证的 Nix shell。
 
 每 crate 版本/feature 事实、平台支持、可选 Nix 限制与 workbench 细节见
 [docs/hosts-and-platforms.md](docs/hosts-and-platforms.md)。

@@ -41,11 +41,12 @@ Opening a session for a runtime whose driver feature is not enabled returns
 
 ## Minimal flow
 
-This follows `crates/agents-hub/examples/discover_and_run.rs`. `ProbeEnv::current()`
-replaces a hand-built UID/environment tuple and `hub.discover_default()` scans the
-caller environment; a bare `Vec<TurnFrame>` implements `FrameSink` so no manual sink
-type is needed. The example selects a supported profile, probes, opens one session,
-runs one turn into a frame vector, and closes with a reclaim proof.
+`crates/agents-hub/examples/discover_and_run.rs` only discovers installed harnesses,
+selects a supported profile, probes, opens one session and closes it with a reclaim
+proof; it never sends a turn or touches credentials. The snippet below extends that
+flow with `ProbeEnv::current()`, `hub.discover_default()` and one turn into a
+`Vec<TurnFrame>` sink, then closes with a reclaim proof. A bare `Vec<TurnFrame>`
+implements `FrameSink`, so no manual sink type is needed.
 
 ```rust
 use std::time::Duration;
@@ -111,6 +112,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "{name}: pure_reasoning needs an explicit consent Destination; \
                      see the PureReasoning section below"
                 );
+                let proof = session.close().await?;
+                println!("{name}: reclaim class {:?}", proof.class());
+                continue;
+            }
+            _ => {
+                println!("{name}: unsupported profile {profile:?}; skipping");
                 let proof = session.close().await?;
                 println!("{name}: reclaim class {:?}", proof.class());
                 continue;

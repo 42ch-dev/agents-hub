@@ -7,11 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.0] - 2026-12-22
 
-Release notes prepared 2026-12-22 for the `0.1.0` root-cause release. `0.1.0` is not
-tagged or published by this changelog change. Notes are organized by published crate
-(`agents-hub`, `agents-hub-nshm`); Workbench, example and non-published test-crate
-changes are kept separate from library consumer changes. The dated verification log
-and known issues follow the crate notes.
+Release notes prepared 2026-12-22 for the `0.1.0` release. `0.1.0` is not tagged or
+published by this changelog change. Notes are organized by published crate
+(`agents-hub`, `agents-hub-nshm`); Workbench, example and development-only changes are
+kept separate from library consumer changes. The dated verification log and known
+issues follow the crate notes.
 
 Permanent priority: minimize third-party library adopter friction; never burden
 integrators for internal ceremony or speculative defensive rules. This is why
@@ -362,7 +362,10 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
   safety net for unreclaimed process trees while still requiring callers to await
   `close()` and inspect the `ReclaimProofView`.
 
-### Workbench and examples (non-published)
+### Workbench and examples
+
+These workspace apps, examples and development-only crates are not separate published
+library crates; they are listed apart from the published crate notes.
 
 - The desktop Workbench (`apps/workbench`, Native Shell 0.10 app
   `dev.42ch.agents-hub.workbench`) uses unified `hub.inspectProfile(runtime, profile)`,
@@ -381,12 +384,15 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
   `examples/mind-viewer-pure-reasoning`, `examples/mstar-factory-desktop`,
   `fixtures/agents-hub-consumer`) migrate to v2 profile-scoped bindings, unified
   inspection, `PermissionMode`, `StructuredShot`, and the non-published development
-  seam. `discover_and_run` uses `ProbeEnv::current()`, `hub.discover_default()` and a
-  `Vec<TurnFrame>` sink.
-- Workbench and consumer verification recorded in Track A evidence: `nsh check`
-  produced no type errors and `nsh test --release` passed 72/72 tests; fixture,
-  conformance, loopback and latency harnesses stay in non-published crates and are not
-  published in `agents-hub` or `agents-hub-nshm`.
+  seam. `discover_and_run` discovers with a constructed `ProbeEnv`, selects a supported
+  profile, probes, opens one session and closes it with a reclaim proof; it does not
+  send a turn or touch credentials. The Rust quickstart extends that flow with
+  `ProbeEnv::current()`, `hub.discover_default()`, a `Vec<TurnFrame>` sink and one turn.
+- Workbench and consumer verification for commit
+  `11962fa4b2f05a938174fabf7988bfd82f06783d`: `nsh check` produced no type errors and
+  `nsh test --release` passed 72/72 tests; fixture, conformance,
+  loopback and latency harnesses stay in non-published crates and are not published in
+  `agents-hub` or `agents-hub-nshm`.
 
 ### Documentation
 
@@ -396,8 +402,8 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
   `HOST_AUTH_UNAVAILABLE`, structured-evidence-only classification, dev-only loopback,
   unified Supported/Experimental/Detection-only tiers with `omp-structured-shot`
   Experimental, pure-Rust `PATH` discovery with login-shell opt-in, the single deadline,
-  payload fidelity, M1–M9/S1–S4/S6 adopter contracts, optional Nix limits and the
-  `0.2.0` `agents-hub-nshm-testing` plan.
+  payload fidelity, the public adopter-friction API contracts, optional Nix limits and
+  the `0.2.0` `agents-hub-nshm-testing` plan.
 - Removed obsolete published fixture/test-seam documentation and custom-ACP `env_keys`
   residue from READMEs and quickstarts; added the permanent adopter-friction priority
   and simplified Rust/Native Shell quickstarts (`ProbeEnv::current()`,
@@ -406,20 +412,19 @@ the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
 
 ### Verification log and known issues — 2026-12-22
 
-Recorded 2026-12-22 from the final A-CP4 installed-host evidence and targeted
-host-auth retest. Host-specific results and limits appear only in this dated log and
-are not generalized into the contract pages above or in `docs/`.
+Recorded 2026-12-22 from the final installed-host evidence and targeted host-auth
+retest. Host-specific results and limits appear only in this dated log and are not
+generalized into the contract pages above or in `docs/`.
 
 #### Provenance and method
 
-- Original AC-8 target build/ref: `2678d97f33f493e014661a9aeb56a380194ff664`.
+- Installed-host verification build/ref: `2678d97f33f493e014661a9aeb56a380194ff664`.
 - Targeted host-auth retest build/ref: `5a5526ae2dfa9e3ffe53cad2a448cd3ade018809`.
-- Final Track A head: `11962fa4b2f05a938174fabf7988bfd82f06783d` (final PR head; later
-  merge commit `decd1d4c708f70f249896bdac0b488d5bed1ca8e`). It adds the reap-aware
+- Final verification commit: `11962fa4b2f05a938174fabf7988bfd82f06783d` (merged at
+  `decd1d4c708f70f249896bdac0b488d5bed1ca8e`). It adds the reap-aware
   `TreeGuard::drop` fix, exact-line documentation synchronization and test-only clippy
   cleanup after the retest; installed-host protocol, auth-classification and public API
-  code did not change. This release-content branch is rebased on that merge at
-  `fc900c60913e369f9c35dfaf1bedb4f40fe73676`.
+  code did not change.
 - Platform: local macOS workstation, `Darwin 25.6.0 arm64`. One host scenario ran at a
   time. Scratch Rust binaries outside the repository linked to the target `agents-hub`
   crate and called public discovery, probe and session APIs; no repository product file
@@ -438,23 +443,23 @@ are not generalized into the contract pages above or in `docs/`.
   private home path. Both scans reported zero secret-value matches and zero
   private-home-path occurrences.
 
-#### Original AC-8 installed-host scenarios
+#### Installed-host scenarios
 
 | Scenario | Outcome | Observed result |
 |---|---|---|
 | `omp` agentic turn over 30s | passed | `EndTurn`, 45,558 ms, 43 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done` without escalation. Auth source: stored login/config; scrubbed-environment short turn also succeeded. |
 | `codex` agentic turn over 30s | passed | `EndTurn`, 163,880 ms, 31 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `NotObserved`, tree `ZombiesOnly`, cleanup `Done` without escalation. Auth source: stored login; `codex login status` reported logged in under caller and scrubbed environments. |
-| `dsh` agentic turn over 30s | blocked | Probe succeeded with `host_auth=supported`; open succeeded; turn refused `PROTOCOL_ERROR: DSH protocol request failed` in 2,349 ms with zero frames. Minimal-prompt retry produced the same refusal. Clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source indeterminate. A later Base comparison reproduced the same DSH refusal, establishing a pre-existing host/driver limitation rather than a checkpoint regression. |
+| `dsh` agentic turn over 30s | blocked | Probe succeeded with `host_auth=supported`; open succeeded; turn refused `PROTOCOL_ERROR: DSH protocol request failed` in 2,349 ms with zero frames. Minimal-prompt retry produced the same refusal. Clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source indeterminate. A separate run against commit `485e23daa24e27d982ef8a9027d6ff5e5c0b99e8` reproduced the same DSH refusal, establishing a pre-existing host/driver limitation. |
 | `opencode` agentic turn over 30s | passed | `EndTurn`, 48,072 ms, 49 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source: caller environment for the configured ambient-home model; an isolated empty home with scrubbed environment completed a short turn through a host-owned/default path. |
 | `kimi` agentic turn over 30s | passed | `EndTurn`, 69,729 ms, 207 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source: stored login/config; scrubbed-environment short turn succeeded, while isolated empty home open refused. |
 | `pi` agentic turn over 30s | passed | `EndTurn`, 35,634 ms, 31 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source: caller-environment provider credential; scrubbed ambient environment and isolated empty home both returned `HOST_AUTH_UNAVAILABLE` in 13–14 ms. |
 | Auth-source and missing-auth disclosure | passed | Per-host auth source was recorded. Missing-auth `pi` returned deterministic `HOST_AUTH_UNAVAILABLE` with an actionable message mentioning `pi /login`, host configuration or caller environment, zero frames, clean reclaim and zero secret values. ACP hosts under missing-auth isolation returned sanitized `PROTOCOL_ERROR: ACP peer returned an error`; `codex` returned `TIMEOUT`. |
 | Absent `claude` and accurate `pi` evidence | passed | `claude` absence was explicit: `command -v claude` empty and discovery verdict `not_installed`. `pi 1.10.0` was installed, discovered, probed, completed an agentic turn over 30 seconds with caller-environment auth, and returned deterministic `HOST_AUTH_UNAVAILABLE` under missing auth. |
 
-Original AC-8 aggregate: 8 assigned scenarios, 8 determinate outcomes — 7 passed,
-1 honestly blocked (`dsh`), 0 failed, 0 not-run. `omp`, `codex`, `opencode`, `kimi`
-and `pi` completed turns over 30 seconds with clean reclaim; `claude` was absent and
-explicitly recorded.
+Installed-host aggregate: 8 scenarios, 8 determinate outcomes — 7 passed, 1 honestly
+blocked (`dsh`), 0 failed, 0 not-run. `omp`, `codex`, `opencode`, `kimi` and `pi`
+completed turns over 30 seconds with clean reclaim; `claude` was absent and explicitly
+recorded.
 
 #### Targeted host-auth retest
 
@@ -465,7 +470,7 @@ explicitly recorded.
 | `pi` missing-auth retest | passed | Scrubbed ambient home and isolated empty home both returned deterministic `HOST_AUTH_UNAVAILABLE` in 13–14 ms with the same actionable sanitized message, zero frames and clean reclaim. |
 | Retest sanitization | passed | Exact retest head recorded; 6 evidence JSONL files plus the report scanned against 17 caller secret values and the private home path with zero matches. |
 
-Retest aggregate: 4 assigned scenarios, 4 passed, 0 failed, 0 not-run, 0 blocked.
+Retest aggregate: 4 scenarios, 4 passed, 0 failed, 0 not-run, 0 blocked.
 The `omp` and `codex` rows pass the retest criterion by recording exact evidence gaps;
 they do not claim deterministic `HOST_AUTH_UNAVAILABLE`.
 
@@ -499,13 +504,14 @@ they do not claim deterministic `HOST_AUTH_UNAVAILABLE`.
   home) with no structured `unauthorized` event, zero frames and clean reclaim
   (`NotObserved` / `ZombiesOnly`); the original `codex` turn completed in 163,880 ms.
   Timeouts must not be reclassified as authentication failure.
-- `dsh` remained blocked at the agentic-turn step in the original AC-8 run despite a
-  successful probe (`host_auth=supported`) and open, with `PROTOCOL_ERROR: DSH protocol
-  request failed` after 2,349 ms and clean reclaim; the same refusal reproduced at
-  Base. Its auth source was indeterminate in that run. Environment-key-only providers
-  such as `pi` and `dsh deepseek-official` work when the caller environment supplies
-  auth; when neither caller environment nor stored login supplies auth, the kernel
-  returns sanitized `HOST_AUTH_UNAVAILABLE` with an actionable hint.
+- `dsh` remained blocked at the agentic-turn step in the initial installed-host run
+  despite a successful probe (`host_auth=supported`) and open, with
+  `PROTOCOL_ERROR: DSH protocol request failed` after 2,349 ms and clean reclaim; the
+  same refusal reproduced on commit `485e23daa24e27d982ef8a9027d6ff5e5c0b99e8`. Its
+  auth source was indeterminate in that run. Environment-key-only providers such as
+  `pi` and `dsh deepseek-official` work when the caller environment supplies auth; when
+  neither caller environment nor stored login supplies auth, the kernel returns
+  sanitized `HOST_AUTH_UNAVAILABLE` with an actionable hint.
 - `claude` was absent on the verification workstation (`command -v claude` empty;
   discovery verdict `not_installed`) and is explicitly recorded as absent rather than
   passed or failed.
@@ -515,20 +521,20 @@ they do not claim deterministic `HOST_AUTH_UNAVAILABLE`.
 - Dated installed-host evidence covers macOS `arm64` only; it does not establish Linux
   or Windows behavior.
 - No live `omp` `pure_reasoning` / `structured_shot`, `codex` `structured_shot`,
-  loopback, fixture or conformance suite was run in these E2E workflows. `dsh` stayed
-  blocked; no live structured ACP or Codex authentication error was observed, and the
-  exact gaps are recorded rather than guessed.
+  loopback, fixture or conformance suite was run in these installed-host runs. `dsh`
+  stayed blocked; no live structured ACP or Codex authentication error was observed,
+  and the exact gaps are recorded rather than guessed.
 - Hosts may have written their own session/cache artifacts during serialized runs; no
   host configuration was edited and no product files were modified. Scratch evidence
   files lived outside the repository and were newly produced for the stated builds.
 
-#### Integrated Track A evidence (reused, not Track B executions)
+#### Workspace verification
 
-- Final integrated Track A evidence from the root-cause kernel work reports 733
-  workspace tests passed, 0 failed and 4 expected ignored (live local handshake
-  probes); 11/11 per-feature clippy configurations for each published crate (`agents-hub`
-  and `agents-hub-nshm`); warning-free rustdoc; and measured MSRVs `1.89` for
-  `agents-hub` and `1.97` for `agents-hub-nshm`.
+- Workspace verification for commit `11962fa4b2f05a938174fabf7988bfd82f06783d`
+  reports 733 workspace tests passed, 0 failed and 4 expected ignored (live local
+  handshake probes); 11/11 per-feature clippy configurations for each published crate
+  (`agents-hub` and `agents-hub-nshm`); warning-free rustdoc; and measured MSRVs `1.89`
+  for `agents-hub` and `1.97` for `agents-hub-nshm`.
 - The Windows live-descendant `Drop` test was not run on macOS (and could not be
   compiled or executed there); cross-platform decision logic and the Unix reap-aware
   `TreeGuard::drop` regressions passed. This remains an explicit accepted residual.
@@ -669,7 +675,7 @@ published in this release.
 
 - **loopback:** Add mind-viewer nsh launcher and harden omp matrix
 
-- **loopback:** Fix plan QC isolation, sandbox and cleanup findings
+- **loopback:** Fix isolation, sandbox and cleanup findings
 
 - **loopback:** Fail ACP turn stops after clean close proof
 
@@ -699,7 +705,7 @@ published in this release.
 
 - Add Killing Experiment report and README workspace pointer
 
-- Refresh shared driver ratio after QC fixes
+- Refresh shared driver ratio after review fixes
 
 - Restore raw LOC output block in KE report
 
@@ -713,7 +719,7 @@ published in this release.
 
 - **specs:** Correct conformance test locations and matrix symlink path
 
-- **harness:** Update harness agent guidance for mstar 6.0.0-rc.2 ([#17](https://github.com/42ch-dev/agents-hub/issues/17))
+- **harness:** Update harness agent guidance ([#17](https://github.com/42ch-dev/agents-hub/issues/17))
 
 - **knowledge:** Capture transport identity and adaptation status pattern
 
@@ -727,11 +733,11 @@ published in this release.
 
 - **step0:** Record unstable latency verdict
 
-- **step0:** Close Track A QC findings F-001..F-007
+- **step0:** Close kernel review findings
 
-- **kernel:** Close Track B QC findings
+- **kernel:** Close boundary review findings
 
-- **step0:** Close PR #1 bot findings BUG-01..03 and DOCS-01..03
+- **step0:** Address PR #1 review findings
 
 - **core:** Keep leader unreaped during reclaim
 
@@ -751,13 +757,13 @@ published in this release.
 
 - **nshm:** Resolve aliases and measure scripted cancellation
 
-- Close kernel experiment QC findings
+- Close kernel experiment review findings
 
 - **native:** Widen post-close turn join budget
 
-- Address PR #3 round-1 bot review findings
+- Address PR #3 round-1 review findings
 
-- Address PR #3 round-2 bot review findings
+- Address PR #3 round-2 review findings
 
 - Keep PR #3 consumer refusal tests host-independent
 
@@ -783,7 +789,7 @@ published in this release.
 
 - **acp:** Close probe trust and lifecycle gaps
 
-- **acp:** Include complete QC fix round
+- **acp:** Include complete review fix round
 
 - **acp:** Close remaining probe lifecycle gaps
 
@@ -795,9 +801,9 @@ published in this release.
 
 - **native:** Bound codex handshake requests
 
-- **native:** Close native driver QC round 1 findings
+- **native:** Close native driver review round 1 findings
 
-- **native:** Close QC round 2 findings and activate omp-rpc manifest
+- **native:** Close review round 2 findings and activate omp-rpc manifest
 
 - **dsh:** Require current-turn evidence before idle completion
 
@@ -813,11 +819,11 @@ published in this release.
 
 - **omp:** Write consent-bound model catalog
 
-- **nshm:** Close event discovery and latency QC findings
+- **nshm:** Close event discovery and latency review findings
 
 - **conformance:** Exercise real driver protocols in checks
 
-- **nshm:** Close QC round two event and cancel findings
+- **nshm:** Close review round two event and cancel findings
 
 - **conformance:** Require returned driver refusal in DSH receipts
 
@@ -831,11 +837,11 @@ published in this release.
 
 - **omp:** Preserve early-exit refusal and clean reclaim proof
 
-- **core:** Close reclaim QC findings and record last-frame ordering
+- **core:** Close reclaim review findings and record last-frame ordering
 
 - **tests:** Address PR 10 inspector round-1 findings
 
-- **herdr:** Close plan QC lifecycle, validation and evidence findings
+- **herdr:** Close lifecycle, validation and evidence findings
 
 - **native:** Preserve late abort correlation across cancels
 
@@ -873,7 +879,7 @@ published in this release.
 
 - **loopback:** Collapse nested if into let-chain in acp_real
 
-- **ci:** Close QC wave-1 findings for crate CI
+- **ci:** Close review findings for crate CI
 
 - **nshm:** Match driver transports by identity and wire pi-rpc
 
@@ -901,7 +907,7 @@ published in this release.
 
 - **ci:** Mask unterminated quoted credentials before later keys
 
-- **workbench:** Close Track C QC findings
+- **workbench:** Close Workbench review findings
 
 - **workbench:** Compact adaptation legend and tooltip declutter
 
@@ -923,7 +929,7 @@ published in this release.
 
 ### Internal
 
-- Initialize Morning Star harness files
+- Initialize repository harness files
 
 - **fixture:** Pin agents-hub consumer nshm dependency
 
