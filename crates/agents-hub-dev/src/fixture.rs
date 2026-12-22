@@ -497,7 +497,8 @@ mod tests {
 
     use agents_hub::{ProfileBinding, RuntimeHandle, TurnFrame};
 
-    static TEST_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
+    static TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
     #[derive(Default)]
     struct RecordingSink(Mutex<Vec<TurnFrame>>);
@@ -534,7 +535,7 @@ mod tests {
 
     #[tokio::test]
     async fn structured_events_and_permission_modes_reach_the_core_hub() {
-        let _guard = TEST_LOCK.lock().expect("test lock");
+        let _guard = TEST_LOCK.lock().await;
         HubFake.install();
         HubFake
             .call("script", &[json!("structured-events")])
@@ -656,7 +657,7 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_plans_remain_available_to_development_tests() {
-        let _guard = TEST_LOCK.lock().expect("test lock");
+        let _guard = TEST_LOCK.lock().await;
         HubFake.install();
         let hub = agents_hub::AgentsHub::with_drivers(
             vec![Arc::new(ScriptedDriver)],

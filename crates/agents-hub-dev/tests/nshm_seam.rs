@@ -109,16 +109,15 @@ async fn dev_hub_discovers_opens_and_runs_fixture_runtime() {
     };
     let error = DevAgentsHub::list_models(hub.clone(), forged)
         .await
-        .err()
-        .expect("forged fixture handle must not bypass validation");
+        .expect_err("forged fixture handle must not bypass validation");
     assert_eq!(error.code(), Some("UNKNOWN_RUNTIME"));
 
     let mut invalid = agentic_contract();
     invalid.resume = Some("bad token".to_owned());
-    let error = DevAgentsHub::open_session(hub.clone(), scripted.clone(), invalid)
-        .await
-        .err()
-        .expect("invalid resume");
+    let error = match DevAgentsHub::open_session(hub.clone(), scripted.clone(), invalid).await {
+        Ok(_) => panic!("invalid resume must fail"),
+        Err(error) => error,
+    };
     assert_eq!(error.code(), Some("INVALID_INPUT"));
 
     let session = Instance::new(
@@ -159,8 +158,7 @@ async fn structured_shot_without_a_plan_returns_unsupported() {
     );
     let error = DevSession::turn(session.clone(), structured_shot_request(), None)
         .await
-        .err()
-        .expect("missing script plan refusal");
+        .expect_err("missing script plan refusal");
     assert_eq!(error.code(), Some("UNSUPPORTED"));
     DevSession::close(session).await.expect("close session");
     DevAgentsHub::close(hub).await.expect("close hub");
@@ -183,8 +181,7 @@ async fn structured_shot_uses_the_session_timeout_through_the_dev_seam() {
     );
     let error = DevSession::turn(session.clone(), structured_shot_request(), None)
         .await
-        .err()
-        .expect("structured shot timeout");
+        .expect_err("structured shot timeout");
     assert_eq!(error.code(), Some("TIMEOUT"));
     DevSession::close(session).await.expect("close session");
     DevAgentsHub::close(hub).await.expect("close hub");

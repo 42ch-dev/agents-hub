@@ -724,7 +724,7 @@ async fn abort_cancels_active_turn_and_close_reclaims_child_group() {
     let runtime = fixture.discover(&registry).await;
     let (session, dir) = fixture.open(&registry, &runtime, "cancel").await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let mut recorder = Recorder::default();
+    let recorder = Recorder::default();
     let turn = {
         let session = session_arc.clone();
         let mut recorder = recorder.clone();
@@ -739,7 +739,7 @@ async fn abort_cancels_active_turn_and_close_reclaims_child_group() {
                 .await
         })
     };
-    wait_for_frames(&mut recorder, 1).await;
+    wait_for_frames(&recorder, 1).await;
     session_arc.cancel().await.expect("cancel");
     let outcome = turn
         .await
@@ -1050,7 +1050,7 @@ async fn wrong_id_abort_response_is_rejected_and_reclaimed() {
         .open(&registry, &runtime, "cancel-wrong-abort-id")
         .await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let mut recorder = Recorder::default();
+    let recorder = Recorder::default();
     let turn = {
         let session = session_arc.clone();
         let mut recorder = recorder.clone();
@@ -1065,7 +1065,7 @@ async fn wrong_id_abort_response_is_rejected_and_reclaimed() {
                 .await
         })
     };
-    wait_for_frames(&mut recorder, 1).await;
+    wait_for_frames(&recorder, 1).await;
     let cancel_error = session_arc
         .cancel()
         .await
@@ -1094,7 +1094,7 @@ async fn late_abort_reply_survives_consecutive_cancel_turns() {
     let (session, dir) = fixture.open(&registry, &runtime, "cancel-late-reply").await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
     for (prompt, expected_delta) in [("turn-a", "cancel-ready-a"), ("turn-b", "cancel-ready-b")] {
-        let mut recorder = Recorder::default();
+        let recorder = Recorder::default();
         let turn = {
             let session = session_arc.clone();
             let mut recorder = recorder.clone();
@@ -1105,7 +1105,7 @@ async fn late_abort_reply_survives_consecutive_cancel_turns() {
                     .await
             })
         };
-        wait_for_frames(&mut recorder, 1).await;
+        wait_for_frames(&recorder, 1).await;
         session_arc
             .cancel()
             .await
@@ -1142,7 +1142,7 @@ async fn duplicate_abort_reply_is_rejected_and_reclaimed() {
         .open(&registry, &runtime, "cancel-duplicate-abort-reply")
         .await;
     let session_arc: Arc<dyn Session> = Arc::from(session);
-    let mut recorder = Recorder::default();
+    let recorder = Recorder::default();
     let turn = {
         let session = session_arc.clone();
         let mut recorder = recorder.clone();
@@ -1157,7 +1157,7 @@ async fn duplicate_abort_reply_is_rejected_and_reclaimed() {
                 .await
         })
     };
-    wait_for_frames(&mut recorder, 1).await;
+    wait_for_frames(&recorder, 1).await;
     let cancel_error = session_arc
         .cancel()
         .await
