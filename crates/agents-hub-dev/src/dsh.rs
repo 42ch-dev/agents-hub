@@ -1,7 +1,7 @@
 use agents_hub::{
     Capabilities, CapabilitySupportSet, Driver, DriverId, ModelSelection, ProbeReport,
-    PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry,
-    Session, SessionOptions, SessionProfile, StructuredShotSupport, Transport,
+    PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
+    SessionProfile, StructuredShotSupport, Transport,
 };
 use async_trait::async_trait;
 
@@ -44,9 +44,7 @@ fn invalid_input(message: &str) -> Refused {
 
 fn validate_loopback_config(config: &DshModelConfig) -> Result<(), Refused> {
     if config.provider.trim().is_empty() || config.model.trim().is_empty() {
-        return Err(invalid_input(
-            "DSH provider and model must be nonempty",
-        ));
+        return Err(invalid_input("DSH provider and model must be nonempty"));
     }
     if config.provider != config.provider.trim() || config.model != config.model.trim() {
         return Err(invalid_input(
@@ -255,7 +253,10 @@ impl Driver for DshLoopbackDriver {
         let program = write_wrapper(dir.path(), &script)?;
         let (wrapped, handle) = wrapper_registry(&original, &program)?;
         let mut options = options;
-        options.model = Some(ModelSelection::new(self.config.model.clone()).with_provider(Some(self.config.provider.clone())));
+        options.model = Some(
+            ModelSelection::new(self.config.model.clone())
+                .with_provider(Some(self.config.provider.clone())),
+        );
         let inner = self.driver.open(&handle, &wrapped, options).await?;
         Ok(Box::new(GuardedSession::new(inner, dir)))
     }

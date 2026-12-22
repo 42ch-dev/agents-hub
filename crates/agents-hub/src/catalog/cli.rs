@@ -281,8 +281,12 @@ mod tests {
         ] {
             let error = classify_reclaim(
                 proof(
-                    TreeExit::Alive { survivors: Vec::new() },
-                    Cleanup::Failed { detail: "fixture".to_owned() },
+                    TreeExit::Alive {
+                        survivors: Vec::new(),
+                    },
+                    Cleanup::Failed {
+                        detail: "fixture".to_owned(),
+                    },
                     ReclaimReason::Shutdown,
                 ),
                 Refused {
@@ -313,7 +317,9 @@ mod tests {
         let error = classify_reclaim(
             proof(
                 TreeExit::Gone,
-                Cleanup::Done { escalated_to_kill: false },
+                Cleanup::Done {
+                    escalated_to_kill: false,
+                },
                 ReclaimReason::Shutdown,
             ),
             Refused {

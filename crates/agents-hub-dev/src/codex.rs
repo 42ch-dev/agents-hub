@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 
 use agents_hub::{
-    Capabilities, CapabilitySupportSet, CatalogSource, Driver, DriverId, ModelCatalog,
-    ProbeReport, PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry, Session,
-    SessionOptions, SessionProfile, StructuredShotSupport, Transport,
+    Capabilities, CapabilitySupportSet, CatalogSource, Driver, DriverId, ModelCatalog, ProbeReport,
+    PureReasoningSupport, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions,
+    SessionProfile, StructuredShotSupport, Transport,
 };
 use async_trait::async_trait;
 
@@ -91,14 +91,11 @@ impl Driver for CodexCatalogDriver {
         let dir = tempfile::tempdir().map_err(|_| refused("Codex wrapper directory failed"))?;
         let real = shell_quote(&original.canonical.to_string_lossy());
         let home = shell_quote(&self.catalog_home.to_string_lossy());
-        let script = format!(
-            "#!/bin/sh\nexec /usr/bin/env -i HOME={home} PATH=\"$PATH\" {real} \"$@\"\n"
-        );
+        let script =
+            format!("#!/bin/sh\nexec /usr/bin/env -i HOME={home} PATH=\"$PATH\" {real} \"$@\"\n");
         let program = write_wrapper(dir.path(), &script)?;
         let (wrapped, handle) = wrapper_registry(&original, &program)?;
-        agents_hub::CodexDriver
-            .list_models(&handle, &wrapped)
-            .await
+        agents_hub::CodexDriver.list_models(&handle, &wrapped).await
     }
 
     async fn open(

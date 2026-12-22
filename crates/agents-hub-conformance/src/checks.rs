@@ -12,16 +12,16 @@ use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
 use agents_hub::manifest::Manifest;
-use agents_hub_dev::supervise::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,
-    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
-};
 use agents_hub::{
-    Attestation, Capabilities, CapabilitySupport, Destination, Driver, DriverId,
-    FrameSink, McpServer, McpTransport, PermissionMode, ProbeReport, ProfileBinding, PureReasoning,
+    Attestation, Capabilities, CapabilitySupport, Destination, Driver, DriverId, FrameSink,
+    McpServer, McpTransport, PermissionMode, ProbeReport, ProfileBinding, PureReasoning,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session,
     SessionHandle, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome,
     TurnRequest, VerifiedRuntime,
+};
+use agents_hub_dev::supervise::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimProof,
+    ReclaimReason, ReclaimRequest, SpawnSpec, StdioMode, Supervisor, TreeExit,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -223,7 +223,11 @@ fn build_runtime(
     };
     let verified = VerifiedRuntime::verify(
         format!("conformance-{}", fixture_protocol(suite.config.fixture)),
-        vec![ProfileBinding::new(profile.as_str().to_owned(), vec![profile], transport)],
+        vec![ProfileBinding::new(
+            profile.as_str().to_owned(),
+            vec![profile],
+            transport,
+        )],
         None,
         &suite.binary,
     )
@@ -432,7 +436,10 @@ async fn open_driver(
         .open(
             runtime,
             registry,
-            SessionOptions::new(temp.path().to_path_buf()).with_profile(fixture_profile(suite.config.fixture)).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(suite.config.deadline)),
+            SessionOptions::new(temp.path().to_path_buf())
+                .with_profile(fixture_profile(suite.config.fixture))
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(suite.config.deadline)),
         )
         .await
         .map_err(|error| error.code);
@@ -617,7 +624,13 @@ async fn discover_fixture_buckets(suite: &Suite) -> Result<Vec<String>, Refusal>
     let uid = fs::metadata(&home)
         .map(|metadata| metadata.uid())
         .unwrap_or(0);
-    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, uid, Duration::from_secs(5), HashMap::new());
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home,
+        uid,
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let registry = RuntimeRegistry::new();
     let report = Discovery::run(&manifest, &env, &registry).await;
     let clean_batches = report
@@ -1853,7 +1866,12 @@ async fn check_zero_tool_seal(suite: &Suite) -> CheckOutcome {
 }
 
 fn fixture_destination() -> Destination {
-    Destination::new("fixture-provider".to_owned(), "fixture-model".to_owned(), "openai-completions".to_owned(), "http://127.0.0.1:43117/v1".to_owned())
+    Destination::new(
+        "fixture-provider".to_owned(),
+        "fixture-model".to_owned(),
+        "openai-completions".to_owned(),
+        "http://127.0.0.1:43117/v1".to_owned(),
+    )
 }
 
 #[derive(Default)]
@@ -1915,18 +1933,28 @@ impl Driver for AdmissionStub {
 }
 
 async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
-    let stdio = McpServer::new("factory".to_owned(), McpTransport::Stdio {
+    let stdio = McpServer::new(
+        "factory".to_owned(),
+        McpTransport::Stdio {
             command: "fixture-mcp".to_owned(),
             args: Vec::new(),
             env_keys: Vec::new(),
-        });
-    let http = McpServer::new("factory-http".to_owned(), McpTransport::Http {
+        },
+    );
+    let http = McpServer::new(
+        "factory-http".to_owned(),
+        McpTransport::Http {
             url: "https://fixture.invalid/mcp".to_owned(),
-        });
+        },
+    );
     let temp = tempfile::tempdir().map_err(|_| Refusal::Internal)?;
     let verified = VerifiedRuntime::verify(
         "conformance-admission".to_owned(),
-        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic, SessionProfile::PureReasoning], Transport::Acp { args: Vec::new() })],
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic, SessionProfile::PureReasoning],
+            Transport::Acp { args: Vec::new() },
+        )],
         None,
         &suite.binary,
     )
@@ -1967,9 +1995,12 @@ async fn mcp_admission_evidence(suite: &Suite) -> Result<Vec<String>, Refusal> {
         }
         _ => return Err(Refusal::ProtocolError),
     }
-    let bad = McpServer::new("bad name".to_owned(), McpTransport::Sse {
+    let bad = McpServer::new(
+        "bad name".to_owned(),
+        McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
-        });
+        },
+    );
     let options = SessionOptions::new(temp.path()).with_mcp_servers(vec![bad]);
     match hub.open_session(&handle, options).await {
         Err(error) if error.code == Refusal::InvalidInput => {

@@ -125,7 +125,11 @@ async fn list_models(
     script: &Path,
 ) -> Result<ModelCatalog, Refused> {
     let registry = RuntimeRegistry::new();
-    let bindings = vec![ProfileBinding::new("catalog".to_owned(), vec![SessionProfile::Agentic], transport)];
+    let bindings = vec![ProfileBinding::new(
+        "catalog".to_owned(),
+        vec![SessionProfile::Agentic],
+        transport,
+    )];
     let catalog = Some(CatalogBinding::new("catalog".to_owned(), source));
     let verified = VerifiedRuntime::verify(entry_id.to_owned(), bindings, catalog, script)
         .expect("verify fixture script");
@@ -227,13 +231,33 @@ async fn kimi_adapter_projects_sanitized_catalog_without_secrets() {
     assert_eq!(
         catalog.providers,
         vec![
-            ProviderInfo::new("at-path".to_owned(), vec![ModelInfo::new("model-p".to_owned(), None, None)]),
-            ProviderInfo::new("managed:kimi-code".to_owned(), vec![
-                    ModelInfo::new("kimi-k2".to_owned(), None, Some("https://api.kimi.example/v1".to_owned())),
-                    ModelInfo::new("kimi-k2.5".to_owned(), None, Some("https://api.kimi.example/v1".to_owned())),
-                ]),
-            ProviderInfo::new("other".to_owned(), vec![ModelInfo::new("model-x".to_owned(), None, None)]),
-            ProviderInfo::new("unsafe-query".to_owned(), vec![ModelInfo::new("model-q".to_owned(), None, None)]),
+            ProviderInfo::new(
+                "at-path".to_owned(),
+                vec![ModelInfo::new("model-p".to_owned(), None, None)]
+            ),
+            ProviderInfo::new(
+                "managed:kimi-code".to_owned(),
+                vec![
+                    ModelInfo::new(
+                        "kimi-k2".to_owned(),
+                        None,
+                        Some("https://api.kimi.example/v1".to_owned())
+                    ),
+                    ModelInfo::new(
+                        "kimi-k2.5".to_owned(),
+                        None,
+                        Some("https://api.kimi.example/v1".to_owned())
+                    ),
+                ]
+            ),
+            ProviderInfo::new(
+                "other".to_owned(),
+                vec![ModelInfo::new("model-x".to_owned(), None, None)]
+            ),
+            ProviderInfo::new(
+                "unsafe-query".to_owned(),
+                vec![ModelInfo::new("model-q".to_owned(), None, None)]
+            ),
         ]
     );
     let encoded = serde_json::to_string(&catalog).expect("serialize catalog");
@@ -330,12 +354,29 @@ async fn opencode_adapter_parses_and_sanitizes_lines_without_secrets() {
     assert_eq!(
         catalog.providers,
         vec![
-            ProviderInfo::new("openai".to_owned(), vec![
+            ProviderInfo::new(
+                "openai".to_owned(),
+                vec![
                     ModelInfo::new("openai/gpt-5.4".to_owned(), None, None),
                     ModelInfo::new("openai/gpt-5.4-mini".to_owned(), None, None),
-                ]),
-            ProviderInfo::new("alibaba-cn".to_owned(), vec![ModelInfo::new("alibaba-cn/antdigital/Ling-3.1-flash".to_owned(), None, None)]),
-            ProviderInfo::new("provider:scoped".to_owned(), vec![ModelInfo::new("provider:scoped/model@latest".to_owned(), None, None)]),
+                ]
+            ),
+            ProviderInfo::new(
+                "alibaba-cn".to_owned(),
+                vec![ModelInfo::new(
+                    "alibaba-cn/antdigital/Ling-3.1-flash".to_owned(),
+                    None,
+                    None
+                )]
+            ),
+            ProviderInfo::new(
+                "provider:scoped".to_owned(),
+                vec![ModelInfo::new(
+                    "provider:scoped/model@latest".to_owned(),
+                    None,
+                    None
+                )]
+            ),
         ]
     );
 

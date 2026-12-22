@@ -17,10 +17,6 @@ mod request;
 mod spawn;
 mod tree;
 
-pub use proof::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,
-    TreeExit,
-};
 #[cfg(any(feature = "acp", feature = "codex"))]
 pub(crate) use lifecycle::classify_reclaim;
 #[cfg(any(
@@ -33,12 +29,12 @@ pub(crate) use lifecycle::classify_reclaim;
     feature = "pi-rpc"
 ))]
 pub(crate) use lifecycle::ensure_reclaimed;
+pub use proof::{
+    AbortObservation, Cleanup, LeaderExit, ReclaimClass, ReclaimProof, ReclaimReason, Survivor,
+    TreeExit,
+};
 pub(crate) use request::{ReclaimBudget, ReclaimRequest};
 pub(crate) use spawn::{SpawnSpec, StdioMode};
-#[cfg(any(feature = "claude", feature = "codex"))]
-pub(crate) use tree::TreeGuard;
-#[cfg(any(feature = "acp", feature = "omp-structured-shot"))]
-pub(crate) use tree::TreeStdio;
 #[cfg(any(
     feature = "acp",
     feature = "dsh",
@@ -49,6 +45,10 @@ pub(crate) use tree::TreeStdio;
 pub(crate) use tree::ProcessTree;
 #[cfg(any(feature = "omp-structured-shot", test))]
 pub(crate) use tree::SpawnedTree;
+#[cfg(any(feature = "claude", feature = "codex"))]
+pub(crate) use tree::TreeGuard;
+#[cfg(any(feature = "acp", feature = "omp-structured-shot"))]
+pub(crate) use tree::TreeStdio;
 pub(crate) use tree::{LeaderState, Supervisor, TreeId};
 
 #[cfg(all(test, unix))]

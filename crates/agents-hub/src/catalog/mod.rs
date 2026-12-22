@@ -354,16 +354,29 @@ pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
                     byte.is_ascii_alphanumeric()
                         || matches!(
                             byte,
-                            b'-' | b'_' | b'.' | b'~' | b':' | b'@' | b'!' | b'$'
-                                | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+                            b'-' | b'_'
+                                | b'.'
+                                | b'~'
+                                | b':'
+                                | b'@'
+                                | b'!'
+                                | b'$'
+                                | b'&'
+                                | b'\''
+                                | b'('
+                                | b')'
+                                | b'*'
+                                | b'+'
+                                | b','
+                                | b';'
+                                | b'='
                         )
                 }) {
                     return false;
                 }
-                if segment
-                    .split([':', '@'])
-                    .any(|part| catalog_credential_prefixed(part) || catalog_strict_credential_word(part))
-                    || catalog_long_unbroken_alnum(segment)
+                if segment.split([':', '@']).any(|part| {
+                    catalog_credential_prefixed(part) || catalog_strict_credential_word(part)
+                }) || catalog_long_unbroken_alnum(segment)
                 {
                     return false;
                 }
@@ -378,9 +391,9 @@ pub(crate) fn safe_catalog_base_url(value: &str) -> bool {
             if key.is_empty()
                 || value.is_empty()
                 || value.len() > MAX_CATALOG_QUERY_VALUE_BYTES
-                || !key.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
-                })
+                || !key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
                 || catalog_sensitive_query_key(key)
                 || !value.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric()
@@ -430,14 +443,8 @@ pub(crate) fn sanitize_catalog(mut catalog: crate::ModelCatalog) -> crate::Model
         }
         provider.models.retain(|model| {
             safe_catalog_model_id(&model.model_id)
-                && model
-                    .api
-                    .as_deref()
-                    .is_none_or(safe_catalog_name)
-                && model
-                    .base_url
-                    .as_deref()
-                    .is_none_or(safe_catalog_base_url)
+                && model.api.as_deref().is_none_or(safe_catalog_name)
+                && model.base_url.as_deref().is_none_or(safe_catalog_base_url)
         });
         !provider.models.is_empty()
     });

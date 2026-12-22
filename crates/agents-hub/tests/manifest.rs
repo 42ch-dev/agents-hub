@@ -63,7 +63,10 @@ fn three_entry_manifest_round_trips_through_json() {
     assert_eq!(manifest.entries[2].bindings.len(), 2);
     assert_eq!(
         manifest.entries[2].catalog,
-        Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::OmpRpcAvailableModels))
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels
+        ))
     );
 }
 
@@ -511,9 +514,21 @@ fn builtin_executable_anchors_match_pinned_recipes() {
         );
         let expected_bindings = if id == "omp" {
             vec![
-                ProfileBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], expected_transport("acp", "acp", &["--mode", "acp"])),
-                ProfileBinding::new("pure_reasoning".to_owned(), vec![SessionProfile::PureReasoning], expected_transport("rpc", "omp-rpc", &[])),
-                ProfileBinding::new("structured_shot".to_owned(), vec![SessionProfile::StructuredShot], expected_transport("headless", "omp-headless", &[])),
+                ProfileBinding::new(
+                    "acp".to_owned(),
+                    vec![SessionProfile::Agentic],
+                    expected_transport("acp", "acp", &["--mode", "acp"]),
+                ),
+                ProfileBinding::new(
+                    "pure_reasoning".to_owned(),
+                    vec![SessionProfile::PureReasoning],
+                    expected_transport("rpc", "omp-rpc", &[]),
+                ),
+                ProfileBinding::new(
+                    "structured_shot".to_owned(),
+                    vec![SessionProfile::StructuredShot],
+                    expected_transport("headless", "omp-headless", &[]),
+                ),
             ]
         } else {
             let profiles = if id == "codex" {
@@ -521,7 +536,11 @@ fn builtin_executable_anchors_match_pinned_recipes() {
             } else {
                 vec![SessionProfile::Agentic]
             };
-            vec![ProfileBinding::new("agentic".to_owned(), profiles, expected_transport(transport, recipe, args))]
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                profiles,
+                expected_transport(transport, recipe, args),
+            )]
         };
         assert_eq!(entry.bindings, expected_bindings, "{id}");
         for alias in expected_aliases {
@@ -572,22 +591,37 @@ fn builtin_manifest_v2_pins_catalogs_and_omp_routes() {
     assert_eq!(
         omp.bindings,
         vec![
-            ProfileBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], Transport::Acp {
+            ProfileBinding::new(
+                "acp".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Acp {
                     args: vec!["--mode".to_owned(), "acp".to_owned()],
-                }),
-            ProfileBinding::new("pure_reasoning".to_owned(), vec![SessionProfile::PureReasoning], Transport::Rpc {
+                }
+            ),
+            ProfileBinding::new(
+                "pure_reasoning".to_owned(),
+                vec![SessionProfile::PureReasoning],
+                Transport::Rpc {
                     protocol: "omp-rpc".to_owned(),
                     args: Vec::new(),
-                }),
-            ProfileBinding::new("structured_shot".to_owned(), vec![SessionProfile::StructuredShot], Transport::Headless {
+                }
+            ),
+            ProfileBinding::new(
+                "structured_shot".to_owned(),
+                vec![SessionProfile::StructuredShot],
+                Transport::Headless {
                     protocol: "omp-headless".to_owned(),
                     args: Vec::new(),
-                }),
+                }
+            ),
         ]
     );
     assert_eq!(
         omp.catalog,
-        Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::OmpRpcAvailableModels))
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels
+        ))
     );
     for (id, binding, source) in [
         ("codex", "agentic", CatalogSource::CodexModelList),
@@ -658,12 +692,25 @@ fn builtin_transport_fields_reject_unknown_and_pty_arguments() {
 #[test]
 fn over_replaces_set_fields_and_inherits_unset_fields() {
     let builtin = three_entries().entries.remove(0);
-    let override_binding = ProfileBinding::new("override".to_owned(), vec![SessionProfile::StructuredShot], Transport::Rpc {
+    let override_binding = ProfileBinding::new(
+        "override".to_owned(),
+        vec![SessionProfile::StructuredShot],
+        Transport::Rpc {
             protocol: "override-v1".into(),
             args: vec![],
-        });
-    let override_catalog = CatalogBinding::new("override".to_owned(), CatalogSource::CodexModelList);
-    let override_ = Entry::new(builtin.id.clone(), None, Some("cursor-agent-preview".into()), vec!["preview".into()], vec![override_binding.clone()], Some(override_catalog.clone()), Some(Probe::new(vec![ProbeShell::Sh])));
+        },
+    );
+    let override_catalog =
+        CatalogBinding::new("override".to_owned(), CatalogSource::CodexModelList);
+    let override_ = Entry::new(
+        builtin.id.clone(),
+        None,
+        Some("cursor-agent-preview".into()),
+        vec!["preview".into()],
+        vec![override_binding.clone()],
+        Some(override_catalog.clone()),
+        Some(Probe::new(vec![ProbeShell::Sh])),
+    );
 
     let merged = builtin.over(&override_).expect("matching ids");
     assert_eq!(merged.display_name, builtin.display_name);
@@ -681,7 +728,15 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
 
     let codex = three_entries().entries.remove(1);
     let inherited_catalog = codex
-        .over(&Entry::new(codex.id.clone(), None, None, vec![], vec![], None, None))
+        .over(&Entry::new(
+            codex.id.clone(),
+            None,
+            None,
+            vec![],
+            vec![],
+            None,
+            None,
+        ))
         .expect("unset catalog inherits");
     assert_eq!(inherited_catalog, codex);
 }
@@ -690,7 +745,15 @@ fn over_replaces_set_fields_and_inherits_unset_fields() {
 fn over_refuses_mismatched_ids() {
     let builtin = three_entries().entries.remove(0);
     let error = builtin
-        .over(&Entry::new("other".into(), None, None, vec![], builtin.bindings.clone(), builtin.catalog.clone(), None))
+        .over(&Entry::new(
+            "other".into(),
+            None,
+            None,
+            vec![],
+            builtin.bindings.clone(),
+            builtin.catalog.clone(),
+            None,
+        ))
         .expect_err("mismatched id must fail");
     assert!(matches!(
         error,
@@ -730,11 +793,8 @@ fn resolve_layers_app_then_user_over_builtin_field_by_field() {
     )
     .expect("app override");
 
-    let resolved = resolve(
-        &builtin,
-        &Overrides::new(Some(user), Some(app)),
-    )
-    .expect("resolve overrides");
+    let resolved =
+        resolve(&builtin, &Overrides::new(Some(user), Some(app))).expect("resolve overrides");
     let entry = resolved
         .normalize("user-cursor")
         .expect("overridden command");
@@ -743,10 +803,14 @@ fn resolve_layers_app_then_user_over_builtin_field_by_field() {
     assert_eq!(entry.aliases, vec!["user-agent"]);
     assert_eq!(
         entry.bindings,
-        vec![ProfileBinding::new("app".into(), vec![SessionProfile::Agentic], Transport::NativeSdk {
+        vec![ProfileBinding::new(
+            "app".into(),
+            vec![SessionProfile::Agentic],
+            Transport::NativeSdk {
                 sdk: Sdk::Codex,
                 args: vec!["--app".into()],
-            })]
+            }
+        )]
     );
     assert_eq!(entry.probe, builtin.entries[0].probe);
 }
@@ -762,11 +826,8 @@ fn resolve_keeps_builtin_order_and_appends_new_ids() {
         r#"{"version": 2, "entries": [{"id": "app-only", "aliases": ["app"], "bindings": [{"id": "agentic", "profiles": ["agentic"], "transport": {"acp": {"args": []}}}]}]}"#,
     )
     .expect("app entry");
-    let resolved = resolve(
-        &builtin,
-        &Overrides::new(Some(user), Some(app)),
-    )
-    .expect("resolve new ids");
+    let resolved =
+        resolve(&builtin, &Overrides::new(Some(user), Some(app))).expect("resolve new ids");
     assert_eq!(
         resolved
             .entries
@@ -808,11 +869,8 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
     )
     .expect("field-only override parses");
     assert!(field_only.entries[0].bindings.is_empty());
-    let resolved = resolve(
-        &builtin,
-        &Overrides::new(Some(field_only), None),
-    )
-    .expect("resolve field-only override");
+    let resolved = resolve(&builtin, &Overrides::new(Some(field_only), None))
+        .expect("resolve field-only override");
     let omp = resolved
         .normalize("omp-override")
         .expect("renamed omp entry");
@@ -826,27 +884,24 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
     )
     .expect("catalog-only override parses");
     assert!(catalog_only.entries[0].bindings.is_empty());
-    let resolved = resolve(
-        &builtin,
-        &Overrides::new(None, Some(catalog_only)),
-    )
-    .expect("resolve catalog-only override");
+    let resolved = resolve(&builtin, &Overrides::new(None, Some(catalog_only)))
+        .expect("resolve catalog-only override");
     let omp = resolved.normalize("omp").expect("omp entry");
     assert_eq!(omp.bindings, omp_bindings);
     assert_eq!(
         omp.catalog,
-        Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::CodexModelList))
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::CodexModelList
+        ))
     );
 
     let explicit_empty = Manifest::parse_overrides(
         r#"{"version": 2, "entries": [{"id": "omp", "bindings": [], "display_name": "Inherited"}]}"#,
     )
     .expect("explicit empty bindings override parses");
-    let resolved = resolve(
-        &builtin,
-        &Overrides::new(Some(explicit_empty), None),
-    )
-    .expect("resolve explicit empty bindings override");
+    let resolved = resolve(&builtin, &Overrides::new(Some(explicit_empty), None))
+        .expect("resolve explicit empty bindings override");
     let omp = resolved.normalize("omp").expect("omp entry");
     assert_eq!(omp.display_name.as_deref(), Some("Inherited"));
     assert_eq!(omp.bindings, omp_bindings);
@@ -856,11 +911,8 @@ fn json_overrides_inherit_bindings_while_full_parse_stays_strict() {
         r#"{"version": 2, "entries": [{"id": "standalone", "command": "standalone", "bindings": []}]}"#,
     ] {
         let layer = Manifest::parse_overrides(json).expect("standalone override parses");
-        let error = resolve(
-            &builtin,
-            &Overrides::new(Some(layer), None),
-        )
-        .expect_err("standalone host without bindings must fail resolve");
+        let error = resolve(&builtin, &Overrides::new(Some(layer), None))
+            .expect_err("standalone host without bindings must fail resolve");
         assert!(matches!(error, ManifestError::EmptyBindings(id) if id == "standalone"));
     }
 

@@ -437,12 +437,7 @@ impl AgentsHub {
             .unwrap_or(CapabilitySupport::Unobserved))
     }
 
-    fn record_host_auth(
-        &self,
-        runtime: &RuntimeHandle,
-        binding: &str,
-        support: CapabilitySupport,
-    ) {
+    fn record_host_auth(&self, runtime: &RuntimeHandle, binding: &str, support: CapabilitySupport) {
         if support == CapabilitySupport::Unobserved {
             return;
         }
@@ -734,9 +729,7 @@ fn missing_driver(transport: &Transport) -> Refused {
         Transport::NativeSdk {
             sdk: Sdk::Codex, ..
         } => Some("codex"),
-        Transport::NativeSdk {
-            sdk: Sdk::Dsh, ..
-        } => Some("dsh"),
+        Transport::NativeSdk { sdk: Sdk::Dsh, .. } => Some("dsh"),
         Transport::Rpc { protocol, .. } if protocol == "omp-rpc" => Some("omp-rpc"),
         Transport::Rpc { protocol, .. } if protocol == "pi-rpc" => Some("pi-rpc"),
         Transport::Headless { protocol, .. } if protocol == "omp-headless" => {
@@ -1211,8 +1204,7 @@ mod tests {
             let session = hub
                 .open_session(
                     &runtime,
-                    SessionOptions::new(std::env::temp_dir())
-                        .with_profile(SessionProfile::Agentic),
+                    SessionOptions::new(std::env::temp_dir()).with_profile(SessionProfile::Agentic),
                 )
                 .await
                 .expect("open ready session");
@@ -1249,16 +1241,8 @@ mod tests {
             std::env::temp_dir(),
         );
         let runtime = issue(&hub.registry, bindings(), None);
-        hub.record_host_auth(
-            &runtime,
-            "pure_reasoning",
-            CapabilitySupport::Supported,
-        );
-        hub.record_host_auth(
-            &runtime,
-            "pure_reasoning",
-            CapabilitySupport::Unobserved,
-        );
+        hub.record_host_auth(&runtime, "pure_reasoning", CapabilitySupport::Supported);
+        hub.record_host_auth(&runtime, "pure_reasoning", CapabilitySupport::Unobserved);
         assert_eq!(
             hub.host_auth_support_for(&runtime, SessionProfile::PureReasoning)
                 .expect("cached auth"),
@@ -1287,7 +1271,10 @@ mod tests {
             probe: None,
         };
         let before = classify(&entry, &Discovered::Verified(runtime.clone()), &hub);
-        assert_eq!(before.profile_bindings[0].host_auth, CapabilitySupport::Unobserved);
+        assert_eq!(
+            before.profile_bindings[0].host_auth,
+            CapabilitySupport::Unobserved
+        );
         assert_eq!(
             hub.supported_profiles(&runtime).expect("profiles"),
             vec![SessionProfile::PureReasoning]
@@ -1314,7 +1301,10 @@ mod tests {
             CapabilitySupport::Unobserved
         );
         let after = classify(&entry, &Discovered::Verified(runtime.clone()), &hub);
-        assert_eq!(after.profile_bindings[0].host_auth, CapabilitySupport::Supported);
+        assert_eq!(
+            after.profile_bindings[0].host_auth,
+            CapabilitySupport::Supported
+        );
     }
 
     #[tokio::test]

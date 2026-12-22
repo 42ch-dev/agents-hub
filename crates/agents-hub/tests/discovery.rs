@@ -64,7 +64,13 @@ impl Fixture {
     }
 
     fn env(&self, shell: &str) -> ProbeEnv {
-        ProbeEnv::new(PathBuf::from(shell), self.home.clone(), current_uid(), Duration::from_secs(5), HashMap::new())
+        ProbeEnv::new(
+            PathBuf::from(shell),
+            self.home.clone(),
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        )
     }
 }
 
@@ -94,12 +100,7 @@ fn answer<'a>(report: &'a agents_hub::discovery::DiscoveryReport, name: &str) ->
 async fn alias_false_positive_and_missing_candidate_are_not_installed() {
     let fixture = Fixture::new();
     let manifest = fixture.manifest(&["ke-never-installed", "ke-also-missing"]);
-    let report = Discovery::run(
-        &manifest,
-        &fixture.env("/bin/zsh"),
-        &RuntimeRegistry::new(),
-    )
-    .await;
+    let report = Discovery::run(&manifest, &fixture.env("/bin/zsh"), &RuntimeRegistry::new()).await;
     assert_eq!(
         answer(&report, "ke-never-installed"),
         &Discovered::NotInstalled
@@ -124,8 +125,7 @@ async fn failed_probe_is_distinct_from_not_installed_and_untrusted() {
     let manifest = fixture.manifest(&["ke-bucket-missing", "ke-bucket-untrusted"]);
     let env = fixture.env("/bin/zsh");
 
-    let missing =
-        Discovery::run(&manifest, &env, &RuntimeRegistry::new()).await;
+    let missing = Discovery::run(&manifest, &env, &RuntimeRegistry::new()).await;
     assert_eq!(
         answer(&missing, "ke-bucket-missing"),
         &Discovered::NotInstalled
@@ -143,12 +143,7 @@ async fn failed_probe_is_distinct_from_not_installed_and_untrusted() {
         ]}"#,
     )
     .expect("failing fixture manifest");
-    let failed = Discovery::run(
-        &failing_manifest,
-        &env,
-        &RuntimeRegistry::new(),
-    )
-    .await;
+    let failed = Discovery::run(&failing_manifest, &env, &RuntimeRegistry::new()).await;
     assert!(
         failed
             .answers
@@ -248,10 +243,8 @@ async fn default_discovery_never_executes_shells() {
     }
     let mut env = fixture.env("/bin/zsh");
     env.shell = fixture.bin.join("zsh");
-    env.env.insert(
-        "PATH".to_owned(),
-        fixture.bin.display().to_string(),
-    );
+    env.env
+        .insert("PATH".to_owned(), fixture.bin.display().to_string());
     let report = Discovery::run(
         &fixture.manifest(&["ke-never-installed"]),
         &env,
@@ -274,10 +267,8 @@ async fn default_discovery_uses_caller_path_override() {
     fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("caller executable");
     set_mode(&executable, 0o755);
     let mut env = fixture.env("/bin/zsh");
-    env.env.insert(
-        "PATH".to_owned(),
-        caller_bin.display().to_string(),
-    );
+    env.env
+        .insert("PATH".to_owned(), caller_bin.display().to_string());
     let report = Discovery::run(
         &fixture.manifest(&["ke-caller-path"]),
         &env,
@@ -333,12 +324,7 @@ async fn verified_runtime_is_registered_and_alias_reuses_it() {
     let alias = fixture.home.join(".local/bin/ke-fixture-alias");
     fs::copy(fixture.bin.join("ke-fixture"), &alias).expect("alias executable");
     let registry = RuntimeRegistry::new();
-    let report = Discovery::run(
-        &manifest,
-        &fixture.env("/bin/zsh"),
-        &registry,
-    )
-    .await;
+    let report = Discovery::run(&manifest, &fixture.env("/bin/zsh"), &registry).await;
     let (Some((_, Discovered::Verified(handle))), Some((_, Discovered::Verified(alias)))) =
         (report.candidates.first(), report.candidates.get(1))
     else {
@@ -374,12 +360,7 @@ async fn one_executable_issues_one_handle_for_a_multi_binding_host() {
     )
     .expect("multi-binding manifest");
     let registry = RuntimeRegistry::new();
-    let report = Discovery::run(
-        &manifest,
-        &fixture.env("/bin/zsh"),
-        &registry,
-    )
-    .await;
+    let report = Discovery::run(&manifest, &fixture.env("/bin/zsh"), &registry).await;
     let verified: Vec<&Discovered> = report
         .candidates
         .iter()

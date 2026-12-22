@@ -12,12 +12,12 @@ pub use agents_hub::{
     TreeExit,
 };
 
-#[path = "../../../agents-hub/src/supervise/spawn.rs"]
-mod spawn;
 #[path = "../../../agents-hub/src/supervise/reclaim.rs"]
 mod reclaim;
 #[path = "../../../agents-hub/src/supervise/request.rs"]
 mod request;
+#[path = "../../../agents-hub/src/supervise/spawn.rs"]
+mod spawn;
 #[path = "../../../agents-hub/src/supervise/tree.rs"]
 mod tree;
 

@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use agents_hub::{
     AbortObservation, Attestation, Capabilities, CapabilitySupport, CatalogSource, Cleanup,
-    Destination, Driver, DriverId, FrameSink, ModelCatalog, ProbeReport, PureReasoningSupport, Refusal,
-    Refused, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
-    StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    Destination, Driver, DriverId, FrameSink, ModelCatalog, ProbeReport, PureReasoningSupport,
+    Refusal, Refused, RuntimeRegistry, Session, SessionHandle, SessionOptions, SessionProfile,
+    SessionSeal, StopReason, StructuredShotSupport, Transport, TurnFrame, TurnOutcome, TurnRequest,
 };
 use async_trait::async_trait;
 use nsh_core::fake::Fake;
@@ -229,7 +229,18 @@ impl Driver for ScriptedDriver {
         _registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        Ok(ProbeReport::new(runtime.clone(), DriverId::Acp, profile, self.declared(), self.support(), self.supported_profiles(), self.pure_reasoning_support(), self.structured_shot_support(), agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            DriverId::Acp,
+            profile,
+            self.declared(),
+            self.support(),
+            self.supported_profiles(),
+            self.pure_reasoning_support(),
+            self.structured_shot_support(),
+            agents_hub::CapabilitySupport::Unobserved,
+            Duration::ZERO,
+        ))
     }
 
     async fn open(
@@ -276,7 +287,12 @@ impl Session for ScriptedSession {
             Some(Plan::Attest(field)) => field,
             _ => AttestField::Ok,
         };
-        let consent = Destination::new("fixture".to_owned(), "fixture-model".to_owned(), "fixture".to_owned(), "https://fixture.invalid".to_owned());
+        let consent = Destination::new(
+            "fixture".to_owned(),
+            "fixture-model".to_owned(),
+            "fixture".to_owned(),
+            "https://fixture.invalid".to_owned(),
+        );
         let mut attestation = Attestation {
             session: Some(SessionSeal {
                 system_prompt_len: Some(0),
@@ -499,7 +515,11 @@ mod tests {
         std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write runtime");
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
             .expect("chmod runtime");
-        let bindings = vec![ProfileBinding::new("scripted".to_owned(), ScriptedDriver.supported_profiles(), ScriptedDriver.transport())];
+        let bindings = vec![ProfileBinding::new(
+            "scripted".to_owned(),
+            ScriptedDriver.supported_profiles(),
+            ScriptedDriver.transport(),
+        )];
         let catalog = None;
         let verified = agents_hub::VerifiedRuntime::verify(
             "scripted-dev".to_owned(),
@@ -658,7 +678,9 @@ mod tests {
             .call("script", &[json!("catalog unsupported")])
             .expect("unsupported plan");
         assert_eq!(
-            ScriptedDriver::catalog_view().expect_err("unsupported catalog").code,
+            ScriptedDriver::catalog_view()
+                .expect_err("unsupported catalog")
+                .code,
             Refusal::Unsupported
         );
         HubFake.install();

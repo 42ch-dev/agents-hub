@@ -1263,16 +1263,14 @@ const PAIRS: &[Pair] = &[
     Pair::dto(
         "StopReason",
         "StopView",
-        &[
-            variants_field!(
-                agents_hub::StopReason,
-                StopReason,
-                EndTurn,
-                MaxTurns,
-                Cancelled,
-                "reason: string"
-            ),
-        ],
+        &[variants_field!(
+            agents_hub::StopReason,
+            StopReason,
+            EndTurn,
+            MaxTurns,
+            Cancelled,
+            "reason: string"
+        )],
     ),
     Pair::dto(
         "Usage",
@@ -1294,21 +1292,9 @@ const PAIRS: &[Pair] = &[
         "ReclaimProof",
         "ReclaimProofView",
         &[
-            field!(
-                agents_hub::ReclaimProof,
-                reason,
-                "reason: string"
-            ),
-            field!(
-                agents_hub::ReclaimProof,
-                leader_exit,
-                "leaderExit: string"
-            ),
-            field!(
-                agents_hub::ReclaimProof,
-                tree_exit,
-                "treeExit: string"
-            ),
+            field!(agents_hub::ReclaimProof, reason, "reason: string"),
+            field!(agents_hub::ReclaimProof, leader_exit, "leaderExit: string"),
+            field!(agents_hub::ReclaimProof, tree_exit, "treeExit: string"),
             nested_field!(
                 agents_hub::ReclaimProof,
                 tree_exit,
@@ -1318,11 +1304,7 @@ const PAIRS: &[Pair] = &[
                 "survivors: number"
             ),
             field!(agents_hub::ReclaimProof, abort, "abort: string"),
-            field!(
-                agents_hub::ReclaimProof,
-                cleanup,
-                "cleanup: string"
-            ),
+            field!(agents_hub::ReclaimProof, cleanup, "cleanup: string"),
             nested_field!(
                 agents_hub::ReclaimProof,
                 cleanup,
@@ -2208,8 +2190,7 @@ fn rust_projection_sources_are_anchored() {
         agents_hub::CatalogSource::CodexModelList
         | agents_hub::CatalogSource::OmpRpcAvailableModels
         | agents_hub::CatalogSource::KimiProviderList
-        | agents_hub::CatalogSource::OpencodeModels
-        => {}
+        | agents_hub::CatalogSource::OpencodeModels => {}
         _ => {}
     };
     let _ = |provider: &agents_hub::ProviderInfo| {
@@ -2351,15 +2332,14 @@ fn rust_projection_sources_are_anchored() {
         }
         agents_hub::TreeExit::Gone
         | agents_hub::TreeExit::ZombiesOnly
-        |         agents_hub::TreeExit::Unverified => {}
+        | agents_hub::TreeExit::Unverified => {}
         _ => {}
     };
     let _ = |cleanup: agents_hub::Cleanup| match cleanup {
         agents_hub::Cleanup::Done { escalated_to_kill } => {
             let _: bool = escalated_to_kill;
         }
-        agents_hub::Cleanup::Failed { .. } | agents_hub::Cleanup::Skipped => {
-        }
+        agents_hub::Cleanup::Failed { .. } | agents_hub::Cleanup::Skipped => {}
         _ => {}
     };
 

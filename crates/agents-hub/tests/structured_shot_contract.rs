@@ -8,11 +8,10 @@ use agents_hub::discovery::Discovered;
 use agents_hub::manifest::Entry;
 use agents_hub::{
     AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport, Cleanup, Driver,
-    DriverId, FrameSink,
-    LeaderExit, ProbeReport, ProfileBinding, ReclaimProof, ReclaimReason, Refusal, Refused,
-    RuntimeHandle, RuntimeRegistry, Session,
-    SessionHandle, SessionOptions, SessionProfile, StopReason, StructuredShotSupport,
-    StructuredShotTask, Transport, TreeExit, TurnOutcome, TurnRequest, VerifiedRuntime, classify,
+    DriverId, FrameSink, LeaderExit, ProbeReport, ProfileBinding, ReclaimProof, ReclaimReason,
+    Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle, SessionOptions,
+    SessionProfile, StopReason, StructuredShotSupport, StructuredShotTask, Transport, TreeExit,
+    TurnOutcome, TurnRequest, VerifiedRuntime, classify,
 };
 use serde_json::json;
 use tokio::sync::Notify;
@@ -80,7 +79,18 @@ impl Driver for ContractDriver {
         _registry: &RuntimeRegistry,
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
-        Ok(ProbeReport::new(runtime.clone(), self.id(), profile, self.declared, self.support(), self.supported_profiles(), self.pure_reasoning_support(), self.structured_shot_support, agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            self.id(),
+            profile,
+            self.declared,
+            self.support(),
+            self.supported_profiles(),
+            self.pure_reasoning_support(),
+            self.structured_shot_support,
+            agents_hub::CapabilitySupport::Unobserved,
+            Duration::ZERO,
+        ))
     }
 
     async fn open(
@@ -149,7 +159,14 @@ impl Session for ContractSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, TreeExit::Gone, AbortObservation::NotRequested, Cleanup::Skipped))
+        Ok(ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::Gone,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Skipped,
+        ))
     }
 }
 
@@ -169,7 +186,11 @@ fn fixture_transport() -> Transport {
 }
 
 fn fixture_binding() -> ProfileBinding {
-    ProfileBinding::new("structured-shot".to_owned(), vec![SessionProfile::StructuredShot], fixture_transport())
+    ProfileBinding::new(
+        "structured-shot".to_owned(),
+        vec![SessionProfile::StructuredShot],
+        fixture_transport(),
+    )
 }
 
 fn issue_runtime(hub: &AgentsHub, binding: ProfileBinding) -> RuntimeHandle {
@@ -390,7 +411,15 @@ async fn hub_probe_and_adaptation_expose_structured_shot_support() {
         .await
         .expect("probe structured shot");
     assert_eq!(report.structured_shot_support, support);
-    let entry = Entry::new("structured-shot-fixture".to_owned(), None, None, Vec::new(), vec![binding], None, None);
+    let entry = Entry::new(
+        "structured-shot-fixture".to_owned(),
+        None,
+        None,
+        Vec::new(),
+        vec![binding],
+        None,
+        None,
+    );
     let adaptation = classify(&entry, &Discovered::Verified(RuntimeHandle::mint()), &hub);
     assert_eq!(adaptation.profile_bindings.len(), 1);
     assert_eq!(

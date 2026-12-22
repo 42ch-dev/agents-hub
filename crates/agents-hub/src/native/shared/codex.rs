@@ -223,13 +223,8 @@ impl Driver for CodexDriver {
         profile: SessionProfile,
     ) -> Result<ProbeReport, Refused> {
         let started = Instant::now();
-        let (mut client, tree) = spawn_app_client(
-            runtime,
-            registry,
-            &std::env::temp_dir(),
-            Some(profile),
-        )
-        .await?;
+        let (mut client, tree) =
+            spawn_app_client(runtime, registry, &std::env::temp_dir(), Some(profile)).await?;
         let result = tokio::time::timeout(HANDSHAKE_BUDGET, async {
             tokio::time::timeout(
                 HANDSHAKE_REQUEST_BUDGET,
@@ -278,18 +273,13 @@ impl Driver for CodexDriver {
                     handshake: started.elapsed(),
                 })
             }
-            Ok(Err(error)) => {
-                Err(reclaim_handshake_failure(tree, error, || {
-                    drop(client);
-                })
-                .await)
-            }
-            Err(_) => Err(reclaim_handshake_failure(
-                tree,
-                Refusal::Timeout.into(),
-                || drop(client),
-            )
+            Ok(Err(error)) => Err(reclaim_handshake_failure(tree, error, || {
+                drop(client);
+            })
             .await),
+            Err(_) => {
+                Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await)
+            }
         }
     }
 
@@ -309,38 +299,39 @@ impl Driver for CodexDriver {
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
         let session: Result<Box<dyn Session>, Refused> = async {
-        let mcp_config = codex_mcp_config(&options.mcp_servers)?;
-        let connected = spawn_connected(
-            runtime,
-            registry,
-            &options.cwd,
-            options.permission_mode,
-            options.model.as_ref(),
-            options.resume.as_deref(),
-            mcp_config,
-            options.profile,
-        )
-        .await?;
-        Ok(Box::new(CodexSession {
-            client: AsyncMutex::new(connected.client),
-            thread_id: connected.thread_id,
-            tree: AsyncMutex::new(Some(connected.tree)),
-            mode: connected.mode,
-            handle: SessionHandle::mint(),
-            capabilities: self.declared(),
-            closed: AtomicBool::new(false),
-            cancel_requested: AtomicBool::new(false),
-            startup: AtomicBool::new(false),
-            active_turn: AsyncMutex::new(None),
-            cancel_done: Arc::new(Notify::new()),
-            cancel_outcome: AsyncMutex::new(None),
-            interrupt_expired: AtomicBool::new(false),
-            turning: AsyncMutex::new(()),
-            close_notify: Arc::new(Notify::new()),
-            cancel_notify: Arc::new(Notify::new()),
-            close_proof: AsyncMutex::new(None),
-        }) as Box<dyn Session>)
-        }.await;
+            let mcp_config = codex_mcp_config(&options.mcp_servers)?;
+            let connected = spawn_connected(
+                runtime,
+                registry,
+                &options.cwd,
+                options.permission_mode,
+                options.model.as_ref(),
+                options.resume.as_deref(),
+                mcp_config,
+                options.profile,
+            )
+            .await?;
+            Ok(Box::new(CodexSession {
+                client: AsyncMutex::new(connected.client),
+                thread_id: connected.thread_id,
+                tree: AsyncMutex::new(Some(connected.tree)),
+                mode: connected.mode,
+                handle: SessionHandle::mint(),
+                capabilities: self.declared(),
+                closed: AtomicBool::new(false),
+                cancel_requested: AtomicBool::new(false),
+                startup: AtomicBool::new(false),
+                active_turn: AsyncMutex::new(None),
+                cancel_done: Arc::new(Notify::new()),
+                cancel_outcome: AsyncMutex::new(None),
+                interrupt_expired: AtomicBool::new(false),
+                turning: AsyncMutex::new(()),
+                close_notify: Arc::new(Notify::new()),
+                cancel_notify: Arc::new(Notify::new()),
+                close_proof: AsyncMutex::new(None),
+            }) as Box<dyn Session>)
+        }
+        .await;
         Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
@@ -524,15 +515,10 @@ pub(crate) async fn spawn_connected(
             tree,
             mode,
         }),
-        Ok(Err(error)) => {
-            Err(reclaim_handshake_failure(tree, error, || drop(client)).await)
+        Ok(Err(error)) => Err(reclaim_handshake_failure(tree, error, || drop(client)).await),
+        Err(_) => {
+            Err(reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await)
         }
-        Err(_) => Err(reclaim_handshake_failure(
-            tree,
-            Refusal::Timeout.into(),
-            || drop(client),
-        )
-        .await),
     }
 }
 
@@ -621,12 +607,9 @@ async fn list_codex_models(
             return Err(reclaim_handshake_failure(tree, error, || drop(client)).await);
         }
         Err(_) => {
-            return Err(reclaim_handshake_failure(
-                tree,
-                Refusal::Timeout.into(),
-                || drop(client),
-            )
-            .await);
+            return Err(
+                reclaim_handshake_failure(tree, Refusal::Timeout.into(), || drop(client)).await,
+            );
         }
     };
     let proof = tree
@@ -1015,10 +998,11 @@ async fn stream_turn(
                             TurnStatus::Completed => StopReason::EndTurn,
                             TurnStatus::Interrupted => StopReason::Cancelled,
                             TurnStatus::Failed => {
-                                return Err(completed.turn.error.as_ref().map_or_else(
-                                    || Refusal::ProtocolError.into(),
-                                    turn_error,
-                                ));
+                                return Err(completed
+                                    .turn
+                                    .error
+                                    .as_ref()
+                                    .map_or_else(|| Refusal::ProtocolError.into(), turn_error));
                             }
                             TurnStatus::InProgress => return Err(Refusal::ProtocolError.into()),
                         },
@@ -1321,14 +1305,16 @@ mod tests {
             .code,
             Refusal::CapabilityUnproven
         );
-        assert!(checked_thread(
-            "thread/start",
-            "thread-1".to_owned(),
-            "gpt-5",
-            "codex",
-            Some(&selection),
-            None,
-        )
-        .is_ok());
+        assert!(
+            checked_thread(
+                "thread/start",
+                "thread-1".to_owned(),
+                "gpt-5",
+                "codex",
+                Some(&selection),
+                None,
+            )
+            .is_ok()
+        );
     }
 }

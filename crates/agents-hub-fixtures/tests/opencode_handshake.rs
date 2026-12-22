@@ -18,11 +18,11 @@ use agent_client_protocol::{Agent, ByteStreams, Client, on_receive_notification}
 use agents_hub::AcpDriver;
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub_dev::supervise::{AbortObservation, ReclaimRequest, Supervisor};
 use agents_hub::{
     CatalogBinding, Driver, PermissionMode, ProfileBinding, Refusal, RuntimeHandle,
     RuntimeRegistry, SessionOptions, SessionProfile, VerifiedRuntime,
 };
+use agents_hub_dev::supervise::{AbortObservation, ReclaimRequest, Supervisor};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::process::ChildStdout;
@@ -91,7 +91,13 @@ impl Harness {
         )
         .expect("manifest");
         let registry = RuntimeRegistry::new();
-        let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, current_uid(), Duration::from_secs(5), HashMap::new());
+        let env = ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
+            home,
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        );
         let report = Discovery::run(&manifest, &env, &registry).await;
         let discovered = report
             .candidates
@@ -107,9 +113,18 @@ impl Harness {
         let bindings = verified
             .bindings
             .iter()
-            .map(|binding| ProfileBinding::new(binding.id.clone(), binding.profiles.clone(), binding.transport.clone()))
+            .map(|binding| {
+                ProfileBinding::new(
+                    binding.id.clone(),
+                    binding.profiles.clone(),
+                    binding.transport.clone(),
+                )
+            })
             .collect();
-        let catalog = verified.catalog.as_ref().map(|catalog| CatalogBinding::new(catalog.binding.clone(), catalog.source));
+        let catalog = verified
+            .catalog
+            .as_ref()
+            .map(|catalog| CatalogBinding::new(catalog.binding.clone(), catalog.source));
         let runtime = registry.issue(
             VerifiedRuntime::verify(
                 verified.entry_id.clone(),
@@ -529,7 +544,13 @@ async fn discover_diagnosis_target(
     args: &[&str],
     home: &Path,
 ) -> Result<DiagnosisTarget, DiagnosisFailure> {
-    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home.to_path_buf(), current_uid(), Duration::from_secs(5), HashMap::new());
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home.to_path_buf(),
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let registry = RuntimeRegistry::new();
     let args_json = args
         .iter()
@@ -984,12 +1005,14 @@ async fn supervised_probe(target: &DiagnosisTarget, tool: &str, run: &str) -> St
             }
             let classification = match close {
                 Ok(proof)
-                    if matches!(proof.cleanup, agents_hub_dev::supervise::Cleanup::Done { .. })
-                        && matches!(
-                            proof.tree_exit,
-                            agents_hub_dev::supervise::TreeExit::Gone
-                                | agents_hub_dev::supervise::TreeExit::ZombiesOnly
-                        ) =>
+                    if matches!(
+                        proof.cleanup,
+                        agents_hub_dev::supervise::Cleanup::Done { .. }
+                    ) && matches!(
+                        proof.tree_exit,
+                        agents_hub_dev::supervise::TreeExit::Gone
+                            | agents_hub_dev::supervise::TreeExit::ZombiesOnly
+                    ) =>
                 {
                     "OK".to_owned()
                 }
@@ -1055,7 +1078,13 @@ async fn diagnosis_rejects_untrusted_candidate() {
         0o777,
     );
     let manifest = Manifest::parse(r#"{"version":2,"entries":[{"id":"diagnosis-peer","command":"diagnosis-peer","bindings":[{"id":"acp","profiles":["agentic"],"transport":{"acp":{"args":[]}}}]}]}"#).expect("manifest");
-    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, current_uid(), Duration::from_secs(5), HashMap::new());
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home,
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let registry = RuntimeRegistry::new();
     let report = Discovery::run(&manifest, &env, &registry).await;
     assert!(matches!(
@@ -1091,7 +1120,13 @@ async fn diagnosis_classifies_failed_and_absent_discovery_without_launch() {
             .is_some_and(|command| command.ends_with('\0')),
         "embedded NUL survives manifest parsing"
     );
-    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home.clone(), current_uid(), Duration::from_secs(5), HashMap::new());
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home.clone(),
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let registry = RuntimeRegistry::new();
     let report = Discovery::run(&failing, &env, &registry).await;
     assert_eq!(report.candidates.len(), 1, "{report:#?}");

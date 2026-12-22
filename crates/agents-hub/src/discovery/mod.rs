@@ -42,11 +42,11 @@ pub struct DiscoveryReport {
 impl DiscoveryReport {
     /// Creates one discovery report.
     #[must_use]
-    pub fn new(
-        answers: Vec<ShellAnswer>,
-        candidates: Vec<(String, Discovered)>,
-    ) -> Self {
-        Self { answers, candidates }
+    pub fn new(answers: Vec<ShellAnswer>, candidates: Vec<(String, Discovered)>) -> Self {
+        Self {
+            answers,
+            candidates,
+        }
     }
 }
 
@@ -326,7 +326,10 @@ fn write_startup_files(home: &Path, path: &OsStr) {
         if let Some(parent) = fish.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let _ = std::fs::write(fish, format!("set -gx PATH {fish_path} /usr/bin /bin $PATH\n"));
+        let _ = std::fs::write(
+            fish,
+            format!("set -gx PATH {fish_path} /usr/bin /bin $PATH\n"),
+        );
     }
 }
 

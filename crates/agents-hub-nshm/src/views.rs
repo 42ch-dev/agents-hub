@@ -4,7 +4,8 @@ use agents_hub::{
     AbortObservation, AcpAgentSpec, Adaptation, Capabilities, CapabilitySupportSet, Cleanup,
     ClientInfo, DriverId, LeaderExit, McpServer, McpTransport, ModelCatalog, ModelInfo,
     ProfileBindingAdaptation, ProviderInfo, PureReasoningSupport, ReclaimClass, ReclaimProof,
-    ReclaimReason, Refusal, SessionProfile, StopReason, StructuredShotSupport, TreeExit, TurnOutcome,
+    ReclaimReason, Refusal, SessionProfile, StopReason, StructuredShotSupport, TreeExit,
+    TurnOutcome,
 };
 use nsh_core::element::{Arg, JsError, JsIn, JsObject, PropEnum, PropError, TsTypes};
 use serde_json::Value;
@@ -135,7 +136,10 @@ pub struct ProfileBindingView {
 impl ProbeView {
     /// Creates one negotiated handshake view.
     #[must_use]
-    #[allow(clippy::too_many_arguments, reason = "mirrors the locked public record")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the locked public record"
+    )]
     pub fn new(
         runtime: RuntimeView,
         driver: String,

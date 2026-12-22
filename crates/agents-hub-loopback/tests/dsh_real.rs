@@ -10,13 +10,13 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agents_hub_dev::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
-use agents_hub_dev::{DshApi, DshLoopbackDriver, DshModelConfig};
 use agents_hub::{
-    Driver, FrameSink, PermissionMode, ProfileBinding, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
-    Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
+    Driver, FrameSink, PermissionMode, ProfileBinding, Refused, RuntimeHandle, RuntimeRegistry,
+    Sdk, Session, SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
     VerifiedRuntime,
 };
+use agents_hub_dev::supervise::{Cleanup, ReclaimClass, ReclaimReason, TreeExit};
+use agents_hub_dev::{DshApi, DshLoopbackDriver, DshModelConfig};
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
 };
@@ -158,10 +158,14 @@ impl DshRuntime {
         let registry = RuntimeRegistry::new();
         let runtime = VerifiedRuntime::verify(
             "dsh".to_owned(),
-            vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::NativeSdk {
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::NativeSdk {
                     sdk: Sdk::Dsh,
                     args: Vec::new(),
-                })],
+                },
+            )],
             None,
             &program,
         )

@@ -49,10 +49,11 @@ pub use capability::{
     StructuredShotSupport,
 };
 pub use contracts::{
-    Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink, open_bounded, McpServer,
-    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport, ProviderInfo,
+    Attestation, CatalogSource, Destination, Driver, DriverId, FrameSink, McpServer, McpTransport,
+    ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProbeReport, ProviderInfo,
     PureReasoning, Sdk, Session, SessionOptions, SessionProfile, SessionSeal, StopReason,
-    StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, readonly_reason,
+    StructuredShotTask, Transport, TurnFrame, TurnOutcome, TurnRequest, Usage, open_bounded,
+    readonly_reason,
 };
 /// Documented discovery contract; implementation details stay crate-private.
 pub mod discovery {

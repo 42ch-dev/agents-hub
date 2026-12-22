@@ -579,7 +579,8 @@ async fn dump_dsh_default_model_with_budget(
         })?;
     let (mut tree, stdio) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
-    let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail))));
+    let stderr_task =
+        AbortOnDrop::new(tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_tail))));
     let stdin = stdio.stdin;
     let stdout = stdio.stdout;
     drop(stdin);
@@ -839,9 +840,7 @@ impl Client {
         Ok(result)
     }
 
-    async fn next_event(
-        &mut self,
-    ) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
+    async fn next_event(&mut self) -> Result<Option<deepseek_harness_sdk::Notification>, Refused> {
         if let Some(notification) = self.notifications.pop_front() {
             return Ok(Some(notification));
         }
@@ -968,12 +967,14 @@ async fn spawn_connected(
         stderr: StdioMode::Piped,
     };
     let supervisor = Supervisor::new();
-    let (spawned, stderr) = supervisor.spawn_with_stderr(spec).await
-    .map_err(|error| Refused {
-        code: error.code,
-        message: "DSH runtime failed to start".to_owned(),
-        source: Some(Box::new(error)),
-    })?;
+    let (spawned, stderr) = supervisor
+        .spawn_with_stderr(spec)
+        .await
+        .map_err(|error| Refused {
+            code: error.code,
+            message: "DSH runtime failed to start".to_owned(),
+            source: Some(Box::new(error)),
+        })?;
     let (tree, pipes) = spawned.into_parts();
     let stderr_tail = Arc::new(std::sync::Mutex::new(StderrTail::default()));
     let stderr_task = tokio::spawn(drain_stderr(stderr, stderr_tail));
@@ -1147,30 +1148,31 @@ impl Driver for DshDriver {
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
         let session: Result<Box<dyn Session>, Refused> = async {
-        let verified = registry.resolve(runtime)?;
-        registry.revalidate(runtime)?;
-        let binding = verified
-            .binding_for_profile(options.profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
-        compose_launch_args(
-            SEALED_ARGS,
-            SEALED_OPTIONS,
-            binding.transport.args(),
-            ExtraArgPolicy::Refuse,
-        )?;
-        let cwd = std::fs::canonicalize(&options.cwd)
-            .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
-        if !cwd.is_dir() {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "DSH working directory is not a directory",
-            ));
+            let verified = registry.resolve(runtime)?;
+            registry.revalidate(runtime)?;
+            let binding = verified
+                .binding_for_profile(options.profile)
+                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            validate_transport(&binding.transport)?;
+            compose_launch_args(
+                SEALED_ARGS,
+                SEALED_OPTIONS,
+                binding.transport.args(),
+                ExtraArgPolicy::Refuse,
+            )?;
+            let cwd = std::fs::canonicalize(&options.cwd)
+                .map_err(|_| refused(Refusal::InvalidInput, "DSH working directory is missing"))?;
+            if !cwd.is_dir() {
+                return Err(refused(
+                    Refusal::InvalidInput,
+                    "DSH working directory is not a directory",
+                ));
+            }
+            self.open_session(runtime, registry, options)
+                .await
+                .map(|session| Box::new(session) as Box<dyn Session>)
         }
-        self.open_session(runtime, registry, options)
-            .await
-            .map(|session| Box::new(session) as Box<dyn Session>)
-        }.await;
+        .await;
         Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
@@ -1649,7 +1651,9 @@ mod tests {
 
     #[test]
     fn host_auth_failure_classification_is_explicit_and_sanitized() {
-        assert!(is_auth_failure("401 Unauthorized: API_KEY=secret /private/path"));
+        assert!(is_auth_failure(
+            "401 Unauthorized: API_KEY=secret /private/path"
+        ));
         assert!(is_auth_failure("not logged in"));
         assert!(is_auth_failure("missing API key"));
         assert!(is_auth_failure("authentication required"));

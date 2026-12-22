@@ -13,18 +13,18 @@ use std::io::{Seek, SeekFrom, Write as _};
 use std::sync::{Arc, Mutex};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv, ShellAnswer};
-use agents_hub_dev::supervise::Supervisor;
-#[cfg(feature = "tier2")]
-use agents_hub_dev::supervise::{
-    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
-    ReclaimRequest, SpawnSpec, StdioMode,
-};
 #[cfg(feature = "tier2")]
 use agents_hub::{
     Destination, FrameSink, PureReasoning, Refused, RuntimeHandle, RuntimeRegistry, Session,
     StopReason, TurnFrame, TurnRequest,
 };
 use agents_hub::{PermissionMode, Refusal, SessionOptions, SessionProfile, Transport};
+use agents_hub_dev::supervise::Supervisor;
+#[cfg(feature = "tier2")]
+use agents_hub_dev::supervise::{
+    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimReason,
+    ReclaimRequest, SpawnSpec, StdioMode,
+};
 #[cfg(feature = "tier2")]
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -214,7 +214,13 @@ async fn run_tier1(
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))
             .map_err(|_| Refusal::Internal)?;
     }
-    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home, current_uid(), Duration::from_secs(5), HashMap::new());
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home,
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     run_tier1_with_env(entry, checks, reclaim, env, temp.path().to_path_buf()).await
 }
 
@@ -412,7 +418,9 @@ async fn run_tier1_with_env(
         .open(
             &runtime,
             &registry,
-            SessionOptions::new(cwd).with_profile(profile).with_permission_mode(PermissionMode::DenyAll),
+            SessionOptions::new(cwd)
+                .with_profile(profile)
+                .with_permission_mode(PermissionMode::DenyAll),
         )
         .await
     {
@@ -974,7 +982,13 @@ async fn run_tier2_child(
         return finish_report(entry, RealStatus::Unsupported, checks, reclaim, started);
     }
     let home = dirs.home.clone();
-    let probe_env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home.clone(), current_uid(), Duration::from_secs(5), HashMap::new());
+    let probe_env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home.clone(),
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let registry = RuntimeRegistry::new();
     let discovery = Discovery::run(&manifest, &probe_env, &registry).await;
     if !discovery
@@ -1657,7 +1671,12 @@ fn expected_loopback_path(entry: &str) -> &'static str {
 #[cfg(feature = "tier2")]
 fn turn_request(entry: &str, base_url: &str) -> Result<TurnRequest, Refusal> {
     if entry == "omp" {
-        let destination = Destination::new("loopback".to_owned(), "loopback-model".to_owned(), "openai-completions".to_owned(), base_url.to_owned());
+        let destination = Destination::new(
+            "loopback".to_owned(),
+            "loopback-model".to_owned(),
+            "openai-completions".to_owned(),
+            base_url.to_owned(),
+        );
         PureReasoning::new(
             destination,
             r#"{"ok":true,"at":"@safe"}"#.to_owned(),
@@ -1757,11 +1776,13 @@ async fn run_positive_phase(
         driver.open(
             runtime,
             registry,
-            SessionOptions::new(cwd.to_path_buf()).with_profile(if entry == "omp" {
+            SessionOptions::new(cwd.to_path_buf())
+                .with_profile(if entry == "omp" {
                     SessionProfile::PureReasoning
                 } else {
                     SessionProfile::Agentic
-                }).with_permission_mode(PermissionMode::DenyAll),
+                })
+                .with_permission_mode(PermissionMode::DenyAll),
         ),
     )
     .await
@@ -1937,11 +1958,13 @@ async fn run_cancel_phase(
         driver.open(
             runtime,
             registry,
-            SessionOptions::new(cwd.to_path_buf()).with_profile(if entry == "omp" {
+            SessionOptions::new(cwd.to_path_buf())
+                .with_profile(if entry == "omp" {
                     SessionProfile::PureReasoning
                 } else {
                     SessionProfile::Agentic
-                }).with_permission_mode(PermissionMode::DenyAll),
+                })
+                .with_permission_mode(PermissionMode::DenyAll),
         ),
     )
     .await
@@ -1982,7 +2005,8 @@ async fn run_cancel_phase(
     let recorder = Tier2Recorder::default();
     let turn_session = Arc::clone(&session);
     let mut turn_sink = recorder.clone();
-    let mut turn_task = tokio::spawn(async move { turn_session.turn(request, &mut turn_sink).await });
+    let mut turn_task =
+        tokio::spawn(async move { turn_session.turn(request, &mut turn_sink).await });
     let wait_request =
         tokio::time::timeout(Duration::from_secs(15), server.wait_for_requests(1)).await;
     let mut cancel_us = 0u128;
@@ -2496,7 +2520,8 @@ mod tests {
         ));
         assert!(matches!(
             outcome.proof.tree_exit,
-            agents_hub_dev::supervise::TreeExit::Gone | agents_hub_dev::supervise::TreeExit::ZombiesOnly
+            agents_hub_dev::supervise::TreeExit::Gone
+                | agents_hub_dev::supervise::TreeExit::ZombiesOnly
         ));
     }
 

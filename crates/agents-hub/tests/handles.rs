@@ -26,7 +26,11 @@ fn rpc() -> Transport {
 }
 
 fn bindings() -> Vec<ProfileBinding> {
-    vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], rpc())]
+    vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        rpc(),
+    )]
 }
 
 fn shebang_chain(root: &Path, interpreter_mode: u32) -> std::path::PathBuf {
@@ -136,12 +140,23 @@ fn verify_resolves_bindings_and_catalog_binding() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let program = shebang_chain(directory.path(), 0o755);
     let bindings = vec![
-        ProfileBinding::new("acp".to_owned(), vec![SessionProfile::Agentic], Transport::Acp {
+        ProfileBinding::new(
+            "acp".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp {
                 args: vec!["--mode".to_owned(), "acp".to_owned()],
-            }),
-        ProfileBinding::new("pure_reasoning".to_owned(), vec![SessionProfile::PureReasoning], rpc()),
+            },
+        ),
+        ProfileBinding::new(
+            "pure_reasoning".to_owned(),
+            vec![SessionProfile::PureReasoning],
+            rpc(),
+        ),
     ];
-    let catalog = Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::OmpRpcAvailableModels));
+    let catalog = Some(CatalogBinding::new(
+        "pure_reasoning".to_owned(),
+        CatalogSource::OmpRpcAvailableModels,
+    ));
     let verified = VerifiedRuntime::verify("omp".to_owned(), bindings, catalog, &program)
         .expect("trusted shebang chain verifies");
     assert_eq!(verified.bindings.len(), 2);
@@ -175,8 +190,15 @@ fn verify_rejects_invalid_routes_as_invalid_input() {
     let invalid_routes = [
         (Vec::new(), None),
         (
-            vec![ProfileBinding::new("duplicate".to_owned(), vec![SessionProfile::Agentic], rpc())],
-            Some(CatalogBinding::new("missing".to_owned(), CatalogSource::CodexModelList)),
+            vec![ProfileBinding::new(
+                "duplicate".to_owned(),
+                vec![SessionProfile::Agentic],
+                rpc(),
+            )],
+            Some(CatalogBinding::new(
+                "missing".to_owned(),
+                CatalogSource::CodexModelList,
+            )),
         ),
         (
             vec![

@@ -37,11 +37,9 @@ use agents_hub::SessionProfile;
 #[cfg(test)]
 use agents_hub::discovery::Discovery;
 use agents_hub::discovery::{Discovered, ProbeEnv};
-use agents_hub::{Adaptation, Capabilities, Driver, DriverId, Refusal, Refused, SessionOptions};
 #[cfg(test)]
-use agents_hub::{
-    AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
-};
+use agents_hub::{AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit};
+use agents_hub::{Adaptation, Capabilities, Driver, DriverId, Refusal, Refused, SessionOptions};
 #[cfg(test)]
 use agents_hub::{
     FrameSink, ProbeReport, RuntimeRegistry, Session as DriverSession, SessionHandle, Transport,
@@ -648,7 +646,14 @@ mod tests {
                     },
                 )
             };
-            Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, tree_exit, AbortObservation::NotRequested, cleanup))
+            Ok(ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                LeaderExit::Gone,
+                tree_exit,
+                AbortObservation::NotRequested,
+                cleanup,
+            ))
         }
     }
 
@@ -1779,7 +1784,18 @@ mod tests {
             _registry: &RuntimeRegistry,
             profile: SessionProfile,
         ) -> Result<ProbeReport, Refused> {
-            Ok(ProbeReport::new(runtime.clone(), DriverId::Acp, profile, self.declared(), self.support(), self.supported_profiles(), self.pure_reasoning_support(), self.structured_shot_support(), agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
+            Ok(ProbeReport::new(
+                runtime.clone(),
+                DriverId::Acp,
+                profile,
+                self.declared(),
+                self.support(),
+                self.supported_profiles(),
+                self.pure_reasoning_support(),
+                self.structured_shot_support(),
+                agents_hub::CapabilitySupport::Unobserved,
+                Duration::ZERO,
+            ))
         }
         async fn open(
             &self,
@@ -1864,7 +1880,14 @@ mod tests {
         }
         async fn close(&self) -> Result<ReclaimProof, Refused> {
             self.state.closes.fetch_add(1, Ordering::SeqCst);
-            Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, TreeExit::Gone, AbortObservation::NotRequested, Cleanup::Skipped))
+            Ok(ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                LeaderExit::Gone,
+                TreeExit::Gone,
+                AbortObservation::NotRequested,
+                Cleanup::Skipped,
+            ))
         }
     }
 

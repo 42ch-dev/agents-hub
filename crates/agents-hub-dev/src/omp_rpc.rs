@@ -21,15 +21,21 @@ fn production_bindings(original: &VerifiedRuntime) -> Vec<ProfileBinding> {
     original
         .bindings
         .iter()
-        .map(|binding| ProfileBinding::new(binding.id.clone(), binding.profiles.clone(), match &binding.transport {
-                Transport::Rpc { protocol, args } if protocol == LOOPBACK_PROTOCOL => {
-                    Transport::Rpc {
-                        protocol: "omp-rpc".to_owned(),
-                        args: args.clone(),
+        .map(|binding| {
+            ProfileBinding::new(
+                binding.id.clone(),
+                binding.profiles.clone(),
+                match &binding.transport {
+                    Transport::Rpc { protocol, args } if protocol == LOOPBACK_PROTOCOL => {
+                        Transport::Rpc {
+                            protocol: "omp-rpc".to_owned(),
+                            args: args.clone(),
+                        }
                     }
-                }
-                other => other.clone(),
-            }))
+                    other => other.clone(),
+                },
+            )
+        })
         .collect()
 }
 
@@ -69,7 +75,9 @@ mod tests {
             "http://[::1]:8080/v1",
             "https://[::1]:443/v1#frag",
         ] {
-            config(url).validate().unwrap_or_else(|_| panic!("expected loopback {url:?}"));
+            config(url)
+                .validate()
+                .unwrap_or_else(|_| panic!("expected loopback {url:?}"));
         }
         for url in [
             "",
@@ -132,7 +140,12 @@ impl OmpRpcLoopbackConfig {
     }
 
     fn destination(&self) -> Destination {
-        Destination::new(self.provider.clone(), self.model_id.clone(), self.api.clone(), self.base_url.clone())
+        Destination::new(
+            self.provider.clone(),
+            self.model_id.clone(),
+            self.api.clone(),
+            self.base_url.clone(),
+        )
     }
 }
 
@@ -339,9 +352,7 @@ fn catalog_script(real: &Path, catalog_home: &Path, sidecar: &Path) -> String {
 fn loopback_script(real: &Path, sidecar: &Path) -> String {
     let real = shell_quote(&real.to_string_lossy());
     let commands = session_commands(sidecar);
-    format!(
-        "#!/bin/sh\ncwd=\"$(pwd)\"\n{commands}exec /usr/bin/env HOME=\"$cwd\" {real} \"$@\"\n"
-    )
+    format!("#!/bin/sh\ncwd=\"$(pwd)\"\n{commands}exec /usr/bin/env HOME=\"$cwd\" {real} \"$@\"\n")
 }
 
 fn rewrite_sidecar_for_turn(sidecar: PathBuf, request: &TurnRequest) -> Result<(), Refused> {
@@ -422,11 +433,9 @@ impl Driver for OmpRpcCatalogDriver {
         let (wrapped, handle) = wrapper_registry(&original, &program)?;
         let inner = self.driver.open(&handle, &wrapped, options).await?;
         let sidecar_for_turn = sidecar.clone();
-        Ok(Box::new(
-            GuardedSession::new(inner, dir).with_turn_hook(move |request| {
-                rewrite_sidecar_for_turn(sidecar_for_turn.clone(), request)
-            }),
-        ))
+        Ok(Box::new(GuardedSession::new(inner, dir).with_turn_hook(
+            move |request| rewrite_sidecar_for_turn(sidecar_for_turn.clone(), request),
+        )))
     }
 }
 
@@ -500,10 +509,8 @@ impl Driver for OmpRpcLoopbackDriver {
         let (dir, sidecar, wrapped, handle) = loopback_wrapper(&original, &self.config)?;
         let inner = self.driver.open(&handle, &wrapped, options).await?;
         let sidecar_for_turn = sidecar.clone();
-        Ok(Box::new(
-            GuardedSession::new(inner, dir).with_turn_hook(move |request| {
-                rewrite_sidecar_for_turn(sidecar_for_turn.clone(), request)
-            }),
-        ))
+        Ok(Box::new(GuardedSession::new(inner, dir).with_turn_hook(
+            move |request| rewrite_sidecar_for_turn(sidecar_for_turn.clone(), request),
+        )))
     }
 }

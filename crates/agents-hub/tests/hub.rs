@@ -5,13 +5,12 @@ use std::time::Duration;
 
 use agents_hub::discovery::ProbeEnv;
 use agents_hub::{
-    AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet,
-    CatalogBinding, Cleanup,
-    CatalogSource, Driver, DriverId, FrameSink, LeaderExit, McpServer, McpTransport, ModelCatalog,
-    ModelSelection, PermissionMode, ProbeReport, ProfileBinding, PureReasoningSupport, ReclaimProof,
-    ReclaimReason, Refusal,
-    Refused, RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions,
-    SessionProfile, StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome, TurnRequest,
+    AbortObservation, AgentsHub, Attestation, Capabilities, CapabilitySupport,
+    CapabilitySupportSet, CatalogBinding, CatalogSource, Cleanup, Driver, DriverId, FrameSink,
+    LeaderExit, McpServer, McpTransport, ModelCatalog, ModelSelection, PermissionMode, ProbeReport,
+    ProfileBinding, PureReasoningSupport, ReclaimProof, ReclaimReason, Refusal, Refused,
+    RuntimeHandle, RuntimeRegistry, Sdk, Session, SessionHandle, SessionOptions, SessionProfile,
+    StopReason, StructuredShotSupport, Transport, TreeExit, TurnOutcome, TurnRequest,
     VerifiedRuntime, same_transport,
 };
 
@@ -226,10 +225,7 @@ fn driver_lookup_miss_returns_unsupported_and_names_feature() {
             "omp-structured-shot",
         ),
     ] {
-        let error = hub
-            .driver(&transport)
-            .err()
-            .expect("no registered driver");
+        let error = hub.driver(&transport).err().expect("no registered driver");
         assert_eq!(error.code, Refusal::Unsupported, "{transport:?}");
         assert!(
             error.message.contains(feature),
@@ -384,7 +380,11 @@ fn pi_manifest_transport_is_unsupported_without_pi_rpc_feature() {
 fn builtin_driver_presence_agrees_with_enabled_features_and_names_missing_feature() {
     let hub = AgentsHub::new();
     let cases = [
-        (Transport::Acp { args: Vec::new() }, "acp", cfg!(feature = "acp")),
+        (
+            Transport::Acp { args: Vec::new() },
+            "acp",
+            cfg!(feature = "acp"),
+        ),
         (
             Transport::NativeSdk {
                 sdk: Sdk::Claude,
@@ -674,7 +674,18 @@ impl Driver for SupportProbeDriver {
                 ..Capabilities::default()
             })
             .with("cancel", CapabilitySupport::ProtocolUnsupported);
-        Ok(ProbeReport::new(runtime.clone(), self.id(), profile, support.to_capabilities(), support, self.supported_profiles(), self.pure_reasoning_support(), self.structured_shot_support(), agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            self.id(),
+            profile,
+            support.to_capabilities(),
+            support,
+            self.supported_profiles(),
+            self.pure_reasoning_support(),
+            self.structured_shot_support(),
+            agents_hub::CapabilitySupport::Unobserved,
+            Duration::ZERO,
+        ))
     }
 
     async fn open(
@@ -817,7 +828,14 @@ impl Session for UnmanagedSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, TreeExit::Gone, AbortObservation::NotRequested, Cleanup::Skipped))
+        Ok(ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::Gone,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Skipped,
+        ))
     }
 }
 
@@ -1138,7 +1156,14 @@ impl Session for MatrixSession {
     }
 
     async fn close(&self) -> Result<ReclaimProof, Refused> {
-        Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, TreeExit::Gone, AbortObservation::NotRequested, Cleanup::Skipped))
+        Ok(ReclaimProof::new(
+            None,
+            ReclaimReason::Shutdown,
+            LeaderExit::Gone,
+            TreeExit::Gone,
+            AbortObservation::NotRequested,
+            Cleanup::Skipped,
+        ))
     }
 }
 
@@ -1445,7 +1470,8 @@ async fn agentic_admission_uses_declared_profile_metadata() {
 
 #[tokio::test]
 async fn model_refuses_before_spawn_without_support() {
-    let selection = ModelSelection::new("model".to_owned()).with_provider(Some("provider".to_owned()));
+    let selection =
+        ModelSelection::new("model".to_owned()).with_provider(Some("provider".to_owned()));
     let refused = matrix_fixture(DriverId::Acp, streaming_and_cancel(), true, false, false);
     let error = refused
         .hub
@@ -1463,7 +1489,9 @@ async fn model_refuses_before_spawn_without_support() {
         .hub
         .open_session(
             &refused.handle,
-            SessionOptions::new(refused.hub.cwd()).with_profile(SessionProfile::StructuredShot).with_model(Some(selection.clone())),
+            SessionOptions::new(refused.hub.cwd())
+                .with_profile(SessionProfile::StructuredShot)
+                .with_model(Some(selection.clone())),
         )
         .await
         .err()
@@ -1477,7 +1505,10 @@ async fn model_refuses_before_spawn_without_support() {
         .hub
         .open_session(
             &supported.handle,
-            SessionOptions::new(supported.hub.cwd()).with_cwd(session_dir.path().to_path_buf()).with_timeout(Some(Duration::from_millis(250))).with_model(Some(selection.clone())),
+            SessionOptions::new(supported.hub.cwd())
+                .with_cwd(session_dir.path().to_path_buf())
+                .with_timeout(Some(Duration::from_millis(250)))
+                .with_model(Some(selection.clone())),
         )
         .await
         .expect("supported model override opens");
@@ -1500,7 +1531,9 @@ async fn model_refuses_before_spawn_without_support() {
         .hub
         .open_session(
             &supported.handle,
-            SessionOptions::new(supported.hub.cwd()).with_profile(SessionProfile::StructuredShot).with_model(Some(selection.clone())),
+            SessionOptions::new(supported.hub.cwd())
+                .with_profile(SessionProfile::StructuredShot)
+                .with_model(Some(selection.clone())),
         )
         .await
         .expect("supported structured-shot model override opens");
@@ -1516,23 +1549,32 @@ async fn model_refuses_before_spawn_without_support() {
 }
 
 fn mcp_http(name: &str) -> McpServer {
-    McpServer::new(name.to_owned(), McpTransport::Http {
+    McpServer::new(
+        name.to_owned(),
+        McpTransport::Http {
             url: "https://fixture.invalid/mcp".to_owned(),
-        })
+        },
+    )
 }
 
 fn mcp_stdio(name: &str) -> McpServer {
-    McpServer::new(name.to_owned(), McpTransport::Stdio {
+    McpServer::new(
+        name.to_owned(),
+        McpTransport::Stdio {
             command: "fixture-mcp".to_owned(),
             args: vec!["--stdio".to_owned()],
             env_keys: vec!["CUSTOM_MODE".to_owned()],
-        })
+        },
+    )
 }
 
 fn mcp_sse(name: &str) -> McpServer {
-    McpServer::new(name.to_owned(), McpTransport::Sse {
+    McpServer::new(
+        name.to_owned(),
+        McpTransport::Sse {
             url: "https://fixture.invalid/sse".to_owned(),
-        })
+        },
+    )
 }
 
 #[tokio::test]
@@ -1569,14 +1611,20 @@ async fn resume_and_mcp_validation_rejects_invalid_input_before_spawn() {
         .map(|index| mcp_http(&format!("server-{index}")))
         .collect();
     let duplicate = vec![mcp_http("dup"), mcp_http("dup")];
-    let bad_url = McpServer::new("bad-url".to_owned(), McpTransport::Http {
+    let bad_url = McpServer::new(
+        "bad-url".to_owned(),
+        McpTransport::Http {
             url: "ftp://fixture.invalid/mcp".to_owned(),
-        });
-    let bad_env_key = McpServer::new("bad-env-key".to_owned(), McpTransport::Stdio {
+        },
+    );
+    let bad_env_key = McpServer::new(
+        "bad-env-key".to_owned(),
+        McpTransport::Stdio {
             command: "fixture-mcp".to_owned(),
             args: Vec::new(),
             env_keys: vec!["PATH".to_owned()],
-        });
+        },
+    );
     for (label, servers) in [
         ("too many", too_many),
         ("duplicate", duplicate),
@@ -1779,8 +1827,12 @@ async fn misplaced_mode_model_and_duration_are_invalid_input() {
     let selection = ModelSelection::new("model".to_owned()).with_provider(None);
     let pure = pure_reasoning_fixture(DriverId::OmpRpc, streaming_and_cancel());
     for options in [
-        SessionOptions::new(pure.hub.cwd()).with_profile(SessionProfile::PureReasoning).with_permission_mode(PermissionMode::AllowAll),
-        SessionOptions::new(pure.hub.cwd()).with_profile(SessionProfile::PureReasoning).with_model(Some(selection)),
+        SessionOptions::new(pure.hub.cwd())
+            .with_profile(SessionProfile::PureReasoning)
+            .with_permission_mode(PermissionMode::AllowAll),
+        SessionOptions::new(pure.hub.cwd())
+            .with_profile(SessionProfile::PureReasoning)
+            .with_model(Some(selection)),
     ] {
         let error = pure
             .hub
@@ -1893,12 +1945,13 @@ async fn bounded_session_times_out_cancel_join_when_cancel_never_settles() {
 #[tokio::test]
 async fn direct_open_validates_and_enforces_session_timeout() {
     let fixture = matrix_fixture(DriverId::Codex, streaming_and_cancel(), true, true, true);
-    let driver = fixture.hub.driver(
-        &Transport::Rpc {
+    let driver = fixture
+        .hub
+        .driver(&Transport::Rpc {
             protocol: "matrix".to_owned(),
             args: Vec::new(),
-        },
-    ).expect("matrix driver");
+        })
+        .expect("matrix driver");
     let error = driver
         .open(
             &fixture.handle,
@@ -2081,7 +2134,18 @@ impl Driver for RoutingDriver {
             .lock()
             .expect("probe profiles lock")
             .push(profile);
-        Ok(ProbeReport::new(runtime.clone(), self.id, profile, self.declared, self.support(), self.profiles.clone(), self.pure_reasoning_support, self.structured_shot_support, agents_hub::CapabilitySupport::Unobserved, Duration::ZERO))
+        Ok(ProbeReport::new(
+            runtime.clone(),
+            self.id,
+            profile,
+            self.declared,
+            self.support(),
+            self.profiles.clone(),
+            self.pure_reasoning_support,
+            self.structured_shot_support,
+            agents_hub::CapabilitySupport::Unobserved,
+            Duration::ZERO,
+        ))
     }
 
     async fn list_models(
@@ -2602,7 +2666,10 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     let runtime = issued_runtime(
         &hub,
         bindings(),
-        Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::OmpRpcAvailableModels)),
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels,
+        )),
     );
     let models = hub.list_models(&runtime).await.expect("host catalog");
     assert_eq!(models.source, CatalogSource::OmpRpcAvailableModels);
@@ -2628,7 +2695,10 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     let acp_catalog = issued_runtime(
         &hub,
         bindings(),
-        Some(CatalogBinding::new("acp".to_owned(), CatalogSource::OmpRpcAvailableModels)),
+        Some(CatalogBinding::new(
+            "acp".to_owned(),
+            CatalogSource::OmpRpcAvailableModels,
+        )),
     );
     assert_eq!(
         hub.list_models(&acp_catalog)
@@ -2640,7 +2710,10 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
     let rpc_unsupported_recipe = issued_runtime(
         &hub,
         bindings(),
-        Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::CodexModelList)),
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::CodexModelList,
+        )),
     );
     assert_eq!(
         hub.list_models(&rpc_unsupported_recipe)
@@ -2659,7 +2732,10 @@ async fn hub_list_models_resolves_only_the_host_catalog_binding() {
                 args: Vec::new(),
             },
         )],
-        Some(CatalogBinding::new("catalog_only".to_owned(), CatalogSource::OmpRpcAvailableModels)),
+        Some(CatalogBinding::new(
+            "catalog_only".to_owned(),
+            CatalogSource::OmpRpcAvailableModels,
+        )),
     );
     assert_eq!(
         hub.list_models(&driverless_catalog)

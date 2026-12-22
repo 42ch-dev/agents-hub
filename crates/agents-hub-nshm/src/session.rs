@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::{
-    FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession,
-    StructuredShotTask, TurnFrame, TurnRequest,
+    FrameSink, PureReasoning, Refusal, Refused, Session as DriverSession, StructuredShotTask,
+    TurnFrame, TurnRequest,
 };
 use nsh_core::element::{Callback, Instance, JsError, class};
 use serde_json::Value;
@@ -97,10 +97,7 @@ impl Session {
                     return Err(invalid());
                 }
                 let output_schema = request.output_schema.ok_or_else(invalid)?;
-                  TurnRequest::StructuredShot(StructuredShotTask::new(
-                      request.prompt,
-                      output_schema,
-                  ))
+                TurnRequest::StructuredShot(StructuredShotTask::new(request.prompt, output_schema))
             }
         };
         if let TurnRequest::PureReasoning(pure) = &request
@@ -332,7 +329,9 @@ impl FrameSink for JsFrameSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agents_hub::{AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit};
+    use agents_hub::{
+        AbortObservation, Cleanup, LeaderExit, ReclaimProof, ReclaimReason, TreeExit,
+    };
     use agents_hub::{
         Attestation, Capabilities, CapabilitySupport, PureReasoningSupport, SessionHandle,
         TurnOutcome,
@@ -384,9 +383,16 @@ mod tests {
         async fn close(&self) -> Result<ReclaimProof, Refused> {
             self.close_entered.notify_one();
             self.release_close.notified().await;
-            Ok(ReclaimProof::new(None, ReclaimReason::Shutdown, LeaderExit::Gone, TreeExit::Gone, AbortObservation::NotRequested, Cleanup::Done {
+            Ok(ReclaimProof::new(
+                None,
+                ReclaimReason::Shutdown,
+                LeaderExit::Gone,
+                TreeExit::Gone,
+                AbortObservation::NotRequested,
+                Cleanup::Done {
                     escalated_to_kill: false,
-                }))
+                },
+            ))
         }
     }
 

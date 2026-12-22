@@ -24,8 +24,8 @@ use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Destination,
     Driver, DriverId, FrameSink, ModelCatalog, ModelInfo, ProbeReport, ProviderInfo, PureReasoning,
     PureReasoningSupport, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionHandle,
-    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame,
-    TurnOutcome, TurnRequest, VerifiedRuntime,
+    SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest,
+    VerifiedRuntime,
 };
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -357,7 +357,6 @@ impl OmpRpcDriver {
         self.timeouts.catalog = catalog;
         self
     }
-
 }
 
 fn write_private_overlay(path: &Path) -> Result<(), Refused> {
@@ -516,12 +515,7 @@ async fn read_catalog(
     } else {
         verified
             .binding_for_profile(SessionProfile::PureReasoning)
-            .ok_or_else(|| {
-                refused(
-                    Refusal::Unsupported,
-                    "runtime has no PureReasoning binding",
-                )
-            })?
+            .ok_or_else(|| refused(Refusal::Unsupported, "runtime has no PureReasoning binding"))?
             .transport
             .clone()
     };
@@ -537,11 +531,7 @@ async fn read_catalog(
     let overlay_path = fs::canonicalize(&overlay_file).unwrap_or_else(|_| overlay_file.clone());
     let overlay_arg = overlay_path.to_string_lossy().into_owned();
     let sealed_tail = ["--config", overlay_arg.as_str(), "--offline"];
-    let sealed_refs: Vec<&str> = SEALED_ARGS
-        .iter()
-        .copied()
-        .chain(sealed_tail)
-        .collect();
+    let sealed_refs: Vec<&str> = SEALED_ARGS.iter().copied().chain(sealed_tail).collect();
     let composed = compose_launch_args(
         &sealed_refs,
         SEALED_OPTIONS,
@@ -559,12 +549,14 @@ async fn read_catalog(
         stderr: StdioMode::Piped,
     };
     let supervisor = Supervisor::new();
-    let (spawned, stderr) = supervisor.spawn_with_stderr(spec).await
-    .map_err(|error| Refused {
-        code: Refusal::SpawnFailed,
-        message: "omp RPC catalog process failed to start".to_owned(),
-        source: Some(Box::new(error)),
-    })?;
+    let (spawned, stderr) = supervisor
+        .spawn_with_stderr(spec)
+        .await
+        .map_err(|error| Refused {
+            code: Refusal::SpawnFailed,
+            message: "omp RPC catalog process failed to start".to_owned(),
+            source: Some(Box::new(error)),
+        })?;
     let (tree, stdio) = spawned.into_parts();
     let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
     let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
@@ -1348,7 +1340,12 @@ async fn handshake(
 ) -> Result<(), Refused> {
     let ready_deadline = Instant::now() + timeouts.ready;
     let frame = process
-        .next_frame(Some(ready_deadline), cancel_requested, cancel_notify, consent)
+        .next_frame(
+            Some(ready_deadline),
+            cancel_requested,
+            cancel_notify,
+            consent,
+        )
         .await?;
     if frame.get("type").and_then(Value::as_str) != Some("ready") {
         return Err(protocol_error("omp RPC did not start with a ready frame"));
@@ -1704,8 +1701,7 @@ impl OmpRpcSession {
         self.registry.revalidate(&self.runtime)?;
         let verified = self.registry.resolve(&self.runtime)?;
         let run_dir = create_run_dir()?;
-        let result =
-            Self::create_process_in(&verified, &run_dir, consent, &self.extra_args).await;
+        let result = Self::create_process_in(&verified, &run_dir, consent, &self.extra_args).await;
         match result {
             Ok(mut process) => {
                 process.run_dir = Some(run_dir);
@@ -1751,11 +1747,7 @@ impl OmpRpcSession {
             "",
             "--offline",
         ];
-        let sealed_refs: Vec<&str> = SEALED_ARGS
-            .iter()
-            .copied()
-            .chain(sealed_tail)
-            .collect();
+        let sealed_refs: Vec<&str> = SEALED_ARGS.iter().copied().chain(sealed_tail).collect();
         let composed = compose_launch_args(
             &sealed_refs,
             SEALED_OPTIONS,
@@ -1773,12 +1765,15 @@ impl OmpRpcSession {
             stderr: StdioMode::Piped,
         };
         let supervisor = Supervisor::new();
-        let (spawned, stderr) = supervisor.spawn_with_stderr(spec).await
-        .map_err(|error| Refused {
-            code: Refusal::SpawnFailed,
-            message: "omp RPC process failed to start".to_owned(),
-            source: Some(Box::new(error)),
-        })?;
+        let (spawned, stderr) =
+            supervisor
+                .spawn_with_stderr(spec)
+                .await
+                .map_err(|error| Refused {
+                    code: Refusal::SpawnFailed,
+                    message: "omp RPC process failed to start".to_owned(),
+                    source: Some(Box::new(error)),
+                })?;
         let (tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
         let stderr_task = tokio::spawn(drain_stderr(stderr, Arc::clone(&stderr_state)));
@@ -2441,9 +2436,8 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "http://127.0.0.1:43117/v1".to_owned(),
         };
-        let process =
-            super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
-                .await
+        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
+            .await
             .expect("spawn");
         assert!(
             !run_dir.join("fixture-scenario").exists(),
@@ -2583,9 +2577,8 @@ mod tests {
             api: "openai-completions".to_owned(),
             base_url: "https://api.stepfun.com/v1".to_owned(),
         };
-        let process =
-            super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
-                .await
+        let process = super::OmpRpcSession::create_process_in(&verified, &run_dir, &consent, &[])
+            .await
             .expect("spawn");
         assert_eq!(
             std::fs::read_to_string(run_dir.join(".env")).expect(".env"),

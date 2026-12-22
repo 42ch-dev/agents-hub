@@ -5,17 +5,21 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agents_hub::{
-    Attestation, Capabilities, CatalogSource, Destination, DriverId, FrameSink,
-    McpServer, McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode,
-    ProfileBinding, ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry,
-    Sdk, SessionHandle, SessionOptions, SessionProfile, SessionSeal,
-    StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnHandle, readonly_reason,
-    validate_mcp_server,
+    Attestation, Capabilities, CatalogSource, Destination, DriverId, FrameSink, McpServer,
+    McpTransport, ModelCatalog, ModelInfo, ModelSelection, PermissionMode, ProfileBinding,
+    ProviderInfo, PureReasoning, Refusal, Refused, RuntimeHandle, RuntimeRegistry, Sdk,
+    SessionHandle, SessionOptions, SessionProfile, SessionSeal, StructuredShotSupport,
+    StructuredShotTask, Transport, TurnFrame, TurnHandle, readonly_reason, validate_mcp_server,
 };
 use serde_json::json;
 
 fn destination() -> Destination {
-    Destination::new("fixture".to_owned(), "fixture-model".to_owned(), "responses".to_owned(), "https://fixture.invalid/v1".to_owned())
+    Destination::new(
+        "fixture".to_owned(),
+        "fixture-model".to_owned(),
+        "responses".to_owned(),
+        "https://fixture.invalid/v1".to_owned(),
+    )
 }
 
 #[test]
@@ -192,10 +196,14 @@ fn runtime_trust_pins_canonical_registration_retargeting_and_changed_identity() 
     let handle = registry.issue(
         VerifiedRuntime::verify(
             "fixture".to_owned(),
-            vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::Rpc {
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Rpc {
                     protocol: "fixture".to_owned(),
                     args: vec![],
-                })],
+                },
+            )],
             None,
             &link,
         )
@@ -251,8 +259,9 @@ fn destination_readability_checks_blank_fields_and_url_shape() {
         assert!(!changed.is_readable(), "{base_url}");
     }
     assert!(
-        valid.with_base_url(" https://fixture.invalid ".to_owned())
-        .is_readable()
+        valid
+            .with_base_url(" https://fixture.invalid ".to_owned())
+            .is_readable()
     );
 }
 
@@ -390,7 +399,9 @@ fn prelude_checks_each_field_in_fail_closed_order() {
     }
     for model in [
         consent.clone().with_api("other".to_owned()),
-        consent.clone().with_base_url("https://other.invalid/v1".to_owned()),
+        consent
+            .clone()
+            .with_base_url("https://other.invalid/v1".to_owned()),
     ] {
         let attestation = Attestation {
             session: Some(SessionSeal {
@@ -486,15 +497,28 @@ fn permission_mode_defaults_to_deny_all() {
 
 #[test]
 fn destination_builds_from_model_info_and_frame_sinks_accept_conveniences() {
-    let info = ModelInfo::new("model-1".to_owned(), Some("responses".to_owned()), Some("https://gateway.example/v1".to_owned()));
+    let info = ModelInfo::new(
+        "model-1".to_owned(),
+        Some("responses".to_owned()),
+        Some("https://gateway.example/v1".to_owned()),
+    );
     assert_eq!(
         Destination::from_model_info("provider-1", &info),
-        Some(Destination::new("provider-1".to_owned(), "model-1".to_owned(), "responses".to_owned(), "https://gateway.example/v1".to_owned()))
+        Some(Destination::new(
+            "provider-1".to_owned(),
+            "model-1".to_owned(),
+            "responses".to_owned(),
+            "https://gateway.example/v1".to_owned()
+        ))
     );
     assert_eq!(
         Destination::from_model_info(
             "provider-1",
-            &ModelInfo::new("model-1".to_owned(), None, Some("https://gateway.example/v1".to_owned()))
+            &ModelInfo::new(
+                "model-1".to_owned(),
+                None,
+                Some("https://gateway.example/v1".to_owned())
+            )
         ),
         None
     );
@@ -534,10 +558,14 @@ fn verified_runtime_constructor_registers_through_public_ingress() {
     let handle = registry.issue(
         VerifiedRuntime::verify(
             "fixture".into(),
-            vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::Rpc {
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                Transport::Rpc {
                     protocol: "fixture".into(),
                     args: vec!["--fixture".into()],
-                })],
+                },
+            )],
             None,
             &executable,
         )
@@ -605,7 +633,10 @@ fn minted_handles_are_128_bit_lowercase_hex_and_unique() {
 
 #[test]
 fn model_catalog_constructors_keep_the_customizable_invariant() {
-    let providers = vec![ProviderInfo::new("codex".to_owned(), vec![ModelInfo::new("gpt-fixture".to_owned(), None, None)])];
+    let providers = vec![ProviderInfo::new(
+        "codex".to_owned(),
+        vec![ModelInfo::new("gpt-fixture".to_owned(), None, None)],
+    )];
     let readonly = ModelCatalog::readonly(
         CatalogSource::CodexModelList,
         providers.clone(),
@@ -665,7 +696,14 @@ fn model_catalog_wire_shape_is_closed_and_snake_case() {
 
     let catalog = ModelCatalog::customizable(
         CatalogSource::OmpRpcAvailableModels,
-        vec![ProviderInfo::new("provider-fixture".to_owned(), vec![ModelInfo::new("model-fixture".to_owned(), Some("responses".to_owned()), Some("https://fixture.invalid/v1".to_owned()))])],
+        vec![ProviderInfo::new(
+            "provider-fixture".to_owned(),
+            vec![ModelInfo::new(
+                "model-fixture".to_owned(),
+                Some("responses".to_owned()),
+                Some("https://fixture.invalid/v1".to_owned()),
+            )],
+        )],
     );
     let encoded = serde_json::to_value(&catalog).expect("serialize catalog");
     assert_eq!(
@@ -850,17 +888,23 @@ fn session_options_v2_defaults_and_builder() {
     assert!(debug.contains("profile: StructuredShot"));
     assert!(debug.contains("timeout: None"));
     assert!(debug.contains("model: None"));
-    let selection = ModelSelection::new("model".to_owned()).with_provider(Some("provider".to_owned()));
-    let options = SessionOptions::new("/tmp/other").with_timeout(Some(Duration::from_millis(50))).with_model(Some(selection.clone()));
+    let selection =
+        ModelSelection::new("model".to_owned()).with_provider(Some("provider".to_owned()));
+    let options = SessionOptions::new("/tmp/other")
+        .with_timeout(Some(Duration::from_millis(50)))
+        .with_model(Some(selection.clone()));
     assert_eq!(options.model, Some(selection));
 }
 
 fn mcp_stdio(command: &str, args: Vec<String>, env_keys: Vec<String>) -> McpServer {
-    McpServer::new("fixture".to_owned(), McpTransport::Stdio {
+    McpServer::new(
+        "fixture".to_owned(),
+        McpTransport::Stdio {
             command: command.into(),
             args,
             env_keys,
-        })
+        },
+    )
 }
 
 fn assert_invalid(server: &McpServer, label: &str, forbidden: &[&str]) {
@@ -884,11 +928,14 @@ fn mcp_server_validation_accepts_valid_transports_and_limits() {
     let max_program = "p".repeat(256);
     let args: Vec<String> = (0..64).map(|_| "arg".to_owned()).collect();
     let env_keys: Vec<String> = (0..32).map(|index| format!("VAR_{index}")).collect();
-    let stdio = McpServer::new(max_name, McpTransport::Stdio {
+    let stdio = McpServer::new(
+        max_name,
+        McpTransport::Stdio {
             command: max_program,
             args,
             env_keys,
-        });
+        },
+    );
     validate_mcp_server(&stdio).expect("stdio at limits");
     for url in [
         "http://127.0.0.1:8080/mcp",
@@ -896,9 +943,19 @@ fn mcp_server_validation_accepts_valid_transports_and_limits() {
         "http://[::1]:9000/mcp",
         "https://fixture.invalid/mcp?q=1",
     ] {
-        validate_mcp_server(&McpServer::new("http-server".to_owned(), McpTransport::Http { url: url.to_owned() }))
+        validate_mcp_server(&McpServer::new(
+            "http-server".to_owned(),
+            McpTransport::Http {
+                url: url.to_owned(),
+            },
+        ))
         .expect("valid http url");
-        validate_mcp_server(&McpServer::new("sse-server".to_owned(), McpTransport::Sse { url: url.to_owned() }))
+        validate_mcp_server(&McpServer::new(
+            "sse-server".to_owned(),
+            McpTransport::Sse {
+                url: url.to_owned(),
+            },
+        ))
         .expect("valid sse url");
     }
     let max_arg = "a".repeat(4096);
@@ -920,9 +977,12 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         ("space name", "bad name"),
         ("slash name", "bad/name"),
     ] {
-        let server = McpServer::new(name.to_owned(), McpTransport::Http {
+        let server = McpServer::new(
+            name.to_owned(),
+            McpTransport::Http {
                 url: "https://fixture.invalid/mcp".into(),
-            });
+            },
+        );
         assert_invalid(&server, label, &[name]);
         let error = validate_mcp_server(&server).expect_err(label);
         assert!(
@@ -941,7 +1001,10 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         ("dot program", ".".to_owned()),
         ("dotdot program", "..".to_owned()),
         ("relative program", "bin/tool".to_owned()),
-        ("traversal absolute program", "/usr/bin/../bin/env".to_owned()),
+        (
+            "traversal absolute program",
+            "/usr/bin/../bin/env".to_owned(),
+        ),
         ("long program", "p".repeat(257)),
         ("nul program", "bad\0program-marker".to_owned()),
     ] {
@@ -998,12 +1061,8 @@ fn mcp_server_validation_rejects_names_and_stdio_limits() {
         "DB_PASSWORD",
         "AUTH_HEADER",
     ] {
-        validate_mcp_server(&mcp_stdio(
-            "fixture-mcp",
-            Vec::new(),
-            vec![key.to_owned()],
-        ))
-        .expect("credential-shaped env key forwards by name only");
+        validate_mcp_server(&mcp_stdio("fixture-mcp", Vec::new(), vec![key.to_owned()]))
+            .expect("credential-shaped env key forwards by name only");
     }
     for server in [too_many, long_arg, nul_arg, too_many_keys, duplicate] {
         let error = validate_mcp_server(&server).expect_err("invalid stdio");
@@ -1025,11 +1084,7 @@ fn mcp_server_validation_accepts_a_trusted_absolute_program_path() {
     std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("write program");
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o775))
         .expect("group-writable mode");
-    let trusted = mcp_stdio(
-        program.to_str().expect("utf8 path"),
-        Vec::new(),
-        Vec::new(),
-    );
+    let trusted = mcp_stdio(program.to_str().expect("utf8 path"), Vec::new(), Vec::new());
     validate_mcp_server(&trusted).expect("trusted absolute program is allowed");
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777))
         .expect("world-writable mode");

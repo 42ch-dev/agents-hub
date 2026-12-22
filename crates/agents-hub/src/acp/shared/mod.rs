@@ -643,8 +643,7 @@ async fn spawn_acp(
     };
     let program = verified.canonical.clone();
     let client_info = verified.client_info.clone();
-    let composed =
-        compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, args, ExtraArgPolicy::Append)?;
+    let composed = compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, args, ExtraArgPolicy::Append)?;
     let os_args: Vec<OsString> = composed.iter().map(OsString::from).collect();
     let spec = SpawnSpec {
         program: &program,
@@ -984,11 +983,7 @@ impl Driver for AcpDriver {
         if let Err(refusal) = &mut handshake
             && let crate::supervise::LeaderState::Exited(status) = tree.leader()
         {
-            refine_process_exit_refusal(
-                refusal,
-                status.success(),
-                trace.startup_timed_out(),
-            );
+            refine_process_exit_refusal(refusal, status.success(), trace.startup_timed_out());
         }
         join.abort();
         let proof = tree.reclaim(deadlines.shutdown_request()).await;

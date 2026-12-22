@@ -813,7 +813,10 @@ pub struct ProbeReport {
 impl ProbeReport {
     /// Creates one driver handshake report.
     #[must_use]
-    #[allow(clippy::too_many_arguments, reason = "mirrors the locked public record")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the locked public record"
+    )]
     pub fn new(
         runtime: RuntimeHandle,
         driver: DriverId,
@@ -1042,12 +1045,9 @@ pub(crate) fn validate_admission<D: Driver + ?Sized>(
     if options.profile == SessionProfile::PureReasoning && options.model.is_some() {
         return Err(Refusal::InvalidInput.into());
     }
-    if options
-        .timeout
-        .is_some_and(|timeout| {
-            timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none()
-        })
-    {
+    if options.timeout.is_some_and(|timeout| {
+        timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none()
+    }) {
         return Err(Refusal::InvalidInput.into());
     }
     if let Some(resume) = &options.resume {
@@ -1168,11 +1168,7 @@ pub struct ModelInfo {
 impl ModelInfo {
     /// Creates one runtime model entry.
     #[must_use]
-    pub fn new(
-        model_id: impl Into<String>,
-        api: Option<String>,
-        base_url: Option<String>,
-    ) -> Self {
+    pub fn new(model_id: impl Into<String>, api: Option<String>, base_url: Option<String>) -> Self {
         Self {
             model_id: model_id.into(),
             api,
@@ -1633,7 +1629,9 @@ mod tests {
             ModelSelection::new("model-1").with_provider(Some("openai".to_owned())),
         ));
         assert_eq!(
-            validate_admission(&base, &selected).expect_err("provider cannot be ignored").code,
+            validate_admission(&base, &selected)
+                .expect_err("provider cannot be ignored")
+                .code,
             Refusal::Unsupported
         );
 
@@ -1646,7 +1644,9 @@ mod tests {
             ModelSelection::new("model-1").with_provider(Some("bad provider".to_owned())),
         ));
         assert_eq!(
-            validate_admission(&capable, &invalid).expect_err("invalid provider id").code,
+            validate_admission(&capable, &invalid)
+                .expect_err("invalid provider id")
+                .code,
             Refusal::InvalidInput
         );
     }

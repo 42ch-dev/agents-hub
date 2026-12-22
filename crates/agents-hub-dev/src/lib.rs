@@ -41,11 +41,35 @@ pub use latency::{FrameMeasurement, LatencyFrameView, LatencyState, LatencyTurnV
 pub use omp_rpc::{OmpRpcCatalogDriver, OmpRpcLoopbackConfig, OmpRpcLoopbackDriver};
 
 fn scripted_entry() -> Entry {
-    Entry::new("fixture-scripted".to_owned(), None, None, Vec::new(), vec![ProfileBinding::new("fixture".to_owned(), ScriptedDriver.supported_profiles(), ScriptedDriver.transport())], None, None)
+    Entry::new(
+        "fixture-scripted".to_owned(),
+        None,
+        None,
+        Vec::new(),
+        vec![ProfileBinding::new(
+            "fixture".to_owned(),
+            ScriptedDriver.supported_profiles(),
+            ScriptedDriver.transport(),
+        )],
+        None,
+        None,
+    )
 }
 
 fn latency_entry() -> Entry {
-    Entry::new("fixture-latency-process".to_owned(), None, None, Vec::new(), vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], LatencyDriver::new().transport())], None, None)
+    Entry::new(
+        "fixture-latency-process".to_owned(),
+        None,
+        None,
+        Vec::new(),
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            LatencyDriver::new().transport(),
+        )],
+        None,
+        None,
+    )
 }
 
 fn verify_entry(entry: &Entry, executable: &Path) -> Result<VerifiedRuntime, Refused> {
@@ -76,11 +100,10 @@ fn build_nshm_hub(
     let explicit_fixture = latency_fixture.is_some();
     let helper = latency_fixture.or_else(|| fixture_process::fixture_path(executable));
     let mut drivers: Vec<Arc<dyn Driver>> = vec![Arc::new(ScriptedDriver)];
-    let mut runtimes = vec![agents_hub_nshm::ExtraRuntime::new(
-        scripted_entry,
-        scripted_runtime,
-    )
-    .with_catalog_source(Some("fixture".to_owned()))];
+    let mut runtimes = vec![
+        agents_hub_nshm::ExtraRuntime::new(scripted_entry, scripted_runtime)
+            .with_catalog_source(Some("fixture".to_owned())),
+    ];
     let mut missing_latency = None;
     if let Some(helper) = helper {
         match verify_entry(&latency_entry, &helper) {
@@ -106,10 +129,22 @@ fn build_nshm_hub(
             base_url: base_url.to_string_lossy().into_owned(),
         })
         .map_err(refusal_to_js_error)?;
-        let entry = Entry::new("omp-loopback".to_owned(), None, None, Vec::new(), vec![ProfileBinding::new("pure_reasoning".to_owned(), vec![SessionProfile::PureReasoning], Transport::Rpc {
+        let entry = Entry::new(
+            "omp-loopback".to_owned(),
+            None,
+            None,
+            Vec::new(),
+            vec![ProfileBinding::new(
+                "pure_reasoning".to_owned(),
+                vec![SessionProfile::PureReasoning],
+                Transport::Rpc {
                     protocol: omp_rpc::LOOPBACK_PROTOCOL.to_owned(),
                     args: Vec::new(),
-                })], None, None);
+                },
+            )],
+            None,
+            None,
+        );
         let runtime = verify_entry(&entry, Path::new(&program)).map_err(refusal_to_js_error)?;
         drivers.push(Arc::new(driver));
         runtimes.push(agents_hub_nshm::ExtraRuntime::new(entry, runtime));
@@ -257,9 +292,8 @@ impl DevAgentsHub {
         if this.is_disposed() {
             return Err(JsError::Type("DevAgentsHub is disposed".to_owned()));
         }
-        let (hub, scripted_handle) = this.with(|value| {
-            (value.hub.clone(), value.scripted_handle.clone())
-        });
+        let (hub, scripted_handle) =
+            this.with(|value| (value.hub.clone(), value.scripted_handle.clone()));
         if runtime.handle == scripted_handle && runtime.entry == "fixture-scripted" {
             return ScriptedDriver::catalog_view().map_err(refusal_to_js_error);
         }

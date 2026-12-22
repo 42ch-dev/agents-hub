@@ -16,14 +16,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agents_hub::AcpDriver;
-use agents_hub_dev::supervise::{
-    AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
-    SpawnSpec, StdioMode, Supervisor, TreeExit, TreeStdio,
-};
 use agents_hub::{
     CapabilitySupport, Driver, FrameSink, PermissionMode, ProfileBinding, PureReasoningSupport,
     Refusal, Refused, RuntimeHandle, RuntimeRegistry, Session, SessionOptions, SessionProfile,
     StopReason, Transport, TurnFrame, TurnOutcome, TurnRequest, VerifiedRuntime,
+};
+use agents_hub_dev::supervise::{
+    AbortObservation, Cleanup, ReclaimBudget, ReclaimProof, ReclaimReason, ReclaimRequest,
+    SpawnSpec, StdioMode, Supervisor, TreeExit, TreeStdio,
 };
 use agents_hub_loopback::{
     FaultAction, FaultRule, LoopbackServer, Operation, Protocol, RequestScope,
@@ -337,9 +337,13 @@ fn manifest_args(peer: &str) -> Result<Vec<String>, String> {
 fn runtime(program: &Path, args: &[String]) -> Result<(RuntimeRegistry, RuntimeHandle), String> {
     let verified = VerifiedRuntime::verify(
         "loopback-acp".to_owned(),
-        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::Acp {
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp {
                 args: args.to_vec(),
-            })],
+            },
+        )],
         None,
         program,
     )
@@ -448,11 +452,12 @@ async fn run_peer_child(peer: &str) {
             let requests = server.requests().get().len();
             server.shutdown().await;
             match error {
-                AcpOpenError::Refused { code, message } if requests == 0
-                    && matches!(
-                        code,
-                        Refusal::ProtocolError | Refusal::HostAuthUnavailable
-                    ) =>
+                AcpOpenError::Refused { code, message }
+                    if requests == 0
+                        && matches!(
+                            code,
+                            Refusal::ProtocolError | Refusal::HostAuthUnavailable
+                        ) =>
                 {
                     // ACP open_session returns these typed refusals only when its
                     // reclaim proof was clean (unclean cleanup is
@@ -964,7 +969,6 @@ async fn run_advertise_parent(peer: &str) {
     assert_eq!(result["negotiated_mcp_injection"], true, "{result}");
     println!("ACP_LOOPBACK_ADVERTISE peer={peer} {result}");
 }
-
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_installed_acp_peers_loopback_turns_cancels_and_reclaim() {

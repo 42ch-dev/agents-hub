@@ -88,9 +88,13 @@ fn adaptation_classify_precedence_covers_five_rows() {
     let entry = entry("opencode");
     assert_eq!(
         entry.bindings,
-        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::Acp {
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp {
                 args: vec!["acp".to_owned()],
-            })]
+            }
+        )]
     );
     let registered = AgentsHub::with_drivers(
         vec![Arc::new(StubDriver {
@@ -125,7 +129,26 @@ fn adaptation_classify_precedence_covers_five_rows() {
         let adaptation = classify(entry, discovered, hub);
         assert_eq!(
             adaptation,
-            Adaptation::new("opencode".to_owned(), expected.0, expected.1, supported_profiles, vec![ProfileBindingAdaptation::new("agentic".to_owned(), SessionProfile::Agentic, expected.0, expected.1, driver, support, supports_model_selection, pure_reasoning_support, structured_shot_support, CapabilitySupport::Unobserved)], false, None),
+            Adaptation::new(
+                "opencode".to_owned(),
+                expected.0,
+                expected.1,
+                supported_profiles,
+                vec![ProfileBindingAdaptation::new(
+                    "agentic".to_owned(),
+                    SessionProfile::Agentic,
+                    expected.0,
+                    expected.1,
+                    driver,
+                    support,
+                    supports_model_selection,
+                    pure_reasoning_support,
+                    structured_shot_support,
+                    CapabilitySupport::Unobserved
+                )],
+                false,
+                None
+            ),
             "verdict {discovered:?}"
         );
     };
@@ -341,17 +364,48 @@ fn adaptation_classify_partial_driver_multi_binding_host_stays_consistent() {
     let unobserved = CapabilitySupportSet::all(CapabilitySupport::Unobserved);
     assert_eq!(
         adaptation.profile_bindings[0],
-        ProfileBindingAdaptation::new("acp".to_owned(), SessionProfile::Agentic, AdaptationStatus::Unadapted, AdaptationReason::DriverNotRegistered, None, unobserved, false, PureReasoningSupport::all(CapabilitySupport::Unobserved), StructuredShotSupport::all(CapabilitySupport::Unobserved), CapabilitySupport::Unobserved)
+        ProfileBindingAdaptation::new(
+            "acp".to_owned(),
+            SessionProfile::Agentic,
+            AdaptationStatus::Unadapted,
+            AdaptationReason::DriverNotRegistered,
+            None,
+            unobserved,
+            false,
+            PureReasoningSupport::all(CapabilitySupport::Unobserved),
+            StructuredShotSupport::all(CapabilitySupport::Unobserved),
+            CapabilitySupport::Unobserved
+        )
     );
     assert_eq!(
         adaptation.profile_bindings[1],
-        ProfileBindingAdaptation::new("pure_reasoning".to_owned(), SessionProfile::PureReasoning, AdaptationStatus::Ready, AdaptationReason::None, Some(DriverId::OmpRpc), CapabilitySupportSet::all(CapabilitySupport::NotImplemented), false, PureReasoningSupport::all(CapabilitySupport::Supported), StructuredShotSupport::all(
-                CapabilitySupport::ProtocolUnsupported
-            ), CapabilitySupport::Unobserved)
+        ProfileBindingAdaptation::new(
+            "pure_reasoning".to_owned(),
+            SessionProfile::PureReasoning,
+            AdaptationStatus::Ready,
+            AdaptationReason::None,
+            Some(DriverId::OmpRpc),
+            CapabilitySupportSet::all(CapabilitySupport::NotImplemented),
+            false,
+            PureReasoningSupport::all(CapabilitySupport::Supported),
+            StructuredShotSupport::all(CapabilitySupport::ProtocolUnsupported),
+            CapabilitySupport::Unobserved
+        )
     );
     assert_eq!(
         adaptation.profile_bindings[2],
-        ProfileBindingAdaptation::new("structured_shot".to_owned(), SessionProfile::StructuredShot, AdaptationStatus::Unadapted, AdaptationReason::DriverNotRegistered, None, unobserved, false, PureReasoningSupport::all(CapabilitySupport::Unobserved), StructuredShotSupport::all(CapabilitySupport::Unobserved), CapabilitySupport::Unobserved)
+        ProfileBindingAdaptation::new(
+            "structured_shot".to_owned(),
+            SessionProfile::StructuredShot,
+            AdaptationStatus::Unadapted,
+            AdaptationReason::DriverNotRegistered,
+            None,
+            unobserved,
+            false,
+            PureReasoningSupport::all(CapabilitySupport::Unobserved),
+            StructuredShotSupport::all(CapabilitySupport::Unobserved),
+            CapabilitySupport::Unobserved
+        )
     );
     assert!(adaptation.catalog_available);
     assert_eq!(

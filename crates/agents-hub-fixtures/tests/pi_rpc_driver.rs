@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub_dev::supervise::{Cleanup, ReclaimClass, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Destination, Driver, DriverId,
     FrameSink, McpServer, McpTransport, PermissionMode, ProfileBinding, PureReasoning,
@@ -18,6 +17,7 @@ use agents_hub::{
     SessionOptions, SessionProfile, StopReason, Transport, TurnFrame, TurnRequest,
 };
 use agents_hub::{PiRpcDriver, PiRpcTimeouts};
+use agents_hub_dev::supervise::{Cleanup, ReclaimClass, TreeExit};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -110,7 +110,13 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv::new(PathBuf::from("/bin/zsh"), self.home.clone(), current_uid(), Duration::from_secs(5), HashMap::new())
+        ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
+            self.home.clone(),
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        )
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
@@ -408,7 +414,11 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
 
     let wrong = agents_hub::VerifiedRuntime::verify(
         "wrong".to_owned(),
-        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::Acp { args: Vec::new() })],
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp { args: Vec::new() },
+        )],
         None,
         &fixture.home.join("bin/pi"),
     )
@@ -420,11 +430,14 @@ async fn driver_declares_honest_pi_rpc_capabilities_and_probe_handshakes() {
         .expect_err("wrong transport");
     assert_eq!(error.code, Refusal::Unsupported);
 
-    let stdio = McpServer::new("probe".to_owned(), McpTransport::Stdio {
+    let stdio = McpServer::new(
+        "probe".to_owned(),
+        McpTransport::Stdio {
             command: "python3".to_owned(),
             args: Vec::new(),
             env_keys: Vec::new(),
-        });
+        },
+    );
     let dir = fixture.run_dir("positive");
     let error = PiRpcDriver::new()
         .open(
@@ -507,10 +520,14 @@ async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
     let registry = RuntimeRegistry::new();
     let executable = fixture.home.join("bin/pi");
     let bindings = |args: Vec<String>| {
-        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::Rpc {
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Rpc {
                 protocol: "pi-rpc".to_owned(),
                 args,
-            })]
+            },
+        )]
     };
     let verified = agents_hub::VerifiedRuntime::verify(
         "pi".to_owned(),
@@ -527,7 +544,10 @@ async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
         .expect("open pi with extras");
     session.close().await.expect("close");
     let args = read_args(&dir);
-    assert_eq!(&args[1..], &["--mode", "rpc", "--no-session", "--extra", "value"]);
+    assert_eq!(
+        &args[1..],
+        &["--mode", "rpc", "--no-session", "--extra", "value"]
+    );
 
     let collision = agents_hub::VerifiedRuntime::verify(
         "pi".to_owned(),
@@ -810,7 +830,10 @@ async fn handshake_and_protocol_refusals_map_to_protocol_error() {
         .expect("missing cwd must refuse");
     assert_eq!(error.code, Refusal::InvalidInput);
 
-    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts::new(Duration::from_millis(100), Duration::from_secs(1)));
+    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts::new(
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+    ));
     let dir = fixture.run_dir("hang-handshake");
     let error = fixture
         .open_in(driver, &registry, &runtime, dir)
@@ -835,7 +858,10 @@ async fn custom_command_timeout_bounds_prompt_write() {
     let registry = RuntimeRegistry::new();
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("custom-command-timeout");
-    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts::new(Duration::from_secs(5), Duration::from_millis(200)));
+    let driver = PiRpcDriver::with_timeouts(PiRpcTimeouts::new(
+        Duration::from_secs(5),
+        Duration::from_millis(200),
+    ));
     let session = fixture
         .open_in(driver, &registry, &runtime, dir.clone())
         .await
@@ -871,7 +897,9 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         .open(
             &runtime,
             &registry,
-            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_secs(120))),
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_secs(120))),
         )
         .await
         .expect("open bounded pi session");
@@ -894,7 +922,9 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         .open(
             &runtime,
             &registry,
-            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_millis(200))),
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_millis(200))),
         )
         .await
         .expect("open short pi session");
@@ -945,7 +975,12 @@ async fn turn_refusals_and_capabilities_stay_honest() {
     let error = session.attest().await.expect_err("attestation unsupported");
     assert_eq!(error.code, Refusal::Unsupported);
     let pure = PureReasoning::new(
-        Destination::new("loopback".to_owned(), "synthetic-model".to_owned(), "openai-completions".to_owned(), "http://127.0.0.1:43117/v1".to_owned()),
+        Destination::new(
+            "loopback".to_owned(),
+            "synthetic-model".to_owned(),
+            "openai-completions".to_owned(),
+            "http://127.0.0.1:43117/v1".to_owned(),
+        ),
         "{\"prompt\":\"hello\"}".to_owned(),
         json!({"type": "object"}),
     )
@@ -1195,7 +1230,13 @@ const LIVE_PROBE_BUDGET: Duration = Duration::from_secs(20);
 
 async fn live_probe_tool(tool: &str) -> String {
     let host_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
-    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), host_home, current_uid(), Duration::from_secs(5), HashMap::new());
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        host_home,
+        current_uid(),
+        Duration::from_secs(5),
+        HashMap::new(),
+    );
     let manifest = Manifest::parse(&format!(
         r#"{{"version":2,"entries":[{{"id":"{tool}","command":"{tool}","bindings":[{{"id":"agentic","profiles":["agentic"],"transport":{{"rpc":{{"protocol":"pi-rpc"}}}}}}]}}]}}"#
     ))
@@ -1226,7 +1267,8 @@ async fn live_probe_tool(tool: &str) -> String {
                 .open(
                     &runtime,
                     &registry,
-                    SessionOptions::new(cwd.path().to_path_buf()).with_permission_mode(PermissionMode::DenyAll),
+                    SessionOptions::new(cwd.path().to_path_buf())
+                        .with_permission_mode(PermissionMode::DenyAll),
                 )
                 .await
             {

@@ -180,7 +180,9 @@ pub(crate) fn host_auth_unavailable(host: super::DriverId) -> Refused {
         super::DriverId::PiRpc => {
             "Pi host authentication is unavailable; run pi /login or configure credentials in Pi's own host configuration or the caller environment"
         }
-        _ => "host authentication is unavailable; log in with the host or configure its own credentials or the caller environment",
+        _ => {
+            "host authentication is unavailable; log in with the host or configure its own credentials or the caller environment"
+        }
     };
     Refused {
         code: Refusal::HostAuthUnavailable,

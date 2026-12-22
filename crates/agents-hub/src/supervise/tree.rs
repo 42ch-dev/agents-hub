@@ -93,7 +93,10 @@ impl Supervisor {
         Self::spawn_inner(spec, true).await
     }
 
-    async fn spawn_inner(spec: spawn::SpawnSpec<'_>, isolated: bool) -> Result<SpawnedTree, Refused> {
+    async fn spawn_inner(
+        spec: spawn::SpawnSpec<'_>,
+        isolated: bool,
+    ) -> Result<SpawnedTree, Refused> {
         #[cfg(not(any(unix, windows)))]
         {
             let _ = (spec, isolated);
@@ -449,9 +452,8 @@ mod drop_tests {
         use super::{LeaderState, Supervisor};
 
         let dir = tempfile::tempdir().unwrap();
-        let system_root = PathBuf::from(
-            std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
-        );
+        let system_root =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
         let powershell = system_root
             .join("System32")
             .join("WindowsPowerShell")
@@ -512,7 +514,10 @@ mod drop_tests {
             {
                 break pid;
             }
-            assert!(Instant::now() < deadline, "descendant did not report its pid");
+            assert!(
+                Instant::now() < deadline,
+                "descendant did not report its pid"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         };
 
@@ -572,8 +577,10 @@ mod tests {
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    use super::super::{
+        AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimReason, TreeExit,
+    };
     use super::spawn::{SpawnSpec, StdioMode};
-    use super::super::{AbortObservation, Cleanup, LeaderExit, ReclaimBudget, ReclaimClass, ReclaimReason, TreeExit};
     use super::*;
 
     fn comm_basename(comm: &str) -> &str {
@@ -644,7 +651,10 @@ mod tests {
             if tree.leader.try_wait().unwrap().is_some() {
                 break;
             }
-            assert!(tokio::time::Instant::now() < deadline, "leader did not exit");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "leader did not exit"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tree.leader_reaped = true;
@@ -736,8 +746,14 @@ mod tests {
             }
         }
 
-        assert_eq!(fs::read_to_string(inherited_value).unwrap(), "caller-secret-canary");
-        assert_eq!(fs::read_to_string(isolated_value).unwrap(), "explicit-value");
+        assert_eq!(
+            fs::read_to_string(inherited_value).unwrap(),
+            "caller-secret-canary"
+        );
+        assert_eq!(
+            fs::read_to_string(isolated_value).unwrap(),
+            "explicit-value"
+        );
         let inherited = fs::read_to_string(inherited_env).unwrap();
         let isolated = fs::read_to_string(isolated_env).unwrap();
         assert!(inherited.contains("AGENTS_HUB_SUPERVISE_ENV_INHERIT_TEST=caller-secret-canary"));
@@ -789,7 +805,10 @@ mod tests {
                 budget: ReclaimBudget::default(),
             })
             .await;
-        assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+        assert!(matches!(
+            proof.tree_exit,
+            TreeExit::Gone | TreeExit::ZombiesOnly
+        ));
         assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
     }
 
@@ -818,7 +837,10 @@ mod tests {
                 assert!(status.success(), "child failed: {status}");
                 break;
             }
-            assert!(Instant::now() < deadline, "undrained stderr stalled the child");
+            assert!(
+                Instant::now() < deadline,
+                "undrained stderr stalled the child"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let proof = tree
@@ -828,7 +850,10 @@ mod tests {
                 budget: ReclaimBudget::default(),
             })
             .await;
-        assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+        assert!(matches!(
+            proof.tree_exit,
+            TreeExit::Gone | TreeExit::ZombiesOnly
+        ));
         assert!(matches!(proof.cleanup, Cleanup::Done { .. }), "{proof:?}");
     }
 

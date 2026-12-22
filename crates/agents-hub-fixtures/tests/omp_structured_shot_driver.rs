@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use agents_hub::discovery::{Discovered, Discovery};
 use agents_hub::manifest::CatalogBinding;
-use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use agents_hub::{
     AgentsHub, Capabilities, CapabilitySupport, CatalogSource, Destination, Driver, DriverId,
     FrameSink, ModelSelection, OmpStructuredShotDriver, PureReasoning, PureReasoningSupport,
@@ -18,6 +17,7 @@ use agents_hub::{
     StructuredShotSupport, StructuredShotTask, Transport, TurnFrame, TurnRequest, VerifiedRuntime,
     classify, same_transport,
 };
+use agents_hub_dev::supervise::{Cleanup, ReclaimProof, TreeExit};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -550,7 +550,10 @@ async fn omp_third_binding_routes_structured_shot_to_isolated_headless_driver() 
     );
     assert_eq!(
         entry.catalog,
-        Some(CatalogBinding::new("pure_reasoning".to_owned(), CatalogSource::OmpRpcAvailableModels))
+        Some(CatalogBinding::new(
+            "pure_reasoning".to_owned(),
+            CatalogSource::OmpRpcAvailableModels
+        ))
     );
 
     let headless = Transport::Headless {
@@ -712,13 +715,9 @@ async fn binding_extras_append_after_sealed_args_and_collisions_refuse() {
         protocol: "omp-headless".to_owned(),
         args: vec!["--mode=json".to_owned()],
     };
-    let collision = VerifiedRuntime::verify(
-        entry.id,
-        collision_bindings,
-        entry.catalog,
-        &executable,
-    )
-    .expect("verified runtime with collision");
+    let collision =
+        VerifiedRuntime::verify(entry.id, collision_bindings, entry.catalog, &executable)
+            .expect("verified runtime with collision");
     let collision_runtime = fixture.hub.registry().issue(collision);
     let collision_caller = fixture.caller("success");
     let error = OmpStructuredShotDriver::new()
@@ -772,7 +771,11 @@ async fn probe_appends_binding_extras_after_sealed_args() {
     .expect("verified runtime with extras");
     let runtime = fixture.hub.registry().issue(verified);
     OmpStructuredShotDriver::new()
-        .probe(&runtime, fixture.hub.registry(), SessionProfile::StructuredShot)
+        .probe(
+            &runtime,
+            fixture.hub.registry(),
+            SessionProfile::StructuredShot,
+        )
         .await
         .expect("probe with extras");
     let _ = executable;
@@ -910,7 +913,6 @@ async fn envelope_multi_agent_end_and_sanitized_stderr_diagnostics() {
     let observation = assert_schema_observation(&caller, PROMPT, &schema);
     assert_clean_proof(&proof);
     assert_private_cleanup(&observation);
-
 }
 
 #[tokio::test]
@@ -1028,7 +1030,9 @@ async fn preserves_host_auth_and_inherits_caller_env() {
     let caller = fixture.caller("success");
     let mut options =
         SessionOptions::new(caller.clone()).with_profile(SessionProfile::StructuredShot);
-    options.model = Some(ModelSelection::new("step-2-16k".to_owned()).with_provider(Some("stepfun-cn".to_owned())));
+    options.model = Some(
+        ModelSelection::new("step-2-16k".to_owned()).with_provider(Some("stepfun-cn".to_owned())),
+    );
     let session = fixture
         .hub
         .open_session(&fixture.runtime, options)
@@ -1161,7 +1165,12 @@ async fn structured_shot_driver_refuses_other_profiles_without_spawning() {
     let session = fixture.open(&caller, None).await;
     let mut recorder = Recorder::default();
     let pure = PureReasoning::new(
-        Destination::new("loopback".to_owned(), "synthetic-model".to_owned(), "openai-completions".to_owned(), "http://127.0.0.1:43117/v1".to_owned()),
+        Destination::new(
+            "loopback".to_owned(),
+            "synthetic-model".to_owned(),
+            "openai-completions".to_owned(),
+            "http://127.0.0.1:43117/v1".to_owned(),
+        ),
         "{}".to_owned(),
         json!({}),
     )
@@ -1200,10 +1209,7 @@ async fn cancel_reclaims_the_hung_fixture_process_tree() {
     let mut turn_recorder = recorder.clone();
     let turn = tokio::spawn(async move {
         turn_session
-            .turn(
-                request(PROMPT, output_schema(), None),
-                &mut turn_recorder,
-            )
+            .turn(request(PROMPT, output_schema(), None), &mut turn_recorder)
             .await
     });
 
@@ -1248,10 +1254,7 @@ async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
     let mut turn_recorder = recorder.clone();
     let turn = tokio::spawn(async move {
         turn_session
-            .turn(
-                request(PROMPT, output_schema(), None),
-                &mut turn_recorder,
-            )
+            .turn(request(PROMPT, output_schema(), None), &mut turn_recorder)
             .await
     });
 

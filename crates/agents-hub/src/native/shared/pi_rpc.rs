@@ -331,63 +331,65 @@ impl Driver for PiRpcDriver {
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
         let session: Result<Box<dyn Session>, Refused> = async {
-        let verified = registry.resolve(runtime)?;
-        registry.revalidate(runtime)?;
-        let binding = verified
-            .binding_for_profile(options.profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
-        let launch_args = compose_launch_args(
-            RPC_ARGS,
-            RPC_SEALED_OPTIONS,
-            binding.transport.args(),
-            ExtraArgPolicy::Append,
-        )?;
-        let cwd = fs::canonicalize(&options.cwd)
-            .map_err(|_| refused(Refusal::InvalidInput, "pi RPC working directory is missing"))?;
-        if !cwd.is_dir() {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "pi RPC working directory is not a directory",
-            ));
-        }
-        let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
-        let session = PiRpcSession {
-            handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
-            timeouts: self.timeouts,
-            closed: AtomicBool::new(false),
-            active: AtomicBool::new(false),
-            cancel_requested: AtomicBool::new(false),
-            cancel_complete: AsyncMutex::new(None),
-            pending_abort: AsyncMutex::new(Vec::new()),
-            turning: AsyncMutex::new(()),
-            next_id: AtomicU64::new(0),
-            stdin: AsyncMutex::new(Some(stdin)),
-            process: AsyncMutex::new(Some(process)),
-            close_shared: Arc::new(CloseShared::new()),
-        };
-        if let Err(error) = session.handshake().await {
-            let _ = session.stdin.lock().await.take();
-            if let Some(process) = session.process.lock().await.take() {
-                let proof = reclaim_process(
-                    process,
-                    reclaim_reason_for(&error),
-                    AbortObservation::NotRequested,
-                )
-                .await;
-                if let Err(reclaim) = ensure_reclaimed(&proof) {
-                    return Err(Refused {
-                        code: reclaim.code,
-                        message: reclaim.message,
-                        source: Some(Box::new(error)),
-                    });
-                }
+            let verified = registry.resolve(runtime)?;
+            registry.revalidate(runtime)?;
+            let binding = verified
+                .binding_for_profile(options.profile)
+                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            validate_transport(&binding.transport)?;
+            let launch_args = compose_launch_args(
+                RPC_ARGS,
+                RPC_SEALED_OPTIONS,
+                binding.transport.args(),
+                ExtraArgPolicy::Append,
+            )?;
+            let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+                refused(Refusal::InvalidInput, "pi RPC working directory is missing")
+            })?;
+            if !cwd.is_dir() {
+                return Err(refused(
+                    Refusal::InvalidInput,
+                    "pi RPC working directory is not a directory",
+                ));
             }
-            return Err(error);
+            let (stdin, process) = spawn_process(&verified, &launch_args, &cwd).await?;
+            let session = PiRpcSession {
+                handle: SessionHandle::mint(),
+                capabilities: declared_capabilities(),
+                timeouts: self.timeouts,
+                closed: AtomicBool::new(false),
+                active: AtomicBool::new(false),
+                cancel_requested: AtomicBool::new(false),
+                cancel_complete: AsyncMutex::new(None),
+                pending_abort: AsyncMutex::new(Vec::new()),
+                turning: AsyncMutex::new(()),
+                next_id: AtomicU64::new(0),
+                stdin: AsyncMutex::new(Some(stdin)),
+                process: AsyncMutex::new(Some(process)),
+                close_shared: Arc::new(CloseShared::new()),
+            };
+            if let Err(error) = session.handshake().await {
+                let _ = session.stdin.lock().await.take();
+                if let Some(process) = session.process.lock().await.take() {
+                    let proof = reclaim_process(
+                        process,
+                        reclaim_reason_for(&error),
+                        AbortObservation::NotRequested,
+                    )
+                    .await;
+                    if let Err(reclaim) = ensure_reclaimed(&proof) {
+                        return Err(Refused {
+                            code: reclaim.code,
+                            message: reclaim.message,
+                            source: Some(Box::new(error)),
+                        });
+                    }
+                }
+                return Err(error);
+            }
+            Ok(Box::new(session) as Box<dyn Session>)
         }
-        Ok(Box::new(session) as Box<dyn Session>)
-        }.await;
+        .await;
         Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
@@ -577,9 +579,7 @@ async fn next_frame(
     match event {
         Some(FrameEvent::Frame(frame)) => Ok(frame),
         Some(FrameEvent::Fatal(code)) => Err(Refused::from(code)),
-        Some(FrameEvent::Closed) | None => {
-            Err(protocol_error("pi RPC process closed its stdout"))
-        }
+        Some(FrameEvent::Closed) | None => Err(protocol_error("pi RPC process closed its stdout")),
     }
 }
 
@@ -915,7 +915,11 @@ impl PiRpcSession {
         Ok(())
     }
 
-    async fn run_turn(&self, prompt: String, sink: &mut dyn FrameSink) -> Result<TurnOutcome, Refused> {
+    async fn run_turn(
+        &self,
+        prompt: String,
+        sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
         let id = self.next_id("prompt");
         let mut guard = self.process.lock().await;
         let Some(process) = guard.as_mut() else {
@@ -1126,7 +1130,10 @@ impl Session for PiRpcSession {
 
 #[cfg(test)]
 fn assert_clean_proof(proof: &ReclaimProof) {
-    assert!(matches!(proof.tree_exit, TreeExit::Gone | TreeExit::ZombiesOnly));
+    assert!(matches!(
+        proof.tree_exit,
+        TreeExit::Gone | TreeExit::ZombiesOnly
+    ));
     assert!(matches!(proof.cleanup, Cleanup::Done { .. }));
 }
 
@@ -1149,7 +1156,10 @@ mod tests {
             "type": "error",
             "message": "No API key found for the selected model; run /login"
         });
-        let error = pi_error(auth.as_object().expect("object"), "pi RPC returned an error");
+        let error = pi_error(
+            auth.as_object().expect("object"),
+            "pi RPC returned an error",
+        );
         assert_eq!(error.code, Refusal::HostAuthUnavailable);
         assert!(!error.message.contains("No API key"));
         assert!(!error.message.contains("selected model"));
@@ -1158,7 +1168,10 @@ mod tests {
             "type": "error",
             "message": "sentinel-host-detail"
         });
-        let error = pi_error(generic.as_object().expect("object"), "pi RPC returned an error");
+        let error = pi_error(
+            generic.as_object().expect("object"),
+            "pi RPC returned an error",
+        );
         assert_eq!(error.code, Refusal::ProtocolError);
         assert_eq!(error.message, "pi RPC returned an error");
     }
@@ -1248,4 +1261,3 @@ done
         assert_clean_proof(&session.close().await.expect("close refused session"));
     }
 }
-

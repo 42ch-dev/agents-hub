@@ -533,9 +533,10 @@ fn parse_yield_details(frame: &serde_json::Map<String, Value>) -> Result<Value, 
             "omp headless yield reported non-success status",
         ));
     }
-    let is_section = object.get("type").and_then(Value::as_array).is_some_and(|labels| {
-        !labels.is_empty() && labels.iter().all(Value::is_string)
-    });
+    let is_section = object
+        .get("type")
+        .and_then(Value::as_array)
+        .is_some_and(|labels| !labels.is_empty() && labels.iter().all(Value::is_string));
     if is_section {
         return Err(protocol_error(
             "omp headless yield returned a non-terminal section",
@@ -556,8 +557,7 @@ async fn read_transcript(
     let mut total_bytes = 0_usize;
     let mut yielded: Option<Result<Value, Refused>> = None;
     let mut agent_end = false;
-    while let Some(line) = next_line(&mut reader, cancel_requested, cancel_notify).await?
-    {
+    while let Some(line) = next_line(&mut reader, cancel_requested, cancel_notify).await? {
         total_bytes = total_bytes.saturating_add(line.len().saturating_add(1));
         if total_bytes > MAX_TRANSCRIPT_BYTES {
             return Err(protocol_error("omp headless NDJSON exceeds the byte bound"));
@@ -588,11 +588,13 @@ async fn read_transcript(
             Some("tool_execution_end")
                 if frame.get("toolName").and_then(Value::as_str) == Some("yield") =>
             {
-                yielded = Some(if frame.get("isError").and_then(Value::as_bool) == Some(false) {
-                    parse_yield_details(frame)
-                } else {
-                    Err(protocol_error("omp headless yield tool failed"))
-                });
+                yielded = Some(
+                    if frame.get("isError").and_then(Value::as_bool) == Some(false) {
+                        parse_yield_details(frame)
+                    } else {
+                        Err(protocol_error("omp headless yield tool failed"))
+                    },
+                );
             }
             Some("agent_end") => agent_end = true,
             _ => {}
@@ -791,8 +793,7 @@ impl Driver for OmpStructuredShotDriver {
         let guard = TurnGuard::new(None, None)?;
         let mut args: Vec<OsString> = launch_args.into_iter().map(OsString::from).collect();
         args.push(OsString::from("--version"));
-        let (spawned, stderr) =
-            spawn_process(&verified.canonical, &args, &guard.path, &[]).await?;
+        let (spawned, stderr) = spawn_process(&verified.canonical, &args, &guard.path, &[]).await?;
         let (mut tree, stdio) = spawned.into_parts();
         let stderr_state = Arc::new(Mutex::new(StderrTail::default()));
         let stderr_task = AbortOnDrop::new(tokio::spawn(drain_stderr(
@@ -847,59 +848,60 @@ impl Driver for OmpStructuredShotDriver {
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
         let session: Result<Box<dyn Session>, Refused> = async {
-        if options.profile != SessionProfile::StructuredShot {
-            return Err(Refusal::Unsupported.into());
+            if options.profile != SessionProfile::StructuredShot {
+                return Err(Refusal::Unsupported.into());
+            }
+            let verified = registry.resolve(runtime)?;
+            registry.revalidate(runtime)?;
+            let binding = verified
+                .binding_for_profile(options.profile)
+                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            validate_transport(&binding.transport)?;
+            compose_launch_args(
+                HEADLESS_ARGS,
+                HEADLESS_SEALED_OPTIONS,
+                binding.transport.args(),
+                ExtraArgPolicy::Append,
+            )?;
+            let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+                refused(
+                    Refusal::InvalidInput,
+                    "omp headless working directory is missing",
+                )
+            })?;
+            if !cwd.is_dir() {
+                return Err(refused(
+                    Refusal::InvalidInput,
+                    "omp headless working directory is not a directory",
+                ));
+            }
+            if let Some(model) = &options.model {
+                validate_model_selection(model)?;
+            }
+            Ok(Box::new(OmpStructuredShotSession {
+                handle: SessionHandle::mint(),
+                capabilities: declared_capabilities(),
+                program: verified.canonical.clone(),
+                args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
+                extra_args: binding.transport.args().to_vec(),
+                cwd,
+                model: options.model,
+                closed: AtomicBool::new(false),
+                active: AtomicBool::new(false),
+                cancel_requested: AtomicBool::new(false),
+                cancel_notify: Notify::new(),
+                turning: AsyncMutex::new(()),
+                process: AsyncMutex::new(None),
+                reclaim: ReclaimShared::new(),
+                #[cfg(test)]
+                spawn_barrier: None,
+                #[cfg(test)]
+                execute_barrier: None,
+                #[cfg(test)]
+                reclaim_proof_override: None,
+            }) as Box<dyn Session>)
         }
-        let verified = registry.resolve(runtime)?;
-        registry.revalidate(runtime)?;
-        let binding = verified
-            .binding_for_profile(options.profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
-        compose_launch_args(
-            HEADLESS_ARGS,
-            HEADLESS_SEALED_OPTIONS,
-            binding.transport.args(),
-            ExtraArgPolicy::Append,
-        )?;
-        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
-            refused(
-                Refusal::InvalidInput,
-                "omp headless working directory is missing",
-            )
-        })?;
-        if !cwd.is_dir() {
-            return Err(refused(
-                Refusal::InvalidInput,
-                "omp headless working directory is not a directory",
-            ));
-        }
-        if let Some(model) = &options.model {
-            validate_model_selection(model)?;
-        }
-        Ok(Box::new(OmpStructuredShotSession {
-            handle: SessionHandle::mint(),
-            capabilities: declared_capabilities(),
-            program: verified.canonical.clone(),
-            args: HEADLESS_ARGS.iter().map(|arg| (*arg).to_owned()).collect(),
-            extra_args: binding.transport.args().to_vec(),
-            cwd,
-            model: options.model,
-            closed: AtomicBool::new(false),
-            active: AtomicBool::new(false),
-            cancel_requested: AtomicBool::new(false),
-            cancel_notify: Notify::new(),
-            turning: AsyncMutex::new(()),
-            process: AsyncMutex::new(None),
-            reclaim: ReclaimShared::new(),
-            #[cfg(test)]
-            spawn_barrier: None,
-            #[cfg(test)]
-            execute_barrier: None,
-            #[cfg(test)]
-            reclaim_proof_override: None,
-        }) as Box<dyn Session>)
-        }.await;
+        .await;
         Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
@@ -1029,12 +1031,8 @@ impl OmpStructuredShotSession {
         )
         .await?;
         drop(stdin);
-        let (yielded, agent_end) = read_transcript(
-            stdout,
-            &self.cancel_requested,
-            &self.cancel_notify,
-        )
-        .await?;
+        let (yielded, agent_end) =
+            read_transcript(stdout, &self.cancel_requested, &self.cancel_notify).await?;
         let code = self.wait_for_exit().await?;
         outcome_for_exit(code, yielded, agent_end)
     }
@@ -1260,7 +1258,7 @@ cat >/dev/null
 while [ ! -f release ]; do sleep 0.01; done
 printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"agent_end"}'
 "#;
-const YIELD_SCRIPT: &str = r#"#!/bin/sh
+    const YIELD_SCRIPT: &str = r#"#!/bin/sh
 cat >/dev/null
 printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"result":{"details":{"status":"success","data":{"answer":42}}}}' '{"type":"agent_end"}'
 "#;
@@ -1608,11 +1606,8 @@ exec sleep 60
         let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
         let mut turn_recorder = recorder.clone();
-        let turn = tokio::spawn(async move {
-            turn_session
-                .turn(request(None), &mut turn_recorder)
-                .await
-        });
+        let turn =
+            tokio::spawn(async move { turn_session.turn(request(None), &mut turn_recorder).await });
         tokio::time::timeout(WAIT_BUDGET, barrier.published.notified())
             .await
             .expect("hung-turn publication settle budget");
@@ -1757,11 +1752,8 @@ exec sleep 60
         let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
         let mut turn_recorder = recorder.clone();
-        let turn = tokio::spawn(async move {
-            turn_session
-                .turn(request(None), &mut turn_recorder)
-                .await
-        });
+        let turn =
+            tokio::spawn(async move { turn_session.turn(request(None), &mut turn_recorder).await });
         tokio::time::timeout(WAIT_BUDGET, barrier.finished.notified())
             .await
             .expect("post-execute barrier settle budget");
@@ -1809,8 +1801,7 @@ exec sleep 60
 
     #[tokio::test(start_paused = true)]
     async fn long_blocked_write_uses_the_session_timeout() {
-        assert_blocked_write_survives(Some(Duration::from_secs(61)), Duration::from_secs(60))
-            .await;
+        assert_blocked_write_survives(Some(Duration::from_secs(61)), Duration::from_secs(60)).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -1855,11 +1846,8 @@ exec sleep 60
         let process = raw.process.lock().await;
         let turn_session = Arc::clone(&session);
         let mut turn_recorder = recorder.clone();
-        let cancelled_turn = tokio::spawn(async move {
-            turn_session
-                .turn(request(None), &mut turn_recorder)
-                .await
-        });
+        let cancelled_turn =
+            tokio::spawn(async move { turn_session.turn(request(None), &mut turn_recorder).await });
         tokio::task::yield_now().await;
         assert!(raw.active.load(Ordering::Acquire));
 
@@ -2229,7 +2217,10 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             let mut tail = StderrTail::default();
             tail.push(generic.as_bytes());
             let error = append_stderr_diagnostic(
-                refused(Refusal::ProtocolError, "omp headless request failed (exit 1)"),
+                refused(
+                    Refusal::ProtocolError,
+                    "omp headless request failed (exit 1)",
+                ),
                 &tail,
             );
             assert_eq!(error.code, Refusal::ProtocolError, "{generic}");
@@ -2237,7 +2228,10 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let mut auth = StderrTail::default();
         auth.push(b"401 Unauthorized: Bearer secret /private/path API_KEY=value\n");
         let error = append_stderr_diagnostic(
-            refused(Refusal::ProtocolError, "omp headless request failed (exit 1)"),
+            refused(
+                Refusal::ProtocolError,
+                "omp headless request failed (exit 1)",
+            ),
             &auth,
         );
         assert_eq!(error.code, Refusal::HostAuthUnavailable);
@@ -2245,7 +2239,13 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
             error.message,
             "omp StructuredShot host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
         );
-        for forbidden in ["secret", "/private/path", "API_KEY", "Unauthorized", "stderr:"] {
+        for forbidden in [
+            "secret",
+            "/private/path",
+            "API_KEY",
+            "Unauthorized",
+            "stderr:",
+        ] {
             assert!(!error.message.contains(forbidden));
         }
     }
@@ -2326,11 +2326,8 @@ printf '%s\n' '{"type":"tool_execution_end","toolName":"yield","isError":false,"
         let recorder = Recorder::default();
         let turn_session = Arc::clone(&session);
         let mut turn_recorder = recorder.clone();
-        let turn = tokio::spawn(async move {
-            turn_session
-                .turn(request(None), &mut turn_recorder)
-                .await
-        });
+        let turn =
+            tokio::spawn(async move { turn_session.turn(request(None), &mut turn_recorder).await });
 
         tokio::time::timeout(WAIT_BUDGET, barrier.spawned.notified())
             .await

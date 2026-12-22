@@ -26,7 +26,11 @@ async fn list_models_refuses_unsupported_without_spawning_or_sending_rpcs() {
     write_executable(&wrapper, &script);
 
     let bindings = || {
-        vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::Acp { args: Vec::new() })]
+        vec![ProfileBinding::new(
+            "agentic".to_owned(),
+            vec![SessionProfile::Agentic],
+            Transport::Acp { args: Vec::new() },
+        )]
     };
     let registry = RuntimeRegistry::new();
     let verified = VerifiedRuntime::verify("acp-catalog".to_owned(), bindings(), None, &wrapper)
@@ -47,7 +51,10 @@ async fn list_models_refuses_unsupported_without_spawning_or_sending_rpcs() {
     let verified = VerifiedRuntime::verify(
         "acp-catalog".to_owned(),
         bindings(),
-        Some(CatalogBinding::new("agentic".to_owned(), CatalogSource::CodexModelList)),
+        Some(CatalogBinding::new(
+            "agentic".to_owned(),
+            CatalogSource::CodexModelList,
+        )),
         &wrapper,
     )
     .expect("verify wrapper with unsupported catalog recipe");
@@ -75,11 +82,18 @@ async fn dsh_catalog_refuses_without_spawning() {
     write_executable(&wrapper, &script);
 
     let registry = RuntimeRegistry::new();
-    let bindings = vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], Transport::NativeSdk {
+    let bindings = vec![ProfileBinding::new(
+        "agentic".to_owned(),
+        vec![SessionProfile::Agentic],
+        Transport::NativeSdk {
             sdk: Sdk::Dsh,
             args: Vec::new(),
-        })];
-    let catalog = Some(CatalogBinding::new("agentic".to_owned(), CatalogSource::CodexModelList));
+        },
+    )];
+    let catalog = Some(CatalogBinding::new(
+        "agentic".to_owned(),
+        CatalogSource::CodexModelList,
+    ));
     let verified = VerifiedRuntime::verify("dsh".to_owned(), bindings, catalog, &wrapper)
         .expect("verify wrapper");
     let runtime = registry.issue(verified);

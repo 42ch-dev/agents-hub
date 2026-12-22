@@ -196,7 +196,13 @@ impl Drop for ProbeEnvGuard {
 async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) -> Outcome {
     let manifest = manifest_for(tool, command, args);
     let registry = RuntimeRegistry::new();
-    let env = ProbeEnv::new(PathBuf::from("/bin/zsh"), home.to_path_buf(), current_uid(), DISCOVERY_DEADLINE, HashMap::new());
+    let env = ProbeEnv::new(
+        PathBuf::from("/bin/zsh"),
+        home.to_path_buf(),
+        current_uid(),
+        DISCOVERY_DEADLINE,
+        HashMap::new(),
+    );
     let cwd = TempDir::new().expect("probe cwd");
     let started = Instant::now();
     let _env = ProbeEnvGuard::set(home);
@@ -217,7 +223,8 @@ async fn probe_tool_in(tool: &str, command: &str, args: &[&str], home: &Path) ->
             Some(Discovered::Verified(runtime)) => {
                 let driver = AcpDriver::new();
                 let handshake_started = Instant::now();
-                let options = SessionOptions::new(cwd.path().to_path_buf()).with_permission_mode(PermissionMode::DenyAll);
+                let options = SessionOptions::new(cwd.path().to_path_buf())
+                    .with_permission_mode(PermissionMode::DenyAll);
                 match driver.open(&runtime, &registry, options).await {
                     Ok(session) => {
                         let handshake_ms = handshake_started.elapsed().as_millis();
@@ -416,9 +423,13 @@ fn admitted_probe_recipes_match_manifest() {
             .unwrap_or_else(|| panic!("{tool} manifest entry missing"));
         assert_eq!(
             entry.bindings,
-            vec![ProfileBinding::new("agentic".to_owned(), vec![SessionProfile::Agentic], agents_hub::Transport::Acp {
+            vec![ProfileBinding::new(
+                "agentic".to_owned(),
+                vec![SessionProfile::Agentic],
+                agents_hub::Transport::Acp {
                     args: args.iter().map(|arg| (*arg).to_owned()).collect(),
-                })],
+                }
+            )],
             "{tool} manifest transport drifted from probe recipe"
         );
     }

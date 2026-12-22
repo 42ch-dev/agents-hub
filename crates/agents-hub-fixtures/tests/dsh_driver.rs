@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use agents_hub::discovery::{Discovered, Discovery, ProbeEnv};
 use agents_hub::manifest::Manifest;
-use agents_hub_dev::supervise::{Cleanup, ReclaimProof, ReclaimReason, TreeExit};
 use agents_hub::{
     Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink, McpServer,
     McpTransport, PermissionMode, PureReasoningSupport, Refusal, Refused, RuntimeHandle,
@@ -18,6 +17,7 @@ use agents_hub::{
     TurnFrame, TurnRequest,
 };
 use agents_hub::{DshDriver, DshTimeouts};
+use agents_hub_dev::supervise::{Cleanup, ReclaimProof, ReclaimReason, TreeExit};
 use agents_hub_dev::{DshApi, DshLoopbackDriver, DshModelConfig};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -127,7 +127,13 @@ impl Fixture {
     }
 
     fn env(&self) -> ProbeEnv {
-        ProbeEnv::new(PathBuf::from("/bin/zsh"), self.home.clone(), current_uid(), Duration::from_secs(5), HashMap::new())
+        ProbeEnv::new(
+            PathBuf::from("/bin/zsh"),
+            self.home.clone(),
+            current_uid(),
+            Duration::from_secs(5),
+            HashMap::new(),
+        )
     }
 
     async fn discover(&self, registry: &RuntimeRegistry) -> RuntimeHandle {
@@ -472,8 +478,13 @@ async fn native_sdk_dsh_refuses_extras_and_sealed_collisions_before_spawn() {
         (vec!["--extra".to_owned()], Refusal::Unsupported),
         (vec!["--profile=sdk".to_owned()], Refusal::InvalidInput),
     ] {
-        let marker = fixture.home.join(format!("dsh-spawned-{}", expected.as_str()));
-        let wrapper = fixture.home.join("bin").join(format!("dsh-wrapper-{}", expected.as_str()));
+        let marker = fixture
+            .home
+            .join(format!("dsh-spawned-{}", expected.as_str()));
+        let wrapper = fixture
+            .home
+            .join("bin")
+            .join(format!("dsh-wrapper-{}", expected.as_str()));
         use std::os::unix::fs::PermissionsExt;
         fs::write(
             &wrapper,
@@ -778,7 +789,9 @@ async fn positive_turn_streams_mapped_frames_with_inherited_caller_env() {
     let env = fixture_env(&dir).await;
     let env_object = env.as_object().expect("env object");
     assert_eq!(
-        env_object.get("AGENTS_HUB_ENV_INHERIT_CANARY").and_then(Value::as_str),
+        env_object
+            .get("AGENTS_HUB_ENV_INHERIT_CANARY")
+            .and_then(Value::as_str),
         Some("arbitrary-caller-value")
     );
     assert!(env_object.contains_key("DSH_ATTEMPT_DIR"));
@@ -1098,7 +1111,9 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         .open(
             &runtime,
             &registry,
-            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_secs(120))),
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_secs(120))),
         )
         .await
         .expect("open bounded session");
@@ -1121,7 +1136,9 @@ async fn slow_turn_45s_succeeds_under_120s_and_shorter_timeout_reclaims() {
         .open(
             &runtime,
             &registry,
-            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_millis(200))),
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_millis(200))),
         )
         .await
         .expect("open short bounded session");
@@ -1148,13 +1165,13 @@ async fn non_reading_peer_bounds_write_and_reclaims_tree() {
     let runtime = fixture.discover(&registry).await;
     let dir = fixture.run_dir("stalled-write");
     let session = DshDriver::with_timeouts(DshTimeouts::new(Duration::from_millis(250)))
-    .open(
-        &runtime,
-        &registry,
-        SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
-    )
-    .await
-    .expect("open");
+        .open(
+            &runtime,
+            &registry,
+            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll),
+        )
+        .await
+        .expect("open");
     let session = Arc::new(session);
     let mut recorder = Recorder::default();
     let prompt = format!("{{\"blob\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
@@ -1231,7 +1248,9 @@ async fn silent_after_receipt_times_out_and_cancels_with_tree_proof() {
             .open(
                 &runtime,
                 &registry,
-                SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_millis(250))),
+                SessionOptions::new(dir.clone())
+                    .with_permission_mode(PermissionMode::DenyAll)
+                    .with_timeout(Some(Duration::from_millis(250))),
             )
             .await
             .expect("open bounded session");
@@ -1392,7 +1411,9 @@ async fn mismatched_receipt_cannot_complete_turn() {
         .open(
             &runtime,
             &registry,
-            SessionOptions::new(dir.clone()).with_permission_mode(PermissionMode::DenyAll).with_timeout(Some(Duration::from_millis(250))),
+            SessionOptions::new(dir.clone())
+                .with_permission_mode(PermissionMode::DenyAll)
+                .with_timeout(Some(Duration::from_millis(250))),
         )
         .await
         .expect("open bounded session");
@@ -1591,7 +1612,9 @@ async fn direct_open_rejects_zero_and_misplaced_options_and_enforces_timeout() {
     let driver = DshDriver::default();
     for options in [
         SessionOptions::new(fixture.run_dir("positive")).with_timeout(Some(Duration::ZERO)),
-        SessionOptions::new(fixture.run_dir("positive")).with_profile(SessionProfile::PureReasoning).with_permission_mode(PermissionMode::AllowAll),
+        SessionOptions::new(fixture.run_dir("positive"))
+            .with_profile(SessionProfile::PureReasoning)
+            .with_permission_mode(PermissionMode::AllowAll),
     ] {
         let error = driver
             .open(&runtime, &registry, options)
@@ -1638,11 +1661,14 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
             "pure reasoning mcp",
             SessionOptions::new(PathBuf::new())
                 .with_profile(SessionProfile::PureReasoning)
-                .with_mcp_servers(vec![McpServer::new("probe".to_owned(), McpTransport::Stdio {
+                .with_mcp_servers(vec![McpServer::new(
+                    "probe".to_owned(),
+                    McpTransport::Stdio {
                         command: "python3".to_owned(),
                         args: Vec::new(),
                         env_keys: Vec::new(),
-                    })]),
+                    },
+                )]),
         ),
         (
             "one shot resume",
@@ -1652,27 +1678,29 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
         ),
         (
             "mcp name",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new("Bad".to_owned(), McpTransport::Http {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new(
+                "Bad".to_owned(),
+                McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
-                })]),
+                },
+            )]),
         ),
         (
             "mcp env key",
-            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new("probe".to_owned(), McpTransport::Stdio {
+            SessionOptions::new(PathBuf::new()).with_mcp_servers(vec![McpServer::new(
+                "probe".to_owned(),
+                McpTransport::Stdio {
                     command: "python3".to_owned(),
                     args: Vec::new(),
                     env_keys: vec!["PATH".to_owned()],
-                })]),
+                },
+            )]),
         ),
     ];
     for (label, options) in invalid_cases {
         let dir = fixture.run_dir("positive");
         let error = driver
-            .open(
-                &runtime,
-                &registry,
-                options.with_cwd(dir.clone()),
-            )
+            .open(&runtime, &registry, options.with_cwd(dir.clone()))
             .await
             .map(|_| ())
             .expect_err(label);
@@ -1684,17 +1712,23 @@ async fn direct_open_validates_and_refuses_mcp_before_spawn() {
     for (label, server) in [
         (
             "stdio",
-            McpServer::new("probe".to_owned(), McpTransport::Stdio {
+            McpServer::new(
+                "probe".to_owned(),
+                McpTransport::Stdio {
                     command: "python3".to_owned(),
                     args: Vec::new(),
                     env_keys: Vec::new(),
-                }),
+                },
+            ),
         ),
         (
             "http",
-            McpServer::new("remote".to_owned(), McpTransport::Http {
+            McpServer::new(
+                "remote".to_owned(),
+                McpTransport::Http {
                     url: "https://example.test/mcp".to_owned(),
-                }),
+                },
+            ),
         ),
     ] {
         let dir = fixture.run_dir("positive");

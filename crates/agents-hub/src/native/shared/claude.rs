@@ -257,8 +257,13 @@ fn validate_transport(transport: &Transport) -> Result<(), Refused> {
 // against the sealed options and refuses non-empty extras because the SDK has
 // no argument passthrough.
 fn validate_binding_args(transport: &Transport) -> Result<(), Refused> {
-    compose_launch_args(SEALED_ARGS, SEALED_OPTIONS, transport.args(), ExtraArgPolicy::Refuse)
-        .map(|_| ())
+    compose_launch_args(
+        SEALED_ARGS,
+        SEALED_OPTIONS,
+        transport.args(),
+        ExtraArgPolicy::Refuse,
+    )
+    .map(|_| ())
 }
 
 struct Connected {
@@ -431,54 +436,55 @@ impl Driver for ClaudeDriver {
     ) -> Result<Box<dyn Session>, Refused> {
         let timeout = crate::contracts::admit(self, &options)?;
         let session: Result<Box<dyn Session>, Refused> = async {
-        let verified = registry.resolve(runtime)?;
-        registry.revalidate(runtime)?;
-        let binding = verified
-            .binding_for_profile(options.profile)
-            .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
-        validate_transport(&binding.transport)?;
-        validate_binding_args(&binding.transport)?;
-        let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
-            Some(config) => Some(write_private_mcp_config(&config)?),
-            None => None,
-        };
-        let cwd = std::fs::canonicalize(&options.cwd)
-            .map_err(|_| Refused::from(Refusal::InvalidInput))?;
-        if !cwd.is_dir() {
-            return Err(Refusal::InvalidInput.into());
+            let verified = registry.resolve(runtime)?;
+            registry.revalidate(runtime)?;
+            let binding = verified
+                .binding_for_profile(options.profile)
+                .ok_or_else(|| Refused::from(Refusal::Unsupported))?;
+            validate_transport(&binding.transport)?;
+            validate_binding_args(&binding.transport)?;
+            let mcp_config_guard = match claude_mcp_config(&options.mcp_servers)? {
+                Some(config) => Some(write_private_mcp_config(&config)?),
+                None => None,
+            };
+            let cwd = std::fs::canonicalize(&options.cwd)
+                .map_err(|_| Refused::from(Refusal::InvalidInput))?;
+            if !cwd.is_dir() {
+                return Err(Refusal::InvalidInput.into());
+            }
+            let model = match options.model.as_ref() {
+                Some(selection) => Some(validate_model_id(&selection.model_id)?),
+                None => None,
+            };
+            let mcp_config_path = mcp_config_guard
+                .as_ref()
+                .map(|guard| guard.cli_path.clone());
+            let connected = spawn_connected(
+                &verified,
+                &cwd,
+                options.resume.as_deref(),
+                model,
+                mcp_config_path,
+                mcp_config_guard,
+            )
+            .await?;
+            Ok(Box::new(ClaudeSession {
+                client: AsyncMutex::new(connected.client),
+                tree: AsyncMutex::new(Some(connected.tree)),
+                mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
+                handle: SessionHandle::mint(),
+                capabilities: self.declared(),
+                closed: AtomicBool::new(false),
+                active_turn: AtomicBool::new(false),
+                cancel_requested: AtomicBool::new(false),
+                cancel_complete: AsyncMutex::new(None),
+                turning: AsyncMutex::new(()),
+                cancel_notify: Arc::new(Notify::new()),
+                close_notify: Arc::new(Notify::new()),
+                close_proof: AsyncMutex::new(None),
+            }) as Box<dyn Session>)
         }
-        let model = match options.model.as_ref() {
-            Some(selection) => Some(validate_model_id(&selection.model_id)?),
-            None => None,
-        };
-        let mcp_config_path = mcp_config_guard
-            .as_ref()
-            .map(|guard| guard.cli_path.clone());
-        let connected = spawn_connected(
-            &verified,
-            &cwd,
-            options.resume.as_deref(),
-            model,
-            mcp_config_path,
-            mcp_config_guard,
-        )
-        .await?;
-        Ok(Box::new(ClaudeSession {
-            client: AsyncMutex::new(connected.client),
-            tree: AsyncMutex::new(Some(connected.tree)),
-            mcp_config_guard: AsyncMutex::new(connected.mcp_config_guard),
-            handle: SessionHandle::mint(),
-            capabilities: self.declared(),
-            closed: AtomicBool::new(false),
-            active_turn: AtomicBool::new(false),
-            cancel_requested: AtomicBool::new(false),
-            cancel_complete: AsyncMutex::new(None),
-            turning: AsyncMutex::new(()),
-            cancel_notify: Arc::new(Notify::new()),
-            close_notify: Arc::new(Notify::new()),
-            close_proof: AsyncMutex::new(None),
-        }) as Box<dyn Session>)
-        }.await;
+        .await;
         Ok(crate::contracts::bound_session(session?, timeout))
     }
 }
@@ -721,7 +727,11 @@ impl ClaudeSession {
         self.close_proof.lock().await.clone()
     }
 
-    async fn run_turn(&self, prompt: &str, sink: &mut dyn FrameSink) -> Result<TurnOutcome, Refused> {
+    async fn run_turn(
+        &self,
+        prompt: &str,
+        sink: &mut dyn FrameSink,
+    ) -> Result<TurnOutcome, Refused> {
         let mut client = self.client.lock().await;
         let mut stream = client.query_stream(prompt).await.map_err(sdk_error)?;
         let phase = drain_stream(

@@ -43,4 +43,3 @@ pub(crate) fn reserved_env_key(name: &str) -> bool {
         || name.starts_with("LD_")
         || name.starts_with("DYLD_")
 }
-

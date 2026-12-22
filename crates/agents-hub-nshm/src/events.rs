@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 
 use agents_hub::TurnFrame;
 use nsh_core::element::{JsHost, JsIn, JsOwned, JsValue, PropEnum, PropError, TsTypes};
+use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
-use serde_json::Value;
 
 pub(crate) const MAX_METADATA_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_TOOL_NAME_BYTES: usize = 128;
@@ -668,10 +668,7 @@ mod tests {
             sanitize_metadata("safe".to_owned()),
             Some("safe".to_owned())
         );
-        assert_eq!(
-            sanitize_metadata("x".repeat(MAX_METADATA_BYTES + 1)),
-            None
-        );
+        assert_eq!(sanitize_metadata("x".repeat(MAX_METADATA_BYTES + 1)), None);
         assert_eq!(
             validate_input(json!({"value": "x".repeat(MAX_TOOL_INPUT_BYTES)})),
             None
