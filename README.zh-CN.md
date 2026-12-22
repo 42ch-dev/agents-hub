@@ -2,178 +2,196 @@
 
 [English](README.md) | **中文**
 
-`agents-hub` 是面向无头编码 agent harness 的能力类型化本地内核与 Native Shell 边界。
-它通过声明式清单发现已安装的 harness、校验可执行文件信任、签发不透明运行时句柄、运行
-带顺序流式帧的有界会话，并在关闭时证明进程树已被回收——不需要 PTY 或 TUI。
+`agents-hub` 是能力类型化的本地内核与 Native Shell 边界，用于发现经过信任校验的无头编码 agent harness、运行有界的流式会话，并在关闭时证明进程树已完成回收。
 
-当前版本：`0.1.0-alpha.0`（GitHub 预发布 / 标签 `v0.1.0-alpha.0`）。
-Apache-2.0 许可。Rust 2024 edition。`agents-hub` MSRV `1.89`；`agents-hub-nshm`
-MSRV `1.97`（其 `nsh-core` 0.10.1 下限）。
+## 快速开始
 
-## 设计原则：采用者摩擦优先
+### Rust
 
-永久设计原则是最小化第三方库采用者摩擦——绝不为内部仪式或臆测性防御规则给集成者增加
-负担。每一条保留的公共契约都必须由真实故障或真正的硬不变量所迫。因此生产驱动子进程默认
-继承调用方进程环境，发现流程使用纯 Rust 扫描调用方 `PATH`（登录 shell 探测仅限显式主动
-选择），并且 `agents-hub` 默认启用开箱即用的 `all-drivers` feature 集，让第一次调用无需
-逐个点名驱动 feature 即可工作。
+运行 `cargo add agents-hub` 即可添加默认启用 `all-drivers` 的内核，或在 `Cargo.toml` 中写入 `agents-hub = "<version>"`，版本号以 crates.io 为准。使用 `#[tokio::main]` 的二进制程序还需要为 `tokio` 启用 `macros` 与 `rt-multi-thread` feature。
 
-## 凭据与进程环境
+```toml
+[dependencies]
+agents-hub = "<version>"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
 
-- **内核零秘密处理。** 内核从不读取、解析、映射、选择、注入、转发、通过 DTO 或 Native
-  Shell 视图接受、或记录 provider API key 或凭据环境变量值。不存在硬编码的
-  provider 到环境变量键的映射，也不存在凭据保险库或代理。
-- **调用方进程环境继承。** 生产驱动子进程默认继承调用方进程环境——没有 `env_clear()`
-  或 allowlist 秘密隔离。被启动的 harness 及其工具能看到调用方持有的全部变量，包括秘密。
-  调用方负责环境清洁，并通过启动 `agents-hub` 时的环境控制隔离。在 Native Shell 应用中，
-  这种原生驱动子进程继承**不会**被 `nsh.json` 的 JavaScript `process.env` allowlist 过滤。
-- **宿主负责认证。** harness 使用自己的已存储登录或继承的调用方环境完成认证。仅依赖环境
-  变量的 provider（如 `pi` 与 `dsh deepseek-official`）在调用方环境提供认证时即可工作。
-  被识别为认证失败的请求返回经过脱敏的 `HOST_AUTH_UNAVAILABLE` 拒绝，使用每宿主固定的
-  消息，并且不会把子进程输出复制到 `Refused.message`。分类分为两层：`acp` 与 `codex`
-  只使用结构化错误码——ACP 的 `-32000 AuthRequired`，以及 Codex 在终止性 turn 错误、
-  不重试的错误通知或 JSON-RPC 错误 `data` 中携带的 `codexErrorInfo: unauthorized`；
-  `pi-rpc`、`dsh` 与 `omp-rpc` 对显式认证拒绝 RPC 错误帧分类，`dsh`、`omp-rpc` 与
-  `omp-structured-shot` 还会对有界读取并排空的 stderr 认证失败诊断分类。`claude` 尚未
-  提供认证专用分类器，可能返回 `PROTOCOL_ERROR` 或 `TIMEOUT`。已安装的 `omp` ACP 仍可能
-  返回通用 `PROTOCOL_ERROR`（约 2 ms，无 `-32000`），已安装的 `codex` 仍可能返回
-  `TIMEOUT`（80–90 s，无 `unauthorized` 事件）；这些是宿主限制，不算通过。所有驱动都
-  不会为猜测认证状态读取凭据文件或宿主配置文件，不会把 `TIMEOUT` 重新分类为
-  `HOST_AUTH_UNAVAILABLE`，也不会把子进程 stderr、对端文本、argv、环境变量值或宿主路径
-  回显到 `Refused.message`。Rust 与 Native Shell 按运行时绑定报告
-  `HostAuthStatus::{Unobserved, Ready, Unavailable}`；Rust 公开
-  `AgentsHub::host_auth_status_for`。认证不可用绝不等于
-  `CapabilitySupport::ProtocolUnsupported`。
-- **alpha 行为变更。** 这与 `0.1.0-alpha.0` 不同：旧版使用 `env_clear()` 加非秘密
-  allowlist 清洗驱动子进程。MCP stdio 的 `env_keys` 仍是面向调用方自有 MCP 服务器的独立
-  具名契约。
+下面的示例用纯 Rust 扫描 `PATH`，打开第一个支持 `agentic` profile 的已验证运行时，将一条提示词的输出写入 `Vec<TurnFrame>` sink，并在关闭时获取回收证明。`SessionOptions::new` 默认使用 `SessionProfile::Agentic` 与 `PermissionMode::DenyAll`。
 
-完整契约见 [概念与安全](docs/concepts-and-security.md)。
+```rust
+use std::time::Duration;
 
-## 功能
+use agents_hub::{AgentsHub, Discovered, SessionOptions, SessionProfile, TurnFrame, TurnRequest};
 
-- 纯 Rust 合并调用方 `PATH` 发现（或显式 `ProbeEnv`）、跨平台 `PathEnrichment` 与文件级
-  可执行文件信任校验，签发不透明运行时句柄。隔离登录 shell 探测仅作为显式主动选择提供。
-- 打开任何会话前给出诚实的驱动能力声明、支持级别与握手探测，并按已验证宿主 profile
-  binding 路由。
-- 三种会话 profile：`agentic`、`pure_reasoning` 与 `structured_shot`。
-- 顺序流式帧（`text`、`thought`、`tool_call`、`tool_call_update`、`status`）；模型/工具
-  载荷内容原样通过，只有不透明元数据在 Native Shell 边界校验。
-- 唯一的整体 turn 截止时间（`SessionOptions.timeout` / Native Shell `timeoutMs`）、
-  协作式取消、带 `ReclaimProof` 的受监督进程树回收，以及针对未回收进程树的同步 `Drop`
-  安全网。
-- 封闭的 `PermissionMode`（默认 `DenyAll`；驱动路由权限策略时可用 `AllowAll`；`Default`
-  保留宿主/SDK 默认行为，ACP 通过拒绝或取消失败关闭）、确定性拒绝码、单一失败通道（`Result::Err(Refused)` / Promise 拒绝）、
-  只读模型目录、显式模型选择、resume 与 MCP 注入，以及自定义 ACP agent 注册。
-- 低样板 Rust 入口：`ProbeEnv::current()`、`hub.discover_default()`、可构造请求 builder，
-  以及为闭包、`()`、`Vec<TurnFrame>` 和 `Mutex`/`Arc<Mutex<Vec<TurnFrame>>>` 实现的
-  `FrameSink`，不要求 `Sync`。
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cwd = std::env::current_dir()?;
+    let hub = AgentsHub::new();
+    let report = hub.discover_default().await?;
+
+    for (_, verdict) in report.candidates {
+        let Discovered::Verified(runtime) = verdict else {
+            continue;
+        };
+        if !hub.supported_profiles(&runtime)?.contains(&SessionProfile::Agentic) {
+            continue;
+        }
+        let options = SessionOptions::new(cwd.clone()).with_timeout(Some(Duration::from_secs(60)));
+        let session = match hub.open_session(&runtime, options).await {
+            Ok(session) => session,
+            Err(error) => {
+                eprintln!("open refused: {} ({})", error.code.as_str(), error.message);
+                continue;
+            }
+        };
+        let mut frames = Vec::<TurnFrame>::new();
+        match session
+            .turn(TurnRequest::Agentic { prompt: "Reply with OK".to_owned() }, &mut frames)
+            .await
+        {
+            Ok(outcome) => println!("stop={:?} frames={}", outcome.stop, frames.len()),
+            Err(error) => eprintln!("turn refused: {}", error.code.as_str()),
+        }
+        let proof = session.close().await?;
+        println!("reclaim={:?}", proof.class());
+        break;
+    }
+    Ok(())
+}
+```
+
+### Native Shell
+
+在 `nsh.json` 中声明 `agents-hub-nshm`。它的默认 feature 集为 `[]`，因此需要启用 `all-drivers` 或指定的驱动 feature。TypeScript 从已注册的模块名 `"agents-hub"` 导入，`"version": "<version>"` 中的版本号以 crates.io 上的 crate 版本为准。
+
+```json
+{
+  "dependencies": {
+    "agents-hub-nshm": {
+      "version": "<version>",
+      "features": ["all-drivers"]
+    }
+  }
+}
+```
+
+该边界只暴露 `AgentsHub` 与 `Session` 两个类，宿主命令、路径和进程 ID 始终留在内核内部。将示例中的 `cwd` 替换为项目目录。
+
+```ts
+import { AgentsHub } from "agents-hub";
+
+const hub = await AgentsHub.open({ cwd: "/path/to/project" });
+try {
+  const discovery = await hub.discover();
+  const runtime = discovery.runtimes.find((candidate) =>
+    discovery.adaptations.some(
+      (row) => row.entry === candidate.entry && row.supportedProfiles.includes("agentic"),
+    ),
+  );
+  if (!runtime) throw new Error("No trusted runtime with an agentic binding was found");
+
+  const session = await hub.openSession(runtime, {
+    profile: "agentic",
+    timeoutMs: 60_000,
+  });
+  try {
+    const deltas: string[] = [];
+    const outcome = await session.turn({ prompt: "Reply with OK" }, (frame) => {
+      if (frame.kind === "text") deltas.push(frame.delta);
+    });
+    console.log(deltas.join(""), outcome.stop.reason);
+  } finally {
+    const proof = await session.close();
+    console.log("reclaim:", proof.class);
+  }
+} finally {
+  await hub.close();
+}
+```
+
+## 安全与权限
+
+- **内核不处理凭据。** 内核从不读取、映射、注入或记录 provider API key 和凭据环境变量值。harness 使用自身的已存储登录信息或继承的环境变量完成认证。识别出的认证失败返回经过脱敏的 `HOST_AUTH_UNAVAILABLE` 拒绝，`Refused.message` 不复制子进程输出。
+- **继承调用方进程环境。** 生产驱动子进程原样继承调用方进程环境，不调用 `env_clear()`，也不按白名单清洗变量。在 Native Shell 应用中，这种继承不受 `nsh.json` 中 JavaScript `process.env` 白名单过滤。调用方需要在启动前控制进程持有的环境变量。
+- **封闭的权限模式。** 默认的 `DenyAll` 拒绝驱动转发的每个权限请求。ACP 在 `Default` 下选择拒绝选项（没有拒绝选项时取消请求），默认拒绝（fail-closed）。Codex 设置 `approval_policy: OnRequest`，在 `DenyAll` 和 `Default` 下都会拒绝请求。只有 `AllowAll` 会批准 Codex 权限请求。不路由权限策略的驱动（`claude`、`dsh`、`omp-rpc`、`omp-structured-shot` 和 `pi-rpc`）保留宿主或 SDK 默认行为，并拒绝 `AllowAll`。
+
+完整规则见[凭据与进程环境策略](docs/concepts-and-security.md#credentials-and-process-environment)和[权限模式说明](docs/concepts-and-security.md#permission-modes)。
+
+## 功能概览
+
+- 降低接入成本：纯 Rust 扫描 `PATH`、签发不透明运行时句柄，并默认启用 `all-drivers`。隔离的登录 shell 探测仅在使用者显式选择时运行。
+- 如实声明驱动能力与支持级别，在发送模型提示词前完成握手探测，并按已验证的宿主 profile 绑定路由会话。
+- 支持三种会话 profile：`agentic`、`pure_reasoning` 与 `structured_shot`。
+- 按顺序流式输出 `text`、`thought`、`tool_call`、`tool_call_update` 与 `status` 帧。模型和工具载荷原样传递，Native Shell 边界只校验不透明元数据。
+- 支持单一整体 turn 超时限制（`SessionOptions.timeout` 或 `timeoutMs`）、协作式取消、带 `ReclaimProof` 的进程树监督回收，以及未回收进程树的同步 `Drop` 强制清理保护。
+- `pure_reasoning` 会话要求调用方授权目标，并在提示词写入前执行 8 步前置检查；任何不匹配都会拒绝执行且不写入提示词（fail-closed）。
+- 使用单一失败通道：Rust 返回 `Result::Err(Refused)`，Native Shell 拒绝 Promise。另提供只读模型目录、模型选择、resume、MCP 注入和自定义 ACP agent 注册。
+- `FrameSink` 已为闭包、`()`、`Vec<TurnFrame>` 以及 `Mutex` 或 `Arc<Mutex<Vec<TurnFrame>>>` 实现，不要求 `Sync`。
 
 ## 非目标
 
 - 不提供 PTY、终端 UI 或交互式 TUI 传输层。
-- 不提供托管服务、凭据保险库或 provider 代理；内核不是模型 provider，也从不处理 provider
-  秘密。harness 自行认证并保管凭据。
-- Native Shell 边界不提供权限回调；权限策略是封闭的静态模式。
-- 当前不支持 Windows，也不探测 PowerShell/`cmd`。
+- 不提供托管服务、凭据保管库或 provider 代理；harness 自行持有和保存凭据。
+- Native Shell 边界不提供权限回调，权限策略是封闭的静态模式。
+- 不支持 Windows，也不探测 PowerShell 或 `cmd`。
 
 ## 双宿主：Rust 与 Native Shell
 
 | 宿主 | Crate | 职责 |
 |---|---|---|
 | Rust | [`agents-hub`](crates/agents-hub/README.md) | 内核契约、清单与发现运行时、监督与回收证明、host traits 与按 feature 门控的驱动。 |
-| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | 不透明 Native Shell 0.10 模块边界，只暴露 `AgentsHub` 与 `Session`。 |
+| Native Shell (NSHM) | [`agents-hub-nshm`](crates/agents-hub-nshm/README.md) | 不透明的 Native Shell 0.10 模块边界，只暴露 `AgentsHub` 与 `Session`。 |
 
-Rust 服务、CLI 或嵌入式集成使用 `agents-hub`；需要不透明 JavaScript 边界的 Native Shell
-0.10 应用使用 `agents-hub-nshm`。两者封装同一内核。
+两个 crate 封装同一个内核。采用 Apache-2.0 许可，使用 Rust 2024 edition。`agents-hub` 的 MSRV 为 `1.89`；`agents-hub-nshm` 受 `nsh-core` 0.10.1 下限约束，MSRV 为 `1.97`。
 
-## Features
+## 功能特性
 
-`agents-hub` 默认启用 `all-drivers` 以获得开箱即用的工作配置；使用
-`default-features = false` 可获得精简的仅内核构建。`agents-hub-nshm` 显式转发每个驱动
-feature，同时提供 `all-drivers`；其默认保持 `[]` 以支持精简构建。已发布 crate 不随附测试
-专用 Cargo feature 或 mock 产物。
+`agents-hub` 默认启用 `all-drivers`，首次会话无需额外配置 feature。使用 `default-features = false` 可构建仅含内核的精简版本。`agents-hub-nshm` 显式转发各驱动 feature，默认值为 `[]`。
 
 | Feature | `agents-hub` | `agents-hub-nshm` |
 |---|---|---|
 | `default` | `all-drivers` | `[]`（无） |
-| `acp`、`claude`、`codex`、`dsh`、`omp-rpc`、`omp-structured-shot`、`pi-rpc` | 有 | 转发给 `agents-hub` |
-| `all-drivers` | 有（全部七个驱动） | 有（全部七个驱动） |
+| `acp`、`claude`、`codex`、`dsh`、`omp-rpc`、`omp-structured-shot`、`pi-rpc` | 支持 | 转发给 `agents-hub` |
+| `all-drivers` | 支持（全部 7 个驱动） | 支持（全部 7 个驱动） |
 | `omp-structured-shot` 层级标签 | **Experimental** | **Experimental** |
 
-为某个运行时打开会话而对应驱动 feature 未启用时返回 `UNSUPPORTED`，拒绝消息会点名提供该
-驱动的 Cargo feature。
+如果运行时对应的驱动 feature 未启用，打开会话会返回 `UNSUPPORTED`，拒绝消息会指出提供该驱动的 Cargo feature。已发布的 crate 不包含测试专用 Cargo feature 或 mock 产物。
 
 ## 支持的 harness
 
-内置清单（`crates/agents-hub/harnesses.json`，schema 版本 2）声明 **26 个宿主**、
-**28 个执行 profile binding**：22 个 `acp`、3 个 `native_sdk`（`claude`、`codex`、
-`dsh`）、2 个 `rpc`（`omp-rpc`、`pi-rpc`）和 1 个 `headless`
-（`omp-structured-shot`，**Experimental**）。完整清单表、驱动能力矩阵、支持级别表、
-验证层级与自定义 ACP 注册见
-[docs/supported-harnesses.md](docs/supported-harnesses.md)。
+内置清单（`crates/agents-hub/harnesses.json`，schema 版本 2）声明了 26 个宿主和 28 个执行 profile 绑定：22 个 `acp`、3 个 `native_sdk`（`claude`、`codex` 和 `dsh`）、2 个 `rpc`（`omp-rpc` 和 `pi-rpc`），以及 1 个 `headless`（`omp-structured-shot`，**Experimental**）。
 
-验证层级只使用三个标签：
+完整清单表和能力矩阵见[支持的 harness](docs/supported-harnesses.md)。验证层级只使用三个标签：
 
-- **Supported**——该 profile 的绑定驱动已实现，并由确定性 fixture 测试覆盖（有真实二进制
-  证据时记录在发布验证日志中，而非在这些页面断言）。
-- **Experimental**——已实现且可用，但尚未承诺稳定。`omp-structured-shot` 在所有层级语境
-  中都是 **Experimental**；其代码级 `output_schema` 的 `CapabilitySupport::Supported` 语义
-  不变。
-- **Detection-only**——发现流程能定位并信任校验可执行文件，但此处不断言其会话线协议行为。
-  缺失或 `unsupported` 结果从不计为通过。`pig` 仅为 Detection-only，不是内置 harness。
+- **Supported**：绑定驱动已实现该 profile，并由确定性 fixture 测试覆盖。如有真实二进制验证证据，会记录在发布验证日志中。
+- **Experimental**：已实现且可用，但尚未承诺稳定性。即使 `omp-structured-shot` 的 `output_schema` 代码级能力为 `CapabilitySupport::Supported`，其层级标签仍为 **Experimental**。
+- **Detection-only**：发现流程可以定位并校验可执行文件信任，但不断言会话协议行为。`pig` 属于 Detection-only，不是内置 harness。
 
-CI 不运行真实 harness 二进制。带日期的实机验证结果属于发布验证日志，不属于这些契约页面。
+CI 不执行真实 harness 二进制。带日期的实机验证结果记录在发布验证日志中。
 
 ## 操作系统、shell 与 CI
 
-- 代码支持 **Linux 和 macOS**（`cfg(unix)`）。CI 在 Linux runner 上运行，并包含一个
-  `macos-latest` 任务以覆盖 macOS 进程组/回收路径。
-- **Windows** 当前无法编译且不受支持：无条件使用 Unix 专用进程身份与回收路径。
-- Shell 发现使用纯 Rust 扫描调用方 `PATH`。可选登录 shell 探测仅在显式主动选择时覆盖
-  `zsh`、`bash`、`fish`，并以 `/bin/sh` 作为回退；不探测 PowerShell 或 `cmd`。
-- **可选 Nix 容器模式工具已推迟。** `flake.nix` 固定了 fenix Rust `1.97.0` 工具链源，
-  但没有提交 `flake.lock`，且 `nix develop` 未经验证。这是仅影响可选容器模式工具、
-  不影响 crate 发布的显式 post-0.1.0 延期；不要依赖已锁定或已验证的 Nix shell。
-
-每 crate 版本/feature 事实、平台支持、可选 Nix 限制与 workbench 细节见
-[docs/hosts-and-platforms.md](docs/hosts-and-platforms.md)。
-
-## 快速开始
-
-- [Rust 快速开始](docs/quickstart-rust.md)——依赖、features、`ProbeEnv::current()` /
-  `discover_default()`、闭包与 `Vec` 帧 sink、发现/探测/会话流程、自定义 ACP agent、示例
-  命令。
-- [Native Shell 快速开始](docs/quickstart-nshm.md)——`nsh.json` 依赖、TypeScript 发现、
-  `inspectProfile`、探测/会话/结果流程与宽容拒绝解析。
-- [概念与安全](docs/concepts-and-security.md)——采用者摩擦优先、凭据与调用方环境继承、
-  权限模式、会话 profile、唯一截止时间、失败关闭的 PureReasoning、载荷保真、信任校验与
-  不透明边界。
+- 代码支持 Linux 和 macOS（`cfg(unix)`）。CI 在 Linux 上运行，并包含 `macos-latest` 任务以覆盖 Unix 进程组与回收路径。当前 CI 触发条件见[宿主与平台](docs/hosts-and-platforms.md)。
+- Windows 目前无法编译，因为进程身份与回收路径依赖 Unix 实现。
+- 默认发现流程用纯 Rust 扫描调用方 `PATH`。可选的登录 shell 探测覆盖 `zsh`、`bash` 和 `fish`，并以 `/bin/sh` 作为回退。
 
 ## 桌面 workbench
 
-[`apps/workbench`](apps/workbench/README.md) 是 Native Shell 0.10 桌面应用
-`dev.42ch.agents-hub.workbench`，用于交互式发现、profile 与能力查看、探测，以及 Agentic、
-PureReasoning 和 StructuredShot 会话。在**真实（默认）**模式下，它使用宿主目录目的地，并
-在绑定驱动支持模型选择时将所选目录 `model` 传给 `StructuredShot` 会话。其
-**Loopback / Mock** 模式是开发专用机制，由未发布的 `crates/agents-hub-dev` crate 与
-`apps/workbench/scripts/loopback-server.ts` 独立 `127.0.0.1` helper 提供；生产驱动不含
-回环 URL 推断、隔离 `HOME` 重写、合成 `models.yml` 或 debug-only 分支。
+[`apps/workbench`](apps/workbench/README.md) 是 Native Shell 0.10 桌面应用 `dev.42ch.agents-hub.workbench`，支持交互式发现、profile 查看、握手探测和三种会话 profile。它的 **Loopback / Mock** 模式使用未发布的 `crates/agents-hub-dev` crate 和仅监听 `127.0.0.1` 的本地脚本，仅供开发使用。生产驱动不包含回环 URL 推断或合成 `models.yml` 的分支。
 
-## 已知限制与路线图
+## 已知限制
 
-- 面向没有 Rust 入口的 Native Shell 应用的独立已发布 `agents-hub-nshm-testing` crate
-  计划在 `0.2.0` 提供；它不属于 `0.1.0`，本版本不发布任何 testing crate。
-- 可选 Nix 容器模式的 `flake.lock` 生成与 `nix develop` 验证按上文推迟到 post-0.1.0。
-- 不支持 Windows，也不提供 PTY/TUI 传输。
+- 不支持 Windows，也不提供 PTY 或 TUI 传输。
+- 面向无 Rust 入口的 Native Shell 应用的独立 `agents-hub-nshm-testing` crate 计划在未来版本发布，目前尚未发布。
+- `flake.nix` 固定了 fenix Rust `1.97.0` 工具链源，但未提交 `flake.lock`，`nix develop` 仍是未经验证的可选工具。
 
 ## 文档
 
-- [宿主与平台](docs/hosts-and-platforms.md)
-- [支持的 harness](docs/supported-harnesses.md)
 - [Rust 快速开始](docs/quickstart-rust.md)
 - [Native Shell 快速开始](docs/quickstart-nshm.md)
 - [概念与安全](docs/concepts-and-security.md)
+- [宿主与平台](docs/hosts-and-platforms.md)
+- [支持的 harness](docs/supported-harnesses.md)
 - [`agents-hub` crate README](crates/agents-hub/README.md)
 - [`agents-hub-nshm` crate README](crates/agents-hub-nshm/README.md)
 
