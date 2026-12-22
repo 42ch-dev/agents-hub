@@ -123,11 +123,10 @@ Native Shell `ContractView` fields: `profile`, `permissionMode`, `cwd`, `timeout
   rejects `model` with `INVALID_INPUT`. It requires a driver with
   `supports_model_selection` (`codex`, `omp-structured-shot`, `dsh`, `claude`);
   otherwise `UNSUPPORTED`.
-- `structured_shot` turns carry an `outputSchema` and an optional deadline (the Native
-  Shell boundary accepts `deadlineMs` in `1..=3_600_000`). A missing task deadline uses
-  the session timeout when present; with neither bound, the turn runs without a
-  deadline. `StructuredShotSupport` reports only `output_schema`. For pure reasoning,
-  `consent` is required and `deadlineMs` is rejected.
+- `structured_shot` turns carry an `outputSchema` only; there is no per-task
+  deadline field. `SessionOptions.timeout`/`ContractView.timeoutMs` is the sole
+  overall turn bound. `StructuredShotSupport` reports only `output_schema`. For
+  pure reasoning, `consent` is required.
 
 ## Loopback zero-cost mode
 

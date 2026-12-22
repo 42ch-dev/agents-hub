@@ -158,7 +158,7 @@ The manifest file is `crates/agents-hub/harnesses.json`.
   binding transport, or `!driver.supports_catalog(source)` returns `UNSUPPORTED`
   without spawning. `open_session` keeps the `Agentic`-only `AllowAll` permission
   policy gate (`driver.declared()`), the `model` gate
-  (`supports_model_selection()`), and `validate_session_options` before
+  (`supports_model_selection()`), and `validate_admission` before
   `driver.open`.
 - Native Shell: `hub.discover()` returns `spellings` rows
   (`{ spelling, entry }`, mapping each command and alias spelling to a manifest
@@ -176,11 +176,12 @@ The manifest file is `crates/agents-hub/harnesses.json`.
   discovery is `verified`, the catalog binding resolves to a registered driver,
   and `driver.supports_catalog(source)` holds; `catalogSource` is `Some(source)`
   exactly when available.
-- Native Shell hub methods (camelCase generated): `capabilitiesFor(runtime,
-  profile)`, `capabilitySupportFor(runtime, profile)`, `pureReasoningSupportFor(runtime,
-  profile)`, `structuredShotSupportFor(runtime, profile)`, `probeFor(runtime, profile)`,
-  host-level `supportedProfiles(runtime)`, host read-only `listModels(runtime)`,
-  and `openSession(runtime, contract)`. `ProbeView` carries `runtime`, `driver`,
+- Native Shell hub methods (camelCase generated): `inspectProfile(runtime, profile)`
+  returning one unified `ProfileBindingView` row (`capabilities`,
+  `supportsModelSelection`, `support`, `pureReasoningSupport`, `structuredShotSupport`,
+  `hostAuth`), `probeFor(runtime, profile)`, host read-only `listModels(runtime)`,
+  and `openSession(runtime, contract)`; host-level `supportedProfiles` come from
+  `DiscoveryView.adaptations[].supportedProfiles`. `ProbeView` carries `runtime`, `driver`,
   `profile`, `negotiated`, `support`, `supportedProfiles`, `pureReasoningSupport`,
   `structuredShotSupport` and `handshakeMs`; its `profile` records the profile handed to
   the driver probe. `AdaptationView` has no flat `support` or
@@ -442,7 +443,7 @@ Column meaning and derivation:
   `unobserved` means implemented/declared but not exercised by the handshake, not
   a failure, and re-probe or session evidence confirms it. `omp-rpc` probe refuses
   `CONSENT_MISSING` before any report, so its levels are read through `support()`
-  or `capabilitySupportFor`; its `ProbeReport.profile` records the requested
+  or `inspectProfile(runtime, profile).support`; its `ProbeReport.profile` records the requested
   profile when a report is produced.
 - `ProbeView.profile` and `ProbeReport.profile` name the execution profile the
   driver probe was invoked for, and `ProbeView.structuredShotSupport` /
