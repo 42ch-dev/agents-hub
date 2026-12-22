@@ -448,15 +448,17 @@ async fn run_peer_child(peer: &str) {
             let requests = server.requests().get().len();
             server.shutdown().await;
             match error {
-                AcpOpenError::Refused {
-                    code: Refusal::ProtocolError,
-                    message,
-                } if requests == 0 => {
-                    // ACP open_session returns typed ProtocolError only when its
+                AcpOpenError::Refused { code, message } if requests == 0
+                    && matches!(
+                        code,
+                        Refusal::ProtocolError | Refusal::HostAuthUnavailable
+                    ) =>
+                {
+                    // ACP open_session returns these typed refusals only when its
                     // reclaim proof was clean (unclean cleanup is
                     // Refusal::ReclaimUnverified and falls through to failure);
                     // zero loopback traffic is the positive prerequisite path.
-                    let reason = format!("ACP open refused: ProtocolError: {message}");
+                    let reason = format!("ACP open refused: {code:?}: {message}");
                     emit(json!({
                         "peer": peer, "version": version, "status": "UNSUPPORTED_RUNTIME",
                         "reason": reason, "requests": requests, "turn": "not_run",
