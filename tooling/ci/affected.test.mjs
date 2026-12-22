@@ -622,7 +622,7 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   const rust = workflow.slice(workflow.indexOf('\n  rust:'));
   assert.match(
     rust,
-    /^ {4}needs: \[docs-only, lint, tests, nshm, msrv, macos, clippy-features, nsh-consumers, docs, corpus\]$/m,
+    /^ {4}needs: \[docs-only, macos-gate, lint, tests, nshm, msrv, macos, clippy-features, nsh-consumers, docs, corpus\]$/m,
   );
   for (const lane of [
     'lint',
@@ -669,7 +669,13 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
       name: 'macos',
       next: 'clippy-features',
       runner: 'macos-latest',
-      expected: [rustToolchain, 'toolchain: stable', 'cargo test --locked -p agents-hub --lib'],
+      expected: [
+        rustToolchain,
+        'toolchain: stable',
+        'cargo test --locked -p agents-hub --lib',
+        'needs: [docs-only, macos-gate]',
+        "needs.macos-gate.outputs.run-macos == 'false'",
+      ],
       absent: [/mold/, /apt-get/, /gdb/],
     },
     {
@@ -719,8 +725,13 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
     const end = workflow.indexOf(`\n  ${lane.next}:`);
     assert.ok(start > 0 && end > start, `${lane.name} job found`);
     const job = workflow.slice(start, end);
-    assert.match(job, /^ {4}needs: docs-only$/m, `${lane.name} needs the detector`);
-    assert.ok(job.includes(`    if: "${guard}"`), `${lane.name} keeps the docs-only guard`);
+    if (lane.name === 'macos') {
+      assert.match(job, /^ {4}needs: \[docs-only, macos-gate\]$/m, 'macos needs the PR gate');
+      assert.match(job, /^ {4}if: "/m, 'macos keeps the fail-closed guard');
+    } else {
+      assert.match(job, /^ {4}needs: docs-only$/m, `${lane.name} needs the detector`);
+      assert.ok(job.includes(`    if: "${guard}"`), `${lane.name} keeps the docs-only guard`);
+    }
     assert.match(job, new RegExp(`^ {4}runs-on: ${lane.runner}$`, 'm'), `${lane.name} runner`);
     for (const snippet of lane.expected) {
       assert.ok(job.includes(snippet), `${lane.name}: ${snippet}`);
@@ -810,7 +821,7 @@ test('the corpus lane always runs the pinned CLI lints and tooling tests', () =>
   assert.ok(job.includes('mstar-harness lint .agents/adr --type adr'));
   assert.ok(
     job.includes(
-      'node --test tooling/ci/affected.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/ci/version-literals.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs',
+      'node --test tooling/ci/affected.test.mjs tooling/ci/macos-gate.test.mjs tooling/ci/docs-only.test.mjs tooling/ci/docs-drift.test.mjs tooling/ci/sdk-updates.test.mjs tooling/ci/version-literals.test.mjs tooling/semver/check.test.mjs tooling/release/release.test.mjs',
     ),
   );
   assert.ok(job.includes('node tooling/ci/docs-drift.mjs'));
