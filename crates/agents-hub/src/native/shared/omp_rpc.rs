@@ -449,6 +449,24 @@ fn is_auth_failure_text(text: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
+fn failed_response_error(frame: &Map<String, Value>, message: &str) -> Refused {
+    let nested_message = frame
+        .get("error")
+        .and_then(Value::as_object)
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str);
+    if ["error", "message"]
+        .iter()
+        .filter_map(|key| frame.get(*key).and_then(Value::as_str))
+        .chain(nested_message)
+        .any(is_auth_failure_text)
+    {
+        host_auth_unavailable(DriverId::OmpRpc)
+    } else {
+        protocol_error(message)
+    }
+}
+
 const MISSING_DEFAULT_MODEL_MESSAGE: &str =
     "omp RPC exited before ready: no default model selected";
 
@@ -1313,20 +1331,10 @@ async fn request(
         return Err(protocol_error("omp RPC response id does not match"));
     }
     if frame.get("success").and_then(Value::as_bool) != Some(true) {
-        let nested_message = frame
-            .get("error")
-            .and_then(Value::as_object)
-            .and_then(|error| error.get("message"))
-            .and_then(Value::as_str);
-        if ["error", "message"]
-            .iter()
-            .filter_map(|key| frame.get(*key).and_then(Value::as_str))
-            .chain(nested_message)
-            .any(is_auth_failure_text)
-        {
-            return Err(host_auth_unavailable(DriverId::OmpRpc));
-        }
-        return Err(protocol_error("omp RPC command was not successful"));
+        return Err(failed_response_error(
+            &frame,
+            "omp RPC command was not successful",
+        ));
     }
     Ok(frame.get("data").cloned().unwrap_or(Value::Null))
 }
@@ -1499,7 +1507,10 @@ async fn send_prompt(
         return Err(protocol_error("omp RPC prompt response id does not match"));
     }
     if response.get("success").and_then(Value::as_bool) != Some(true) {
-        return Err(protocol_error("omp RPC prompt was not successful"));
+        return Err(failed_response_error(
+            &response,
+            "omp RPC prompt was not successful",
+        ));
     }
     if response
         .get("data")
@@ -2087,6 +2098,76 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    struct DiscardSink;
+
+    #[cfg(unix)]
+    impl crate::FrameSink for DiscardSink {
+        fn push(&mut self, _frame: crate::TurnFrame) -> Result<(), crate::Refused> {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    async fn prompt_failure(response: serde_json::Value) -> super::Refused {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("prompt fixture root");
+        let program = root.path().join("omp");
+        let response = serde_json::to_string(&response).expect("prompt response JSON");
+        let script = format!("#!/bin/sh\nIFS= read -r line\nprintf '%s\\n' '{response}'\n");
+        std::fs::write(&program, script).expect("write prompt fixture");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("prompt fixture mode");
+        let program = std::fs::canonicalize(&program).expect("canonical prompt fixture");
+        let verified = super::VerifiedRuntime::verify(
+            "omp".to_owned(),
+            vec![crate::ProfileBinding {
+                id: "pure_reasoning".to_owned(),
+                profiles: vec![crate::SessionProfile::PureReasoning],
+                transport: crate::Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            }],
+            None,
+            &program,
+        )
+        .expect("verified prompt fixture");
+        let consent = crate::Destination {
+            provider: "fixture".to_owned(),
+            model_id: "fixture-model".to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: "https://fixture.invalid".to_owned(),
+        };
+        let mut process =
+            super::OmpRpcSession::create_process_in(&verified, root.path(), &consent, &[])
+                .await
+                .expect("spawn prompt fixture");
+        let cancel_requested = AtomicBool::new(false);
+        let cancel_notify = Notify::new();
+        let mut sink = DiscardSink;
+        let error = super::send_prompt(
+            &mut process,
+            "fixture prompt".to_owned(),
+            super::Timeouts::default(),
+            &cancel_requested,
+            &cancel_notify,
+            &consent,
+            &mut sink,
+        )
+        .await
+        .expect_err("failed prompt response must refuse");
+        let proof = super::reclaim_process(
+            process,
+            super::ReclaimReason::Shutdown,
+            super::AbortObservation::NotRequested,
+        )
+        .await;
+        super::ensure_reclaimed(proof).expect("reclaim prompt fixture");
+        error
+    }
+
     #[tokio::test]
     async fn close_revalidates_retained_failure_proof_on_every_attempt() {
         let proof = failed_proof();
@@ -2492,6 +2573,80 @@ mod tests {
         assert!(!error.message.contains("stderr:"));
         for forbidden in ["secret", "/private/path", "API_KEY", "Unauthorized"] {
             assert!(!error.message.contains(forbidden));
+        }
+    }
+
+    #[cfg(all(unix, test))]
+    #[tokio::test]
+    async fn send_prompt_auth_failure_maps_to_sanitized_host_auth() {
+        for response in [
+            json!({
+                "type": "response",
+                "id": "wire-1",
+                "success": false,
+                "error": "Unauthorized: API_KEY=sentinel-rpc-key"
+            }),
+            json!({
+                "type": "response",
+                "id": "wire-1",
+                "success": false,
+                "message": "not logged in sentinel-rpc-token"
+            }),
+            json!({
+                "type": "response",
+                "id": "wire-1",
+                "success": false,
+                "error": {"message": "authentication required /private/path"}
+            }),
+        ] {
+            let error = prompt_failure(response).await;
+            assert_eq!(error.code, Refusal::HostAuthUnavailable);
+            assert_eq!(
+                error.message,
+                "omp RPC host authentication is unavailable; run omp /login or configure credentials in omp's own host configuration or the caller environment"
+            );
+            assert!(error.source.is_none());
+            for forbidden in [
+                "sentinel-rpc-key",
+                "sentinel-rpc-token",
+                "/private/path",
+                "API_KEY",
+                "Unauthorized",
+                "not logged in",
+                "authentication required",
+            ] {
+                assert!(!error.message.contains(forbidden), "leaked {forbidden}");
+            }
+        }
+    }
+
+    #[cfg(all(unix, test))]
+    #[tokio::test]
+    async fn send_prompt_non_auth_failure_keeps_protocol_error() {
+        for response in [
+            json!({
+                "type": "response",
+                "id": "wire-1",
+                "success": false,
+                "error": "upstream unavailable"
+            }),
+            json!({
+                "type": "response",
+                "id": "wire-1",
+                "success": false,
+                "message": "unknown field api_key"
+            }),
+            json!({
+                "type": "response",
+                "id": "wire-1",
+                "success": false,
+                "error": {"message": "request was not successful"}
+            }),
+        ] {
+            let error = prompt_failure(response).await;
+            assert_eq!(error.code, Refusal::ProtocolError);
+            assert_eq!(error.message, "omp RPC prompt was not successful");
+            assert!(error.source.is_none());
         }
     }
 

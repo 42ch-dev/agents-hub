@@ -1,6 +1,7 @@
 ---
 module: agents-hub-nshm
 date: 2026-12-16
+last_updated: 2026-12-22
 problem_type: architecture_pattern
 category: architecture-patterns
 severity: high
@@ -26,12 +27,12 @@ A native module runtime may bind callbacks and promises to the engine thread tha
 - Classify callback and answer values as engine-thread-only. Do not capture them in worker threads, do not send `Rc` across threads, and do not introduce unsafe thread-local or scheduler tricks to simulate a bridge.
 - When a requested feature needs an engine-thread callback on a worker-owned driver session, refuse deterministically before starting external work. Name the runtime limitation in the refusal message and return a stable refusal code such as `UNSUPPORTED`.
 - Keep any scripted fixture that exercises callback behavior entirely on the engine thread, and label it as scripted evidence rather than proof of real-driver callback support.
-- Permission decisions do not need an engine-thread callback at all: expose a closed static `PermissionMode` enum (`DenyAll`, the default when the caller omits a mode; `AllowAll`; and `Default`, which defers to the host's own permission behavior and is accepted for every profile and driver) rather than silently widening to `AllowAll`. There is no separate unsupported requested-mode branch.
+- Permission decisions do not need an engine-thread callback at all: expose a closed static `PermissionMode` enum (`DenyAll`, the default when the caller omits a mode; `AllowAll`; and `Default`, which is accepted for every profile and driver) rather than silently widening to `AllowAll`. For `Default`, ACP fails closed by selecting reject or cancelling; Codex sets `approval_policy: OnRequest` and declines/denies under both `DenyAll` and `Default`, so only `AllowAll` accepts; drivers without permission routing preserve host/SDK default behavior. There is no separate unsupported requested-mode branch.
 - Add tests that assert deterministic refusal before spawning, zero callback invocations, honest permission-mode admission behavior, and zero non-`Send` values crossing the boundary. Revisit a callback path only when an upstream public API provides an engine-enqueue path with a guaranteed engine-thread poll and VM-shutdown cancellation.
 
-## Dated note (2026-12-18)
+## Dated note (2026-12-18; revised 2026-12-22)
 
-The permission callback path was removed: `PolicyCallback`, `PermissionRequestView`, `PermissionDecisionView`, `callback.rs` and the Rust `PermissionPolicy` closure escape hatch no longer exist. Permission decisions cross NSHM only as the static closed `PermissionMode` enum (`denyAll` | `allowAll` | `default`; `default` defers to the host's own permission behavior). The boundary rule still applies to any future callback: engine-thread-only callback and answer values must never cross a worker boundary, no unsafe thread-local bridge is allowed, and a callback that cannot be delivered on the engine thread must fail closed before spawning external work. The optional `onFrame` frame delivery channel remains an `nsh-core` callback posted from the turn loop.
+The permission callback path was removed: `PolicyCallback`, `PermissionRequestView`, `PermissionDecisionView`, `callback.rs` and the Rust `PermissionPolicy` closure escape hatch no longer exist. Permission decisions cross NSHM only as the static closed `PermissionMode` enum (`denyAll` | `allowAll` | `default`). For `default`, ACP fails closed by selecting reject or cancelling; Codex sets `approval_policy: OnRequest` and declines/denies under both `DenyAll` and `Default`, so only `AllowAll` accepts; drivers without permission routing preserve host/SDK default behavior. The boundary rule still applies to any future callback: engine-thread-only callback and answer values must never cross a worker boundary, no unsafe thread-local bridge is allowed, and a callback that cannot be delivered on the engine thread must fail closed before spawning external work. The optional `onFrame` frame delivery channel remains an `nsh-core` callback posted from the turn loop.
 
 ## Why This Matters
 

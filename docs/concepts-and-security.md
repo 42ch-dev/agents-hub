@@ -117,7 +117,9 @@ permission callbacks.
   `codex`); any other driver returns `UNSUPPORTED` before a session process is spawned.
 - **`Default`** — accepted by every driver and never promises to widen permissions.
   ACP fails closed by selecting a reject option, or cancelling when no reject option
-  is offered. Native drivers preserve host/SDK default behavior.
+  is offered. Codex sets `approval_policy: OnRequest` and declines/denies under both
+  `DenyAll` and `Default`; only `AllowAll` accepts. Drivers without permission routing
+  preserve host/SDK default behavior.
 
 `permissionMode` is an agentic-only override: on non-agentic profiles
 (`pure_reasoning`, `structured_shot`) `AllowAll`, `resume` and MCP servers return
@@ -129,11 +131,11 @@ Driver-specific permission behavior:
 - **ACP** selects an option by kind: `DenyAll` and `Default` prefer `reject_once` then
   `reject_always`; `AllowAll` prefers `allow_once` then `allow_always`. If the harness
   offers no matching option kind, the response is `Cancelled`, so `Default` fails closed.
-- **Codex** sets `approval_policy: on_request` at thread start/resume and answers
+- **Codex** sets `approval_policy: OnRequest` at thread start/resume and answers
   command-execution, file-change, apply-patch and exec-command approval requests:
-  `DenyAll` declines/denies and `AllowAll` accepts. This is request-only and does not
-  override an existing `danger-full-access` configuration. Unsupported server requests
-  receive fixed safe responses or errors.
+  `DenyAll` and `Default` decline/deny; only `AllowAll` accepts. This is request-only and
+  does not override an existing `danger-full-access` configuration. Unsupported server
+  requests receive fixed safe responses or errors.
 - **Claude, DSH, `omp-rpc`, `omp-structured-shot` and `pi-rpc`** do not route permission
   policy (`permission_policy` is unsupported); `AllowAll` is refused and `DenyAll`/
   `Default` are accepted. Native drivers preserve host/SDK default behavior for
