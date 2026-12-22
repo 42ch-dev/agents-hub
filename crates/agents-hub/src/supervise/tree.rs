@@ -366,9 +366,13 @@ impl ProcessTree {
     }
 }
 
+fn drop_should_kill(reclaimed: bool, leader_reaped: bool, unix: bool) -> bool {
+    !reclaimed && (!leader_reaped || !unix)
+}
+
 impl Drop for ProcessTree {
     fn drop(&mut self) {
-        if !self.reclaimed && !self.leader_reaped {
+        if drop_should_kill(self.reclaimed, self.leader_reaped, cfg!(unix)) {
             reclaim::kill_now(self.id);
         }
     }
@@ -395,6 +399,27 @@ impl Drop for TreeGuard {
         if !self.reclaimed {
             reclaim::kill_now(self.id);
         }
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::drop_should_kill;
+
+    #[test]
+    fn drop_cleanup_decision_preserves_unix_pgid_reuse_guard() {
+        assert!(drop_should_kill(false, false, true));
+        assert!(!drop_should_kill(false, true, true));
+        assert!(drop_should_kill(false, false, false));
+        assert!(drop_should_kill(false, true, false));
+    }
+
+    #[test]
+    fn explicit_reclaim_always_suppresses_drop_cleanup() {
+        assert!(!drop_should_kill(true, false, true));
+        assert!(!drop_should_kill(true, true, true));
+        assert!(!drop_should_kill(true, false, false));
+        assert!(!drop_should_kill(true, true, false));
     }
 }
 
