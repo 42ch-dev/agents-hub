@@ -989,9 +989,10 @@ async fn unknown_fixture_plan_maps_to_probe_failed() {
 
 #[tokio::test]
 async fn eof_before_exit_classifies_from_observed_exit_status() {
+    let _guard = fixture_lock();
     let root = tempfile::tempdir().expect("temp root");
     let script = root.path().join("eof-before-exit");
-    fs::write(&script, "#!/bin/sh\nexec 1>&-\n/bin/sleep 0.2\nexit 2\n")
+    fs::write(&script, "#!/bin/sh\nexec 1>&-\n/bin/sleep 0.05\nexit 2\n")
         .expect("eof-before-exit script");
     set_mode(&script, 0o755);
     let bindings = vec![ProfileBinding::new(

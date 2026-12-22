@@ -80,6 +80,7 @@ const RELEVANT_PATHS = [
   'Cargo.toml',
   'Cargo.lock',
   '.github/workflows/ci.yml',
+  'crates/agents-hub/harnesses.json',
   'tooling/ci/affected.mjs',
 ];
 const IRRELEVANT_PATHS = [

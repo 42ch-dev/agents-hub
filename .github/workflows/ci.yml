@@ -219,7 +219,7 @@ jobs:
                 while IFS= read -r -d '' path; do
                   count=$((count + 1))
                   case "$path" in
-                    .github/workflows/ci.yml | Cargo.lock | Cargo.toml | crates/agents-hub/Cargo.toml) relevant=true ;;
+                    .github/workflows/ci.yml | Cargo.lock | Cargo.toml | crates/agents-hub/Cargo.toml | crates/agents-hub/harnesses.json) relevant=true ;;
                     crates/agents-hub/src/* | tooling/ci/*) relevant=true ;;
                   esac
                 done <"$paths"

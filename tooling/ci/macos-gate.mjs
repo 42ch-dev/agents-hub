@@ -21,6 +21,7 @@ const RELEVANT_FILES = new Set([
   'Cargo.lock',
   'Cargo.toml',
   'crates/agents-hub/Cargo.toml',
+  'crates/agents-hub/harnesses.json',
 ]);
 const RELEVANT_PREFIXES = ['crates/agents-hub/src/', 'tooling/ci/'];
 const MAX_OUTPUT = 64 * 1024 * 1024;
