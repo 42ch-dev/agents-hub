@@ -628,6 +628,10 @@ jobs:
               ;;
             *) echo "::error::unexpected nshm mode $MODE"; exit 1 ;;
           esac
+      - name: Report Native Shell cache sizes
+        if: matrix.mode == 'test'
+        run: |
+          du -sh fixtures/agents-hub-consumer/target ~/.cache/nsh 2>/dev/null || true
       # Only main writes, and only over a restore miss: a pull-request entry is
       # unreachable from other pull requests and would evict main's.
       - name: Save Native Shell build cache
@@ -734,6 +738,10 @@ jobs:
     if: "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        consumer: [apps/workbench, examples/mind-viewer-pure-reasoning, examples/mstar-factory-desktop]
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -758,16 +766,15 @@ jobs:
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: mold
-      - name: Restore Native Shell consumer Cargo cache
-        id: nsh-consumers-cache
+      - name: Restore Native Shell Cargo cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-nsh-consumers-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-nsh-cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-nsh-consumers-${{ env.NSH_VERSION }}-${{ env.NSH_ARCHIVE_SHA256 }}-${{ env.NSH_RUSTC }}-
+            ${{ runner.os }}-nsh-cargo-
       - name: Install Native Shell CLI
         run: |
           set -euo pipefail
@@ -784,24 +791,9 @@ jobs:
           read -r _ actual _ <<< "$version"
           [ "$actual" = "${NSH_VERSION#v}" ] ||
             { printf '::error::expected nsh %s, got %s\n' "${NSH_VERSION#v}" "$version"; exit 1; }
-      - name: Check apps/workbench
-        working-directory: apps/workbench
+      - name: Check consumer
+        working-directory: ${{ matrix.consumer }}
         run: nsh check
-      - name: Check examples/mind-viewer-pure-reasoning
-        working-directory: examples/mind-viewer-pure-reasoning
-        run: nsh check
-      - name: Check examples/mstar-factory-desktop
-        working-directory: examples/mstar-factory-desktop
-        run: nsh check
-      - name: Save Native Shell consumer Cargo cache
-        # A failed consumer step skips the save by the default `success()` condition.
-        if: github.ref == 'refs/heads/main' && steps.nsh-consumers-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ steps.nsh-consumers-cache.outputs.cache-primary-key }}
 
   docs:
     needs: docs-only
@@ -876,7 +868,6 @@ jobs:
     steps:
       - name: Require every lane
         env:
-          EVENT_NAME: ${{ github.event_name }}
           DOCS_ONLY_RESULT: ${{ needs.docs-only.result }}
           DOCS_ONLY: ${{ needs.docs-only.outputs.is-docs-only }}
           LINT_RESULT: ${{ needs.lint.result }}

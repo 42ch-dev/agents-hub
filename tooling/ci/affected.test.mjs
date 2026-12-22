@@ -627,6 +627,12 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
   assert.ok(full > run.indexOf('for runner in "${runners[@]}"'), 'full suite after runner install');
   assert.equal(run.match(/nsh test/g).length, 2);
   assert.ok(!job.includes('Build the latency fixture helper'), 'no separate helper step');
+  const diagnostic = step('Report Native Shell cache sizes');
+  assert.ok(
+    diagnostic.includes('du -sh fixtures/agents-hub-consumer/target ~/.cache/nsh 2>/dev/null || true'),
+    'cache size diagnostic is non-failing',
+  );
+  assert.ok(job.indexOf(diagnostic) > job.indexOf(run), 'diagnostic follows the consumer test');
 
   assert.ok(
     job.indexOf(cargoRestoreStep) < job.indexOf(restoreStep) &&
@@ -717,9 +723,7 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
         'https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset',
         "printf '%s  %s\\n' \"$NSH_ARCHIVE_SHA256\" \"$archive\" | sha256sum -c -",
         '[ "$actual" = "${NSH_VERSION#v}" ]',
-        '- name: Check apps/workbench\n        working-directory: apps/workbench\n        run: nsh check',
-        '- name: Check examples/mind-viewer-pure-reasoning\n        working-directory: examples/mind-viewer-pure-reasoning\n        run: nsh check',
-        '- name: Check examples/mstar-factory-desktop\n        working-directory: examples/mstar-factory-desktop\n        run: nsh check',
+        '- name: Check consumer\n        working-directory: ${{ matrix.consumer }}\n        run: nsh check',
       ],
     },
     {
@@ -780,19 +784,21 @@ test('the expanded Rust lanes keep the docs-only guard and exact commands', () =
     digest > 0 && extract > digest && version > extract && check > version,
     'nsh bytes are verified before extraction, then the installed version, then consumers',
   );
-  // One runner: no matrix, all three consumers sequentially, shared Cargo cache
-  // with isolated key and main-only save.
-  assert.doesNotMatch(nsh, /strategy:/m, 'nsh-consumers is a single runner');
+  // Three parallel consumers with one matrix-driven check step and a read-only
+  // restore of the shared Cargo dependency cache.
+  assert.match(nsh, /strategy:\n\s+fail-fast: false\n\s+matrix:\n\s+consumer: \[apps\/workbench, examples\/mind-viewer-pure-reasoning, examples\/mstar-factory-desktop\]/);
+  assert.equal(nsh.match(/run: nsh check/g).length, 1, 'one matrix-driven nsh check step');
+  assert.ok(nsh.includes('working-directory: ${{ matrix.consumer }}'));
   assert.match(
     nsh,
-    /key: \$\{\{ runner\.os \}\}-nsh-consumers-\$\{\{ env\.NSH_VERSION \}\}-\$\{\{ env\.NSH_ARCHIVE_SHA256 \}\}-\$\{\{ env\.NSH_RUSTC \}\}-\$\{\{ hashFiles\('Cargo\.lock'\) \}\}/,
+    /key: \$\{\{ runner\.os \}\}-nsh-cargo-\$\{\{ hashFiles\('Cargo\.lock'\) \}\}/,
   );
-  assert.ok(nsh.includes("if: github.ref == 'refs/heads/main' && steps.nsh-consumers-cache.outputs.cache-hit != 'true'"));
-  const workbench = nsh.indexOf('working-directory: apps/workbench');
-  const mind = nsh.indexOf('working-directory: examples/mind-viewer-pure-reasoning');
-  const factory = nsh.indexOf('working-directory: examples/mstar-factory-desktop');
-  assert.ok(workbench > 0 && mind > workbench && factory > mind, 'consumers run sequentially');
-  assert.ok(nsh.indexOf('~/.cargo/registry') < workbench, 'cache restores before consumers');
+  assert.ok(nsh.includes('${{ runner.os }}-nsh-cargo-'), 'shared restore prefix');
+  assert.ok(!nsh.includes('actions/cache/save@'), 'consumer cache is read-only');
+  assert.ok(!nsh.includes('nsh-consumers-cache'), 'no consumer cache save key');
+  assert.ok(nsh.indexOf('~/.cargo/registry') < check, 'cache restores before consumers');
+  const rust = workflow.slice(workflow.indexOf('\n  rust:'));
+  assert.ok(!rust.includes('EVENT_NAME'), 'unused aggregate env removed');
 });
 
 test('the lint lane runs the semver and core-only gates without sqlx', () => {
