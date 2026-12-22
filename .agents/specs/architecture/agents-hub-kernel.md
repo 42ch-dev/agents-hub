@@ -84,9 +84,12 @@ fixture test plans and raw measurement logs live with the code or local evidence
   to `hub.cwd()`. Drivers spawn only through `Supervisor`; cancel and close run the
   bounded reclaim ladder and retain survivor or unverified evidence when reclaim is
   not proven. `close().await -> ReclaimProof` remains the primary reclaim contract;
-  `ProcessTree` and `TreeGuard` also implement `Drop` and send `SIGKILL` to an
-  unreclaimed process group as a safety net, reporting nothing and replacing no
-  proof. Every driver composes `sealed_args ++ binding_extra_args` through one
+  `ProcessTree` and `TreeGuard` also implement `Drop` and kill an unreclaimed
+  process group as a safety net, reporting nothing and replacing no proof. On Unix,
+  `TreeGuard` observes the SDK-owned leader with `waitid` (`WNOWAIT`) and
+  suppresses the group signal only when the leader is confirmed reaped (`ECHILD`),
+  preserving pgid-reuse safety; other observation errors keep the safety net, and
+  non-Unix platforms use the platform kill. Every driver composes `sealed_args ++ binding_extra_args` through one
   shared helper; sealed flags are driver-owned, binding extras are opaque data
   never parsed as URL or mode policy, and `INVALID_INPUT` rejects any binding arg
   naming a sealed option in `--flag value` or `--flag=value` form. Native SDK
@@ -385,7 +388,10 @@ fixture test plans and raw measurement logs live with the code or local evidence
   rather than discarded. Every catalog CLI exit path evaluates its `ReclaimProof`;
   a failed proof takes precedence while retaining the primary refusal as its
   cause. `Drop` on `ProcessTree`/`TreeGuard` kills an unreclaimed tree as a safety
-  net and never replaces or reports a proof.
+  net and never replaces or reports a proof; on Unix `TreeGuard` checks leader
+  reap state with `waitid` (`WNOWAIT`), suppressing the group signal only on
+  confirmed `ECHILD` and preserving the safety net on other observation errors,
+  while non-Unix platforms use the platform kill.
 - **Discovery safety.** Manifest parsing rejects duplicate ids, commands and
   aliases, empty or duplicate bindings, empty or duplicate profiles, and unknown
   catalog bindings. Executable trust checks canonicalize paths, reject unsafe
