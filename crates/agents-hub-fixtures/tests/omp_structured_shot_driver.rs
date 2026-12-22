@@ -1265,7 +1265,7 @@ async fn deadline_timeout_reclaims_the_hung_fixture_process_tree() {
     assert_ne!(pids[0], pids[1], "leader and descendant must differ");
     wait_for_group_member(pids[0], pids[1]).await;
 
-    let result = tokio::time::timeout(WAIT_BUDGET, turn)
+    let result = tokio::time::timeout(TURN_DEADLINE + WAIT_BUDGET, turn)
         .await
         .expect("timed turn settle budget")
         .expect("timed turn join");

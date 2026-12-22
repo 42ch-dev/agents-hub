@@ -13,8 +13,8 @@ use tokio::process::ChildStdout;
 
 use crate::contracts::{ExtraArgPolicy, compose_launch_args};
 use crate::supervise::{
-    AbortObservation, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest, SpawnSpec,
-    StdioMode, Supervisor, TreeStdio, ensure_reclaimed,
+    AbortObservation, LeaderState, ProcessTree, ReclaimBudget, ReclaimProof, ReclaimRequest,
+    SpawnSpec, StdioMode, Supervisor, TreeStdio, ensure_reclaimed,
 };
 use crate::{
     Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, CatalogSource, Driver,
@@ -49,6 +49,8 @@ const INITIALIZE_BUDGET: Duration = Duration::from_secs(5);
 const SESSION_BUDGET: Duration = Duration::from_secs(30);
 const HANDSHAKE_BUDGET: Duration = Duration::from_secs(45);
 const CANCEL_WAIT_BUDGET: Duration = Duration::from_secs(5);
+// Handshake EOF can arrive before the OS exposes the child's exit status.
+const EXIT_OBSERVATION_BUDGET: Duration = Duration::from_millis(500);
 const MAX_ACP_LINE_BYTES: usize = 1024 * 1024;
 const HOST_AUTH_UNAVAILABLE_MESSAGE: &str = "ACP host authentication is unavailable; log in with the ACP host or configure credentials in the ACP host's own configuration or the caller environment";
 
@@ -382,6 +384,25 @@ async fn wait_handshake<T>(
             }
         }
         Err(_) => Err(trace.timeout(trace.stage())),
+    }
+}
+
+async fn observe_leader_exit(tree: &mut ProcessTree, deadlines: &Deadlines) -> Option<bool> {
+    let deadline = deadlines
+        .total_deadline()
+        .min(Instant::now() + EXIT_OBSERVATION_BUDGET);
+    loop {
+        match tree.leader() {
+            LeaderState::Exited(status) => return Some(status.success()),
+            LeaderState::Alive => {}
+            LeaderState::AlreadyReaped | LeaderState::ObservationFailed => return None,
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(Duration::from_millis(5))).await;
     }
 }
 
@@ -864,10 +885,12 @@ impl AcpDriver {
                 close_proof: Mutex::new(None),
             }),
             Err(mut refusal) => {
-                if let crate::supervise::LeaderState::Exited(status) = tree.leader() {
+                if let Some(exited_successfully) =
+                    observe_leader_exit(&mut tree, &deadlines).await
+                {
                     refine_process_exit_refusal(
                         &mut refusal,
-                        status.success(),
+                        exited_successfully,
                         trace.startup_timed_out(),
                     );
                 }
@@ -982,9 +1005,9 @@ impl Driver for AcpDriver {
         });
         let mut handshake = wait_handshake(&mut ready_rx, &trace, &deadlines).await;
         if let Err(refusal) = &mut handshake
-            && let crate::supervise::LeaderState::Exited(status) = tree.leader()
+            && let Some(exited_successfully) = observe_leader_exit(&mut tree, &deadlines).await
         {
-            refine_process_exit_refusal(refusal, status.success(), trace.startup_timed_out());
+            refine_process_exit_refusal(refusal, exited_successfully, trace.startup_timed_out());
         }
         join.abort();
         let proof = tree.reclaim(deadlines.shutdown_request()).await;
