@@ -630,7 +630,11 @@ async fn tree_guard_drop_kills_unreclaimed_group() {
 #[tokio::test]
 async fn tree_guard_drop_skips_group_signal_when_leader_reaped() {
     let dir = tempfile::tempdir().unwrap();
-    let script = stage(&dir, "drop-reaped-guard.sh", LEADER_EXITS_CHILD_IGNORES_TERM);
+    let script = stage(
+        &dir,
+        "drop-reaped-guard.sh",
+        LEADER_EXITS_CHILD_IGNORES_TERM,
+    );
     let spawned = spawn_script(&dir, &script).await;
     let id = spawned.id();
     let (mut child, guard) = spawned.hand_over();
@@ -639,7 +643,11 @@ async fn tree_guard_drop_skips_group_signal_when_leader_reaped() {
     let status = child.wait().await.expect("reap SDK-owned leader");
     assert!(status.success(), "leader failed: {status}");
     let before = live_group_members(id.pgid);
-    assert_eq!(before.len(), 1, "descendant missing before drop: {before:?}");
+    assert_eq!(
+        before.len(),
+        1,
+        "descendant missing before drop: {before:?}"
+    );
 
     drop(guard);
     let after = live_group_members(id.pgid);
@@ -666,7 +674,11 @@ async fn tree_guard_drop_kills_group_with_unreaped_zombie_leader() {
     use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 
     let dir = tempfile::tempdir().unwrap();
-    let script = stage(&dir, "drop-zombie-guard.sh", LEADER_EXITS_CHILD_IGNORES_TERM);
+    let script = stage(
+        &dir,
+        "drop-zombie-guard.sh",
+        LEADER_EXITS_CHILD_IGNORES_TERM,
+    );
     let spawned = spawn_script(&dir, &script).await;
     let id = spawned.id();
     let (mut child, guard) = spawned.hand_over();
