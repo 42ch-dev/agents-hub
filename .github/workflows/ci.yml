@@ -756,12 +756,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-      - name: Record the Rust compiler identity
-        run: |
-          set -euo pipefail
-          identity="$(rustc -vV | sed -n 's/^release: //p; s/^commit-hash: //p' | paste -sd-)"
-          printf 'NSH_RUSTC=%s\n' "$identity" >> "$GITHUB_ENV"
-          printf 'rustc identity %s\n' "$identity"
       - name: Install mold
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
