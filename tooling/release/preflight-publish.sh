@@ -7,10 +7,12 @@
 # before invoking Cargo. Uploads are publish-crate.sh in separate
 # credential-bearing jobs with `--no-verify`.
 #
-# Each publishable package is dry-run in local dependency order with an
-# external temporary `[patch.crates-io]` config that points workspace package
-# names at their real package directories, so unpublished workspace
-# dependencies resolve without touching the tracked workspace or lockfile.
+# Each publishable package is compiled and packaged in local dependency order in
+# the checked-out workspace, so dirty-tree checks stay meaningful. Packages with
+# no local publishable workspace dependencies also get a full publish dry-run,
+# including Cargo's unpacked-tarball verify. Packages that depend on unpublished
+# workspace crates skip the dry-run; their real-registry gate is the post-upload
+# `verify-agents-hub-nshm` job.
 #
 # `--registry crates-io` selects the registry a local source replacement might
 # otherwise stand in for.
@@ -26,7 +28,16 @@ fi
 
 unset CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN
 
-tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/agents-hub-preflight.XXXXXX")"
+workspace_root="$(pwd -P)"
+tmp_base="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${TMPDIR:-/tmp}")"
+case "${tmp_base}" in
+  "${workspace_root}"|"${workspace_root}/"*)
+    echo "error: TMPDIR must be outside the workspace: ${tmp_base}" >&2
+    exit 2
+    ;;
+esac
+mkdir -p "${tmp_base}"
+tmp_dir="$(mktemp -d "${tmp_base}/agents-hub-preflight.XXXXXX")"
 trap 'rm -rf "${tmp_dir}"' EXIT
 
 cargo metadata --no-deps --format-version 1 > "${tmp_dir}/metadata.json"
@@ -46,7 +57,6 @@ for package in metadata.get("packages", []):
     publish = package.get("publish")
     packages[package["name"]] = {
         "publishable": publish is None or len(publish) > 0,
-        "path": os.path.realpath(os.path.dirname(package["manifest_path"])),
     }
 
 publishable = sorted(name for name, info in packages.items() if info["publishable"])
@@ -86,16 +96,13 @@ if len(order) != len(publishable):
     sys.stderr.write(f"error: dependency cycle among publishable packages: {unresolved}\n")
     raise SystemExit(1)
 
-config_lines = ["[patch.crates-io]"]
-for name in sorted(publishable_set):
-    config_lines.append(
-        f"{json.dumps(name)} = {{ path = {json.dumps(packages[name]['path'])} }}"
-    )
-with open(os.path.join(tmp_dir, "config.toml"), "w", encoding="utf-8") as handle:
-    handle.write("\n".join(config_lines) + "\n")
 with open(os.path.join(tmp_dir, "packages.txt"), "w", encoding="utf-8") as handle:
     for name in order:
         handle.write(name + "\n")
+with open(os.path.join(tmp_dir, "dryrun.txt"), "w", encoding="utf-8") as handle:
+    for name in order:
+        if not dependencies[name]:
+            handle.write(name + "\n")
 PY
 
 if [[ ! -s "${tmp_dir}/packages.txt" ]]; then
@@ -107,6 +114,12 @@ while IFS= read -r pkg; do
   if [[ -z "${pkg}" ]]; then
     continue
   fi
-  echo "preflight: cargo publish -p ${pkg} --locked --dry-run --registry crates-io"
-  cargo --config "${tmp_dir}/config.toml" publish -p "${pkg}" --locked --dry-run --registry crates-io
+  echo "preflight: cargo check -p ${pkg} --locked"
+  cargo check -p "${pkg}" --locked
+  echo "preflight: cargo package -p ${pkg} --locked --list"
+  cargo package -p "${pkg}" --locked --list
+  if grep -Fxq "${pkg}" "${tmp_dir}/dryrun.txt"; then
+    echo "preflight: cargo publish -p ${pkg} --locked --dry-run --registry crates-io"
+    cargo publish -p "${pkg}" --locked --dry-run --registry crates-io
+  fi
 done < "${tmp_dir}/packages.txt"
