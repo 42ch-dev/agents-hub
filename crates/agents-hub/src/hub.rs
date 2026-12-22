@@ -932,6 +932,73 @@ mod tests {
         }
     }
 
+    struct ProbeSequenceDriver {
+        statuses: std::sync::Mutex<std::collections::VecDeque<HostAuthStatus>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for ProbeSequenceDriver {
+        fn id(&self) -> DriverId {
+            DriverId::OmpRpc
+        }
+
+        fn transport(&self) -> Transport {
+            rpc_transport()
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::PureReasoning]
+        }
+
+        fn pure_reasoning_support(&self) -> PureReasoningSupport {
+            PureReasoningSupport::all(CapabilitySupport::Supported)
+        }
+
+        async fn probe(
+            &self,
+            runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            let host_auth = self
+                .statuses
+                .lock()
+                .expect("probe statuses")
+                .pop_front()
+                .unwrap_or(HostAuthStatus::Unobserved);
+            let support = self.support();
+            Ok(ProbeReport {
+                runtime: runtime.clone(),
+                driver: self.id(),
+                profile,
+                negotiated: support.to_capabilities(),
+                support,
+                supported_profiles: self.supported_profiles(),
+                pure_reasoning_support: self.pure_reasoning_support(),
+                structured_shot_support: self.structured_shot_support(),
+                host_auth,
+                handshake: Duration::ZERO,
+            })
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
     struct ReadyDriver {
         id: DriverId,
         transport: Transport,
@@ -1007,6 +1074,102 @@ mod tests {
                 stop: StopReason::EndTurn,
                 usage: None,
             })
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
+    struct AttestationDriver {
+        attestation_error: Option<Refusal>,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for AttestationDriver {
+        fn id(&self) -> DriverId {
+            DriverId::Acp
+        }
+
+        fn transport(&self) -> Transport {
+            acp_transport()
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Ok(Box::new(AttestationSession {
+                attestation_error: self.attestation_error,
+            }))
+        }
+    }
+
+    struct AttestationSession {
+        attestation_error: Option<Refusal>,
+    }
+
+    #[async_trait::async_trait]
+    impl Session for AttestationSession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            match self.attestation_error {
+                Some(code) => Err(Refused {
+                    code,
+                    message: "stub attestation".to_owned(),
+                    source: None,
+                }),
+                None => Ok(Attestation {
+                    session: None,
+                    models: None,
+                }),
+            }
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Err(Refusal::Unsupported.into())
         }
 
         async fn cancel(&self) -> Result<(), Refused> {
@@ -1253,6 +1416,89 @@ mod tests {
                 .expect("other binding auth"),
             HostAuthStatus::Unobserved
         );
+    }
+
+    #[tokio::test]
+    async fn public_probe_preserves_observed_host_auth_on_later_unobserved() {
+        for observed in [HostAuthStatus::Ready, HostAuthStatus::Unavailable] {
+            let hub = AgentsHub::with_drivers(
+                vec![Arc::new(ProbeSequenceDriver {
+                    statuses: std::sync::Mutex::new(std::collections::VecDeque::from([
+                        observed,
+                        HostAuthStatus::Unobserved,
+                    ])),
+                })],
+                std::env::temp_dir(),
+            );
+            let runtime = issue(&hub.registry, bindings(), None);
+            assert_eq!(
+                hub.host_auth_status_for(&runtime, SessionProfile::PureReasoning)
+                    .expect("initial auth state"),
+                HostAuthStatus::Unobserved
+            );
+
+            let first = hub
+                .probe_for(&runtime, SessionProfile::PureReasoning)
+                .await
+                .expect("observed probe");
+            assert_eq!(first.host_auth, observed);
+            assert_eq!(
+                hub.host_auth_status_for(&runtime, SessionProfile::PureReasoning)
+                    .expect("observed auth state"),
+                observed
+            );
+
+            let second = hub
+                .probe_for(&runtime, SessionProfile::PureReasoning)
+                .await
+                .expect("unobserved probe");
+            assert_eq!(second.host_auth, HostAuthStatus::Unobserved);
+            assert_eq!(
+                hub.host_auth_status_for(&runtime, SessionProfile::PureReasoning)
+                    .expect("preserved auth state"),
+                observed
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn attestation_records_public_host_auth_status() {
+        for (attestation_error, expected) in [
+            (None, HostAuthStatus::Ready),
+            (
+                Some(Refusal::HostAuthUnavailable),
+                HostAuthStatus::Unavailable,
+            ),
+        ] {
+            let hub = AgentsHub::with_drivers(
+                vec![Arc::new(AttestationDriver { attestation_error })],
+                std::env::temp_dir(),
+            );
+            let runtime = issue(&hub.registry, bindings(), None);
+            let session = hub
+                .open_session(
+                    &runtime,
+                    SessionOptions::new(std::env::temp_dir()).with_profile(SessionProfile::Agentic),
+                )
+                .await
+                .expect("open attestation session");
+            assert_eq!(
+                hub.host_auth_status_for(&runtime, SessionProfile::Agentic)
+                    .expect("initial auth state"),
+                HostAuthStatus::Unobserved
+            );
+
+            let result = session.attest().await;
+            match attestation_error {
+                None => assert!(result.is_ok()),
+                Some(code) => assert_eq!(result.expect_err("auth attestation refuses").code, code),
+            }
+            assert_eq!(
+                hub.host_auth_status_for(&runtime, SessionProfile::Agentic)
+                    .expect("attestation auth state"),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
