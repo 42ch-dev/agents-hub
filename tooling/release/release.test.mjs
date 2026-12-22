@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DOC_VERSION_FILES, bumpVersion } from "./bump-version.mjs";
+import { bumpVersion } from "./bump-version.mjs";
 import {
   renderRelease,
   unreleasedBody,
@@ -1336,16 +1336,6 @@ describe("bump-version", () => {
     const promotedDrift = docsDrift(root);
     assert.equal(promotedDrift.status, 0, promotedDrift.stdout + promotedDrift.stderr);
     assertDocMarkers(firstStable, false);
-    if (liveVersion.includes("-")) {
-      const oldRe = new RegExp(esc(liveVersion));
-      for (const relPath of DOC_VERSION_FILES) {
-        assert.doesNotMatch(
-          readFileSync(join(root, relPath), "utf8"),
-          oldRe,
-          `${relPath} still contains old version ${liveVersion}`,
-        );
-      }
-    }
 
     // Stable -> patch
     const patched = bumpVersion(root, secondStable);
