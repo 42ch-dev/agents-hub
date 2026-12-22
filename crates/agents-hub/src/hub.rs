@@ -11,7 +11,7 @@ use crate::handles::{RuntimeHandle, RuntimeRegistry, VerifiedRuntime};
 use crate::manifest::{Entry, Manifest, ProfileBinding};
 use crate::refusal::{Refusal, Refused};
 use crate::{
-    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, DriverId, FrameSink,
+    Attestation, Capabilities, CapabilitySupport, CapabilitySupportSet, Driver, FrameSink,
     ModelCatalog, ProbeReport, PureReasoningSupport, Sdk, Session, SessionHandle, SessionOptions,
     SessionProfile, StopReason, StructuredShotSupport, Transport, TurnOutcome, TurnRequest,
 };
@@ -506,7 +506,6 @@ impl AgentsHub {
         options.cwd = cwd;
         let profile = options.profile;
         crate::contracts::validate_admission(&*driver, &options)?;
-        let driver_id = driver.id();
         let session = driver
             .open(runtime, &self.registry, options)
             .await
@@ -524,29 +523,14 @@ impl AgentsHub {
             Arc::clone(&self.host_auth),
             runtime.clone(),
             binding,
-            driver_id,
         )))
     }
-}
-
-fn host_auth_dependent(driver: DriverId) -> bool {
-    matches!(
-        driver,
-        DriverId::Acp
-            | DriverId::Codex
-            | DriverId::Dsh
-            | DriverId::Claude
-            | DriverId::OmpRpc
-            | DriverId::OmpStructuredShot
-            | DriverId::PiRpc
-    )
 }
 
 struct AuthRecorder {
     host_auth: HostAuthStates,
     runtime: RuntimeHandle,
     binding: String,
-    auth_dependent: bool,
 }
 
 impl AuthRecorder {
@@ -563,15 +547,13 @@ impl AuthRecorder {
     }
 
     fn record_success(&self) {
-        if self.auth_dependent {
-            self.host_auth
-                .lock()
-                .expect("host auth registry poisoned")
-                .insert(
-                    (self.runtime.clone(), self.binding.clone()),
-                    CapabilitySupport::Supported,
-                );
-        }
+        self.host_auth
+            .lock()
+            .expect("host auth registry poisoned")
+            .insert(
+                (self.runtime.clone(), self.binding.clone()),
+                CapabilitySupport::Supported,
+            );
     }
 }
 
@@ -597,13 +579,11 @@ impl BoundedSession {
         host_auth: HostAuthStates,
         runtime: RuntimeHandle,
         binding: String,
-        driver: DriverId,
     ) -> Self {
         self.auth = Some(AuthRecorder {
             host_auth,
             runtime,
             binding,
-            auth_dependent: host_auth_dependent(driver),
         });
         self
     }
@@ -961,6 +941,92 @@ mod tests {
         }
     }
 
+    struct ReadyDriver {
+        id: DriverId,
+        transport: Transport,
+    }
+
+    #[async_trait::async_trait]
+    impl Driver for ReadyDriver {
+        fn id(&self) -> DriverId {
+            self.id
+        }
+
+        fn transport(&self) -> Transport {
+            self.transport.clone()
+        }
+
+        fn declared(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        fn supported_profiles(&self) -> Vec<SessionProfile> {
+            vec![SessionProfile::Agentic]
+        }
+
+        async fn probe(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _profile: SessionProfile,
+        ) -> Result<ProbeReport, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn open(
+            &self,
+            _runtime: &RuntimeHandle,
+            _registry: &RuntimeRegistry,
+            _options: SessionOptions,
+        ) -> Result<Box<dyn Session>, Refused> {
+            Ok(Box::new(ReadySession))
+        }
+    }
+
+    struct ReadySession;
+
+    #[async_trait::async_trait]
+    impl Session for ReadySession {
+        fn id(&self) -> SessionHandle {
+            SessionHandle::mint()
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                streaming: true,
+                cancel: true,
+                ..Capabilities::default()
+            }
+        }
+
+        async fn attest(&self) -> Result<Attestation, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+
+        async fn turn(
+            &self,
+            _request: TurnRequest,
+            _sink: &mut dyn FrameSink,
+        ) -> Result<TurnOutcome, Refused> {
+            Ok(TurnOutcome {
+                stop: StopReason::EndTurn,
+                usage: None,
+            })
+        }
+
+        async fn cancel(&self) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        async fn close(&self) -> Result<crate::supervise::ReclaimProof, Refused> {
+            Err(Refusal::Unsupported.into())
+        }
+    }
+
     fn acp_driver(open_code: Option<Refusal>) -> StubDriver {
         StubDriver {
             transport: acp_transport(),
@@ -1076,59 +1142,104 @@ mod tests {
         );
     }
 
-    #[test]
-    fn auth_dependent_turn_success_records_host_auth() {
-        for driver in [
-            DriverId::Acp,
-            DriverId::Codex,
-            DriverId::Dsh,
-            DriverId::Claude,
-            DriverId::OmpRpc,
-            DriverId::OmpStructuredShot,
-            DriverId::PiRpc,
+    #[tokio::test]
+    async fn auth_dependent_turn_success_records_host_auth_across_drivers() {
+        for (id, transport) in [
+            (DriverId::Acp, Transport::Acp { args: Vec::new() }),
+            (
+                DriverId::Claude,
+                Transport::NativeSdk {
+                    sdk: Sdk::Claude,
+                    args: Vec::new(),
+                },
+            ),
+            (
+                DriverId::Codex,
+                Transport::NativeSdk {
+                    sdk: Sdk::Codex,
+                    args: Vec::new(),
+                },
+            ),
+            (
+                DriverId::Dsh,
+                Transport::NativeSdk {
+                    sdk: Sdk::Dsh,
+                    args: Vec::new(),
+                },
+            ),
+            (
+                DriverId::OmpRpc,
+                Transport::Rpc {
+                    protocol: "omp-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            ),
+            (
+                DriverId::OmpStructuredShot,
+                Transport::Headless {
+                    protocol: "omp-headless".to_owned(),
+                    args: Vec::new(),
+                },
+            ),
+            (
+                DriverId::PiRpc,
+                Transport::Rpc {
+                    protocol: "pi-rpc".to_owned(),
+                    args: Vec::new(),
+                },
+            ),
         ] {
-            let host_auth = Arc::new(Mutex::new(HashMap::new()));
-            let runtime = RuntimeHandle::mint();
-            let recorder = AuthRecorder {
-                host_auth: Arc::clone(&host_auth),
-                runtime: runtime.clone(),
-                binding: "agentic".to_owned(),
-                auth_dependent: host_auth_dependent(driver),
-            };
-            recorder.record_success();
+            let hub = AgentsHub::with_drivers(
+                vec![Arc::new(ReadyDriver {
+                    id,
+                    transport: transport.clone(),
+                })],
+                std::env::temp_dir(),
+            );
+            let verified = VerifiedRuntime::verify(
+                "host".to_owned(),
+                vec![ProfileBinding::new(
+                    "agentic".to_owned(),
+                    vec![SessionProfile::Agentic],
+                    transport,
+                )],
+                None,
+                Path::new("/bin/sh"),
+            )
+            .expect("verify fixture host");
+            let runtime = hub.registry().issue(verified);
+            let session = hub
+                .open_session(
+                    &runtime,
+                    SessionOptions::new(std::env::temp_dir())
+                        .with_profile(SessionProfile::Agentic),
+                )
+                .await
+                .expect("open ready session");
             assert_eq!(
-                host_auth
-                    .lock()
-                    .expect("host auth registry")
-                    .get(&(runtime, "agentic".to_owned())),
-                Some(&CapabilitySupport::Supported),
-                "{driver:?}"
+                hub.host_auth_support_for(&runtime, SessionProfile::Agentic)
+                    .expect("initial auth state"),
+                CapabilitySupport::Unobserved,
+                "{id:?}"
+            );
+            let mut sink = Vec::new();
+            let outcome = session
+                .turn(
+                    TurnRequest::Agentic {
+                        prompt: "hello".to_owned(),
+                    },
+                    &mut sink,
+                )
+                .await
+                .expect("successful ready turn");
+            assert_eq!(outcome.stop, StopReason::EndTurn, "{id:?}");
+            assert_eq!(
+                hub.host_auth_support_for(&runtime, SessionProfile::Agentic)
+                    .expect("ready auth state"),
+                CapabilitySupport::Supported,
+                "{id:?}"
             );
         }
-    }
-
-    #[test]
-    fn non_auth_dependent_turn_success_leaves_host_auth_untouched() {
-        let host_auth = Arc::new(Mutex::new(HashMap::new()));
-        let runtime = RuntimeHandle::mint();
-        host_auth.lock().expect("host auth registry").insert(
-            (runtime.clone(), "agentic".to_owned()),
-            CapabilitySupport::ProtocolUnsupported,
-        );
-        let recorder = AuthRecorder {
-            host_auth: Arc::clone(&host_auth),
-            runtime: runtime.clone(),
-            binding: "agentic".to_owned(),
-            auth_dependent: false,
-        };
-        recorder.record_success();
-        assert_eq!(
-            host_auth
-                .lock()
-                .expect("host auth registry")
-                .get(&(runtime, "agentic".to_owned())),
-            Some(&CapabilitySupport::ProtocolUnsupported)
-        );
     }
 
     #[test]
