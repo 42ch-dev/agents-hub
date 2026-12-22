@@ -220,7 +220,6 @@ const CATALOG_SOURCE_LITERALS = {
   OpencodeModels: 'opencode_models',
 };
 
-const MATRIX_FEATURES = ['acp', 'claude', 'codex', 'dsh', 'omp-rpc', 'omp-structured-shot', 'pi-rpc'];
 const MATRIX_HEADERS = [
   'Feature',
   'Transport',
@@ -929,6 +928,20 @@ function checkCapabilityMatrix(root) {
   } catch (error) {
     return [`cannot read docs/supported-harnesses.md: ${error.message}`];
   }
+  let hubFeatures;
+  try {
+    hubFeatures = parseTomlSections(read(root, 'crates/agents-hub/Cargo.toml')).get('features') ?? [];
+  } catch (error) {
+    return [`cannot read crates/agents-hub/Cargo.toml: ${error.message}`];
+  }
+  const matrixFeatures = featureKeys(hubFeatures).filter((feature) => feature !== 'all-drivers');
+  const driverSpecs = matrixFeatures.map((feature) =>
+    DRIVER_SPECS.find((spec) => spec.feature === feature),
+  );
+  const unknownFeatures = matrixFeatures.filter((feature, index) => !driverSpecs[index]);
+  if (unknownFeatures.length > 0) {
+    return unknownFeatures.map((feature) => `${feature}: no capability-matrix driver spec`);
+  }
   const entries = Array.isArray(manifest.entries) ? manifest.entries : [];
   let contractsSource;
   let hubSource;
@@ -969,8 +982,8 @@ function checkCapabilityMatrix(root) {
       `header mismatch: expected ${JSON.stringify(MATRIX_HEADERS)}, got ${JSON.stringify(parsed.headers)}`,
     ];
   }
-  if (parsed.rows.length !== DRIVER_SPECS.length) {
-    errors.push(`row count ${parsed.rows.length} differs from expected ${DRIVER_SPECS.length}`);
+  if (parsed.rows.length !== driverSpecs.length) {
+    errors.push(`row count ${parsed.rows.length} differs from expected ${driverSpecs.length}`);
   }
   const pureParsed = parseTable(doc, '### PureReasoning profile support');
   if (pureParsed.error) return [pureParsed.error];
@@ -983,9 +996,9 @@ function checkCapabilityMatrix(root) {
       `PureReasoning header mismatch: expected ${JSON.stringify(pureHeaders)}, got ${JSON.stringify(pureParsed.headers)}`,
     ];
   }
-  if (pureParsed.rows.length !== DRIVER_SPECS.length) {
+  if (pureParsed.rows.length !== driverSpecs.length) {
     errors.push(
-      `PureReasoning row count ${pureParsed.rows.length} differs from expected ${DRIVER_SPECS.length}`,
+      `PureReasoning row count ${pureParsed.rows.length} differs from expected ${driverSpecs.length}`,
     );
   }
   const structuredShotParsed = parseTable(doc, '### StructuredShot profile support');
@@ -999,15 +1012,15 @@ function checkCapabilityMatrix(root) {
       `StructuredShot header mismatch: expected ${JSON.stringify(structuredShotHeaders)}, got ${JSON.stringify(structuredShotParsed.headers)}`,
     ];
   }
-  if (structuredShotParsed.rows.length !== DRIVER_SPECS.length) {
+  if (structuredShotParsed.rows.length !== driverSpecs.length) {
     errors.push(
-      `StructuredShot row count ${structuredShotParsed.rows.length} differs from expected ${DRIVER_SPECS.length}`,
+      `StructuredShot row count ${structuredShotParsed.rows.length} differs from expected ${driverSpecs.length}`,
     );
   }
   const catalogSupportByFeature = new Map();
 
-  for (let index = 0; index < DRIVER_SPECS.length; index += 1) {
-    const spec = DRIVER_SPECS[index];
+  for (let index = 0; index < driverSpecs.length; index += 1) {
+    const spec = driverSpecs[index];
     let source;
     try {
       source = read(root, spec.file);
@@ -1311,6 +1324,17 @@ function tomlString(lines, key) {
   return null;
 }
 
+function effectiveTomlString(lines, workspaceLines, key) {
+  const direct = tomlString(lines, key);
+  if (direct !== null) return direct;
+  const dotted = new RegExp(String.raw`^${escapeRegExp(key)}\.workspace\s*=\s*true\s*$`);
+  const inline = new RegExp(String.raw`^${escapeRegExp(key)}\s*=\s*\{\s*workspace\s*=\s*true\s*\}\s*$`);
+  for (const line of lines ?? []) {
+    if (dotted.test(line) || inline.test(line)) return tomlString(workspaceLines, key);
+  }
+  return null;
+}
+
 function tomlArray(lines, key) {
   const startPattern = new RegExp(`^${escapeRegExp(key)}\\s*=\\s*\\[`);
   const all = lines ?? [];
@@ -1378,29 +1402,25 @@ function checkVersionFacts(root) {
   const hub = parseTomlSections(hubText);
   const nshm = parseTomlSections(nshmText);
   const workspacePackage = workspace.get('workspace.package') ?? [];
+  const hubPackage = hub.get('package') ?? [];
+  const nshmPackage = nshm.get('package') ?? [];
   const hubFeatures = hub.get('features') ?? [];
   const nshmFeatures = nshm.get('features') ?? [];
   const version = tomlString(workspacePackage, 'version');
-  const rustVersion = tomlString(workspacePackage, 'rust-version');
+  const hubRustVersion = effectiveTomlString(hubPackage, workspacePackage, 'rust-version');
+  const nshmRustVersion = effectiveTomlString(nshmPackage, workspacePackage, 'rust-version');
   const edition = tomlString(workspacePackage, 'edition');
   const hubDefault = tomlArray(hubFeatures, 'default');
+  const nshmDefault = tomlArray(nshmFeatures, 'default');
   const nshCore = dependencyVersion(nshm.get('dependencies') ?? [], 'nsh-core');
   if (version === null) errors.push('Cargo.toml [workspace.package] version missing');
-  if (rustVersion === null) errors.push('Cargo.toml [workspace.package] rust-version missing');
+  if (hubRustVersion === null) errors.push('crates/agents-hub/Cargo.toml package.rust-version missing');
+  if (nshmRustVersion === null) errors.push('crates/agents-hub-nshm/Cargo.toml package.rust-version missing');
   if (edition === null) errors.push('Cargo.toml [workspace.package] edition missing');
   if (hubDefault === null) errors.push('crates/agents-hub/Cargo.toml features.default missing');
+  if (nshmDefault === null) errors.push('crates/agents-hub-nshm/Cargo.toml features.default missing');
   if (nshCore === null) errors.push('crates/agents-hub-nshm/Cargo.toml nsh-core version missing');
   if (errors.length > 0) return errors;
-
-  const expected = [
-    ['Workspace version', `\`${version}\``],
-    ['MSRV (rust-version)', `\`${rustVersion}\``],
-    ['Rust edition', `\`${edition}\``],
-    ['agents-hub default features', formatList(hubDefault)],
-    ['agents-hub features', formatList(featureKeys(hubFeatures))],
-    ['agents-hub-nshm features', formatList(featureKeys(nshmFeatures))],
-    ['nsh-core', `\`${nshCore}\``],
-  ];
 
   const parsed = parseTable(doc, '## Version and feature facts');
   if (parsed.error) return [...errors, parsed.error];
@@ -1414,33 +1434,82 @@ function checkVersionFacts(root) {
       `header mismatch: expected ${JSON.stringify(expectedHeader)}, got ${JSON.stringify(parsed.headers)}`,
     ];
   }
-  if (parsed.rows.length !== expected.length) {
-    errors.push(`row count ${parsed.rows.length} differs from expected ${expected.length}`);
-  }
-  const limit = Math.max(parsed.rows.length, expected.length);
-  for (let index = 0; index < limit; index += 1) {
-    if (index >= parsed.rows.length) {
-      errors.push(`missing row ${JSON.stringify(expected[index][0])}`);
-      continue;
-    }
-    if (index >= expected.length) {
-      errors.push(`extra row ${index + 1}: ${parsed.rows[index].join(' | ')}`);
-      continue;
-    }
+
+  const rows = new Map();
+  for (let index = 0; index < parsed.rows.length; index += 1) {
     const row = parsed.rows[index];
     if (row.length !== 2) {
       errors.push(`row ${index + 1} has ${row.length} cells, expected 2`);
       continue;
     }
-    const [label, want] = expected[index];
-    if (row[0] !== label) {
-      errors.push(`row ${index + 1} label: expected ${JSON.stringify(label)}, got ${JSON.stringify(row[0])}`);
+    if (rows.has(row[0])) {
+      errors.push(`duplicate row ${JSON.stringify(row[0])}`);
+      continue;
     }
-    if (row[1] !== want) {
+    rows.set(row[0], { value: row[1], row: index + 1 });
+  }
+
+  const consumed = new Set();
+  const checkRow = (label, want) => {
+    consumed.add(label);
+    const row = rows.get(label);
+    if (!row) {
+      errors.push(`missing row ${JSON.stringify(label)}`);
+      return;
+    }
+    if (row.value !== want) {
       errors.push(
-        `row ${JSON.stringify(label)} value: expected ${JSON.stringify(want)}, got ${JSON.stringify(row[1])}`,
+        `row ${JSON.stringify(label)} value: expected ${JSON.stringify(want)}, got ${JSON.stringify(row.value)}`,
       );
     }
+  };
+
+  checkRow('Workspace version', `\`${version}\``);
+  checkRow('Rust edition', `\`${edition}\``);
+  checkRow('agents-hub features', formatList(featureKeys(hubFeatures)));
+  checkRow('agents-hub-nshm features', formatList(featureKeys(nshmFeatures)));
+  checkRow('nsh-core', `\`${nshCore}\``);
+
+  const hubMsrvLabel = 'agents-hub MSRV (rust-version)';
+  const nshmMsrvLabel = 'agents-hub-nshm MSRV (rust-version)';
+  if (rows.has(hubMsrvLabel) || rows.has(nshmMsrvLabel)) {
+    checkRow(hubMsrvLabel, `\`${hubRustVersion}\``);
+    checkRow(nshmMsrvLabel, `\`${nshmRustVersion}\``);
+  } else if (rows.has('MSRV (rust-version)')) {
+    if (hubRustVersion !== nshmRustVersion) {
+      errors.push(
+        'per-crate MSRVs differ; add explicit agents-hub MSRV (rust-version) and agents-hub-nshm MSRV (rust-version) rows',
+      );
+      consumed.add('MSRV (rust-version)');
+    } else {
+      checkRow('MSRV (rust-version)', `\`${hubRustVersion}\``);
+    }
+  } else {
+    errors.push(`missing row ${JSON.stringify(hubMsrvLabel)}`);
+    errors.push(`missing row ${JSON.stringify(nshmMsrvLabel)}`);
+  }
+
+  const hubDefaultLabel = 'agents-hub default features';
+  const nshmDefaultLabel = 'agents-hub-nshm default features';
+  if (rows.has(nshmDefaultLabel)) {
+    checkRow(hubDefaultLabel, formatList(hubDefault));
+    checkRow(nshmDefaultLabel, formatList(nshmDefault));
+  } else {
+    const defaultsEqual =
+      hubDefault.length === nshmDefault.length &&
+      hubDefault.every((value, index) => value === nshmDefault[index]);
+    if (!defaultsEqual) {
+      errors.push(
+        'per-crate default features differ; add explicit agents-hub default features and agents-hub-nshm default features rows',
+      );
+      consumed.add(hubDefaultLabel);
+    } else {
+      checkRow(hubDefaultLabel, formatList(hubDefault));
+    }
+  }
+
+  for (const [label, row] of rows) {
+    if (!consumed.has(label)) errors.push(`extra row ${row.row}: ${label}`);
   }
   return errors;
 }

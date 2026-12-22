@@ -59,19 +59,21 @@ jobs:
       - name: SemVer policy check (static)
         run: node tooling/semver/check.mjs --static
 
-  # verify-*: `contents: read`, no `id-token`, credentials not persisted — the
-  # `cargo publish --dry-run` verification build runs dependency build scripts,
-  # and a process (not just its environment) must hold no credential it could
-  # read or mint.
+  # preflight: `contents: read`, no `id-token`, credentials not persisted — the
+  # all-package check/package-list pass and dependency-free publish dry-run run
+  # dependency build scripts, so a process (not just its environment) must hold
+  # no credential it could read or mint. It gates every upload below.
   #
   # publish-*: `id-token: write` for crates.io Trusted Publishing; the upload
   # runs `--no-verify`, so no dependency build script shares its job.
   #
-  # Order: agents-hub then agents-hub-nshm. `agents-hub-nshm` inherits the root
-  # `agents-hub` workspace dependency by path, so its dry-run resolves the
-  # published version from crates.io and must run after `agents-hub` uploads.
-  verify-agents-hub:
-    name: verify-agents-hub
+  # verify-agents-hub-nshm: credential-free dry-run against the real crates.io
+  # registry after `agents-hub` uploads, because `agents-hub-nshm` inherits the
+  # workspace `agents-hub` dependency by version. `publish-agents-hub-nshm`
+  # waits for this verification, the workspace preflight, and the `agents-hub`
+  # upload.
+  preflight:
+    name: preflight
     needs: [prepare]
     runs-on: ubuntu-latest
     permissions:
@@ -86,12 +88,12 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Verify agents-hub
-        run: ./tooling/release/verify-crate.sh agents-hub
+      - name: Preflight workspace publish
+        run: ./tooling/release/preflight-publish.sh
 
   publish-agents-hub:
     name: publish-agents-hub
-    needs: [prepare, verify-agents-hub]
+    needs: [prepare, preflight]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -134,11 +136,11 @@ jobs:
           toolchain: stable
 
       - name: Verify agents-hub-nshm
-        run: ./tooling/release/verify-crate.sh agents-hub-nshm
+        run: cargo publish -p agents-hub-nshm --locked --dry-run --registry crates-io
 
   publish-agents-hub-nshm:
     name: publish-agents-hub-nshm
-    needs: [prepare, verify-agents-hub-nshm]
+    needs: [prepare, preflight, publish-agents-hub, verify-agents-hub-nshm]
     runs-on: ubuntu-latest
     permissions:
       contents: read

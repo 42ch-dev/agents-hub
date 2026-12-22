@@ -466,7 +466,7 @@ test('the tests lane selects from the base copy and shards every event', () => {
 test('the nshm lane runs check and test as isolated cached legs', () => {
   const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
   const start = workflow.indexOf('\n  nshm:');
-  const end = workflow.indexOf('\n  corpus:');
+  const end = workflow.indexOf('\n  msrv:');
   assert.ok(start > 0 && end > start, 'nshm job found');
   const job = workflow.slice(start, end);
   // No sqlx offline lane or Node bindings in the nshm job.
@@ -617,15 +617,148 @@ test('the nshm lane runs check and test as isolated cached legs', () => {
     'Cargo restore, build restore, consumer, build save, Cargo save',
   );
 
-  // The required check keeps its name and depends on the matrix, so either
-  // failed leg turns it red.
+  // The required check keeps its name and depends on every matrix and code
+  // lane, so any failed leg or job turns it red.
   const rust = workflow.slice(workflow.indexOf('\n  rust:'));
-  assert.match(rust, /^ {4}needs: \[docs-only, lint, tests, nshm, corpus\]$/m);
-  assert.ok(rust.includes('NSHM_RESULT: ${{ needs.nshm.result }}'));
-  assert.ok(rust.includes('require_lane nshm "$NSHM_RESULT"'));
+  assert.match(
+    rust,
+    /^ {4}needs: \[docs-only, lint, tests, nshm, msrv, macos, clippy-features, nsh-consumers, docs, corpus\]$/m,
+  );
+  for (const lane of [
+    'lint',
+    'tests',
+    'nshm',
+    'msrv',
+    'macos',
+    'clippy-features',
+    'nsh-consumers',
+    'docs',
+  ]) {
+    const variable = `${lane.replaceAll('-', '_').toUpperCase()}_RESULT`;
+    assert.ok(rust.includes(`${variable}: \${{ needs.${lane}.result }}`));
+    assert.ok(rust.includes(`require_lane ${lane} "$${variable}"`));
+  }
+  assert.ok(rust.includes('DOCS_ONLY_RESULT: ${{ needs.docs-only.result }}'));
+  assert.ok(rust.includes('DOCS_ONLY: ${{ needs.docs-only.outputs.is-docs-only }}'));
+  assert.ok(rust.includes('if [ "$DOCS_ONLY_RESULT" = success ] && [ "$DOCS_ONLY" = true ]; then'));
+  assert.match(rust, /skipped\)\n\s+if \[ "\$proven_docs_only" = true \]; then/);
+  assert.ok(rust.includes('::error::%s was skipped without a proven docs-only verdict'));
   // corpus lints documentation itself and is never skippable behind docs-only.
   assert.ok(rust.includes('CORPUS_RESULT: ${{ needs.corpus.result }}'));
   assert.ok(rust.includes('if [ "$CORPUS_RESULT" = success ]; then'));
+});
+
+test('the expanded Rust lanes keep the docs-only guard and exact commands', () => {
+  const workflow = readFileSync(join(ROOT, '.github/workflows/ci.yml'), 'utf8');
+  const guard =
+    "!cancelled() && (github.event_name == 'push' || needs.docs-only.result != 'success' || needs.docs-only.outputs.is-docs-only != 'true')";
+  const rustToolchain = 'dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca';
+  const lanes = [
+    {
+      name: 'msrv',
+      next: 'macos',
+      runner: 'ubuntu-latest',
+      expected: [
+        rustToolchain,
+        'toolchain: ${{ steps.msrv.outputs.toolchain }}',
+        'cargo check --locked -p "$CRATE" --all-targets',
+      ],
+      absent: [/cargo check[^\n]*--workspace/, /toolchain: 1\.97/],
+    },
+    {
+      name: 'macos',
+      next: 'clippy-features',
+      runner: 'macos-latest',
+      expected: [rustToolchain, 'toolchain: stable', 'cargo test --locked -p agents-hub --lib'],
+      absent: [/mold/, /apt-get/, /gdb/],
+    },
+    {
+      name: 'clippy-features',
+      next: 'nsh-consumers',
+      runner: 'ubuntu-latest',
+      expected: [
+        rustToolchain,
+        'toolchain: stable',
+        'components: clippy',
+        'tool: cargo-hack@0.6.48',
+        'cargo hack --each-feature clippy --locked -p agents-hub -p agents-hub-nshm --all-targets -- -D warnings',
+      ],
+    },
+    {
+      name: 'nsh-consumers',
+      next: 'docs',
+      runner: 'ubuntu-latest',
+      expected: [
+        rustToolchain,
+        'toolchain: stable',
+        'NSH_VERSION: "v0.10.1"',
+        'NSH_ARCHIVE_SHA256: "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6"',
+        'https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/$asset',
+        "printf '%s  %s\\n' \"$NSH_ARCHIVE_SHA256\" \"$archive\" | sha256sum -c -",
+        '[ "$actual" = "${NSH_VERSION#v}" ]',
+        'consumer: [apps/workbench, examples/mind-viewer-pure-reasoning, examples/mstar-factory-desktop]',
+        'working-directory: ${{ matrix.consumer }}',
+        'run: nsh check',
+      ],
+    },
+    {
+      name: 'docs',
+      next: 'corpus',
+      runner: 'ubuntu-latest',
+      expected: [
+        rustToolchain,
+        'toolchain: stable',
+        'RUSTDOCFLAGS: "-D warnings"',
+        'cargo doc --locked --workspace --all-features --no-deps',
+      ],
+    },
+  ];
+
+  for (const lane of lanes) {
+    const start = workflow.indexOf(`\n  ${lane.name}:`);
+    const end = workflow.indexOf(`\n  ${lane.next}:`);
+    assert.ok(start > 0 && end > start, `${lane.name} job found`);
+    const job = workflow.slice(start, end);
+    assert.match(job, /^ {4}needs: docs-only$/m, `${lane.name} needs the detector`);
+    assert.ok(job.includes(`    if: "${guard}"`), `${lane.name} keeps the docs-only guard`);
+    assert.match(job, new RegExp(`^ {4}runs-on: ${lane.runner}$`, 'm'), `${lane.name} runner`);
+    for (const snippet of lane.expected) {
+      assert.ok(job.includes(snippet), `${lane.name}: ${snippet}`);
+    }
+    for (const pattern of lane.absent ?? []) {
+      assert.doesNotMatch(job, pattern, `${lane.name} excludes Linux-only setup`);
+    }
+  }
+
+  const msrvStart = workflow.indexOf('\n  msrv:');
+  const msrv = workflow.slice(msrvStart, workflow.indexOf('\n  macos:'));
+  assert.match(
+    msrv,
+    /^ {4}strategy:\n {6}fail-fast: false\n {6}matrix:\n {8}include:/m,
+    'msrv keeps both crate legs when one fails',
+  );
+  assert.match(
+    msrv,
+    /- crate: agents-hub\n {12}manifest: crates\/agents-hub\/Cargo\.toml/,
+  );
+  assert.match(
+    msrv,
+    /- crate: agents-hub-nshm\n {12}manifest: crates\/agents-hub-nshm\/Cargo\.toml/,
+  );
+  assert.ok(msrv.includes('MANIFEST: ${{ matrix.manifest }}'));
+  assert.ok(msrv.includes('tomllib.loads(Path(os.environ["MANIFEST"]).read_text())'));
+  assert.ok(msrv.includes('manifest["package"].get("rust-version")'));
+  assert.ok(msrv.includes('workspace["workspace"]["package"]["rust-version"]'));
+  const start = workflow.indexOf('\n  nsh-consumers:');
+  const nsh = workflow.slice(start, workflow.indexOf('\n  docs:'));
+  const digest = nsh.indexOf('sha256sum -c -');
+  const extract = nsh.indexOf('tar -xzf "$archive"');
+  const version = nsh.indexOf('"$HOME/.nsh/bin/nsh" --version');
+  const check = nsh.indexOf('run: nsh check');
+  assert.ok(
+    digest > 0 && extract > digest && version > extract && check > version,
+    'nsh bytes are verified before extraction, then the installed version, then consumers',
+  );
 });
 
 test('the lint lane runs the semver and core-only gates without sqlx', () => {
@@ -646,6 +779,21 @@ test('the lint lane runs the semver and core-only gates without sqlx', () => {
   );
   assert.ok(job.includes("shared-key: lint-${{ hashFiles('Cargo.lock') }}"));
   assert.ok(job.includes('cache-workspace-crates: true'));
+  const setupNode = job.indexOf(
+    'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce',
+  );
+  const realCargoStep = [
+    '      - name: Release preflight real-Cargo regression',
+    '        run: node --test --test-name-pattern="checks and lists a dependent workspace package with real Cargo offline" tooling/release/release.test.mjs',
+  ].join('\n');
+  assert.ok(
+    job.includes(realCargoStep),
+    'lint lane runs the release preflight real-Cargo regression by exact test name',
+  );
+  assert.ok(
+    job.indexOf(realCargoStep) > setupNode && setupNode > 0,
+    'real-Cargo regression runs after setup-node',
+  );
   assert.doesNotMatch(job, /sqlx|bindings|viewer/i);
   assert.doesNotMatch(job, /--all-features/);
 });

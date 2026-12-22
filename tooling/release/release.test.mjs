@@ -7,11 +7,12 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { spawnSync } from "node:child_process";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -469,6 +470,632 @@ describe("release workflow", () => {
       /README\.md README\.zh-CN\.md docs\/hosts-and-platforms\.md \\\n\s+docs\/quickstart-rust\.md docs\/quickstart-nshm\.md \\\n\s+crates\/agents-hub\/README\.md crates\/agents-hub-nshm\/README\.md \\\n\s+apps\/\*\/nsh\.json apps\/\*\/nsh\.lock examples\/\*\/nsh\.json examples\/\*\/nsh\.lock \\\n\s+fixtures\/\*\/nsh\.json fixtures\/\*\/nsh\.lock/,
     );
   });
+
+  it("gates every publish job behind the single workspace preflight", () => {
+    const workflow = readFileSync(
+      join(SCRIPT_DIR, "../../.github/workflows/release.yml"),
+      "utf8",
+    );
+    const jobs = parseWorkflowJobs(workflow);
+    assert.ok(jobs.has("preflight"));
+    assert.equal(jobs.has("verify-agents-hub"), false);
+
+    const preflight = jobs.get("preflight");
+    assert.deepEqual(jobNeeds(preflight), ["prepare"]);
+    assert.deepEqual(jobPermissions(preflight), ["contents: read"]);
+    assert.doesNotMatch(preflight, /id-token:/);
+    assert.doesNotMatch(preflight, /secrets\.|CARGO_REGISTRY_TOKEN/);
+    assert.deepEqual(jobRunCommands(preflight), [
+      "./tooling/release/preflight-publish.sh",
+    ]);
+    assert.match(
+      preflight,
+      /^ {10}persist-credentials: false$/m,
+      "preflight must not persist checkout credentials",
+    );
+
+    const verifyNshm = jobs.get("verify-agents-hub-nshm");
+    assert.ok(verifyNshm, "verify-agents-hub-nshm job must exist");
+    assert.deepEqual(jobNeeds(verifyNshm), ["prepare", "publish-agents-hub"]);
+    assert.deepEqual(jobPermissions(verifyNshm), ["contents: read"]);
+    assert.doesNotMatch(verifyNshm, /id-token:/);
+    assert.doesNotMatch(verifyNshm, /secrets\.|CARGO_REGISTRY_TOKEN/);
+    assert.deepEqual(jobRunCommands(verifyNshm), [
+      "cargo publish -p agents-hub-nshm --locked --dry-run --registry crates-io",
+    ]);
+    assert.match(
+      verifyNshm,
+      /^ {10}persist-credentials: false$/m,
+      "verify-agents-hub-nshm must not persist checkout credentials",
+    );
+
+    const publishJobs = [...jobs.keys()].filter((id) => id.startsWith("publish-"));
+    assert.deepEqual(publishJobs.sort(), [
+      "publish-agents-hub",
+      "publish-agents-hub-nshm",
+    ]);
+    assert.deepEqual(jobNeeds(jobs.get("publish-agents-hub")), [
+      "prepare",
+      "preflight",
+    ]);
+    assert.deepEqual(jobNeeds(jobs.get("publish-agents-hub-nshm")), [
+      "prepare",
+      "preflight",
+      "publish-agents-hub",
+      "verify-agents-hub-nshm",
+    ]);
+    for (const job of publishJobs) {
+      const block = jobs.get(job);
+      assert.ok(transitiveNeeds(job, jobs).has("preflight"), `${job} needs preflight`);
+      assert.match(block, /id-token: write/);
+      assert.match(
+        block,
+        /^ {10}persist-credentials: false$/m,
+        `${job} must not persist checkout credentials`,
+      );
+    }
+    for (const [id, block] of jobs) {
+      if (!id.startsWith("publish-")) {
+        assert.doesNotMatch(block, /id-token:/, `${id} must not mint a token`);
+      }
+    }
+
+    const finalize = jobs.get("finalize");
+    assert.ok(finalize, "finalize job must exist");
+    assert.deepEqual(jobNeeds(finalize).slice().sort(), [
+      "prepare",
+      "publish-agents-hub",
+      "publish-agents-hub-nshm",
+    ]);
+    assert.equal(
+      jobFoldedScalar(finalize, "if"),
+      "always() && !cancelled() && needs.prepare.result == 'success' && needs.publish-agents-hub.result == 'success' && needs.publish-agents-hub-nshm.result == 'success'",
+    );
+  });
+
+});
+
+/**
+ * @param {string} workflow
+ * @returns {Map<string, string>} Job id to its YAML block.
+ */
+function parseWorkflowJobs(workflow) {
+  const jobsSection = workflow.slice(workflow.indexOf("\njobs:\n") + "\njobs:\n".length);
+  /** @type {Map<string, string>} */
+  const jobs = new Map();
+  let current = null;
+  let lines = [];
+  for (const line of jobsSection.split("\n")) {
+    const match = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line);
+    if (match) {
+      if (current !== null) {
+        jobs.set(current, lines.join("\n"));
+      }
+      current = match[1];
+      lines = [line];
+    } else if (/^ {2}#/.test(line)) {
+      if (current !== null) {
+        jobs.set(current, lines.join("\n"));
+      }
+      current = null;
+      lines = [];
+    } else if (current !== null) {
+      lines.push(line);
+    }
+  }
+  if (current !== null) {
+    jobs.set(current, lines.join("\n"));
+  }
+  return jobs;
+}
+
+/**
+ * @param {string} block
+ * @returns {string[]}
+ */
+function jobNeeds(block) {
+  const inline = /^ {4}needs:\s*\[([^\]]*)\]\s*$/m.exec(block);
+  if (inline) {
+    return inline[1]
+      .split(",")
+      .map((need) => need.trim())
+      .filter(Boolean);
+  }
+  const multiline = /^ {4}needs:\s*\n((?: {6}- .+\n?)+)/m.exec(block);
+  if (multiline) {
+    return multiline[1]
+      .split("\n")
+      .map((line) => line.replace(/^\s*-\s*/, "").trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+/**
+ * @param {string} job
+ * @param {Map<string, string>} jobs
+ * @returns {Set<string>}
+ */
+function transitiveNeeds(job, jobs) {
+  const seen = new Set();
+  const stack = [...jobNeeds(jobs.get(job))];
+  while (stack.length > 0) {
+    const dep = stack.pop();
+    if (seen.has(dep)) {
+      continue;
+    }
+    seen.add(dep);
+    assert.ok(jobs.has(dep), `${job} needs unknown job ${dep}`);
+    stack.push(...jobNeeds(jobs.get(dep)));
+  }
+  return seen;
+}
+
+/**
+ * @param {string} block
+ * @returns {string[]} Permission entries declared by the job.
+ */
+function jobPermissions(block) {
+  const lines = block.split("\n");
+  const starts = lines
+    .map((line, index) => (/^ {4}permissions:\s*$/.test(line) ? index : -1))
+    .filter((index) => index !== -1);
+  assert.equal(starts.length, 1, "job must declare exactly one permissions block");
+  const entries = [];
+  for (let index = starts[0] + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (line.trim() === "") {
+      continue;
+    }
+    if (!line.startsWith("      ")) {
+      break;
+    }
+    entries.push(line.trim());
+  }
+  return entries;
+}
+
+/**
+ * @param {string} block
+ * @returns {string[]} Run commands declared by the job.
+ */
+function jobRunCommands(block) {
+  const lines = block.split("\n");
+  const commands = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const inline = /^ {8}run:\s*(.+)$/.exec(lines[index]);
+    if (inline) {
+      commands.push(inline[1].trim());
+      continue;
+    }
+    if (/^ {8}run:\s*[|>][-+]?\s*$/.test(lines[index])) {
+      const body = [];
+      let next = index + 1;
+      while (
+        next < lines.length &&
+        (lines[next].trim() === "" || lines[next].startsWith("          "))
+      ) {
+        body.push(lines[next].replace(/^ {10}/, ""));
+        next += 1;
+      }
+      commands.push(body.join("\n").trim());
+      index = next - 1;
+    }
+  }
+  return commands;
+}
+
+/**
+ * @param {string} block
+ * @param {string} field
+ * @returns {string} Normalized folded scalar value of `field: >`.
+ */
+function jobFoldedScalar(block, field) {
+  const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(
+    `^ {4}${escaped}:\\s*>\\s*\\n((?: {6}.+\\n?)+)`,
+    "m",
+  ).exec(block);
+  assert.ok(match, `missing folded ${field}`);
+  return match[1].replace(/\s+/g, " ").trim();
+}
+
+/**
+ * @param {string} root
+ * @param {{ name: string, publish?: string[] | null, dependencies?: Array<string | { name: string, kind?: string | null }> }} spec
+ * @returns {object}
+ */
+function preflightPackage(root, { name, publish = null, dependencies = [] }) {
+  const dir = join(root, "crates", name);
+  mkdirSync(dir, { recursive: true });
+  const manifest = join(dir, "Cargo.toml");
+  writeFileSync(manifest, `[package]\nname = "${name}"\n`);
+  return {
+    name,
+    version: "0.1.0",
+    source: null,
+    publish,
+    manifest_path: manifest,
+    dependencies: dependencies.map((dependency) => {
+      const entry = typeof dependency === "string" ? { name: dependency } : dependency;
+      return {
+        name: entry.name,
+        kind: entry.kind ?? null,
+        path: null,
+        source: null,
+      };
+    }),
+  };
+}
+
+/**
+ * Offline fixture for preflight-publish.sh with a fake cargo that serves
+ * metadata and records each per-package check, package and publish invocation.
+ *
+ * @param {{ packages?: object[], metadataOutput?: string, failPackage?: string }} options
+ * @returns {{ root: string, bin: string, tmp: string, log: string, cwdLog: string, envLog: string }}
+ */
+function createPreflightFixture({ packages = [], metadataOutput, failPackage = "" }) {
+  const root = mkdtempSync(join(tmpdir(), "agents-hub-preflight-"));
+  tempDirs.push(root);
+  writeFileSync(join(root, "Cargo.toml"), "[workspace]\nmembers = []\n");
+  writeFileSync(join(root, "Cargo.lock"), "# fixture lockfile\n");
+  const bin = mkdtempSync(join(tmpdir(), "agents-hub-preflight-bin-"));
+  tempDirs.push(bin);
+  const tmp = join(bin, "tmp");
+  mkdirSync(tmp, { recursive: true });
+  const metadataFile = join(bin, "metadata.json");
+  const packagesMetadata = packages.map((spec) => preflightPackage(root, spec));
+  writeFileSync(
+    metadataFile,
+    metadataOutput ?? JSON.stringify({ packages: packagesMetadata }),
+  );
+  const log = join(bin, "calls.log");
+  const cwdLog = join(bin, "cwd.log");
+  const envLog = join(bin, "env.log");
+  writeFileSync(
+    join(bin, "cargo"),
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "metadata" ]]; then
+  cat "${metadataFile}"
+  exit 0
+fi
+if [[ "\${1:-}" == "check" || "\${1:-}" == "package" || "\${1:-}" == "publish" ]]; then
+  printf '%s\\n' "$*" >> "${log}"
+  printf '%s\\n' "$PWD" >> "${cwdLog}"
+  printf '%s|%s\\n' "\${CARGO_REGISTRY_TOKEN:-}" "\${CARGO_REGISTRIES_CRATES_IO_TOKEN:-}" >> "${envLog}"
+  pkg=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -p) pkg="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  if [[ -n "${failPackage}" && "$pkg" == "${failPackage}" ]]; then
+    echo "simulated failure for $pkg" >&2
+    exit 101
+  fi
+  exit 0
+fi
+echo "unexpected cargo invocation: $*" >&2
+exit 2
+`,
+  );
+  chmodSync(join(bin, "cargo"), 0o755);
+  return { root, bin, tmp, log, cwdLog, envLog };
+}
+
+/**
+ * @param {{ root: string, bin: string, tmp: string }} fixture
+ * @param {Record<string, string>} [env]
+ */
+function runPreflight(fixture, env = {}) {
+  return spawnSync("bash", [join(SCRIPT_DIR, "preflight-publish.sh")], {
+    cwd: fixture.root,
+    env: {
+      ...process.env,
+      PATH: `${fixture.bin}:${process.env.PATH}`,
+      TMPDIR: fixture.tmp,
+      ...env,
+    },
+    encoding: "utf8",
+  });
+}
+
+describe("preflight-publish", () => {
+  it("discovers publishable packages, checks and packages them in dependency order, and dry-runs only dependency-free packages", () => {
+    const fixture = createPreflightFixture({
+      packages: [
+        { name: "top", dependencies: ["mid"] },
+        { name: "fixture", publish: [], dependencies: ["base"] },
+        { name: "base" },
+        {
+          name: "mid",
+          dependencies: ["base", "registry-dep", { name: "top", kind: "dev" }],
+        },
+      ],
+    });
+    const rootManifest = readFileSync(join(fixture.root, "Cargo.toml"), "utf8");
+    const result = runPreflight(fixture, {
+      CARGO_REGISTRY_TOKEN: "must-not-leak",
+      CARGO_REGISTRIES_CRATES_IO_TOKEN: "must-not-leak-either",
+    });
+    assert.equal(result.status, 0, result.stderr);
+
+    const calls = readFileSync(fixture.log, "utf8").trim().split("\n");
+    assert.deepEqual(calls, [
+      "check -p base --locked",
+      "package -p base --locked --list",
+      "publish -p base --locked --dry-run --registry crates-io",
+      "check -p mid --locked",
+      "package -p mid --locked --list",
+      "check -p top --locked",
+      "package -p top --locked --list",
+    ]);
+    assert.equal(
+      readFileSync(fixture.envLog, "utf8").trim().split("\n").every((line) => line === "|"),
+      true,
+      "Cargo invocations must run without registry tokens",
+    );
+    assert.doesNotMatch(readFileSync(fixture.log, "utf8"), /fixture/);
+    assert.doesNotMatch(readFileSync(fixture.log, "utf8"), /--no-verify/);
+
+    const cwds = readFileSync(fixture.cwdLog, "utf8").trim().split("\n");
+    assert.equal(
+      cwds.every((cwd) => realpathSync(cwd) === realpathSync(fixture.root)),
+      true,
+      "Cargo must run directly in the checked-out workspace",
+    );
+    assert.deepEqual(readdirSync(fixture.tmp), []);
+    assert.equal(readFileSync(join(fixture.root, "Cargo.toml"), "utf8"), rootManifest);
+  });
+
+  it("exercises the package loop without Bash 4 mapfile", () => {
+    const fixture = createPreflightFixture({
+      packages: [
+        { name: "second", dependencies: ["first"] },
+        { name: "first" },
+      ],
+    });
+    const bashEnv = join(fixture.bin, "bash-env.sh");
+    writeFileSync(
+      bashEnv,
+      `mapfile() {\n  echo "mapfile is unavailable on this bash" >&2\n  return 127\n}\n`,
+    );
+    const result = runPreflight(fixture, { BASH_ENV: bashEnv });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(
+      readFileSync(fixture.log, "utf8").trim().split("\n"),
+      [
+        "check -p first --locked",
+        "package -p first --locked --list",
+        "publish -p first --locked --dry-run --registry crates-io",
+        "check -p second --locked",
+        "package -p second --locked --list",
+      ],
+    );
+  });
+
+  it("fails closed on a dependency cycle without dry-running any package", () => {
+    const fixture = createPreflightFixture({
+      packages: [
+        { name: "a", dependencies: ["b"] },
+        { name: "b", dependencies: ["a"] },
+      ],
+    });
+    const result = runPreflight(fixture);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /dependency cycle/);
+    assert.equal(existsSync(fixture.log), false);
+    assert.deepEqual(readdirSync(fixture.tmp), []);
+  });
+
+  it("fails closed when there are no publishable packages or empty metadata", () => {
+    const none = createPreflightFixture({
+      packages: [{ name: "fixture", publish: [] }],
+    });
+    const noneResult = runPreflight(none);
+    assert.notEqual(noneResult.status, 0);
+    assert.match(noneResult.stderr, /no publishable workspace packages/);
+    assert.equal(existsSync(none.log), false);
+
+    const empty = createPreflightFixture({ metadataOutput: "" });
+    const emptyResult = runPreflight(empty);
+    assert.notEqual(emptyResult.status, 0);
+    assert.equal(existsSync(empty.log), false);
+    assert.deepEqual(readdirSync(empty.tmp), []);
+  });
+
+  it("stops later package work after a package failure", () => {
+    const fixture = createPreflightFixture({
+      packages: [
+        { name: "top", dependencies: ["mid"] },
+        { name: "mid", dependencies: ["base"] },
+        { name: "base" },
+      ],
+      failPackage: "mid",
+    });
+    const result = runPreflight(fixture);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /simulated failure for mid/);
+    assert.deepEqual(
+      readFileSync(fixture.log, "utf8").trim().split("\n"),
+      [
+        "check -p base --locked",
+        "package -p base --locked --list",
+        "publish -p base --locked --dry-run --registry crates-io",
+        "check -p mid --locked",
+      ],
+    );
+    assert.deepEqual(readdirSync(fixture.tmp), []);
+  });
+
+  it("checks and lists a dependent workspace package with real Cargo offline", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "agents-hub-preflight-real-"));
+    tempDirs.push(root);
+    mkdirSync(join(root, "crates/dep/src"), { recursive: true });
+    mkdirSync(join(root, "crates/consumer/src"), { recursive: true });
+    writeFileSync(
+      join(root, "Cargo.toml"),
+      `[workspace]
+resolver = "2"
+members = ["crates/dep", "crates/consumer"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+dep = { path = "crates/dep", version = "0.1.0" }
+`,
+    );
+    writeFileSync(
+      join(root, "Cargo.lock"),
+      `# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "consumer"
+version = "0.1.0"
+dependencies = [
+ "dep",
+]
+
+[[package]]
+name = "dep"
+version = "0.1.0"
+`,
+    );
+    writeFileSync(
+      join(root, "crates/dep/Cargo.toml"),
+      `[package]
+name = "dep"
+version.workspace = true
+edition.workspace = true
+publish = true
+`,
+    );
+    writeFileSync(join(root, "crates/dep/src/lib.rs"), "pub fn answer() -> u32 { 42 }\n");
+    writeFileSync(
+      join(root, "crates/consumer/Cargo.toml"),
+      `[package]
+name = "consumer"
+version.workspace = true
+edition.workspace = true
+publish = true
+
+[dependencies]
+dep.workspace = true
+`,
+    );
+    writeFileSync(
+      join(root, "crates/consumer/src/lib.rs"),
+      "pub fn answer() -> u32 { dep::answer() }\n",
+    );
+
+    const bin = mkdtempSync(join(tmpdir(), "agents-hub-preflight-real-bin-"));
+    tempDirs.push(bin);
+    const tmp = join(bin, "tmp");
+    mkdirSync(tmp, { recursive: true });
+    const log = join(bin, "cargo.log");
+    const realCargo = spawnSync("bash", ["-c", "command -v cargo"], {
+      encoding: "utf8",
+    }).stdout.trim();
+    if (!realCargo) {
+      t.skip("cargo is not available on PATH");
+      return;
+    }
+    writeFileSync(
+      join(bin, "cargo"),
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "publish" ]]; then
+  printf '%s|' "$PWD" >> "${log}"
+  printf '%s\\n' "$*" >> "${log}"
+  exit 0
+fi
+exec "${realCargo}" "$@"
+`,
+    );
+    chmodSync(join(bin, "cargo"), 0o755);
+
+    const result = spawnSync("bash", [join(SCRIPT_DIR, "preflight-publish.sh")], {
+      cwd: root,
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        TMPDIR: tmp,
+        CARGO_NET_OFFLINE: "true",
+      },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+
+    const calls = readFileSync(log, "utf8").trim().split("\n");
+    const parsed = calls.map((line) => {
+      const separator = line.indexOf("|");
+      return { cwd: line.slice(0, separator), args: line.slice(separator + 1) };
+    });
+    const canonicalRoot = realpathSync(root);
+    for (const call of parsed) {
+      assert.equal(realpathSync(call.cwd), canonicalRoot, call.cwd);
+    }
+    assert.deepEqual(
+      parsed.map((call) => call.args),
+      ["publish -p dep --locked --dry-run --registry crates-io"],
+    );
+    assert.deepEqual(readdirSync(tmp), []);
+  });
+
+  it("normalizes a relative TMPDIR outside the workspace and cleans temp files", () => {
+    const fixture = createPreflightFixture({
+      packages: [{ name: "base" }],
+    });
+    const outside = mkdtempSync(join(tmpdir(), "agents-hub-preflight-rel-"));
+    tempDirs.push(outside);
+    const relativeTmp = relative(fixture.root, outside);
+    assert.ok(relativeTmp.startsWith(".."), relativeTmp);
+    const result = runPreflight(fixture, { TMPDIR: relativeTmp });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readdirSync(outside), [], "temp metadata must be cleaned");
+  });
+
+  it("rejects a TMPDIR inside the workspace before creating temp files", () => {
+    const fixture = createPreflightFixture({
+      packages: [{ name: "base" }],
+    });
+    const inside = join(fixture.root, "tmp");
+    mkdirSync(inside, { recursive: true });
+    const result = runPreflight(fixture, { TMPDIR: inside });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /TMPDIR must be outside the workspace/);
+    assert.equal(existsSync(fixture.log), false);
+    assert.deepEqual(readdirSync(inside), []);
+  });
+
+  it("rejects arguments with a usage error and runs nothing", () => {
+    const fixture = createPreflightFixture({
+      packages: [{ name: "base" }],
+    });
+    const result = spawnSync(
+      "bash",
+      [join(SCRIPT_DIR, "preflight-publish.sh"), "agents-hub"],
+      {
+        cwd: fixture.root,
+        env: {
+          ...process.env,
+          PATH: `${fixture.bin}:${process.env.PATH}`,
+          TMPDIR: fixture.tmp,
+        },
+        encoding: "utf8",
+      },
+    );
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /usage:/);
+    assert.equal(existsSync(fixture.log), false);
+  });
 });
 
 describe("bump-version", () => {
@@ -826,22 +1453,56 @@ describe("bump-version", () => {
       );
     };
 
+    const docTexts = () =>
+      DOC_VERSION_FILES.map((relPath) => ({
+        relPath,
+        text: readFileSync(join(root, relPath), "utf8"),
+      }));
+
+    // Only version markers must move; historical prose may still name the old version.
+    const assertNoStaleMarkers = (oldVersion) => {
+      const old = esc(oldVersion);
+      const markerPatterns = [
+        ["dependency version marker", new RegExp(`^agents-hub = \\{ version = "${old}",`, "m")],
+        ["git tag marker", new RegExp(`tag = "v${old}"`)],
+        ["crate json version marker", new RegExp(`"agents-hub-nshm"\\s*:\\s*\\{\\s*"version"\\s*:\\s*"${old}"`)],
+        ["README current version marker", new RegExp(`^Current version: \`${old}\``, "m")],
+        ["README zh current version marker", new RegExp(`^当前版本：\`${old}\``, "m")],
+        ["workspace version marker", new RegExp(`^\\| Workspace version \\| \`${old}\` \\|$`, "m")],
+        ["crate version marker", new RegExp(`^Version \`${old}\` · Rust edition`, "m")],
+      ];
+      for (const { relPath, text } of docTexts()) {
+        for (const [label, pattern] of markerPatterns) {
+          assert.doesNotMatch(
+            text,
+            pattern,
+            `${relPath} still carries the ${label} for ${oldVersion}`,
+          );
+        }
+      }
+    };
+
+    const assertHistoricalProseAllowed = () => {
+      const changelog = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+      assert.ok(
+        /^### Breaking since [0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/m.test(changelog),
+        "historical Breaking since section must remain in the changelog",
+      );
+      assert.match(
+        changelog,
+        /`0\.1\.0-alpha\.0`/,
+        "historical prose naming the prior alpha must remain allowed",
+      );
+    };
+
     // Prerelease -> stable (or stable -> next patch when live workspace is already stable)
     const promoted = bumpVersion(root, firstStable);
     assert.equal(promoted.version, firstStable);
     const promotedDrift = docsDrift(root);
     assert.equal(promotedDrift.status, 0, promotedDrift.stdout + promotedDrift.stderr);
     assertDocMarkers(firstStable, false);
-    if (liveVersion.includes("-")) {
-      const oldRe = new RegExp(esc(liveVersion));
-      for (const relPath of DOC_VERSION_FILES) {
-        assert.doesNotMatch(
-          readFileSync(join(root, relPath), "utf8"),
-          oldRe,
-          `${relPath} still contains old version ${liveVersion}`,
-        );
-      }
-    }
+    assertNoStaleMarkers(liveVersion);
+    assertHistoricalProseAllowed();
 
     // Stable -> patch
     const patched = bumpVersion(root, secondStable);
@@ -849,6 +1510,8 @@ describe("bump-version", () => {
     const patchedDrift = docsDrift(root);
     assert.equal(patchedDrift.status, 0, patchedDrift.stdout + patchedDrift.stderr);
     assertDocMarkers(secondStable, false);
+    assertNoStaleMarkers(firstStable);
+    assertNoStaleMarkers(liveVersion);
 
     // Stable -> prerelease
     const pre = bumpVersion(root, nextPre, { prerelease: true });
@@ -856,6 +1519,9 @@ describe("bump-version", () => {
     const preDrift = docsDrift(root);
     assert.equal(preDrift.status, 0, preDrift.stdout + preDrift.stderr);
     assertDocMarkers(nextPre, true);
+    assertNoStaleMarkers(secondStable);
+    assertNoStaleMarkers(firstStable);
+    assertNoStaleMarkers(liveVersion);
   });
 
   it("fails closed when an existing versioned doc file is missing its marker", () => {
@@ -1484,5 +2150,74 @@ describe("git-cliff", () => {
     assert.doesNotMatch(rendered.stdout, /One/);
     assert.doesNotMatch(rendered.stdout, /Bump version to/);
     assert.doesNotMatch(rendered.stdout, /Merge plan integration/);
+  });
+
+  it("groups commits into published crates, docs, internal and workbench sections", { skip }, () => {
+    assert.ok(
+      available,
+      "REQUIRE_GIT_CLIFF=1 but `git-cliff --version` did not succeed; install git-cliff@2",
+    );
+    const root = mkdtempSync(join(tmpdir(), "agents-hub-cliff-groups-"));
+    tempDirs.push(root);
+    git(root, ["init", "--quiet", "--initial-branch", "main"]);
+    for (const [key, value] of [
+      ["user.name", "release-test"],
+      ["user.email", "release-test@example.invalid"],
+      ["commit.gpgsign", "false"],
+      ["tag.gpgsign", "false"],
+    ]) {
+      git(root, ["config", key, value]);
+    }
+
+    writeFileSync(join(root, "a.txt"), "0\n");
+    git(root, ["add", "a.txt"]);
+    git(root, ["commit", "--quiet", "-m", "feat: initial"]);
+    git(root, ["tag", "v0.1.0"]);
+
+    const commits = [
+      "feat(core): kernel capability",
+      "feat(nshm): shell transport",
+      "fix(docs): clarify quickstart",
+      "docs(adr): record internal decision",
+      "docs(knowledge): capture lessons",
+      "docs(design): update design note",
+      "docs(specs): refine specification",
+      "feat(workbench): desktop panel",
+      "test(macos): add coverage",
+    ];
+    for (const [index, subject] of commits.entries()) {
+      writeFileSync(join(root, "a.txt"), `${index + 1}\n`);
+      git(root, ["commit", "--quiet", "-am", subject]);
+    }
+
+    const rendered = spawnSync(
+      "git-cliff",
+      ["--config", join(SCRIPT_DIR, "../../cliff.toml"), "--tag", "v0.1.1", "--unreleased"],
+      { cwd: root, encoding: "utf8" },
+    );
+    assert.equal(rendered.status, 0, rendered.stderr);
+    const stdout = rendered.stdout;
+    const groupSection = (heading) => {
+      const marker = `### ${heading}\n`;
+      const start = stdout.indexOf(marker);
+      assert.notEqual(start, -1, `missing changelog group ${heading}`);
+      const rest = stdout.slice(start + marker.length);
+      const next = rest.search(/^### /m);
+      return next === -1 ? rest : rest.slice(0, next);
+    };
+    assert.match(groupSection("agents-hub"), /Kernel capability/);
+    assert.match(groupSection("agents-hub-nshm"), /Shell transport/);
+    assert.match(groupSection("Documentation"), /Clarify quickstart/);
+    const internal = groupSection("Internal");
+    for (const subject of [
+      "Record internal decision",
+      "Capture lessons",
+      "Update design note",
+      "Refine specification",
+      "Add coverage",
+    ]) {
+      assert.match(internal, new RegExp(subject));
+    }
+    assert.match(groupSection("Workbench and examples"), /Desktop panel/);
   });
 });
