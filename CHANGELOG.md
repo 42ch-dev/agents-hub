@@ -5,6 +5,548 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0] - 2026-12-22
+
+Release notes prepared 2026-12-22 for the `0.1.0` root-cause release. `0.1.0` is not
+tagged or published by this changelog change. Notes are organized by published crate
+(`agents-hub`, `agents-hub-nshm`); Workbench, example and non-published test-crate
+changes are kept separate from library consumer changes. The dated verification log
+and known issues follow the crate notes.
+
+Permanent priority: minimize third-party library adopter friction; never burden
+integrators for internal ceremony or speculative defensive rules. This is why
+production driver children inherit the caller environment unchanged, discovery scans
+the caller `PATH` in pure Rust (login-shell probing is explicit opt-in), and
+`agents-hub` defaults to `all-drivers`.
+
+### Breaking since 0.1.0-alpha.0
+
+- **Manifest schema v2 and required `transport`.** Manifest schema is version 2
+  (`Manifest.version == 2`, serialized as `"version": 2`); version 1 is rejected. Each
+  host `Entry` declares `bindings: Vec<ProfileBinding>`, and every
+  `ProfileBinding { id, profiles, transport }` carries a required `transport` (`acp`,
+  `native_sdk { sdk }`, `rpc { protocol }`, or `headless { protocol }`, each with
+  optional `args`). Binding ids are unique per host; profile lists are non-empty with
+  no duplicate profile within or across a host's bindings; an optional
+  `catalog { binding, source }` must name a host binding. The former per-entry
+  `transport` field is gone. Profile admission resolves the verified binding owning the
+  requested profile, then the driver matching that binding's transport by identity
+  (`same_transport`, ignoring launch `args`), not by driver identity.
+- **`hub.ack` removal.** `AgentsHub.ack(seq)` and the write-only `acked` state are
+  removed from the Native Shell boundary; frames require no acknowledgement and
+  consumers must remove `ack()` calls. Frames are delivered in order with a monotonic
+  per-turn `seq` under bounded per-turn frame and byte budgets.
+- **`PermissionMode::Default`.** The closed `PermissionMode` enum adds `Default`
+  (Native Shell `"default"`) to defer to the host's own permission behavior; it is
+  accepted by every driver and never promises to widen permissions. `DenyAll` remains
+  the default. `AllowAll` on an `agentic` session requires the driver's
+  `permission_policy` capability (`acp`, `codex`) and otherwise refuses `UNSUPPORTED`
+  before spawn. On non-agentic profiles `AllowAll`, `resume` and MCP servers return
+  `INVALID_INPUT`; `DenyAll` and `Default` are accepted.
+- **`HostAuthStatus` and unified `inspectProfile`.** Host authentication has a
+  dedicated `HostAuthStatus::{Unobserved, Ready, Unavailable}` (Native Shell
+  `"unobserved" | "ready" | "unavailable"`) on `ProfileBindingView.hostAuth` and
+  `ProbeView.hostAuth`; `CapabilitySupport::ProtocolUnsupported` is no longer
+  overloaded to mean a host is not logged in outside the Rust `host_auth` evidence.
+  Rust `ProbeReport.host_auth` and `ProfileBindingAdaptation.host_auth` continue to use
+  `CapabilitySupport` (`Unobserved`, `Supported`, or `ProtocolUnsupported` for an
+  observed authentication-unavailable state). Native Shell consolidates fragmented
+  capability, support, model-selection and host-auth queries into
+  `hub.inspectProfile(runtime, profile) -> ProfileBindingView`; the removed methods are
+  `hub.supportedProfiles`, `capabilitiesFor`, `capabilitySupportFor`,
+  `pureReasoningSupportFor` and `structuredShotSupportFor`. Only a selected profile
+  with no binding row throws `UNSUPPORTED`; a missing or non-admitting driver returns
+  an unadapted `ProfileBindingView` with `driver: null` and all-unobserved support.
+- **Pure-Rust `PATH` discovery with login-shell opt-in.** Default discovery no longer
+  spawns isolated login shells. `Discovery::run`, `hub.discover(&env)` and
+  `hub.discover_default()` scan the merged caller `PATH` (or explicit
+  `ProbeEnv.env["PATH"]`) in pure Rust and apply cross-platform `PathEnrichment`
+  (including Linux `/usr/local/bin` and `/usr/local/sbin`). The only login-shell path is
+  the explicit opt-in `Discovery::run_with_login_shell(&manifest, &env, hub.registry())`,
+  which probes `zsh`, `bash` and `fish` with `/bin/sh` fallback in an isolated
+  temporary `HOME`, quotes paths, and uses the correct fish `set -gx PATH` syntax.
+  `ProbeEnv::current()` and `hub.discover_default()` replace hand-built UID/environment
+  boilerplate.
+- **New default and `all-drivers` features.** `agents-hub` default features change from
+  `[]` to `["all-drivers"]`; use `default-features = false` for the slim kernel-only
+  build. `omp-structured-shot` is a new driver feature (also included in `all-drivers`).
+  `agents-hub-nshm` adds the matching `all-drivers` and forwarded
+  `omp-structured-shot` features while keeping `default = []`; its test-only `fixture`
+  feature and `nshm-latency-fixture` binary are removed. A missing-driver `UNSUPPORTED`
+  refusal names the Cargo feature that supplies the driver. `omp-structured-shot` is
+  labeled **Experimental** everywhere tiers are discussed; its code-level
+  `output_schema` support level remains `Supported`.
+- **`StructuredShot`, single deadline and single failure channel.** `StructuredShot`
+  replaces the `OneShot` naming: `SessionProfile::StructuredShot`,
+  `TurnRequest::StructuredShot(StructuredShotTask)` and
+  `StructuredShotTask { prompt, output_schema }` built with
+  `StructuredShotTask::new(prompt, output_schema)`, `with_prompt` and
+  `with_output_schema`. `StructuredShotTask.deadline` and Native Shell
+  `TurnRequestView.deadlineMs` are removed. `SessionOptions.timeout` (Native Shell
+  `timeoutMs`) is the sole overall turn deadline, enforced once by shared admission and
+  the session timeout wrapper across hub, Native Shell and direct `Driver::open` calls;
+  zero or unrepresentable timeouts return `INVALID_INPUT`, any positive `Duration` is
+  accepted with no fixed upper cap, and drivers keep only protocol-step budgets.
+  `StopReason::Refused` is removed: failed turns use one channel (`Err(Refused)` in
+  Rust, rejected Promise with structured `code` and `message` in Native Shell) and
+  `TurnOutcome` / `TurnOutcomeView` carry `stop` plus optional `usage`.
+- **ACP `env_keys` removal and registration/`with_launch` signatures.** Custom ACP
+  registration no longer accepts `env_keys` and cannot inject environment keys.
+  `AcpAgentSpec { id, program, argv, client_info }` is built with
+  `AcpAgentSpec::new(id, program)`, `with_argv` and `with_client_info`, and registered
+  with `AgentsHub::register_acp_agent(spec, &ProbeEnv)` (Native Shell
+  `hub.registerAcpAgent(AcpAgentSpecView)`). `VerifiedRuntime::verify(entry_id, bindings,
+  catalog, path)` and `VerifiedRuntime::with_launch(client_info: Option<ClientInfo>)`
+  are the final launch-construction signatures. Custom ACP and every other driver
+  child inherit the caller process environment; no environment allowlist is applied.
+  MCP stdio `McpTransport::Stdio.env_keys` / `McpServerView.envKeys` remains a separate
+  caller-named contract: validated variable names only, supplied only to that MCP
+  child at spawn, never values.
+- **Mutable `FrameSink`.** `FrameSink::push` now takes `&mut self`
+  (`fn push(&mut self, frame: TurnFrame) -> Result<(), Refused>`) and `Session::turn`
+  takes `sink: &mut dyn FrameSink` (`Session::turn(&self, request, sink: &mut dyn
+  FrameSink) -> Result<TurnOutcome, Refused>`). `FrameSink` remains `Send` but no
+  longer requires `Sync`, and closures only need
+  `FnMut(TurnFrame) -> Result<(), Refused> + Send`. Implementations are provided for
+  `()`, `Vec<TurnFrame>`, `FnMut` closures, `Mutex<Vec<TurnFrame>>` and
+  `Arc<Mutex<Vec<TurnFrame>>>`, so callers can pass a `Vec<TurnFrame>` or closure
+  directly or keep optional mutex wrappers.
+- **Zero kernel secret handling and caller-environment inheritance.** This replaces the
+  `0.1.0-alpha.0` behavior of `env_clear()` plus a non-secret allowlist. The kernel
+  never reads, parses, maps, selects, injects, forwards, accepts through DTOs or Native
+  Shell views, or logs provider API keys or credential environment values; there is no
+  hardcoded provider-to-environment key mapping, provider-key alias or fallback, and no
+  credential-file reading. Production driver children inherit the caller process
+  environment unchanged by default, so the spawned harness and its tools see every
+  variable the caller holds; callers own environment hygiene. In Native Shell apps this
+  native driver-child inheritance is **not** filtered by the `nsh.json` JavaScript
+  `process.env` allowlist, which governs JavaScript module environment access only.
+  Missing authentication produces sanitized `HOST_AUTH_UNAVAILABLE` with a constant
+  actionable host-login or caller-environment hint and zero secret values.
+- **Removed public contracts and published test seams.** Removed symbols are absent from
+  production code: `open_raw`, `SessionBounds`, `AgenticSession`, `Sdk::OmpRpc`,
+  `StopReason::Refused`, `STRUCTURED_SHOT_MODEL_DRIVERS`, `rpcWrites`, write-only
+  `acked`, the `agents-hub-nshm` `fixture` feature and `nshm-latency-fixture` binary.
+  `Driver::open` is the only public validated open entry; custom drivers use
+  `open_bounded(driver, options, raw)`. Evolving public enums and growable public-field
+  structs are `#[non_exhaustive]`, with `::new()`/`with_*()` builders or plain public
+  fields keeping inputs constructible: `Destination`, `ModelSelection`,
+  `StructuredShotTask`, `AcpAgentSpec`, `ClientInfo`, `McpServer`, `ProbeEnv`,
+  `SessionOptions`, `Entry`, `ProfileBinding`, `CatalogBinding` and `ProbeReport`.
+
+### agents-hub
+
+#### Added
+
+- **`omp-structured-shot` driver (Experimental).** Adds the `omp --mode json` headless
+  `StructuredShot` driver with an explicit outer `details.status` yield contract,
+  verbatim `details.data` passthrough for terminal success, refusal of malformed,
+  aborted, error, missing-status, wrong-type, null-data and missing-data envelopes, and
+  per-turn isolated state. `codex` also serves `structured_shot`; both report
+  `output_schema` as `supported` at the code level while `omp-structured-shot` remains
+  **Experimental** as a tier label.
+- **Model selection and read-only catalogs.** `SessionOptions.model:
+  Option<ModelSelection>` (`ModelSelection::new(model_id).with_provider(...)`) is
+  admitted on `agentic` and `structured_shot` sessions and rejected with `INVALID_INPUT`
+  on `pure_reasoning`. It requires `supports_model_selection()` (`claude`, `codex`,
+  `dsh`, `omp-structured-shot`); an exact catalog provider override additionally
+  requires `supports_model_provider()` (`codex`, `dsh`, `omp-structured-shot`). A
+  `Some` provider must be an exact catalog provider id with no synthetic alias.
+  Host-level `list_models` resolves the verified catalog binding and recipe
+  independently of the active profile, with sanitized values and
+  `ModelCatalog { providers, source, customizable, readonly_reason }`.
+- **Host-owned authentication evidence.** `ProbeReport.host_auth` and
+  `ProfileBindingAdaptation.host_auth` report per-binding auth evidence; successful
+  probe, handshake or turn outcomes record readiness, and `Unobserved` never overwrites
+  known state. `HOST_AUTH_UNAVAILABLE` is classified only from structured upstream auth
+  signals: ACP `-32000 AuthRequired`, Codex structured `codexErrorInfo: unauthorized` on
+  a terminal turn error, non-retrying error notification or JSON-RPC error data, and
+  explicit `pi` missing-login/auth-rejection frames. Generic peer text, process-exit
+  text, credential files, host-config inspection and `TIMEOUT` are never reclassified
+  as authentication failure. The Pi RPC driver drains piped child `stderr`.
+- **Pure-Rust discovery and executable trust.** `ProbeEnv::current()`,
+  `hub.discover_default()`, `Discovery::run`, opt-in
+  `Discovery::run_with_login_shell`, `Discovery::builtin_manifest()` and `Discovered`
+  (`Verified(RuntimeHandle)`, `NotInstalled`, `ProbeFailed`, `UntrustedFile`) cover
+  discovery without a default shell. Executable verification checks canonical identity,
+  owner permissions and bounded shebang chains (four files, 4096-byte lines), trims
+  `\r` from CRLF shebangs, rejects world-writable `0o002` files without mistaking a
+  Linux user-private-group `0o020` file for world-writable, and accepts explicit
+  trust-chain-verified absolute paths for `valid_program`, `AcpAgentSpec` and
+  `McpTransport::Stdio`. Opaque runtime tokens are minted by the kernel registry;
+  unissued tokens return `UNKNOWN_RUNTIME`.
+- **Custom ACP agents and MCP servers.** `AcpAgentSpec`, `ClientInfo`,
+  `register_acp_agent(spec, &ProbeEnv)` and Native Shell `registerAcpAgent` register a
+  custom ACP agent without editing the built-in manifest; the child inherits the caller
+  environment. `McpServer::new(name, transport)` / `with_name` / `with_transport`,
+  `McpTransport::{Stdio { command, args, env_keys }, Http { url }, Sse { url }}` and
+  `validate_mcp_server` expose stdio, HTTP and SSE MCP servers. Stdio `env_keys` accepts
+  caller-chosen names including credential-shaped names while rejecting reserved
+  loader, fixture and base host names; values are supplied only to that MCP child at
+  spawn and never appear in specs, Native Shell views, refusals, argv or logs.
+- **Reclaim safety net and reap-aware Drop.** `ProcessTree` and `TreeGuard` implement
+  synchronous `Drop`, sending `killpg(pgid, SIGKILL)` (or the platform equivalent) for
+  an unreclaimed tree on early `?` return, cancellation, panic or disposal. On Unix,
+  `TreeGuard::drop` probes the leader with
+  `waitid(P_PID, pid, NOHANG | NOWAIT | EXITED)`: a live or zombie leader keeps the
+  group identity valid and is killed; `ECHILD` after SDK reaping suppresses signaling;
+  `EINTR` is retried; other observation errors preserve the kill safety net. Non-Unix
+  targets perform the available tree-kill cleanup even after leader reap. Async
+  `close().await -> ReclaimProof` remains the primary contract; `Drop` reports nothing
+  and never replaces the proof.
+- **PureReasoning ergonomics and fail-closed seal.** `Destination::new(...)` and
+  `Destination::from_model_info(provider, &ModelInfo)` construct consent destinations;
+  `PureReasoning::new(destination, prompt, output_schema)` accepts a plain-text prompt
+  (empty or whitespace-only returns `INVALID_INPUT`). `omp-rpc` provides a prompt-free
+  auth/catalog probe so `probe_for(PureReasoning)` does not unconditionally fail with
+  `CONSENT_MISSING`. The 8-step prelude seal and `@` escaping remain enforced with zero
+  prompt writes and zero frames on mismatch.
+- **Sealed launch arguments.** Each driver owns its sealed launch options and composes
+  `sealed_args ++ binding_extra_args`. Binding extras that redefine a sealed option in
+  `--flag value` or `--flag=value` form are rejected with `INVALID_INPUT`; drivers
+  without passthrough refuse extras with `UNSUPPORTED`.
+- **Independent crate metadata.** `agents-hub` declares measured MSRV `1.89` (1.88
+  fails in `uuid` 1.29.3, whose declared minimum is 1.89) while `agents-hub-nshm` keeps
+  `1.97` for `nsh-core` 0.10.1. Both published manifests declare docs.rs `all-features`
+  and `rustdoc-args = ["--cfg", "docsrs"]`, with `doc(cfg)` enabled at crate roots. The
+  `agents-hub` package contains 53 files with no fixture, latency, mock, test-seam or
+  development-driver artifacts, and its `NOTICE` is byte-identical to the NSHM `NOTICE`.
+
+#### Changed
+
+- `SessionOptions` has public fields `profile`, `permission_mode`, `cwd`, `timeout`,
+  `model`, `resume` and `mcp_servers`, with `SessionOptions::new(cwd)` and
+  `with_profile`, `with_permission_mode`, `with_cwd`, `with_timeout`, `with_model`,
+  `with_resume` and `with_mcp_servers`. Passing an empty `cwd` to
+  `hub.open_session` uses `hub.cwd()`; missing or non-directory paths return
+  `INVALID_INPUT`.
+- Driver capability declarations use per-capability `CapabilitySupport` levels
+  (`supported`, `not_implemented`, `protocol_unsupported`, `unobserved`) and separate
+  `PureReasoningSupport { zero_tool_seal, destination_attestation }` and
+  `StructuredShotSupport { output_schema }`. `Driver::supported_profiles()` admits
+  profiles from the driver's declaration in `SessionProfile::ALL` order. Handshake
+  observations narrow unconfirmed levels to `unobserved`; ACP narrows only `resume`
+  from `loadSession`.
+- `CapabilitySupport::ProtocolUnsupported` is no longer overloaded for host
+  authentication outside the Rust `host_auth` field. Native Shell projects host-auth
+  evidence through the dedicated `HostAuthStatus` value.
+- Production drivers contain no loopback base-URL inference, isolated-`HOME` rewriting,
+  synthetic `models.yml` generation, test-only catalog sources or `debug_assertions`
+  behavior. Mock, loopback and fixture behavior live only in the non-published
+  `agents-hub-dev` crate (`publish = false`) through public extension points; published
+  packages ship no test-only Cargo feature, fixture binary, development driver, mock
+  artifact or test seam.
+- `safe_catalog_base_url` preserves valid gateway paths and queries rather than
+  silently dropping them; `Destination::from_model_info` is available for catalog
+  entries. `PureReasoning` prelude checks, `@` escaping, opaque `RuntimeHandle`, zero
+  PTY, closed `PermissionMode` and single failure channel remain preserved invariants.
+- Sealed driver args, Session timeout admission and `Driver::open` validation are shared
+  across built-in drivers and custom drivers via `open_bounded`; `open_raw` is absent.
+
+#### Fixed
+
+- Honest host-auth classification: ACP maps only structured `-32000 AuthRequired` to
+  `HOST_AUTH_UNAVAILABLE`; other peer errors remain sanitized `PROTOCOL_ERROR`, and ACP
+  session-load refusals remain `CapabilityUnproven` except for structured auth failure.
+  Codex maps only structured `codexErrorInfo: unauthorized`; Pi maps only explicit
+  missing-login/auth-rejection frames and drains piped child stderr. Generic errors and
+  timeouts are not reclassified.
+- DSH turn completion is correlated by the `message_id` inbox receipt rather than a
+  50 ms quiet-window heuristic; delayed, mismatched and pre-receipt events cannot
+  complete a turn. `omp-structured-shot` uses the explicit outer yield status and
+  verbatim successful data; malformed or aborted envelopes refuse.
+- ACP and other drivers no longer receive provider-key environment mappings or aliases;
+  production spawns do not call `env_clear()` or apply an environment allowlist.
+  Caller-environment inheritance tests pass across ACP, DSH, `omp-rpc`,
+  `omp-structured-shot`, `pi-rpc`, Claude, Codex and catalog children.
+- Shared admission rejects zero or unrepresentable timeouts and misplaced options with
+  `INVALID_INPUT`, rejects unsupported modes or profiles before spawn, and accepts
+  positive timeouts above the former one-hour cap. Direct-open tests cover these cases
+  and timeout enforcement.
+- Payloads and tool names pass through faithfully in Rust frames: model text,
+  structured-shot data, tool names and tool input/output remain intact; Rust
+  `TurnFrame` is `#[non_exhaustive]`.
+- `TreeGuard::drop` no longer leaves unreclaimed Unix process groups alive; reap-aware
+  Unix regressions cover unreclaimed group kill, reaped-leader suppression and
+  zombie-leader group kill, alongside early-return, cancel, panic and 100-cycle reclaim
+  checks. Non-Unix Drop retains cleanup after leader reap (see coverage limits for the
+  unrun Windows live-descendant regression).
+
+### agents-hub-nshm
+
+#### Added
+
+- **Unified profile inspection and dedicated host-auth status.**
+  `hub.inspectProfile(runtime, profile)` returns one `ProfileBindingView` with
+  `binding`, `profile`, `status`, `reason`, optional `driver`, `capabilities`,
+  `supportsModelSelection`, `support`, `pureReasoningSupport`,
+  `structuredShotSupport` and `hostAuth`. `ProbeView` carries `runtime`, `driver`,
+  `profile`, `negotiated`, `support`, `supportedProfiles`,
+  `pureReasoningSupport`, `structuredShotSupport`, `hostAuth` and `handshakeMs`;
+  `DiscoveryView.adaptations` provides host-level rows. `HostAuthStatus` exposes
+  `"unobserved"`, `"ready"` and `"unavailable"` separately from
+  `CapabilitySupport` levels.
+- **Tolerant refusal parsing and stable vocabularies.** `AgentsHub.parseRefusal(error)`
+  decodes a thrown value as `{ code, message } | null` at runtime without throwing:
+  plain JavaScript `Error`, `TypeError`, `null`, non-objects, objects missing string
+  `code`/`message`, and unknown codes return `null`. `AgentsHub.refusalCodes()`,
+  `AgentsHub.capabilityNames()` and `AgentsHub.parseRuntime(token)` expose stable
+  vocabularies and the opaque runtime token shape check.
+- **Convenience call shapes.** `session.turn(request, onFrame?)` makes `onFrame`
+  optional; omitted `request.profile` inherits the session's bound profile; a
+  conflicting profile throws `INVALID_INPUT`. `ContractView` accepts optional
+  `permissionMode` (`"denyAll"`, `"allowAll"`, `"default"`), `cwd` (omitted uses hub
+  cwd), `timeoutMs` (sole turn deadline), `model` (`{ modelId, provider? }`), `resume`
+  and `mcpServers`; `OpenOptions.cwd` is optional. `TurnOutcomeView` exposes
+  `{ stop: { reason }, usage? }`. TypeScript profile unions such as
+  `SessionProfileView` are restored.
+- **Payload-faithful event views.** `FrameView` remains a tagged union over `text`,
+  `thought`, `tool_call`, `tool_call_update` and `status` with a monotonic per-turn
+  `seq` and bounded per-turn frame/byte budgets. Only opaque kernel metadata is
+  validated; model text, reasoning, structured-shot data, tool names and tool
+  input/output pass through faithfully. The former single-frame structured-shot cap is
+  removed, and status text uses the fixed vocabulary `starting`, `running`,
+  `cancelling`, `completed`, `failed`.
+- **Feature and packaging additions.** `agents-hub-nshm` adds `all-drivers` and
+  forwarded `omp-structured-shot` while keeping `default = []`; `omp-structured-shot`
+  is **Experimental**. The crate exposes only `AgentsHub` and `Session` classes,
+  declares docs.rs `all-features` and `doc(cfg)`, and its 11-file package contains only
+  metadata, license, notice, README and `src/{events,lib,session,views}.rs`. The crate
+  requires `nsh-core` 0.10.1 and MSRV `1.97`.
+- **Rust-host dev seam constructors.** `AgentsHub.with_extra_drivers` and
+  `with_extra_runtimes` remain public Rust-only constructors for host-supplied drivers
+  and verified runtimes; development Mock/fixture behavior lives in the non-published
+  `agents-hub-dev` crate, not in published artifacts.
+
+#### Changed
+
+- `AgentsHub` / `Session` surface now uses the single-inspection, callback-optional and
+  no-acknowledgement contract: `hub.ack`, `hub.supportedProfiles`, `capabilitiesFor`,
+  `capabilitySupportFor`, `pureReasoningSupportFor`, `structuredShotSupportFor`,
+  `rpcWrites`, the write-only `acked` map, the `fixture` feature and
+  `nshm-latency-fixture` are removed. `session.turn` streams frames to the optional
+  `onFrame` callback without requiring acknowledgement; `session.close()` returns the
+  driver's `ReclaimProofView` and remains the primary proof.
+- `ContractView.timeoutMs` is the sole deadline; `TurnRequestView.deadlineMs` is
+  removed. `structured_shot` requires `outputSchema` and uses the session timeout;
+  `pure_reasoning` requires `consent`; `agentic` rejects `consent` and `outputSchema`
+  with `INVALID_INPUT`. `mcpServers` and `resume` are agentic-only; stdio
+  `McpServerView.envKeys` carries caller-chosen variable names only, with reserved
+  names rejected and values supplied only to that MCP child at spawn.
+- `AcpAgentSpecView { id, program, argv, clientInfo? }` and
+  `hub.registerAcpAgent(spec)` carry no environment keys; a bare `program` resolves on
+  the caller `PATH` or an explicit trusted absolute path passes trust-chain
+  verification. Custom ACP children inherit the caller environment like every other
+  driver child.
+- Native Shell views omit host details such as commands, paths, process ids,
+  environment values and credentials; runtime tokens are opaque `rt_`-prefixed
+  32-hex handles. `CapabilitySupport` wire values remain `"supported"`,
+  `"not_implemented"`, `"protocol_unsupported"` and `"unobserved"`.
+
+#### Fixed
+
+- The event mapper no longer silently replaces `Text`, `Thought` or `StructuredShot`
+  frames with `status: "failed"` for paths, valid JSON escapes such as `\\`, the text
+  `api_key`, `pid:` keys or payloads over 64 KB; it validates tool names by character
+  set and passes them through verbatim instead of collapsing to `"tool"`, and it no
+  longer strips `path`, `cwd` or `command` fields from tool input payloads.
+- `parseRefusal` returns `null` for non-refusal unknowns instead of throwing
+  `TypeError`; refusal errors keep stable `code` and sanitized `message` with no peer
+  error text echo.
+- Host authentication uses structured-evidence-only classification with
+  `HostAuthStatus`; `CapabilitySupport::ProtocolUnsupported` no longer stands in for an
+  unavailable login. `inspectProfile` returns an unadapted row for a missing or
+  non-admitting driver while throwing `UNSUPPORTED` only when the selected profile has
+  no binding row.
+- Session disposal and early-return paths retain the kernel's synchronous `Drop`
+  safety net for unreclaimed process trees while still requiring callers to await
+  `close()` and inspect the `ReclaimProofView`.
+
+### Workbench and examples (non-published)
+
+- The desktop Workbench (`apps/workbench`, Native Shell 0.10 app
+  `dev.42ch.agents-hub.workbench`) uses unified `hub.inspectProfile(runtime, profile)`,
+  `HostAuthStatus`, capability-driven model selection and the removed
+  `ack`/`deadlineMs` contracts; it opens `StructuredShot` sessions with explicit
+  `timeoutMs: 30_000` so structured tasks do not become unbounded when `deadlineMs` is
+  removed.
+- Workbench **Real (default)** mode uses the host catalog destination and forwards the
+  selected model to `StructuredShot` sessions only when
+  `ProfileBindingView.supportsModelSelection` is `true`. Its **Loopback / Mock** mode
+  is development-only and uses the non-published `crates/agents-hub-dev` crate plus the
+  standalone `127.0.0.1`-only helper `apps/workbench/scripts/loopback-server.ts`;
+  production drivers contain no loopback URL inference, isolated-`HOME` rewriting,
+  synthetic `models.yml` or debug-only behavior.
+- Examples and consumers (`crates/agents-hub/examples/discover_and_run.rs`,
+  `examples/mind-viewer-pure-reasoning`, `examples/mstar-factory-desktop`,
+  `fixtures/agents-hub-consumer`) migrate to v2 profile-scoped bindings, unified
+  inspection, `PermissionMode`, `StructuredShot`, and the non-published development
+  seam. `discover_and_run` uses `ProbeEnv::current()`, `hub.discover_default()` and a
+  `Vec<TurnFrame>` sink.
+- Workbench and consumer verification recorded in Track A evidence: `nsh check`
+  produced no type errors and `nsh test --release` passed 72/72 tests; fixture,
+  conformance, loopback and latency harnesses stay in non-published crates and are not
+  published in `agents-hub` or `agents-hub-nshm`.
+
+### Documentation
+
+- Public documentation aligns with the final contract: zero kernel secret handling,
+  caller-process environment inheritance with caller-owned hygiene, Native Shell
+  `nsh.json` allowlist non-filtering, host-owned authentication and sanitized
+  `HOST_AUTH_UNAVAILABLE`, structured-evidence-only classification, dev-only loopback,
+  unified Supported/Experimental/Detection-only tiers with `omp-structured-shot`
+  Experimental, pure-Rust `PATH` discovery with login-shell opt-in, the single deadline,
+  payload fidelity, M1–M9/S1–S4/S6 adopter contracts, optional Nix limits and the
+  `0.2.0` `agents-hub-nshm-testing` plan.
+- Removed obsolete published fixture/test-seam documentation and custom-ACP `env_keys`
+  residue from READMEs and quickstarts; added the permanent adopter-friction priority
+  and simplified Rust/Native Shell quickstarts (`ProbeEnv::current()`,
+  `discover_default()`, closure/`Vec` frame sinks, tolerant `parseRefusal`, unified
+  `inspectProfile`).
+
+### Verification log and known issues — 2026-12-22
+
+Recorded 2026-12-22 from the final A-CP4 installed-host evidence and targeted
+host-auth retest. Host-specific results and limits appear only in this dated log and
+are not generalized into the contract pages above or in `docs/`.
+
+#### Provenance and method
+
+- Original AC-8 target build/ref: `2678d97f33f493e014661a9aeb56a380194ff664`.
+- Targeted host-auth retest build/ref: `5a5526ae2dfa9e3ffe53cad2a448cd3ade018809`.
+- Final Track A head: `11962fa4b2f05a938174fabf7988bfd82f06783d` (final PR head; later
+  merge commit `decd1d4c708f70f249896bdac0b488d5bed1ca8e`). It adds the reap-aware
+  `TreeGuard::drop` fix, exact-line documentation synchronization and test-only clippy
+  cleanup after the retest; installed-host protocol, auth-classification and public API
+  code did not change. This release-content branch is rebased on that merge at
+  `fc900c60913e369f9c35dfaf1bedb4f40fe73676`.
+- Platform: local macOS workstation, `Darwin 25.6.0 arm64`. One host scenario ran at a
+  time. Scratch Rust binaries outside the repository linked to the target `agents-hub`
+  crate and called public discovery, probe and session APIs; no repository product file
+  was modified.
+- Original live turn: agentic session with a 180-second session timeout and a fixed
+  prompt requesting a turn of at least 35 seconds, followed by `session.close()` for a
+  `ReclaimProof`. Auth-source disclosure used short agentic turns in scrubbed
+  environments to distinguish stored-login/config authentication from caller-environment
+  authentication. Missing-auth probes used a scrubbed environment and a fresh empty
+  `0700` temporary home directory removed after each run.
+- Targeted retest: `omp`, `codex` and `pi` missing-auth probes with 80–90 second bounds
+  using the same public-API pattern.
+- Secret/privacy checks: the original 26 JSONL records were scanned against 15
+  caller-environment secret values and the private home path; the retest's 6 JSONL
+  records plus report were scanned against 17 caller-environment secret values and the
+  private home path. Both scans reported zero secret-value matches and zero
+  private-home-path occurrences.
+
+#### Original AC-8 installed-host scenarios
+
+| Scenario | Outcome | Observed result |
+|---|---|---|
+| `omp` agentic turn over 30s | passed | `EndTurn`, 45,558 ms, 43 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done` without escalation. Auth source: stored login/config; scrubbed-environment short turn also succeeded. |
+| `codex` agentic turn over 30s | passed | `EndTurn`, 163,880 ms, 31 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `NotObserved`, tree `ZombiesOnly`, cleanup `Done` without escalation. Auth source: stored login; `codex login status` reported logged in under caller and scrubbed environments. |
+| `dsh` agentic turn over 30s | blocked | Probe succeeded with `host_auth=supported`; open succeeded; turn refused `PROTOCOL_ERROR: DSH protocol request failed` in 2,349 ms with zero frames. Minimal-prompt retry produced the same refusal. Clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source indeterminate. A later Base comparison reproduced the same DSH refusal, establishing a pre-existing host/driver limitation rather than a checkpoint regression. |
+| `opencode` agentic turn over 30s | passed | `EndTurn`, 48,072 ms, 49 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source: caller environment for the configured ambient-home model; an isolated empty home with scrubbed environment completed a short turn through a host-owned/default path. |
+| `kimi` agentic turn over 30s | passed | `EndTurn`, 69,729 ms, 207 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source: stored login/config; scrubbed-environment short turn succeeded, while isolated empty home open refused. |
+| `pi` agentic turn over 30s | passed | `EndTurn`, 35,634 ms, 31 frames; clean reclaim: `Reclaimed`, `Shutdown`, leader `Exited`, tree `Gone`, cleanup `Done`. Auth source: caller-environment provider credential; scrubbed ambient environment and isolated empty home both returned `HOST_AUTH_UNAVAILABLE` in 13–14 ms. |
+| Auth-source and missing-auth disclosure | passed | Per-host auth source was recorded. Missing-auth `pi` returned deterministic `HOST_AUTH_UNAVAILABLE` with an actionable message mentioning `pi /login`, host configuration or caller environment, zero frames, clean reclaim and zero secret values. ACP hosts under missing-auth isolation returned sanitized `PROTOCOL_ERROR: ACP peer returned an error`; `codex` returned `TIMEOUT`. |
+| Absent `claude` and accurate `pi` evidence | passed | `claude` absence was explicit: `command -v claude` empty and discovery verdict `not_installed`. `pi 1.10.0` was installed, discovered, probed, completed an agentic turn over 30 seconds with caller-environment auth, and returned deterministic `HOST_AUTH_UNAVAILABLE` under missing auth. |
+
+Original AC-8 aggregate: 8 assigned scenarios, 8 determinate outcomes — 7 passed,
+1 honestly blocked (`dsh`), 0 failed, 0 not-run. `omp`, `codex`, `opencode`, `kimi`
+and `pi` completed turns over 30 seconds with clean reclaim; `claude` was absent and
+explicitly recorded.
+
+#### Targeted host-auth retest
+
+| Scenario | Outcome | Observed result |
+|---|---|---|
+| `omp` missing-auth retest | passed with disclosed evidence gap | Scrubbed ambient home succeeded; isolated empty home refused in 2 ms with sanitized `PROTOCOL_ERROR: ACP peer returned an error`, zero frames, clean reclaim. No structured ACP auth code was emitted, so `HOST_AUTH_UNAVAILABLE` was not guessed. |
+| `codex` missing-auth retest | passed with disclosed evidence gap | Scrubbed ambient home timed out at 90,030 ms; isolated empty home timed out at 80,005 ms. Both returned `TIMEOUT: deadline elapsed`, zero frames, clean reclaim with `NotObserved` / `ZombiesOnly`. No structured `unauthorized` event was emitted, so the timeout was not reclassified as authentication failure. |
+| `pi` missing-auth retest | passed | Scrubbed ambient home and isolated empty home both returned deterministic `HOST_AUTH_UNAVAILABLE` in 13–14 ms with the same actionable sanitized message, zero frames and clean reclaim. |
+| Retest sanitization | passed | Exact retest head recorded; 6 evidence JSONL files plus the report scanned against 17 caller secret values and the private home path with zero matches. |
+
+Retest aggregate: 4 assigned scenarios, 4 passed, 0 failed, 0 not-run, 0 blocked.
+The `omp` and `codex` rows pass the retest criterion by recording exact evidence gaps;
+they do not claim deterministic `HOST_AUTH_UNAVAILABLE`.
+
+#### Structured-evidence-only `HOST_AUTH_UNAVAILABLE` ruling
+
+- Classify authentication failure only from structured upstream auth signals: ACP
+  `ErrorCode::AUTH_REQUIRED` (`-32000`), Codex structured `codexErrorInfo: unauthorized`
+  on a terminal turn error, non-retrying error notification, or JSON-RPC error data,
+  and explicit Pi missing-login/auth-rejection frames.
+- Never infer authentication failure from credential files, host-config inspection,
+  generic error text, process-exit text, or `TIMEOUT`.
+- ACP maps only structured `-32000 AuthRequired` to `HOST_AUTH_UNAVAILABLE`; other peer
+  errors remain sanitized `PROTOCOL_ERROR`, and ACP session-load refusals remain
+  `CapabilityUnproven` except for structured auth failure.
+- Successful probe, handshake or turn outcomes record readiness; `Unobserved` evidence
+  does not overwrite known state.
+- No credential-file probing or host-config inspection was added.
+
+#### Observed live limits and known issues from this log
+
+- Installed `pi` returns deterministic `HOST_AUTH_UNAVAILABLE` in 13–14 ms under
+  missing auth with an actionable sanitized message, zero frames and clean reclaim.
+  Its successful original turn used caller-environment provider credentials, not a
+  stored login; scrubbed ambient environment and isolated empty home both refused.
+- Installed `omp` ACP under missing-auth isolation returns generic
+  `PROTOCOL_ERROR: ACP peer returned an error` in about 2 ms with no structured auth
+  code, zero frames and clean reclaim; it must not be reported as
+  `HOST_AUTH_UNAVAILABLE`.
+- Installed `codex` under missing-auth isolation stalls until `TIMEOUT: deadline
+  elapsed` at 80–90 seconds (90,030 ms scrubbed ambient home, 80,005 ms isolated empty
+  home) with no structured `unauthorized` event, zero frames and clean reclaim
+  (`NotObserved` / `ZombiesOnly`); the original `codex` turn completed in 163,880 ms.
+  Timeouts must not be reclassified as authentication failure.
+- `dsh` remained blocked at the agentic-turn step in the original AC-8 run despite a
+  successful probe (`host_auth=supported`) and open, with `PROTOCOL_ERROR: DSH protocol
+  request failed` after 2,349 ms and clean reclaim; the same refusal reproduced at
+  Base. Its auth source was indeterminate in that run. Environment-key-only providers
+  such as `pi` and `dsh deepseek-official` work when the caller environment supplies
+  auth; when neither caller environment nor stored login supplies auth, the kernel
+  returns sanitized `HOST_AUTH_UNAVAILABLE` with an actionable hint.
+- `claude` was absent on the verification workstation (`command -v claude` empty;
+  discovery verdict `not_installed`) and is explicitly recorded as absent rather than
+  passed or failed.
+- Native Shell inheritance is not filtered by the `nsh.json` JavaScript `process.env`
+  allowlist; native driver children inherit the caller process environment unchanged,
+  and callers own environment hygiene. The kernel handles zero provider secrets.
+- Dated installed-host evidence covers macOS `arm64` only; it does not establish Linux
+  or Windows behavior.
+- No live `omp` `pure_reasoning` / `structured_shot`, `codex` `structured_shot`,
+  loopback, fixture or conformance suite was run in these E2E workflows. `dsh` stayed
+  blocked; no live structured ACP or Codex authentication error was observed, and the
+  exact gaps are recorded rather than guessed.
+- Hosts may have written their own session/cache artifacts during serialized runs; no
+  host configuration was edited and no product files were modified. Scratch evidence
+  files lived outside the repository and were newly produced for the stated builds.
+
+#### Integrated Track A evidence (reused, not Track B executions)
+
+- Final integrated Track A evidence from the root-cause kernel work reports 733
+  workspace tests passed, 0 failed and 4 expected ignored (live local handshake
+  probes); 11/11 per-feature clippy configurations for each published crate (`agents-hub`
+  and `agents-hub-nshm`); warning-free rustdoc; and measured MSRVs `1.89` for
+  `agents-hub` and `1.97` for `agents-hub-nshm`.
+- The Windows live-descendant `Drop` test was not run on macOS (and could not be
+  compiled or executed there); cross-platform decision logic and the Unix reap-aware
+  `TreeGuard::drop` regressions passed. This remains an explicit accepted residual.
+
+#### Deferred optional Nix container-mode tooling
+
+`flake.nix` pins a fenix Rust 1.97.0 toolchain source, but there is no committed
+`flake.lock` and `nix develop` is unvalidated. This is a post-0.1.0 deferred residual for
+optional container-mode tooling only; it is not a crate-publish dependency and must not
+be described as a locked or validated Nix shell. The `container` mode of the real-binary
+matrix relies on that optional tooling and remains deferred.
+
+#### Standalone testing crate planned for 0.2.0
+
+A published `agents-hub-nshm-testing` crate for pure-TypeScript Native Shell apps
+without a Rust entry point is planned for `0.2.0`. It is not part of `0.1.0` and is not
+published in this release.
+
 ## [0.1.0-alpha.0] - 2026-12-17
 
 ### Added
@@ -111,7 +653,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **acp:** Instrument handshake stages and isolate cold probes
 
-- **core:** Record 100-cycle reclaim proof and close I-000010 disclosure
+- **core:** Record 100-cycle reclaim proof and close disclosure finding
 
 - **core:** Assert honest null-transport classification
 
@@ -171,7 +713,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **specs:** Correct conformance test locations and matrix symlink path
 
-- **harness:** Update .agents/AGENTS.md for mstar 6.0.0-rc.2 ([#17](https://github.com/42ch-dev/agents-hub/issues/17))
+- **harness:** Update harness agent guidance for mstar 6.0.0-rc.2 ([#17](https://github.com/42ch-dev/agents-hub/issues/17))
 
 - **knowledge:** Capture transport identity and adaptation status pattern
 

@@ -45,24 +45,28 @@ commit_parsers = [
   { message = "(?i)iteration/v0-iter", skip = true },
   # Plan merge-only integration lines (no product delta)
   { message = "(?i)merge\\(plan\\)", skip = true },
-  { footer = "BREAKING[ -]CHANGE:", group = "Breaking" },
-  { message = "^[A-Za-z0-9_-]+(\\([^)]*\\))?!:", group = "Breaking" },
+  # Release and plan bookkeeping commits carry no consumer change
   { message = "^chore\\(release\\)", skip = true },
   { message = "^chore\\(plan\\)", skip = true },
   { message = "^chore\\(deps", skip = true },
   { message = "^merge:", skip = true },
   { message = "^[Mm]erge ", skip = true },
-  { message = "^feat", group = "Added" },
-  { message = "^fix", group = "Fixed" },
-  { message = "^docs?", group = "Documentation" },
-  { message = "^perf", group = "Changed" },
-  { message = "^refactor", group = "Changed" },
-  { message = "^style", group = "Changed" },
-  { message = "^test", group = "Changed" },
-  { message = "^revert", group = "Changed" },
-  { message = "^ci", group = "Internal" },
-  { message = "^chore", group = "Internal" },
-  { message = "^build", group = "Internal" },
+  { footer = "BREAKING[ -]CHANGE:", group = "Breaking" },
+  { message = "^[A-Za-z0-9_-]+(\\([^)]*\\))?!:", group = "Breaking" },
+  # Non-published Workbench, example, fixture, loopback and conformance noise
+  { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(workbench|examples?|fixtures?|conformance|loopback|dev|consumers)\\b[^)]*\\)", group = "Workbench and examples" },
+  # Test-only and style-only changes are kept out of consumer crate notes
+  { message = "^(test|style)(\\(|:)", group = "Internal" },
+  # Release, CI, tooling and dependency-maintenance scopes
+  { message = "^[A-Za-z0-9_-]+\\([^)]*\\b(release|ci|tooling|clippy|tests?|deps)\\b[^)]*\\)", group = "Internal" },
+  # Public documentation changes
+  { message = "^[A-Za-z0-9_-]+\\(docs?\\)", group = "Documentation" },
+  { message = "^docs?(\\(|:)", group = "Documentation" },
+  # Native Shell boundary changes
+  { message = "^[A-Za-z0-9_-]+\\([^)]*\\bnshm\\b[^)]*\\)", group = "agents-hub-nshm" },
+  # Remaining product commits belong to the published Rust kernel crate
+  { message = "^(feat|fix|perf|revert|refactor)(\\(|:)", group = "agents-hub" },
+  { message = "^(ci|chore|build)(\\(|:)", group = "Internal" },
   # Catch-all: nothing renders under an empty heading.
   { message = ".*", group = "Internal" },
 ]

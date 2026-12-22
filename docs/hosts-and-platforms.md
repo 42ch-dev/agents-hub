@@ -72,6 +72,24 @@ only; it is not a crate-publish dependency and must not be described as a locked
 validated Nix shell. The `container` mode of the real-binary matrix relies on that
 optional tooling and remains a deferred path.
 
+## Release verification
+
+The dated `0.1.0` verification log and known issues are recorded in
+[CHANGELOG.md](../CHANGELOG.md). The log preserves the final installed-host evidence
+on macOS `arm64` (8 determinate scenarios: 7 passed, 1 honestly blocked, 0 failed,
+0 not-run; 4 targeted host-auth retest scenarios passed, two recording disclosed
+evidence gaps), the reused integrated Track A evidence (733 workspace tests passed,
+0 failed, 4 expected ignored; 11/11 per-feature clippy configurations for each
+published crate; warning-free rustdoc; measured MSRVs `1.89` and `1.97`), and the
+explicit gaps.
+
+Authentication failure classification is structured-evidence-only: `HOST_AUTH_UNAVAILABLE`
+is emitted only from structured upstream auth signals, never from credential files,
+host-config inspection, generic error text or `TIMEOUT`. Host-specific installed
+observations and limits live in the dated changelog log rather than being generalized
+here. The Windows live-descendant `Drop` test was not run on macOS; cross-platform
+decision logic and the Unix reap-aware regressions passed.
+
 ## Desktop workbench
 
 [`apps/workbench`](../apps/workbench/README.md) is the Native Shell 0.10 desktop
@@ -149,4 +167,7 @@ non-published crates above and reach the kernel only through public extension po
 - **Optional Nix container tooling:** the committed `flake.lock` and `nix develop`
   validation are deferred to post-0.1.0 as described above; they do not affect crate
   publishing.
+- **Dated verification:** installed-host evidence and per-host limits from the `0.1.0`
+  verification are recorded in [CHANGELOG.md](../CHANGELOG.md); this page does not
+  generalize those host-specific observations.
 - **Windows and TUI:** Windows is unsupported and there is no PTY/TUI transport.
