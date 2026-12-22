@@ -430,6 +430,17 @@ fn map_acp_error(error: AcpError) -> Refused {
     }
 }
 
+fn map_session_load_error(error: AcpError) -> Refused {
+    if error.code == ErrorCode::AUTH_REQUIRED {
+        map_acp_error(error)
+    } else {
+        refused(
+            Refusal::CapabilityUnproven,
+            "ACP peer rejected session/load",
+        )
+    }
+}
+
 fn refine_process_exit_refusal(
     refusal: &mut Refused,
     exited_successfully: bool,
@@ -797,7 +808,7 @@ impl AcpDriver {
                         {
                             Ok(Ok(_)) => SessionId::new(token),
                             Ok(Err(error)) => {
-                                let _ = ready_tx.send(Err(task_trace.classify_error(error)));
+                                let _ = ready_tx.send(Err(map_session_load_error(error)));
                                 return Ok(());
                             }
                             Err(_) => {
@@ -1303,6 +1314,23 @@ mod tests {
         ] {
             assert!(!refusal.message.contains(forbidden), "leaked {forbidden}");
         }
+    }
+
+    #[test]
+    fn session_load_preserves_capability_unproven_except_auth() {
+        let refusal = map_session_load_error(AcpError::new(
+            ErrorCode::INTERNAL_ERROR,
+            "fixture rejects session/load",
+        ));
+        assert_eq!(refusal.code, Refusal::CapabilityUnproven);
+        assert_eq!(refusal.message, "ACP peer rejected session/load");
+
+        let refusal = map_session_load_error(AcpError::new(
+            ErrorCode::AUTH_REQUIRED,
+            "Authentication required",
+        ));
+        assert_eq!(refusal.code, Refusal::HostAuthUnavailable);
+        assert_eq!(refusal.message, HOST_AUTH_UNAVAILABLE_MESSAGE);
     }
 
     #[test]
