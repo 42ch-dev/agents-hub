@@ -2,7 +2,7 @@
 
 `agents-hub-nshm` is the opaque Native Shell 0.10 boundary over the `agents-hub` harness kernel. It exposes two classes to TypeScript, `AgentsHub` and `Session`, so host commands, executable paths, process IDs, and environment values stay inside the kernel.
 
-The crate uses `nsh-core` 0.10 and MSRV `1.97`. It defaults to no built-in drivers (`default = []`), so enable `all-drivers` or specific driver features in `nsh.json`. The dependency key in `nsh.json` is `"agents-hub-nshm"`, and the registered Native Shell module you import in TypeScript is `"agents-hub"`. Use `"<version>"` from the published crate version.
+The crate uses `nsh-core` 0.10.1 and MSRV `1.97`. It defaults to no built-in drivers (`default = []`), so enable `all-drivers` or specific driver features in `nsh.json`. The dependency key in `nsh.json` is `"agents-hub-nshm"`, and the registered Native Shell module you import in TypeScript is `"agents-hub"`. Use `"<version>"` from the published crate version.
 
 ## Minimal example
 
