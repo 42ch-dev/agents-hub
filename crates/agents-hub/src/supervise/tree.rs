@@ -47,7 +47,9 @@ pub struct ProcessTree {
 /// The SDK keeps the leader while the supervisor keeps the identity.
 ///
 /// On Unix the driver must keep the leader unreaped until `reclaim` returns, so its
-/// process-group id cannot be recycled while the ladder sends group signals.
+/// process-group id cannot be recycled while the ladder sends group signals. The
+/// guard does not signal the group on drop on Unix; explicit reclaim owns cleanup.
+/// On non-Unix, dropping an unreclaimed guard runs the available tree-kill safety net.
 pub struct TreeGuard {
     id: TreeId,
     reclaimed: bool,
@@ -378,6 +380,10 @@ impl Drop for ProcessTree {
     }
 }
 
+fn guard_drop_should_kill(reclaimed: bool, unix: bool) -> bool {
+    !reclaimed && !unix
+}
+
 impl TreeGuard {
     /// Returns the identity of the handed-over tree.
     #[allow(dead_code)]
@@ -396,7 +402,7 @@ impl TreeGuard {
 
 impl Drop for TreeGuard {
     fn drop(&mut self) {
-        if !self.reclaimed {
+        if guard_drop_should_kill(self.reclaimed, cfg!(unix)) {
             reclaim::kill_now(self.id);
         }
     }
@@ -404,7 +410,7 @@ impl Drop for TreeGuard {
 
 #[cfg(test)]
 mod drop_tests {
-    use super::drop_should_kill;
+    use super::{drop_should_kill, guard_drop_should_kill};
 
     #[test]
     fn drop_cleanup_decision_preserves_unix_pgid_reuse_guard() {
@@ -420,6 +426,14 @@ mod drop_tests {
         assert!(!drop_should_kill(true, true, true));
         assert!(!drop_should_kill(true, false, false));
         assert!(!drop_should_kill(true, true, false));
+    }
+
+    #[test]
+    fn tree_guard_drop_cleanup_is_non_unix_only() {
+        assert!(!guard_drop_should_kill(false, true));
+        assert!(guard_drop_should_kill(false, false));
+        assert!(!guard_drop_should_kill(true, true));
+        assert!(!guard_drop_should_kill(true, false));
     }
 
     #[cfg(windows)]

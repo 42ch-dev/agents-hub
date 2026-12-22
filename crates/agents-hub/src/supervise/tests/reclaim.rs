@@ -607,7 +607,7 @@ async fn process_tree_drop_kills_unreclaimed_group() {
 }
 
 #[tokio::test]
-async fn tree_guard_drop_kills_unreclaimed_group() {
+async fn tree_guard_drop_does_not_signal_unix_group() {
     let dir = tempfile::tempdir().unwrap();
     let script = stage(&dir, "drop-guard.sh", TERM_IGNORING_LEADER);
     let spawned = spawn_script(&dir, &script).await;
@@ -616,8 +616,14 @@ async fn tree_guard_drop_kills_unreclaimed_group() {
     wait_ready(&dir).await;
 
     drop(guard);
-    let _ = child.wait().await.expect("owned handle still waits leader");
+    let waited = tokio::time::timeout(Duration::from_millis(100), child.wait()).await;
+    assert!(
+        waited.is_err(),
+        "Unix TreeGuard drop must leave the SDK-owned leader unsignaled"
+    );
 
+    child.kill().await.expect("kill SDK-owned leader");
+    let _ = child.wait().await.expect("reap SDK-owned leader");
     wait_for_group_gone(id.pgid).await;
 }
 
